@@ -47,7 +47,7 @@ impl Scheduler {
     /// Route a generic event wake for a fiber without scheduling its synthetic
     /// bytecode tail. Returns `true` when `pid` is a live fiber trap and the
     /// ordinary process-wakeup path must stop.
-    pub(super) fn route_fiber_trap_wake(&mut self, pid: &ErlPid) -> bool {
+    pub(crate) fn route_fiber_trap_wake(&mut self, pid: &ErlPid) -> bool {
         let (fiber_trap, wake_eligible, runnable, observable_exit) = self
             .kernel.table
             .get(pid)
@@ -148,6 +148,11 @@ impl Scheduler {
         // reuse one allocation instead of reallocating pending_wakeups from zero.
         let mut pending = self.kernel.table.take_pending_wakeups();
         for pid in pending.drain(..) {
+            if self.pool.get_task(&pid).is_none() {
+                self.drain_taskless_process_work(&pid);
+                let _ = self.route_fiber_trap_wake(&pid);
+                continue;
+            }
             let (status, wake_eligible) = self
                 .kernel.table
                 .get(&pid)
@@ -489,6 +494,19 @@ impl Scheduler {
                 result,
                 &req.reply,
             );
+        }
+    }
+
+    /// Serve owner-thread work for a process with no interpreter task.
+    ///
+    /// Native lifecycle signals are consumed from the unified inbox in their
+    /// ordinary drain order. System tasks therefore cannot overtake an older
+    /// exit or be acknowledged before their work. Frame introspection uses its
+    /// established frame-less fallback after the signal stream is settled.
+    pub(crate) fn drain_taskless_process_work(&mut self, pid: &ErlPid) {
+        self.drain_native_process_signals(pid);
+        if self.kernel.table.get(pid).is_some() {
+            self.reap_taskless_introspect(pid);
         }
     }
 

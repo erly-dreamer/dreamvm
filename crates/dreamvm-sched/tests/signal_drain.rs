@@ -730,6 +730,131 @@ fn check_process_code_system_task_uses_target_owned_scan_and_tagged_reply() {
     assert!(matches!(reply[2].view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
 }
 
+#[test]
+fn taskless_process_serves_system_tasks_on_its_owner_scheduler() {
+    let mut sched = make_scheduler();
+    // `ProcessTable::spawn` without `Scheduler::spawn` creates the same
+    // lifecycle-only shape as a runtime helper or Rust-side process: a live
+    // process record with no interpreter Task.
+    let requester = sched.process_table_mut().spawn(SpawnOpts::default());
+    let target = sched.process_table_mut().spawn(SpawnOpts::default());
+    assert!(sched.debug_resume_frame(&target).is_none());
+
+    let collections_before = sched.vm_registries().gc_accounting.totals().0;
+    let checked_module = sched
+        .atom_table()
+        .intern("taskless_checked_module")
+        .unwrap();
+    let retained_message = Term::cons(
+        Term::tuple2(Term::int(7), Term::int(8)),
+        Term::cons(Term::int(9), Term::nil()),
+    );
+    {
+        let process = sched.process_table_mut().get_mut(&target).unwrap();
+        process.push_with_token(retained_message.clone(), None);
+        process.push_signal(Signal::SystemTask {
+            request_id: Term::int(101),
+            requester: Pid::new(requester.clone()),
+            kind: SystemTaskKind::GarbageCollect {
+                mode: GcRequest::Major,
+            },
+        });
+        process.push_signal(Signal::SystemTask {
+            request_id: Term::int(102),
+            requester: Pid::new(requester.clone()),
+            kind: SystemTaskKind::CheckProcessCode {
+                module: checked_module,
+            },
+        });
+    }
+    sched
+        .process_table_mut()
+        .pending_wakeups
+        .push(target.clone());
+
+    let _ = sched.run_one();
+
+    assert_eq!(
+        sched.vm_registries().gc_accounting.totals().0,
+        collections_before + 1,
+        "GC accounting must change before the success result is observable"
+    );
+    assert_eq!(
+        sched.process_table().get(&target).unwrap().inbox.peek_all(),
+        vec![retained_message],
+        "task-less GC must retain and rewrite process-owned inbox roots"
+    );
+    let messages = sched
+        .process_table()
+        .get(&requester)
+        .unwrap()
+        .inbox
+        .peek_all();
+    assert_eq!(messages.len(), 2);
+    assert_system_task_reply(&messages[0], "garbage_collect", 101, "true");
+    assert_system_task_reply(&messages[1], "check_process_code", 102, "false");
+}
+
+#[test]
+fn taskless_exit_ahead_of_system_gc_fails_without_collecting() {
+    let mut sched = make_scheduler();
+    let requester = sched.process_table_mut().spawn(SpawnOpts::default());
+    let target = sched.process_table_mut().spawn(SpawnOpts::default());
+    let collections_before = sched.vm_registries().gc_accounting.totals().0;
+    let shutdown = ExitReason::Abnormal(Term::atom(
+        erly_symbols::Atom::from_utf8(b"shutdown").expect("static atom"),
+    ));
+    {
+        let process = sched.process_table_mut().get_mut(&target).unwrap();
+        process.push_signal(Signal::Exit {
+            from: Pid::new(requester.clone()),
+            reason: shutdown,
+            link_exit: false,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+        process.push_signal(Signal::SystemTask {
+            request_id: Term::int(103),
+            requester: Pid::new(requester.clone()),
+            kind: SystemTaskKind::GarbageCollect {
+                mode: GcRequest::Major,
+            },
+        });
+    }
+    sched
+        .process_table_mut()
+        .pending_wakeups
+        .push(target.clone());
+
+    let _ = sched.run_one();
+
+    assert!(!sched.process_table().contains(&target));
+    assert_eq!(
+        sched.vm_registries().gc_accounting.totals().0,
+        collections_before,
+        "an older fatal exit must prevent the later GC task from running"
+    );
+    let messages = sched
+        .process_table()
+        .get(&requester)
+        .unwrap()
+        .inbox
+        .peek_all();
+    assert_eq!(messages.len(), 1);
+    assert_system_task_reply(&messages[0], "garbage_collect", 103, "false");
+}
+
+fn assert_system_task_reply(message: &Term, tag: &str, id: i64, result: &str) {
+    let ReprView::Tuple(reply) = message.view() else {
+        panic!("system-task reply must be a tuple: {message:?}");
+    };
+    assert_eq!(reply.len(), 3);
+    assert!(matches!(reply[0].view(), ReprView::Atom(a) if a.atom().as_str() == tag));
+    assert_eq!(reply[1], Term::int(id));
+    assert!(matches!(reply[2].view(), ReprView::Atom(a) if a.atom().as_str() == result));
+}
+
 // ---------------------------------------------------------------------------
 // A completed system task drops its reply when the requester has died.
 //

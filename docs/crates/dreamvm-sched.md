@@ -347,6 +347,14 @@ The current arena is installed only while code or GC may use it and is cleared
 again after collection; leaving a thread-local arena pointer installed after a
 process exits creates a dangling pointer.
 
+A lifecycle-only process has no interpreter root set. Its owner scheduler
+serves system GC from the ordinary native signal drain, rooting its inbox,
+parked process continuations, process-owned options, and pending distribution
+terms. VM accounting is updated before the result is delivered. Processing the
+same unified signal stream means an older fatal exit wins and the unfinished
+task replies `false`; a task-less code check returns `false` because there are
+no BEAM frames to inspect.
+
 The scheduler enforces these optional resilience bounds:
 
 - `max_heap_size` follows the process heap policy and exits the process when the

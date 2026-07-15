@@ -20,6 +20,8 @@ use dreamvm_node_substrate::{
     EvalHandle, EvalPending, HostMonitorTarget, HostOp, ProcessEffectError, ProcessEffectOutcome,
     ReplyScope, SendDest, SubstrateQuery,
 };
+#[cfg(feature = "beam")]
+use dreamvm_process::signal_queue::SystemTaskKind;
 use dreamvm_process::signal_queue::{Signal, down_message_with_object};
 use dreamvm_process::{
     ExitReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef, ProcessStatus, ProcessTable,
@@ -108,6 +110,13 @@ pub struct ProcessKernel {
     eval_pending: EvalPending,
     external_ingress_notify: Arc<tokio::sync::Notify>,
     reply_scope: ReplyScope,
+    /// VM-wide collection totals used by BEAM-visible system GC requests.
+    ///
+    /// Native-only kernels cannot receive `erts_internal` system tasks. In a
+    /// BEAM scheduler this handle is replaced with the environment's shared
+    /// accounting object before the kernel is driven.
+    #[cfg(feature = "beam")]
+    gc_accounting: Arc<dreamvm_gc::GcAccounting>,
 }
 
 #[cfg(feature = "beam")]
@@ -206,7 +215,15 @@ impl ProcessKernel {
             eval_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             external_ingress_notify: Arc::new(tokio::sync::Notify::new()),
             reply_scope,
+            #[cfg(feature = "beam")]
+            gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
         }
+    }
+
+    /// Install the collection accounting shared by every scheduler in this VM.
+    #[cfg(feature = "beam")]
+    pub(crate) fn set_gc_accounting(&mut self, accounting: Arc<dreamvm_gc::GcAccounting>) {
+        self.gc_accounting = accounting;
     }
 
     /// Borrow the canonical process table.
@@ -1128,7 +1145,10 @@ impl ProcessKernel {
         progressed
     }
 
-    /// Fold queued lifecycle signals into one native process mailbox.
+    /// Fold queued signals into one native process in unified-inbox order.
+    ///
+    /// Besides lifecycle bookkeeping, a BEAM-capable kernel executes system
+    /// tasks here for processes that have no interpreter loop of their own.
     pub(crate) fn drain_native_process_signals(&mut self, pid: &ErlPid) -> bool {
         let mut progressed = false;
         loop {
@@ -1230,10 +1250,103 @@ impl ProcessKernel {
                         process.rare_mut().links.insert(from.inner().clone());
                     }
                 }
+                #[cfg(feature = "beam")]
+                Signal::SystemTask {
+                    request_id,
+                    requester,
+                    kind,
+                } => self.serve_taskless_system_task(pid, requester, request_id, kind),
                 _ => {}
             }
         }
         progressed
+    }
+
+    /// Execute a system task for a process that has lifecycle state but no
+    /// interpreter `Task`.
+    ///
+    /// This is called from the ordinary native signal drain after all older
+    /// signals have been applied. Continuing that same drain afterwards keeps
+    /// later signals behind the completed operation. It is the task-less
+    /// counterpart of OTP's `execute_sys_tasks`: result delivery is causally
+    /// after the requested work.
+    #[cfg(feature = "beam")]
+    fn serve_taskless_system_task(
+        &mut self,
+        pid: &ErlPid,
+        requester: DreamPid,
+        request_id: Term,
+        kind: SystemTaskKind,
+    ) {
+        let (tag, result) = match kind {
+            SystemTaskKind::GarbageCollect { mode } => {
+                let Some(stats) = self.collect_taskless_process(pid, mode) else {
+                    return;
+                };
+                self.gc_accounting.record(&stats);
+                ("garbage_collect", true)
+            }
+            SystemTaskKind::CheckProcessCode { .. } => {
+                // No interpreter task means no instruction pointer, stack, or
+                // native frame can refer to an old module generation.
+                ("check_process_code", false)
+            }
+        };
+        let reply = Term::tuple(vec![
+            Term::atom(erly_symbols::Atom::from_utf8(tag.as_bytes()).expect("static atom")),
+            request_id,
+            Term::atom(
+                erly_symbols::Atom::from_utf8(if result { b"true" } else { b"false" })
+                    .expect("static atom"),
+            ),
+        ]);
+        let _ = self
+            .table
+            .deliver_send(pid, &Term::pid(requester), &reply, true);
+    }
+
+    /// Collect the state owned by a process with no interpreter frame.
+    #[cfg(feature = "beam")]
+    fn collect_taskless_process(
+        &mut self,
+        pid: &ErlPid,
+        mode: dreamvm_process::GcRequest,
+    ) -> Option<dreamvm_gc::GcStats> {
+        let (process, pending_dist_roots) = self.table.get_mut_with_pending_dist_roots(pid);
+        let process = process?;
+        let process_heap = &mut process.heap;
+        let mut roots = dreamvm_gc::Rootset::with_capacity(
+            process.inbox.message_len() + pending_dist_roots.len() + 4,
+        );
+        roots.extend(process.inbox.roots_mut());
+        for pending in process.pending_apply_fun.iter_mut() {
+            roots.extend(pending.term_roots_mut());
+        }
+        if let Some(rare) = process.rare.as_deref_mut() {
+            for (key, value) in rare.pending_pdict_writes.iter_mut() {
+                roots.push(key);
+                roots.push(value);
+            }
+            roots.extend(rare.io_opts.values_mut());
+        }
+        roots.extend(pending_dist_roots);
+
+        // The safe collector stores snapshots in the process heap; the arena
+        // collector already owns the cells and rewrites these root slots.
+        #[cfg(not(feature = "unsafe-arena"))]
+        for root in roots.iter() {
+            process_heap.alloc(root.clone());
+        }
+
+        let hook = dreamvm_gc::ForceCloseResourceDropHook;
+        Some(match mode {
+            dreamvm_process::GcRequest::Minor => {
+                process_heap.gc_minor_roots(&mut roots, Some(&hook))
+            }
+            dreamvm_process::GcRequest::Major => {
+                process_heap.gc_major_roots(&mut roots, Some(&hook))
+            }
+        })
     }
 
     /// Drive installed Rust hosts and report each host's work to `observe`.

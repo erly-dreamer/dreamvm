@@ -942,7 +942,8 @@ impl Scheduler {
         let environment = Arc::clone(&env.vm_registries.environment);
         let port_id_generator =
             dreamvm_port::PortIdGenerator::new(table.local_node().clone());
-        let kernel = ProcessKernel::from_table(Arc::clone(&atom_table), table);
+        let mut kernel = ProcessKernel::from_table(Arc::clone(&atom_table), table);
+        kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
 
         let mut sched = Self {
             pool: Pool::new(),
@@ -1062,11 +1063,12 @@ impl Scheduler {
         // A task-less local pid for runtime-owned operations. Spawn from the
         // shared generator so it is unique across the scheduler set.
         let runtime_helper_pid = table.spawn(SpawnOpts::default());
-        let kernel = ProcessKernel::from_table_with_scope(
+        let mut kernel = ProcessKernel::from_table_with_scope(
             atom_table,
             table,
             self.kernel.reply_scope(),
         );
+        kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
         let sched = Self {
             pool: Pool::new(),
             kernel,
@@ -3110,6 +3112,14 @@ impl Scheduler {
     /// which transitions the receiving process `Waiting -> Runnable` whenever
     /// a non-message signal is enqueued in the outer queue.
     pub fn wake_for_signal(&mut self, pid: ErlPid) {
+        if self.pool.get_task(&pid).is_none() {
+            self.drain_taskless_process_work(&pid);
+            // A fiber may have converted a lifecycle signal into a mailbox
+            // message and become pollable. Runtime helpers and Rust hosts have
+            // no run-queue entry to publish here.
+            let _ = self.route_fiber_trap_wake(&pid);
+            return;
+        }
         if self
             .kernel.table
             .get(&pid)

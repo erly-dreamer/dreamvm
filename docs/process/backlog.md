@@ -163,17 +163,16 @@ implementation plan.
 
 Current quality-of-life candidates:
 
-- **FIX-NOW: system tasks sent to task-less process records.** A live process
-  table entry without a scheduler `Task` -- currently the
-  `application_controller` placeholder and Rust-side processes -- never enters
-  the interpreter signal drain. A `request_system_task/3` request queued on
-  such a target can therefore remain unanswered. Add an owner-scheduler serve
-  path that preserves the unified inbox's signal ordering. Garbage collection
-  must collect the process-owned roots and update its accounting before a
-  `true` reply; `check_process_code` returns `false` because a task-less target
-  has no BEAM frames. If the target exits first, both operations reply `false`.
-  Cover the behavior with a scheduler regression using a live process-table
-  entry that has no task.
+- **FIX-NOW: `erlang:garbage_collect/1` shadows OTP's synchronous wrapper.**
+  OTP 29 implements this function in `erlang.erl` as
+  `garbage_collect(Pid, [])`, which sends a system task and waits for its
+  result. DREAM instead registers a native `/1` body that arms the target's GC
+  flag and immediately returns `true`. A remote target parked in `receive` is
+  not woken, and a lifecycle-only target has no interpreter boundary that can
+  consume the flag, so the claimed collection may never happen. Prefer the
+  ordinary OTP wrapper over a duplicate intercept; if the intercept must
+  remain, it needs an equivalent trap-and-reply contract. Pin both a parked
+  BEAM target and a task-less target against OTP before removing this entry.
 - **Language-launcher parity.** The namespaced and multi-call help surfaces
   track the pinned OTP and Elixir option inventories without requiring host
   language binaries. Known high-level launcher gaps fail explicitly instead

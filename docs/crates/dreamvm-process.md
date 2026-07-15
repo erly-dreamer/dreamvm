@@ -256,6 +256,9 @@ Without `unsafe-arena`, the crate forbids unsafe Rust.
   in the target's signal stream. Garbage-collection replies are emitted only
   after the scheduler completes and accounts for the collection;
   `check_process_code` reuses the target-owned old-generation frame scanner.
+  Lifecycle-only Rust and runtime-helper processes use the scheduler's native
+  signal drain: their GC roots are collected before `true`, and their lack of
+  BEAM frames makes a code check `false`.
 - `async_dist` and `sensitive` process flags are stored and reported but do not
   yet apply their OTP runtime behavior.
 - `min_heap_size` sets initial capacity and is reported through process flags,
