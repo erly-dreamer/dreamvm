@@ -783,7 +783,7 @@ fn dreamvm_native_get_state_returns_the_rendered_state() {
     .expect("spawn session");
 
     let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone());
-    let process = vm.node().bind_pid(pid);
+    let process = vm.node().assume_pid_scope(pid);
     let state: dreamvm_nif::OwnedTerm = vm
         .node()
         .eval_blocking(
@@ -818,7 +818,7 @@ fn dreamvm_native_get_state_softens_timeout_to_busy() {
     load_get_state_probe(&mut sched);
     let silent = sched.process_table_mut().spawn(SpawnOpts::default());
     let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone());
-    let process = vm.node().bind_pid(silent);
+    let process = vm.node().assume_pid_scope(silent);
 
     let result: Atom = vm
         .node()
@@ -843,7 +843,7 @@ fn dreamvm_native_get_state_returns_undefined_for_a_dead_process() {
         .process_table_mut()
         .exit_process(&dead, dreamvm_process::ExitReason::Normal);
     let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone());
-    let process = vm.node().bind_pid(dead);
+    let process = vm.node().assume_pid_scope(dead);
 
     let result: Atom = vm
         .node()

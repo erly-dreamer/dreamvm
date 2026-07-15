@@ -350,7 +350,7 @@ impl SchedulerRuntime {
             + 'static,
     {
         let ingress_tx = scheduler.host_op_bounded_sender();
-        let node = Node::new(
+        let node = Node::from_runtime_parts(
             scheduler.eval_handle(),
             dreamvm_node_substrate::QueryHandle::new(scheduler.substrate_query_sender()),
             scheduler.spawn_child_sender(),

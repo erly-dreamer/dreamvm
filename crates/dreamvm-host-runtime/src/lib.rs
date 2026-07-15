@@ -139,8 +139,10 @@ pub struct SubstrateWiring {
     /// Optional authoritative process-query lane.
     pub query_tx: Option<std::sync::mpsc::Sender<dreamvm_node_substrate::SubstrateQuery>>,
 }
-// Host any `erly-genserver-core` service as a DREAM process reachable through
-// ordinary gen_call messages.
+// Scheduler-level service assembly. Application code starts services through
+// Node; the free functions remain public only for macro expansion and focused
+// runtime integration tests.
+#[doc(hidden)]
 pub use gen_server_host::{SupervisedGenServer, spawn_gen_server, spawn_hibernating_gen_server};
 pub use hibernate::{Hibernate, HibernateAfter};
 // Native child registration reached by `dreamvm:spawn_native/2,3`.
@@ -167,6 +169,9 @@ pub use dreamvm_sched::ChildSpawnError;
 pub use typed_gen_server::{
     CallCons, CallSet, CastReply, HandleCall, InfoReply, NoMessage, TypedAction, TypedCallReply,
     TypedDeferredReply, TypedGenServer, TypedHibernate, TypedReplyContext,
+};
+#[doc(hidden)]
+pub use typed_gen_server::{
     spawn_hibernating_typed_gen_server, spawn_registered_typed_gen_server, spawn_typed_gen_server,
 };
 // Run an OTP-style supervisor tree over Rust services.

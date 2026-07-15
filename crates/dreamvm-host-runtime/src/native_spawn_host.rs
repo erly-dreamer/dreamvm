@@ -211,7 +211,7 @@ pub fn spawn_native_fiber<F: NativeFiber>(
     // into one anyway (`Node::spawn_process` blocks its caller, and this caller is
     // the scheduler). It exists to satisfy `Node`'s constructor, and nothing on
     // the fiber path takes a permit from it.
-    let node = crate::Node::new(
+    let node = crate::Node::from_runtime_parts(
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),

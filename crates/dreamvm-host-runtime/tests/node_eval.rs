@@ -62,7 +62,7 @@ fn node_with_saturated_ingress(sched: &Scheduler) -> Node {
         }
     }
 
-    Node::new(
+    Node::from_runtime_parts(
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),
@@ -72,7 +72,7 @@ fn node_with_saturated_ingress(sched: &Scheduler) -> Node {
 }
 
 fn node_without_runtime(sched: &Scheduler) -> Node {
-    Node::new(
+    Node::from_runtime_parts(
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),
@@ -209,7 +209,7 @@ fn eval_blocking_preserves_exception_class_reason_and_stacktrace() {
 #[test]
 fn eval_blocking_timeout_reclaims_the_alias_and_runner() {
     let mut sched = scheduler();
-    let node = Node::new(
+    let node = Node::from_runtime_parts(
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),
@@ -263,7 +263,7 @@ fn eval_blocking_timeout_reclaims_the_alias_and_runner() {
 #[test]
 fn compile_blocking_applies_its_deadline_to_the_first_stage() {
     let sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let node = Node::new(
+    let node = Node::from_runtime_parts(
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),

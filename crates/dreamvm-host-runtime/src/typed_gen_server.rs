@@ -5,10 +5,11 @@
 //! service, a Rust [`Node::call`](crate::Node), and an Elixir
 //! `GenServer.call/3`. The callback body does not need to unpack raw ETF terms.
 //!
-//! [`spawn_typed_gen_server`] runs the typed service through the existing raw
-//! [`GenServer`] host. This keeps the usual gen_server wire format, registration,
-//! links, monitors, timeouts, and supervision behavior. Authors who need direct
-//! ETF access can use [`spawn_gen_server`](crate::spawn_gen_server) instead.
+//! [`Node::spawn_typed_gen_server`](crate::Node::spawn_typed_gen_server) runs
+//! the typed service through the existing raw [`GenServer`] host. This keeps
+//! the usual gen_server wire format, registration, links, monitors, timeouts,
+//! and supervision behavior. Authors who need direct ETF access implement
+//! [`GenServer`] and use [`Node::spawn_gen_server`](crate::Node::spawn_gen_server).
 //!
 //! A message that does not decode as the declared protocol is passed to
 //! [`TypedGenServer::handle_foreign`]. Continuing after a foreign call leaves the
@@ -556,11 +557,12 @@ impl<T: TypedHibernate> Hibernate for TypedAdapter<T> {
     }
 }
 
-/// Spawn a typed Rust gen_server registered under `name`.
+/// Scheduler-level assembly seam for a named typed Rust gen_server.
 ///
-/// Initialization is synchronous. On success the service has a real pid and
-/// uses the same registration, links, monitors, timeouts, and supervision path
-/// as the raw gen_server host.
+/// Application code uses
+/// [`Node::spawn_named_typed_gen_server`](crate::Node::spawn_named_typed_gen_server),
+/// which owns scheduler ingress and returns a VM-scoped process handle.
+#[doc(hidden)]
 pub fn spawn_typed_gen_server<T: TypedGenServer>(
     sched: &mut Scheduler,
     name: Atom,
@@ -593,12 +595,11 @@ pub(crate) fn spawn_anonymous_typed_gen_server<T: TypedGenServer>(
     )
 }
 
-/// Spawn a typed service that can compact its Rust state while hibernating.
+/// Scheduler-level assembly seam for a named hibernating typed service.
 ///
-/// `hibernate_after` controls idle hibernation. A callback can request the same
-/// transition immediately with [`TypedCallReply::ReplyHibernate`] or
-/// [`TypedAction::Hibernate`]. [`HibernateAfter::Never`] disables only the idle
-/// deadline; callback-requested hibernation remains active.
+/// Application code uses
+/// [`Node::spawn_named_hibernating_typed_gen_server`](crate::Node::spawn_named_hibernating_typed_gen_server).
+#[doc(hidden)]
 pub fn spawn_hibernating_typed_gen_server<T: TypedHibernate>(
     sched: &mut Scheduler,
     name: Atom,

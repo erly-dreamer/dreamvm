@@ -242,17 +242,17 @@ can run more than one independent local VM, and those VMs can mint equal pid
 values. Passing a handle to a different VM's `Node` therefore returns
 `ForeignProcessHandle` instead of silently routing it to the wrong VM.
 
-When a trusted protocol supplies a canonical local or remote pid, bind it
-explicitly:
+When a trusted protocol supplies a canonical local or remote pid, attach the
+routing scope explicitly:
 
 ```rust
-let process = node.bind_pid(pid);
+let process = node.assume_pid_scope(pid);
 ```
 
-`bind_pid` is an address-space assertion. It does not look up the process or
-prove that it is alive. Use `process.pid()` when the canonical identity is
-needed in a message or log; `ProcessHandle` also implements `Encode` as that
-pid.
+`assume_pid_scope` asserts that this `Node` is the routing scope for the raw
+pid. It does not look up the process or check locality, liveness, or
+reachability. Use `process.pid()` when the canonical identity is needed in a
+message or log; `ProcessHandle` also implements `Encode` as that pid.
 
 Async `Node::send` and `Node::call` resolve `global` and `via` destinations by
 calling the registry's `whereis_name/1`. Blocking sends and calls cannot run

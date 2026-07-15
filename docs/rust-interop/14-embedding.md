@@ -386,8 +386,8 @@ Local pid values can collide between these VMs. Keep the `ProcessHandle`
 returned by a spawn and use it for calls and sends. The handle remembers its
 VM, so another VM's `Node` rejects it before delivery. `handle.pid()` remains
 available when a protocol or diagnostic needs the canonical BEAM pid.
-`node.bind_pid(pid)` asserts that a raw pid belongs to that node; it does not
-look up whether the process is alive.
+`node.assume_pid_scope(pid)` asserts that calls and sends to a raw pid should
+route through that node. It does not check locality, liveness, or reachability.
 
 Independent `Vm` values do not connect merely because they coexist. Give one
 VM a distribution identity with `VmConfig::named_node`, or declare an

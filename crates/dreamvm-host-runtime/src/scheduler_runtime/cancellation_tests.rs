@@ -320,7 +320,7 @@ async fn server_exit_completes_call_with_the_exact_reason() {
     .expect("spawn exiting server");
     let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
     let baseline = vm.quiesce_state().expect("scheduler running");
-    let handle = vm.node().bind_pid(pid);
+    let handle = vm.node().assume_pid_scope(pid);
 
     let result: Result<i64, CallError> = vm
         .node()
@@ -370,7 +370,7 @@ async fn reply_wins_when_the_server_exits_after_sending_it() {
 
     let after_exit: Result<i64, CallError> = vm
         .node()
-        .bind_pid(pid)
+        .assume_pid_scope(pid)
         .call(Hold, Duration::from_secs(5))
         .await;
     let Err(CallError::ServerDown(reason)) = after_exit else {

@@ -79,7 +79,7 @@ async fn cancelling_fiber_initialization_reaps_the_child_before_shutdown() {
             .is_cancelled()
     );
 
-    wait_until_reaped(node.clone(), node.bind_pid(pid)).await;
+    wait_until_reaped(node.clone(), node.assume_pid_scope(pid)).await;
     tokio::time::timeout(Duration::from_secs(5), dropped_rx)
         .await
         .expect("cancelled fiber stack is dropped")
@@ -129,7 +129,7 @@ async fn cancelling_supervisor_initialization_reaps_the_in_flight_child() {
             .is_cancelled()
     );
 
-    wait_until_reaped(node.clone(), node.bind_pid(pid)).await;
+    wait_until_reaped(node.clone(), node.assume_pid_scope(pid)).await;
 
     assert_eq!(vm.stop().await, ShutdownOutcome::Drained);
 }

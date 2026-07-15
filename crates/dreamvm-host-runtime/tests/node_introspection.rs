@@ -21,7 +21,7 @@ fn node_reads_process_and_memory_state_without_raw_terms() {
     let mut scheduler = scheduler();
     let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
     let vm = SchedulerRuntime::spawn(scheduler);
-    let process = vm.node().bind_pid(pid.clone());
+    let process = vm.node().assume_pid_scope(pid.clone());
 
     let summary = process
         .summary()
@@ -42,7 +42,7 @@ fn process_reads_reject_a_handle_from_another_vm() {
     let first = SchedulerRuntime::spawn(first);
 
     let second = SchedulerRuntime::spawn(scheduler());
-    let foreign = first.node().bind_pid(first_pid);
+    let foreign = first.node().assume_pid_scope(first_pid);
 
     assert!(matches!(
         second.node().process_summary(&foreign),

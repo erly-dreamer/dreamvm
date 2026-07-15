@@ -86,8 +86,9 @@ contain `CallError::Destination(NodeDestError::NeedsAsyncResolver)`.
 
 `ProcessHandle` pairs a canonical pid with the `Node` that created it. This
 prevents equal pid values from independent local VMs being routed through the
-wrong process table. `Node::bind_pid` is an explicit assertion of VM ownership,
-not a liveness check.
+wrong process table. `Node::assume_pid_scope` explicitly asserts that a raw pid
+should be routed through this node; it does not check locality, liveness, or
+reachability.
 
 Dynamic atom names use the same ownership boundary. `Node::intern_atom`
 admits a runtime-selected name through that VM's atom table and returns the
@@ -192,7 +193,7 @@ it.
 
 ### Services and supervision
 
-`spawn_gen_server` hosts an `erly_genserver_core::GenServer` with ordinary
+`Node::spawn_gen_server` hosts an `erly_genserver_core::GenServer` with ordinary
 gen_call, cast, info, continuation, timeout, system-message, link, monitor, and
 termination behavior. `TypedGenServer` adds codec-driven request, cast, and
 info protocols without changing that lifecycle. Hibernating services can

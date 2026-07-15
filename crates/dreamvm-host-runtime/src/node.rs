@@ -366,7 +366,7 @@ impl SupervisorHandle {
         child: Child,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
         let pid = self.control.start_child(child).await?;
-        Ok(self.process.node.bind_pid(pid))
+        Ok(self.process.node.assume_pid_scope(pid))
     }
 
     /// Blocking twin of [`Self::start_child`] for ordinary OS threads.
@@ -380,7 +380,7 @@ impl SupervisorHandle {
         child: Child,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
         let pid = self.control.start_child_blocking(child)?;
-        Ok(self.process.node.bind_pid(pid))
+        Ok(self.process.node.assume_pid_scope(pid))
     }
 
     /// Stop a child and wait until its shutdown policy has settled.
@@ -403,7 +403,7 @@ impl SupervisorHandle {
     /// Start a retained, stopped child specification again.
     pub async fn restart_child(&self, id: Atom) -> Result<ProcessHandle, SupervisorOperationError> {
         let pid = self.control.restart_child(id).await?;
-        Ok(self.process.node.bind_pid(pid))
+        Ok(self.process.node.assume_pid_scope(pid))
     }
 
     /// Blocking twin of [`Self::restart_child`] for ordinary OS threads.
@@ -416,7 +416,7 @@ impl SupervisorHandle {
         id: Atom,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
         let pid = self.control.restart_child_blocking(id)?;
-        Ok(self.process.node.bind_pid(pid))
+        Ok(self.process.node.assume_pid_scope(pid))
     }
 
     /// Delete a stopped child specification.
@@ -487,7 +487,7 @@ impl SupervisorHandle {
                 id: child.id,
                 status: match child.status {
                     ChildStatus::Running(pid) => {
-                        SupervisorChildStatus::Running(self.process.node.bind_pid(pid))
+                        SupervisorChildStatus::Running(self.process.node.assume_pid_scope(pid))
                     }
                     ChildStatus::Restarting => SupervisorChildStatus::Restarting,
                     ChildStatus::NotRunning => SupervisorChildStatus::Stopped,
@@ -767,12 +767,13 @@ pub trait ProcessHome: sealed_process_home::Sealed + Sized {
 }
 
 impl Node {
-    /// Wrap a scheduler's [`EvalHandle`] + child-spawn sender as a typed `Node`,
-    /// sharing `thread_pool` (the bounded thread-tier ceiling) across every
-    /// clone. The persistent embedded boot (and any embedder) builds this from
-    /// `Scheduler::eval_handle` + `Scheduler::spawn_child_sender` + a
-    /// [`ThreadTierPool`](crate::ThreadTierPool).
-    pub fn new(
+    /// Assemble a node handle from one scheduler's runtime parts.
+    ///
+    /// This is low-level VM wiring for [`SchedulerRuntime`](crate::SchedulerRuntime)
+    /// and focused integration tests. Application code receives a `Node` from
+    /// [`Vm::node`](crate::Vm::node) instead.
+    #[doc(hidden)]
+    pub fn from_runtime_parts(
         eval: EvalHandle,
         query: QueryHandle,
         spawn_child: StdSender<SpawnChildRequest>,
@@ -830,13 +831,14 @@ impl Node {
         self.query.memory().map_err(IntrospectionError::from)
     }
 
-    /// Explicitly bind a canonical pid to this VM's off-VM address space.
+    /// Assert that this node is the routing scope for a canonical pid.
     ///
-    /// This does not look up the pid or prove that a process is alive. It is an
-    /// explicit assertion by the caller that subsequent local routing should
-    /// use this `Node`. Spawn APIs return an already-bound [`ProcessHandle`], so
-    /// ordinary code does not need this method.
-    pub fn bind_pid(&self, pid: Pid) -> ProcessHandle {
+    /// This does not look up the pid or check whether its process is local,
+    /// alive, or reachable. It is an explicit assertion that calls and sends to
+    /// this raw pid should be routed through this `Node`. Spawn APIs return an
+    /// already-scoped [`ProcessHandle`], so ordinary code does not need this
+    /// method.
+    pub fn assume_pid_scope(&self, pid: Pid) -> ProcessHandle {
         ProcessHandle {
             node: self.clone(),
             pid,
@@ -1979,7 +1981,7 @@ impl Node {
             .map_err(|error| -> ChildSpawnError { Box::new(error) })
         });
         let lease = self.run_spawn_factory(factory).await?;
-        Ok(self.bind_pid(lease.claim()))
+        Ok(self.assume_pid_scope(lease.claim()))
     }
 
     fn spawn_gen_server_with_registration_blocking<G>(
@@ -2007,7 +2009,7 @@ impl Node {
             .map_err(|error| -> ChildSpawnError { Box::new(error) })
         });
         let lease = self.run_spawn_factory_blocking(factory)?;
-        Ok(self.bind_pid(lease.claim()))
+        Ok(self.assume_pid_scope(lease.claim()))
     }
 
     async fn spawn_typed_gen_server_with_registration<T>(
@@ -2035,7 +2037,7 @@ impl Node {
             .map_err(|error| -> ChildSpawnError { Box::new(error) })
         });
         let lease = self.run_spawn_factory(factory).await?;
-        Ok(self.bind_pid(lease.claim()))
+        Ok(self.assume_pid_scope(lease.claim()))
     }
 
     fn spawn_typed_gen_server_with_registration_blocking<T>(
@@ -2063,7 +2065,7 @@ impl Node {
             .map_err(|error| -> ChildSpawnError { Box::new(error) })
         });
         let lease = self.run_spawn_factory_blocking(factory)?;
-        Ok(self.bind_pid(lease.claim()))
+        Ok(self.assume_pid_scope(lease.claim()))
     }
 
     async fn spawn_hibernating_typed_gen_server_with_registration<T>(
@@ -2094,7 +2096,7 @@ impl Node {
             .map_err(|error| -> ChildSpawnError { Box::new(error) })
         });
         let lease = self.run_spawn_factory(factory).await?;
-        Ok(self.bind_pid(lease.claim()))
+        Ok(self.assume_pid_scope(lease.claim()))
     }
 
     fn spawn_hibernating_typed_gen_server_with_registration_blocking<T>(
@@ -2125,7 +2127,7 @@ impl Node {
             .map_err(|error| -> ChildSpawnError { Box::new(error) })
         });
         let lease = self.run_spawn_factory_blocking(factory)?;
-        Ok(self.bind_pid(lease.claim()))
+        Ok(self.assume_pid_scope(lease.claim()))
     }
 
     async fn run_spawn_factory(
@@ -2215,7 +2217,7 @@ impl Node {
             .map_err(|source| SpecError::StartFailed { source })?;
         debug_assert_eq!(&pid, lease.pid());
         Ok(SupervisorHandle {
-            process: self.bind_pid(lease.claim()),
+            process: self.assume_pid_scope(lease.claim()),
             control: control.expect("SupervisorSpec starts install dynamic child control"),
         })
     }
@@ -2227,7 +2229,7 @@ impl Node {
     ) -> Result<SupervisorHandle, SpecError> {
         self.spawn_supervisor_leased_blocking(spec)
             .map(|(lease, control)| SupervisorHandle {
-                process: self.bind_pid(lease.claim()),
+                process: self.assume_pid_scope(lease.claim()),
                 control,
             })
     }
@@ -2291,7 +2293,7 @@ impl Node {
         spec: ProcessSpec<H>,
     ) -> Result<ProcessHandle, SpawnProcessError> {
         let lease = H::spawn_leased(self, spec).await?;
-        Ok(self.bind_pid(lease.claim()))
+        Ok(self.assume_pid_scope(lease.claim()))
     }
 
     /// Blocking twin of [`Self::spawn_process`] for ordinary OS threads.
@@ -2299,7 +2301,7 @@ impl Node {
         &self,
         spec: ProcessSpec<H>,
     ) -> Result<ProcessHandle, SpawnProcessError> {
-        H::spawn_leased_blocking(self, spec).map(|lease| self.bind_pid(lease.claim()))
+        H::spawn_leased_blocking(self, spec).map(|lease| self.assume_pid_scope(lease.claim()))
     }
 
     /// Push a built spawn factory through [`SpawnChildRequest`] and block for

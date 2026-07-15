@@ -127,8 +127,9 @@ they are not security sandboxes or independent crash domains.
 
 Independent VMs can produce equal pid values. Prefer a `ProcessHandle` for
 host-side calls and sends because it keeps the VM association. Use
-`Node::bind_pid` only when a trusted protocol gives you a raw pid known to
-belong to that node; binding does not check whether the process is alive.
+`Node::assume_pid_scope` only when a trusted protocol gives you a raw pid that
+should be routed through that node. The assertion does not check locality,
+liveness, or reachability.
 
 Use `Atom::known("name")` for fixed names written in the program. For a name
 chosen at runtime, call `node.intern_atom(name)` so it is admitted through that

@@ -93,7 +93,7 @@ fn colliding_pids_never_cross_vm_process_handles() {
             .expect("call A"),
         7
     );
-    let explicitly_bound = vm_a.node().bind_pid(process_a.pid().clone());
+    let explicitly_bound = vm_a.node().assume_pid_scope(process_a.pid().clone());
     assert_eq!(
         explicitly_bound
             .call_blocking(Get, CALL_TIMEOUT)

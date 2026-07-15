@@ -339,7 +339,7 @@ fn native_gen_server_emits_receive_events_in_enqueue_order() {
     .expect("spawn native gen_server");
     let vm = SchedulerRuntime::spawn_with_handle(scheduler, runtime.handle().clone());
     let node = vm.node().clone();
-    let target = node.bind_pid(target);
+    let target = node.assume_pid_scope(target);
     let (tracer, trace_rx) = spawn_trace_sink(&node);
     enable_receive_trace(&node, &target, &tracer);
     exercise_traced_target(target, trace_rx);

@@ -531,8 +531,11 @@ mod tests {
             .build()
             .expect("runtime builds");
 
-        rt.block_on(node.send(node.bind_pid(slow_pid), "occupy scheduler".to_owned()))
-            .expect("slow-host send accepted");
+        rt.block_on(node.send(
+            node.assume_pid_scope(slow_pid),
+            "occupy scheduler".to_owned(),
+        ))
+        .expect("slow-host send accepted");
         started_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("slow host entered its saturated work");

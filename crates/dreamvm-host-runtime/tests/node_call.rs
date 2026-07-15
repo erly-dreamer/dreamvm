@@ -112,7 +112,7 @@ fn node_with_saturated_ingress(sched: &Scheduler) -> Node {
         }
     }
 
-    Node::new(
+    Node::from_runtime_parts(
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),
@@ -353,7 +353,7 @@ async fn multi_call_scatters_and_gathers_partial_results() {
 #[tokio::test]
 async fn multi_call_retains_a_closed_ingress_dispatch_error() {
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let node = Node::new(
+    let node = Node::from_runtime_parts(
         sched.eval_handle(),
         dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
         sched.spawn_child_sender(),

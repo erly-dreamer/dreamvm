@@ -1,9 +1,9 @@
 //! Hosted Rust services using the standard `gen_server` protocol.
 //!
-//! Implement [`GenServer`] and call [`spawn_gen_server`] to create a supervised
-//! process with a real pid and registered name. BEAM callers use ordinary
-//! `gen_server:call/2` and `gen_server:cast/2`; DREAM forwards the protocol to
-//! the substrate-neutral callbacks in `erly-genserver-core`.
+//! Application code implements [`GenServer`] and starts it through
+//! [`Node::spawn_gen_server`](crate::Node::spawn_gen_server). BEAM callers use
+//! ordinary `gen_server:call/2` and `gen_server:cast/2`; DREAM forwards the
+//! protocol to the substrate-neutral callbacks in `erly-genserver-core`.
 //!
 //! Initialization runs before the drive task starts. A failed initialization
 //! removes the registered name and process slot. Callback panics become BEAM
@@ -246,13 +246,11 @@ struct GenServerBoot<S> {
     init_continue: Option<EtfTerm>,
 }
 
-/// Spawn a supervised Rust gen_server, register it under `name`, and return its
-/// pid.
+/// Scheduler-level assembly seam for a named Rust gen_server.
 ///
-/// The generic service-home entry point: `G` is any `erly-genserver-core`
-/// [`GenServer`]. The service runs supervised with a real pid and answers
-/// ordinary BEAM `gen_server:call` / `cast` to `name`. It never hibernates --
-/// see [`spawn_hibernating_gen_server`] for the idle-reclaim variant.
+/// Application code uses [`Node::spawn_named_gen_server`](crate::Node::spawn_named_gen_server),
+/// which owns scheduler ingress and returns a VM-scoped process handle.
+#[doc(hidden)]
 pub fn spawn_gen_server<G: GenServer>(
     sched: &mut Scheduler,
     name: Atom,
@@ -324,16 +322,11 @@ where
     Ok(pid)
 }
 
-/// Spawn a supervised Rust gen_server that sheds its working state after
-/// `hibernate_after` of idleness.
+/// Scheduler-level assembly seam for a named hibernating Rust gen_server.
 ///
-/// Calls, casts, and ordinary messages behave as they do for
-/// [`spawn_gen_server`]. After the idle period, the runtime converts `G::State`
-/// into `G::Dormant`; the next message resumes the working state before it is
-/// dispatched.
-///
-/// [`HibernateAfter::Never`] disables hibernation without requiring a separate
-/// spawn path.
+/// Application code normally starts typed hibernating services through
+/// [`Node::spawn_named_hibernating_typed_gen_server`](crate::Node::spawn_named_hibernating_typed_gen_server).
+#[doc(hidden)]
 pub fn spawn_hibernating_gen_server<G: Hibernate>(
     sched: &mut Scheduler,
     name: Atom,

@@ -373,10 +373,11 @@ pub mod process {
     //! through the handle directly, or pass it as a [`NodeDest`] to the `Node`
     //! that created it. Independent local VMs can produce equal canonical
     //! [`Pid`] values, so `Node` does not accept an unbound raw pid as a
-    //! destination. Use [`Node::bind_pid`] when a trusted protocol supplies a
-    //! pid known to belong to that node. [`ProcessHandle::pid`] and the
-    //! handle's [`Encode`](crate::codec::Encode) implementation expose the
-    //! ordinary BEAM identity for protocols and diagnostics.
+    //! destination. Use [`Node::assume_pid_scope`] when a trusted protocol
+    //! supplies a raw pid that should be routed through that node. This does
+    //! not check locality, liveness, or reachability. [`ProcessHandle::pid`]
+    //! and the handle's [`Encode`](crate::codec::Encode) implementation expose
+    //! the ordinary BEAM identity for protocols and diagnostics.
     //!
     //! [`Node::multi_call`] and [`Node::multi_call_blocking`] return one
     //! ordered [`MultiCallOutcome`] per destination. Each outcome keeps the
