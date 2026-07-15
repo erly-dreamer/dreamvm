@@ -280,13 +280,43 @@ pub struct DistLocalMonitorTable {
     monitors: Vec<LocalMonitorEntry>,
 }
 
-#[derive(Debug)]
-struct LocalMonitorEntry {
-    ref_: ErlRef,
-    watcher: ErlPid,
-    /// The exact pid-or-name target used by MONITOR_P and DEMONITOR_P.
-    wire_target: MonitorTarget,
+/// The local completion owner recorded by one distribution connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DistLocalMonitorRecipient {
+    /// An ordinary BEAM process receives the `DOWN` signal.
+    Process(ErlPid),
+    /// An off-VM channel alias receives completion under the monitor ref.
+    ///
+    /// The synthetic pid remains the wire watcher for `MONITOR_P` and
+    /// `DEMONITOR_P`; it is not expected to have a local process-table slot.
+    ChannelAlias {
+        /// Synthetic pid placed in distribution monitor control messages.
+        wire_watcher: ErlPid,
+    },
 }
+
+impl DistLocalMonitorRecipient {
+    /// The pid placed in distribution monitor control messages.
+    pub fn wire_watcher(&self) -> &ErlPid {
+        match self {
+            Self::Process(watcher) => watcher,
+            Self::ChannelAlias { wire_watcher } => wire_watcher,
+        }
+    }
+}
+
+/// One local-origin monitor owned by a particular peer connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistLocalMonitorEntry {
+    /// Monitor reference echoed by `MONITOR_P_EXIT` and `DEMONITOR_P`.
+    pub ref_: ErlRef,
+    /// Local recipient selected when the monitor was established.
+    pub recipient: DistLocalMonitorRecipient,
+    /// The exact pid-or-name target used by MONITOR_P and DEMONITOR_P.
+    pub wire_target: MonitorTarget,
+}
+
+type LocalMonitorEntry = DistLocalMonitorEntry;
 
 impl DistLocalMonitorTable {
     /// Construct an empty table.
@@ -296,9 +326,9 @@ impl DistLocalMonitorTable {
 
     /// Record that local `watcher_pid` monitors remote `target_pid` under `ref_`.
     pub fn insert(&mut self, ref_: ErlRef, watcher_pid: ErlPid, target_pid: ErlPid) {
-        self.monitors.push(LocalMonitorEntry {
+        self.insert_entry(LocalMonitorEntry {
             ref_,
-            watcher: watcher_pid,
+            recipient: DistLocalMonitorRecipient::Process(watcher_pid),
             wire_target: MonitorTarget::Pid(target_pid),
         });
     }
@@ -310,16 +340,70 @@ impl DistLocalMonitorTable {
         watcher_pid: ErlPid,
         watched_name: erly_symbols::Atom,
     ) {
-        self.monitors.push(LocalMonitorEntry {
+        self.insert_entry(LocalMonitorEntry {
             ref_,
-            watcher: watcher_pid,
+            recipient: DistLocalMonitorRecipient::Process(watcher_pid),
             wire_target: MonitorTarget::Name(watched_name),
         });
     }
 
+    /// Record a remote-pid monitor whose local completion is a channel alias.
+    pub fn insert_channel(&mut self, ref_: ErlRef, wire_watcher: ErlPid, target: ErlPid) {
+        self.insert_entry(LocalMonitorEntry {
+            ref_,
+            recipient: DistLocalMonitorRecipient::ChannelAlias { wire_watcher },
+            wire_target: MonitorTarget::Pid(target),
+        });
+    }
+
+    /// Record a remote-name monitor whose local completion is a channel alias.
+    pub fn insert_channel_named(
+        &mut self,
+        ref_: ErlRef,
+        wire_watcher: ErlPid,
+        watched_name: erly_symbols::Atom,
+    ) {
+        self.insert_entry(LocalMonitorEntry {
+            ref_,
+            recipient: DistLocalMonitorRecipient::ChannelAlias { wire_watcher },
+            wire_target: MonitorTarget::Name(watched_name),
+        });
+    }
+
+    fn insert_entry(&mut self, entry: LocalMonitorEntry) {
+        self.monitors.retain(|existing| existing.ref_ != entry.ref_);
+        self.monitors.push(entry);
+    }
+
     /// Remove a monitor by reference (e.g. on local `demonitor/1`).
     pub fn remove(&mut self, ref_: &ErlRef) {
-        self.monitors.retain(|entry| &entry.ref_ != ref_);
+        let _ = self.remove_entry(ref_);
+    }
+
+    /// Retire and return the exact connection-owned monitor under `ref_`.
+    ///
+    /// Inbound `MONITOR_P_EXIT` uses the returned recipient to distinguish a
+    /// process `DOWN` from an off-VM channel completion.
+    pub fn remove_entry(&mut self, ref_: &ErlRef) -> Option<DistLocalMonitorEntry> {
+        let index = self.monitors.iter().position(|entry| &entry.ref_ == ref_)?;
+        Some(self.monitors.remove(index))
+    }
+
+    /// Borrow the exact connection-owned monitor under `ref_`.
+    pub fn entry(&self, ref_: &ErlRef) -> Option<&DistLocalMonitorEntry> {
+        self.monitors.iter().find(|entry| &entry.ref_ == ref_)
+    }
+
+    /// Retire a channel-owned monitor, leaving process monitors untouched.
+    pub fn remove_channel_entry(&mut self, ref_: &ErlRef) -> Option<DistLocalMonitorEntry> {
+        let index = self.monitors.iter().position(|entry| {
+            &entry.ref_ == ref_
+                && matches!(
+                    entry.recipient,
+                    DistLocalMonitorRecipient::ChannelAlias { .. }
+                )
+        })?;
+        Some(self.monitors.remove(index))
     }
 
     /// Whether the table holds a monitor under `ref_`.
@@ -329,21 +413,33 @@ impl DistLocalMonitorTable {
 
     /// The local `DOWN` notifications to deliver when this connection drops.
     ///
-    /// One per monitor a local watcher placed across this connection: each is
-    /// `(local_watcher, monitor_ref, remote_target)`, which the node coordinator
-    /// turns into a `Signal::Down` carrying the original monitor object for the
-    /// local watcher (reason = `noconnection` / `net_tick_timeout`).
+    /// One per process-owned monitor placed across this connection. Channel
+    /// monitors are available through [`Self::entries_on_nodedown`] and must not
+    /// be projected to their synthetic wire pid as process signals.
     pub fn downs_on_nodedown(&self) -> Vec<(ErlPid, ErlRef, MonitorTarget)> {
         self.monitors
             .iter()
-            .map(|entry| {
-                (
-                    entry.watcher.clone(),
+            .filter_map(|entry| {
+                let DistLocalMonitorRecipient::Process(watcher) = &entry.recipient else {
+                    return None;
+                };
+                Some((
+                    watcher.clone(),
                     entry.ref_.clone(),
                     entry.wire_target.clone(),
-                )
+                ))
             })
             .collect()
+    }
+
+    /// Snapshot every connection-owned monitor for node-down fan-out.
+    ///
+    /// Unlike [`Self::downs_on_nodedown`], this retains whether the local
+    /// recipient is a process or a channel alias. The node coordinator uses
+    /// this form when it can route channel refs through the dist-inbox
+    /// recipient registry.
+    pub fn entries_on_nodedown(&self) -> Vec<DistLocalMonitorEntry> {
+        self.monitors.clone()
     }
 
     /// Drain all entries where the watcher is `watcher_pid`.
@@ -361,7 +457,11 @@ impl DistLocalMonitorTable {
     pub fn drain_by_watcher(&mut self, watcher_pid: &ErlPid) -> Vec<(ErlRef, MonitorTarget)> {
         let mut drained = Vec::new();
         self.monitors.retain(|entry| {
-            if &entry.watcher == watcher_pid {
+            let matches_process = matches!(
+                &entry.recipient,
+                DistLocalMonitorRecipient::Process(watcher) if watcher == watcher_pid
+            );
+            if matches_process {
                 drained.push((entry.ref_.clone(), entry.wire_target.clone()));
                 false
             } else {
@@ -590,6 +690,100 @@ mod tests {
             table.downs_on_nodedown(),
             vec![(watcher, ref_, MonitorTarget::Name(name))]
         );
+    }
+
+    #[test]
+    fn channel_monitor_retains_recipient_and_exact_wire_target() {
+        let mut table = DistLocalMonitorTable::new();
+        let watcher = pid("dream@host", 77);
+        let target = pid("otp@host", 9);
+        let pid_ref = mref(10);
+        let name_ref = mref(11);
+        let name: ErlAtom = "worker".parse().unwrap();
+
+        table.insert_channel(pid_ref.clone(), watcher.clone(), target.clone());
+        table.insert_channel_named(name_ref.clone(), watcher.clone(), name.clone());
+
+        assert_eq!(
+            table.entries_on_nodedown(),
+            vec![
+                DistLocalMonitorEntry {
+                    ref_: pid_ref.clone(),
+                    recipient: DistLocalMonitorRecipient::ChannelAlias {
+                        wire_watcher: watcher.clone(),
+                    },
+                    wire_target: MonitorTarget::Pid(target),
+                },
+                DistLocalMonitorEntry {
+                    ref_: name_ref.clone(),
+                    recipient: DistLocalMonitorRecipient::ChannelAlias {
+                        wire_watcher: watcher,
+                    },
+                    wire_target: MonitorTarget::Name(name),
+                },
+            ]
+        );
+        assert!(
+            table.downs_on_nodedown().is_empty(),
+            "compatibility process fan-out must not target synthetic channel pids"
+        );
+
+        let removed = table
+            .remove_entry(&pid_ref)
+            .expect("the pid monitor is retired once");
+        assert!(matches!(
+            removed.recipient,
+            DistLocalMonitorRecipient::ChannelAlias { .. }
+        ));
+        assert_eq!(table.remove_entry(&pid_ref), None);
+        assert!(table.contains(&name_ref));
+    }
+
+    #[test]
+    fn inserting_the_same_ref_replaces_its_connection_identity() {
+        let mut table = DistLocalMonitorTable::new();
+        let ref_ = mref(12);
+        let process = pid("dream@host", 1);
+        let channel = pid("dream@host", 99);
+
+        table.insert(ref_.clone(), process, pid("otp@host", 1));
+        table.insert_channel(ref_.clone(), channel.clone(), pid("otp@host", 2));
+
+        assert_eq!(table.len(), 1);
+        assert_eq!(
+            table.entries_on_nodedown()[0].recipient,
+            DistLocalMonitorRecipient::ChannelAlias {
+                wire_watcher: channel
+            }
+        );
+    }
+
+    #[test]
+    fn channel_only_removal_cannot_retire_a_process_monitor() {
+        let mut table = DistLocalMonitorTable::new();
+        let process_ref = mref(13);
+        let channel_ref = mref(14);
+        table.insert(
+            process_ref.clone(),
+            pid("dream@host", 1),
+            pid("otp@host", 1),
+        );
+        let wire_watcher = pid("dream@host", 99);
+        table.insert_channel(
+            channel_ref.clone(),
+            wire_watcher.clone(),
+            pid("otp@host", 2),
+        );
+
+        assert_eq!(table.remove_channel_entry(&process_ref), None);
+        assert!(table.contains(&process_ref));
+        assert!(table.drain_by_watcher(&wire_watcher).is_empty());
+        assert!(
+            table.contains(&channel_ref),
+            "process-exit cleanup must not consume channel monitors"
+        );
+        assert!(table.remove_channel_entry(&channel_ref).is_some());
+        assert!(!table.contains(&channel_ref));
     }
 
     // -----------------------------------------------------------------------

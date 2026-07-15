@@ -143,6 +143,13 @@ lower layer:
 - `alias_trace` and `fault_inject` provide explicitly gated diagnostics for
   narrow concurrency investigations.
 
+Distribution monitor completions carry a `DistMonitorRecipient` selected by
+the owning connection. `Process(Pid)` follows the ordinary `DOWN` path;
+`ChannelAlias` completes an off-VM operation keyed by the same monitor
+reference. Both direct monitor-exit events and node-down batches retain this
+classification. The inbox never treats a channel's synthetic wire pid as a
+local process.
+
 These modules own queues and state machines, not I/O. Tokio tasks, distribution
 drivers, socket readers, and scheduler wake policy live above this crate.
 

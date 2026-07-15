@@ -93,6 +93,20 @@ type ErlPid = Pid;
 type ErlRef = Ref;
 type ErlPort = Port;
 
+/// The local completion owner of an outbound distribution monitor.
+///
+/// Ordinary BEAM monitors deliver `DOWN` to a process. An off-VM Rust call
+/// instead completes a channel alias keyed by the same monitor reference. The
+/// peer connection records this distinction; the dist inbox carries it beside
+/// the ordinary monitor-exit event without inventing a local process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DistMonitorRecipient {
+    /// Deliver through the ordinary process monitor path.
+    Process(ErlPid),
+    /// Complete the off-VM channel alias keyed by the monitor ref.
+    ChannelAlias,
+}
+
 /// The cause of a remote node going down, at layer-5 resolution.
 ///
 /// Mirrors `dreamvm_distribution::NodeDownCause` (layer 8) without
@@ -304,8 +318,8 @@ pub enum DistEvent {
     ///
     /// `reason` is detached; the scheduler materializes and converts it.
     MonitorPExit {
-        /// The local watcher pid that holds the monitor.
-        to: ErlPid,
+        /// The connection-classified local completion owner.
+        recipient: DistMonitorRecipient,
         /// The monitor reference.
         ref_: ErlRef,
         /// The remote object that was monitored.
@@ -661,9 +675,8 @@ pub enum DistEvent {
     ///
     /// `link_pairs` lists local-remote pid pairs where a link existed,
     /// so the scheduler can synthesize EXIT signals for each pair.
-    /// `local_monitors` lists `(local_pid, ref, remote_pid)` triples
-    /// for monitors whose watcher is local, so the scheduler can
-    /// synthesize DOWN signals.
+    /// `local_monitors` retains the connection-classified recipient for each
+    /// monitor so process and off-VM channel completions follow distinct paths.
     NodeDown {
         /// The node name that went down.
         node: String,
@@ -676,8 +689,8 @@ pub enum DistEvent {
         is_hidden: bool,
         /// `(local_pid, remote_pid)` pairs with a live link.
         link_pairs: Vec<(ErlPid, ErlPid)>,
-        /// `(local_watcher_pid, ref, remote_watched_object)` triples.
-        local_monitors: Vec<(ErlPid, ErlRef, DistMonitorObject)>,
+        /// `(recipient, ref, remote_watched_object)` triples.
+        local_monitors: Vec<(DistMonitorRecipient, ErlRef, DistMonitorObject)>,
     },
 }
 

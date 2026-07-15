@@ -57,7 +57,9 @@ traffic includes:
 
 The scheduler-facing event path is the production path. The direct
 `ProcessTable` path remains useful for focused connection tests and callers
-that intentionally drive one peer without a node coordinator. New behavior
+that intentionally drive one peer without a node coordinator. It applies
+process-owned monitor completions but has no off-VM channel registry; channel
+completions therefore require the scheduler-facing path. New process behavior
 must stay equivalent across both paths or retire the older path explicitly.
 
 `dreamvm-distribution` records the wire-side halves of links and monitors so a
@@ -65,6 +67,14 @@ node coordinator can send the correct reverse signal when a local process
 exits, and can synthesize `noconnection` outcomes when a peer disappears. The
 coordinator owns the trigger because this crate cannot observe process exits on
 its own.
+
+Each local-origin monitor entry records its exact wire target and whether the
+local completion belongs to a BEAM process or an off-VM channel alias. The
+connection classifies `MONITOR_P_EXIT` before routing it and retires the entry
+only after decoding produced an inbox event; decode failure leaves node-down
+fan-out available. Channel rollback is keyed by the monitor reference, rebuilds
+`DEMONITOR_P` from the stored wire identity, and always retires the local entry
+even when the write fails. It cannot remove a process-owned monitor.
 
 ### Local node identity
 
@@ -166,10 +176,12 @@ The crate root exports the pieces normally composed by `dreamvm-node`:
 - `DistClient`, `DistServer`, `PeerConnection`, and `PollOutcome`;
 - `DistTransport`, `DistListenerHandle`, `DistTlsConfig`, and
   `PeerVerifyMode`;
-- `DistLinkTable`, `DistMonitorTable`, and `DistLocalMonitorTable`;
+- `DistLinkTable`, `DistMonitorTable`, `DistLocalMonitorTable`, and the
+  local-monitor entry and recipient types;
 - `DistOutQueue`, `DistOutQueueShared`, and the default busy limit;
 - `LocalNodeIdentity`;
-- `collect_dist_events`, `apply_events_to_table`, and `route_message`; and
+- `collect_dist_events`, its recipient-aware sibling,
+  `apply_events_to_table`, and `route_message`; and
 - `DistError` and `NodeDownCause`.
 
 This is an internal composition crate rather than the Rust application facade.

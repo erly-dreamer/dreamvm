@@ -33,7 +33,9 @@ use dreamvm_process::{
     DistSpawnOutcome, ExitReason, MonitorNodesOpts, MonitorObject, ProcessTable, RegName,
     SeqTraceToken, signal_queue::Signal,
 };
-use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject};
+use dreamvm_resources::{
+    DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject, DistMonitorRecipient,
+};
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 
 #[inline]
@@ -670,6 +672,24 @@ pub fn collect_dist_events(
     local_node: Option<&ErlAtom>,
     local_creation: u32,
 ) -> Result<bool, DistError> {
+    collect_dist_events_for_recipient(msg, atom_table, inbox, local_node, local_creation, None)
+}
+
+/// Collect one wire message while preserving a connection-classified monitor
+/// recipient.
+///
+/// `monitor_recipient` is consulted only for `MONITOR_P_EXIT`. PeerConnection
+/// supplies `ChannelAlias` from its local-monitor table, then retires that
+/// entry only after this function successfully pushes the event. Standalone
+/// router callers leave it `None` and retain ordinary process delivery.
+pub fn collect_dist_events_for_recipient(
+    msg: &DistMessage,
+    atom_table: &Arc<AtomTable>,
+    inbox: &DistInboxSender,
+    local_node: Option<&ErlAtom>,
+    local_creation: u32,
+    monitor_recipient: Option<DistMonitorRecipient>,
+) -> Result<bool, DistError> {
     // `DistEvent` pids/refs use `dreamvm_term` wrappers (ADR 0004); `DistMessage`
     // uses `erly_symbols` types directly. `.into()` converts via the From impls
     // in `dreamvm_term::identity`. `normalize_inbound_pid` checks the creation
@@ -1028,7 +1048,9 @@ pub fn collect_dist_events(
             match decode_inbound_payload(reason, atom_table, local_node, local_creation) {
                 Ok(Some(reason_term)) => {
                     inbox.push(DistEvent::MonitorPExit {
-                        to: normalized_to.into(),
+                        recipient: monitor_recipient
+                            .clone()
+                            .unwrap_or_else(|| DistMonitorRecipient::Process(normalized_to.into())),
                         // The monitor ref is DREAM's own (this-node): stamped to
                         // the live creation on the outbound `MONITOR_P` and echoed
                         // back here by the peer. Strip it to the creation-0
@@ -1071,7 +1093,9 @@ pub fn collect_dist_events(
             match decode_inbound_payload(reason, atom_table, local_node, local_creation) {
                 Ok(Some(reason_term)) => {
                     inbox.push(DistEvent::MonitorPExit {
-                        to: normalized_to.into(),
+                        recipient: monitor_recipient
+                            .clone()
+                            .unwrap_or_else(|| DistMonitorRecipient::Process(normalized_to.into())),
                         // The monitor ref is DREAM's own (this-node): stamped to
                         // the live creation on the outbound `MONITOR_P` and echoed
                         // back here by the peer. Strip it to the creation-0
@@ -1728,11 +1752,17 @@ pub fn apply_events_to_table(
             }
 
             DistEvent::MonitorPExit {
-                to,
+                recipient,
                 ref_,
                 from,
                 reason,
             } => {
+                let DistMonitorRecipient::Process(to) = recipient else {
+                    // Off-VM completions are consumed by the scheduler-facing
+                    // persistent-inbox path. This compatibility apply helper
+                    // has only a ProcessTable and therefore no channel owner.
+                    continue;
+                };
                 // Already stripped at collect time; unwrap wrapper only.
                 let key = to.clone().into_inner();
                 if let Some(proc) = table.get_mut(&key) {
@@ -2470,7 +2500,7 @@ fn deliver_nodedown(
     cause: DistInboxNodeDownCause,
     is_hidden: bool,
     link_pairs: Vec<(DreamPid, DreamPid)>,
-    local_monitors: Vec<(DreamPid, DreamRef, DistMonitorObject)>,
+    local_monitors: Vec<(DistMonitorRecipient, DreamRef, DistMonitorObject)>,
     table: &mut ProcessTable,
     atom_table: &Arc<AtomTable>,
 ) {
@@ -2500,7 +2530,12 @@ fn deliver_nodedown(
     }
 
     // 2. Local-origin monitors -> Signal::Down { reason: noconnection }
-    for (watcher, ref_, remote_target) in local_monitors {
+    for (recipient, ref_, remote_target) in local_monitors {
+        let DistMonitorRecipient::Process(watcher) = recipient else {
+            // The direct ProcessTable helper has no off-VM channel registry.
+            // The scheduler-facing inbox path handles these completions.
+            continue;
+        };
         let key = watcher.into_inner();
         let object = match remote_target {
             DistMonitorObject::Pid(pid) => MonitorObject::Pid(pid),
@@ -5920,12 +5955,16 @@ mod tests {
         assert_eq!(events.len(), 1);
         match &events[0] {
             DistEvent::MonitorPExit {
-                to,
+                recipient,
                 ref_: r,
                 from,
                 reason,
             } => {
-                assert_eq!(to.inner(), &local_watcher, "watcher pid preserved");
+                assert_eq!(
+                    recipient,
+                    &DistMonitorRecipient::Process(DreamPid::new(local_watcher.clone())),
+                    "standalone collection keeps ordinary process delivery"
+                );
                 assert_eq!(r.inner(), &ref_, "monitor ref preserved");
                 assert_eq!(
                     from,
@@ -5975,6 +6014,55 @@ mod tests {
                 panic!("expected one monitor-exit event");
             };
             assert_eq!(from, &DistMonitorObject::Name("worker".to_owned()));
+        }
+    }
+
+    #[test]
+    fn collect_monitor_p_exit_preserves_channel_recipient_for_both_variants() {
+        use dreamvm_resources::{DistEvent, DistInbox, DistMonitorRecipient};
+
+        let at = atom_table();
+        let watcher = make_erl_pid("dream@host");
+        let target = make_erl_pid("remote@host");
+        let ref_ = make_erl_ref(80);
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
+        let messages = [
+            DistMessage::MonitorPExit {
+                from: MonitorTarget::Pid(target.clone()),
+                to: watcher.clone(),
+                ref_: ref_.clone(),
+                reason: reason.clone(),
+            },
+            DistMessage::PayloadMonitorPExit {
+                from: MonitorTarget::Pid(target),
+                to: watcher,
+                ref_,
+                reason,
+            },
+        ];
+
+        for message in messages {
+            let (tx, rx) = DistInbox::new();
+            assert!(
+                collect_dist_events_for_recipient(
+                    &message,
+                    &at,
+                    &tx,
+                    None,
+                    0,
+                    Some(DistMonitorRecipient::ChannelAlias),
+                )
+                .unwrap()
+            );
+            drop(tx);
+            let events = rx.drain();
+            assert!(matches!(
+                events.as_slice(),
+                [DistEvent::MonitorPExit {
+                    recipient: DistMonitorRecipient::ChannelAlias,
+                    ..
+                }]
+            ));
         }
     }
 
