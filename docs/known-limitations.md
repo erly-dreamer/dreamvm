@@ -130,10 +130,10 @@ assembled native component; see
 [Rust interop acceptance](rust-interop/09-acceptance.md).
 
 `just preflight` fails before the suite when the pinned toolchains,
-`cargo-nextest`, or Unix PTY support are unavailable. A few network acceptance
-tests can still print `SKIP` when the host cannot provide loopback or EPMD
-behavior; inspect the output rather than treating a skipped scenario as release
-evidence.
+`cargo-nextest`, or Unix PTY support are unavailable. Direct Cargo runs of a
+few network acceptance tests can still print `SKIP` when the host cannot
+provide loopback or EPMD behavior. The strict `just acceptance` recipes reject
+that output, so a skipped scenario cannot become release evidence.
 
 ## Performance
 
