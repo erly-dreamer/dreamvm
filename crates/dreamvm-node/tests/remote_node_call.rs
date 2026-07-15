@@ -1,0 +1,332 @@
+//! Public `Node::call` behavior across a live two-VM distribution link.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use dreamvm_host_runtime::{CallError, Node, ShutdownOutcome, VmConfig};
+use dreamvm_messaging::Request;
+use dreamvm_nif::{Decode, Encode};
+use dreamvm_node::{LocalCluster, LocalClusterConfig};
+use erly_etf::Term as EtfTerm;
+use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
+use erly_node_substrate::GenCallEnvelope;
+use erly_symbols::{Atom, Pid};
+
+const ALPHA: &str = "call_alpha@127.0.0.1";
+const BETA: &str = "call_beta@127.0.0.1";
+const COOKIE: &str = "remote_node_call_cookie";
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
+static HELD_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+struct FixtureLibrary {
+    root: PathBuf,
+}
+
+impl FixtureLibrary {
+    fn remote_call_probe() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "dreamvm-remote-call-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let ebin = root.join("remote_call_probe_helper-1.0.0").join("ebin");
+        std::fs::create_dir_all(&ebin).expect("create fixture library");
+        std::fs::write(
+            ebin.join("remote_call_probe_helper.beam"),
+            dreamvm_test_fixtures::fixture_bytes("remote_call_probe_helper"),
+        )
+        .expect("write committed remote-call probe");
+        Self { root }
+    }
+
+    fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for FixtureLibrary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn atom(value: &str) -> Atom {
+    Atom::from_utf8(value.as_bytes()).expect("test atom is valid")
+}
+
+fn wire_pid(node: &str, internal: &Pid) -> Pid {
+    Pid::new(atom(node), internal.id(), internal.serial(), 0)
+}
+
+#[derive(Clone, Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(i64)]
+struct ProbeRequest {
+    action: Atom,
+}
+
+struct ProbeServer;
+
+impl GenServer for ProbeServer {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        let action = match &envelope.request {
+            EtfTerm::Tuple(fields)
+                if fields.len() == 2
+                    && matches!(&fields[0], EtfTerm::Atom(tag) if tag.as_str() == "probe_request") =>
+            {
+                match &fields[1] {
+                    EtfTerm::Atom(action) => action.as_str(),
+                    _ => "bad_request",
+                }
+            }
+            _ => "bad_request",
+        };
+        match action {
+            "reply" => CallReply::Reply {
+                reply_term: EtfTerm::Integer(42),
+                state,
+            },
+            "hold" => {
+                HELD_CALLS.fetch_add(1, Ordering::SeqCst);
+                CallReply::Defer { envelope, state }
+            }
+            "stop" => CallReply::StopNoReply {
+                reason: EtfTerm::Tuple(vec![
+                    EtfTerm::Atom(atom("shutdown")),
+                    EtfTerm::Atom(atom("maintenance")),
+                ]),
+                state,
+            },
+            _ => CallReply::Reply {
+                reply_term: EtfTerm::Integer(-1),
+                state,
+            },
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+async fn wait_for_held_calls(expected: usize) {
+    let deadline = Instant::now() + OPERATION_TIMEOUT;
+    loop {
+        if HELD_CALLS.load(Ordering::SeqCst) >= expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "remote server did not receive held call {expected}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_monitor_state(node: &Node, pid: &Pid, expected: bool) {
+    let deadline = Instant::now() + OPERATION_TIMEOUT;
+    loop {
+        let (tag, monitors): (Atom, Vec<Pid>) = node
+            .eval(
+                "remote_call_probe_helper",
+                "monitored_by",
+                std::slice::from_ref(pid),
+                OPERATION_TIMEOUT,
+            )
+            .await
+            .expect("inspect the remote process's monitors");
+        assert_eq!(tag.as_str(), "monitored_by");
+        if monitors.is_empty() != expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected monitored_by presence to become {expected}, got {monitors:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn reason_atom(error: &CallError) -> Option<Atom> {
+    let CallError::ServerDown(reason) = error else {
+        return None;
+    };
+    reason.decode().ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path() {
+    HELD_CALLS.store(0, Ordering::SeqCst);
+    let fixture = FixtureLibrary::remote_call_probe();
+    let cluster = LocalCluster::start(
+        LocalClusterConfig::new(COOKIE)
+            .tokio_handle(tokio::runtime::Handle::current())
+            .node(ALPHA, VmConfig::new().library_dir(fixture.root()))
+            .node(BETA, VmConfig::new().library_dir(fixture.root())),
+    )
+    .await
+    .expect("start a connected two-VM cluster");
+    let alpha = cluster.node(ALPHA).expect("alpha").clone();
+    let beta = cluster.node(BETA).expect("beta").clone();
+    let beta_atom = atom(BETA);
+
+    let named = beta
+        .spawn_named_gen_server_blocking::<ProbeServer>(atom("remote_probe"), EtfTerm::Nil)
+        .expect("spawn remote named server");
+    let local_reply: i64 = beta
+        .call(
+            atom("remote_probe"),
+            ProbeRequest {
+                action: atom("reply"),
+            },
+            OPERATION_TIMEOUT,
+        )
+        .await
+        .expect("the peer sees its local registration");
+    assert_eq!(local_reply, 42);
+    let reply: i64 = alpha
+        .call(
+            (atom("remote_probe"), beta_atom.clone()),
+            ProbeRequest {
+                action: atom("reply"),
+            },
+            OPERATION_TIMEOUT,
+        )
+        .await
+        .expect("remote registered call replies");
+    assert_eq!(reply, 42);
+    wait_for_monitor_state(&beta, named.pid(), false).await;
+
+    let started = Instant::now();
+    let missing: Result<i64, CallError> = alpha
+        .call(
+            (atom("missing_probe"), beta_atom.clone()),
+            ProbeRequest {
+                action: atom("reply"),
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+    assert!(
+        matches!(&missing, Err(error) if reason_atom(error).is_some_and(|reason| reason.as_str() == "noproc")),
+        "a missing remote name reports noproc, got {missing:?}"
+    );
+    assert!(started.elapsed() < OPERATION_TIMEOUT);
+
+    let started = Instant::now();
+    let missing_peer: Result<i64, CallError> = alpha
+        .call(
+            (atom("remote_probe"), atom("missing_peer@127.0.0.1")),
+            ProbeRequest {
+                action: atom("reply"),
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+    assert!(
+        matches!(&missing_peer, Err(error) if reason_atom(error).is_some_and(|reason| reason.as_str() == "noconnection")),
+        "an unavailable peer reports noconnection, got {missing_peer:?}"
+    );
+    assert!(started.elapsed() < OPERATION_TIMEOUT);
+
+    let crashing = beta
+        .spawn_gen_server_blocking::<ProbeServer>(EtfTerm::Nil)
+        .expect("spawn remote crashing server");
+    let crashing = alpha.assume_pid_scope(wire_pid(BETA, crashing.pid()));
+    let crashed: Result<i64, CallError> = crashing
+        .call(
+            ProbeRequest {
+                action: atom("stop"),
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+    let Err(CallError::ServerDown(reason)) = crashed else {
+        panic!("remote exit must complete the call, got {crashed:?}");
+    };
+    let decoded: (Atom, Atom) = reason.decode().expect("structured remote exit reason");
+    assert_eq!(
+        (decoded.0.as_str(), decoded.1.as_str()),
+        ("shutdown", "maintenance")
+    );
+
+    let cancelled = beta
+        .spawn_gen_server_blocking::<ProbeServer>(EtfTerm::Nil)
+        .expect("spawn remote held-call server");
+    let cancelled_pid = cancelled.pid().clone();
+    let cancelled_remote = alpha.assume_pid_scope(wire_pid(BETA, &cancelled_pid));
+    let task = tokio::spawn(async move {
+        cancelled_remote
+            .call(
+                ProbeRequest {
+                    action: atom("hold"),
+                },
+                Duration::from_secs(10),
+            )
+            .await
+    });
+    wait_for_held_calls(1).await;
+    wait_for_monitor_state(&beta, &cancelled_pid, true).await;
+    task.abort();
+    assert!(task.await.expect_err("aborted call task").is_cancelled());
+    wait_for_monitor_state(&beta, &cancelled_pid, false).await;
+
+    let disconnected = beta
+        .spawn_gen_server_blocking::<ProbeServer>(EtfTerm::Nil)
+        .expect("spawn peer-loss server");
+    let disconnected_pid = disconnected.pid().clone();
+    let disconnected_remote = alpha.assume_pid_scope(wire_pid(BETA, &disconnected_pid));
+    let started = Instant::now();
+    let call = tokio::task::spawn_blocking(move || {
+        disconnected_remote.call_blocking(
+            ProbeRequest {
+                action: atom("hold"),
+            },
+            Duration::from_secs(10),
+        )
+    });
+    wait_for_held_calls(2).await;
+    wait_for_monitor_state(&beta, &disconnected_pid, true).await;
+    let disconnected_ok: bool = beta
+        .eval(
+            "remote_call_probe_helper",
+            "disconnect",
+            &[atom(ALPHA)],
+            OPERATION_TIMEOUT,
+        )
+        .await
+        .expect("disconnect the call's physical peer");
+    assert!(disconnected_ok);
+    let result = tokio::time::timeout(OPERATION_TIMEOUT, call)
+        .await
+        .expect("peer loss completes before the call deadline")
+        .expect("blocking caller does not panic");
+    assert!(
+        matches!(&result, Err(error) if reason_atom(error).is_some_and(|reason| reason.as_str() == "noconnection")),
+        "peer loss reports noconnection, got {result:?}"
+    );
+    assert!(started.elapsed() < OPERATION_TIMEOUT);
+    wait_for_monitor_state(&beta, &disconnected_pid, false).await;
+
+    drop(named);
+    drop(cancelled);
+    drop(disconnected);
+    let outcomes = cluster.stop().await;
+    assert!(
+        outcomes
+            .iter()
+            .all(|(_, outcome)| *outcome == ShutdownOutcome::Drained)
+    );
+}

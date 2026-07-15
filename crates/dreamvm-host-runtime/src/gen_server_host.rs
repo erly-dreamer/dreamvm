@@ -152,6 +152,22 @@ where
     let trap_exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(G::trap_exit))
         .map_err(|payload| R::from_etf(startup_panic_reason(payload)))?;
 
+    // A Rust-supplied registration name is already a canonical atom, but it
+    // still has to be admitted by this VM. Distribution performs read-only
+    // name lookup before decoding a registered-name payload, both to preserve
+    // the atom cap and to avoid interning arbitrary peer input. Registering an
+    // unadmitted name would therefore make a locally callable Rust service
+    // invisible to remote `{Name, Node}` sends and monitors.
+    let name_idx = match registration.as_ref() {
+        Some(name) => match sched.process_table().atom_table().intern(name.as_str()) {
+            Ok(name) => Some(name),
+            Err(_) => {
+                return Err(R::from_etf(EtfTerm::Atom(Atom::known("system_limit"))));
+            }
+        },
+        None => None,
+    };
+
     let (supervised, inbound) = SupervisedGenServer::new();
     let (supervisor_pid, host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
@@ -163,9 +179,6 @@ where
         proc.flags.trap_exit = trap_exit;
     }
 
-    let name_idx = registration
-        .as_ref()
-        .map(|name| dreamvm_term::AtomIndex::pack(name.clone(), 0, 0));
     if let Some(name_idx) = &name_idx {
         // Register before init so no peer can race a call to the name. A
         // collision fails the start without running init, matching OTP.

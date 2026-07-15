@@ -221,14 +221,6 @@ Current quality-of-life candidates:
   the aggregates once and account that one walk. For each remaining family,
   distinguish a baseline-only OTP operation from one that reports work or
   yields; do not substitute the cost of a registered fallback stub.
-- **Remote off-VM call monitoring.** Local `Node::call` destinations now install
-  the monitor before delivery, retain exact exit reasons, and remove the
-  monitor and alias on every terminal path. Remote pids and `{Name, Node}` still
-  need a distribution-connection-owned channel monitor so missing peers,
-  disconnects, and remote exits report `noconnection` or the remote reason
-  instead of consuming the deadline. The connection must own reply/cancel
-  demonitoring, inbound `MONITOR_P_EXIT`, reconnect fencing, and node-down
-  fan-out; a synthetic local pid or VM-local alias entry is not sufficient.
 - **Native effect/read ordering fence.** `HostOp` effects and
   `SubstrateQuery` reads deliberately use separate scheduler lanes. The
   existing `QuiescenceFence` only proves that its receiving scheduler consumed

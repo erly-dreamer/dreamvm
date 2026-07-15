@@ -147,6 +147,10 @@ static NATIVE_GET_STATE_PROBE_BEAM: &[u8] =
 // dreamvm:spawn_native/2,3 BIFs and observes exact failures and name cleanup.
 static NATIVE_SPAWN_CONTRACT_BEAM: &[u8] = include_bytes!("../fixtures/native_spawn_contract.beam");
 static NODE_EVAL_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/node_eval_probe.beam");
+// Live two-node host-call probe. The bytecode supplies process-context BIF
+// calls that cannot be invoked directly through the off-VM eval facade.
+static REMOTE_CALL_PROBE_HELPER_BEAM: &[u8] =
+    include_bytes!("../fixtures/remote_call_probe_helper.beam");
 static NAMED_BOOT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/named_boot_probe.beam");
 static NODE_IMPORT_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/node_import_probe.beam");
 static GLOBAL_BEAM: &[u8] = include_bytes!("../fixtures/global.beam");
@@ -1781,6 +1785,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "native_get_state_probe" => NATIVE_GET_STATE_PROBE_BEAM,
         "native_spawn_contract" => NATIVE_SPAWN_CONTRACT_BEAM,
         "node_eval_probe" => NODE_EVAL_PROBE_BEAM,
+        "remote_call_probe_helper" => REMOTE_CALL_PROBE_HELPER_BEAM,
         "named_boot_probe" => NAMED_BOOT_PROBE_BEAM,
         "node_import_probe" => NODE_IMPORT_PROBE_BEAM,
         "global" => GLOBAL_BEAM,
@@ -2494,6 +2499,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "nif_convert_fixture",
         "nif_resource_fixture",
         "node_eval_probe",
+        "remote_call_probe_helper",
         "node_import_probe",
         "on_load_fail",
         "on_load_ok",

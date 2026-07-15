@@ -17,9 +17,9 @@
 //!   a small Erlang source module with the compiler running inside this VM,
 //!   then install it. Both forms have one timeout for the complete pipeline.
 //! - [`Node::call`] and [`Node::call_blocking`] make a `gen_call` to an existing
-//!   process using the OTP 24+ alias-form envelope. Local calls monitor the
-//!   server first and return [`CallError::ServerDown`] with its BEAM exit reason
-//!   if it dies before replying.
+//!   process using the OTP 24+ alias-form envelope. Local and remote calls
+//!   monitor the exact server first and return [`CallError::ServerDown`] with
+//!   its BEAM exit reason if it dies before replying.
 //! - [`Node::multi_call`] and [`Node::multi_call_blocking`] apply one deadline
 //!   to a fan-out and return an ordered [`MultiCallOutcome`] for every
 //!   destination, including the full [`CallError`] for failures.
@@ -703,8 +703,8 @@ impl NodeDest {
 /// Multi-call returns one outcome per input destination, in the same order.
 /// Keeping the [`CallError`] beside its destination lets callers distinguish
 /// timeout, resolution, dispatch, shutdown, reply-shape, and decoding
-/// failures. Local server exits retain the same [`CallError::ServerDown`]
-/// reason as an individual [`Node::call`].
+/// failures. Server exits retain the same [`CallError::ServerDown`] reason as
+/// an individual [`Node::call`], including remote exits and connection loss.
 #[derive(Debug)]
 pub struct MultiCallOutcome<T> {
     destination: NodeDest,
@@ -1494,15 +1494,18 @@ impl Node {
     /// deadline covers global or via resolution, bounded VM ingress, and the
     /// reply wait. A resolver timeout retains its [`ResolveError`] context. A
     /// timeout after resolution unregisters the call alias, so a late reply is
-    /// dropped. Local calls establish a monitor before request delivery; an
-    /// absent server reports `ServerDown(noproc)`, while a server that exits
-    /// mid-call retains its exact BEAM reason. A process handle from another VM
-    /// is rejected before dispatch.
+    /// dropped. Local pids and names, remote pids, and remote `{Name, Node}`
+    /// destinations establish a monitor before request delivery. An absent
+    /// server reports `ServerDown(noproc)`, a server that exits mid-call retains
+    /// its exact BEAM reason, and connection loss reports
+    /// `ServerDown(noconnection)`. A process handle from another VM is rejected
+    /// before dispatch.
     ///
     /// # Cancellation
     ///
-    /// Dropping the returned future unregisters its reply alias and local
-    /// monitor. A later reply is discarded.
+    /// Dropping the returned future unregisters its reply alias and monitor. A
+    /// remote call also sends `DEMONITOR_P` after monitor establishment. A later
+    /// reply is discarded.
     pub async fn call<R: Request>(
         &self,
         to: impl IntoNodeDest,
@@ -1586,8 +1589,8 @@ impl Node {
     /// reply arrives, the VM closes the reply channel, or `timeout` elapses.
     /// One deadline covers destination validation, request construction,
     /// non-blocking VM ingress, and the reply wait. A timeout unregisters the
-    /// reply alias, so a late reply is dropped. Local targets use the same
-    /// monitored `ServerDown` contract as [`Self::call`].
+    /// reply alias, so a late reply is dropped. Local and remote targets use the
+    /// same monitored `ServerDown` contract as [`Self::call`].
     ///
     /// # Panics
     ///

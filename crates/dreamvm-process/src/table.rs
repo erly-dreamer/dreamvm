@@ -6382,9 +6382,12 @@ impl ProcessTable {
         // DOP_EXIT with reason `normal` (inert against a non-trapping remote
         // linker), matching C BEAM walking the link set on every exit.
         //
-        // BUT gate on distribution being UP. A non-distributed node
-        // (`nonode@nohost`) has NO connections, so `dist_links` is provably empty
-        // everywhere and this parked entry can NEVER route -- it is dead weight.
+        // BUT gate on distribution being UP. A truly non-distributed node has
+        // the `nonode@nohost` internal identity and no wire alias, so
+        // `dist_links` is provably empty everywhere and this parked entry can
+        // NEVER route -- it is dead weight. Embedded named nodes keep their
+        // pre-distribution internal identity and install `wire_node_alias`, so
+        // that alias is equally authoritative evidence that distribution is up.
         // Worse, on the non-daemon drive paths (escript / `-eval` / Gleam / mix
         // via `boot_executor`) NOTHING drains `pending_dist_*`, so the entries
         // accumulate forever (a slow leak) and get folded into the GC rootset
@@ -6392,7 +6395,7 @@ impl ProcessTable {
         // no remote linker; unlike `proc.links`, node-aliveness is authoritative)
         // and closes both the leak and the per-slot rootset cost. A named node
         // still queues, so the daemon/dist path is byte-identical.
-        if self.local_node().as_str() != NON_DISTRIBUTED_NODE {
+        if self.local_node().as_str() != NON_DISTRIBUTED_NODE || self.wire_node_alias.is_some() {
             self.pending_dist_link_exits.push(PendingDistLinkExit {
                 pid: pid.clone(),
                 // Detach off-heap: this runs at process exit, which drops the
@@ -6984,14 +6987,15 @@ impl ProcessTable {
     /// process alias here, and a late second reply to a spent channel alias
     /// drops silently.
     pub fn take_channel_alias(&mut self, alias: &ErlRef) -> Option<CompletionSender> {
+        let alias = self.localize_ref_for_lookup(alias).into_owned();
         let sender = self
             .alias_table
             .write()
             .expect("alias registry poisoned")
-            .take_channel(alias);
+            .take_channel(&alias);
         if sender.is_some() {
-            self.cancel_pending_off_vm_remote_call(alias);
-            if let Some(established) = self.established_off_vm_remote_calls.remove(alias) {
+            self.cancel_pending_off_vm_remote_call(&alias);
+            if let Some(established) = self.established_off_vm_remote_calls.remove(&alias) {
                 self.pending_off_vm_remote_demonitors
                     .push(established.into_demonitor());
             }
@@ -7004,13 +7008,14 @@ impl ProcessTable {
     /// Unlike reply/cancellation cleanup, a terminal monitor event does not
     /// emit `DOP_DEMONITOR_P`: the remote monitor is already gone.
     pub fn complete_channel_alias_server_down(&mut self, alias: &ErlRef, reason: Term) -> bool {
-        self.cancel_pending_off_vm_remote_call(alias);
-        self.established_off_vm_remote_calls.remove(alias);
+        let alias = self.localize_ref_for_lookup(alias).into_owned();
+        self.cancel_pending_off_vm_remote_call(&alias);
+        self.established_off_vm_remote_calls.remove(&alias);
         let sender = self
             .alias_table
             .write()
             .expect("alias registry poisoned")
-            .take_channel(alias);
+            .take_channel(&alias);
         let Some(sender) = sender else {
             return false;
         };
@@ -10483,6 +10488,22 @@ mod tests {
             t.take_pending_dist_sends().is_empty(),
             "an assigned dynamic alias must not be mistaken for a remote ref"
         );
+    }
+
+    #[test]
+    fn wire_node_alias_resolves_channel_reply_route() {
+        let mut t = table();
+        let internal = ErlRef::new(t.local_node().clone(), 0, &[8, 12]).expect("valid ref");
+        t.insert_channel_alias(internal.clone(), CompletionSender::new(|_| {}));
+        let assigned = "named@host".parse::<Atom>().expect("valid node atom");
+        t.set_wire_node_alias(assigned.clone());
+
+        let from_wire = ErlRef::new(assigned, 23, internal.ids()).expect("valid ref");
+        assert!(
+            t.take_channel_alias(&from_wire).is_some(),
+            "a distributed alias reply must consume its pre-name channel route"
+        );
+        assert!(!t.has_channel_alias(&internal));
     }
 
     // -----------------------------------------------------------------------

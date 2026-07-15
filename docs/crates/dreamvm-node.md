@@ -239,8 +239,9 @@ When a peer disappears, node-down handling queues:
 
 - `noconnection` or `net_tick_timeout` exits for local processes linked to
   remote pids;
-- matching `DOWN` signals for local-origin monitors; and
-- exact server-down completions for off-VM monitored calls; and
+- matching `DOWN` signals for local-origin monitors;
+- exact server-down completions for off-VM monitored calls;
+- removal of inbound monitor relationships owned by the dead connection; and
 - node-down messages for `monitor_nodes` subscribers.
 
 When a local process exits, `exit_local_process` performs local process-table

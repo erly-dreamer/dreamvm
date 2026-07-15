@@ -887,7 +887,9 @@ impl ProcessKernel {
             }
             HostOp::Send { from, dest, msg } => self.send(from, dest, msg.into_term()),
             HostOp::Register { name, pid } => {
-                let _ = self.table.register_name(AtomIndex::pack(name, 0, 0), pid);
+                if let Ok(name) = self.atom_table.intern(name.as_str()) {
+                    let _ = self.table.register_name(name, pid);
+                }
             }
             HostOp::Unregister { name } => {
                 self.table.unregister_name(&AtomIndex::pack(name, 0, 0));
@@ -1386,6 +1388,13 @@ impl ProcessKernel {
                             .rare_mut()
                             .monitors_in
                             .insert(ref_id, by.inner().clone());
+                    }
+                }
+                Signal::Demonitor { ref_id } => {
+                    if let Some(process) = self.table.get_mut(pid) {
+                        process
+                            .rare_opt_mut()
+                            .map(|rare| rare.monitors_in.remove(&ref_id));
                     }
                 }
                 Signal::Link { from } => {

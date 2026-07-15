@@ -5408,7 +5408,7 @@ mod tests {
     }
 
     /// `apply_dist_events` with `DistEvent::DemonitorP` removes the `monitors_in`
-    /// entry from the live watched process.
+    /// entry from the live watched process through its ordered signal queue.
     #[test]
     fn apply_demonitor_p_live_target_removes_entry() {
         use dreamvm_process::SpawnOpts;
@@ -5434,6 +5434,10 @@ mod tests {
             to: DreamPid::new(watched.clone()),
             ref_: DreamRef::new(ref_.clone()),
         }]);
+        assert!(
+            sched.kernel.drain_native_process_signals(&watched),
+            "the demonitor must be queued for ordered target-side application"
+        );
 
         assert!(
             !sched

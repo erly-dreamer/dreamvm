@@ -237,6 +237,25 @@ impl DistMonitorTable {
             .collect()
     }
 
+    /// Snapshot local monitor relationships to remove when this connection
+    /// goes down.
+    ///
+    /// The remote watchers cannot receive a notification after their
+    /// connection is gone, but the watched local processes must still forget
+    /// those watchers. Otherwise `process_info(Pid, monitored_by)` remains
+    /// stale and a later local exit tries to notify a dead connection.
+    pub fn local_cleanup_on_nodedown(&self) -> Vec<(ErlPid, ErlRef)> {
+        self.monitors
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .local_target
+                    .as_ref()
+                    .map(|target| (target.clone(), entry.ref_.clone()))
+            })
+            .collect()
+    }
+
     /// Number of recorded monitors (for tests and diagnostics).
     pub fn len(&self) -> usize {
         self.monitors.len()

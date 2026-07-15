@@ -1183,8 +1183,10 @@ impl Scheduler {
             CrossSchedSignal::Demonitor { target, mref } => {
                 let key = target.into_inner();
                 if let Some(proc) = self.kernel.table.get_mut(&key) {
-                    proc.rare_opt_mut()
-                        .map(|r| r.monitors_in.remove(mref.inner()));
+                    proc.push_signal(Signal::Demonitor {
+                        ref_id: mref.into_inner(),
+                    });
+                    self.kernel.table.pending_wakeups.push(key);
                 }
             }
 
@@ -2538,10 +2540,14 @@ impl Scheduler {
             // registration (name taken / pid already named) is a host-side
             // logic error; the table returns Err and we drop it -- the host's
             // `spawn_local_named` already recorded the name in its snapshot, so
-            // the table is the authority on conflict. AtomIndex packs the
-            // canonical atom (equality is on the atom string, not the index).
+            // the table is the authority on conflict. Admit the host-supplied
+            // atom into this VM's atom table before registering it. Inbound
+            // distribution deliberately resolves registered names through that
+            // admission table without interning peer-supplied bytes.
             HostOp::Register { name, pid } => {
-                let _ = self.kernel.table.register_name(AtomIndex::pack(name, 0, 0), pid);
+                if let Ok(name) = self.env.atom_table.intern(name.as_str()) {
+                    let _ = self.kernel.table.register_name(name, pid);
+                }
             }
 
             HostOp::Unregister { name } => {
@@ -4062,9 +4068,15 @@ impl Scheduler {
                     // Already stripped at collect time; unwrap wrapper only.
                     let key = to.into_inner();
                     if let Some(proc) = self.kernel.table.get_mut(&key) {
-                        // `monitors_in` keyed by `erly_symbols::Ref`.
-                        proc.rare_opt_mut()
-                            .map(|r| r.monitors_in.remove(ref_.inner()));
+                        // Keep monitor and demonitor in the target's signal
+                        // order. The monitor may still be queued even though
+                        // its wire event was drained first; mutating
+                        // `monitors_in` here would let that older signal
+                        // recreate the relationship after cancellation.
+                        proc.push_signal(Signal::Demonitor {
+                            ref_id: ref_.into_inner(),
+                        });
+                        self.kernel.table.pending_wakeups.push(key);
                     }
                 }
 
@@ -4225,11 +4237,37 @@ impl Scheduler {
                     match target_pid_opt {
                         Some(target) => {
                             let peer_node = by.inner().node().as_str().to_owned();
-                            let signal = Signal::Monitor {
-                                ref_id: ref_.clone().into_inner(),
-                                by,
+                            let routed_monitor = CrossSchedSignal::Monitor {
+                                target: DreamPid::new(target.clone()),
+                                from: by.clone(),
+                                mref: ref_.clone(),
                             };
-                            if let Some(proc) = self.kernel.table.get_mut(&target) {
+                            let routed = (!self.kernel.table.home_is_local(&target)
+                                && self
+                                    .kernel
+                                    .table
+                                    .try_route_cross_sched(routed_monitor.clone()))
+                                || self
+                                    .kernel
+                                    .table
+                                    .route_delivery_via_directory(routed_monitor);
+                            if routed {
+                                // Registered names are node-global, so the name
+                                // can resolve to a process owned by a sibling
+                                // scheduler. Keep the connection-side binding on
+                                // this scheduler (the distribution connection's
+                                // owner), while the ordered monitor signal takes
+                                // the ordinary cross-scheduler delivery path.
+                                self.kernel.table.bind_inbound_dist_name_monitor(
+                                    peer_node,
+                                    ref_.inner().clone(),
+                                    target,
+                                );
+                            } else if let Some(proc) = self.kernel.table.get_mut(&target) {
+                                let signal = Signal::Monitor {
+                                    ref_id: ref_.clone().into_inner(),
+                                    by,
+                                };
                                 proc.push_signal(signal);
                                 self.kernel.table.pending_wakeups.push(target.clone());
                                 self.kernel.table.bind_inbound_dist_name_monitor(

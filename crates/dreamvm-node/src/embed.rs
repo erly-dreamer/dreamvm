@@ -224,6 +224,15 @@ fn build_named_node(
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&registries, true);
         dreamvm_bif_erlang::lifecycle::seed_live_node(&registries, &config.name);
         dreamvm_bif_erlang::lifecycle::seed_node_creation(&registries, node.node_creation());
+        // The VM booted before distribution selected its public node name, so
+        // local pids and refs remain keyed under the internal nonode identity.
+        // Teach every process-table lookup boundary that the configured name is
+        // this same node. Replies and monitor exits that round-trip over the
+        // wire can then resolve their stamped pid/ref back to the existing local
+        // process or channel alias.
+        scheduler
+            .process_table_mut()
+            .set_wire_node_alias(node_name.clone());
 
         install_net_kernel_host(
             scheduler,

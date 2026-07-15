@@ -99,10 +99,11 @@ actually raises.
 `Node::call` sends a gen_call message and waits for a typed reply. A malformed
 success value becomes `CallError::Decode`. An invalid gen-call envelope becomes
 `CallError::InvalidReply`, which retains the complete reply as an `OwnedTerm`.
-A timeout becomes `CallError::Timeout`. Local calls monitor the resolved server
-before request delivery. An absent pid or name returns
+A timeout becomes `CallError::Timeout`. Calls monitor the resolved local or
+remote server before request delivery. An absent pid or name returns
 `CallError::ServerDown(noproc)`; a server that exits mid-call returns
-`CallError::ServerDown(reason)` with the exact BEAM reason as an `OwnedTerm`.
+`CallError::ServerDown(reason)` with the exact BEAM reason as an `OwnedTerm`;
+remote connection loss returns `CallError::ServerDown(noconnection)`.
 
 Eval and typed-import transport errors follow the same rule:
 `EvalError::InvalidReply` and `ImportError::InvalidReply` retain the unexpected
@@ -310,9 +311,10 @@ Request/reply operations clean up the work governed by their explicit timeout:
   parsing, compiling, and loading. Dropping it cancels the active eval runner.
   Completed stages are not rolled back, so cancellation can race with a final
   module load that already took effect.
-- `Node::call(..., timeout)` unregisters its reply alias and local server
-  monitor. A late reply is dropped; dropping the pending Rust future performs
-  the same cleanup, and the target server is not killed.
+- `Node::call(..., timeout)` unregisters its reply alias and server monitor,
+  including an established distribution monitor for a remote destination. A
+  late reply is dropped; dropping the pending Rust future performs the same
+  cleanup, and the target server is not killed.
 - `Node::call_blocking(..., timeout)` applies the same deadline and alias
   cleanup while parking an ordinary OS thread.
 - `Node::eval_blocking(..., timeout)` and

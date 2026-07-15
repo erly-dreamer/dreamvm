@@ -45,7 +45,7 @@ use crate::error::DistError;
 use crate::local_identity::LocalNodeIdentity;
 use crate::router::{
     RouteOutcome, apply_events_to_table, collect_dist_events_for_recipient, normalize_inbound_pid,
-    normalize_inbound_ref, route_message,
+    normalize_inbound_ref, route_message, strip_creation,
 };
 use crate::term_conv::dream_to_etf;
 use crate::tls_config::DistTlsConfig;
@@ -1721,29 +1721,31 @@ impl PeerConnection {
     /// `erts_proc_sig_send_dist_link_exit` (reverse `DOP_EXIT`) and
     /// `erts_proc_sig_send_dist_monitor_down` (reverse `DOP_MONITOR_P_EXIT`).
     ///
-    /// `local_id` resolves the dying process's `from` pid (which is local, hence
-    /// `nonode@nohost` from the `PidGenerator`) to the registered node + creation
-    /// in the outbound `DOP_EXIT` / `DOP_MONITOR_P_EXIT`, so a peer keys the
-    /// link/monitor teardown on the same node it saw the pid arrive from. The
-    /// table-lookup key stays `local_pid` (the locally-stored pid is what the
-    /// tables hold).
+    /// `local_id` resolves the dying process's internal pid to the registered
+    /// node identity used in this connection's link/monitor tables and on the
+    /// outbound wire. This matters for embedded named nodes, whose process table
+    /// retains its pre-distribution `nonode@nohost` keys while peers address the
+    /// same processes through the configured node name.
     pub async fn notify_local_exit(
         &mut self,
         local_pid: &ErlPid,
         reason: &EtfTerm,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
-        let exits = self.dist_links.links_to_notify(local_pid, reason.clone());
+        let table_pid = local_id
+            .map(|identity| strip_creation(identity.resolve_pid(local_pid.clone())))
+            .unwrap_or_else(|| local_pid.clone());
+        let exits = self.dist_links.links_to_notify(&table_pid, reason.clone());
         let downs = self
             .dist_monitors
-            .monitors_to_notify(local_pid, reason.clone());
+            .monitors_to_notify(&table_pid, reason.clone());
 
         for msg in exits.into_iter().chain(downs) {
             self.conn.send(resolve_local_from(msg, local_id)).await?;
         }
 
-        self.dist_links.remove_local(local_pid);
-        self.dist_monitors.remove_local(local_pid);
+        self.dist_links.remove_local(&table_pid);
+        self.dist_monitors.remove_local(&table_pid);
         Ok(())
     }
 

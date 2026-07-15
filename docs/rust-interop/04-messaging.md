@@ -166,10 +166,12 @@ that creates the same cyclic-call deadlock as an Elixir GenServer calling
 itself. Start the work independently, return to receiving messages, and reply
 when its result arrives.
 
-`Node::call` uses a process alias for its reply. When an async call times out,
-the alias is cancelled and a later reply is dropped. Treat reply delivery
-failure as part of the server's policy: a disappearing caller is often normal,
-but some applications may choose to stop or log.
+`Node::call` uses a process alias for its reply and monitors the exact server
+before delivering the request. This applies to remote pids and `{Name, Node}`
+destinations as well as local targets. When an async call times out or is
+dropped, the alias and monitor are cancelled and a later reply is dropped.
+Treat reply delivery failure as part of the server's policy: a disappearing
+caller is often normal, but some applications may choose to stop or log.
 
 ## Send messages and make calls
 
@@ -201,10 +203,11 @@ let reply = node
 
 Sending to a dead pid succeeds silently, as it does with BEAM's `!` operator.
 Errors report dispatch or destination-resolution failures, not remote process
-liveness. Local calls monitor the resolved server before sending. They return
-`CallError::ServerDown` with `noproc` for an absent target or the exact BEAM
-reason when the server exits, in addition to timeout, VM shutdown, invalid
-reply-envelope, and reply-decoding failures.
+liveness. Calls monitor the resolved server before sending. They return
+`CallError::ServerDown` with `noproc` for an absent target, the exact BEAM reason
+when the server exits, or `noconnection` when a remote peer disappears, in
+addition to timeout, VM shutdown, invalid reply-envelope, and reply-decoding
+failures.
 
 Blocking callers use `ProcessHandle::call_blocking`, `Node::call_blocking`, or
 their `send_blocking` counterparts. Blocking calls require a timeout and drop

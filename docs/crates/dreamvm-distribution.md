@@ -66,7 +66,9 @@ must stay equivalent across both paths or retire the older path explicitly.
 node coordinator can send the correct reverse signal when a local process
 exits, and can synthesize `noconnection` outcomes when a peer disappears. The
 coordinator owns the trigger because this crate cannot observe process exits on
-its own.
+its own. Connection teardown also exposes every inbound monitor's local target
+and reference so the coordinator can remove stale `monitors_in` relationships;
+the remote watcher is gone and receives no notification.
 
 Each local-origin monitor entry records its exact wire target and whether the
 local completion belongs to a BEAM process or an off-VM channel alias. The

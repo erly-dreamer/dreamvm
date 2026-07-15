@@ -3615,10 +3615,10 @@ impl DreamNode {
     ///    connection means the local process is linked to a now-unreachable
     ///    remote, so it receives a link-propagated `Signal::Exit` with reason
     ///    `noconnection` / `net_tick_timeout`.
-    /// 2. **Local-origin monitors:** every local watcher of a remote pid on this
-    ///    connection receives a `Signal::Down` with the same reason. (Remote
-    ///    watchers of local pids -- the `dist_monitors` table -- get nothing:
-    ///    they live on the dead peer.)
+    /// 2. **Monitors:** every local watcher of a remote pid on this connection
+    ///    receives a `Signal::Down` with the same reason. Remote watchers of
+    ///    local pids cannot receive a notification because they live on the
+    ///    dead peer, but their local `monitors_in` relationships are removed.
     /// 3. **`monitor_nodes` subscribers:** `{nodedown, Node}` (or `{nodedown,
     ///    Node, Info}` for option-based subscriptions, with `{nodedown_reason,
     ///    Reason}` when requested).
@@ -3732,6 +3732,20 @@ impl DreamNode {
                 .collect(),
             local_monitors: local_monitor_events(local_monitors),
         });
+
+        // Inbound monitor halves belong to this connection too. They do not
+        // produce a DOWN on this node, but the local target must forget the
+        // now-unreachable watcher. Queue ordinary demonitor signals after the
+        // node-down event so each target observes connection teardown in the
+        // same signal order as earlier monitor establishment.
+        if let Some(peer) = self.pool.get(node) {
+            for (target, ref_) in peer.conn.dist_monitors.local_cleanup_on_nodedown() {
+                inbox.push(DistEvent::DemonitorP {
+                    to: DreamPid::new(target),
+                    ref_: DreamRef::new(ref_),
+                });
+            }
+        }
     }
 
     /// Record `node` as dropped so the reconnect sweep re-dials it.
