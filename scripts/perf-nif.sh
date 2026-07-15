@@ -85,7 +85,7 @@ HASH_ITERS="${HASH_ITERS:-1200}"
 AEAD_SIZE="${AEAD_SIZE:-1048576}"    # aes_256_gcm payload bytes (encrypt+decrypt)
 AEAD_ITERS="${AEAD_ITERS:-1500}"
 JIFFY_DOCREPS="${JIFFY_DOCREPS:-200}"  # records in the JSON doc (~23 KB encoded)
-JIFFY_ITERS="${JIFFY_ITERS:-2000}"
+JIFFY_ITERS="${JIFFY_ITERS:-1500}"
 ZSTD_SIZE="${ZSTD_SIZE:-1048576}"    # zstd payload bytes (compress+decompress)
 ZSTD_ITERS="${ZSTD_ITERS:-800}"
 
@@ -196,17 +196,20 @@ row() {
 # --- row expressions -------------------------------------------------------
 HASH_EXPR="io:format(\"~p~n\", [nif_perf:crypto_hash($HASH_SIZE, $HASH_ITERS)]), halt(0)."
 AEAD_EXPR="io:format(\"~p~n\", [nif_perf:crypto_aead($AEAD_SIZE, $AEAD_ITERS)]), halt(0)."
-JIFFY_EXPR="io:format(\"~p~n\", [nif_perf:jiffy_encdec($JIFFY_DOCREPS, $JIFFY_ITERS)]), halt(0)."
+JIFFY_ENCODE_EXPR="io:format(\"~p~n\", [nif_perf:jiffy_encode($JIFFY_DOCREPS, $JIFFY_ITERS)]), halt(0)."
+JIFFY_DECODE_EXPR="io:format(\"~p~n\", [nif_perf:jiffy_decode($JIFFY_DOCREPS, $JIFFY_ITERS)]), halt(0)."
 ZSTD_EXPR="io:format(\"~p~n\", [nif_perf:zstd_rt($ZSTD_SIZE, $ZSTD_ITERS)]), halt(0)."
 
 # crypto: hash + AEAD, budget 1.5x.
 row crypto_hash 1 "$HASH_EXPR" 1.5
 row crypto_aead 1 "$AEAD_EXPR" 1.5
-# jiffy: encode+decode, budget 2.0x -- skipped without the provisioned oracle.
+# jiffy: report encode and decode separately so a scaling gap in one direction
+# cannot be hidden by the other. Both use the same ~23 KiB document by default.
 if [[ -n "$JIFFY_PA" ]]; then
-    row jiffy_encdec 1 "$JIFFY_EXPR" 2.0 "$JIFFY_PA"
+    row jiffy_encode 1 "$JIFFY_ENCODE_EXPR" 2.0 "$JIFFY_PA"
+    row jiffy_decode 1 "$JIFFY_DECODE_EXPR" 2.0 "$JIFFY_PA"
 else
-    echo "jiffy_encdec @ +S1: SKIPPED -- no OTP jiffy oracle at $JIFFY_EBIN (see header to provision)"
+    echo "jiffy encode/decode @ +S1: SKIPPED -- no OTP jiffy oracle at $JIFFY_EBIN (see header to provision)"
 fi
 # zstd: round-trip, report-only (capability lever, no ratio budget).
 row zstd_rt 1 "$ZSTD_EXPR" 0

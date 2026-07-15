@@ -73,18 +73,22 @@ fn main() {
 
     let doc = json_doc(reps);
     let mut acc: u64 = 0;
-    for _ in 0..iters {
-        match mode.as_str() {
-            "encode" => {
+    match mode.as_str() {
+        "encode" => {
+            for _ in 0..iters {
                 let enc = bif_encode_inner(doc.clone()).expect("encode ok");
                 acc = acc.wrapping_add(sink(&enc));
             }
-            "decode" => {
-                let enc = bif_encode_inner(doc.clone()).expect("encode ok");
-                let dec = bif_decode_inner(enc).expect("decode ok");
+        }
+        "decode" => {
+            let input = bif_encode_inner(doc.clone()).expect("decode input encodes");
+            for _ in 0..iters {
+                let dec = bif_decode_inner(input.clone()).expect("decode ok");
                 acc = acc.wrapping_add(sink(&dec));
             }
-            _ => {
+        }
+        _ => {
+            for _ in 0..iters {
                 let enc = bif_encode_inner(doc.clone()).expect("encode ok");
                 let dec = bif_decode_inner(enc).expect("decode ok");
                 acc = acc.wrapping_add(sink(&dec));

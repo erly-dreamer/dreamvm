@@ -92,6 +92,16 @@ fix. Use
 resident service, and cross-runtime comparison rules are described in
 [Performance at the Rust and BEAM boundary](../rust-interop/15-performance.md).
 
+## Jiffy native path
+
+The current split record is
+[Jiffy encode and decode, measured separately](runs/jiffy-split-2026-07-15.md).
+At roughly 23 KiB, encode is 1.30x OTP instructions and 1.88x cycles, within the
+2x Jiffy guidance. Decode remains 4.07x instructions and 5.13x cycles. Large
+decode profiles point to term construction and ownership; small calls are
+instead dominated by fixed loaded-module resolution and dispatch work. The old
+combined Jiffy ratio predates the direct parser and should not be used.
+
 ## Application compiler workload
 
 The current self-hosting baseline and its latest ownership improvement are in
@@ -108,6 +118,7 @@ The current measured gaps are:
 
 - process and message machinery in ring and gen-server workloads;
 - term construction and copying in ETF, list socket delivery, and counters;
+- Jiffy decode term construction and small-call module-resolution overhead;
 - bytecode/JIT coverage in binary parsing;
 - a fresh mixed-application latency run on the v0.8 codebase; and
 - a release rebaseline after the Rust interop surface settles.

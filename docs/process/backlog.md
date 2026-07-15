@@ -405,13 +405,13 @@ steward directive; executions land v0.8-parallel / v0.9). The shelf:
   charlist build at trap resume (~2.7x -> ~1.7x; conditional
   provably-safe skip on the cross-process copy seam; task #66,
   route with #59).
-- jiffy residual: the hand-written Term-native JSON parser has replaced
-  serde_json's arbitrary-precision decode path while preserving the pinned
-  `{Pos, Atom}` differential. The earlier 2.09x-instruction / 2.81x-cycle
-  measurement predates that change and must be remeasured before selecting a
-  new lever. The known structural candidates are the term-build arena below
-  and the final canonical `return_maps` construction; do not optimize from the
-  stale ratio.
+- jiffy decode residual: the current split 23 KiB row is 4.07x OTP instructions
+  and 5.13x cycles; encode is within the 2x guidance. Direct and end-to-end
+  profiles support term construction and ownership as the next large-decode
+  lever. The default ordered-EJSON row does not exercise final `return_maps`
+  construction. Tiny-call overhead belongs to loaded-module dispatch and code
+  resolution rather than the JSON parser. See
+  `docs/perf/runs/jiffy-split-2026-07-15.md`.
 - **Term-build arena (the converged structural seam; task #59).**
   Three lanes now point at per-node boxed_alloc where OTP bump-heap
   builds: jiffy profile (21.6% boxed_alloc), msgcopy decomposition

@@ -14,7 +14,9 @@
 %%   - crypto_aead  -> a fold of crc32 over AES-256-GCM tags, WITH an in-loop
 %%                     round-trip assert (decrypt(encrypt(X)) =:= X); GCM tags
 %%                     are canonical, so the fold matches across VMs.
-%%   - jiffy_encdec -> crc32 of the encoded JSON of an ORDERED EJSON document
+%%   - jiffy_encode -> crc32 of the encoded JSON of an ORDERED EJSON document
+%%   - jiffy_decode -> count of decoded top-level object members
+%%   - jiffy_encdec -> both operations, retained for the historical baseline
 %%                     (a `{[{K,V}]}` tuple, not a map -- map iteration order is
 %%                     unspecified). The document is deliberately int/string/
 %%                     bool/array/object only: float byte-exactness is a
@@ -40,7 +42,14 @@
 %% those rows are fully self-contained.
 
 -module(nif_perf).
--export([crypto_hash/2, crypto_aead/2, jiffy_encdec/2, zstd_rt/2]).
+-export([
+    crypto_hash/2,
+    crypto_aead/2,
+    jiffy_encode/2,
+    jiffy_decode/2,
+    jiffy_encdec/2,
+    zstd_rt/2
+]).
 
 %% --- crypto: hash (crypto:hash/2 over Size bytes, Iters times) -------------
 
@@ -79,6 +88,29 @@ aead_loop(N, Data, Key, AAD, Acc) ->
     end.
 
 %% --- jiffy: encode + decode of a realistic ordered EJSON document ----------
+
+jiffy_encode(DocReps, Iters) ->
+    Doc = json_doc(DocReps),
+    Enc0 = jiffy:encode(Doc),
+    Sum = jiffy_encode_loop(Iters, Doc, 0),
+    {iolist_size(Enc0), Iters, Sum}.
+
+jiffy_encode_loop(0, _Doc, Acc) ->
+    Acc;
+jiffy_encode_loop(N, Doc, Acc) ->
+    Enc = jiffy:encode(Doc),
+    jiffy_encode_loop(N - 1, Doc, Acc + erlang:crc32(Enc)).
+
+jiffy_decode(DocReps, Iters) ->
+    Enc = jiffy:encode(json_doc(DocReps)),
+    Sum = jiffy_decode_loop(Iters, Enc, 0),
+    {iolist_size(Enc), Iters, Sum}.
+
+jiffy_decode_loop(0, _Enc, Acc) ->
+    Acc;
+jiffy_decode_loop(N, Enc, Acc) ->
+    {TopPairs} = jiffy:decode(Enc),
+    jiffy_decode_loop(N - 1, Enc, Acc + length(TopPairs)).
 
 jiffy_encdec(DocReps, Iters) ->
     Doc = json_doc(DocReps),
