@@ -7,8 +7,10 @@
 //! the VM-owned environment.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use dreamvm_resources::env_store::EnvStore;
+use dreamvm_resources::process_exit::{ProcessExitCleanup, register};
 
 /// Command basenames understood by DREAM's compatibility launcher.
 ///
@@ -203,14 +205,51 @@ pub enum ChildCommandInstallError {
 /// Keeps a private child-command directory alive for one VM.
 #[doc(hidden)]
 pub struct ChildCommandGuard {
-    root: tempfile::TempDir,
+    root: Arc<ChildCommandRoot>,
 }
 
 impl ChildCommandGuard {
     /// The private runtime root. Exposed for integration tests and diagnostics.
     #[doc(hidden)]
     pub fn path(&self) -> &Path {
-        self.root.path()
+        &self.root.path
+    }
+}
+
+struct ChildCommandRoot {
+    path: PathBuf,
+    directory: Mutex<Option<tempfile::TempDir>>,
+}
+
+impl ChildCommandRoot {
+    fn create() -> Result<Arc<Self>, ChildCommandInstallError> {
+        let directory = tempfile::Builder::new()
+            .prefix("dreamvm-runtime-")
+            .tempdir()
+            .map_err(|source| ChildCommandInstallError::PrivateDirectory { source })?;
+        let root = Arc::new(Self {
+            path: directory.path().to_path_buf(),
+            directory: Mutex::new(Some(directory)),
+        });
+        register(&root);
+        Ok(root)
+    }
+
+    fn cleanup(&self) {
+        let directory = self
+            .directory
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(directory) = directory {
+            let _ = directory.close();
+        }
+    }
+}
+
+impl ProcessExitCleanup for ChildCommandRoot {
+    fn cleanup_before_process_exit(&self) {
+        self.cleanup();
     }
 }
 
@@ -244,15 +283,15 @@ pub fn install_child_commands(
     {
         prepend_path(environment, parent)?;
         if environment.get("HOME").is_none() {
-            let guard = private_runtime_root()?;
-            install_private_home(environment, guard.path())?;
-            return Ok(Some(ChildCommandGuard { root: guard }));
+            let root = ChildCommandRoot::create()?;
+            install_private_home(environment, &root.path)?;
+            return Ok(Some(ChildCommandGuard { root }));
         }
         return Ok(None);
     }
 
-    let root = private_runtime_root()?;
-    let directory = root.path().join("bin");
+    let root = ChildCommandRoot::create()?;
+    let directory = root.path.join("bin");
     std::fs::create_dir(&directory)
         .map_err(|source| ChildCommandInstallError::PrivateDirectory { source })?;
     #[cfg(unix)]
@@ -278,17 +317,10 @@ pub fn install_child_commands(
         })?;
     }
     if environment.get("HOME").is_none() {
-        install_private_home(environment, root.path())?;
+        install_private_home(environment, &root.path)?;
     }
     prepend_path(environment, &directory)?;
     Ok(Some(ChildCommandGuard { root }))
-}
-
-fn private_runtime_root() -> Result<tempfile::TempDir, ChildCommandInstallError> {
-    tempfile::Builder::new()
-        .prefix("dreamvm-runtime-")
-        .tempdir()
-        .map_err(|source| ChildCommandInstallError::PrivateDirectory { source })
 }
 
 fn install_private_home(
@@ -476,5 +508,22 @@ mod tests {
             first_environment.get("HOME"),
             second_environment.get("HOME")
         );
+    }
+
+    #[test]
+    fn hard_exit_cleanup_releases_a_live_private_root() {
+        let environment = EnvStore::from_pairs(std::iter::empty::<(&str, &str)>());
+        let policy = ChildCommandPolicy::new()
+            .with_current_executable("mix")
+            .unwrap();
+        let guard = install_child_commands(&environment, &policy, false)
+            .unwrap()
+            .unwrap();
+        let path = guard.path().to_path_buf();
+        assert!(path.is_dir());
+
+        guard.root.cleanup();
+
+        assert!(!path.exists());
     }
 }

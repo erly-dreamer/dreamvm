@@ -65,6 +65,8 @@ pub mod native_panic;
 mod nif_resource;
 pub mod os_monitor;
 pub mod os_signal_inbox;
+#[doc(hidden)]
+pub mod process_exit;
 mod resource;
 mod resource_ref;
 pub mod resource_registry;

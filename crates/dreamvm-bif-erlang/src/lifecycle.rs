@@ -440,7 +440,7 @@ fn atom(s: &'static [u8]) -> Term {
 /// (flush=false / `abort` / slogan).
 #[derive(Debug, PartialEq)]
 pub enum HaltAction {
-    /// Call `std::process::exit(code)`. Code is already masked to i32 range.
+    /// Exit the OS process. Code is already masked to the `i32` range.
     ExitCode(i32),
     /// Call `std::process::abort()` (atom `abort`).
     Abort,
@@ -624,7 +624,7 @@ fn flush_std_io() {
 pub fn bif_halt_0() -> Result<Term, Exception> {
     crate::prim_tty::force_restore_tty();
     flush_std_io();
-    std::process::exit(0)
+    dreamvm_resources::process_exit::exit(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -661,7 +661,7 @@ pub fn bif_halt_1(status: Term) -> Result<Term, Exception> {
             crate::prim_tty::force_restore_tty();
             // Integer status defaults to flush=true; flush stdio before exit.
             flush_std_io();
-            std::process::exit(code)
+            dreamvm_resources::process_exit::exit(code)
         }
         // `abort` exits via abort() (OTP ERTS_ABORT_EXIT -> abort()); no flush.
         HaltAction::Abort => {
@@ -676,7 +676,7 @@ pub fn bif_halt_1(status: Term) -> Result<Term, Exception> {
             );
             crate::prim_tty::force_restore_tty();
             flush_std_io();
-            std::process::exit(1)
+            dreamvm_resources::process_exit::exit(1)
         }
     }
 }
@@ -722,7 +722,7 @@ pub fn bif_halt_2(status: Term, options: Term) -> Result<Term, Exception> {
             if flush {
                 flush_std_io();
             }
-            std::process::exit(code)
+            dreamvm_resources::process_exit::exit(code)
         }
         // `abort` always aborts (OTP ERTS_ABORT_EXIT -> abort()); flush N/A.
         HaltAction::Abort => {
@@ -738,7 +738,7 @@ pub fn bif_halt_2(status: Term, options: Term) -> Result<Term, Exception> {
             crate::prim_tty::force_restore_tty();
             // Slogan form is the crash-dump path; OTP still flushes on exit.
             flush_std_io();
-            std::process::exit(1)
+            dreamvm_resources::process_exit::exit(1)
         }
     }
 }

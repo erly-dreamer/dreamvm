@@ -144,9 +144,11 @@ self-tool path. It gives one VM a private directory whose selected command
 names point to the embedding executable, prepends that directory to the
 VM-owned `PATH`, and supplies a private writable `HOME` when the environment
 does not already have one. The guard lives with `Dream`, so independent VMs do
-not share directories. The embedding application remains responsible for
-dispatching those argv-zero names; host-runtime does not depend on CLI policy
-or place command parsing in the VM core.
+not share directories. Dropping the VM removes its directory. DREAM's own
+hard-exit paths also release every still-live directory before terminating,
+without making the directories process-global. The embedding application
+remains responsible for dispatching those argv-zero names; host-runtime does
+not depend on CLI policy or place command parsing in the VM core.
 Entries use the platform executable suffix. Unix uses symbolic links. Other
 platforms stage one local executable and prefer hard links for the command
 names, falling back to copies when the executable and temporary directory are

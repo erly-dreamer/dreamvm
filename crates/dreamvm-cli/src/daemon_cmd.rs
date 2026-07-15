@@ -2944,7 +2944,7 @@ async fn run_node(
             // Restore cooked tty before the destructor-skipping exit, in case an
             // interactive shell booted into raw mode before this fired.
             dreamvm_bif_erlang::prim_tty::force_restore_tty();
-            std::process::exit(0);
+            dreamvm_resources::process_exit::exit(0);
         })
     };
 
@@ -8534,7 +8534,7 @@ async fn drive_scheduler_until_signal(
                         "dreamvm daemon: scheduler did not stop after shutdown deadline; forcing exit"
                     );
                     dreamvm_bif_erlang::prim_tty::force_restore_tty();
-                    std::process::exit(EXIT_SUCCESS as i32);
+                    dreamvm_resources::process_exit::exit(EXIT_SUCCESS as i32);
                 }
             }
         } else {
@@ -9434,7 +9434,7 @@ fn arm_forced_shutdown_signal(mut signals: ShutdownSignals) {
         let code = signals.recv_forced().await;
         daemon_enote!("dreamvm daemon: second shutdown signal -- forcing exit");
         dreamvm_bif_erlang::prim_tty::force_restore_tty();
-        std::process::exit(code);
+        dreamvm_resources::process_exit::exit(code);
     });
 }
 
@@ -9796,7 +9796,7 @@ fn halt_from_break(code: i32) -> ! {
     // tty explicitly here (our `sys_tty_reset`) -- otherwise abort/Ctrl+D/EOF
     // from the break menu strand the terminal in raw mode.
     dreamvm_bif_erlang::prim_tty::force_restore_tty();
-    std::process::exit(code);
+    dreamvm_resources::process_exit::exit(code);
 }
 // ---------------------------------------------------------------------------
 // OOM (allocator error) hook

@@ -152,6 +152,12 @@ becomes a priority.
   panic hook stays quiet for an isolated panic. Lives here (layer 5) so the BIF
   surface (6), the native-process tier, and the CLI hook all reach it without an
   upward edge -- the same rationale as `connect_queue`. See below.
+- `process_exit` module: weakly registered, process-wide cleanup callbacks for
+  the narrow paths that terminate through `std::process::exit` and therefore
+  skip Rust destructors. VM resources remain independently owned and normally
+  clean up through `Drop`; the registry neither retains nor shares them. The
+  exit boundary upgrades only still-live owners and asks each to release
+  process-local filesystem state before terminating.
 
 ## `env_store` -- per-VM environment table
 
