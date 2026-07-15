@@ -1,4 +1,4 @@
-//! `CombinedStrategy` -- additive union of several discovery strategies.
+//! `CombinedStrategy`: additive union of several discovery strategies.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -23,12 +23,12 @@ use crate::{DiscoveryError, DiscoveryStrategy, DiscoveryUpdate, diff_sets};
 /// applying its `added` / `removed` across polls, unions those sets, and
 /// diffs the union against its own previous union. A node leaves the
 /// combined `removed` set only once it has fallen out of *every* inner's
-/// set -- it cannot flap while one strategy still sees it.
+/// set; it cannot flap while one strategy still sees it.
 ///
 /// # Failure handling
 ///
 /// A single inner poll that errors does **not** drop that inner's peers:
-/// its last-known set is retained (anti-flap -- a transient DNS or EPMD
+/// its last-known set is retained (anti-flap: a transient DNS or EPMD
 /// failure should not evict nodes the source reported a moment ago), and
 /// the union is computed from the still-healthy inners plus the retained
 /// sets. `poll` returns an error only when **every** inner failed in the
@@ -54,7 +54,7 @@ pub struct CombinedStrategy {
 
 impl CombinedStrategy {
     /// Combine `inner` strategies under additive-union semantics. An empty
-    /// list is allowed -- it reports an empty, `steady` membership (mirrors
+    /// list is allowed; it reports an empty, `steady` membership (mirrors
     /// [`StaticStrategy`](crate::StaticStrategy)'s empty-list stance).
     pub fn new(inner: Vec<Box<dyn DiscoveryStrategy>>) -> Self {
         let inner_sets = vec![HashSet::new(); inner.len()];

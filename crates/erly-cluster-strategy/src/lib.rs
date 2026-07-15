@@ -1,25 +1,81 @@
-//! Swappable cluster-discovery strategies.
+//! Discover BEAM nodes to connect to by polling a pluggable strategy.
 //!
-//! A consumer driving cluster connectivity asks "what nodes should I be
-//! talking to right now?" by polling a [`DiscoveryStrategy`]; the trait
-//! yields a typed diff ([`DiscoveryUpdate`]) against the last poll. The
-//! output is advisory: the consumer decides whether to act on it
-//! (typically by feeding the diff to a connection-pool crate).
+//! A consumer polls a [`DiscoveryStrategy`] and receives a typed diff
+//! ([`DiscoveryUpdate`]) against the last poll: which nodes joined, which
+//! left, and whether the membership is steady. The output is advisory; the
+//! consumer decides whether to act on it, typically by opening or closing
+//! connections in a pool.
 //!
-//! Reference implementations:
+//! ## Quick start
 //!
-//! - [`StaticStrategy`]: fixed list from configuration.
-//! - [`EpmdLocalStrategy`]: queries the local EPMD daemon's `NAMES_REQ`.
-//! - [`DnsStrategy`]: resolves `A` / `AAAA` records via the system resolver.
-//! - [`CombinedStrategy`]: additive union of several strategies (static
-//!   bootstrap + dynamic discovery under one poll surface).
+//! ```
+//! use erly_cluster_strategy::{DiscoveryStrategy, StaticStrategy};
+//! use erly_symbols::NodeName;
 //!
-//! Design philosophy is inspired by Elixir's `libcluster`
-//! (<https://github.com/bitwalker/libcluster>); the surface is this crate's
-//! own choice rather than a byte-for-byte port.
+//! let nodes = vec![
+//!     NodeName::parse("a@127.0.0.1").unwrap(),
+//!     NodeName::parse("b@127.0.0.1").unwrap(),
+//! ];
+//! let mut strategy = StaticStrategy::new(nodes.clone());
 //!
-//! See `docs/crates/erly-cluster-strategy.md` for scope, trust model, and
-//! open questions. Layer 6 per `crates/xtask/src/main.rs::layer_map`.
+//! let first = strategy.poll().unwrap();
+//! assert_eq!(first.added, nodes);
+//! assert!(first.removed.is_empty());
+//! assert!(first.steady);
+//!
+//! // After the first poll a static list reports steady with empty diffs.
+//! let next = strategy.poll().unwrap();
+//! assert!(next.is_empty());
+//! ```
+//!
+//! ## Background
+//!
+//! A running BEAM node registers with EPMD (the Erlang Port Mapper Daemon),
+//! which records the node names running on a host and the port each one
+//! listens on. Two nodes find each other either by asking a shared EPMD
+//! (same host) or through an external name service (a fixed list, DNS, a
+//! service mesh). This crate abstracts that lookup behind one trait so a
+//! driver can swap discovery sources without touching its connect logic.
+//! The shape is inspired by Elixir's `libcluster`
+//! (<https://github.com/bitwalker/libcluster>); the trait surface and the
+//! typed diff are this crate's own, not a port.
+//!
+//! For a Rust reader: a strategy returns node names only. Opening an
+//! actual distribution connection to a discovered node is the consumer's
+//! job (a connection-pool crate layered above this one).
+//!
+//! ## Main entry points
+//!
+//! - [`DiscoveryStrategy`] - the trait every source implements.
+//! - [`DiscoveryUpdate`] - the added / removed / steady diff returned by
+//!   each poll.
+//! - [`StaticStrategy`] - a fixed node list from configuration. Emits the
+//!   full list once, then reports steady.
+//! - [`EpmdLocalStrategy`] - queries the local EPMD daemon's name list.
+//! - [`DnsStrategy`] - resolves `A` / `AAAA` records and builds node names
+//!   from the returned IP addresses.
+//! - [`CombinedStrategy`] - additive union of several strategies (static
+//!   bootstrap plus dynamic discovery under one poll).
+//!
+//! ## Related crates
+//!
+//! - `erly-epmd-blocking` - the blocking EPMD client that
+//!   [`EpmdLocalStrategy`] drives under the hood.
+//! - `erly-symbols` - the [`erly_symbols::NodeName`] type every strategy
+//!   produces.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Runtime-neutral at the trait level: a strategy owns its I/O model.
+//! [`StaticStrategy`] and [`CombinedStrategy`] perform no I/O.
+//! [`EpmdLocalStrategy`] and [`DnsStrategy`] use blocking `std::net` (one
+//! fresh connection or system-resolver lookup per poll). There are no
+//! feature flags and no async runtime dependency; run a strategy on a
+//! dedicated thread or wrap it in `spawn_blocking` if you poll it from an
+//! async runtime.
+//!
+//! This crate discovers node names. It does not open distribution
+//! connections, verify a node is alive, or own a connection pool.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -75,7 +131,7 @@ pub trait DiscoveryStrategy: Send + 'static {
 /// Typed diff against the previous poll.
 ///
 /// A strategy that has nothing to report returns
-/// `DiscoveryUpdate { added: vec![], removed: vec![], steady }` -- not an
+/// `DiscoveryUpdate { added: vec![], removed: vec![], steady }`, not an
 /// error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryUpdate {
@@ -119,7 +175,7 @@ pub type DiscoverySource = Box<dyn StdError + Send + Sync + 'static>;
 /// Variants are intentionally coarse: a discovery error is advisory in the
 /// same sense the success path is, and consumers typically log and retry on
 /// the next poll interval. Fine-grained error introspection lives in the
-/// underlying crates and is preserved via `source` -- callers can
+/// underlying crates and is preserved via `source`; callers can
 /// downcast `Error::source()` to the concrete backend type (e.g.
 /// [`erly_epmd_blocking::EpmdBlockingError`]).
 #[derive(Debug)]

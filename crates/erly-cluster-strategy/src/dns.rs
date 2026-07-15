@@ -1,4 +1,4 @@
-//! `DnsStrategy` -- resolves a hostname's A / AAAA records via the system
+//! `DnsStrategy`: resolves a hostname's A / AAAA records via the system
 //! resolver and constructs node names from the returned IP addresses.
 
 use std::collections::HashSet;

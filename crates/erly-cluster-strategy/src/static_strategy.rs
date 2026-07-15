@@ -1,4 +1,4 @@
-//! `StaticStrategy` -- a fixed list of nodes from configuration.
+//! `StaticStrategy`: a fixed list of nodes from configuration.
 
 use std::time::Duration;
 

@@ -1,4 +1,4 @@
-//! `EpmdLocalStrategy` -- queries the local EPMD daemon for registered
+//! `EpmdLocalStrategy`: queries the local EPMD daemon for registered
 //! nodes via `NAMES_REQ`.
 
 use std::collections::HashSet;
@@ -19,7 +19,7 @@ const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// (matching OTP's own behaviour: EPMD closes after `NAMES_RESP`).
 ///
 /// The host portion of every produced [`NodeName`] is the configured host,
-/// not a per-entry value -- an EPMD daemon answers for exactly one host (its
+/// not a per-entry value: an EPMD daemon answers for exactly one host (its
 /// own); `NAMES_RESP` carries name + port pairs, not name + host pairs.
 /// Consumers surveying multiple EPMD daemons instantiate one strategy per
 /// host and merge externally.
@@ -48,7 +48,7 @@ impl EpmdLocalStrategy {
         }
     }
 
-    /// Override the EPMD port (default 4369 per `erl_epmd.erl:47`).
+    /// Override the EPMD port (default 4369, the standard EPMD port).
     pub fn with_port(mut self, port: u16) -> Self {
         self.epmd_options.port = port;
         self
@@ -75,8 +75,8 @@ impl EpmdLocalStrategy {
     /// Returns [`DiscoveryError::Configuration`] when `self.host` would
     /// cause every produced node name to fail to parse (empty host, host
     /// containing `@`, whitespace, etc.); individual EPMD entry names that
-    /// fail to combine into a valid node name are silently dropped --
-    /// see [`Self::poll`].
+    /// fail to combine into a valid node name are silently dropped
+    /// (see [`Self::poll`]).
     pub fn apply_names(
         &mut self,
         response: &NamesResponse,
@@ -131,7 +131,7 @@ impl DiscoveryStrategy for EpmdLocalStrategy {
 /// Network-reach failures (DNS, connect, socket I/O, timeouts, peer close)
 /// surface as [`DiscoveryError::Io`]; daemon-side and decode failures
 /// (malformed reply, daemon rejection) surface as
-/// [`DiscoveryError::Resolution`] -- the source responded but the response
+/// [`DiscoveryError::Resolution`]: the source responded but the response
 /// did not yield usable hostnames. The typed `EpmdBlockingError` is
 /// preserved as the boxed `source` so consumers can downcast for
 /// fine-grained introspection.
