@@ -160,22 +160,22 @@ pg-host it is, for the same two reasons as the earlier `-core` crates:
 ### Out of domain
 
 - **`which_local_groups`**: marked `-doc false` / `@private` in `pg.erl` lines
-  416-426. OTP treats it as an internal API. `which_groups` covers the public
+  418-426. OTP treats it as an internal API. `which_groups` covers the public
   surface.
 - **pg2 (legacy) protocol**: removed in OTP 24.
 - **Task ownership**: callers drive from their own task or thread. `PgHost`
   owns no executor.
+- **Cross-node registered-name monitoring (`monitor_named`)**: the
+  `NodeSubstrate` seam excludes it; registered-name monitoring is a
+  distribution-layer concern, not a host concern. Peer lifecycle in this host
+  arrives via `SubstrateEvent::NodeUp` / `NodeDown` instead. When the node
+  tier wires outbound `MonitorP`, the host routes the resulting `MonitorDown`
+  through `handle_peer_disconnected` unchanged, so this crate has no work to
+  do for that capability. See the *Peer lifecycle via NodeUp / NodeDown*
+  design note for the full reasoning.
 
 ### Deferred (with engineering reason)
 
-- **Outbound remote `MonitorP` / `DemonitorP` wire-send**: the `NodeSubstrate`
-  seam excludes `monitor_named`; cross-node registered-name monitoring is the
-  distribution layer's concern. Peer lifecycle arrives via
-  `SubstrateEvent::NodeUp` / `NodeDown` instead. When the node tier wires
-  outbound `MonitorP`, peer-scope-process exit *without* nodedown would also
-  remove the peer; the host already routes the resulting `MonitorDown` through
-  `handle_peer_disconnected`, so no host change is needed when that lands.
-  Deferred at the node tier, not this crate.
 - **Live caller<->OTP pg integration test**: the protocol wire form is pinned
   against OTP source via the differential oracle (`tests/oracle.rs`, captured
   from a real two-node OTP run by `xtask/oracles/pg-host/probe.erl`) plus the
