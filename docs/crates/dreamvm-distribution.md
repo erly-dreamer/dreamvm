@@ -70,6 +70,12 @@ its own. Connection teardown also exposes every inbound monitor's local target
 and reference so the coordinator can remove stale `monitors_in` relationships;
 the remote watcher is gone and receives no notification.
 
+The local side of a connection's link and monitor tables is keyed by a pid's
+`(id, serial)`. A process can enter through an inbound wire message under the
+registered node name or through the scheduler under its internal node name;
+those are two representations of the same VM-owned process, not two lifecycle
+records. The remote side keeps its complete node and creation identity.
+
 Each local-origin monitor entry records its exact wire target and whether the
 local completion belongs to a BEAM process or an off-VM channel alias. The
 connection classifies `MONITOR_P_EXIT` before routing it and retires the entry

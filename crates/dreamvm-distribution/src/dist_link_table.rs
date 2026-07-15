@@ -39,11 +39,25 @@ use erly_erldist_tokio::{DistMessage, MonitorTarget};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
+/// Compare the VM-owned part of two local process identities.
+///
+/// A local pid can appear here under either the process table's internal node
+/// name or the node name exposed to distribution. The node and creation fields
+/// are encoding context for a local pid; `(id, serial)` is the stable process
+/// identity across that boundary. These tables are already scoped to one local
+/// VM and one peer connection, so ignoring the wire identity cannot conflate a
+/// remote process with a local one.
+fn same_local_pid(left: &ErlPid, right: &ErlPid) -> bool {
+    left.id() == right.id() && left.serial() == right.serial()
+}
+
 /// Distribution-level link table for one peer connection.
 ///
 /// Stores `(local_pid, remote_pid)` pairs for every link established across
 /// this connection.  When a local process exits, the node walks this table to
-/// find the remote peers that linked to it and sends each a `DOP_EXIT`.
+/// find the remote peers that linked to it and sends each a `DOP_EXIT`. Local
+/// pids are matched by `(id, serial)`: the same process may be recorded under
+/// its internal node name and later presented under its registered wire name.
 #[derive(Debug, Default)]
 pub struct DistLinkTable {
     /// Each entry is `(local_pid, remote_pid)`.
@@ -61,29 +75,33 @@ impl DistLinkTable {
     /// Idempotent: a duplicate `(local, remote)` pair is not stored twice
     /// (OTP keeps a single link per process pair).
     pub fn insert(&mut self, local_pid: ErlPid, remote_pid: ErlPid) {
-        let pair = (local_pid, remote_pid);
-        if !self.links.contains(&pair) {
-            self.links.push(pair);
+        if !self
+            .links
+            .iter()
+            .any(|(local, remote)| same_local_pid(local, &local_pid) && remote == &remote_pid)
+        {
+            self.links.push((local_pid, remote_pid));
         }
     }
 
     /// Remove a link between a local and a remote process (e.g. on unlink).
     pub fn remove(&mut self, local_pid: &ErlPid, remote_pid: &ErlPid) {
         self.links
-            .retain(|(l, r)| !(l == local_pid && r == remote_pid));
+            .retain(|(local, remote)| !(same_local_pid(local, local_pid) && remote == remote_pid));
     }
 
     /// Remove every link entry for `local_pid` (used after the reverse
     /// `DOP_EXIT` flush when the local process has exited).
     pub fn remove_local(&mut self, local_pid: &ErlPid) {
-        self.links.retain(|(l, _)| l != local_pid);
+        self.links
+            .retain(|(local, _)| !same_local_pid(local, local_pid));
     }
 
     /// Whether the table holds the given `(local, remote)` link.
     pub fn contains(&self, local_pid: &ErlPid, remote_pid: &ErlPid) -> bool {
         self.links
             .iter()
-            .any(|(l, r)| l == local_pid && r == remote_pid)
+            .any(|(local, remote)| same_local_pid(local, local_pid) && remote == remote_pid)
     }
 
     /// The `DOP_EXIT` messages to send when `local_pid` exits with `reason`.
@@ -96,7 +114,7 @@ impl DistLinkTable {
     pub fn links_to_notify(&self, local_pid: &ErlPid, reason: EtfTerm) -> Vec<DistMessage> {
         self.links
             .iter()
-            .filter(|(l, _)| l == local_pid)
+            .filter(|(local, _)| same_local_pid(local, local_pid))
             .map(|(l, r)| DistMessage::Exit {
                 from: l.clone(),
                 to: r.clone(),
@@ -141,7 +159,8 @@ impl DistLinkTable {
 /// Stores `(ref, local_pid, remote_watcher_pid)` for every monitor a remote
 /// process placed on a local process across this connection.  When the local
 /// process exits, the node walks this table and sends each remote watcher a
-/// `DOP_MONITOR_P_EXIT`.
+/// `DOP_MONITOR_P_EXIT`. As with [`DistLinkTable`], local targets are matched
+/// by `(id, serial)` across internal and wire node identities.
 #[derive(Debug, Default)]
 pub struct DistMonitorTable {
     monitors: Vec<RemoteMonitorEntry>,
@@ -209,8 +228,12 @@ impl DistMonitorTable {
     /// Remove every monitor entry whose monitored process is `local_pid`
     /// (used after the reverse `DOP_MONITOR_P_EXIT` flush on local exit).
     pub fn remove_local(&mut self, local_pid: &ErlPid) {
-        self.monitors
-            .retain(|entry| entry.local_target.as_ref() != Some(local_pid));
+        self.monitors.retain(|entry| {
+            !entry
+                .local_target
+                .as_ref()
+                .is_some_and(|target| same_local_pid(target, local_pid))
+        });
     }
 
     /// Whether the table holds a monitor under `ref_`.
@@ -227,7 +250,12 @@ impl DistMonitorTable {
     pub fn monitors_to_notify(&self, local_pid: &ErlPid, reason: EtfTerm) -> Vec<DistMessage> {
         self.monitors
             .iter()
-            .filter(|entry| entry.local_target.as_ref() == Some(local_pid))
+            .filter(|entry| {
+                entry
+                    .local_target
+                    .as_ref()
+                    .is_some_and(|target| same_local_pid(target, local_pid))
+            })
             .map(|entry| DistMessage::MonitorPExit {
                 from: entry.wire_target.clone(),
                 to: entry.remote_watcher.clone(),
@@ -531,6 +559,27 @@ mod tests {
     }
 
     #[test]
+    fn link_table_matches_internal_pid_through_its_wire_alias() {
+        let mut table = DistLinkTable::new();
+        let internal = ErlPid::new("nonode@nohost".parse().unwrap(), 7, 3, 0);
+        let wire = ErlPid::new("dream@host".parse().unwrap(), 7, 3, 41);
+        let remote = pid("otp@host", 2);
+        table.insert(internal.clone(), remote.clone());
+
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
+        assert_eq!(table.links_to_notify(&wire, reason.clone()).len(), 1);
+        let recycled = ErlPid::new("dream@host".parse().unwrap(), 7, 4, 41);
+        assert!(
+            table.links_to_notify(&recycled, reason).is_empty(),
+            "a recycled pid with a new serial is a different process"
+        );
+        assert!(table.contains(&wire, &remote));
+
+        table.remove_local(&wire);
+        assert!(table.is_empty());
+    }
+
+    #[test]
     fn link_table_remove() {
         let mut t = DistLinkTable::new();
         let local = pid("dream@host", 1);
@@ -622,6 +671,22 @@ mod tests {
             }
             other => panic!("expected DOP_MONITOR_P_EXIT; got {other:?}"),
         }
+    }
+
+    #[test]
+    fn monitor_table_matches_wire_pid_through_its_internal_identity() {
+        let mut table = DistMonitorTable::new();
+        let internal = ErlPid::new("nonode@nohost".parse().unwrap(), 7, 3, 0);
+        let wire = ErlPid::new("dream@host".parse().unwrap(), 7, 3, 41);
+        let watcher = pid("otp@host", 2);
+        let ref_ = mref(7);
+        table.insert(ref_, wire, watcher);
+
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
+        assert_eq!(table.monitors_to_notify(&internal, reason).len(), 1);
+
+        table.remove_local(&internal);
+        assert!(table.is_empty());
     }
 
     #[test]
