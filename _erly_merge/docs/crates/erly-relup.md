@@ -240,14 +240,19 @@ Errors carry no `Anno` -- relup terms have no source positions.
   relup form.** This is `systools:make_relup`'s job. We accept
   only what the build pipeline produced; we reject high-level
   tags that should have been translated upstream.
-- **Salsa, async runtimes, logging.** Sans-io per ADR 0002. A
-  `erly-relup-salsa` adapter is a focused sibling crate that
-  ships when its scope doc is nailed down.
+- **Comment-preserving CST.** A concrete-syntax-tree parser
+  that retains comments and whitespace belongs in
+  `erly-erl-term`, not in this crate's relup-specific logic.
+  This crate consumes terms from `erly-erl-term`; a CST
+  variant of that parser is the right home for comment
+  preservation.
+- **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
+  A salsa adapter would be a focused sibling crate; no
+  consumer has surfaced the need for incremental
+  recomputation over a relup term.
 
 ### Deferred (with engineering reason)
 
-- **Comment-preserving CST.** Same as `erly-appup`. Belongs
-  in a future `erly-erl-term`-based parser; not v0.1.
 - **`systools:make_relup`-generated real-fixture corpus.**
   Tool-builder test: a relup generated from a real release
   upgrade pair exercises the full systools translation
@@ -378,13 +383,10 @@ user input.
    add a typed view via a separate helper rather than
    constraining the surface. Revisit when forced.
 3. **Bundled relup files inside release tarballs.** A `.relup`
-   inside a release tarball lives at
-   `releases/Vsn/relup`. `erly-release` (next crate) walks
-   the tarball; integration between the two is a follow-on
-   concern if `erly-release` surfaces relup contents
-   directly. Until
-   then, callers feed our `from_term` from whatever source
-   they have.
+   inside a release tarball lives at `releases/Vsn/relup`.
+   `erly-release` already exposes this via `Release::relup()`
+   (typed accessor composing this crate) and `relup_bytes`
+   (raw bytes). No further integration work is open.
 4. **Fixture regeneration for systools-generated relups.**
    See Out of scope / Deferred. A `cargo xtask
    gen-systools-test-release` would scaffold the multi-app
@@ -419,9 +421,16 @@ Four load-bearing decisions:
   diagnostic for a real failure mode (build pipeline
   bypassed `systools:make_relup`).
 - **Flat-string `SourceParse { detail }` over structured
-  `SourceParse(erly_erl_term::ParseError)`.** Same trade-off
-  as `erly-appup`: the source-bytes path keeps `RelupError`
-  decoupled from `erly-erl-term`'s internal error type.
-  Position information is in the message; callers wanting
-  structured access call `erly_erl_term::parse_term`
-  directly and route the typed error themselves.
+  `SourceParse(erly_erl_term::ParseError)`.** The
+  source-bytes path stringifies `erly-erl-term`'s typed
+  `ParseError` into a `detail: String`, losing the source
+  position and error kind as structured data. This matches
+  `erly-appup`'s current shape but is weaker than
+  `erly-release`'s `SourceParse { source:
+  erly_erl_term::ParseError }`, which preserves the typed
+  error. Widening this variant to carry the typed source is
+  a known gap (see AGENTS.md resilience discipline); it does
+  not block v0.1 because callers can call
+  `erly_erl_term::parse_term` directly for structured
+  errors, but the inconsistency with `erly-release` should
+  be resolved.
