@@ -279,6 +279,14 @@ The `erl` compatibility launcher also accepts OTP's `-env NAME VALUE` form.
 Like `--beam-env-set`, it updates the VM-owned environment without mutating the
 host process environment; options after `-extra` remain application arguments.
 
+On Unix, `-configfd FD [FD ...]` consumes inherited configuration descriptors.
+The launcher accepts the optional `.config` suffix, reads each descriptor to
+EOF with OTP's 128 MiB bound, closes it, resolves string includes relative to
+the active boot script, and caches the parsed root term for restart. File and
+descriptor sources merge in their original command-line order. Non-Unix builds
+reject the flag explicitly until they have an equivalent descriptor-ownership
+API.
+
 The private path contains DREAM's compatibility entry points, not arbitrary
 host programs. Mix aliases that call tools such as `git`, `make`, or a custom
 port executable retain those runtime dependencies unless the application

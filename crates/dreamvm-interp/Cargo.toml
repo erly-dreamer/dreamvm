@@ -102,6 +102,9 @@ dreamvm-term = { path = "../dreamvm-term" }
 # dispatch hooks test. Downward edge (L7 -> L5).
 dreamvm-trace = { path = "../dreamvm-trace" }
 erly-symbols = { workspace = true }
+# VM-local cache behind init:get_configfd/1. The CLI parses an inherited
+# descriptor once and stores its root configuration term here for restart.
+erly-etf = { workspace = true }
 # file:consult/1 dispatch: parse Erlang source text terms (same surface as
 # file:consult produces) + convert erly_etf::Term -> dreamvm_term::Term.
 # erly-erl-term is layer 2; dreamvm-etf is layer 5. Both are below interp (7).

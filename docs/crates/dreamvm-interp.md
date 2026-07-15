@@ -67,6 +67,13 @@ temporary host path rather than using interpreter-global storage. This keeps
 the ordinary file-device protocol while tying cleanup and cache identity to
 the VM-owned resolver.
 
+`InitArgs` also carries values consumed through `-configfd`. The
+`init:get_configfd/1` and `init:set_configfd/2` serve that VM-local cache to
+OTP's application controller, while `init:script_name/0` supplies the concrete
+boot path used for relative configuration includes. This mirrors the state the
+C runtime keeps in its `init` process and avoids rereading a closed descriptor
+on restart.
+
 ## Dispatch
 
 `Dispatcher<P>` drives the instruction loop. The hot path keeps the instruction

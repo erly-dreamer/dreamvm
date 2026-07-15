@@ -1251,6 +1251,7 @@ dependencies = [
  "dreamvm-trace",
  "erly-beam-format",
  "erly-erl-term",
+ "erly-etf",
  "erly-symbols",
  "imbl",
  "smallvec",

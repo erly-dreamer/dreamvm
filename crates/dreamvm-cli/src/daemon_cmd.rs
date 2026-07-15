@@ -20,7 +20,7 @@
 //!   cleanly: `stop_listening` (unregister EPMD) + disconnect peers.
 //!
 //! `--check` performs steps 1-2 + the banner, then parses the same
-//! `--boot-app` / `--sys-config` (+ vm.args `-config`) env-config files the
+//! `--boot-app` / `--sys-config` (+ vm.args `-config` / `-configfd`) env-config sources the
 //! launch path reads, and exits 0 without binding any socket: a dry-run that
 //! validates the real launch configuration.
 //!
@@ -66,7 +66,7 @@ use dreamvm_node::{
 use dreamvm_sched::Scheduler;
 
 use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
-use crate::{EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
+use crate::{EXIT_EXCEPTION, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
 
 /// The ceiling on the dirty/offload trap pool -- tokio's blocking pool, where
 /// every `#[bif(flavor = dirty_cpu | dirty_io)]` body and every `spawn_blocking`
@@ -194,6 +194,13 @@ pub enum BeamEnvMode {
     Inherit,
     /// Do not inherit host variables. DREAM adds a private PATH and HOME fallback.
     Empty,
+}
+
+#[derive(Debug)]
+struct LoadedSysConfig {
+    display: String,
+    config: erly_config::SysConfig,
+    configfd_cache: Option<(i32, erly_etf::Term)>,
 }
 
 /// Arguments for `dreamvm daemon` and `dreamvm erl`.
@@ -353,6 +360,15 @@ pub struct DaemonArgs {
     /// `-boot`/`--boot` (that boot script owns its own erlangrc decision).
     #[arg(skip)]
     pub eval_erlangrc: bool,
+
+    /// Parsed `-config` and `-configfd` inputs in their command-line order.
+    ///
+    /// This is internal launch state, prepared once before boot. In particular,
+    /// a configuration descriptor is consumed and closed only once, while the
+    /// resulting term remains available to every configuration consumer and a
+    /// later `init:restart` path.
+    #[arg(skip)]
+    loaded_sys_config: Option<Vec<LoadedSysConfig>>,
 
     /// Crashdump format: `text` (OTP-compatible `erl_crash.dump`), `cbor`
     /// (DREAM-native CBOR), or `both` (the default). `text` enables
@@ -563,6 +579,7 @@ pub(crate) fn run_as_erl_tool_with_bundle(
         // `eval_erlangrc` derivation above); every other launcher (erlc/escript/
         // iex/elixir/... and the `peer` self-spawn) resolves to `false` there.
         eval_erlangrc,
+        loaded_sys_config: None,
         crashdump_format: None,
         erl_flags,
     };
@@ -700,9 +717,9 @@ fn erlexec_value_skip(erl_flags: &[String], flag_index: usize) -> usize {
 
     match tok {
         "-env" => fixed_erlexec_value_skip(rest, 2),
-        "-name" | "-sname" | "-proto_dist" | "-epmd" | "-start_epmd" | "-configfd"
-        | "-emu_type" | "-emu_flavor" | "-boot" => fixed_erlexec_value_skip(rest, 1),
-        "-config" => rest.iter().take_while(|t| !is_erl_flag_token(t)).count(),
+        "-name" | "-sname" | "-proto_dist" | "-epmd" | "-start_epmd" | "-emu_type"
+        | "-emu_flavor" | "-boot" => fixed_erlexec_value_skip(rest, 1),
+        "-config" | "-configfd" => rest.iter().take_while(|t| !is_erl_flag_token(t)).count(),
         // `-smp` consumes ONE following token only when it is a mode word
         // (`auto`/`enable`/`disable`); any other token is left for the next
         // flag. Mirrors erlexec.c's pre-scan, which `i++`s only on those three
@@ -947,6 +964,11 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-smp" | "-smpenable" | "-smpauto" | "-nohup" | "-no_epmd"
         | "-detached" => Passthrough,
 
+        // POSIX inherited descriptors are consumed and closed before boot.
+        // Other targets keep the flag loud until they have an equivalent
+        // ownership-preserving descriptor API.
+        "-configfd" if cfg!(unix) => Supported,
+
         // Recognised erlexec/front-end flags whose OTP behaviour DREAM does
         // not yet reproduce. Failing loud is the CB-4f discovery discipline.
         "-configfd"
@@ -1169,6 +1191,12 @@ struct DaemonError {
 }
 
 impl DaemonError {
+    fn exception(message: impl Into<String>) -> Self {
+        Self {
+            code: EXIT_EXCEPTION,
+            message: message.into(),
+        }
+    }
     fn usage(message: impl Into<String>) -> Self {
         Self {
             code: EXIT_USAGE,
@@ -1256,6 +1284,17 @@ fn run_inner(
     } else {
         None
     };
+
+    // Configuration descriptors are one-shot process resources. Read and
+    // close them once, before any dry-run or runtime consumer inspects the
+    // application environment, and keep the parsed value for the lifetime of
+    // this VM. File-backed sources are prepared in the same pass so `-config`
+    // and `-configfd` retain their exact interleaved command-line order.
+    args.loaded_sys_config = Some(load_daemon_sys_configs(
+        &args,
+        release_layout.as_ref(),
+        &bundle,
+    )?);
 
     // 1b. Resolve VmConfig via B2's precedence chain. The mapping logic lives in
     //     dreamvm-config; the CLI only fills the override structs and calls
@@ -3499,12 +3538,9 @@ async fn run_node(
             .or_default()
             .push(vec![port_str.clone()]);
         ordered.push(("epmd_port".to_owned(), vec![port_str]));
-        let updated = dreamvm_interp::InitArgs {
-            flags,
-            ordered_flags: ordered,
-            plain_arguments: current.plain_arguments.clone(),
-            interactive_shell: current.interactive_shell,
-        };
+        let mut updated = current.as_ref().clone();
+        updated.flags = flags;
+        updated.ordered_flags = ordered;
         scheduler.set_init_args(updated);
     }
 
@@ -3780,27 +3816,23 @@ fn stdin_is_dev_null() -> bool {
     false
 }
 
-/// Seed `.app` env then `sys.config` into the scheduler's `ac_tab` at boot
-/// order (the B2 ingestion consumer). A malformed config file is a loud usage
-/// error -- operator-facing startup, fail fast with a clear diagnostic.
+/// Seed `.app` env then application configuration into the scheduler's
+/// `ac_tab` at boot order (the B2 ingestion consumer). Malformed input is a
+/// loud startup error with its file path or descriptor spelling.
 ///
-/// ## Multi-file stacking (OTP `-config` parity)
+/// ## Ordered stacking (OTP `-config` / `-configfd` parity)
 ///
-/// OTP's `erl` accepts multiple `-config` flags on the command line
-/// (`erlexec.c::process_args` accumulates them in `config_scripts[]`, then
-/// adds each as a `-config` init arg; `application_controller.erl::get_config`
-/// loads and merges them in source order). DREAM mirrors this: all sources are
-/// applied in command-line order, later files override earlier ones per key per
-/// app (last-wins).
+/// OTP's `erl` accepts multiple files and inherited descriptors. The
+/// application controller flattens both flag types from `init:get_arguments/0`
+/// and merges them in source order. DREAM mirrors this: later sources override
+/// earlier ones per application key.
 ///
 /// Source order (within rung 2), lowest to highest precedence (ETS last-wins):
 /// 0. Release-discovered `sys.config` (lowest -- only when no `--sys-config`
 ///    given and a layout was found).
 /// 1. `--sys-config` paths, in the order they appear on the command line.
-/// 2. Any `-config PATH` entries from `--vm-args` / trailing `erl_flags`,
-///    appended after the explicit flags (OTP-faithful: later flags override
-///    earlier ones; `erl_flags -config` wins over `--sys-config` just as
-///    `-config b` wins over `-config a` in OTP's erlexec.c processing).
+/// 2. `-config PATH...` and `-configfd FD...` entries from `--vm-args` and
+///    trailing `erl_flags`, preserving their interleaved source order.
 ///
 /// Collect application-environment tuples from all configured sources.
 ///
@@ -3809,8 +3841,8 @@ fn stdin_is_dev_null() -> bool {
 /// 1. `.app` env defaults (rung 1, from `--boot-app` files).
 /// 2. Release-discovered `sys.config` (source 0, lowest sys.config precedence).
 /// 3. Explicit `--sys-config` files (source 1).
-/// 4. `-config` entries from the effective `vm.args` file (source 2a).
-/// 5. `-config` entries from inline `erl_flags` (source 2b, highest overall).
+/// 4. Ordered `-config` and `-configfd` entries from the effective `vm.args`.
+/// 5. Ordered entries from inline `erl_flags` (highest overall).
 ///
 /// No ETS writes. The tuples are handed to `run_start_apps`, which emits one
 /// `BootInstruction::Apply(ets:insert(ac_tab, {{env, App, Key}, Val}))` per
@@ -3820,12 +3852,422 @@ fn stdin_is_dev_null() -> bool {
 /// OTP references:
 /// - `application_controller.erl:544` -- `ets:new(ac_tab, ...)` in `init/2`.
 /// - `application_controller.erl:927` -- `set_env_l/2` writes env after AC starts.
+#[derive(Debug)]
+enum SysConfigSource {
+    File(PathBuf),
+    ConfigFd { spelling: String, descriptor: i32 },
+}
+
+const CONFIG_FD_MAX_BYTES: usize = 128 * 1024 * 1024;
+const CONFIG_FD_WARNING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn otp_config_path(raw: &str) -> PathBuf {
+    if raw.ends_with(".config") {
+        PathBuf::from(raw)
+    } else {
+        PathBuf::from(format!("{raw}.config"))
+    }
+}
+
+fn parse_config_descriptor(spelling: &str) -> Result<i32, DaemonError> {
+    let digit_count = spelling.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, suffix) = spelling.split_at(digit_count);
+    if digits.is_empty() {
+        return Err(DaemonError::exception(format!(
+            "-configfd {spelling}: incorrect file descriptor format; expected FD or FD.config"
+        )));
+    }
+    if !suffix.is_empty() && suffix != ".config" {
+        return Err(DaemonError::exception(format!(
+            "-configfd {spelling}: cannot parse file descriptor type {suffix}"
+        )));
+    }
+    digits.parse::<i32>().map_err(|_| {
+        DaemonError::exception(format!(
+            "-configfd {spelling}: file descriptor is outside the platform range"
+        ))
+    })
+}
+
+fn append_vm_config_sources(
+    sources: &mut Vec<SysConfigSource>,
+    parsed: &erly_config::VmArgs,
+) -> Result<(), DaemonError> {
+    for flag in &parsed.flags {
+        match flag.name.as_str() {
+            "-config" => {
+                for path in &flag.args {
+                    sources.push(SysConfigSource::File(otp_config_path(path)));
+                }
+            }
+            "-configfd" => {
+                if flag.args.is_empty() {
+                    return Err(DaemonError::exception(
+                        "-configfd requires at least one file descriptor",
+                    ));
+                }
+                for spelling in &flag.args {
+                    sources.push(SysConfigSource::ConfigFd {
+                        spelling: spelling.clone(),
+                        descriptor: parse_config_descriptor(spelling)?,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn daemon_sys_config_sources(
+    args: &DaemonArgs,
+    release_layout: Option<&crate::release_layout::ReleaseLayout>,
+) -> Result<Vec<SysConfigSource>, DaemonError> {
+    let mut sources = Vec::new();
+
+    if args.sys_config.is_empty()
+        && let Some(layout) = release_layout
+    {
+        sources.push(SysConfigSource::File(layout.sys_config.clone()));
+    }
+    sources.extend(args.sys_config.iter().cloned().map(SysConfigSource::File));
+
+    let effective_vm_args = args
+        .vm_args
+        .as_deref()
+        .or_else(|| release_layout.map(|layout| layout.vm_args.as_path()));
+    if let Some(path) = effective_vm_args
+        && let Ok(parsed) = read_vm_args(path)
+    {
+        append_vm_config_sources(&mut sources, &parsed)?;
+    }
+    if !args.erl_flags.is_empty() {
+        append_vm_config_sources(&mut sources, &erl_flags_to_vm_args(&args.erl_flags))?;
+    }
+
+    Ok(sources)
+}
+
+#[cfg(unix)]
+fn read_config_descriptor(descriptor: i32) -> Result<Vec<u8>, DaemonError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    // Linux resolves /proc/self/fd/N to the underlying regular file but opens
+    // it with a fresh file description at offset zero. OTP reads the inherited
+    // descriptor at its current offset, so remember that offset before making
+    // the safe duplicate below. Pipes and sockets are not seekable and do not
+    // need this adjustment.
+    #[cfg(target_os = "linux")]
+    let inherited_position = std::fs::read_to_string(format!("/proc/self/fdinfo/{descriptor}"))
+        .ok()
+        .and_then(|info| {
+            info.lines().find_map(|line| {
+                line.strip_prefix("pos:")
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+            })
+        });
+    #[cfg(not(target_os = "linux"))]
+    let inherited_position = None;
+
+    let proc_path = PathBuf::from(format!("/proc/self/fd/{descriptor}"));
+    let dev_path = PathBuf::from(format!("/dev/fd/{descriptor}"));
+    let duplicate = std::fs::File::open(&proc_path).or_else(|_| std::fs::File::open(&dev_path));
+    let mut duplicate = match duplicate {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = nix::unistd::close(descriptor);
+            return Err(DaemonError::exception(format!(
+                "-configfd {descriptor}: could not read from file descriptor: {error}"
+            )));
+        }
+    };
+    if duplicate
+        .metadata()
+        .is_ok_and(|metadata| metadata.is_file())
+        && let Some(position) = inherited_position
+        && let Err(error) = duplicate.seek(SeekFrom::Start(position))
+    {
+        drop(duplicate);
+        let _ = nix::unistd::close(descriptor);
+        return Err(DaemonError::exception(format!(
+            "-configfd {descriptor}: could not preserve inherited file offset: {error}"
+        )));
+    }
+
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let reader = std::thread::Builder::new()
+        .name(format!("dreamvm-configfd-{descriptor}"))
+        .spawn(move || {
+            let mut duplicate = duplicate;
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            let result = loop {
+                if bytes.len() > CONFIG_FD_MAX_BYTES {
+                    break Err(format!(
+                        "maximum configuration size of {CONFIG_FD_MAX_BYTES} bytes exceeded"
+                    ));
+                }
+                match duplicate.read(&mut chunk) {
+                    Ok(0) => break Ok(bytes),
+                    Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+                    Err(error) => break Err(error.to_string()),
+                }
+            };
+            drop(duplicate);
+            let result = match nix::unistd::close(descriptor) {
+                Ok(()) => result,
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = sender.send(result);
+        })
+        .map_err(|error| {
+            let _ = nix::unistd::close(descriptor);
+            DaemonError::exception(format!(
+                "-configfd {descriptor}: could not start descriptor reader: {error}"
+            ))
+        })?;
+
+    let result = loop {
+        match receiver.recv_timeout(CONFIG_FD_WARNING_INTERVAL) {
+            Ok(result) => break result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!(
+                    "warning: slow -configfd descriptor {descriptor}; DREAM will continue \
+                     reading until EOF"
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break Err("configuration descriptor reader stopped unexpectedly".to_owned());
+            }
+        }
+    };
+    let _ = reader.join();
+    result.map_err(|error| {
+        DaemonError::exception(format!(
+            "-configfd {descriptor}: could not read from file descriptor: {error}"
+        ))
+    })
+}
+
+#[cfg(not(unix))]
+fn read_config_descriptor(descriptor: i32) -> Result<Vec<u8>, DaemonError> {
+    Err(DaemonError::usage(format!(
+        "-configfd {descriptor} is not supported on this platform"
+    )))
+}
+
+fn read_sys_config_include(
+    raw: &str,
+    base_dir: &Path,
+    embedded: Option<&dreamvm_code_server::EmbeddedArchive>,
+) -> std::io::Result<Vec<u8>> {
+    let relative = otp_config_path(raw);
+    let preferred = base_dir.join(&relative);
+    if let Some(archive) = embedded
+        && let Some(bytes) = archive.read_file(&preferred)
+    {
+        return Ok(bytes);
+    }
+    if preferred.exists() {
+        return std::fs::read(preferred);
+    }
+    std::fs::read(relative)
+}
+
+fn parse_loaded_sys_config(
+    bytes: &[u8],
+    display: String,
+    include_dir: &Path,
+    embedded: Option<&dreamvm_code_server::EmbeddedArchive>,
+    descriptor: Option<i32>,
+) -> Result<LoadedSysConfig, DaemonError> {
+    let descriptor_source = descriptor.is_some();
+    let config = erly_config::parse_sys_config(bytes).map_err(|error| {
+        let message = format!("{display}: {error}");
+        if descriptor_source {
+            DaemonError::exception(message)
+        } else {
+            DaemonError::usage(message)
+        }
+    })?;
+    let configfd_cache = descriptor.map(|fd| (fd, sys_config_to_etf(&config)));
+    let config = config
+        .resolved_with(|path| read_sys_config_include(path, include_dir, embedded))
+        .map_err(|error| {
+            let message = format!("{display}: {error}");
+            if descriptor_source {
+                DaemonError::exception(message)
+            } else {
+                DaemonError::usage(message)
+            }
+        })?;
+    Ok(LoadedSysConfig {
+        display,
+        config,
+        configfd_cache,
+    })
+}
+
+fn sys_config_to_etf(config: &erly_config::SysConfig) -> erly_etf::Term {
+    use erly_config::SysConfigEntry;
+    use erly_etf::Term;
+
+    let entries = config
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            SysConfigEntry::App { name, env } => {
+                let env = env
+                    .iter()
+                    .map(|(key, value)| Term::Tuple(vec![Term::Atom(key.clone()), value.clone()]))
+                    .collect();
+                Term::Tuple(vec![
+                    Term::Atom(name.clone()),
+                    Term::List {
+                        elements: env,
+                        tail: Box::new(Term::Nil),
+                    },
+                ])
+            }
+            SysConfigEntry::Include { path } => Term::List {
+                elements: path.chars().map(|ch| Term::Integer(ch as i32)).collect(),
+                tail: Box::new(Term::Nil),
+            },
+        })
+        .collect();
+    Term::List {
+        elements: entries,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn configfd_boot_context(
+    args: &DaemonArgs,
+    bundle: &dreamvm_code_server::RuntimeBundle,
+) -> Result<(PathBuf, Option<dreamvm_code_server::EmbeddedArchive>), DaemonError> {
+    if let Some(path) = args.boot.as_deref()
+        && path.is_file()
+    {
+        return Ok((
+            path.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf(),
+            None,
+        ));
+    }
+
+    let otp = resolve_otp_source(args, bundle)?;
+    let raw = args
+        .boot
+        .as_deref()
+        .and_then(Path::to_str)
+        .unwrap_or("start");
+    let boot = resolve_boot_value(raw, &otp).ok_or_else(|| {
+        DaemonError::exception(format!(
+            "-configfd: cannot resolve boot script {raw:?} for relative include paths"
+        ))
+    })?;
+    let dir = boot
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let embedded = match otp {
+        OtpSource::Embedded(archive) => Some(archive),
+        OtpSource::OnDisk(_) => None,
+    };
+    Ok((dir, embedded))
+}
+
+fn load_daemon_sys_configs(
+    args: &DaemonArgs,
+    release_layout: Option<&crate::release_layout::ReleaseLayout>,
+    bundle: &dreamvm_code_server::RuntimeBundle,
+) -> Result<Vec<LoadedSysConfig>, DaemonError> {
+    let sources = daemon_sys_config_sources(args, release_layout)?;
+    let needs_descriptor = sources
+        .iter()
+        .any(|source| matches!(source, SysConfigSource::ConfigFd { .. }));
+    let (descriptor_include_dir, embedded) = if needs_descriptor {
+        let (dir, embedded) = configfd_boot_context(args, bundle)?;
+        (Some(dir), embedded)
+    } else {
+        (None, None)
+    };
+    let mut descriptor_cache = std::collections::HashMap::<i32, Vec<u8>>::new();
+    let mut loaded = Vec::with_capacity(sources.len());
+
+    for source in sources {
+        match source {
+            SysConfigSource::File(path) => {
+                let bytes = std::fs::read(&path).map_err(|error| {
+                    DaemonError::usage(format!("cannot read {}: {error}", path.display()))
+                })?;
+                let include_dir = path.parent().unwrap_or_else(|| Path::new("."));
+                loaded.push(parse_loaded_sys_config(
+                    &bytes,
+                    path.display().to_string(),
+                    include_dir,
+                    None,
+                    None,
+                )?);
+            }
+            SysConfigSource::ConfigFd {
+                spelling,
+                descriptor,
+            } => {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    descriptor_cache.entry(descriptor)
+                {
+                    entry.insert(read_config_descriptor(descriptor)?);
+                }
+                let bytes = descriptor_cache
+                    .get(&descriptor)
+                    .expect("descriptor bytes inserted above");
+                loaded.push(parse_loaded_sys_config(
+                    bytes,
+                    format!("configuration from file descriptor {spelling}"),
+                    descriptor_include_dir
+                        .as_deref()
+                        .expect("descriptor sources have a boot directory"),
+                    embedded.as_ref(),
+                    Some(descriptor),
+                )?);
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+fn load_unprepared_file_sys_configs(
+    args: &DaemonArgs,
+    release_layout: Option<&crate::release_layout::ReleaseLayout>,
+) -> Result<Vec<LoadedSysConfig>, DaemonError> {
+    let mut loaded = Vec::new();
+    for source in daemon_sys_config_sources(args, release_layout)? {
+        let SysConfigSource::File(path) = source else {
+            return Err(DaemonError::exception(
+                "internal error: -configfd was not prepared before configuration use",
+            ));
+        };
+        let bytes = std::fs::read(&path).map_err(|error| {
+            DaemonError::usage(format!("cannot read {}: {error}", path.display()))
+        })?;
+        let include_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        loaded.push(parse_loaded_sys_config(
+            &bytes,
+            path.display().to_string(),
+            include_dir,
+            None,
+            None,
+        )?);
+    }
+    Ok(loaded)
+}
+
 fn collect_daemon_env_tuples(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
 ) -> Result<Vec<EnvTuple>, DaemonError> {
-    use erly_config::parse_sys_config;
-
     let mut tuples: Vec<EnvTuple> = Vec::new();
 
     // Rung 1: `.app` env defaults (lowest precedence for their app/key).
@@ -3837,61 +4279,15 @@ fn collect_daemon_env_tuples(
         tuples.extend(collect_env_tuples_from_app(&app));
     }
 
-    // Rung 2: `sys.config` overrides -- collected in source order.
-    // Later entries in the list override earlier ones for the same (app, key)
-    // because the Apply directives execute in sequence and ets:insert is
-    // last-wins for duplicate keys in a set table.
-    let mut sys_paths: Vec<PathBuf> = Vec::new();
-
-    // Source 0 (lowest sys.config precedence): release-discovered sys.config.
-    // Only applied when `--sys-config` is absent (explicit flag fully replaces
-    // the release default at this rung).
-    if args.sys_config.is_empty()
-        && let Some(layout) = release_layout
-    {
-        sys_paths.push(layout.sys_config.clone());
-    }
-
-    // Source 1: explicit --sys-config paths (override the release default).
-    sys_paths.extend(args.sys_config.iter().cloned());
-
-    // Source 2a: -config entries from the effective vm.args file (includes
-    // release-discovered vm.args when no --vm-args flag was given).
-    let effective_vm_args = args
-        .vm_args
-        .as_deref()
-        .or_else(|| release_layout.map(|l| l.vm_args.as_path()));
-    if let Some(vm_args_path) = effective_vm_args
-        && let Ok(parsed) = read_vm_args(vm_args_path)
-    {
-        for flag in &parsed.flags {
-            if flag.name == "-config"
-                && let Some(path_str) = flag.args.first()
-            {
-                sys_paths.push(PathBuf::from(path_str.as_str()));
-            }
-        }
-    }
-
-    // Source 2b: -config entries from inline trailing erl_flags (highest
-    // overall precedence -- appended last).
-    if !args.erl_flags.is_empty() {
-        for flag in &erl_flags_to_vm_args(&args.erl_flags).flags {
-            if flag.name == "-config"
-                && let Some(path_str) = flag.args.first()
-            {
-                sys_paths.push(PathBuf::from(path_str.as_str()));
-            }
-        }
-    }
-
-    // Parse each sys.config file and collect tuples in order.
-    for sys_path in &sys_paths {
-        let bytes = std::fs::read(sys_path)
-            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", sys_path.display())))?;
-        let cfg = parse_sys_config(&bytes)
-            .map_err(|e| DaemonError::usage(format!("{}: {e}", sys_path.display())))?;
-        tuples.extend(collect_env_tuples_from_sys_config(&cfg));
+    let fallback;
+    let configs = if let Some(configs) = args.loaded_sys_config.as_deref() {
+        configs
+    } else {
+        fallback = load_unprepared_file_sys_configs(args, release_layout)?;
+        &fallback
+    };
+    for loaded in configs {
+        tuples.extend(collect_env_tuples_from_sys_config(&loaded.config));
     }
 
     Ok(tuples)
@@ -4954,9 +5350,15 @@ fn configure_init_args(
         pairs.push(("-noshell".to_owned(), Vec::new()));
     }
 
+    let config_descriptors = args
+        .loaded_sys_config
+        .iter()
+        .flatten()
+        .filter_map(|loaded| loaded.configfd_cache.clone());
     let init_args = dreamvm_sched::InitArgs::from_pairs(pairs)
         .with_plain_arguments(plain_args)
-        .with_interactive_shell(args.shell);
+        .with_interactive_shell(args.shell)
+        .with_config_descriptors(config_descriptors);
     scheduler.set_init_args(init_args);
     Ok(deferred_remsh)
 }
@@ -7303,12 +7705,9 @@ fn clear_deferred_remsh_noshell(scheduler: &mut Scheduler) {
     {
         ordered_flags.remove(index);
     }
-    let updated = dreamvm_interp::InitArgs {
-        flags,
-        ordered_flags,
-        plain_arguments: current.plain_arguments.clone(),
-        interactive_shell: current.interactive_shell,
-    };
+    let mut updated = current.as_ref().clone();
+    updated.flags = flags;
+    updated.ordered_flags = ordered_flags;
     scheduler.set_init_args(updated);
 }
 
@@ -7697,67 +8096,26 @@ fn extract_sync_nodes_config(
     args: &DaemonArgs,
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
 ) -> Result<SyncNodesConfig, DaemonError> {
-    use erly_config::parse_sys_config;
+    let fallback;
+    let configs = if let Some(configs) = args.loaded_sys_config.as_deref() {
+        configs
+    } else {
+        fallback = load_unprepared_file_sys_configs(args, release_layout)?;
+        &fallback
+    };
 
-    // Collect sys.config paths in the same order as `collect_daemon_env_tuples`:
-    // release-discovered first (lowest precedence), then explicit --sys-config
-    // flags, then -config entries from vm.args / erl_flags.
-    let mut sys_paths: Vec<std::path::PathBuf> = Vec::new();
-
-    if args.sys_config.is_empty()
-        && let Some(layout) = release_layout
-    {
-        sys_paths.push(layout.sys_config.clone());
-    }
-    sys_paths.extend(args.sys_config.iter().cloned());
-
-    // -config entries from the effective vm.args file.
-    let effective_vm_args = args
-        .vm_args
-        .as_deref()
-        .or_else(|| release_layout.map(|l| l.vm_args.as_path()));
-    if let Some(vm_args_path) = effective_vm_args
-        && let Ok(parsed) = read_vm_args(vm_args_path)
-    {
-        for flag in &parsed.flags {
-            if flag.name == "-config"
-                && let Some(path_str) = flag.args.first()
-            {
-                sys_paths.push(std::path::PathBuf::from(path_str.as_str()));
-            }
-        }
-    }
-    // -config entries from inline erl_flags.
-    if !args.erl_flags.is_empty() {
-        for flag in &erl_flags_to_vm_args(&args.erl_flags).flags {
-            if flag.name == "-config"
-                && let Some(path_str) = flag.args.first()
-            {
-                sys_paths.push(std::path::PathBuf::from(path_str.as_str()));
-            }
-        }
-    }
-
-    // Fold all sources: later files override earlier ones (last-wins). We
-    // re-parse each file and call `extract_kernel_sync_nodes` on it, then
-    // merge: a non-empty field from a later file overrides the earlier value.
-    // An unreadable or unparseable file is silently skipped (resilience.md:
-    // collect_daemon_env_tuples already reported the error; do not double-fault here).
+    // Fold all sources in their original order. The shared prepared values
+    // ensure descriptors are not read twice and every consumer sees the same
+    // include expansion and precedence.
     let mut result = SyncNodesConfig::default();
-    for path in &sys_paths {
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        let Ok(cfg) = parse_sys_config(&bytes) else {
-            continue;
-        };
+    for loaded in configs {
         // A malformed sync_nodes_* value is a hard boot error, not a skip: OTP
         // throws `{error, {badopt, ...}}` when the kernel application starts,
         // so DREAM fails the daemon loud here rather than silently coercing.
-        let extracted = extract_kernel_sync_nodes(&cfg).map_err(|e| {
+        let extracted = extract_kernel_sync_nodes(&loaded.config).map_err(|e| {
             DaemonError::usage(format!(
                 "invalid kernel sync_nodes configuration in {}: {e}",
-                path.display()
+                loaded.display
             ))
         })?;
         // Last-wins: a file that explicitly sets a field overrides prior files.
@@ -7799,54 +8157,19 @@ fn extract_format_depth_config(
     release_layout: Option<&crate::release_layout::ReleaseLayout>,
 ) -> Option<i64> {
     use dreamvm_config::extract_kernel_format_depth;
-    use erly_config::parse_sys_config;
 
-    // Collect sys.config paths in the same precedence order as
-    // `extract_sync_nodes_config`.
-    let mut sys_paths: Vec<std::path::PathBuf> = Vec::new();
+    let fallback;
+    let configs = if let Some(configs) = args.loaded_sys_config.as_deref() {
+        configs
+    } else {
+        fallback = load_unprepared_file_sys_configs(args, release_layout).ok()?;
+        &fallback
+    };
 
-    if args.sys_config.is_empty()
-        && let Some(layout) = release_layout
-    {
-        sys_paths.push(layout.sys_config.clone());
-    }
-    sys_paths.extend(args.sys_config.iter().cloned());
-
-    let effective_vm_args = args
-        .vm_args
-        .as_deref()
-        .or_else(|| release_layout.map(|l| l.vm_args.as_path()));
-    if let Some(vm_args_path) = effective_vm_args
-        && let Ok(parsed) = read_vm_args(vm_args_path)
-    {
-        for flag in &parsed.flags {
-            if flag.name == "-config"
-                && let Some(path_str) = flag.args.first()
-            {
-                sys_paths.push(std::path::PathBuf::from(path_str.as_str()));
-            }
-        }
-    }
-    if !args.erl_flags.is_empty() {
-        for flag in &erl_flags_to_vm_args(&args.erl_flags).flags {
-            if flag.name == "-config"
-                && let Some(path_str) = flag.args.first()
-            {
-                sys_paths.push(std::path::PathBuf::from(path_str.as_str()));
-            }
-        }
-    }
-
-    // Last-wins: walk every source and keep the last file that sets the key.
+    // Last-wins: walk every source and keep the last one that sets the key.
     let mut depth: Option<i64> = None;
-    for path in &sys_paths {
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        let Ok(cfg) = parse_sys_config(&bytes) else {
-            continue;
-        };
-        if let Some(d) = extract_kernel_format_depth(&cfg) {
+    for loaded in configs {
+        if let Some(d) = extract_kernel_format_depth(&loaded.config) {
             depth = Some(d);
         }
     }
@@ -12019,6 +12342,7 @@ mod tests {
             check: false,
             shell: false,
             eval_erlangrc: false,
+            loaded_sys_config: None,
             crashdump_format: None,
             erl_flags: Vec::new(),
         }
@@ -12779,6 +13103,63 @@ mod tests {
         .expect("supported/passthrough flags must not raise");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn compat_support_accepts_all_configfd_values_as_one_flag() {
+        check_compat_flag_support("erl", &flags(&["-configfd", "3", "4.config", "-noshell"]))
+            .expect("every descriptor belongs to the supported -configfd flag");
+        assert_eq!(
+            erlexec_value_skip(&flags(&["-configfd", "3", "4.config", "-noshell"]), 0),
+            2
+        );
+    }
+
+    #[test]
+    fn configfd_parser_accepts_only_otp_descriptor_spellings() {
+        assert_eq!(parse_config_descriptor("3").unwrap(), 3);
+        assert_eq!(parse_config_descriptor("3.config").unwrap(), 3);
+        assert!(parse_config_descriptor("invalid").is_err());
+        assert!(parse_config_descriptor("3.bad").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configfd_reader_consumes_and_closes_inherited_descriptor() {
+        use std::os::fd::IntoRawFd;
+
+        let (reader, writer) = rustix::pipe::pipe().expect("create configuration pipe");
+        rustix::io::write(&writer, b"[{kernel, [{logger_level, warning}]}].")
+            .expect("write configuration pipe");
+        drop(writer);
+        let descriptor = reader.into_raw_fd();
+
+        let bytes = read_config_descriptor(descriptor).expect("read configuration descriptor");
+        assert_eq!(bytes, b"[{kernel, [{logger_level, warning}]}].");
+        assert!(
+            std::fs::File::open(format!("/proc/self/fd/{descriptor}"))
+                .or_else(|_| std::fs::File::open(format!("/dev/fd/{descriptor}")))
+                .is_err(),
+            "-configfd must close the descriptor after reaching EOF"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configfd_reader_preserves_an_inherited_regular_file_offset() {
+        use std::io::{Seek, SeekFrom};
+        use std::os::fd::IntoRawFd;
+
+        let mut file = tempfile::tempfile().expect("create configuration file");
+        std::io::Write::write_all(&mut file, b"skip[{kernel, [{logger_level, warning}]}].")
+            .expect("write configuration file");
+        file.seek(SeekFrom::Start(4))
+            .expect("position inherited descriptor");
+        let descriptor = file.into_raw_fd();
+
+        let bytes = read_config_descriptor(descriptor).expect("read from inherited offset");
+        assert_eq!(bytes, b"[{kernel, [{logger_level, warning}]}].");
+    }
+
     #[test]
     fn compat_support_accepts_rebar3_escript_scheduler_flags() {
         check_compat_flag_support("escript", &flags(&["+sbtu", "+A1", "-noshell"]))
@@ -13397,6 +13778,54 @@ mod tests {
             Some(2000),
             "-config via erl_flags must appear last in tuple list for overlapping keys"
         );
+    }
+
+    #[test]
+    fn config_sources_preserve_interleaved_file_and_descriptor_order() {
+        let mut args = bare_daemon_args();
+        args.erl_flags = flags(&[
+            "-config",
+            "first",
+            "second.config",
+            "-configfd",
+            "3",
+            "4.config",
+            "-config",
+            "last",
+        ]);
+
+        let sources = daemon_sys_config_sources(&args, None).expect("valid sources");
+        let rendered = sources
+            .iter()
+            .map(|source| match source {
+                SysConfigSource::File(path) => format!("file:{}", path.display()),
+                SysConfigSource::ConfigFd { spelling, .. } => format!("fd:{spelling}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rendered,
+            [
+                "file:first.config",
+                "file:second.config",
+                "fd:3",
+                "fd:4.config",
+                "file:last.config",
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_env_resolves_otp_string_include_relative_to_parent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root.config");
+        let child = dir.path().join("child.config");
+        std::fs::write(&root, b"[\"child\", {myapp, [{port, 1000}]}].").unwrap();
+        std::fs::write(&child, b"[{myapp, [{port, 2000}]}].").unwrap();
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![root];
+        let tuples = collect_daemon_env_tuples(&args, None).expect("included config loads");
+        assert_eq!(last_int_for(&tuples, "myapp", "port"), Some(1000));
     }
 
     /// A missing path in the middle of a stack is a loud usage error.

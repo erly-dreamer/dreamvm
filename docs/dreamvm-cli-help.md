@@ -174,6 +174,14 @@ supported surface and calls out known gaps. Exit status, standard output, and
 standard error follow the language tool when they are part of its command-line
 contract.
 
+The Erlang launcher accepts `-configfd FD [FD ...]` for supervisors and
+container entry points that pass application configuration through inherited
+descriptors. DREAM reads each descriptor to EOF, closes it, and keeps the
+parsed value available if the VM restarts. Multiple `-config` and `-configfd`
+sources retain their command-line order, so the last value for an application
+key wins just as it does on OTP. This descriptor form is currently available
+on Unix.
+
 Erlang and IEx shells may act as either side of a remote shell connection:
 
 ```console

@@ -141,6 +141,12 @@ tokio = { workspace = true, features = ["signal"] }
 mimalloc = { version = "0.1", optional = true }
 tikv-jemallocator = { version = "0.6", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# `erl -configfd` transfers ownership of an inherited POSIX descriptor to the
+# VM. nix's safe `close` wrapper lets the CLI honor that ownership contract
+# without opening an unsafe-code exception in this composition crate.
+nix = { version = "0.31", default-features = false }
+
 [features]
 # The shipped binary uses the Cheney arena collector. Build without default
 # features to select the safe snapshot reference collector. See ADR 0009 and

@@ -529,6 +529,12 @@ pub struct InitArgs {
     /// in OTP; this is DREAM's substrate switch for choosing between the
     /// non-interactive and interactive `user`-process arms.
     pub interactive_shell: bool,
+    /// Parsed configuration values keyed by inherited descriptor number.
+    ///
+    /// OTP's application controller stores these in the `init` process after
+    /// consuming `-configfd`, so `init:restart/0,1` can reuse the value without
+    /// reading a descriptor that has already reached EOF and been closed.
+    config_descriptors: Arc<std::sync::RwLock<HashMap<i32, erly_etf::Term>>>,
 }
 
 impl InitArgs {
@@ -564,6 +570,7 @@ impl InitArgs {
             ordered_flags,
             plain_arguments: Vec::new(),
             interactive_shell: false,
+            config_descriptors: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
 
@@ -586,6 +593,37 @@ impl InitArgs {
     pub fn with_interactive_shell(mut self, on: bool) -> Self {
         self.interactive_shell = on;
         self
+    }
+
+    /// Attach configuration terms read from inherited file descriptors.
+    ///
+    /// Repeated descriptor ids replace the prior value, matching the cache's
+    /// identity by numeric descriptor rather than by the optional `.config`
+    /// spelling accepted on the command line.
+    pub fn with_config_descriptors<I>(self, descriptors: I) -> Self
+    where
+        I: IntoIterator<Item = (i32, erly_etf::Term)>,
+    {
+        self.config_descriptors
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(descriptors);
+        self
+    }
+
+    fn config_descriptor(&self, descriptor: i32) -> Option<erly_etf::Term> {
+        self.config_descriptors
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&descriptor)
+            .cloned()
+    }
+
+    fn set_config_descriptor(&self, descriptor: i32, config: erly_etf::Term) {
+        self.config_descriptors
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(descriptor, config);
     }
 
     /// Lookup a flag by name. Returns the list of per-occurrence value
@@ -3617,6 +3655,91 @@ fn dispatch_init<P: SchedulingPolicy>(
     let ok_atom = || Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("atom"));
 
     match (func_name, arity) {
+        // init:get_configfd(Fd) -> none | Config
+        //
+        // The CLI reads inherited descriptors to EOF, closes them, and stores
+        // the parsed root term here before boot. OTP's application controller
+        // consults this cache before reading so init:restart reuses the same
+        // value. DREAM has no BEAM init process, making this the VM-local
+        // equivalent of init.erl's `configfdid_to_config` state.
+        ("get_configfd", 1) => {
+            let descriptor = match args[0].view() {
+                ReprView::Int(value) => match i32::try_from(value) {
+                    Ok(descriptor) => descriptor,
+                    Err(_) => return Some(Err(Exception::badarg_no_interner())),
+                },
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            };
+            let Some(config) = ctx
+                .init_args
+                .as_deref()
+                .and_then(|init_args| init_args.config_descriptor(descriptor))
+            else {
+                return Some(Ok(Term::atom(
+                    erly_symbols::Atom::from_utf8(b"none").expect("atom"),
+                )));
+            };
+            Some(
+                dreamvm_etf::etf_to_dream(&config, ctx.atom_table)
+                    .map_err(|_| Exception::badarg_no_interner()),
+            )
+        }
+        // init:set_configfd(Fd, Config) -> ok
+        //
+        // The CLI normally seeds this before boot. Keep the mutation surface
+        // because OTP's exported function updates init's map and pure BEAM
+        // callers are allowed to observe the new value through get_configfd.
+        ("set_configfd", 2) => {
+            let descriptor = match args[0].view() {
+                ReprView::Int(value) => match i32::try_from(value) {
+                    Ok(descriptor) => descriptor,
+                    Err(_) => return Some(Err(Exception::badarg_no_interner())),
+                },
+                _ => return Some(Err(Exception::badarg_no_interner())),
+            };
+            let config = match dreamvm_etf::dream_to_etf(&args[1], ctx.atom_table) {
+                Ok(config) => config,
+                Err(_) => return Some(Err(Exception::badarg_no_interner())),
+            };
+            let Some(init_args) = ctx.init_args.as_deref() else {
+                return Some(Err(Exception::badarg_no_interner()));
+            };
+            init_args.set_config_descriptor(descriptor, config);
+            Some(Ok(ok_atom()))
+        }
+        // init:script_name() -> string()
+        //
+        // Configuration-descriptor string includes are resolved relative to
+        // the active boot script. The real value is the concrete `.boot` path,
+        // including the default `$ROOT/bin/start.boot` when no `-boot` flag was
+        // supplied.
+        ("script_name", 0) => {
+            let requested = ctx
+                .init_args
+                .as_deref()
+                .and_then(|args| args.get("boot"))
+                .and_then(|occurrences| occurrences.last())
+                .and_then(|values| values.first())
+                .map(String::as_str)
+                .unwrap_or("start");
+            let as_given = if requested.ends_with(".boot") {
+                std::path::PathBuf::from(requested)
+            } else {
+                std::path::PathBuf::from(format!("{requested}.boot"))
+            };
+            let resolved = if as_given.is_file() {
+                as_given
+            } else if let Some(root) = root.as_deref() {
+                let requested = requested.strip_prefix("$ROOT/").unwrap_or(requested);
+                let requested = requested.strip_suffix(".boot").unwrap_or(requested);
+                std::path::Path::new(root)
+                    .join("bin")
+                    .join(format!("{requested}.boot"))
+            } else {
+                as_given
+            };
+            Some(Ok(charlist_from_str(&resolved.to_string_lossy())))
+        }
         // init:get_argument(Flag) -> {ok, [[Value, ...]]} | error
         ("get_argument", 1) => {
             init_get_argument_answer(&args[0], root.as_deref(), ctx.init_args.as_deref()).map(Ok)
@@ -32080,16 +32203,27 @@ mod tests {
         func_name: &str,
         init_args: &InitArgs,
     ) -> Option<Result<Term, Exception>> {
+        call_dispatch_init_with_args_and_init_args(func_name, &[], init_args)
+    }
+
+    fn call_dispatch_init_with_args_and_init_args(
+        func_name: &str,
+        args: &[Term],
+        init_args: &InitArgs,
+    ) -> Option<Result<Term, Exception>> {
         use dreamvm_bif_erlang::ProcessBifTable;
         use dreamvm_process::{ProcessTable, SpawnOpts};
 
-        let arity = 0u32;
+        let arity = args.len() as u32;
         let atom_table = std::sync::Arc::new(make_atom_table());
         let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
         let caller_erl_pid = process_table.spawn(SpawnOpts::default());
         let caller_pid = Pid::new(caller_erl_pid);
         let process_bif_table = ProcessBifTable::new();
         let mut process = Process::new(caller_pid);
+        for (index, argument) in args.iter().enumerate() {
+            process.x_regs[index] = argument.clone();
+        }
         let mut halt: Option<i32> = None;
 
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
@@ -32097,6 +32231,45 @@ mod tests {
         ctx.halt_request = Some(&mut halt);
 
         dispatch_init(&mut process, &mut ctx, func_name, arity)
+    }
+
+    #[test]
+    fn init_get_configfd_returns_cached_term_and_none_for_unknown_descriptor() {
+        let cached = erly_etf::Term::List {
+            elements: vec![erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::from_utf8(b"kernel").unwrap()),
+                erly_etf::Term::Nil,
+            ])],
+            tail: Box::new(erly_etf::Term::Nil),
+        };
+        let init_args = InitArgs::new().with_config_descriptors([(3, cached)]);
+
+        let found =
+            call_dispatch_init_with_args_and_init_args("get_configfd", &[Term::int(3)], &init_args)
+                .expect("intercept")
+                .expect("cached term");
+        assert!(matches!(found.view(), ReprView::Cons(_, _)));
+
+        let missing =
+            call_dispatch_init_with_args_and_init_args("get_configfd", &[Term::int(4)], &init_args)
+                .expect("intercept")
+                .expect("none term");
+        assert!(matches!(missing.view(), ReprView::Atom(atom) if atom.atom().as_str() == "none"));
+
+        let set = call_dispatch_init_with_args_and_init_args(
+            "set_configfd",
+            &[Term::int(4), Term::int(99)],
+            &init_args,
+        )
+        .expect("intercept")
+        .expect("set cached term");
+        assert!(matches!(set.view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"));
+
+        let updated =
+            call_dispatch_init_with_args_and_init_args("get_configfd", &[Term::int(4)], &init_args)
+                .expect("intercept")
+                .expect("updated cached term");
+        assert_eq!(updated.as_int(), Some(99));
     }
 
     /// Walk a `[[char()]]` Term and convert to a `Vec<String>`.
