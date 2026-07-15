@@ -196,7 +196,7 @@ pub enum TableType {
 
 /// Hash function recorded in the file header. v0.1 surfaces
 /// the value but does not implement the function; lookup by
-/// key requires reproducing the hash and is deferred.
+/// key requires reproducing the hash (see Known gaps).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashMethod {
     /// `0`. R8 / R9 portable-hash. Deprecated; rare in modern
@@ -259,8 +259,8 @@ pub enum DetsError {
     /// Header trailer self-consistency check failed: the
     /// 4-byte trailer at end-of-file did not match
     /// `eof - fl_base`. Strict parser rejects; permissive
-    /// parser silently accepts (no separate warning is
-    /// surfaced at v0.1 -- see the deferred
+    /// parser silently accepts (surfacing the condition
+    /// through the iterator is deferred; see the
     /// surface-permissive-warnings entry).
     #[error("DETS trailer mismatch (trailer={trailer}, \
              eof={eof}, fl_base={fl_base})")]
@@ -401,10 +401,12 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
 
 ### Out of domain
 
-- **Writing.** v0.1 is read-only. Writing DETS files requires
-  buddy-system allocation and incremental flushes that have
-  no caller in this toolbox; rebuilding via OTP and re-
-  reading is the right shape for analysis tools.
+- **Writing.** This crate is a read-only parser. Writing DETS
+  files requires buddy-system allocation, locking, and
+  incremental flushes: a different responsibility that belongs
+  in a write-side crate, not layered onto a sans-io reader.
+  Callers that need to produce DETS files drive `dets:open_file/2`
+  against a real OTP node and re-read the result with this crate.
 - **Repair.** OTP rewrites `NOT_PROPERLY_CLOSED` files in
   place. Sans-io discipline forbids in-place rewrites.
   Callers wanting repair drive `dets:open_file/2` against
@@ -417,12 +419,6 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
 - **The bchunk format.** `dets:bchunk/2` is a streaming
   inter-node format used for table copies between live
   nodes; not an on-disk format.
-- **Hash-function reproduction.** `phash` and `phash2` are
-  Erlang-emulator-internal functions; reproducing them
-  faithfully is non-trivial. v0.1 enumerates all objects;
-  callers needing key lookup either filter the iterator or
-  reach for `dets:lookup/2` against a live OTP node.
-  Deferred entry below carries the engineering reason.
 - **Mnesia `.DCL` files.** Disk-log on-disk format. Belongs
   to `erly-disk-log`.
 - **Mnesia `.DAT` schema files.** Mnesia-specific structural
@@ -430,66 +426,66 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
   crate.
 - **Mnesia `.LOG` / `.BUP` files.** Disk-log and backup
   formats; not DETS.
+- **Free-list parsing.** The buddy-system free-lists section
+  (between the segment region and the trailer) is allocator
+  state for the write path. A read-only traversal parser
+  reaches active collections directly via the slot table and
+  has no need for allocator internals.
+- **Streaming `parse(&mut Read)`.** The layout requires random
+  access (header at front, slots in the middle, trailer at
+  end). A streaming variant would add an I/O API to a sans-io
+  crate, crossing the layer boundary this crate is defined by.
+  Callers with files larger than RAM mmap and pass a slice;
+  callers with piped input buffer to a temp file first.
 - **DoS hardening.** Per stewardship trust model, this crate
   trusts user-supplied bytes from the user's own toolchain.
   Pointer bounds-checking and declared-size guards keep us
   panic-free on any input; we do not harden against
   attacker-tuned inputs.
 - **Salsa and async.** ADRs 0002 / 0003. A `erly-dets-salsa`
-  adapter ships when its scope doc earns its place.
+  adapter would be a separate crate with its own scope doc;
+  not layered onto a sans-io foundation crate.
 - **Logging.** Foundation crates return data; they do not
   log.
 
 ### Deferred (with engineering reason)
 
-- **Surface permissive-mode warnings.** When
-  `parse_permissive` accepts a `NotProperlyClosed` flag or a
-  trailer mismatch, v0.1 silently allows iteration without
-  flagging the condition through the iterator surface.
-  Callers that want to know whether the parse was strict
-  vs permissive inspect `header().closed_properly` and
-  recompute the trailer themselves. *Engineering reason:*
-  emitting warnings via the iterator requires either (a)
-  injecting an extra `Result::Err` item at iteration start,
-  which mixes cardinality of "objects" with "diagnostics", or
-  (b) a parallel `warnings()` accessor on `DetsFile`.
-  Choosing between them needs a real caller's read pattern;
-  v0.1 keeps the surface tight.
-- **Lookup by key.** A `lookup(&self, key: &Term)
-  -> Result<Vec<Term>, DetsError>` API is in domain. v0.1
-  defers it. *Engineering reason:* faithful lookup requires
-  reproducing both `phash` (R8/R9) and `phash2` (R10+) byte-
-  for-byte, plus the linear-hashing slot-derivation logic
-  with the `n` / `m` split semantics. The work is bounded
-  but non-trivial (Erlang's phash2 is a fast non-cryptographic
-  hash with specific mixing constants;
-  `dets_v9.erl::slot_position` is the canonical slot
-  derivation). v0.1 ships full traversal which covers every
-  caller use case at correctness cost; lookup is a
-  performance optimisation that earns its place when a
-  caller surfaces a workload where iteration is too slow.
-- **Free-list parsing.** The buddy-system free-lists section
-  (between the segment region and the trailer) carries the
-  allocator state. v0.1 ignores it -- traversal does not
-  need it. *Engineering reason:* free-list interpretation is
-  a write-side concern; readers care only about active
-  collections, which the slot table reaches directly.
-- **Streaming `parse(&mut Read)`.** A streaming-read variant
-  that does not require the file to fit in memory has clear
-  shape but no v0.1 caller. *Engineering reason:* the
-  layout requires random access (header at front, slots in
-  the middle, trailer at end); streaming is implementable
-  via a buffered reader with seeking but adds an I/O API to
-  a sans-io crate. Callers with > RAM files mmap; a
-  read-from-stream variant lands when a caller cannot mmap
-  (e.g. piped input) and articulates a workload.
+- **Surface permissive-mode warnings (speculative ergonomics).**
+  When `parse_permissive` accepts a `NotProperlyClosed` flag
+  or a trailer mismatch, v0.1 silently allows iteration
+  without flagging the condition through the iterator surface.
+  Callers that want to know whether the parse was strict vs
+  permissive inspect `header().closed_properly` and recompute
+  the trailer themselves. *Engineering reason:* emitting
+  warnings via the iterator requires either (a) injecting an
+  extra `Result::Err` item at iteration start, which mixes
+  cardinality of "objects" with "diagnostics", or (b) a
+  parallel `warnings()` accessor on `DetsFile`. This is sugar
+  on an already-complete surface (the header exposes the raw
+  fields); the shape choice waits for a real caller's read
+  pattern to anchor it.
 - **Criterion benchmarks.** Per the stewardship deferred-
   benchmark pattern. *Engineering reason:* DETS reads are
   a cold path in the consuming tools (cluster explorer
   inspecting state once, forensic snapshot import once per
   case). Workload-budget framing in *Performance budget*
-  below establishes the bar; benchmarks land when a
-  caller's workload says they need to.
+  below establishes the "don't be embarrassing" bar; the
+  budget is conservative and named. Benchmarks verify the
+  claim but the claim stands without them for a cold path.
+
+## Known gaps
+
+- **Lookup by key.** A `lookup(&self, key: &Term)
+  -> Result<Vec<Term>, DetsError>` API is in domain: a tool
+  builder or service developer reaching for a DETS reader
+  expects `dets:lookup/2` equivalent, not just full-file
+  traversal. The work is bounded (reproduce `erlang:phash2`
+  mixing constants, implement `slot_position` slot derivation
+  with the `n`/`m` split semantics from `dets_v9.erl:2439`),
+  but has not been done. `Status: ready` is in tension with
+  this gap; v0.1 ships full traversal as a correct-but-slow
+  substitute. The gap should close before the crate is cited
+  as lookup-complete.
 
 ## Definition of done for v0.1
 
@@ -612,8 +608,9 @@ Sans-io per ADR 0002. Pure data + parser. No salsa
    common "filter by key" pattern; the raw shape is one
    less abstraction. This is reversible -- promoting
    `DetsObject` to public-only or demoting to a `terms()`
-   method as well -- and lands when a second caller
-   surfaces.
+   method as well. A second caller pattern would anchor the
+   choice; absent one, the pair shape ships as the more
+   ergonomic default.
 3. **Linear hashing's `n`/`m`/`next` exposure.** v0.1
    surfaces all three on `DetsHeader` since they're free
    information callers may want for correctness checks
@@ -633,11 +630,11 @@ Four load-bearing decisions:
   decision here so a future "should we follow host endianness"
   proposal has the prior reasoning at hand.
 - **Read-only, traversal-only.** The toolbox-test for DETS
-  reads is "give me the tuples". Lookup, repair, write, and
+  reads is "give me the tuples". Repair, write, and
   bchunk are write-shape concerns or live-node concerns
-  that don't fit a sans-io reader. v0.1 ships the read
-  shape complete and surfaces deferred entries with concrete
-  engineering reasons.
+  that don't fit a sans-io reader. v0.1 ships traversal
+  complete; lookup-by-key is an in-domain gap (see Known
+  gaps above).
 - **Pair `(key, object)` instead of raw tuples.** DETS's
   on-disk model already separates the key-prefixed
   collection from the per-object body; surfacing the pair
