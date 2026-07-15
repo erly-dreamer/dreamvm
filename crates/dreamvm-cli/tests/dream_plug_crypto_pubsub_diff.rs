@@ -404,9 +404,10 @@ fn plug_crypto_cross_vm_token_interop() {
          x.me => {:ok, \"cross-vm-me\"}\n\
          x.ptok => {:ok, %{u: 1}}\n";
 
-    let dream_tok =
-        std::env::temp_dir().join(format!("dream_xvm_dream_{}.bin", std::process::id()));
-    let otp_tok = std::env::temp_dir().join(format!("dream_xvm_otp_{}.bin", std::process::id()));
+    // `File.write!/2` replaces an existing file, so closed RAII-owned files
+    // preserve the producer contract while cleaning up on every assertion path.
+    let dream_tok = tempfile("xvm-dream-token", ".bin", b"");
+    let otp_tok = tempfile("xvm-otp-token", ".bin", b"");
 
     // Direction 1: DREAM signs -> OTP verifies.
     let d_sign = run_dream(
@@ -450,9 +451,6 @@ fn plug_crypto_cross_vm_token_interop() {
         &elixir,
         &ebins_str,
     );
-
-    let _ = std::fs::remove_file(&dream_tok);
-    let _ = std::fs::remove_file(&otp_tok);
 
     assert!(!d_verify.timed_out, "DREAM verify timed out");
     assert_eq!(
