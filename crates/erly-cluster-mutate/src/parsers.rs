@@ -2,7 +2,7 @@
 //!
 //! Delegates to `erly-etf`'s canonical helpers where they exist
 //! (`expect_atom`, `expect_bool`, `expect_nonneg_integer`, `expect_pid`).
-//! Local helpers cover shapes not yet in erly-etf's surface.
+//! Local helpers cover shapes `erly-etf` does not expose.
 
 use erly_etf::Term;
 use erly_symbols::Atom;

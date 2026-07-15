@@ -1,18 +1,17 @@
 //! `code` submodule -- OTP code server mutations.
 //!
-//! Delegates wire encoding and reply decoding to `erly-code` (the ready
-//! ADR-0017 sans-io codec crate). Types `PurgeResult` and `SoftPurgeResult`
-//! are re-exports so the two crates cannot drift on wire shape.
-//!
 //! Wraps:
 //! - `code:purge/1` -- kill processes running old code and purge the module.
 //! - `code:soft_purge/1` -- purge only if no processes are running old code.
 //!
+//! Wire encoding and reply decoding delegate to `erly-code`; the re-exported
+//! [`PurgeResult`] and [`SoftPurgeResult`] types keep both crates on the same
+//! wire shape.
+//!
 //! Reference: `lib/kernel/src/code.erl`.
 //!
-//! `HCR-safety / hot-code-reload lattice` is out of domain here; this crate
-//! exposes the primitives. A higher-tier consumer is responsible for any
-//! safety analysis.
+//! This crate exposes the purge primitives only. Deciding whether purging is
+//! safe under hot code reload is the caller's responsibility.
 
 use erly_rpc::{PendingId, Rpc};
 use erly_symbols::Atom;

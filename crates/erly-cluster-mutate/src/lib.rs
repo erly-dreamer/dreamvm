@@ -1,36 +1,90 @@
-//! Mutating BIF-wrapper toolkit for remote OTP cluster state changes.
+//! Build and parse the RPC calls that change state on a remote OTP node:
+//! exit signals, process suspend and resume, code purge, application start
+//! and stop, name registration, process-flag writes, and supervisor child
+//! management.
 //!
-//! The mutating sibling of `erly-cluster`. Where `erly-cluster` provides
-//! read-only introspection, this crate covers verbs that change remote-peer
-//! state: exit signals, process suspension, code purge, application lifecycle,
-//! name registration, and per-process flag writes.
+//! This is the mutating sibling of `erly-cluster`. Where that crate covers
+//! read-only introspection, this one covers verbs that alter the remote
+//! peer. Wire encoding and reply decoding for code purge and supervisor
+//! verbs are delegated to `erly-code` and `erly-supervisor`; the rest is
+//! encoded here.
 //!
-//! ## Sans-io contract
+//! ## Quick start
 //!
-//! Every submodule entry point returns a
-//! `(PendingId, DistMessage, ReplyParser<T>)` triple:
+//! ```
+//! use erly_cluster_mutate::process;
+//! use erly_etf::Term;
+//! use erly_rpc::{LocalCaller, Rpc};
+//! use erly_symbols::{Atom, NodeName, Pid};
+//!
+//! let caller = LocalCaller::try_from_raw(
+//!     NodeName::parse("my@host").expect("valid node name"),
+//!     1,
+//! )
+//! .expect("creation must be nonzero");
+//! let mut rpc = Rpc::new(caller, false);
+//!
+//! let target = Pid::new(Atom::known("peer@host"), 0, 42, 1);
+//! let (_pending_id, _msg, parser) =
+//!     process::exit(&mut rpc, target, Term::Atom(Atom::known("kill")))
+//!         .expect("encode");
+//!
+//! // `erlang:exit/2` returns `true` on success.
+//! let result = parser.parse(Term::Atom(Atom::known("true")));
+//! assert!(result.is_ok());
+//! ```
+//!
+//! ## Background
+//!
+//! Every submodule verb returns a `(PendingId, DistMessage, ReplyParser<T>)`
+//! triple:
 //!
 //! 1. Call the verb to get the triple.
-//! 2. Send the `DistMessage` over your connection.
-//! 3. Poll until `Rpc::poll(pending_id)` is `Ready(reply)`.
-//! 4. Hand the `reply` to `ReplyParser::parse` to get the typed result.
+//! 2. Send the `DistMessage` over your dist connection.
+//! 3. Poll the `Rpc` state machine (with the `PendingId`) until a reply
+//!    arrives.
+//! 4. Hand the reply term to `ReplyParser::parse` for a typed result.
 //!
-//! The `MutateSession` ergonomics layer collapses these four steps into
-//! one call for the synchronous case.
+//! [`MutateSession`] collapses these four steps into one method call for the
+//! synchronous case, borrowing an `Rpc` state machine and an [`Adapter`] and
+//! driving the full round trip with a per-call timeout.
 //!
-//! ## Submodules
+//! ## Main entry points
 //!
-//! - [`process`]: exit signals, process suspension/resumption.
-//! - [`code`]: code purge and soft purge (delegates to `erly-code`).
-//! - [`app`]: application lifecycle (start, stop, ensure_started).
-//! - [`name`]: process name registration.
-//! - [`flag`]: process flag mutations.
-//! - [`supervisor`]: supervisor child management (delegates to `erly-supervisor`).
+//! - [`process`]: exit signals, suspend and resume.
+//! - [`code`]: `code:purge/1` and `code:soft_purge/1` (delegates to
+//!   `erly-code`).
+//! - [`app`]: `application:start/1,2`, `ensure_started/1,2`, `stop/1`.
+//! - [`name`]: `erlang:register/2`, `unregister/1`.
+//! - [`flag`]: `erlang:process_flag/2` and the `/3` `save_calls` form.
+//! - [`supervisor`]: `start_child`, `restart_child`, `terminate_child`,
+//!   `delete_child` (delegates to `erly-supervisor`).
+//! - [`MutateSession`]: synchronous drive loop over a borrowed adapter.
+//! - [`ReplyParser`]: one-shot reply decoder returned by every verb.
+//! - [`MutateError`] / [`ReplyParseError`] / [`SessionError`]: the three
+//!   error domains (encode, decode, session drive).
 //!
-//! See `docs/crates/erly-cluster-mutate.md` for full scope, performance
-//! budget, test strategy, and design decisions.
+//! ## Related crates
 //!
-//! Layer 6 per `crates/xtask/src/main.rs::layer_map`. Sans-io per ADR 0002.
+//! - `erly-cluster`: read-only introspection sibling (process info, node
+//!   stats, system state).
+//! - `erly-code`: sans-io codec for the code server, used by [`code`].
+//! - `erly-supervisor`: sans-io codec for the supervisor module, used by
+//!   [`supervisor`].
+//!
+//! ## Runtime stance
+//!
+//! Sans-io. The submodules are pure functions over an `Rpc` state machine
+//! and `erly_etf::Term` values; no socket, no runtime, no threads.
+//! [`MutateSession`] borrows an [`Adapter`] you supply (for example
+//! `erly-erldist-blocking`'s `DistConnection`), so the runtime choice stays
+//! with the caller.
+//!
+//! One caveat worth knowing up front: `erlang:process_flag/2` targets the
+//! calling process. Called over RPC it runs in the `rex` worker on the
+//! target node, so [`flag::set_flag`] sets the flag on `rex`, not on an
+//! arbitrary pid. The only per-pid form is `save_calls` via
+//! [`flag::set_save_calls`]; see the [`flag`] module for details.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

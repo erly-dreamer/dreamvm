@@ -17,7 +17,7 @@
 //! The only `/3` form that accepts a `Pid` argument is `save_calls`
 //! (`erlang.erl:5517-5521`), which is covered by [`set_save_calls`].
 //!
-//! The `ErrorHandler(Atom)` variant is deferred (cascade risk; see scope doc).
+//! The `error_handler` flag is not modeled in this crate.
 
 use erly_etf::{BigInt, Sign, Term};
 use erly_rpc::{PendingId, Rpc};
@@ -227,9 +227,8 @@ impl MaxHeapSizeOpts {
 
 /// A process flag for `erlang:process_flag/2`.
 ///
-/// Flat enum per scope-doc Q2 resolution. Variants model all 10 documented
-/// flags from `erts/preloaded/src/erlang.erl:8308-8343`; `ErrorHandler` is
-/// deferred (see scope doc).
+/// Models the documented flags from `erts/preloaded/src/erlang.erl:8308-8343`.
+/// The `error_handler` flag is not covered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessFlag {
     /// `trap_exit`: whether the process traps exit signals.
@@ -304,11 +303,9 @@ impl ProcessFlag {
     /// is in the OTP-documented `0..=10000` range (`erlang.erl:8262`,
     /// `:8336`).
     ///
-    /// The raw `ProcessFlag::SaveCalls(u32)` variant remains constructible
-    /// without validation -- pre-1.0 we leave the door open for direct
-    /// construction -- but this is the recommended entry point. Out-of-
-    /// range values would otherwise produce a `BadRpc` at runtime when
-    /// OTP rejects them.
+    /// The raw `ProcessFlag::SaveCalls(u32)` variant is also constructible
+    /// without validation; this is the recommended entry point when you want
+    /// the range checked locally rather than as a remote `BadRpc`.
     pub fn try_save_calls(n: u32) -> Result<Self, FlagOptionsError> {
         if n > SAVE_CALLS_MAX {
             return Err(FlagOptionsError {

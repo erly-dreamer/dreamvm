@@ -13,8 +13,7 @@ use erly_rpc::SpawnNotNegotiated;
 
 /// A lightweight printable summary of an unexpected ETF term.
 ///
-/// Re-exported from `erly_etf` (canonical location per CLAUDE.md pitfall;
-/// no local copy).
+/// Re-exported from `erly_etf`.
 pub use erly_etf::TermDescription;
 
 // ---------------------------------------------------------------------------
@@ -65,9 +64,8 @@ impl std::error::Error for MutateError {
 /// Every variant carries enough context for the caller to produce useful
 /// diagnostics without embedding full term dumps. Not `Clone` / `PartialEq`
 /// because the delegated codec variants (`CodeCodec`, `SupervisorCodec`)
-/// carry typed sources from `erly-code` and `erly-supervisor` which are
-/// `Debug`-only (typed-source preservation per ADR 0017 and CLAUDE.md's
-/// "stringifying a typed error" pitfall).
+/// carry typed sources from `erly-code` and `erly-supervisor`, which are
+/// `Debug`-only.
 #[derive(Debug)]
 pub enum ReplyParseError {
     /// The reply had a shape we did not expect.

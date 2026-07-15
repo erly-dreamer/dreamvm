@@ -12,7 +12,7 @@
 //! Reference: `lib/kernel/src/application.erl` lines 74 (`restart_type()`),
 //! 489-490 (`start/1` default `temporary`), 521-529 (semantics), 746-749.
 //!
-//! OTP reply shapes verified against `application.erl`:
+//! OTP reply shapes (from `application.erl`):
 //! - `start/1,2` and `ensure_started/1,2`: `ok | {error, Reason}`.
 //!   - `{error, {already_started, App}}` -- app is already running.
 //!   - `{error, {not_started, Dep}}` -- required dependency not started.

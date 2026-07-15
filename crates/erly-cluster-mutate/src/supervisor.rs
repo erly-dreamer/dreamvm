@@ -1,8 +1,7 @@
 //! `supervisor` submodule -- OTP supervisor child mutations.
 //!
-//! Delegates wire encoding and reply decoding to `erly-supervisor` (the ready
-//! ADR-0017 sans-io codec crate). The re-exported types ensure the two crates
-//! cannot drift on wire shape.
+//! Wire encoding and reply decoding delegate to `erly-supervisor`; the
+//! re-exported types keep both crates on the same wire shape.
 //!
 //! Wraps:
 //! - `supervisor:start_child/2` -- add and start a child.
