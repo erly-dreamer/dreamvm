@@ -45,6 +45,13 @@ pub enum NodeCoordError {
     #[error("node is not listening; call `listen` before accepting inbound connections")]
     NotListening,
 
+    /// A dynamic-name client was asked to accept inbound connections.
+    ///
+    /// `DFLAG_NAME_ME` nodes are hidden client identities owned by their naming
+    /// connection. They neither listen nor register with EPMD.
+    #[error("a dynamic-name node cannot listen for inbound connections")]
+    DynamicNodeCannotListen,
+
     /// A custom `epmd_module` was configured without the callback handle needed
     /// to execute its BEAM callbacks.
     ///

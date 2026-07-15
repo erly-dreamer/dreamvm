@@ -60,11 +60,14 @@ recall with the pinned OTP `erl` client.
 DREAM can also connect to an existing node:
 
 ```text
-dreamvm erl -name client@host -setcookie COOKIE -remsh node@host
+dreamvm erl -setcookie COOKIE -remsh node@host
 ```
 
 The client boots `user_drv` without a local shell, starts native distribution,
-and only then asks `user_drv` to start the remote shell. The ordering is
+and only then asks `user_drv` to start the remote shell. When neither `-name`
+nor `-sname` is present, the target assigns a hidden dynamic name during the
+distribution handshake, matching OTP 23 and later. Supply `-name` or `-sname`
+only when the client needs a stable identity of its own. The ordering is
 important: `net_kernel:connect_node/1` cannot complete while the synchronous
 boot executor owns the scheduler. DREAM advertises `DFLAG_UNICODE_IO`, so the
 target keeps the modern encoded I/O protocol instead of falling back to the

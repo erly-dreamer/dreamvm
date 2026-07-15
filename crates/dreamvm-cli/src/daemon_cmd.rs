@@ -368,8 +368,10 @@ pub struct DaemonArgs {
     /// the same configuration precedence as their DREAM equivalents. Pass them
     /// after `--`, for example `dreamvm daemon -- -name n@h -setcookie c`.
     ///
-    /// `-remsh n@host` connects this shell to a named remote node. A named DREAM
-    /// node can also serve remote shells from other BEAM nodes.
+    /// `-remsh n@host` connects this shell to a named remote node. Without an
+    /// explicit local `-name`/`-sname`, the target assigns DREAM a hidden dynamic
+    /// name. A named DREAM node can also serve remote shells from other BEAM
+    /// nodes.
     #[arg(
         trailing_var_arg = true,
         allow_hyphen_values = true,
@@ -2769,16 +2771,29 @@ async fn run_node(
     // same `--vm-args` file + inline forward-compat tokens that feed the
     // code-path assembly drive this; reusing the same source keeps the
     // two surfaces in lockstep.
-    // B-DIST: DREAM owns native distribution exactly when a node name resolved
-    // (the `let Some(node_name) = config.node` branch below brings up the native
-    // `DreamNode` acceptor + EPMD). When it does, withhold `-name`/`-sname`/
-    // `-proto_dist` from the OTP init args so `erl_distribution:start_link/0`
-    // returns `ignore` and OTP's `net_kernel` (which hits the deliberate
-    // `prim_inet` `eafnosupport` stub) never starts. This mirrors the
-    // `daemon --name` path, where the clap flag never reaches the BEAM init args.
-    let native_dist_owns = config.node.is_some();
-    let deferred_remsh =
-        configure_init_args(&mut scheduler, &args, effective_vm_args, native_dist_owns)?;
+    // Native distribution normally follows an explicit node name. OTP 23+
+    // also starts it for an otherwise unnamed interactive `erl -remsh`: that
+    // client asks the target to assign a hidden dynamic name. Pre-scan for that
+    // candidate so configure_init_args can defer user_drv until DREAM's native
+    // transport is ready; its shell-control checks remain authoritative.
+    let may_use_dynamic_remsh =
+        config.node.is_none() && has_erl_remsh_arg(&args, effective_vm_args)?;
+    let may_own_native_dist = config.node.is_some() || may_use_dynamic_remsh;
+    let mut deferred_remsh = configure_init_args(
+        &mut scheduler,
+        &args,
+        effective_vm_args,
+        may_own_native_dist,
+    )?;
+    let dynamic_remsh =
+        config.node.is_none() && matches!(deferred_remsh, Some(DeferredRemoteShell::Erlang(_)));
+    if dynamic_remsh
+        && let Some(DeferredRemoteShell::Erlang(target)) = deferred_remsh.as_mut()
+        && !target.contains('@')
+    {
+        *target = format!("{target}@{}", local_hostname_for_node(&args.erl_flags));
+    }
+    let native_dist_owns = config.node.is_some() || dynamic_remsh;
 
     // Parse `+`-prefixed VM-capacity flags from the same vm.args / erl_flags
     // sources and apply them to the scheduler. Unrecognised flags are
@@ -3119,7 +3134,7 @@ async fn run_node(
         config.scheduler.scheduler_count,
         config.scheduler.scheduler_online_count,
     )?;
-    let (shim_exit, shim_siblings) = if config.node.is_none() {
+    let (shim_exit, shim_siblings) = if !native_dist_owns {
         run_erl_shim_flags_scaled(
             &mut scheduler,
             &args,
@@ -3168,9 +3183,7 @@ async fn run_node(
     // the dist listener + sync_nodes barrier). The non-distributed standard_io
     // peer (`peer:start(#{connection => standard_io})`, no node name) has no
     // dist dependency, so it stays on the byte-identical synchronous path here.
-    if config.node.is_none()
-        && let Some(user_mod) = custom_user_mod(&scheduler)
-    {
+    if !native_dist_owns && let Some(user_mod) = custom_user_mod(&scheduler) {
         start_custom_user_process(&mut scheduler, &user_mod)?;
     }
 
@@ -3250,7 +3263,16 @@ async fn run_node(
     // substrate gap behind a "dist is always on" confound; the dist-less
     // drive loop lets a Phase 6.3 single-daemon test isolate dist as a
     // variable.
-    let Some(node_name) = config.node.clone() else {
+    let dynamic_target = match deferred_remsh.as_ref() {
+        Some(DeferredRemoteShell::Erlang(target)) if dynamic_remsh => Some(target.clone()),
+        _ => None,
+    };
+    let dynamic_host = dynamic_remsh.then(|| local_hostname_for_node(&args.erl_flags));
+    let Some(node_name) = config.node.clone().or_else(|| {
+        dynamic_host
+            .as_ref()
+            .map(|host| format!("undefined@{host}"))
+    }) else {
         // RELEASE_DISTRIBUTION=none is the canonical reason for forced
         // non-distributed mode from a mix/Elixir release script; log it
         // explicitly so the operator can distinguish "forgot to set DREAM_NODE"
@@ -3310,7 +3332,7 @@ async fn run_node(
     // via `inet:gethostname/0`). The daemon's `--name dnode@host` path is already
     // fully qualified, so this is a no-op there; only the erl-mode `-sname`/short
     // path needs it. A name that already contains `@` is left untouched.
-    let node_name = if node_name.contains('@') {
+    let mut node_name = if node_name.contains('@') {
         node_name
     } else {
         let host = local_hostname_for_node(&args.erl_flags);
@@ -3318,14 +3340,6 @@ async fn run_node(
         daemon_note!("dreamvm daemon: qualified node name {node_name} -> {qualified}");
         qualified
     };
-
-    // K-C C-4 (c): install the net_kernel host now that the qualified node
-    // name is known. Gated on a no-collide check: if the `dreamvm_net_kernel`
-    // BEAM shim (or OTP's real net_kernel) already registered the name, skip
-    // silently -- the shim answers `{is_auth, ...}` and the host would be a
-    // redundant second process. See `install_native_net_kernel_host`.
-    let longnames = args.erl_flags.iter().any(|f| f == "-name");
-    install_native_net_kernel_host(&mut scheduler, &node_name, longnames);
 
     // Cookie: explicit config wins; absent -> read ~/.erlang.cookie (OTP
     // auth.erl semantics); absent and unreadable -> behaviour controlled by
@@ -3374,12 +3388,13 @@ async fn run_node(
     // VM's identity to its own Scheduler.
     let vm_regs = scheduler.vm_registries();
     dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
-    // Signal `erlang:is_alive/0` that distribution is about to start.
-    dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
-    // Seed the live node atom so `term_to_binary/1,2` rewrites the
-    // `nonode@nohost` sentinel in locally-minted Pids to the real node name,
-    // matching OTP's `enc_term` `erts_this_node` substitution.
-    dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
+    // A static node knows its identity before registration. A dynamic remsh
+    // client does not: seed its observable identity only after the target has
+    // returned the `named:` handshake response below.
+    if !dynamic_remsh {
+        dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
+        dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
+    }
 
     // The EPMD daemon address: the resolved `[dist] epmd` / `--epmd-address`,
     // else the standard 127.0.0.1:4369. A private EPMD on an ephemeral port lets
@@ -3399,7 +3414,7 @@ async fn run_node(
     // address when we embed (which equals the configured address unless the
     // configured port was `0`, the ephemeral-port test pattern), else the
     // configured external address.
-    let epmd = if config.dist.erl_dist_port.is_some() {
+    let epmd = if dynamic_remsh || config.dist.erl_dist_port.is_some() {
         None
     } else {
         Some(acquire_epmd(config.dist.epmd_mode, configured_epmd_addr).await?)
@@ -3451,33 +3466,57 @@ async fn run_node(
         scheduler.set_init_args(updated);
     }
 
-    let mut node = DreamNode::with_epmd(&node_name, &cookie, scheduler.arc_atom_table(), epmd_addr)
-        .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?
-        .with_io_accounting(scheduler.io_accounting())
-        .with_visibility(true)
-        .with_erl_dist_port(config.dist.erl_dist_port)
-        // Single source of truth for register / port_please routing: the
-        // resolved `epmd_module` (`net_kernel:epmd_module/0`; default
-        // `erl_epmd`). A custom module routes `listen` / `connect` through its
-        // BEAM callbacks via the native-callback handle below, instead of
-        // silently contacting `epmd`.
-        .with_epmd_module(Some(config.dist.effective_epmd_module()))
-        // The native-callback-into-BEAM handle the coordinator uses to apply a
-        // custom `epmd_module`'s callbacks (`register_node/3`, `port_please/2`,
-        // ...) on the VM. Harmless on the default `erl_epmd` / `ERL_DIST_PORT`
-        // paths (never consulted there).
-        .with_native_callback_handle(scheduler.native_callback_handle())
-        // Thread the resolved `+zdbbl` distribution-buffer busy limit (the
-        // scheduler holds the default 1 MiB, or `N * 1024` when `+zdbbl N` was
-        // given) onto the dialer/acceptor so each peer's `DistOutQueue`
-        // back-pressure watermark honours `+zdbbl` instead of the hard-coded
-        // default (task #105).
-        .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit());
+    let mut node = if let Some(host) = dynamic_host.as_deref() {
+        DreamNode::dynamic_with_epmd(host, &cookie, scheduler.arc_atom_table(), epmd_addr)
+            .map_err(|e| DaemonError::usage(format!("invalid dynamic node configuration: {e}")))?
+            .with_io_accounting(scheduler.io_accounting())
+            .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
+    } else {
+        DreamNode::with_epmd(&node_name, &cookie, scheduler.arc_atom_table(), epmd_addr)
+            .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?
+            .with_io_accounting(scheduler.io_accounting())
+            .with_visibility(true)
+            .with_erl_dist_port(config.dist.erl_dist_port)
+            // Single source of truth for register / port_please routing: the
+            // resolved `epmd_module` (`net_kernel:epmd_module/0`; default
+            // `erl_epmd`). A custom module routes `listen` / `connect` through
+            // its BEAM callbacks via the native-callback handle below.
+            .with_epmd_module(Some(config.dist.effective_epmd_module()))
+            .with_native_callback_handle(scheduler.native_callback_handle())
+            .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
+    };
 
     // C5: enable TLS distribution when dream.toml [dist] carried TLS material.
     if let Some(tls_params) = &config.dist.tls {
         node = node.with_tls(build_tls_config(tls_params));
     }
+
+    // A dynamic remote-shell client is named by its target and never listens or
+    // registers with EPMD. Connect now so every BEAM-visible identity surface is
+    // seeded with the assigned name before user_drv starts. Static nodes keep
+    // the ordinary listener/registration path.
+    if let Some(target) = dynamic_target.as_deref() {
+        node.connect(target).await.map_err(|e| {
+            DaemonError::load(format!("remote-shell connection to {target} failed: {e}"))
+        })?;
+        node_name = node.local_name().as_str().to_owned();
+        let wire_node = erly_symbols::Atom::from_utf8(node_name.as_bytes())
+            .map_err(|_| DaemonError::load("assigned dynamic node name is not a valid atom"))?;
+        scheduler.process_table_mut().set_wire_node_alias(wire_node);
+        dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
+        dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&vm_regs, true);
+        dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
+        dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, node.node_creation());
+        daemon_note!(
+            "dreamvm daemon: remote shell connected to {target} as hidden dynamic node {node_name}"
+        );
+    }
+
+    // Install the net_kernel query host only after a dynamic peer has assigned
+    // the final local name. The no-collide guard still yields to an OTP or BEAM
+    // shim that registered `net_kernel` during boot.
+    let longnames = !dynamic_remsh && args.erl_flags.iter().any(|f| f == "-name");
+    install_native_net_kernel_host(&mut scheduler, &node_name, longnames);
 
     // Bind the dist listener. Port precedence (highest first):
     //   1. `ERL_DIST_PORT` env var (container deployments -- fixed port; EPMD
@@ -3499,20 +3538,28 @@ async fn run_node(
     // scheduler AROUND the listen future for the custom-module path. The default
     // `erl_epmd` / `ERL_DIST_PORT` registration is pure Rust I/O and needs no
     // pump, so it takes the unchanged direct-await path (zero behaviour change).
-    let listen_result = if node.uses_custom_epmd_module() && config.dist.erl_dist_port.is_none() {
-        pump_scheduler_until(&mut scheduler, node.listen(listen_addr)).await
+    let bound = if dynamic_remsh {
+        None
     } else {
-        node.listen(listen_addr).await
+        let listen_result = if node.uses_custom_epmd_module() && config.dist.erl_dist_port.is_none()
+        {
+            pump_scheduler_until(&mut scheduler, node.listen(listen_addr)).await
+        } else {
+            node.listen(listen_addr).await
+        };
+        let bound =
+            listen_result.map_err(|e| DaemonError::load(format!("dist listen failed: {e}")))?;
+        dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, node.node_creation());
+        Some(bound)
     };
-    let bound = listen_result.map_err(|e| DaemonError::load(format!("dist listen failed: {e}")))?;
-    // Record the creation so `erlang:system_info(creation)` and
-    // `erts_internal:get_creation/0` return the live value (task #95).
-    // Must happen after `listen()` -- before that, `node_creation()` returns 0.
-    dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, node.node_creation());
-    if config.dist.erl_dist_port.is_some() {
+    if dynamic_remsh {
+        // The connection note above is the complete dynamic-node lifecycle
+        // message; there is deliberately no listener or EPMD registration.
+    } else if config.dist.erl_dist_port.is_some() {
         daemon_note!(
-            "dreamvm daemon: {node_name} listening on dist port {bound} \
-             (ERL_DIST_PORT={port}; EPMD bypassed -- peers connect directly)"
+            "dreamvm daemon: {node_name} listening on dist port {} \
+             (ERL_DIST_PORT={port}; EPMD bypassed -- peers connect directly)",
+            bound.expect("static node bound a listener")
         );
     } else {
         let epmd_kind = if epmd
@@ -3524,8 +3571,9 @@ async fn run_node(
             "external EPMD"
         };
         daemon_note!(
-            "dreamvm daemon: {node_name} listening on dist port {bound}, \
-             registered with {epmd_kind} at {epmd_addr}"
+            "dreamvm daemon: {node_name} listening on dist port {}, \
+             registered with {epmd_kind} at {epmd_addr}",
+            bound.expect("static node bound a listener")
         );
     }
 
@@ -3661,7 +3709,9 @@ async fn run_node(
         ""
     };
     distribution.finish_shutdown().await;
-    let shutdown_msg = if config.dist.erl_dist_port.is_some() {
+    let shutdown_msg = if dynamic_remsh {
+        "dreamvm daemon: shutdown complete (dynamic peer closed)".to_owned()
+    } else if config.dist.erl_dist_port.is_some() {
         "dreamvm daemon: shutdown complete (peers closed)".to_owned()
     } else {
         format!(
@@ -4636,6 +4686,34 @@ fn local_hostname_for_node(erl_flags: &[String]) -> String {
 enum DeferredRemoteShell {
     Erlang(String),
     Iex(String),
+}
+
+/// Whether the effective Erlang arguments request an interactive remote shell.
+///
+/// This pre-scan lets the daemon reserve native distribution before
+/// `configure_init_args` runs even when no explicit `-name`/`-sname` was given.
+/// `configure_init_args` remains the authority on whether shell-control flags
+/// permit deferral; this only answers whether a `-remsh TARGET` candidate exists.
+fn has_erl_remsh_arg(
+    args: &DaemonArgs,
+    effective_vm_args: Option<&Path>,
+) -> Result<bool, DaemonError> {
+    if !args.shell {
+        return Ok(false);
+    }
+
+    if let Some(path) = effective_vm_args
+        && read_vm_args(path)?.flags.iter().any(|flag| {
+            flag.name.trim_start_matches(['-', '+']) == "remsh" && !flag.args.is_empty()
+        })
+    {
+        return Ok(true);
+    }
+
+    Ok(erl_flags_to_vm_args(&args.erl_flags)
+        .flags
+        .iter()
+        .any(|flag| flag.name.trim_start_matches(['-', '+']) == "remsh" && !flag.args.is_empty()))
 }
 
 fn configure_init_args(

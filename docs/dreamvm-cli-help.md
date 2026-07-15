@@ -159,8 +159,7 @@ contract.
 Erlang and IEx shells may act as either side of a remote shell connection:
 
 ```console
-$ dreamvm erl --name console@127.0.0.1 --cookie local-dev \
-    -- -remsh api@127.0.0.1
+$ dreamvm erl --cookie local-dev -- -remsh api@127.0.0.1
 
 $ dreamvm iex --name console@127.0.0.1 --cookie local-dev \
     --remsh api@127.0.0.1

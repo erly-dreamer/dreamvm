@@ -1094,8 +1094,8 @@ fn namespaced_erl_help_covers_common_runtime_controls_and_remote_shells() {
         "missing Erlang remote-shell flag"
     );
     assert!(
-        help.contains("or -sname to name the local shell node"),
-        "remote-shell help must explain DREAM's local-node requirement"
+        help.contains("assigns a hidden local name when none is given"),
+        "remote-shell help must explain the unnamed-client behavior"
     );
 }
 

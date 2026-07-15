@@ -702,37 +702,6 @@ pub struct PendingDistNameMonitorBind {
     pub target: ErlPid,
 }
 
-/// Normalize an inbound `{io_reply, ReplyAs, _}` ref back to the creation-0 mint
-/// shape so it matches a [`ProcessTable::send_with_token`] `io_reply_waiters`
-/// key.
-///
-/// `fresh_reply_ref` (dreamvm-bif-erlang) mints the ReplyAs ref with creation 0
-/// and keys the waiter slot under it. For a LOCAL io-server the ref never leaves
-/// the VM, so the reply carries creation 0 and matches directly. For a REMOTE
-/// group_leader (the synchronous remote `io:format` round-trip) the ref is
-/// encoded to the dist wire with the live node creation and comes back stamped
-/// with it -- the bare key lookup then misses and the caller hangs. Strip the
-/// creation back to 0 for a local / `nonode@nohost` ref; leave a genuinely
-/// foreign ref untouched (it cannot be one of our waiters). The unique
-/// ref-counter id-words disambiguate, so creation-stripping cannot alias an
-/// unrelated waiter.
-///
-/// Mirrors `normalize_timer_ref_for_lookup` (dreamvm-bif-erlang) and OTP's
-/// `dec_is_this_node` (`external.c:3107`), which accepts an inbound ref as
-/// *internal* when its sysname is this node's.
-fn localize_reply_ref(r: &ErlRef, local_node: &erly_symbols::Atom) -> ErlRef {
-    const SENTINEL: &str = "nonode@nohost";
-    let node = r.node().as_str();
-    if (node == local_node.as_str() || node == SENTINEL) && r.creation() != 0 {
-        // `Ref::new` only fails on an out-of-range id-word count, which `r`
-        // already satisfies; treat the impossible error as "use the ref as-is"
-        // (a lookup miss) rather than panicking on the delivery path.
-        ErlRef::new(r.node().clone(), 0, r.ids()).unwrap_or_else(|_| r.clone())
-    } else {
-        r.clone()
-    }
-}
-
 /// One pending outbound `DOP_LINK` to a remote pid.
 ///
 /// Produced by `erlang:link/1,2` when the target pid lives on a remote node.
@@ -1314,6 +1283,14 @@ pub struct ProcessTable {
     /// below: a pure counter is not runtime state, so ADR 0014's
     /// by-value-table rule is unaffected.
     pid_gen: Arc<PidGenerator>,
+    /// Wire-visible name adopted after processes were minted on an unnamed VM.
+    ///
+    /// Dynamic distribution names the node during its first handshake. Existing
+    /// local pids keep the internal `nonode@nohost` sentinel, mirroring OTP's
+    /// node-less internal pid representation, while peers address those pids by
+    /// the assigned wire name. Lookup treats this atom as an alias for the
+    /// generator's local node. Static nodes leave it `None`.
+    wire_node_alias: Option<erly_symbols::Atom>,
     /// Shared atom table (needed for EXIT/DOWN message construction).
     ///
     /// Held as `Arc<AtomTable>` so the `Scheduler` and `ProcessTable` share
@@ -1792,6 +1769,7 @@ impl ProcessTable {
         Self {
             processes: LocalPidMap::new(),
             pid_gen: Arc::new(PidGenerator::local()),
+            wire_node_alias: None,
             atom_table,
             spawn_defaults,
             pending_wakeups: Vec::new(),
@@ -1879,6 +1857,7 @@ impl ProcessTable {
         Self {
             processes: LocalPidMap::new(),
             pid_gen,
+            wire_node_alias: None,
             atom_table,
             spawn_defaults,
             pending_wakeups: Vec::new(),
@@ -2692,7 +2671,7 @@ impl ProcessTable {
                 // emit path selects DOP_ALIAS_SEND when the target is an alias
                 // ref whose node differs from `erts_this_node`; a local ref
                 // carries `erts_this_node` and never takes that branch).
-                let is_local_ref = inner.node() == self.local_node()
+                let is_local_ref = self.is_local_node(inner.node())
                     || inner.node().as_str() == LOCAL_REF_NODE_SENTINEL;
                 if !is_local_ref {
                     // Remote alias: queue an outbound alias send. The daemon
@@ -3048,6 +3027,20 @@ impl ProcessTable {
         self.pid_gen.node()
     }
 
+    /// Set the wire-visible alias assigned to an initially unnamed VM.
+    ///
+    /// This does not rewrite existing pids. It only teaches local lookup that a
+    /// creation-stripped inbound pid addressed to `node` names the same local
+    /// process as its `nonode@nohost` internal key.
+    pub fn set_wire_node_alias(&mut self, node: erly_symbols::Atom) {
+        self.wire_node_alias = Some(node);
+    }
+
+    /// Whether `node` names this process table, including a dynamic wire alias.
+    pub fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
+        node == self.local_node() || self.wire_node_alias.as_ref() == Some(node)
+    }
+
     /// Normalize a lookup-target pid to this table's local-key shape.
     ///
     /// A pid naming *this* node identifies one of our own processes, and our
@@ -3080,7 +3073,18 @@ impl ProcessTable {
     /// path). Only a same-node pid with a divergent creation is re-minted.
     fn localize_pid_for_lookup<'a>(&self, pid: &'a ErlPid) -> std::borrow::Cow<'a, ErlPid> {
         let local_creation = self.pid_gen.creation();
-        if pid.node() == self.local_node() && pid.creation() != local_creation {
+        let wire_alias = self
+            .wire_node_alias
+            .as_ref()
+            .is_some_and(|node| node == pid.node());
+        if wire_alias {
+            std::borrow::Cow::Owned(ErlPid::new(
+                self.local_node().clone(),
+                pid.id(),
+                pid.serial(),
+                local_creation,
+            ))
+        } else if pid.node() == self.local_node() && pid.creation() != local_creation {
             std::borrow::Cow::Owned(ErlPid::new(
                 pid.node().clone(),
                 pid.id(),
@@ -3089,6 +3093,43 @@ impl ProcessTable {
             ))
         } else {
             std::borrow::Cow::Borrowed(pid)
+        }
+    }
+
+    /// Normalize a lookup-target reference to this table's local-key shape.
+    ///
+    /// DREAM stores local references using the node identity they were minted
+    /// with and creation `0`. Distribution stamps the live node name and
+    /// creation onto those references on the wire. When an initially unnamed
+    /// VM adopts a peer-assigned dynamic name, the node field changes as well:
+    /// a reply to a pre-name reference arrives as `Assigned@Host`, while the
+    /// pending request is still keyed under `nonode@nohost`.
+    ///
+    /// OTP decodes a reference naming the current node as an internal ref, whose
+    /// identity is only its id words. DREAM preserves the richer canonical type,
+    /// so it performs the equivalent rewrite at lookup boundaries. Foreign refs
+    /// remain borrowed and unchanged.
+    pub fn localize_ref_for_lookup<'a>(&self, ref_: &'a ErlRef) -> std::borrow::Cow<'a, ErlRef> {
+        let local_creation = self.pid_gen.creation();
+        let node = if self
+            .wire_node_alias
+            .as_ref()
+            .is_some_and(|node| node == ref_.node())
+        {
+            self.local_node()
+        } else if ref_.node() == self.local_node() {
+            ref_.node()
+        } else {
+            return std::borrow::Cow::Borrowed(ref_);
+        };
+
+        if node == ref_.node() && ref_.creation() == local_creation {
+            return std::borrow::Cow::Borrowed(ref_);
+        }
+
+        match ErlRef::new(node.clone(), local_creation, ref_.ids()) {
+            Ok(local) => std::borrow::Cow::Owned(local),
+            Err(_) => std::borrow::Cow::Borrowed(ref_),
         }
     }
 
@@ -4225,7 +4266,7 @@ impl ProcessTable {
         // (a dist-round-tripped local pid carries a divergent creation but the
         // same node + (id, serial), so it still hits) -- no creation rewrite,
         // no allocation.
-        if pid.node() != self.local_node() {
+        if !self.is_local_node(pid.node()) {
             return None;
         }
         self.processes.get(pid)
@@ -4236,7 +4277,7 @@ impl ProcessTable {
     /// The node check stays here so users of [`LocalPidKey`] can rely on the key
     /// addressing only this table's local process namespace.
     pub fn local_pid_key(&self, pid: &ErlPid) -> Option<LocalPidKey> {
-        if pid.node() == self.local_node() {
+        if self.is_local_node(pid.node()) {
             Some(LocalPidMap::local_key(pid))
         } else {
             None
@@ -4251,7 +4292,7 @@ impl ProcessTable {
     /// Mutable lookup. Foreign-node pids miss; local pids are creation-agnostic.
     /// See [`Self::get`].
     pub fn get_mut(&mut self, pid: &ErlPid) -> Option<&mut Process> {
-        if pid.node() != self.local_node() {
+        if !self.is_local_node(pid.node()) {
             return None;
         }
         self.processes.get_mut(pid)
@@ -4265,7 +4306,7 @@ impl ProcessTable {
     /// Whether a PID is registered in the table. Foreign-node pids are not.
     /// See [`Self::get`].
     pub fn contains(&self, pid: &ErlPid) -> bool {
-        pid.node() == self.local_node() && self.processes.contains_key(pid)
+        self.is_local_node(pid.node()) && self.processes.contains_key(pid)
     }
 
     // -----------------------------------------------------------------------
@@ -4984,6 +5025,7 @@ impl ProcessTable {
         // which conflicts with the `&mut self.processes` below). Atom clone is a
         // cheap interned-handle copy.
         let local_node = self.local_node().clone();
+        let wire_node_alias = self.wire_node_alias.clone();
         let trace_receive = if let Some(proc) = self.processes.get_mut(target) {
             // Intercept `{io_reply, ReplyAs, Reply}` messages that match a
             // pending io_reply_waiters slot registered by the synchronous
@@ -5019,7 +5061,23 @@ impl ProcessTable {
                 && matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "io_reply")
                 && let ReprView::Ref(reply_as_ref) = fields[1].view()
             {
-                let erl_ref = localize_reply_ref(reply_as_ref.inner(), &local_node);
+                let reply_ref = reply_as_ref.inner();
+                let ref_node = if wire_node_alias
+                    .as_ref()
+                    .is_some_and(|node| node == reply_ref.node())
+                {
+                    &local_node
+                } else {
+                    reply_ref.node()
+                };
+                let erl_ref = if (ref_node == &local_node || ref_node.as_str() == "nonode@nohost")
+                    && (ref_node != reply_ref.node() || reply_ref.creation() != 0)
+                {
+                    ErlRef::new(ref_node.clone(), 0, reply_ref.ids())
+                        .unwrap_or_else(|_| reply_ref.clone())
+                } else {
+                    reply_ref.clone()
+                };
                 if let Some(slot) = proc
                     .rare_opt_mut()
                     .and_then(|r| r.io_reply_waiters.remove(&erl_ref))
@@ -6733,34 +6791,37 @@ impl ProcessTable {
     /// `erlang:send/3 [priority]` path: a message is delivered with priority only
     /// when the option is set AND the destination is an active priority alias.
     pub fn is_priority_alias(&self, alias: &ErlRef) -> bool {
+        let alias = self.localize_ref_for_lookup(alias);
         self.alias_table
             .read()
             .expect("alias registry poisoned")
-            .is_priority(alias)
+            .is_priority(alias.as_ref())
     }
 
     /// Resolve an alias ref to its owner pid via the node-global alias table.
     pub fn resolve_alias(&self, alias: &ErlRef) -> Option<ErlPid> {
+        let alias = self.localize_ref_for_lookup(alias);
         self.alias_table
             .read()
             .expect("alias registry poisoned")
-            .get(alias)
+            .get(alias.as_ref())
     }
 
     /// Remove a single alias (`erlang:unalias/1` / demonitor-with-flush),
     /// returning the owner it was bound to.
     pub fn remove_alias(&mut self, alias: &ErlRef) -> Option<ErlPid> {
+        let alias = self.localize_ref_for_lookup(alias).into_owned();
         let removed = self
             .alias_table
             .write()
             .expect("alias registry poisoned")
-            .remove(alias);
+            .remove(&alias);
         // Record every alias deactivation so a captured delivery timeline shows
         // whether the alias was deactivated before or after reply conversion.
         // `was_active` distinguishes a real deactivation from a no-op
         // remove (already gone).
         if dreamvm_resources::alias_trace::enabled() {
-            dreamvm_resources::alias_trace::record_deactivate(alias, removed.is_some());
+            dreamvm_resources::alias_trace::record_deactivate(&alias, removed.is_some());
         }
         removed
     }
@@ -10007,6 +10068,54 @@ mod tests {
         assert!(
             t.take_pending_dist_link_exits().is_empty(),
             "an un-distributed node must NOT queue a reverse-DOP_EXIT (no peer)"
+        );
+    }
+
+    #[test]
+    fn dynamic_wire_node_alias_resolves_existing_local_pid() {
+        let mut t = table();
+        let local = t.spawn(SpawnOpts::default());
+        let assigned = "dyn_name@host".parse::<Atom>().expect("valid node atom");
+        t.set_wire_node_alias(assigned.clone());
+
+        let from_wire = ErlPid::new(assigned, local.id(), local.serial(), 0);
+        assert!(
+            t.get(&from_wire).is_some(),
+            "a peer-addressed dynamic pid must resolve to its pre-name local process"
+        );
+    }
+
+    #[test]
+    fn dynamic_wire_node_alias_resolves_existing_local_ref() {
+        let mut t = table();
+        let owner = t.spawn(SpawnOpts::default());
+        let caller = t.spawn(SpawnOpts::default());
+        let internal_node = t.local_node().clone();
+        let internal = ErlRef::new(internal_node, 0, &[7, 11]).expect("valid ref");
+        t.insert_alias(internal.clone(), owner.clone());
+        let assigned = "dyn_name@host".parse::<Atom>().expect("valid node atom");
+        t.set_wire_node_alias(assigned.clone());
+
+        let from_wire = ErlRef::new(assigned, 23, internal.ids()).expect("valid ref");
+        assert_eq!(
+            t.localize_ref_for_lookup(&from_wire).as_ref(),
+            &internal,
+            "a peer-addressed dynamic ref must resolve to its pre-name local key"
+        );
+
+        let delivered = t
+            .deliver_send(
+                &caller,
+                &Term::reference(dreamvm_term::Ref::new(from_wire)),
+                &Term::from(42i64),
+                false,
+            )
+            .expect("dynamic alias send is valid");
+        assert_eq!(delivered, Some(owner.clone()));
+        assert_eq!(t.get(&owner).expect("owner alive").inbox.signal_len(), 1);
+        assert!(
+            t.take_pending_dist_sends().is_empty(),
+            "an assigned dynamic alias must not be mistaken for a remote ref"
         );
     }
 

@@ -1034,10 +1034,8 @@ pub fn bif_erts_internal_erase_persistent_terms() -> Result<Term, Exception> {
 /// (the default) or after `dynamic_node_name(false)` has been called.
 ///
 /// In OTP this reads a persistent-term key `{erts_internal, dynamic_node_name}`
-/// set by the Erlang-land `dynamic_node_name/1`. DREAM stores the flag on
-/// `VmRegistries::is_alive` -- the same flag that `erlang:is_alive/0` reads --
-/// because in OTP, enabling dynamic naming also makes `is_alive()` return
-/// `true` even while `node() =:= nonode@nohost` (see `dist.c:5090-5097`).
+/// set by the Erlang-land `dynamic_node_name/1`. DREAM stores the same state in
+/// its per-VM registries, separately from ordinary node liveness.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:1131`.
 /// Note: `erlang.erl:3725` (`is_alive/0`) calls this when
@@ -1049,7 +1047,7 @@ pub fn bif_erts_internal_erase_persistent_terms() -> Result<Term, Exception> {
     cost = 1
 )]
 pub fn bif_erts_internal_dynamic_node_name_0() -> Result<Term, Exception> {
-    if crate::lifecycle::is_alive_override() {
+    if crate::lifecycle::dynamic_node_name() {
         Ok(atom_true())
     } else {
         Ok(atom_false())
@@ -1070,10 +1068,8 @@ pub fn bif_erts_internal_dynamic_node_name_0() -> Result<Term, Exception> {
 ///   Called by `net_kernel:terminate/2` and after a failed `set_dynamic_name`.
 ///
 /// In OTP this writes / erases the persistent-term key
-/// `{erts_internal, dynamic_node_name}`.  DREAM wires it to the per-VM
-/// `VmRegistries::is_alive` flag (same store read by `erlang:is_alive/0`)
-/// because OTP's `is_alive` semantics require this flag to be set whenever
-/// dynamic naming mode is active.
+/// `{erts_internal, dynamic_node_name}`. DREAM mirrors that flag per VM and
+/// also marks the node alive while dynamic mode is enabled.
 ///
 /// Raises `function_clause` for a non-boolean argument: OTP exposes this BIF
 /// as an Erlang function with only `dynamic_node_name(true)` and
@@ -1099,6 +1095,8 @@ pub fn bif_erts_internal_dynamic_node_name_1(enable: Term) -> Result<Term, Excep
         _ => return Err(Exception::function_clause_no_interner()),
     };
     let vm = crate::vm_registries::current_or_fallback();
+    vm.dynamic_node_name
+        .store(flag, std::sync::atomic::Ordering::Relaxed);
     vm.is_alive
         .store(flag, std::sync::atomic::Ordering::Relaxed);
     Ok(ok())
@@ -3161,7 +3159,7 @@ mod tests {
     // ---- dynamic_node_name ----
 
     /// Run `dynamic_node_name` tests against a fresh per-test `VmRegistries`
-    /// so each test owns its own `is_alive` flag (now per-VM). The BIF
+    /// so each test owns its own dynamic-name flag. The BIF
     /// read/write routes through `current_or_fallback` to this fresh Arc; the
     /// thread-local is per-thread, so parallel tests never share state.
     fn with_dyn_name_lock<F: FnOnce()>(f: F) {
@@ -3189,6 +3187,19 @@ mod tests {
             let vm = crate::vm_registries::current_or_fallback();
             vm.is_alive
                 .store(was_alive, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn static_node_liveness_does_not_enable_dynamic_naming() {
+        with_dyn_name_lock(|| {
+            let vm = crate::vm_registries::current_or_fallback();
+            crate::lifecycle::seed_node_alive(&vm, true);
+            assert_eq!(
+                bif_erts_internal_dynamic_node_name_0_inner().unwrap(),
+                atom_false(),
+                "a live statically named node is not dynamically named"
+            );
         });
     }
 

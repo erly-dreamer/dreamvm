@@ -76,6 +76,28 @@ pub enum DistTransport {
 }
 
 impl DistTransport {
+    /// This node's name as established by the distribution handshake.
+    ///
+    /// For an ordinary named node this is the configured local identity. For a
+    /// dynamic initiator (`DFLAG_NAME_ME`) it is the name assigned by the peer.
+    pub(crate) fn local_node_name(&self) -> &erly_symbols::NodeName {
+        match self {
+            DistTransport::Plain(c, _) => c.local_node_name(),
+            DistTransport::Tls(c, _) => c.local_node_name(),
+        }
+    }
+
+    /// This node's creation as established by the distribution handshake.
+    ///
+    /// Dynamic initiators receive their creation from the naming peer, so the
+    /// connection is the authority rather than the pre-handshake identity.
+    pub(crate) fn local_creation(&self) -> u32 {
+        match self {
+            DistTransport::Plain(c, _) => c.local_creation(),
+            DistTransport::Tls(c, _) => c.local_creation(),
+        }
+    }
+
     /// Send a distribution control message over the transport.
     pub async fn send(&mut self, msg: DistMessage) -> Result<(), DistError> {
         match self {

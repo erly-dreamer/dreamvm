@@ -5,8 +5,9 @@
 //! evaluation, and history recall. A second test connects both OTP's `erl` and
 //! DREAM's `erl` to the same OTP target and compares the observed behavior.
 //!
-//! Both nodes use a dedicated `epmd` port. DREAM runs as a named `-noshell`
-//! target; the OTP client runs `erl -remsh` under the PTY driver.
+//! Both targets use a dedicated `epmd` port. The client differential leaves
+//! both clients unnamed, exercising OTP's dynamic local-node behavior rather
+//! than requiring an incidental `-name` just to open a remote shell.
 //!
 //! Reaching the prompt also verifies that `net_kernel:get_net_ticktime/0`
 //! returns the positive seconds value expected by `user_drv`. Tab completion is
@@ -39,6 +40,16 @@ fn free_port() -> u16 {
         .local_addr()
         .expect("local_addr")
         .port()
+}
+
+fn short_hostname() -> Option<String> {
+    let output = Command::new("uname").arg("-n").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let hostname = String::from_utf8(output.stdout).ok()?;
+    let hostname = hostname.trim().split('.').next()?;
+    (!hostname.is_empty()).then(|| hostname.to_owned())
 }
 
 /// A child process killed (SIGTERM, then SIGKILL) on drop.
@@ -287,14 +298,17 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
         eprintln!("skip: remsh client differential needs /dev/ptmx");
         return;
     }
+    let Some(short_host) = short_hostname() else {
+        eprintln!("skip: remsh client differential could not determine the short hostname");
+        return;
+    };
 
     let dir = tempdir("remsh-client");
     let epmd_port = free_port();
     let cookie = "dream_remsh_client_probe_cookie";
     let unique = std::process::id();
-    let target_node = format!("otp_remsh_t{unique}@127.0.0.1");
-    let otp_client_node = format!("otp_remsh_c{unique}@127.0.0.1");
-    let dream_client_node = format!("dream_remsh_c{unique}@127.0.0.1");
+    let target_short = format!("otp_remsh_t{unique}");
+    let target_node = format!("{target_short}@{short_host}");
 
     let _epmd_guard = ChildGuard(Some(
         Command::new(&epmd)
@@ -311,8 +325,8 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
 
     let _target_guard = ChildGuard(Some(
         Command::new(&erl)
-            .arg("-name")
-            .arg(&target_node)
+            .arg("-sname")
+            .arg(&target_short)
             .arg("-setcookie")
             .arg(cookie)
             .arg("-noshell")
@@ -325,9 +339,8 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
             .expect("spawn OTP target node"),
     ));
 
-    let short_name = target_node.split('@').next().unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
-    while !epmd_names(&epmd, epmd_port).contains(short_name) {
+    while !epmd_names(&epmd, epmd_port).contains(&target_short) {
         assert!(
             Instant::now() < deadline,
             "OTP target {target_node} never registered with epmd"
@@ -366,8 +379,6 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
     let erl_string = erl.to_string_lossy();
     let otp_stdout = run_client(&[
         erl_string.as_ref(),
-        "-name",
-        &otp_client_node,
         "-setcookie",
         cookie,
         "-remsh",
@@ -379,8 +390,6 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
     let dream_stdout = run_client(&[
         dream_string.as_ref(),
         "erl",
-        "-name",
-        &dream_client_node,
         "-setcookie",
         cookie,
         "-remsh",

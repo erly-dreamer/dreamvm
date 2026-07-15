@@ -928,6 +928,26 @@ pub fn seed_node_alive(vm: &std::sync::Arc<crate::vm_registries::VmRegistries>, 
         .store(alive, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Record whether the VM is using a peer-assigned dynamic node name.
+///
+/// OTP keeps this separately from node liveness in
+/// `erts_internal:dynamic_node_name/0`. Dynamic `erl -remsh` clients use it to
+/// report `name_type => dynamic` even after the target has assigned a name.
+pub fn seed_dynamic_node_name(
+    vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
+    dynamic: bool,
+) {
+    vm.dynamic_node_name
+        .store(dynamic, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Return whether the current VM uses a peer-assigned dynamic node name.
+pub(crate) fn dynamic_node_name() -> bool {
+    current_or_fallback()
+        .dynamic_node_name
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
 // The live node atom, seeded by the daemon at boot for distributed nodes.
 //
 // Used by `term_to_binary` to substitute the actual node name into Pid terms

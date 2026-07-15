@@ -3778,13 +3778,18 @@ impl Scheduler {
                 } => {
                     // Already stripped at collect time; unwrap wrapper only.
                     let key = to.clone().into_inner();
+                    let ref_ = self
+                        .kernel
+                        .table
+                        .localize_ref_for_lookup(ref_.inner())
+                        .into_owned();
                     if let Some(proc) = self.kernel.table.get_mut(&key) {
                         let object = match from {
                             DistMonitorObject::Pid(pid) => MonitorObject::Pid(pid),
                             DistMonitorObject::Name(_) => {
                                 let Some((name, node)) = proc
                                     .rare_opt()
-                                    .and_then(|rare| rare.name_monitors_out.get(ref_.inner()))
+                                    .and_then(|rare| rare.name_monitors_out.get(&ref_))
                                     .cloned()
                                 else {
                                     continue;
@@ -3793,7 +3798,7 @@ impl Scheduler {
                             }
                         };
                         let signal = Signal::Down {
-                            ref_id: ref_.into_inner(),
+                            ref_id: ref_,
                             object,
                             reason: reason.into_term(),
                         };
@@ -4210,14 +4215,19 @@ impl Scheduler {
                     monitor,
                 } => {
                     let key = to.into_inner();
+                    let request_id = self
+                        .kernel
+                        .table
+                        .localize_ref_for_lookup(request_id.inner())
+                        .into_owned();
 
                     // Abandoned request (`erlang:spawn_request_abandon/1`): drop
                     // the reply with NO side effect -- no message, no origin
                     // monitor, no custom DOWN tag. The `rpc`/`erpc` timeout path
                     // abandons the request so the timed-out reply never reaches
                     // the caller (OTP `spawn_request_abandon/1` semantics).
-                    if self.kernel.table.dist_spawn_abandoned.remove(request_id.inner()) {
-                        self.kernel.table.dist_spawn_reply_state.remove(request_id.inner());
+                    if self.kernel.table.dist_spawn_abandoned.remove(&request_id) {
+                        self.kernel.table.dist_spawn_reply_state.remove(&request_id);
                         continue;
                     }
 
@@ -4225,7 +4235,7 @@ impl Scheduler {
                     // (reply tag + reply-mode flags + monitor DOWN tag), keyed by
                     // the spawn ref. Absent -> OTP defaults (tag `spawn_reply`,
                     // both messages enabled, no custom DOWN tag).
-                    let reply_state = self.kernel.table.dist_spawn_reply_state.remove(request_id.inner());
+                    let reply_state = self.kernel.table.dist_spawn_reply_state.remove(&request_id);
 
                     // Install the initiator's local origin monitor. With the
                     // `monitor` spawn option the requester watches the new child
@@ -4248,7 +4258,7 @@ impl Scheduler {
                     {
                         proc.rare_mut()
                             .monitors_out
-                            .insert(request_id.inner().clone(), pid.inner().clone());
+                            .insert(request_id.clone(), pid.inner().clone());
                     }
 
                     // The `{monitor, [{tag, T}]}` custom DOWN tag: record it keyed
@@ -4261,7 +4271,7 @@ impl Scheduler {
                     {
                         self.kernel.table
                             .monitor_tags
-                            .insert(request_id.inner().clone(), tag);
+                            .insert(request_id.clone(), tag);
                     }
 
                     // Honour the `{reply, Mode}` gating: suppress the success
@@ -4297,7 +4307,7 @@ impl Scheduler {
                     let msg = if ok {
                         Term::tuple(vec![
                             reply_tag,
-                            Term::reference(DreamRef::new(request_id.into_inner())),
+                            Term::reference(DreamRef::new(request_id)),
                             Term::atom_indexed(ok_idx),
                             Term::pid(DreamPid::new(pid.into_inner())),
                         ])
@@ -4308,7 +4318,7 @@ impl Scheduler {
                         };
                         Term::tuple(vec![
                             reply_tag,
-                            Term::reference(DreamRef::new(request_id.into_inner())),
+                            Term::reference(DreamRef::new(request_id)),
                             Term::atom_indexed(error_idx),
                             reason,
                         ])

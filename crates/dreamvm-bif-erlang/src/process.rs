@@ -109,22 +109,20 @@ fn nonode_atom() -> &'static Atom {
 /// DREAM uses one global atomic since the node-drive loop is single-threaded.
 /// creation=0 matches the `nonode@nohost` / live-node convention.
 ///
-/// The node atom is `LIVE_NODE_ATOM` when distribution is up (seeded by
-/// `dreamvm-cli::daemon_cmd` via `seed_live_node`), otherwise the
-/// `nonode@nohost` boot sentinel. This mirrors how PIDs are stamped:
-/// `Scheduler::with_node` bakes the live name into `PidGenerator`; refs follow
-/// the same convention so that `ref_to_list/1` renders `0` for the node slot
-/// (local) rather than the node-name string.
-///
-/// The encode-time rewrite in `dreamvm-distribution::local_identity::resolve`
-/// still fires: `nonode@nohost` refs are rewritten via `is_local_node`, and
-/// live-node refs with creation=0 are rewritten via the
-/// `creation == 0 && node == self.node` guard. Both shapes round-trip
-/// correctly on the wire.
+/// Static nodes use their configured live name. Dynamic nodes keep the
+/// `nonode@nohost` sentinel internally, both before and after their naming peer
+/// assigns a wire identity. Distribution stamps the assigned name and creation
+/// at encode time. Keeping that internal shape stable is load-bearing: refs
+/// minted on either side of the naming handshake must address the same local
+/// monitor, alias, timer, and device registries.
 fn fresh_ref() -> ErlRef {
     let counter = dreamvm_term::next_ref_counter();
     let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-    let node = crate::lifecycle::live_node_atom().unwrap_or_else(|| nonode_atom().clone());
+    let node = if crate::lifecycle::dynamic_node_name() {
+        nonode_atom().clone()
+    } else {
+        crate::lifecycle::live_node_atom().unwrap_or_else(|| nonode_atom().clone())
+    };
     ErlRef::new(node, 0, &[lo, hi, 0])
         .expect("fresh_ref: ErlRef::new must succeed with valid inputs")
 }
@@ -3228,7 +3226,7 @@ fn route_exit_to_alias(
     // a genuinely remote alias bears a concrete peer node name. Mirror
     // `ProcessTable::deliver_send`'s `ReprView::Ref` discriminator.
     let is_local =
-        alias.node() == table.local_node() || alias.node().as_str() == nonode_atom().as_str();
+        table.is_local_node(alias.node()) || alias.node().as_str() == nonode_atom().as_str();
     if is_local {
         // Local alias: resolve to the owning pid and deliver a (non-suicide)
         // exit signal. An inactive / expired alias resolves to `None` -> silent
@@ -15246,15 +15244,15 @@ mod tests {
     // -----------------------------------------------------------------------
     // fresh_ref -- node-atom substitution contract
     //
-    // The node atom embedded in every locally-minted ref MUST be
-    // `nonode@nohost`.  That sentinel is the discriminator used by
+    // The node atom embedded in a dynamically named node's refs MUST remain
+    // `nonode@nohost`. That sentinel is the discriminator used by
     // `dreamvm-distribution::local_identity::is_local_node` to decide
     // whether to rewrite the node slot to the live EPMD-registered name at
     // wire-encode time.  If this invariant breaks, cross-node refs silently
     // carry the wrong node atom on the wire -- silent BEAM divergence.
     // -----------------------------------------------------------------------
 
-    /// `fresh_ref` mints with the `nonode@nohost` sentinel.
+    /// An unnamed `fresh_ref` mints with the `nonode@nohost` sentinel.
     ///
     /// This is the load-bearing discriminator for the distribution-side
     /// `local_identity::is_local_node` substitution. The sentinel is defined
@@ -15275,6 +15273,31 @@ mod tests {
             3,
             "ref must have 3 id words (NEWER_REFERENCE_EXT wire shape)"
         );
+    }
+
+    #[test]
+    fn fresh_ref_keeps_dynamic_internal_identity_after_naming() {
+        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::lifecycle::seed_live_node(&vm, "dynamic-name@host");
+        crate::lifecycle::seed_dynamic_node_name(&vm, true);
+        crate::vm_registries::set_current_vm(vm);
+
+        let r = fresh_ref();
+        crate::vm_registries::clear_current_vm();
+
+        assert_eq!(r.node().as_str(), "nonode@nohost");
+    }
+
+    #[test]
+    fn fresh_ref_uses_static_live_identity() {
+        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::lifecycle::seed_live_node(&vm, "static-name@host");
+        crate::vm_registries::set_current_vm(vm);
+
+        let r = fresh_ref();
+        crate::vm_registries::clear_current_vm();
+
+        assert_eq!(r.node().as_str(), "static-name@host");
     }
 
     /// Two consecutive `fresh_ref` calls produce distinct refs (counter monotonicity).

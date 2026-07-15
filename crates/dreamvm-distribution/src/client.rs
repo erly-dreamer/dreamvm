@@ -1940,6 +1940,44 @@ impl DistClient {
         })
     }
 
+    /// Construct a hidden client whose node name is assigned by its first peer.
+    ///
+    /// OTP uses this mode for `erl -remsh Node` when the caller did not provide
+    /// `-name` or `-sname`: the initiator sends `undefined@HOST` with
+    /// `DFLAG_NAME_ME`, does not listen or register with EPMD, and adopts the
+    /// name and creation returned by the remote node. `host` is the local short
+    /// hostname used in that host-only handshake identity.
+    pub fn dynamic(
+        host: &str,
+        cookie: &str,
+        atom_table: Arc<AtomTable>,
+    ) -> Result<Self, DistError> {
+        Self::dynamic_with_epmd(
+            host,
+            cookie,
+            atom_table,
+            SocketAddr::from(([127, 0, 0, 1], 4369)),
+        )
+    }
+
+    /// Construct a dynamic-name client with a custom EPMD address.
+    pub fn dynamic_with_epmd(
+        host: &str,
+        cookie: &str,
+        atom_table: Arc<AtomTable>,
+        epmd_addr: SocketAddr,
+    ) -> Result<Self, DistError> {
+        let local_node = format!("undefined@{host}");
+        let mut client = Self::with_epmd(&local_node, cookie, atom_table, epmd_addr)?;
+        client.identity = HandshakeIdentity::new(
+            NodeName::parse(&local_node).expect("with_epmd already validated the dynamic name"),
+            0,
+            HandshakeRole::Initiator,
+            default_dflags(false).set(DFlag::NameMe),
+        );
+        Ok(client)
+    }
+
     /// Use the supplied VM-owned socket-wire accounting handle.
     #[must_use]
     pub fn with_io_accounting(
@@ -2026,6 +2064,28 @@ impl DistClient {
         );
     }
 
+    /// Adopt the identity a peer assigned during a dynamic-name handshake.
+    ///
+    /// The first `DFLAG_NAME_ME` connection names the local node. Later dials
+    /// use that stable assigned identity instead of asking every peer for a new
+    /// one. Node coordinators call this immediately after the naming handshake.
+    #[doc(hidden)]
+    pub fn adopt_dynamic_identity(&mut self, node_name: NodeName, creation: u32) {
+        debug_assert!(self.identity.dflags.contains(DFlag::NameMe));
+        self.identity = HandshakeIdentity::new(
+            node_name,
+            creation,
+            HandshakeRole::Initiator,
+            default_dflags(false),
+        );
+    }
+
+    /// Whether this client is waiting for a peer to assign its local name.
+    #[doc(hidden)]
+    pub fn requests_dynamic_name(&self) -> bool {
+        self.identity.dflags.contains(DFlag::NameMe)
+    }
+
     /// Connect to the named remote node.
     ///
     /// Performs:
@@ -2095,13 +2155,18 @@ impl DistClient {
 
         let peer_creation = conn.peer_creation();
         let negotiated_flags = conn.negotiated_flags();
-        let local_creation = self.identity.creation();
+        // A NameMe initiator enters with `undefined@host` / creation 0 and
+        // adopts both values from the peer's `named:` challenge response. The
+        // handshaked transport is therefore authoritative even for the static
+        // case (where it equals `self.identity`).
+        let local_creation = conn.local_creation();
+        let local_node = conn.local_node_name().as_str().parse().ok();
 
         Ok(PeerConnection::assemble(
             conn,
             peer_creation,
             local_creation,
-            self.identity.node_name.as_str().parse().ok(),
+            local_node,
             negotiated_flags,
             self.dist_buf_busy_limit,
         ))
@@ -2175,13 +2240,14 @@ impl DistClient {
 
         let peer_creation = conn.peer_creation();
         let negotiated_flags = conn.negotiated_flags();
-        let local_creation = self.identity.creation();
+        let local_creation = conn.local_creation();
+        let local_node = conn.local_node_name().as_str().parse().ok();
 
         Ok(PeerConnection::assemble(
             conn,
             peer_creation,
             local_creation,
-            self.identity.node_name.as_str().parse().ok(),
+            local_node,
             negotiated_flags,
             self.dist_buf_busy_limit,
         ))
@@ -2276,6 +2342,11 @@ impl DistClient {
         &self.identity.node_name
     }
 
+    /// The local creation advertised by this client.
+    pub fn local_creation(&self) -> u32 {
+        self.identity.creation()
+    }
+
     /// Gracefully close the connection to the named peer.
     ///
     /// If no connection exists, this is a no-op.
@@ -2319,6 +2390,17 @@ impl DistClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_client_requests_a_hidden_peer_assigned_name() {
+        let client = DistClient::dynamic("local.test", "cookie", Arc::new(AtomTable::default()))
+            .expect("dynamic host identity parses");
+
+        assert_eq!(client.local_node_name().as_str(), "undefined@local.test");
+        assert_eq!(client.local_creation(), 0);
+        assert!(client.requests_dynamic_name());
+        assert!(!client.identity.dflags.contains(DFlag::Published));
+    }
 
     /// The advertised handshake flags must include every bit OTP 26+ marks
     /// mandatory.  `DFLAG_DIST_MANDATORY = DFLAG_DIST_MANDATORY_25 |

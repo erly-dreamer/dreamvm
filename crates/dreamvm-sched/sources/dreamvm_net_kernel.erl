@@ -116,14 +116,14 @@ handle_call(ticktime, _From, State) ->
 %% to reconfigure a transport that did not change.
 handle_call({new_ticktime, 60000, _TransitionPeriod}, _From, State) ->
     {reply, unchanged, State};
+handle_call(nodename, _From, State) ->
+    {reply, node(), State};
 %% `net_kernel:get_state()` (OTP `lib/kernel/src/net_kernel.erl:1322`) reports
-%% the node's static/dynamic naming state as a map.  DREAM nodes are statically
-%% named (the dynamic-node-name path is not a target), so `started` /
-%% `name_type` are `static`; `name` is `node()` and `name_domain` follows the
-%% `-name` (longnames) vs `-sname` (shortnames) flag via the interp-intercepted
-%% `net_kernel:longnames/0` (which reads the init flags, not this gen_server, so
-%% there is no re-entrant call).  Mirrors the native net_kernel host's
-%% `get_state_map` so both boot paths answer `get_state` identically.
+%% the node's static/dynamic naming state as a map. `name_type` follows
+%% `erts_internal:dynamic_node_name/0`; `name` is `node()` and `name_domain`
+%% follows the `-name` (longnames) vs `-sname` (shortnames) flag via the
+%% interp-intercepted `net_kernel:longnames/0`. That function reads the init
+%% flags rather than calling this gen_server, so there is no re-entrant call.
 %%
 %% OTP reference: `net_kernel.erl:1322` handle_call(get_state, ...).
 handle_call(get_state, _From, State) ->
@@ -131,8 +131,12 @@ handle_call(get_state, _From, State) ->
                      true -> longnames;
                      _ -> shortnames
                  end,
-    Return = #{started => static,
-               name_type => static,
+    NameType = case erts_internal:dynamic_node_name() of
+                   true -> dynamic;
+                   false -> static
+               end,
+    Return = #{started => NameType,
+               name_type => NameType,
                name => node(),
                name_domain => NameDomain},
     {reply, Return, State};

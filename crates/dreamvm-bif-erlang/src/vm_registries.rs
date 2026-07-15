@@ -176,6 +176,11 @@ pub struct VmRegistries {
     /// by `erlang:is_alive/0` and by the disconnect-queue gate inside
     /// `erlang:disconnect_node/1`.
     pub is_alive: std::sync::atomic::AtomicBool,
+    /// Whether this VM's node name was assigned by a remote peer.
+    ///
+    /// This is distinct from [`Self::is_alive`]: ordinary statically named
+    /// nodes are alive but do not use OTP's dynamic-name mode.
+    pub dynamic_node_name: std::sync::atomic::AtomicBool,
     /// The live node atom assigned by `seed_live_node` at daemon boot.
     /// `None` for non-distributed VMs (`nonode@nohost` semantics). Read
     /// by `term_to_binary/{1,2}`, `make_ref/0`, `trace_delivered/1` and
@@ -670,6 +675,7 @@ impl VmRegistries {
             spawn_defaults,
             cookies: RwLock::new(CookieStore::default()),
             is_alive: std::sync::atomic::AtomicBool::new(false),
+            dynamic_node_name: std::sync::atomic::AtomicBool::new(false),
             live_node: RwLock::new(None),
             trace: RwLock::new(SessionMap::default()),
             node_creation: std::sync::atomic::AtomicU32::new(0),

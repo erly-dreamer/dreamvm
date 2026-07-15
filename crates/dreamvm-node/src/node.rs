@@ -308,6 +308,11 @@ impl InboundAcceptor {
 pub struct DreamNode {
     /// The local node name.
     local_name: NodeName,
+    /// Whether the first outbound peer assigns this node's identity.
+    ///
+    /// Dynamic nodes are hidden, do not listen, and do not register with EPMD.
+    /// OTP uses this shape for an otherwise unnamed `erl -remsh` client.
+    dynamic_name: bool,
     /// The shared authentication cookie.
     cookie: String,
     /// Shared atom table (shared with `ProcessTable` and `DistClient`).
@@ -617,6 +622,7 @@ impl DreamNode {
 
         Ok(Self {
             local_name: node_name,
+            dynamic_name: false,
             cookie: cookie.to_owned(),
             atom_table,
             io_accounting,
@@ -640,6 +646,44 @@ impl DreamNode {
             peer_creations: HashMap::new(),
             pending_restart_fanouts: std::collections::VecDeque::new(),
         })
+    }
+
+    /// Start a hidden client whose first peer assigns its node name.
+    ///
+    /// This is OTP's dynamic-node mode (`-sname undefined` plus
+    /// `DFLAG_NAME_ME`), used by an otherwise unnamed `erl -remsh` client. The
+    /// node can dial peers but cannot listen or register with EPMD.
+    pub fn start_dynamic(
+        host: &str,
+        cookie: &str,
+        atom_table: Arc<AtomTable>,
+    ) -> Result<Self, NodeCoordError> {
+        Self::dynamic_with_epmd(
+            host,
+            cookie,
+            atom_table,
+            SocketAddr::from(([127, 0, 0, 1], 4369)),
+        )
+    }
+
+    /// Start a dynamic-name client with a custom EPMD address.
+    pub fn dynamic_with_epmd(
+        host: &str,
+        cookie: &str,
+        atom_table: Arc<AtomTable>,
+        epmd_addr: SocketAddr,
+    ) -> Result<Self, NodeCoordError> {
+        let local_name = format!("undefined@{host}");
+        let mut node = Self::with_epmd(&local_name, cookie, Arc::clone(&atom_table), epmd_addr)?;
+        node.dialer = DistClient::dynamic_with_epmd(host, cookie, atom_table, epmd_addr)
+            .map_err(|e| NodeCoordError::InvalidNodeName {
+                name: local_name,
+                reason: e.to_string(),
+            })?
+            .with_io_accounting(Arc::clone(&node.io_accounting));
+        node.dynamic_name = true;
+        node.published = false;
+        Ok(node)
     }
 
     /// Attach the VM-owned socket-wire accounting used by distribution.
@@ -690,15 +734,27 @@ impl DreamNode {
         // construction -- fail fast rather than silently leaving the dialer on
         // the plaintext path while the listener binds TLS (an asymmetric posture
         // that would be far harder to diagnose). See resilience.md.
-        let mut dialer = DistClient::with_epmd(
-            self.local_name.as_str(),
-            &self.cookie,
-            Arc::clone(&self.atom_table),
-            self.epmd_addr,
-        )
-        .expect("local_name validated at DreamNode construction")
+        let mut dialer = if self.dynamic_name && self.registered_identity.is_none() {
+            DistClient::dynamic_with_epmd(
+                self.local_name.host(),
+                &self.cookie,
+                Arc::clone(&self.atom_table),
+                self.epmd_addr,
+            )
+            .expect("dynamic local_name validated at DreamNode construction")
+        } else {
+            DistClient::with_epmd(
+                self.local_name.as_str(),
+                &self.cookie,
+                Arc::clone(&self.atom_table),
+                self.epmd_addr,
+            )
+            .expect("local_name validated at DreamNode construction")
+        }
         .with_io_accounting(Arc::clone(&self.io_accounting));
-        dialer.set_visibility(self.published);
+        if !self.dynamic_name {
+            dialer.set_visibility(self.published);
+        }
         self.dialer = dialer.with_tls(tls.clone());
         // The rebuild reset the dialer to the default `+zdbbl` limit; re-apply
         // the configured watermark so a TLS node still honours `+zdbbl`.
@@ -757,6 +813,10 @@ impl DreamNode {
     /// (`publish_type/1`): a node listed in `nodes/0` advertises
     /// `?DFLAG_PUBLISHED`.
     pub fn with_visibility(mut self, published: bool) -> Self {
+        if self.dynamic_name {
+            // OTP dynamic-name nodes are necessarily hidden and unregistered.
+            return self;
+        }
         self.published = published;
         // A visible node advertises Published on BOTH its acceptor handshake
         // (via `listen`, which builds the `DistServer` with `self.published`) and
@@ -788,6 +848,9 @@ impl DreamNode {
     /// changes after connections exist are not supported by OTP either; DREAM
     /// matches that limitation.
     pub fn with_visibility_mut(&mut self, published: bool) {
+        if self.dynamic_name {
+            return;
+        }
         self.published = published;
         self.dialer.set_visibility(published);
     }
@@ -1009,6 +1072,9 @@ impl DreamNode {
     /// EPMD registration: `lib/kernel/src/erl_epmd.erl:438` (`?EPMD_ALIVE2_REQ`).
     /// Acceptor loop shape: `lib/kernel/src/inet_tcp_dist.erl`.
     pub async fn listen(&mut self, listen_addr: SocketAddr) -> Result<u16, NodeCoordError> {
+        if self.dynamic_name {
+            return Err(NodeCoordError::DynamicNodeCannotListen);
+        }
         // Custom epmd_module: OTP's `inet_tcp_dist` `fam_listen` picks the listen
         // port via `EpmdMod:listen_port_please/2`, binds, then registers via
         // `EpmdMod:register_node(Name, Port, Family)` instead of contacting
@@ -1297,6 +1363,8 @@ impl DreamNode {
                 reason: e.to_string(),
             })?;
 
+        self.adopt_dynamic_identity(&conn)?;
+
         if self.fold_peer(peer_node.to_owned(), conn, PeerDirection::Outbound) {
             self.notify_pg_peer_connected(peer_node);
         }
@@ -1376,7 +1444,16 @@ impl DreamNode {
         if let Some(creation) = self.epmd_module_creation {
             return creation;
         }
-        self.listener.as_ref().map_or(0, |l| l.creation())
+        self.listener.as_ref().map_or_else(
+            || {
+                if self.dynamic_name && self.registered_identity.is_some() {
+                    self.dialer.local_creation()
+                } else {
+                    0
+                }
+            },
+            |l| l.creation(),
+        )
     }
 
     /// The registered local-node identity used while encoding pids, ports, and
@@ -1867,6 +1944,8 @@ impl DreamNode {
             reason: e.to_string(),
         })?;
 
+        self.adopt_dynamic_identity(&conn)?;
+
         if self.fold_peer(peer_node.to_owned(), conn, PeerDirection::Outbound) {
             self.notify_pg_peer_connected(peer_node);
         }
@@ -1874,6 +1953,30 @@ impl DreamNode {
         // prior peer's exchange). The discover probe just fired is produced
         // asynchronously and lands on a later `poll_all` drain.
         self.flush_pg_outbound().await?;
+        Ok(())
+    }
+
+    /// Adopt the local identity returned by the naming peer.
+    fn adopt_dynamic_identity(&mut self, conn: &PeerConnection) -> Result<(), NodeCoordError> {
+        if !self.dynamic_name || self.registered_identity.is_some() {
+            return Ok(());
+        }
+        let local_atom = conn
+            .local_node
+            .as_ref()
+            .ok_or_else(|| NodeCoordError::ConnectFailed {
+                peer: "dynamic naming peer".to_owned(),
+                reason: "handshake did not return a local node name".to_owned(),
+            })?;
+        let assigned =
+            NodeName::parse(local_atom.as_str()).map_err(|e| NodeCoordError::InvalidNodeName {
+                name: local_atom.as_str().to_owned(),
+                reason: e.to_string(),
+            })?;
+        self.local_name = assigned.clone();
+        self.registered_identity = LocalNodeIdentity::new(assigned.as_str(), conn.local_creation);
+        self.dialer
+            .adopt_dynamic_identity(assigned, conn.local_creation);
         Ok(())
     }
 
@@ -3659,6 +3762,20 @@ mod tests {
 
     fn atom_table() -> Arc<AtomTable> {
         Arc::new(AtomTable::default())
+    }
+
+    #[tokio::test]
+    async fn dynamic_node_is_hidden_and_cannot_listen() {
+        let mut node = DreamNode::start_dynamic("local.test", "cookie", atom_table())
+            .expect("dynamic host identity parses");
+
+        assert_eq!(node.local_name().as_str(), "undefined@local.test");
+        assert!(!node.is_published());
+        assert_eq!(node.node_creation(), 0);
+        assert!(matches!(
+            node.listen(SocketAddr::from(([127, 0, 0, 1], 0))).await,
+            Err(NodeCoordError::DynamicNodeCannotListen)
+        ));
     }
 
     fn dream_node(at: &Arc<AtomTable>) -> DreamNode {

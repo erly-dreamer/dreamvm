@@ -98,6 +98,11 @@ VM-local runtime service is rejected instead of silently replaced.
 coordinator. It performs no network I/O. `with_epmd` selects a non-default EPMD
 address, primarily for a private EPMD instance or test environment.
 
+`DreamNode::start_dynamic` constructs a hidden, outbound-only node whose first
+peer assigns its name and creation through OTP's NameMe handshake. Dynamic
+nodes cannot listen or register with EPMD. The mode is primarily the building
+block for an unnamed `erl -remsh` client.
+
 Configure the node before listening or connecting:
 
 - `with_visibility` selects visible or hidden distribution;
