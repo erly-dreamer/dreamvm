@@ -60,21 +60,22 @@ routing, multi-name opt-in, OTP references).
 
 All deferred and out-of-domain items live on `erly-global-host-core`:
 
-#### Deferred (with engineering reason)
-
-- Cluster-wide lock-set protocol (substantial engineering cost; trigger:
-  cluster-wide caller).
-- `global:register_name/3` with resolve function (follows from cluster
-  deferral).
-- `global:trans/3,4` (requires lock-set protocol).
-- Monitor-based departure detection (follows from cluster deferral).
-
-#### Out of domain
+### Out of domain
 
 - `global:send/3` with resolver (function-dispatch indirection layer, not
   local-registry state).
 - Thread ownership (async dispatch is the caller's responsibility via the
   tokio runtime; this bridge owns only the substrate-guard shim).
+
+### Deferred (with engineering reason)
+
+- Cluster-wide lock-set protocol (substantial engineering cost; four
+  subsystems, none landed).
+- `global:register_name/3` with resolve function (blocked on cluster-wide
+  lock-set protocol).
+- `global:trans/3,4` (requires lock-set protocol).
+- Monitor-based departure detection (blocked on cluster-wide protocol,
+  which brings the monitoring infrastructure).
 
 This bridge declares no additional scope beyond the core.
 
