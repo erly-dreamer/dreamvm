@@ -1,8 +1,8 @@
 //! BIF registry and runtime dispatch table for `dreamvm-bif-lists`.
 //!
-//! [`BIF_REGISTRY`] is a static array of all pure `lists:*` BIFs (v0.3 set).
-//! [`HO_BIF_REGISTRY`] is the v0.4 higher-order BIF set: BIFs that take a
-//! `Fun` argument and call it via `BifProcess::apply_fun`.
+//! [`BIF_REGISTRY`] is the static table of pure native `lists:*` operations.
+//! [`HO_BIF_REGISTRY`] contains the operations that invoke a `Fun` through a
+//! resumable [`BifProcess`] continuation.
 //!
 //! Two separate registries: `BIF_REGISTRY` stores `BifFn` pure-BIF function
 //! pointers; `HO_BIF_REGISTRY` stores metadata only (HO BIF bodies are
@@ -44,13 +44,13 @@ use crate::sort::{
     bif_keysort_2_shim, bif_merge_2_shim, bif_sort_1_shim, bif_umerge_2_shim, bif_usort_1_shim,
 };
 
-// higher-order BIF functions (v0.4 A4)
+// Higher-order BIF functions
 
 // ---------------------------------------------------------------------------
 // BifFn
 // ---------------------------------------------------------------------------
 
-/// The v0.3 BIF function pointer type (matches `dreamvm-bif-erlang`'s shape).
+/// Function pointer type shared with the other native BIF registries.
 pub use dreamvm_error::BifFn;
 
 // ---------------------------------------------------------------------------
@@ -83,13 +83,12 @@ pub struct BifEntry {
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// The v0.3 static BIF registry for `lists:*`.
+/// Static registry for pure native `lists:*` operations.
 ///
 /// 38 BIFs covering pure construction / traversal, search / lookup,
 /// key-tuple operations, sequence generation, and sort / merge.
-/// Higher-order functions (`foldl`, `map`, `filter`, etc.) are deferred --
-/// see the crate-level doc. `merge/3` and `umerge/3` are not registered
-/// (deferred: require higher-order fun invocation; interp returns `undef`).
+/// Higher-order native operations use [`HO_BIF_REGISTRY`]. Functions such as
+/// `foldl/3`, `map/2`, and `filter/2` remain in `lists.beam`.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     // --- Construction / traversal (arity 1) ---
     BifEntry {
@@ -448,7 +447,7 @@ impl BifResolver for BifTable {
 // HoBifEntry
 // ---------------------------------------------------------------------------
 
-/// A single higher-order BIF registration entry (v0.4 A4).
+/// A single higher-order BIF registration entry.
 ///
 /// Mirrors `BifEntry` but carries only metadata: the actual HO BIF bodies
 /// are generic over `P: BifProcess` (so they can name `P::Ctx<'_>` without
@@ -469,11 +468,11 @@ pub struct HoBifEntry {
 // HO_BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// Higher-order `lists:*` BIF registry (v0.6 gap-fill).
+/// Higher-order `lists:*` BIF registry.
 ///
-/// The 11 list-iteration HO intercepts (`map/2`, `filter/2`, etc.) are
-/// empty: those run via `lists.beam`'s user-module body. The entries here
-/// are the v0.6-IN BIFs that have no pure-Erlang fallback path:
+/// List-iteration functions such as `map/2` and `filter/2` run through the
+/// `lists.beam` module body. This table contains the native higher-order
+/// operations:
 ///
 /// - `sort/2`, `usort/2`: fun-comparator sort (the no-comparator `sort/1`,
 ///   `usort/1` are pure BIFs in `BIF_REGISTRY` -- arity-1 vs arity-2).

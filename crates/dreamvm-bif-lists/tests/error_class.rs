@@ -333,3 +333,26 @@ fn keysort_2_non_tuple_element_is_badarg() {
     assert_eq!(err.class, Class::Error);
     assert_eq!(err.value, atom("badarg"));
 }
+
+// ---------------------------------------------------------------------------
+// delete/2 -- OTP lib/stdlib/src/lists.erl:726
+//   delete(Item, [Item|Rest]) -> Rest;
+//   delete(Item, [H|Rest]) -> [H|delete(Item, Rest)];
+//   delete(_, []) -> [].
+// A matching head returns its tail without inspecting it. An improper tail
+// reached while searching matches no clause and raises function_clause.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn delete_2_matching_head_returns_an_improper_tail() {
+    assert_eq!(
+        call("delete", &[atom("a"), cons(atom("a"), atom("tail"))]).unwrap(),
+        atom("tail")
+    );
+}
+
+#[test]
+fn delete_2_non_list_or_unmatched_improper_tail_is_function_clause() {
+    assert_function_clause("delete", &[atom("a"), atom("not_a_list")]);
+    assert_function_clause("delete", &[atom("a"), cons(atom("x"), atom("tail"))]);
+}

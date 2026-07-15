@@ -65,6 +65,24 @@ fn scan_first_exact_match(elem: &Term, list: &Term) -> Result<Option<usize>, Exc
     }
 }
 
+fn scan_delete_match(elem: &Term, list: &Term) -> Result<Option<usize>, Exception> {
+    let mut cur = list;
+    let mut pos = 0;
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Ok(None),
+            ReprView::Cons(head, tail) => {
+                if head == elem {
+                    return Ok(Some(pos));
+                }
+                pos += 1;
+                cur = tail;
+            }
+            _ => return Err(Exception::function_clause_no_interner()),
+        }
+    }
+}
+
 fn split_drop_at_owned_badarg(list: Term, mp: usize) -> Result<(Vec<Term>, Term), Exception> {
     let mut cur = list;
     let mut prefix: Vec<Term> = Vec::with_capacity(mp);
@@ -204,7 +222,7 @@ pub(crate) fn value_atom_term() -> Term {
 // lists BIFs (`flatten/1`, `last/1`, `min/1`, `delete/2`, ...) -- the ones OTP
 // itself does not make charge proportional reductions. A flat charge there is
 // faithful to C BEAM, not an approximation. (The static `BIF_REGISTRY` in
-// `dispatch.rs` carries this constant for the v0.3 compat-matrix surface; the
+// `dispatch.rs` carries this constant as registry metadata; the
 // live reduction charge is the `#[bif]` `cost_fn`, not the registry field.)
 
 /// Flat reduction charge for the non-trapping O(n) linear list-traversal BIFs.
@@ -394,7 +412,7 @@ fn append_1_inner(term: Term) -> Result<Term, Exception> {
 ///   atom X    -> atom_to_list(X)     (UTF-8 codepoints)
 ///   list X    -> X                   (assumed to be a string, flattened as-is)
 ///
-/// Returns a charlist (list of integer codepoints), NOT an atom.
+/// Returns a charlist (list of integer codepoints), not an atom.
 /// Example: `concat([doc, '/', file])` -> `[100,111,99,47,102,105,108,101]`
 /// (= `"doc/file"` as a charlist).
 ///
@@ -793,7 +811,10 @@ pub fn bif_subtract_2(list1: Term, list2: Term) -> Result<Term, Exception> {
 /// returns the list unchanged.
 #[dreamvm_bif_macro::bif(module = "lists", name = "delete", arity = 2, cost = 3)]
 pub fn bif_delete_2(elem: Term, list: Term) -> Result<Term, Exception> {
-    let Some(pos) = scan_first_exact_match(&elem, &list)? else {
+    // OTP returns immediately when the first head matches, even if the
+    // remaining tail is improper. It reaches `function_clause` only when the
+    // traversal encounters a non-list tail before finding the item.
+    let Some(pos) = scan_delete_match(&elem, &list)? else {
         return Ok(list);
     };
     let (prefix, suffix) = split_drop_at_owned_badarg(list, pos)?;
@@ -953,7 +974,7 @@ pub fn bif_sum_1(list: Term) -> Result<Term, Exception> {
 /// whose only matching clauses for the default `fail` mode are
 /// `zip([X|Xs],[Y|Ys],_)` and `zip([],[],fail)`. ANY other shape -- unequal
 /// lengths, an improper tail, or a non-list argument -- matches no clause and
-/// raises `function_clause`, NOT `badarg`. We mirror that by walking both
+/// raises `function_clause`, not `badarg`. We mirror that by walking both
 /// spines in lockstep and raising `function_clause` the moment a clause-match
 /// would fail.
 #[dreamvm_bif_macro::bif(module = "lists", name = "zip", arity = 2, cost = 3)]
@@ -985,7 +1006,7 @@ pub fn bif_zip_2(xs: Term, ys: Term) -> Result<Term, Exception> {
 /// OTP: `lib/stdlib/src/lists.erl:825-826`. The only matching clauses are
 /// `unzip([{X,Y}|Ts],Xs,Ys)` and `unzip([],Xs,Ys)`. A non-list argument, an
 /// improper tail, or an element that is not a 2-tuple matches no clause and
-/// raises `function_clause`, NOT `badarg`.
+/// raises `function_clause`, not `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "unzip", arity = 1, cost = 3)]
 pub fn bif_unzip_1(list: Term) -> Result<Term, Exception> {
     let mut xs = Vec::new();
@@ -1019,7 +1040,7 @@ pub fn bif_unzip_1(list: Term) -> Result<Term, Exception> {
 /// `zip3(Xs, Ys, Zs) -> zip3(Xs, Ys, Zs, fail)`). As with `zip/2`, the only
 /// clauses matching the default `fail` mode are `zip3([X|Xs],[Y|Ys],[Z|Zs],_)`
 /// and `zip3([],[],[],fail)`. Unequal lengths, an improper tail, or a non-list
-/// argument match no clause and raise `function_clause`, NOT `badarg`.
+/// argument match no clause and raise `function_clause`, not `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "zip3", arity = 3, cost = 3)]
 pub fn bif_zip3_3(xs: Term, ys: Term, zs: Term) -> Result<Term, Exception> {
     let mut triples = Vec::new();
@@ -1050,7 +1071,7 @@ pub fn bif_zip3_3(xs: Term, ys: Term, zs: Term) -> Result<Term, Exception> {
 ///
 /// OTP: `lib/stdlib/src/lists.erl` `unzip3([{X,Y,Z}|Ts],...)` /
 /// `unzip3([],...)`. A non-list argument, an improper tail, or an element that
-/// is not a 3-tuple matches no clause and raises `function_clause`, NOT
+/// is not a 3-tuple matches no clause and raises `function_clause`, not
 /// `badarg`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "unzip3", arity = 1, cost = 3)]
 pub fn bif_unzip3_1(list: Term) -> Result<Term, Exception> {

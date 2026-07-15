@@ -5,33 +5,25 @@
 //! coercion) per OTP source:
 //! `erts/emulator/beam/erl_bif_lists.c` `key_element_matches` (~line 95):
 //! `CMP_EQ(key, element)` where `CMP_EQ` is BEAM `==` (numeric coercion).
-//! Switched from Rust `==` (which was =:=) in v0.4 A4 per post-mortem #3.
 //!
 //! ## Error class: function_clause, not badarg, on guard failure
 //!
 //! `keydelete/3`, `keyreplace/4`, `keystore/4`, `keytake/3` are pure-Erlang
 //! functions in OTP (`lib/stdlib/src/lists.erl`). Each has a head guard like
 //! `when is_integer(N), N > 0` (and keyreplace/keystore additionally check
-//! `is_tuple(New)`). When the guard fails, NO clause matches, so OTP raises
-//! `error:function_clause` -- NOT `badarg`. This crate's native Rust BIFs must
+//! `is_tuple(New)`). When the guard fails, no clause matches, so OTP raises
+//! `error:function_clause`, not `badarg`. This crate's native Rust BIFs must
 //! mirror that behaviour: `extract_key_pos` raises `function_clause` on an
 //! invalid N, and the `NewTuple` checks raise `function_clause` on a non-tuple.
 //!
-//! Contrast with `keyfind/3`, `keysearch/3`, `keymember/3`: those ARE C BIFs
+//! Contrast with `keyfind/3`, `keysearch/3`, `keymember/3`: those are C BIFs
 //! in `bif.tab` that raise `badarg` on invalid N. The pure-Erlang vs C
 //! distinction determines the error class.
 //!
-//! Verified against OTP 29.0.1 (see `tests/newer_edge_differential.rs`).
+//! ## Rebuild behavior
 //!
-//! ## Perf: borrow-streamed rebuild (keydelete/keyreplace/keystore)
-//!
-//! These BIFs REBUILD the list, so the earlier shape materialized the whole
-//! list via `term_to_vec` (cloning every head element into a `Vec`) before
-//! scanning. The current shape mirrors the wave-1 `keytake/3` two-pass design:
-//! a *borrow-only* scan (`view()`) locates the match (allocates nothing on a
-//! miss), then a bounded *owned* pass (`into_repr_owned`) rebuilds only the
-//! prefix up to the match, reusing the suffix-after-match verbatim as the tail.
-//! A hit at position P pays P prefix clones + P cons cells, never N. A miss
+//! A borrow-only scan locates the match without allocating. An owned pass then
+//! rebuilds only the prefix and reuses the suffix after the match. A miss
 //! for `keydelete`/`keyreplace` pays only the N-cell borrow walk and returns
 //! the original list unchanged (OTP rebuilds cell-for-cell on a miss; the
 //! returned value is identical, so this is observationally indistinguishable).
@@ -96,7 +88,7 @@ pub fn bif_keydelete_3(key: Term, n: Term, list: Term) -> Result<Term, Exception
 ///
 /// Error class: when the head guard fails (N <= 0, N not integer, or
 /// NewTuple not a tuple), OTP raises `error:function_clause` because no
-/// pure-Erlang clause matches. NOT badarg.
+/// pure-Erlang clause matches, rather than `badarg`.
 ///
 /// Perf: two-pass over the cons spine (see the module-level note). Pass 1 is
 /// borrow-only; on a miss the original list is returned unchanged. On a hit

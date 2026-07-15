@@ -3,7 +3,7 @@
 //! `member/2` compares with BEAM `=:=` (exact equality): OTP
 //! `erts/emulator/beam/erl_bif_lists.c:1132` uses `(item == term) ||
 //! (non_immed_key && eq(item, term))`, and `eq()`
-//! (`erts/emulator/beam/utils.c:1125`) is exact term equality that does NOT
+//! (`erts/emulator/beam/utils.c:1125`) is exact term equality that does not
 //! coerce int vs float. So `member(1, [1.0])` and `member(1.0, [1])` are both
 //! `false`. The `non_immed_key` branch is a performance shortcut (immediate
 //! keys need only pointer equality); it does not change the result. We model

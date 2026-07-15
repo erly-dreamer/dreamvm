@@ -118,15 +118,12 @@ impl Harness {
     /// Construct a new harness with a fresh [`Vm`].
     ///
     /// Delegates to [`Vm::new`] then preloads `otp/lists` and `otp/maps`.
-    /// No I/O, no background threads; under 1ms cold.
     ///
     /// The preloads are a baseline for fixtures that call any of the
     /// iterator-shaped HO BIFs (`lists:*` map/fold/foreach/etc.; `maps:*`
-    /// map/fold/foreach/etc.). All those intercepts were dropped at v0.5
-    /// in favour of the `.beam` user-module body, which requires the
-    /// module to be loaded. Without these preloads, `lists:foldl/3` and
-    /// friends autoload-fail in a code-path-free harness and undef the
-    /// test in surprising ways.
+    /// map/fold/foreach/etc.). These functions run from the `.beam` module
+    /// body, so a harness without a code path needs the modules loaded before
+    /// a fixture can call them.
     ///
     /// Also calls [`init_tracing`] so that `DREAM_LOG=...` surfaces trace
     /// events in any test that uses a [`Harness`] without requiring explicit
@@ -155,10 +152,8 @@ impl Harness {
     /// - [`HarnessError::FixtureNotFound`] -- `name` is not in the fixture
     ///   registry.  Call `dreamvm_test_fixtures::list_fixtures()` to see
     ///   valid names.
-    /// - [`HarnessError::VmError`] -- [`Vm::load`] failed (bad bytes, IR
-    ///   lowering error, etc.). Note: OTP fixtures require many opcodes
-    ///   not yet in dreamvm-ir; loading them will typically return
-    ///   `VmError::IrError`.
+    /// - [`HarnessError::VmError`] -- [`Vm::load`] failed, for example because
+    ///   the fixture bytes were invalid or lowering failed.
     pub fn load_fixture(&mut self, name: &str) -> Result<(), HarnessError> {
         let known = dreamvm_test_fixtures::list_fixtures();
         if !known.contains(&name) {
@@ -195,12 +190,10 @@ impl Harness {
         CallResult { result }
     }
 
-    /// BDD-shaped entry point: assert that `name` is loaded and return a
-    /// [`ModuleContext`] to build a call chain.
+    /// Fluent entry point: bind `name` and return a [`ModuleContext`] for a
+    /// call assertion.
     ///
-    /// This method takes `&mut self` so that callers that load and then test
-    /// in a single fluent chain can do so without a separate `load_fixture`
-    /// call.  (At v0.1 the load is explicit; this signature is forward-compat.)
+    /// The module must already have been loaded with [`Harness::load_fixture`].
     pub fn given_module(&mut self, name: &str) -> ModuleContext<'_> {
         ModuleContext {
             harness: self,
@@ -384,7 +377,7 @@ pub struct OracleProvenance {
 pub struct OracleEntry {
     /// Human-readable test name / identifier.
     pub name: String,
-    /// Input arguments in term-notation strings (v0.1: integer literals).
+    /// Input arguments in term-notation strings.
     pub args: Vec<String>,
     /// Expected return value in term-notation; `None` if the call should raise.
     pub expected_value: Option<String>,
@@ -528,8 +521,7 @@ pub fn assert_matches_oracle(call_result: &CallResult, entry: &OracleEntry) {
 }
 
 // ---------------------------------------------------------------------------
-// Term-notation parser (v0.2: integers, atoms, lists, tuples, Pid/Ref
-// placeholders)
+// Term-notation parser
 // ---------------------------------------------------------------------------
 
 /// Parse error from [`parse_term_notation`] or [`parse_term_with_bindings`].
@@ -579,17 +571,20 @@ impl TermBindings {
 
 /// Parse a term-notation string into a [`Term`].
 ///
-/// Supports the following notation (v0.2):
+/// Supports the following notation:
 ///
 /// - **Integers**: decimal with optional leading `-`.  E.g. `0`, `-1`,
 ///   `2432902008176640000`.
+/// - **Floats**: decimal with a fractional part and optional exponent.
 /// - **Atoms**: bare identifiers (`foo`, `ok`, `true`) and single-quoted atoms
 ///   (`'with spaces'`, `'hello world'`).  The atom is intern-equivalent: two
 ///   atoms with the same name compare equal regardless of the `AtomIndex`
 ///   packing.
-/// - **Lists**: `[1, 2, 3]`, `[]` (nil), nested lists.  Proper lists only;
-///   improper cons notation (`[H | T]`) is deferred (see scope doc).
+/// - **Lists**: `[1, 2, 3]`, `[]`, nested lists, and improper lists such as
+///   `[head | tail]`.
 /// - **Tuples**: `{ok, 42}`, `{}`, nested tuples.
+/// - **Binaries**: byte segments and double-quoted UTF-8 string segments, for
+///   example `<<1, 2, 255>>` or `<<"GET">>`.
 /// - **Pid / Ref placeholders**: `Pid(N)` and `Ref(N)` require
 ///   [`TermBindings`]; use [`parse_term_with_bindings`] to supply them.
 ///   When called without bindings, `Pid(N)` and `Ref(N)` return a
@@ -807,8 +802,8 @@ impl<'a> Parser<'a> {
 
     /// Parse a single-quoted atom: `'...'`.
     ///
-    /// Supports `\'` escape inside the quotes.  No other escape sequences
-    /// are supported at v0.2 (the oracle format does not need them).
+    /// Supports `\'` inside the quotes. Other escape sequences are not part of
+    /// the oracle notation.
     ///
     /// UTF-8 multi-byte sequences are decoded correctly: the parser operates
     /// over `char`s for the body of the quoted atom so that e.g. `'café'`
@@ -910,7 +905,7 @@ impl<'a> Parser<'a> {
     }
 
     // -----------------------------------------------------------------------
-    // List: `[elem, elem, ...]` or `[]`
+    // List: `[elem, elem, ...]`, `[elem | tail]`, or `[]`
     // -----------------------------------------------------------------------
 
     fn parse_list(&mut self) -> Result<Term, ParseError> {
@@ -920,31 +915,38 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             return Ok(Term::nil());
         }
-        // Parse a comma-separated sequence of terms, then build a proper
-        // list from back to front.
+        // Parse a comma-separated sequence of heads and an optional explicit
+        // tail, then build the cons cells from back to front.
         let mut elems: Vec<Term> = Vec::new();
-        loop {
+        let tail = loop {
             elems.push(self.parse_term()?);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
                     self.pos += 1;
                 }
+                Some(b'|') => {
+                    self.pos += 1;
+                    let tail = self.parse_term()?;
+                    self.skip_ws();
+                    self.expect_byte(b']')?;
+                    break tail;
+                }
                 Some(b']') => {
                     self.pos += 1;
-                    break;
+                    break Term::nil();
                 }
                 Some(b) => {
                     return Err(ParseError(format!(
-                        "expected ',' or ']' in list at column {}, found '{}'",
+                        "expected ',', '|', or ']' in list at column {}, found '{}'",
                         self.pos, b as char
                     )));
                 }
                 None => return Err(ParseError("unterminated list: expected ']'".to_string())),
             }
-        }
+        };
         // Build from the tail forward.
-        let mut list = Term::nil();
+        let mut list = tail;
         for elem in elems.into_iter().rev() {
             list = Term::cons(elem, list);
         }
@@ -1221,11 +1223,7 @@ mod tests {
     }
 
     #[test]
-    fn load_all_fixtures_succeed() {
-        // Load only the user-written fixtures that dreamvm-ir can lower.
-        // OTP behaviour fixtures (otp/* names) use 30+ opcodes that are not
-        // yet in dreamvm-ir; they are deferred to v0.4. OTP fixture bytes
-        // are verified as valid BEAM format in dreamvm-test-fixtures.
+    fn representative_user_fixtures_load() {
         let mut h = Harness::new();
         for &name in &[
             "arith",
@@ -1458,9 +1456,8 @@ expected_exception = "error"
         assert_matches_oracle(&result, &entry);
     }
 
-    // Failing-test-first guards for F-0001: before the fix the exception arm
-    // bound the class string but never asserted it, so a wrong class OR a
-    // wrong reason silently passed. These prove the assertions now fire.
+    // A wrong class or reason must fail instead of satisfying the general
+    // "an exception was raised" shape.
 
     #[test]
     #[should_panic(expected = "expected exception class")]
@@ -1499,8 +1496,7 @@ expected_exception = "error"
 
     #[test]
     fn oracle_entry_without_expected_reason_deserializes() {
-        // F-0001/F-0005: expected_reason is optional; existing oracle TOML
-        // files that omit it must continue to parse unchanged.
+        // `expected_reason` is optional so class-only captures remain valid.
         let toml_str = r#"
 [provenance]
 otp_version = "29.0.1"
@@ -1606,8 +1602,7 @@ expected_exception = "error"
         );
     }
 
-    // F-0002: values outside i64 range must parse as bignums, not error out.
-    // Pre-fix this returned ParseError("... out of i64 range").
+    // Values outside i64 range parse as bignums.
 
     #[test]
     fn parse_term_notation_parses_positive_bignum() {
@@ -1751,6 +1746,29 @@ expected_exception = "error"
     }
 
     #[test]
+    fn parse_term_notation_parses_improper_list() {
+        let result = parse_term_notation("[1, 2 | tail]").unwrap();
+        let expected = Term::cons(
+            Term::from(1i64),
+            Term::cons(
+                Term::from(2i64),
+                parse_term_notation("tail").expect("atom must parse"),
+            ),
+        );
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn parse_term_notation_parses_explicit_list_tail() {
+        let result = parse_term_notation("[1 | [2, 3]]").unwrap();
+        let expected = Term::cons(
+            Term::from(1i64),
+            Term::cons(Term::from(2i64), Term::cons(Term::from(3i64), Term::nil())),
+        );
+        assert_eq!(result, expected);
+    }
+
+    #[test]
     fn parse_term_notation_error_on_unterminated_list() {
         assert!(
             parse_term_notation("[1, 2").is_err(),
@@ -1765,6 +1783,16 @@ expected_exception = "error"
             parse_term_notation("[1, ]").is_err(),
             "list with trailing comma must return Err"
         );
+    }
+
+    #[test]
+    fn parse_term_notation_rejects_missing_or_extra_improper_tail() {
+        for invalid in ["[1 |]", "[1 | tail, 2]", "[1 | tail"] {
+            assert!(
+                parse_term_notation(invalid).is_err(),
+                "invalid improper list {invalid:?} must return Err"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

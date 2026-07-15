@@ -1,28 +1,17 @@
 //! Sort and merge BIFs: `sort/1`, `keysort/2`, `usort/1`, `merge/2`, `umerge/2`.
 //!
-//! Note: `sort/2` (with comparator fun), `usort/2`, `merge/3`, `umerge/3`
-//! require a higher-order Fun argument and are NOT registered. See module-level
-//! doc in `lib.rs` for the engineering reason. The interp returns `undef` for
-//! those MFAs, which is BEAM-faithful for unimplemented functions.
+//! Comparator-fun variants (`sort/2`, `usort/2`, `merge/3`, and `umerge/3`)
+//! live in the crate's higher-order registry and resumable callback path.
 //!
-// Deduplication in usort/1 and umerge/2 uses BEAM `==` (numeric coercion),
-// NOT `=:=`. OTP source: `lib/stdlib/src/lists.erl:2116`
-// `usort_1(X, [Y | L]) when X == Y -> usort_1(X, L);` and
-// `lib/stdlib/src/lists.erl:3457` `umerge2_1(..., H2) when H2 == HdM -> ...`
-// both guard with the `==` operator. So `usort([1, 1.0])` dedups to one
-// element. We model `==` via `Term::cmp_equiv_eq`, not Rust `PartialEq`
-// (which is `=:=`).
-//
-// Representative ordering for `==`-equal-but-`=:=`-distinct elements (e.g.
-// `1` vs `1.0`): OTP's sort/merge are stable and keep INPUT order on such
-// ties (`lists:sort([1.0,1]) -> [1.0,1]`, `lists:usort([1.0,1]) -> [1.0]`).
-// `Term`'s `Ord` forces `Int < Float` as a sound total-order tie-break, so
-// sorting directly under `Ord` would reorder numerically-equal elements and
-// pick the wrong surviving representative. We therefore sort/merge under the
-// BEAM `==` ordering (`cmp_equiv`, which returns Equal on numeric equality)
-// with a STABLE sort, preserving input order on ties exactly as OTP does.
-// OTP source: `lib/stdlib/src/lists.erl` sort/merge are stable; numeric
-// `==` is `erts/emulator/beam/erl_arith.c::erts_cmp` with CMP_EQ.
+//! Deduplication in `usort/1` and `umerge/2` uses BEAM `==` (numeric coercion),
+//! not `=:=`. OTP source: `lib/stdlib/src/lists.erl:2116`
+//! `usort_1(X, [Y | L]) when X == Y -> ...` and
+//! `umerge2_1(..., H2) when H2 == HdM -> ...` both use that operator.
+//!
+//! OTP's sort and merge functions are stable. When an integer and float are
+//! equal under `==`, the input representative must retain its position.
+//! `cmp_equiv` supplies that comparison to Rust's stable sort rather than the
+//! total-order tie-break in `Term::cmp`.
 
 use std::cmp::Ordering;
 
@@ -33,7 +22,7 @@ use crate::construction::{term_to_vec, vec_to_list};
 
 /// BEAM `==` ordering: like `Term::cmp` but treats `==`-equal (numeric-
 /// coercion) terms as `Equal` rather than applying the `Int < Float`
-/// tie-break. Used with a STABLE sort/merge so that numerically-equal
+/// tie-break. Used with a stable sort/merge so that numerically-equal
 /// elements keep their input order, matching OTP's stable sort/merge.
 fn cmp_equiv(a: &Term, b: &Term) -> Ordering {
     if a.cmp_equiv_eq(b) {
@@ -53,7 +42,7 @@ fn cmp_equiv(a: &Term, b: &Term) -> Ordering {
 /// Sort is stable (equal elements maintain relative order). Uses BEAM term
 /// ordering. `sort/1` is pure-Erlang with head clauses (`[X,Y|L]`, `[_]`, `[]`)
 /// and no `badarg` fall-through: an improper or non-list input pattern-fails
-/// the inner split recursion and raises `function_clause`, NOT `badarg`.
+/// the inner split recursion and raises `function_clause`, not `badarg`.
 /// Verified against OTP 29.0.1: `lists:sort([3,1|2])` and `lists:sort(foo)`
 /// both raise `error:function_clause`.
 ///
@@ -144,7 +133,7 @@ pub fn bif_keysort_2(n: Term, list: Term) -> Result<Term, Exception> {
 /// OTP: `lib/stdlib/src/lists.erl:2075` `usort/1`. Like `sort/1` but removes
 /// elements that compare equal (retains the first occurrence). Pure-Erlang
 /// head clauses, no `badarg` fall-through: an improper or non-list input
-/// raises `function_clause`, NOT `badarg`. Verified against OTP 29.0.1:
+/// raises `function_clause`, not `badarg`. Verified against OTP 29.0.1:
 /// `lists:usort([3,1|2])` and `lists:usort(foo)` both raise
 /// `error:function_clause`.
 #[dreamvm_bif_macro::bif(module = "lists", name = "usort", arity = 1, cost = 5)]
@@ -180,12 +169,6 @@ pub fn bif_merge_2(list1: Term, list2: Term) -> Result<Term, Exception> {
     Ok(vec_to_list(merge_vecs(a, b)))
 }
 
-// lists:merge/3 is NOT registered: higher-order fun comparator cannot be
-// called from a layer-6 BIF without a circular dependency (requires
-// Dispatcher::apply_fun at layer 7). The interp returns `undef` on attempted
-// call, which is the BEAM-faithful response for unimplemented functions.
-// Deferred to v0.4 alongside the fun-invocation / opcode-coverage work.
-
 // ---------------------------------------------------------------------------
 // lists:umerge/2 -- OTP stdlib
 // ---------------------------------------------------------------------------
@@ -215,10 +198,6 @@ pub fn bif_umerge_2(list1: Term, list2: Term) -> Result<Term, Exception> {
     }
     Ok(vec_to_list(result))
 }
-
-// lists:umerge/3 is NOT registered: same engineering reason as merge/3
-// (higher-order fun comparator requires Dispatcher::apply_fun). Deferred
-// to v0.4. The interp returns `undef` on attempted call.
 
 // ---------------------------------------------------------------------------
 // Internal merge helper

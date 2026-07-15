@@ -1,4 +1,4 @@
-//! Higher-order `lists:*` BIFs (v0.6 gap-fill).
+//! Higher-order `lists:*` BIFs.
 //!
 //! These BIFs take a `Fun` argument and invoke it via
 //! `BifProcess::apply_fun`. Each is generic over `P: BifProcess`.
@@ -20,7 +20,7 @@
 //!
 //! `sort/2` and friends use an ordering function `Fun(A, B) -> bool`: returns
 //! `true` if `A` compares less-than-or-equal to `B` in the desired order.
-//! This is BEAM's "ordering function" convention -- NOT a 3-way comparator.
+//! This is BEAM's ordering-function convention, not a three-way comparator.
 //! OTP source: `lib/stdlib/src/lists.erl`, comment at line ~1885.
 //!
 //! ## Callback execution
@@ -70,7 +70,7 @@ fn callback_requested_halt<P: BifProcess + ?Sized>(
 /// The higher-order `lists:*` functions are pure-Erlang wrappers whose head
 /// clauses pattern-match the list spine (`[H|T]` / `[]`). A non-list (or
 /// improper list) argument matches no clause, so OTP raises
-/// `error:function_clause` -- NOT `badarg`. Verified against live OTP 29.0.1:
+/// `error:function_clause`, not `badarg`. Verified against live OTP 29.0.1:
 /// `lists:sort(fun(A,B)->A=<B end, foo) -> error:function_clause`;
 /// `lists:zipwith(fun(X,Y)->{X,Y} end, foo, [1]) -> error:function_clause`.
 fn list_arg_to_vec(term: &Term) -> Result<Vec<Term>, Exception> {
@@ -1584,7 +1584,7 @@ mod tests {
         assert_eq!(exc.value, atom_term("function_clause"));
     }
 
-    // F-0005: ordering fun returning a non-boolean raises {case_clause, V}.
+    // An ordering fun returning a non-boolean raises {case_clause, V}.
     #[test]
     fn sort_2_non_boolean_ord_fun_raises_case_clause() {
         let mut proc = StubProcess;
@@ -1612,7 +1612,7 @@ mod tests {
         assert_case_clause(&err, atom_term("ok"));
     }
 
-    // F-0006: a non-list argument raises function_clause (NOT badarg).
+    // A non-list argument raises function_clause rather than badarg.
     #[test]
     fn sort_2_non_list_raises_function_clause() {
         let mut proc = StubProcess;
@@ -1640,8 +1640,8 @@ mod tests {
         assert_function_clause(&err);
     }
 
-    // F-0007: filtermap callback returning a non-{false,true,{true,V}} value
-    // raises {case_clause, V}.
+    // A filtermap callback outside false, true, and {true, V} raises
+    // {case_clause, V}.
     #[test]
     fn filtermap_2_bad_atom_return_raises_case_clause() {
         let mut proc = StubProcess;

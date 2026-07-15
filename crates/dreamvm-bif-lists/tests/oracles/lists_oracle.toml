@@ -306,6 +306,26 @@ function = "delete"
 args = ["4", "[1, 2, 3]"]
 expected_value = "[1,2,3]"
 
+[[entries]]
+name = "delete_2_matching_head_returns_improper_tail"
+function = "delete"
+args = ["a", "[a | tail]"]
+expected_value = "tail"
+
+[[entries]]
+name = "delete_2_non_list_is_function_clause"
+function = "delete"
+args = ["a", "not_a_list"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
+[[entries]]
+name = "delete_2_unmatched_improper_tail_is_function_clause"
+function = "delete"
+args = ["a", "[x | tail]"]
+expected_exception = "error"
+expected_reason = "function_clause"
+
 # ---------------------------------------------------------------------------
 # lists:droplast/1 -- OTP lib/stdlib/src/lists.erl:442
 # Verified against OTP 29.0.1:

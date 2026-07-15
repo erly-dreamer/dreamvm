@@ -33,7 +33,7 @@ fn seq_int_arg(t: &Term) -> Option<i64> {
 /// OTP: `lib/stdlib/src/lists.erl:478` `seq(First, Last) when is_integer(First),
 /// is_integer(Last), First-1 =< Last` is the ONLY clause -- unlike `seq/3` it
 /// has no `error(badarg, ...)` fall-through. A non-integer argument or a
-/// `First-1 > Last` range fails the guard and raises `function_clause`, NOT
+/// `First-1 > Last` range fails the guard and raises `function_clause`, not
 /// `badarg`. Verified against OTP 29.0.1: `lists:seq(5, 3)`, `lists:seq(2, 0)`,
 /// and `lists:seq(a, 5)` all raise `error:function_clause`, while
 /// `lists:seq(1, 0)` returns `[]` (`First-1 =< Last`, i.e. `0 =< 0`, holds, so
@@ -50,7 +50,7 @@ pub fn bif_seq_2(first: Term, last: Term) -> Result<Term, Exception> {
     let Some(l) = seq_int_arg(&last) else {
         return Err(Exception::function_clause_no_interner());
     };
-    // OTP guard `First-1 =< Last`. The only "backward" input that is NOT an
+    // OTP guard `First-1 =< Last`. The only "backward" input that is not an
     // error is `First = Last + 1` (e.g. `seq(1, 0) -> []`); anything more
     // backward fails the guard -> function_clause.
     if f.saturating_sub(1) > l {
