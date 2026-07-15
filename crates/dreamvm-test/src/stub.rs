@@ -1,4 +1,4 @@
-//! Typed test servers backed by DREAM's ordinary gen-server runtime.
+//! Typed test servers backed by DREAM's gen-server runtime.
 
 use std::marker::PhantomData;
 
@@ -35,7 +35,7 @@ pub enum StubServerError {
 
 /// Start a typed test server in `vm` under `name`.
 ///
-/// The server is a real DREAM gen server. Calls use the normal mailbox,
+/// Calls use the normal DREAM gen-server mailbox,
 /// registration, monitor, and reply paths; only the callback is reduced to a
 /// closure. `R` is the same [`Request`] type used by application services, so
 /// its associated reply type determines both the closure result and what
@@ -47,21 +47,15 @@ pub enum StubServerError {
 /// # Examples
 ///
 /// ```
-/// use dreamvm_test::{
-///     ConvError, Decode, Encode, LiveVm, Request, TermBuilder, TermRef,
-///     stub_server,
-/// };
+/// use dreamvm_test::{Decode, Encode, LiveVm, Request, stub_server};
 ///
-/// # struct Double(i64);
-/// # impl Encode for Double {
-/// #     fn encode(&self, builder: &mut TermBuilder) { self.0.encode(builder); }
-/// # }
-/// # impl Decode for Double {
-/// #     fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
-/// #         i64::decode(term).map(Self)
-/// #     }
-/// # }
-/// # impl Request for Double { type Reply = i64; }
+/// #[derive(Decode, Encode)]
+/// struct Double(i64);
+///
+/// impl Request for Double {
+///     type Reply = i64;
+/// }
+///
 /// let vm = LiveVm::new();
 /// let doubler = stub_server::<Double>(&vm, "doubler", |request| request.0 * 2)?;
 ///
@@ -72,9 +66,9 @@ pub enum StubServerError {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
-/// Application protocol types normally derive `Encode`, `Decode`, and
-/// `Request` through `dreamvm-native`; the hand-written implementations above
-/// keep this doctest limited to the `dreamvm-test` dependency.
+/// Application protocol types can use the same `Encode` and `Decode` derives
+/// here as they do through `dreamvm-native`. Implement `Request` to associate
+/// the request with its reply type.
 ///
 /// # Errors
 ///

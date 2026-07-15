@@ -1,9 +1,12 @@
-//! `dreamvm-test-macro` -- the `#[dreamvm_test::test]` attribute.
+//! A test attribute that supplies a fresh, minimal `dreamvm_test::Vm`.
 //!
-//! This experimental attribute hands the test body a fresh minimal VM. It
-//! expands
+//! Most tests can construct `dreamvm_test::Vm` directly. Use this attribute
+//! when several self-contained fixture tests would otherwise repeat the same
+//! setup:
 //!
 //! ```ignore
+//! use dreamvm_test::{Term, Vm};
+//!
 //! #[dreamvm_test::test]
 //! fn my_test(vm: &mut Vm) {
 //!     vm.load_beam(BYTES).unwrap();
@@ -11,7 +14,8 @@
 //! }
 //! ```
 //!
-//! into a plain `#[test]` wrapping [`Vm::boot_test`](../dreamvm_test/struct.Vm.html#method.boot_test):
+//! It expands to a plain `#[test]` that calls
+//! [`Vm::boot_test`](../dreamvm_test/struct.Vm.html#method.boot_test):
 //!
 //! ```ignore
 //! #[test]
@@ -23,18 +27,22 @@
 //! }
 //! ```
 //!
-//! The attribute removes the repeated `let mut vm = Vm::new();` setup. It is
-//! re-exported as `dreamvm_test::test`, so applications do not depend on this
-//! macro crate directly.
-//!
-//! The test body takes the VM by `&mut Vm` (loading a `.beam` needs `&mut`),
-//! because loading a `.beam` module mutates the VM.
+//! The generated VM uses `Vm::new()`: it has no OTP or Elixir code path. The
+//! function must be synchronous, take exactly one simple `&mut Vm` binding, and
+//! pass no arguments to the attribute. Use a normal `#[test]` when another VM
+//! constructor is required.
 
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{FnArg, ItemFn, Pat, parse_macro_input, spanned::Spanned};
 
-/// The `#[dreamvm_test::test]` attribute. See the crate docs.
+/// Give a synchronous test function a fresh, minimal `&mut dreamvm_test::Vm`.
+///
+/// The generated test calls `dreamvm_test::Vm::new()`. It does not discover an
+/// OTP or Elixir installation. The annotated function must take exactly one
+/// simple VM binding and the attribute takes no arguments.
+///
+/// See the crate-level example for the generated shape.
 #[proc_macro_attribute]
 pub fn test(attr: TokenStream, item: TokenStream) -> TokenStream {
     if !attr.is_empty() {

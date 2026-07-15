@@ -195,7 +195,7 @@ fn split_forms(tokens: Vec<Term>) -> Vec<Vec<Term>> {
         }
     }
     // A trailing chunk with no dot is a truncated form; keep it so
-    // `erl_parse:parse_form/1` reports the real syntax error.
+    // `erl_parse:parse_form/1` reports the parser's syntax error.
     if !chunk.is_empty() {
         forms.push(chunk);
     }
@@ -267,7 +267,7 @@ pub(crate) fn compile_erl(c: &mut impl TermCall, src: &str) -> Result<Compiled, 
 /// the running VM (the live-VM twin of `Vm::load_beam`, which updates a stateless
 /// registry directly).
 ///
-/// `erlang:load_module/2` (`prepare_loading` + `finish_loading`, both real BIFs)
+/// `erlang:load_module/2` (the `prepare_loading` and `finish_loading` BIFs)
 /// rather than `code:load_binary/3`, because the latter routes through the
 /// `code_server` PROCESS -- which a bare persistent scheduler does not run (no
 /// `.boot` script, no kernel supervision tree), so it `badarg`s on the

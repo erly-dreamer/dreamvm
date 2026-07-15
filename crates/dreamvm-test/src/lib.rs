@@ -1,10 +1,36 @@
 //! Test BEAM modules and native services inside an embedded DREAM VM.
 //!
 //! Add `dreamvm-test` to `[dev-dependencies]` when a test needs to load BEAM
-//! code, call an exported function, or exercise a native service through an
-//! ordinary BEAM protocol.
+//! code, call an exported function, or exercise a native service through a
+//! BEAM protocol.
 //!
-//! # Inline Erlang
+//! # Call a committed fixture
+//!
+//! ```no_run
+//! use dreamvm_test::{Term, Vm};
+//!
+//! let mut vm = Vm::new();
+//! let beam = std::fs::read("tests/fixtures/calculator.beam")?;
+//! vm.load_beam(&beam)?;
+//! let result = vm.call("calculator", "add", &[Term::int(20), Term::int(22)])?;
+//! assert_eq!(vm.decode::<i64>(&result)?, 42);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! A self-contained fixture needs no installed OTP at test time. Commit the
+//! source, `.beam` file, and compiler provenance together so a compatibility
+//! test does not ask the VM under test to produce its own reference bytecode.
+//!
+//! # Choose a VM
+//!
+//! [`Vm`] loads modules and completes one `module:function/arity` call at a
+//! time. Each call receives a fresh scheduler, so spawned processes do not
+//! remain alive for the next call. Use [`LiveVm`] when a test needs persistent
+//! processes, registered names, message assertions, or inline Erlang and
+//! Elixir that can call a native service. [`stub_server`] installs a typed
+//! closure under a registered name using the normal gen-server path.
+//!
+//! # Compile short Erlang test glue
 //!
 //! ```no_run
 //! use dreamvm_test::{Term, Vm};
@@ -18,12 +44,35 @@
 //! # Ok::<(), dreamvm_test::TestVmError>(())
 //! ```
 //!
-//! [`Vm`] is the compact choice for loading modules and completing one MFA at
-//! a time. Each call receives a fresh scheduler, so processes do not remain
-//! alive for the next call. Use [`LiveVm`] when a test needs persistent
-//! processes, registered names, message assertions, or inline Erlang and
-//! Elixir that can call a native service. [`stub_server`] installs a typed
-//! closure under a real registered name using DREAM's normal gen-server path.
+//! The OTP compiler modules run inside DREAM. This is convenient for a small
+//! protocol module or test helper, but the resulting bytes are not an
+//! independent compatibility reference.
+//!
+//! # Replay reference results
+//!
+//! [`replay`] applies every entry in a committed TOML oracle to one loaded
+//! function and compares the result or exception:
+//!
+//! ```no_run
+//! use dreamvm_test::{Vm, replay};
+//!
+//! let mut vm = Vm::new();
+//! let beam = std::fs::read("tests/fixtures/calculator.beam")?;
+//! vm.load_beam(&beam)?;
+//! replay(
+//!     &vm,
+//!     "calculator",
+//!     "normalize",
+//!     "tests/oracles/calculator-normalize.toml",
+//! )?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! `replay` does not start C BEAM or verify the oracle's recorded OTP version.
+//! Generate the expected results with the project-selected OTP toolchain,
+//! review them, and check their provenance in CI.
+//!
+//! # Toolchains and runtime contents
 //!
 //! [`Vm::new`] and [`LiveVm::new`] have no OTP code path. The `with_otp`
 //! constructors discover an OTP installation from `DREAM_OTP_ROOT` or `erl` on
@@ -34,10 +83,9 @@
 //! modes make modules available but do not boot the OTP application controller
 //! or supervision trees.
 //!
-//! Inline source is convenient for short protocol tests. It is compiled by
-//! OTP modules running inside DREAM, so its bytes are not an independent
-//! compatibility reference. Use committed `.beam` fixtures produced by the
-//! pinned OTP toolchain and [`replay`] for differential tests.
+//! There are no Cargo feature flags. Installed OTP and Elixir trees are runtime
+//! test inputs, and the explicit-root constructors make that choice local to a
+//! VM.
 
 use std::path::{Path, PathBuf};
 
@@ -151,8 +199,8 @@ pub enum TestVmError {
     #[error("erlang syntax error: {0}")]
     ErlSyntax(String),
 
-    /// `compile:forms/2` rejected the inline module. The message is `erlc`'s own
-    /// diagnostic text (one line per error).
+    /// `compile:forms/2` rejected the inline module. The message uses each OTP
+    /// reporting module's `format_error/1` text, one error per line.
     #[error("erlang compile error:\n{0}")]
     ErlCompile(String),
 
@@ -397,6 +445,11 @@ impl Vm {
     /// The call may spawn processes, send messages, and receive. DREAM drives
     /// the scheduler until the entry process returns or fails.
     ///
+    /// This method has no per-call deadline. A non-returning entry keeps the
+    /// call running until the test runner stops it. For an explicit deadline,
+    /// use a [`LiveVm`] and one of the deadline-bearing evaluation methods on
+    /// [`LiveVm::node`].
+    ///
     /// The entry `module` must already be loaded (via [`Vm::load`] /
     /// [`Vm::load_beam`]); lazy-load from the OTP code path covers *callees*
     /// reached during execution, not the entry module itself. To evaluate a
@@ -621,6 +674,22 @@ impl source::TermCall for Vm {
 ///
 /// The oracle format does not store its module or function, so callers provide
 /// both once for the entire file.
+///
+/// This function reads and applies an existing oracle. It does not invoke OTP
+/// or compare the recorded provenance with a toolchain pin; generation and
+/// provenance checks belong to the project that commits the oracle.
+///
+/// # Examples
+///
+/// ```no_run
+/// use dreamvm_test::{Vm, replay};
+///
+/// let mut vm = Vm::new();
+/// let beam = std::fs::read("tests/fixtures/math.beam")?;
+/// vm.load_beam(&beam)?;
+/// replay(&vm, "math", "double", "tests/oracles/math-double.toml")?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 ///
 /// # Errors
 ///

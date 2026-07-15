@@ -8,6 +8,23 @@ replay committed compatibility oracles inside DREAM.
 The crate uses the production VM, scheduler, mailbox, registration, messaging,
 and codec paths. It does not provide a mock VM or a second protocol format.
 
+For a self-contained module, the smallest test loads committed bytecode and
+calls one exported function:
+
+```rust
+use dreamvm_test::{Term, Vm};
+
+let mut vm = Vm::new();
+let beam = std::fs::read("tests/fixtures/math.beam")?;
+vm.load_beam(&beam)?;
+let result = vm.call("math", "double", &[Term::int(21)])?;
+assert_eq!(vm.decode::<i64>(&result)?, 42);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The checked [interop testing example](../../examples/interop-testing/) pairs a
+live Rust/Erlang protocol test with the committed-fixture and oracle workflow.
+
 ## Choose a VM
 
 The facade has two execution models.
@@ -48,8 +65,8 @@ operations.
   `with_elixir_roots` mirror the code-path choices above and start a persistent
   scheduler runtime.
 - `node` exposes the application-facing host-runtime `Node` handle.
-- `stub_server` starts a typed closure under a real registered name and returns
-  a `ProcessHandle` for ordinary typed calls.
+- `stub_server` starts a typed closure under a registered name and returns a
+  `ProcessHandle` for typed calls.
 - `sink`, `receive`, `try_receive`, and the assertion helpers inspect messages
   delivered through a native sink process.
 - `drain` fences work accepted before the call and waits for finite runnable
@@ -124,16 +141,22 @@ small state between calls and must be `Send + 'static`.
 only for the no-OTP stateless case. Tests that need another constructor use a
 normal `#[test]`.
 
+The crate has no Cargo feature flags. OTP and Elixir installations are runtime
+inputs selected by the constructor.
+
 ## Differential replay
 
 `replay` reads the shared TOML oracle format from `dreamvm-test-harness`. One
 file describes arguments and expected values or exceptions for one function;
 the caller supplies that module and function because the format does not store
-them.
+them. Replay does not start C BEAM or compare the recorded OTP version with the
+project's pin. Generate and review oracle data with the selected reference OTP,
+then check its provenance in the project CI.
 
 File, TOML, and argument parsing failures return `TestVmError`. A result that
-differs from the oracle panics as a test assertion. Oracle generation remains
-an xtask responsibility and runs against the pinned OTP version.
+differs from the oracle panics as a test assertion. DREAM's repository xtasks
+generate and verify its own oracles against the `mise.toml` pin; external
+projects own the equivalent reference-data step for their fixtures.
 
 ## Errors and assertions
 
@@ -162,14 +185,16 @@ so explicitly.
 `LiveVm` owns a `SchedulerRuntime` on a dedicated thread. Dropping `LiveVm`
 stops and joins that runtime.
 
-The shared oracle parser currently comes from `dreamvm-test-harness`, which
-also depends on the committed fixture crate. Splitting the format and parser
-into a small leaf crate would reduce an external test dependency graph without
-duplicating the format.
+The shared oracle parser comes from `dreamvm-test-harness`, which also depends
+on DREAM's committed fixture crate. This keeps one oracle format, at the cost of
+a larger development-dependency graph.
 
 ## Current limitations
 
 - There is no deterministic virtual clock. Scheduler time is not injectable.
+- `Vm::call` has no call-level deadline. Use `LiveVm` and a `Node` evaluation
+  method with an explicit `Duration` when the entry may block, and keep a test
+  runner timeout as a final bound.
 - There is no booted OTP or Elixir constructor for application-controller
   tests.
 - There is no multi-node or distribution harness in this crate. Process-level

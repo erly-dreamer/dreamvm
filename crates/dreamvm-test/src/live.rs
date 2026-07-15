@@ -8,7 +8,7 @@
 //! - [`LiveVm::sink`] is the name tests send to (`node.send(vm.sink(), &msg)`).
 //! - [`LiveVm::receive`] and [`LiveVm::try_receive`] provide typed results.
 //! - [`LiveVm::assert_received`] / [`LiveVm::assert_no_message`] are assertion
-//!   sugar for ordinary tests.
+//!   sugar for tests that need a running VM.
 //! - [`LiveVm::drain`] fences accepted VM ingress and waits for finite runnable
 //!   scheduler work and native mailbox delivery to quiesce.
 //! - [`LiveVm::kill`] terminates a local pid.
@@ -45,9 +45,13 @@ impl RustProcess for MessageSink {
     }
 }
 
-/// A persistent DREAM VM for process and message tests.
+/// A persistent DREAM VM for process, protocol, and message tests.
 ///
-/// Dropping the value stops and joins its scheduler runtime.
+/// Unlike [`Vm`](crate::Vm), one scheduler remains alive across operations, so
+/// registered services and process state survive between calls. Use
+/// [`Self::node`] for application-facing calls and sends, [`crate::stub_server`]
+/// for a small typed dependency, and the sink methods for message assertions.
+/// Dropping the value stops and joins the scheduler runtime.
 pub struct LiveVm {
     vm: SchedulerRuntime,
     sink_rx: StdReceiver<OffHeapTerm>,
@@ -134,15 +138,25 @@ impl LiveVm {
 
     /// Start a persistent runtime from a configured test [`Vm`](crate::Vm).
     ///
-    /// Use this when the stateless facade has already been configured with an
-    /// explicit runtime root or loaded modules:
+    /// Use this when a [`Vm`](crate::Vm) already has an explicit runtime root or
+    /// loaded modules. Those modules remain available in the running VM:
     ///
-    /// ```
+    /// ```no_run
+    /// use std::time::Duration;
     /// use dreamvm_test::{LiveVm, Vm};
     ///
-    /// let configured = Vm::new();
+    /// let mut configured = Vm::new();
+    /// let beam = std::fs::read("tests/fixtures/counter.beam")?;
+    /// configured.load_beam(&beam)?;
     /// let live = LiveVm::start(configured);
-    /// assert_eq!(live.sink().as_str(), "dreamvm_test_sink");
+    /// let value: i64 = live.node().eval_blocking(
+    ///     "counter",
+    ///     "value",
+    ///     &[] as &[i64],
+    ///     Duration::from_secs(1),
+    /// )?;
+    /// assert_eq!(value, 0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn start(vm: crate::Vm) -> Self {
         Self::start_scheduler(vm.into_inner().build_persistent_scheduler())
@@ -164,7 +178,7 @@ impl LiveVm {
         scheduler.install_rust_host(Box::new(host), "test");
 
         // The kill path reaches the live scheduler off-thread through its
-        // first-party HostOp lane.
+        // host-operation channel.
         let host_op_tx = scheduler.host_op_sender();
 
         let vm = SchedulerRuntime::spawn(scheduler);
@@ -196,7 +210,11 @@ impl LiveVm {
     /// runnable scheduler work and native mailbox delivery quiesce.
     ///
     /// Parked processes, future timers, and long-lived idle services do not hold
-    /// the barrier open. A stopped scheduler causes the assertion to fail.
+    /// the barrier open.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the scheduler stops before acknowledging the barrier.
     pub fn drain(&self) {
         assert!(
             self.vm.quiesce(),
