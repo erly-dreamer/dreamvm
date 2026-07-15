@@ -88,9 +88,9 @@ impl CliOverrides {
     ///   string is available via [`vm_arg_value`] for diagnostic purposes).
     ///
     /// Code-path flags (`-pa`/`-pz`) and the log level are NOT projected here:
-    /// `-pa`/`-pz` are D1's code-path territory, and `vm.args` has no log-level
-    /// flag in OTP (logging is configured via `sys.config`'s `kernel` /
-    /// `logger` env). Unrecognised flags are available via
+    /// `-pa`/`-pz` are D1's code-path territory, while the CLI layer resolves
+    /// logging from OTP's `kernel` application environment (`sys.config` and
+    /// `-kernel logger_level LEVEL`). Unrecognised flags are available via
     /// [`vm_arg_value`].
     pub fn from_vm_args(args: &VmArgs) -> Self {
         let first_value = |name: &str| {

@@ -2014,6 +2014,22 @@ fn daemon_log_level_initializes_otp_and_application_environment() {
         .assert()
         .success()
         .stdout(predicate::str::contains("LEVEL=error ENV={ok,error}"));
+
+    dreamvm_cli()
+        .env_remove("DREAM_LOG_LEVEL")
+        .args([
+            "erl",
+            "--",
+            "-noshell",
+            "-kernel",
+            "logger_level",
+            "info",
+            "-eval",
+            expression,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("LEVEL=info ENV={ok,info}"));
 }
 
 #[test]

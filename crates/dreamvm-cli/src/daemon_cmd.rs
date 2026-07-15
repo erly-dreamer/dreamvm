@@ -2062,7 +2062,7 @@ fn resolve_config(
     // into the application environment later, so the BEAM logger and native
     // backend start from one value.
     if cli.log_level.is_none() && env.log_level.is_none() && file.logging.level.is_none() {
-        file.logging.level = effective_sys_config_logger_level(args, release_layout)?;
+        file.logging.level = effective_otp_logger_level(args, release_layout, effective_vm_args)?;
     }
 
     let config = resolve(&cli, &env, &file, &vm_flags);
@@ -2079,6 +2079,85 @@ fn validate_logging_level(level: &str) -> Result<(), DaemonError> {
         Err(DaemonError::usage(format!(
             "log level must be one of {LOGGING_LEVELS}, got {level:?}"
         )))
+    }
+}
+
+/// Return the effective OTP `kernel.logger_level` startup value.
+///
+/// Application command-line environment (`-kernel logger_level LEVEL`) layers
+/// over `sys.config`, matching `application_controller:get_cmd_env/1`. The
+/// effective `vm.args` file is applied first and inline Erlang flags last.
+/// Within one `-kernel` occurrence the first value for a repeated key wins;
+/// across occurrences the later one wins, matching OTP's `get_cmd_env/1` fold.
+fn effective_otp_logger_level(
+    args: &DaemonArgs,
+    release_layout: Option<&crate::release_layout::ReleaseLayout>,
+    effective_vm_args: Option<&Path>,
+) -> Result<Option<String>, DaemonError> {
+    let mut effective = effective_sys_config_logger_level(args, release_layout)?;
+
+    if let Some(path) = effective_vm_args {
+        effective = command_logger_level(&read_vm_args(path)?, "vm.args")?.or(effective);
+    }
+    if !args.erl_flags.is_empty() {
+        effective = command_logger_level(
+            &erl_flags_to_vm_args(&args.erl_flags),
+            "inline Erlang flags",
+        )?
+        .or(effective);
+    }
+
+    Ok(effective)
+}
+
+/// Extract the last effective `logger_level` from `-kernel` application
+/// environment arguments. Values use Erlang term syntax, just as OTP's
+/// `application_controller:make_term/1` does.
+fn command_logger_level(
+    args: &erly_config::VmArgs,
+    display: &str,
+) -> Result<Option<String>, DaemonError> {
+    use erly_etf::Term as EtfTerm;
+    use erly_symbols::Atom;
+
+    let raw = args
+        .flags_named("-kernel")
+        .filter_map(|flag| {
+            flag.args
+                .chunks_exact(2)
+                .find(|pair| pair[0] == "logger_level")
+                .map(|pair| pair[1].as_str())
+        })
+        .last();
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+
+    // Reuse the sys.config term parser rather than maintaining a second,
+    // subtly different Erlang-literal parser for command-line values.
+    let source = format!("[{{kernel, [{{logger_level, {raw}}}]}}].");
+    let parsed = erly_config::parse_sys_config(source.as_bytes()).map_err(|error| {
+        DaemonError::usage(format!(
+            "{display}: invalid -kernel logger_level value {raw:?}: {error}"
+        ))
+    })?;
+    let kernel = Atom::from_utf8(b"kernel").expect("static atom");
+    let logger_level = Atom::from_utf8(b"logger_level").expect("static atom");
+    let env = parsed.merged_env();
+    let value = env
+        .get(&kernel)
+        .and_then(|env| env.get(&logger_level))
+        .expect("synthetic logger configuration contains the requested value");
+
+    match value {
+        EtfTerm::Atom(level)
+            if dreamvm_logging::Threshold::from_atom_name(level.as_str()).is_some() =>
+        {
+            Ok(Some(level.as_str().to_owned()))
+        }
+        value => Err(DaemonError::usage(format!(
+            "{display}: -kernel logger_level must be one of {LOGGING_LEVELS}, got {value:?}"
+        ))),
     }
 }
 
@@ -13995,6 +14074,53 @@ mod tests {
         args.sys_config = vec![config];
         let error = effective_sys_config_logger_level(&args, None).unwrap_err();
         assert!(error.message.contains("kernel.logger_level"));
+        assert!(error.message.contains("got SmallInteger(42)"));
+    }
+
+    #[test]
+    fn command_logger_level_uses_otp_application_environment_precedence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("sys.config");
+        let vm_args = dir.path().join("vm.args");
+        std::fs::write(&config, b"[{kernel, [{logger_level, warning}]}].").unwrap();
+        std::fs::write(
+            &vm_args,
+            b"-kernel logger_level notice logger_level debug\n\
+              -kernel logger_level info\n",
+        )
+        .unwrap();
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![config];
+        args.vm_args = Some(vm_args.clone());
+        args.erl_flags = vec![
+            "-kernel".to_owned(),
+            "logger_level".to_owned(),
+            "debug".to_owned(),
+        ];
+
+        assert_eq!(
+            effective_otp_logger_level(&args, None, Some(&vm_args)).unwrap(),
+            Some("debug".to_owned())
+        );
+
+        args.erl_flags.clear();
+        assert_eq!(
+            effective_otp_logger_level(&args, None, Some(&vm_args)).unwrap(),
+            Some("info".to_owned()),
+            "later -kernel occurrences win, while the first repeated key within one occurrence wins"
+        );
+    }
+
+    #[test]
+    fn invalid_command_logger_level_is_a_usage_error() {
+        let parsed = erl_flags_to_vm_args(&[
+            "-kernel".to_owned(),
+            "logger_level".to_owned(),
+            "42".to_owned(),
+        ]);
+        let error = command_logger_level(&parsed, "test flags").unwrap_err();
+        assert!(error.message.contains("-kernel logger_level"));
         assert!(error.message.contains("got SmallInteger(42)"));
     }
 
