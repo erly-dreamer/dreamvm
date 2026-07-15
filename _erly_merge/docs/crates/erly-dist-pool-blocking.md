@@ -313,20 +313,31 @@ the tokio sibling and as a config axis for a future follow-up.
 
 #### Deferred -- engineering reason
 
-- `Pool::with_liveness_probe_interval(interval)` -- periodic probe on
-  silently-wedged peers. Deferred: the worker-thread model can absorb
-  this inside the poll loop once a deadline-based probe API is defined.
-  Trigger: a caller needs sub-`net_ticktime` silent-peer detection.
-- `PoolConfig::connect_timeout` -- pool-level connector deadline.
-  Trigger: a caller needs it; connectors can enforce their own
-  timeout inline today.
-- `PeerUp { peer_info: PeerInfo, .. }` -- negotiated flags in the
-  event. `PeerInfo` is available to the connector; surfacing it at
-  the pool boundary needs a `PeerInfo` in the `PeerUp` event struct
-  (minor API addition; trigger: caller needs it).
-- `fan_out_wait_connecting` active waiting -- the flag exists but the
-  impl does not currently block on connecting peers. Trigger: a caller
-  needs it and files a concrete use case.
+- `Pool::with_liveness_probe_interval(interval)` (speculative
+  ergonomics) -- periodic probe on silently-wedged peers.
+  The existing `with_liveness_probe` runs on connect; the
+  interval variant is an enhancement whose API shape (deadline
+  vs interval, probe-in-poll vs separate thread) has no
+  consumer to anchor it. The worker-thread model can absorb
+  this inside the poll loop once the shape is picked.
+- `PoolConfig::connect_timeout` -- pool-level connector
+  deadline. Connectors receive `&NodeName` and can enforce
+  their own timeout inline today (the connector closure owns
+  the connect call). A pool-level timeout would duplicate
+  that; deferred until a caller wants it measured at the pool
+  boundary rather than inside the connector.
+- `PeerUp { peer_info: PeerInfo, .. }` (speculative ergonomics)
+  -- negotiated flags in the event. `PeerInfo` is available
+  to the connector; surfacing it at the pool boundary is a
+  minor API addition that waits for a caller that needs the
+  flags at the event layer rather than inside the connector.
+- `fan_out_wait_connecting` active waiting -- the flag exists
+  for API compatibility with the tokio sibling but the impl
+  does not currently block on connecting peers (connecting
+  peers are skipped). Implementing active waiting would add a
+  rendezvous inside `fan_out` that delays the parallel dispatch
+  until connecting peers resolve; deferred until a concrete
+  use case makes the wait worthwhile.
 
 #### Out-of-domain (permanent)
 
@@ -338,9 +349,13 @@ the tokio sibling and as a config axis for a future follow-up.
 - **Windows / IOCP support.** Blocking adapter is POSIX-only (ADR 0030).
 - **Per-peer cookies / per-peer TLS configs.** The connector closure
   can look up per-peer configs based on `&NodeName`; no API change needed.
-- **Bounded peer count + eviction policy.** Trigger: 10K+ peer deployment.
-- **First-class multi-cluster operator API.** Trigger: caller surfaces
-  concrete cross-cluster semantics.
+- **Bounded peer count + eviction policy.** The thread-per-peer
+  model caps practical peer counts around 1-2K (OS thread limit,
+  ADR 0030). Deployments beyond that use the tokio sibling; an
+  eviction policy is a higher-level concern.
+- **First-class multi-cluster operator API.** One pool per cluster
+  is the design; cross-cluster semantics belong to a higher-level
+  orchestration layer, not the per-cluster pool.
 - **Topology consensus.** Caller policy.
 
 ## Definition of done for v0.1
@@ -370,8 +385,9 @@ All items verified:
   event, peer_count tracking, nodedown-reason mapping.
 
 Benchmarks and the ADR 0030 "idle-CPU" and "with_peer latency" targets
-are tracked as deferred (trigger: first caller performance complaint
-or pre-stable review); see `docs/stewardship/performance-bar.md`.
+are tracked as deferred; see `docs/stewardship/performance-bar.md`.
+The budget targets in the table below are conservative and declared;
+benchmark verification waits for a realistic caller workload.
 
 ## Trust model
 
@@ -400,7 +416,8 @@ the dist layer. Pool forwards what the adapter provides.
 | Memory per peer | ~8KB worker stack + small state |
 | Max peer count | ~1-2K (OS thread limit, ADR 0030) |
 
-Benchmarks deferred to v0.1 post-release (trigger: first caller).
+Benchmarks deferred; the targets above are conservative and declared.
+Benchmark verification waits for a realistic caller workload.
 
 ## Runtime stance
 
@@ -464,11 +481,15 @@ Only `Up` peers have a live connection being torn down.
 
 ### Open questions (with engineering reason)
 
-1. **Bounded peer count + eviction**: not in v0.1. Trigger: 10K+ peer
-   deployment; for >1-2K peers, use the tokio sibling.
-2. **First-class multi-cluster API**: not in v0.1. Trigger: caller
-   surfaces concrete cross-cluster semantics.
+1. **Bounded peer count + eviction**: not in v0.1. The thread-per-
+   peer model caps practical peer counts around 1-2K; for >1-2K
+   peers, use the tokio sibling. An eviction policy is a higher-
+   level concern.
+2. **First-class multi-cluster API**: not in v0.1. One pool per
+   cluster is the design; cross-cluster semantics belong to a
+   higher-level orchestration layer.
 3. **`fan_out_wait_connecting` active waiting**: not yet implemented.
-   Trigger: caller files a concrete use case.
-4. **`fan_out` parallel benchmark workload**: deferred. Trigger: first
-   caller with a realistic benchmark workload.
+   The flag is inert; connecting peers are skipped. A concrete use
+   case would justify the rendezvous cost inside `fan_out`.
+4. **`fan_out` parallel benchmark workload**: deferred. Benchmark
+   verification waits for a realistic caller workload.
