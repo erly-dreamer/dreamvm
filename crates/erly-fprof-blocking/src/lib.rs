@@ -71,6 +71,7 @@
 //!
 //! - `erly-fprof` - the sans-io trace-file parser. Use it to decode the
 //!   trace file once you have retrieved it from the remote node.
+//! - `erly-fprof-tokio` - async tokio sibling with the same API shape.
 //!
 //! ## Runtime stance
 //!

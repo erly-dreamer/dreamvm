@@ -17,7 +17,7 @@
 //! internally.
 //!
 //! All calls return `ok` on success. `trace/1` start may return
-//! `{error, Reason}` or `{EXIT, Pid, Reason}` on failure.
+//! `{error, Reason}` or `{'EXIT', Pid, Reason}` on failure.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -196,9 +196,9 @@ fn one_arg(t: Term) -> Term {
 /// Unicode scalar value (`char as u32`).
 ///
 /// For ASCII characters (codepoint <= 255) we use `Term::SmallInteger` to
-/// keep the wire representation compact.  For codepoints 256-1114111
+/// keep the wire representation compact. For codepoints 256-1114111
 /// (all non-BMP and most non-ASCII) we use `Term::Integer` (i32), which
-/// covers the full Unicode range (max codepoint 0x10FFFF = 1114111 << i32::MAX).
+/// covers the full Unicode range (max codepoint 0x10FFFF = 1114111 <= i32::MAX).
 ///
 /// References:
 /// - OTP `file:open/2` filename type: `file_name()` = `string() | binary()`.

@@ -118,10 +118,9 @@ pub enum FprofClientError {
 
     /// RPC reply was an unexpected shape.
     ///
-    /// Fired when a call expected to return `ok` (or `{ok, _}` for
-    /// `fprof:start/0`) returns something other than `ok` or the
-    /// documented `{error, Reason}` contract leg. The offending term is
-    /// boxed so the error variant stays small.
+    /// Fired when a call expected to return `ok` returns something other
+    /// than `ok` or the documented `{error, Reason}` contract leg. The
+    /// offending term is boxed so the error variant stays small.
     #[error("unexpected reply to {call}: {term:?}")]
     UnexpectedReply {
         /// The remote function whose reply was malformed.
