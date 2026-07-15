@@ -12,8 +12,8 @@ OTP 19; default range per `docs/stewardship/peer-otp-range.md`)
 
 The async tokio client for OTP's fprof trace lifecycle. A tool builder
 calls `FprofTokioClient::sample(filename, procs, duration).await` to run
-a controlled trace window -- start tracing, sleep remotely, stop tracing,
-profile the trace file -- in one async call; or uses the fine-grained
+a controlled trace window (start tracing, sleep remotely, stop tracing,
+profile the trace file) in one async call; or uses the fine-grained
 `trace_start` / `trace_stop` / `profile_file` controls for multi-step
 profiling passes.
 
@@ -162,13 +162,44 @@ until the reply arrives. Bounded by `FPROF_RPC_TIMEOUT`; returns
 
 ## Out of scope
 
-- **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6).
-- **Differential oracle** -- not applicable; this is an adapter
-  crate per ADR 0016. The wire-format oracle lives in `erly-fprof`
-  and `erly-etf`.
-- **Connection pooling** -- out of domain; compose with `erly-dist-pool-tokio`.
-- **TLS transport** -- out of domain.
-- **Trace file transfer** -- out of domain; retrieval is the operator's concern.
+### Out of domain
+
+- **Node-bound construction.** The node-bound entry point lives on the
+  host crate per ADR 0025 (the layer rule forbids it here: this crate
+  is layer 5, `erly-node-tokio` is layer 7). `erly-node-tokio` has
+  shipped (ADR 0028) but has not yet wired a `start_fprof_tokio`
+  entry point mirroring `erly-node-blocking::Node::start_fprof_blocking`;
+  that gap belongs on the `erly-node-tokio` side, not here.
+- **Differential oracle.** Not applicable; this is an adapter crate
+  per ADR 0016. The wire-format oracle lives in `erly-fprof` and
+  `erly-etf`.
+- **Connection pooling.** Compose with `erly-dist-pool-tokio`.
+- **TLS transport.** The `A: AsyncAdapter` generic accepts a TLS
+  adapter without code change at the call site; the TLS adapter impl
+  itself lives in `erly-erldist-tls-tokio`.
+- **Trace file transfer.** Retrieval is the operator's concern; same
+  boundary as the blocking sibling (NFS, scp, etc.).
+- **Salsa, async runtime other than tokio.** ADR 0002 / 0003.
+
+### Known gaps (in-domain, not yet implemented)
+
+The wire surface is shared with `erly-fprof-blocking` via `_internals`;
+the gaps there are inherited here because adding them to the blocking
+sibling's encoders automatically exposes them on the tokio side.
+
+- **`fprof:start/0` / `fprof:stop/0` server lifecycle.** Same gap and
+  same reasoning as the blocking sibling: the `erly-eprof-tokio`
+  sibling ships the equivalent pair; `stop/0` is the only way to clear
+  the fprof server's ETS state between sessions. In tension with
+  `Status: ready`.
+- **`cpu_time` option on `trace_start`.** Same gap as the blocking
+  sibling: the `trace_start(filename, procs)` signature has no slot
+  for it. In tension with `Status: ready`.
+
+### Deferred (with engineering reason)
+
+- **Criterion benchmarks.** Per the deferred-benchmark pattern
+  (ADR 0015).
 
 ## Definition of done for v0.1
 
