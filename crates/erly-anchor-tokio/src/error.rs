@@ -6,7 +6,7 @@
 //! `DriveError` pathway in `AsyncClient`, not through a generic parameter).
 //!
 //! Tokio-only variants added:
-//! - `RpcTimeout` (local deadline -- the `AsyncClient` drive timeout).
+//! - `RpcTimeout` (local deadline: the `AsyncClient` drive timeout).
 //! - `NodeDown` (dist channel closed before the reply arrived; async path).
 //! - `DriverGone` (async driver task exited unexpectedly).
 //!
@@ -33,9 +33,9 @@ pub use erly_rpc::Status;
 /// additions: [`RpcTimeout`](Self::RpcTimeout),
 /// [`NodeDown`](Self::NodeDown), and [`DriverGone`](Self::DriverGone).
 ///
-/// The `OrphanedInstall` / `OrphanState` semantics are identical to the
-/// blocking sibling; see `docs/crates/erly-anchor.md` *Install failure
-/// semantics* for the recovery posture.
+/// The `OrphanedInstall` / `OrphanState` semantics match the blocking
+/// sibling: if the peer spawns the anchor process but the reply is lost, the
+/// error carries what the Rust side last knew about the peer-side state.
 #[derive(Debug, thiserror::Error)]
 pub enum AnchorTokioClientError {
     /// Connect / dist-handshake failure during
@@ -81,8 +81,7 @@ pub enum AnchorTokioClientError {
     /// The companion accepted `install_anchor` and spawned the peer-side
     /// process, but the reply path failed before the Rust side observed
     /// `{ok, AnchorPid}`. The peer-side anchor is alive (or has already run
-    /// its cleanup on disconnect) and is untracked from the Rust side. See
-    /// *Install failure semantics* in `docs/crates/erly-anchor.md`.
+    /// its cleanup on disconnect) and is untracked from the Rust side.
     #[error("install completed on peer but reply was lost; orphan state: {last_known_state:?}")]
     OrphanedInstall {
         /// What the Rust side last knew about the orphaned peer-side anchor.
@@ -154,7 +153,7 @@ pub enum AnchorTokioClientError {
     },
 
     /// The caller-supplied [`HandshakeIdentity`] carried `creation == 0`,
-    /// which is not a valid distribution-tier caller identity (ADR 0012).
+    /// which is not a valid distribution-tier caller identity.
     ///
     /// [`HandshakeIdentity`]: erly_erldist::HandshakeIdentity
     #[error("handshake identity has zero creation: {0}")]
@@ -213,9 +212,9 @@ impl From<SpawnNotNegotiated> for AnchorTokioClientError {
 /// are not produced by the shared decoders (`erly_anchor::_decoding::*`), which
 /// are pure term parsers; those variants only arise in the blocking
 /// `Anchor`'s `drive_pending` (see `erly_anchor::anchor::drive_pending`). The
-/// tokio client never calls `drive_pending` -- it uses
+/// tokio client never calls `drive_pending`; it uses
 /// `AsyncClient::run_rpc_with_timeout` and the [`DriveError`] -> tokio-error
-/// path -- so those arms are unreachable here. They are folded into the
+/// path, so those arms are unreachable here. They are folded into the
 /// catch-all `unreachable!` rather than enumerated to keep the match focused
 /// on what the decoders actually emit.
 pub(crate) fn from_blocking<E>(e: AnchorError<E>) -> AnchorTokioClientError

@@ -1,4 +1,4 @@
-//! `AsyncAnchorClient` -- async peer-side cleanup-on-disconnect handle.
+//! `AsyncAnchorClient`: async peer-side cleanup-on-disconnect handle.
 //!
 //! Owns the peer-side anchor pid (set after `install`), wraps an
 //! [`AsyncClient`] for the dist adapter, and exposes async methods that
@@ -9,7 +9,7 @@
 //! Argument encoding reuses the re-exported helpers from `erly_anchor`:
 //! [`args_cleanup_anchor`] and [`args_update_anchor`] are available via the
 //! crate's public API. For the other calls (install, ping, dismiss, load,
-//! version, otp_release) we build the `RpcEnvelope` inline -- the shapes are
+//! version, otp_release) we build the `RpcEnvelope` inline: the shapes are
 //! trivial and the encoding module is not exposed as a public `_internals`
 //! surface in `erly-anchor`.
 //!
@@ -58,21 +58,24 @@ use crate::error::AnchorTokioClientError;
 ///
 /// ## Lifecycle
 ///
-/// 1. [`connect`](Self::connect) -- handshake + async driver task spawned.
-/// 2. [`install`](Self::install) -- load companion, spawn peer-side process.
-/// 3. [`ping`](Self::ping) / [`update`](Self::update) -- liveness + updates.
-/// 4. [`cleanup_now`](Self::cleanup_now) or [`dismiss`](Self::dismiss) --
-///    explicit teardown; consumes the client.
-/// 5. [`close`](Self::close) -- graceful driver shutdown.
+/// 1. [`connect`](Self::connect): handshake, then the async driver task is
+///    spawned.
+/// 2. [`install`](Self::install): load the companion and spawn the peer-side
+///    process.
+/// 3. [`ping`](Self::ping) / [`update`](Self::update): liveness checks and
+///    action-list updates.
+/// 4. [`cleanup_now`](Self::cleanup_now) or [`dismiss`](Self::dismiss):
+///    explicit teardown; both consume the client.
+/// 5. [`close`](Self::close): graceful driver shutdown.
 ///
-/// Unlike the blocking [`erly_anchor::Anchor`], this client OWNS the adapter
-/// (the `AsyncClient` driver task holds it). No lifetime parameters; safe to
-/// move across await points.
+/// Unlike [`erly_anchor::Anchor`], this client owns the underlying adapter
+/// (the `AsyncClient` driver task holds it). It has no lifetime parameters
+/// and is safe to move across `.await` points.
 ///
 /// The `anchor_pid` is `None` before `install` and `Some` after. Methods
 /// that require an installed anchor return
-/// [`AnchorTokioClientError::NodeDown`] (channel variant) or will panic if
-/// called before `install` -- the caller is responsible for correct ordering.
+/// [`AnchorTokioClientError::NodeDown`] (channel variant) or panic if called
+/// before `install`; the caller is responsible for correct ordering.
 pub struct AsyncAnchorClient<A: AsyncAdapter + Send + 'static> {
     inner: AsyncClient<A, AnchorTokioClientError>,
     peer_info: PeerInfo,
@@ -115,18 +118,17 @@ impl AsyncAnchorClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     /// Build an `AsyncAnchorClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
-    /// multiple BIF families or wiring a non-default transport (TLS,
-    /// bespoke). Bypasses [`AsyncAnchorClient::connect`] when the consumer
-    /// already holds an authenticated `(adapter, rpc, peer_info)`
-    /// triple -- chain several client constructors on a single
-    /// connection without re-running EPMD lookup + dist handshake.
-    /// Also the entry point tests use to drive the lifecycle through
-    /// a recording `erly_otp_harness::mock_async::MockAsyncAdapter`.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke). Bypasses
+    /// [`AsyncAnchorClient::connect`] when the consumer already holds an
+    /// authenticated `(adapter, rpc, peer_info)` triple: chain several
+    /// client constructors on a single connection without re-running EPMD
+    /// lookup + dist handshake. Also the entry point tests use to drive the
+    /// lifecycle through a recording
+    /// `erly_otp_harness::mock_async::MockAsyncAdapter`.
     ///
-    /// The gleader bootstrap is intentionally skipped here; callers
-    /// supply a pre-configured [`Rpc`] (tests typically via `mock_rpc()`
-    /// from `erly-otp-harness`).
+    /// Callers supply a pre-configured [`Rpc`] (tests typically via
+    /// `mock_rpc()` from `erly-otp-harness`).
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self {
             inner: AsyncClient::spawn(adapter, rpc),
@@ -193,7 +195,7 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
     /// 4. Call `erly_companion:install_anchor/2`; store the returned pid.
     ///
     /// If step 4's reply fails mid-flight (adapter closed, timeout), returns
-    /// [`AnchorTokioClientError::OrphanedInstall`] -- the peer-side process is
+    /// [`AnchorTokioClientError::OrphanedInstall`]: the peer-side process is
     /// alive and will run cleanup on disconnect.
     pub async fn install(
         &mut self,
@@ -462,7 +464,7 @@ impl<A: AsyncAdapter + Send + 'static> AsyncAnchorClient<A> {
 enum ProbeOutcome {
     /// Companion responded with a version integer.
     Loaded { peer_vsn: u32 },
-    /// Companion responded with `{badrpc, {'EXIT', {undef, _}}}` -- not loaded.
+    /// Companion responded with `{badrpc, {'EXIT', {undef, _}}}` (not loaded).
     NotLoaded,
 }
 
@@ -630,7 +632,7 @@ fn otp_range(beams: &[erly_companion_beams::CompanionBeam]) -> (u32, u32) {
     (min, max)
 }
 
-/// `true` when `reply` is `{badrpc, {'EXIT', {undef, _}}}` -- the shape
+/// `true` when `reply` is `{badrpc, {'EXIT', {undef, _}}}`, the shape
 /// that OTP's `rpc:call/4` produces for a call to an undefined module
 /// (`code_server` raises `undef`, `rpc.erl::rpcify_exception/1` wraps
 /// it in `{'EXIT', {undef, _}}`, and the outer `{badrpc, _}` envelope

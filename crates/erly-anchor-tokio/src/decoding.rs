@@ -13,7 +13,7 @@ use erly_symbols::Pid;
 use crate::error::{AnchorTokioClientError, from_blocking};
 
 /// `std::io::Error` is a placeholder adapter-error type for the blocking
-/// decoders -- the decoders do not surface adapter errors; we only need the
+/// decoders: the decoders do not surface adapter errors, we only need the
 /// type to satisfy the generic bound on `AnchorError<E>`.
 type DummyErr = std::io::Error;
 
