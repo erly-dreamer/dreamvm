@@ -888,9 +888,9 @@ pub fn spawn_local_named_name_collision_returns_error<C: ConformanceSubject>(sub
 /// reply to an absent or non-connected caller is a fire-and-forget
 /// no-op, not an error.
 ///
-/// The OTP contract is that `gen_server:reply/2` sends `{Tag, Reply}`
+/// The OTP contract is that `gen:reply/2` sends `{Tag, Reply}`
 /// and returns immediately: whether the caller receives it is the
-/// network's concern, not the server's (`gen.erl:240-282` reply
+/// network's concern, not the server's (`gen.erl:549-554` reply
 /// path). The substrate mirrors this: it routes via `DOP_SEND` or
 /// `DOP_ALIAS_SEND` to the caller's peer connection; if no connection
 /// exists the message is silently dropped and `Ok(())` is returned.
@@ -905,7 +905,7 @@ pub fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
     let caller_node = Atom::known("caller@127.0.0.1");
     let from_pid = Pid::new(caller_node.clone(), 7, 0, 1);
 
-    // Bare monitor-ref path (local gen_call, `gen.erl:240-282`).
+    // Bare monitor-ref path (local gen_call, `gen.erl:553-554`).
     let mref = Ref::new(caller_node.clone(), 1, &[1, 0, 0]).expect("valid ref");
     let mref_envelope = GenCallEnvelope {
         from_pid: from_pid.clone(),
@@ -919,7 +919,7 @@ pub fn reply_gen_call_returns_ok<C: ConformanceSubject>(subject: &mut C) {
          replying to an absent caller is a fire-and-forget no-op"
     );
 
-    // Alias path (OTP 24+ remote gen_call, `gen.erl:258-282`).
+    // Alias path (OTP 24+ remote gen_call, `gen.erl:549-552`).
     let alias_ref = Ref::new(caller_node, 1, &[2, 0, 0]).expect("valid ref");
     let alias_envelope = GenCallEnvelope {
         from_pid,

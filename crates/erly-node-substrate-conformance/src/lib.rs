@@ -70,7 +70,7 @@
 //! - `erly-node-substrate` - the trait this crate exercises.
 //! - `erly-node-blocking`, `erly-node-tokio` - real substrate
 //!   implementations; their `tests/conformance.rs` invoke this battery.
-//! - Host crates (`erly-file-host-core`, `erly-genserver-host-core`,
+//! - Host crates (`erly-file-host-core`, `erly-genserver-core`,
 //!   and siblings) - depend on this crate as a dev-dependency to drive
 //!   their cross-substrate suites against [`StubSubstrate`].
 //! - `erly-symbols` - identity types (`Pid`, `Ref`, `Atom`, `NodeName`).

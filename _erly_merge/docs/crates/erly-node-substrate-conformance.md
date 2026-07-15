@@ -22,7 +22,7 @@ It carries two roles plus a worked example:
    double.** A hand-rolled, foreign-scheduler `NodeSubstrate`
    impl with an in-memory process table (a pid-allocator counter,
    a live-pid set, a name -> pid map) and a recorded outbound op
-   log. It does no real I/O; it is the a BYO-substrate runtime shape in miniature.
+   log. It does no real I/O; it is a BYO-substrate runtime shape in miniature.
    It is consumed across the host crates' `cross_substrate` test
    suites (roughly ten of them) as the stand-in substrate that
    proves "the same host code runs over `Node` and the stub"
@@ -173,7 +173,7 @@ battery does not yet cover and the reason.
 | `send_to_remote_name_records_attempt` | `send({Name, RemoteNode}, Msg)` accepts the fire-and-forget send and returns `Ok` | `bif.c` `send_2`; `dist.c` `erts_dsig_send` |
 | `send_to_alias_ref_records_attempt` | `send(AliasRef, Msg)` accepts the fire-and-forget alias send and returns `Ok` | `dist.h` `DOP_ALIAS_SEND` |
 | `spawn_local_named_name_collision_returns_error` | duplicate named spawn returns an error and leaves the original registration intact | substrate contract; `bif.c` `register_2` |
-| `reply_gen_call_returns_ok` | `reply_gen_call` is infallible: the Mref and Alias paths both return `Ok` even when the caller node is not connected (fire-and-forget per `gen.erl:240-282`) | `gen.erl:240-282` gen_server reply shape |
+| `reply_gen_call_returns_ok` | `reply_gen_call` is infallible: the Mref and Alias paths both return `Ok` even when the caller node is not connected (fire-and-forget per `gen.erl:549-554`) | `gen.erl:549-554` `gen:reply/2` |
 | `reply_spawn_request_returns_ok` | `reply_spawn_request` is infallible: the Accepted and Refused paths both return `Ok` even for an unknown ref (no stash entry is a no-op, not an error) | substrate contract; `erl_process.c:13099-13103` SPAWN_REQUEST opts |
 
 #### Timer tier (`run_timers`) -- observed through return values
@@ -237,7 +237,7 @@ shapes (`Message`, `Cast`, `Exit`, `MonitorDown`, `NodeUp`,
 - **A shared "process-rules core."** The conformance battery is
   the alternative to extracting the OTP exit / link / monitor
   rules into one sans-io core. That extraction was researched
-  against the real a BYO-substrate runtime code and explicitly declined; see the
+  against a BYO-substrate runtime code and explicitly declined; see the
   by-design entry. This crate's job is to *guard* the
   independently-hand-rolled rules, not to host them.
 - **Production use.** Everything here is `[dev-dependencies]`
