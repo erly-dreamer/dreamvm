@@ -50,7 +50,8 @@ pub struct VersionedScript {
 ///
 /// Relup files do **not** support binary-regex version matching -- that
 /// resolution happens at appup-translation time inside `systools:make_relup`.
-/// A binary at this position is a parse error (`MalformedVersion`).
+/// A binary at this position is a parse error
+/// ([`crate::error::RelupError::MalformedVersion`]).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version(pub String);
 

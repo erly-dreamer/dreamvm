@@ -30,7 +30,7 @@ pub enum RelupError {
     /// A script list entry is not a 3-tuple `{Vsn, Descr, Instructions}`.
     ///
     /// Relup entries are **3-tuples** (unlike appup's 2-tuples). A 2-tuple
-    /// or any other shape at this position is a `MalformedScriptEntry`.
+    /// or any other shape at this position is rejected.
     #[error("malformed script entry ({side}): {detail}")]
     MalformedScriptEntry {
         /// Which side of the relup (upgrades or downgrades) contained the error.
@@ -54,7 +54,7 @@ pub enum RelupError {
     /// second-arg level but are never evaluated by
     /// `release_handler_1:eval/2` -- they are not script instructions.
     ///
-    /// Distinct from `UnknownInstructionTag` so consumers can tell
+    /// Distinct from [`RelupError::UnknownInstructionTag`] so consumers can tell
     /// "completely unknown tag" (potential OTP-version drift or malformed
     /// input) from "recognised tag at the wrong layer" (likely a mis-shaped
     /// script or the wrong erly crate for the job).
@@ -99,7 +99,7 @@ pub enum RelupError {
     /// `systools:make_relup` before the relup is written; finding one
     /// here indicates the build pipeline bypassed `systools`.
     ///
-    /// Distinct from `UnknownInstructionTag` to give consumers a clear
+    /// Distinct from [`RelupError::UnknownInstructionTag`] to give consumers a clear
     /// diagnostic for this specific failure mode.
     #[error("high-level appup instruction in relup: {tag:?}")]
     HighLevelInstructionInRelup {
