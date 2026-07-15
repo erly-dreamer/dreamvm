@@ -70,7 +70,7 @@ References:
     the `{HistStart, [{AllocatorType, InPool, TotalSize,
     UnscannedSize, Allocations, FreeBlocks}]}` shape, and the
     same `not_enabled` signal.
-- `+M<S>atags` documentation (`erts/emulator/beman/erts_alloc.md`):
+- `+M<S>atags` documentation (`erts/doc/references/erts_alloc.md`):
   per-allocator tagging configuration that controls which
   block types report histograms.
 - `erly-trace-blocking` is the prior live-node lifecycle crate; we adopt
@@ -336,8 +336,8 @@ pub enum InstrumentClientError {
   can do. A caller that detects `NotEnabled` reports it;
   this crate does not.
 - **Salsa, async.** ADR 0002 / 0003. Layer 5 (I/O-allowed,
-  sync). An async wrapper lands as a sibling adapter when a
-  caller demands.
+  sync). The async sibling is `erly-instrument-tokio`
+  (separate crate, same capability triplet per ADR 0029).
 - **Logging.** Foundation rule: return data, don't log.
   Diagnostic info is in `InstrumentClientError`.
 
@@ -360,32 +360,32 @@ pub enum InstrumentClientError {
   justifies it -- at the cost of the same time-skew, which
   is then the caller's explicit choice. A built-in
   streaming iterator would make that trade implicitly;
-  there is no OTP-faithful way to avoid it. Deferred
-  pending a concrete large-allocation-type workload that
-  makes the call-site partitioning pattern genuinely
-  unergonomic and whose caller accepts the time-skew
-  explicitly.
-- **`erly-instrument-tokio`.** Async sibling. Planned Wave 4
-  work per ADR 0028 / ADR 0029 (the capability triplet); not
-  deferred.
+  there is no OTP-faithful way to avoid it. *Speculative
+  ergonomics:* the manual partitioning path covers the use
+  case; a built-in iterator is sugar on the complete
+  surface.
 - **Criterion benchmarks.** Per ADR 0015. The hot path is
   per-call ETF decode owned by `erly-etf` and
   `erly-instrument`; the wrapper layer's overhead is one
   RPC envelope per call. Trigger: a caller with a
   high-frequency snapshot workload that pressures wrapper
   overhead.
-- **Per-call read-timeout knob.** v0.1 uses a fixed
-  `DEFAULT_RPC_TIMEOUT` (5 seconds) matching erly-trace-blocking.
-  *Engineering reason:* the same tuning case applies (slow
-  nodes, large allocator-type sets); lands when a caller
-  surfaces a workload that needs to deviate.
+- **Per-call read-timeout override.** v0.1 exposes a
+  per-client timeout via `set_rpc_timeout` (default 5s,
+  matching erly-trace-blocking). *Speculative ergonomics:*
+  per-method-call timeout override (`allocations(&mut self,
+  opts, timeout)`) is sugar on the per-client knob -- a
+  caller can set, call, reset. Waits for a consumer to
+  justify the signature widening.
 - **Validating options before sending.** OTP's BIF guards
   reject out-of-range histogram parameters; we forward and
   let the BIF say `badarg`. *Engineering reason:* duplicating
   the guards client-side risks drift across OTP versions;
-  the BIF reply *is* the validation oracle. Lands as a
-  cheap struct-method `validate(&self) -> Result<(), _>`
-  if a caller benefits from the round-trip-free check.
+  the BIF reply *is* the validation oracle. *Speculative
+  ergonomics:* a `validate(&self) -> Result<(), _>` struct
+  method would save a round-trip, but the drift risk
+  outweighs the convenience until a consumer anchors the
+  guard set.
 
 ## Definition of done for v0.1
 
@@ -543,8 +543,9 @@ logging. `Send` (the underlying adapters are `Send`); not
    `error(badarg)`, the wire reply lands as `{badrpc, {'EXIT', badarg}}`.
    `is_badrpc` extracts the reason and `InstrumentClientError::BadRpc`
    carries it verbatim; a future helper could further parse the EXIT shape
-   into a `BadArg { call }` variant. Not earned at v0.1 because the
-   verbatim reason term is informative enough for diagnostic logging.
+   into a `BadArg { call }` variant. The verbatim reason term is
+   informative enough for diagnostic logging; a typed variant would be
+   speculative ergonomics on top of the complete `BadRpc` surface.
 
 ## Notes on design choices
 
