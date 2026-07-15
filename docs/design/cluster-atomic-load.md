@@ -82,11 +82,12 @@ module-by-module and no concurrent process sees a partially-updated
 table in OTP's model either (the code index swap is per-module in ERTS
 too, not a true multi-module transaction at the ERTS primitive level).
 
-Known open gap: DREAM does not yet check for `on_load` hooks inside
-`atomic_load` and does not raise `on_load_not_allowed` (OTP raises this
-when a batch member has an `-on_load` function, since atomic_load cannot
-satisfy the `on_load` protocol). Tracked in
-`docs/crates/dreamvm-code-server.md` under Open questions.
+Before committing a batch, DREAM checks every prepared module for an `on_load`
+hook and returns `{error, [{Module, on_load_not_allowed}]}` if it finds one.
+The staged validation order also matches OTP: duplicate, load, `on_load`, and
+`not_purged` failures short-circuit before any generation becomes visible.
+`crates/dreamvm-sched/tests/code_loading_pipeline.rs` covers the success path,
+rollback-free rejection paths, and error precedence.
 
 ---
 

@@ -524,11 +524,11 @@ hand-authored term literals.
     `false` for the dead pid; (c) `purge` -> `true` (killed the worker)
     and the old generation is dropped + the worker is gone. OTP 29.0.1
     contract cited inline per arm.
-  - *Not closed here:* the `cluster-atomic-load.md` `on_load` /
-    `on_load_not_allowed` open gap (the `finish_after_on_load` rollback
-    legs are correct + tested; the `on_load_not_allowed` relup-time check
-    is a separate, non-cheap thread -- deferred to its own item rather
-    than gold-plated into R1).
+  - *Atomic load:* the staged `code:atomic_load/1` path rejects a batch
+    containing an `on_load` hook with `on_load_not_allowed` before committing
+    any generation. `code_loading_pipeline.rs` covers the result and the OTP
+    error-precedence rules; `cluster-atomic-load.md` describes the per-node
+    contract.
 - **R2 -- `sys`-chain round-trip fidelity. LANDED (proven green).**
   The relup suspend -> change_code -> resume cycle works on DREAM exactly
   as on C BEAM, over a real gen_server, gen_statem, AND supervisor running
