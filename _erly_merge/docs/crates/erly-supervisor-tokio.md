@@ -20,21 +20,21 @@ per-reply term decoding. Eight methods cover all eight BIFs also present
 in `erly-supervisor-blocking`:
 
 Read-only:
-- `which_children(sup_ref)` -- list all children with current process state.
-- `count_children(sup_ref)` -- four-counter summary (`specs`, `active`,
+- `which_children(sup_ref)`: list all children with current process state.
+- `count_children(sup_ref)`: four-counter summary (`specs`, `active`,
   `supervisors`, `workers`).
-- `get_childspec(sup_ref, id)` -- retrieve a single child spec by id, or
+- `get_childspec(sup_ref, id)`: retrieve a single child spec by id, or
   `None` when the id does not exist.
-- `get_callback_module(pid)` -- return the supervisor's callback module
+- `get_callback_module(pid)`: return the supervisor's callback module
   as a bare `Atom`.
 
 Destructive:
-- `restart_child(sup_ref, id)` -- restart a stopped child.
-- `terminate_child(sup_ref, id)` -- terminate a running child.
-- `delete_child(sup_ref, id)` -- remove a child spec from the supervisor.
-- `start_child(sup_ref, child_spec_or_args)` -- dynamically start a new child.
+- `restart_child(sup_ref, id)`: restart a stopped child.
+- `terminate_child(sup_ref, id)`: terminate a running child.
+- `delete_child(sup_ref, id)`: remove a child spec from the supervisor.
+- `start_child(sup_ref, child_spec_or_args)`: dynamically start a new child.
 
-Caller profile: same as `erly-supervisor` -- deployment orchestration
+Caller profile: same as `erly-supervisor`: deployment orchestration
 tools, HCR safety auditors, supervision-tree walkers. The tokio client
 serves the same caller profile as the blocking sibling in an async
 runtime context; both clients are available per ADR 0029.
@@ -62,12 +62,12 @@ accessors, one peer accessor, one graceful shutdown method, one error type
 
 ### Entry points
 
-- **`SupervisorClient::connect(local, peer, cookie, options).await`** --
+- **`SupervisorClient::connect(local, peer, cookie, options).await`**:
   standalone Mode-A caller per ADR 0022. Performs EPMD lookup + dist
   handshake via `erly-erldist-tokio`, fabricates the local caller identity
   from the `HandshakeIdentity`, spawns the inner `AsyncClient` driver task.
   Returns `SupervisorClient<DistConnection>`.
-- **`SupervisorClient::with_adapter(adapter, rpc, peer_info)`** -- generic
+- **`SupervisorClient::with_adapter(adapter, rpc, peer_info)`**: generic
   over the adapter; ADR-0024 entry point for sharing an adapter across
   BIF families or wiring a non-default transport (TLS, bespoke). Also
   backs the `MockAsyncAdapter` lifecycle tests.
@@ -98,10 +98,10 @@ sibling:
 - `count_children(&self, sup_ref: Term) -> Result<ChildCounts, SupervisorClientError>`
 - `get_childspec(&self, sup_ref: Term, id: Term) -> Result<Option<Term>, SupervisorClientError>`
 - `get_callback_module(&self, pid: Pid) -> Result<Atom, SupervisorClientError>`
-- `restart_child(&self, sup_ref: Term, id: Term) -> Result<RestartChildOk, SupervisorClientError>` -- **DESTRUCTIVE**
-- `terminate_child(&self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError>` -- **DESTRUCTIVE**
-- `delete_child(&self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError>` -- **DESTRUCTIVE**
-- `start_child(&self, sup_ref: Term, child_spec_or_args: Term) -> Result<StartChildResult, SupervisorClientError>` -- **DESTRUCTIVE**
+- `restart_child(&self, sup_ref: Term, id: Term) -> Result<RestartChildOk, SupervisorClientError>` (**DESTRUCTIVE**)
+- `terminate_child(&self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError>` (**DESTRUCTIVE**)
+- `delete_child(&self, sup_ref: Term, id: Term) -> Result<(), SupervisorClientError>` (**DESTRUCTIVE**)
+- `start_child(&self, sup_ref: Term, child_spec_or_args: Term) -> Result<StartChildResult, SupervisorClientError>` (**DESTRUCTIVE**)
 
 `sup_ref` is an arbitrary `Term` encoding one of the five `sup_ref()` forms;
 use `erly_supervisor::sup_local` or `erly_supervisor::sup_pid` for the two
@@ -130,35 +130,35 @@ pub enum SupervisorClientError {
 }
 ```
 
-`Connect` -- dist handshake failed.
-`Adapter` -- mid-call control-plane failure from the underlying `AsyncAdapter`.
-`BadRpc` -- the remote node returned a `{badrpc, Reason}` envelope. Lifted
+`Connect`: dist handshake failed.
+`Adapter`: mid-call control-plane failure from the underlying `AsyncAdapter`.
+`BadRpc`: the remote node returned a `{badrpc, Reason}` envelope. Lifted
 top-level from `SupervisorError::BadRpc` for caller-uniform retry logic
 across the `-tokio` family per `docs/stewardship/capability-family-shape.md`.
-`UnexpectedReply` -- the remote returned a well-formed term whose shape
+`UnexpectedReply`: the remote returned a well-formed term whose shape
 does not match the codec's typed reply expectation for the named call
 (e.g. `which_children` returned a non-list reply). Carries the raw
 `Term` for diagnostic without forcing the codec to enumerate every
 malformation as a typed variant.
-`DecodeChild` -- a child entry inside a `which_children` /
+`DecodeChild`: a child entry inside a `which_children` /
 `get_childspec` reply could not be parsed into the typed
 `ChildEntry` shape. Carries the `TermDescription` from `erly-etf`
 identifying which entry slot failed and what shape it had.
-`MissingCountKey` -- `count_children`'s map reply was missing one of
+`MissingCountKey`: `count_children`'s map reply was missing one of
 the required keys (`specs`, `active`, `supervisors`, `workers`).
-`MalformedCountValue` -- `count_children`'s map reply contained the
+`MalformedCountValue`: `count_children`'s map reply contained the
 expected key but its value was not a non-negative integer.
-`RpcTimeout` -- round-trip exceeded the per-call timeout (default 5 s).
-`NodeDown` -- dist channel closed before reply arrived, or adapter send
+`RpcTimeout`: round-trip exceeded the per-call timeout (default 5 s).
+`NodeDown`: dist channel closed before reply arrived, or adapter send
 error drained wakers (see *Notes on design choices*).
-`ChildMutationFailed` -- one of the destructive verbs (`restart_child`,
+`ChildMutationFailed`: one of the destructive verbs (`restart_child`,
 `terminate_child`, `delete_child`, `start_child`) returned a structured
 failure reason from the supervisor (`already_present`, `not_found`,
 `running`, `restarting`, `simple_one_for_one`, or a `{error, ...}`
 start failure). Carries `ChildMutationReason` from the codec.
-`ZeroCreation` -- the supplied `HandshakeIdentity` carried `creation == 0`
+`ZeroCreation`: the supplied `HandshakeIdentity` carried `creation == 0`
 per ADR 0012.
-`DriverGone` -- the async driver task exited unexpectedly while a call was
+`DriverGone`: the async driver task exited unexpectedly while a call was
 in flight. Not present in the blocking sibling's error type.
 
 `From<DriveError<A::Error>>` and `From<SupervisorError>` are both
@@ -215,12 +215,12 @@ variants. Explicit `match` arm (not `#[from]`) per the family convention.
 - [x] `SupervisorClientError` implements `From<DriveError<A::Error>>` and
   `From<SupervisorError>`; lifts `BadRpc` top-level; adds `Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`, `DriverGone`.
-- [x] `tests/reply_unwrapping.rs` -- 22 async tests: happy-path drive-loop
+- [x] `tests/reply_unwrapping.rs` (22 async tests): happy-path drive-loop
   sanity tests for all eight BIFs, `get_childspec` not-found (`Ok(None)`),
   malformed reply paths for the three query BIFs, adapter send error
   (`NodeDown`), per-destructive-verb `ChildMutationFailed` and `BadRpc`
   paths.
-- [x] `src/error.rs` inline tests (8) -- `From` impl round-trips, display
+- [x] `src/error.rs` inline tests (8): `From` impl round-trips, display
   assertions, and timeout / node-down / adapter / connect variant checks.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
 - [x] `just gate` passes.
@@ -242,8 +242,9 @@ Same workload as `erly-supervisor` and `erly-supervisor-blocking`. The
 tokio layer adds one round-trip latency per call (5-second default timeout);
 the async runtime overhead is negligible compared to the network cost. No
 caching; stateless per-call. The async driver task is spawned once at
-`connect` and held for the lifetime of the client. Benchmarks
-deferred-with-trigger per ADR 0015.
+`connect` and held for the lifetime of the client. No benchmark
+gate at v0.1 (per ADR 0015, a measurement gate waits for a caller
+that surfaces a perf-sensitive workload).
 
 ## Test strategy
 
@@ -291,15 +292,15 @@ driver side.
 
 1. **Connection re-use across multiple `-tokio` families.** A tool builder
    driving cluster-style queries across multiple BIF families currently
-   builds one client per family. A shared-connection abstraction earns its
-   place when a caller surfaces multi-wrapper composition; not earned
-   at v0.1.
+   builds one client per family. A shared-connection abstraction is
+   speculative ergonomics: no caller has surfaced multi-wrapper
+   composition. Waits for a consumer per `simplicity.md`.
 2. **Supervision tree walk at the async live tier.** Recursive traversal
    (call `which_children`, extract child supervisor pids, recurse) is a
    live-tier composition that tool builders often want. A typed
    `tree_walk(sup_ref)` stream would compose the three query BIFs across
-   a tree. Earns its place when a cluster-explorer or HCR-safety caller
-   surfaces a concrete traversal need.
+   a tree. Speculative ergonomics: no cluster-explorer or HCR-safety
+   caller has surfaced a concrete traversal need.
 
 ## Notes on design choices
 

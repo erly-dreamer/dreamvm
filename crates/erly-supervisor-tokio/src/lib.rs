@@ -62,8 +62,7 @@
 //! - **Query methods** (all `async`): `which_children`, `count_children`,
 //!   `get_childspec`, `get_callback_module`.
 //! - **Mutation methods** (all `async`): `start_child`,
-//!   `start_child_typed`, `restart_child`, `terminate_child`,
-//!   `delete_child`.
+//!   `restart_child`, `terminate_child`, `delete_child`.
 //! - `close` - async shutdown.
 //!
 //! The codec types are re-exported from [`erly_supervisor`] so you do
