@@ -12,6 +12,12 @@ DREAM is finishing the v0.8 Rust interoperability work. The current goals are:
   project rather than its construction history;
 - release checks that fail when required behavior or prerequisites are absent.
 
+Public API contracts come first within that work. Resolve facade shape,
+ownership, conversions, errors, cancellation, configuration, and performance
+characteristics while pre-1.0 changes are still inexpensive. Packaging beyond
+the representative checked workflows follows those contracts and the VM
+performance program.
+
 The working restart kit and omission list live in
 `~/dreamvm-v0.8-finish-line/`. They are session memory, not an authoritative
 specification. The code, tests, ADRs, and maintained documentation in this
@@ -49,9 +55,11 @@ source and `priv` content on successive invocations. The checked rebar3
 workflow does the same while running the compiler through the assembled OTP
 runtime. The checked Gleam workflow uses its external compiler with only the
 assembled executable's BEAM tool entries available, then loads two loose
-shipments ahead of the bundle. Rust and BEAM toolchain acquisition, offline
-package-cache seeding, self-hosted large-project compiler throughput, and
-measured minimal-build capability boundaries remain active assembly work.
+shipments ahead of the bundle. For v0.8, assembly work is limited to defects
+that block these representative development and embedding paths. Broader
+toolchain acquisition, offline package-cache replay, and production packaging
+matrices follow the VM, SDK, and performance work rather than competing with
+them.
 
 Embedded distribution can reuse `EpmdLease` and the scheduler-facing
 `DreamNode::drive_scheduler_once` cycle. `DistributionRuntime` owns the inbound

@@ -300,23 +300,26 @@ Current quality-of-life candidates:
   replacement, and application-aware migration. Keep those choices above the
   reusable VM-local distribution runtime instead of baking one deployment
   topology into it.
-- **Mixed-language assembly completion.** Add remote pinned acquisition for the
-  remaining toolchain and complete development workflows. An explicit
-  package-cache root now isolates and reuses Hex, rebar3, and Gleam package
-  objects without claiming to disable network access. Generated crates already
-  carry the distribution's exact OTP and
+- **Mixed-language assembly follow-ups.** The v0.8 bar is a usable checked path
+  for representative Rust, Mix, rebar3, and Gleam projects. Fix defects that
+  block those projects from being built, run, and iterated on; defer broader
+  packaging coverage until the VM, Rust SDK, and performance work is settled.
+  An explicit package-cache root now isolates and reuses Hex, rebar3, and Gleam
+  package objects without claiming to disable network access. Generated crates
+  already carry the distribution's exact OTP and
   Elixir archives, and the default Mix producer runs through that distribution.
   The checked Mix, rebar3, and Gleam loops recompile loose source and `priv`
   content over the bundled baseline. Phoenix's request-driven Mix recompilation
   is checked through an assembled development executable after source and
   resource changes.
-  Ordinary application assembly still needs acquisition
-  and offline policy for the Rust toolchain, Hex and package caches, and
-  explicit producer overrides. Omitted rebar3 and Gleam tools import a matching
+  Production packaging still needs acquisition and offline policy for the Rust
+  toolchain, Hex and package caches, and explicit producer overrides. Omitted
+  rebar3 and Gleam tools import a matching
   pinned host executable or download a checked official release, verify its
   digest, and reuse it offline. Creating or customizing a DREAM distribution
   also needs pinned OTP and Elixir source or archive acquisition plus a
-  deliberate runtime-content manifest. A compiled
+  deliberate runtime-content manifest. These are follow-up work unless a
+  missing piece blocks the representative v0.8 examples. A compiled
   Gleam application and `gleam_stdlib` remain ordinary application bundles of
   BEAM modules; they do not need a separate runtime archive. The remaining
   virtual-resource work should be driven by real application behavior rather
