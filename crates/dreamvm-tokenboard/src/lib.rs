@@ -48,6 +48,16 @@ dreamvm_code_server::register_nif_interception! {
     package: "ex_tokenize",
     modules: ["Elixir.ExTokenize"],
     library: "ex_tokenize",
+    functions: [
+        TOKENIZE_BIF,
+        TERM_FREQUENCY_BIF,
+        VERSION_BIF,
+        CANCELLED_JOBS_BIF,
+        timers::ARM_REAP_BIF,
+        rules::SCORE_BIF,
+        rules::SCORE_SUSPENDING_BIF,
+        config_cache::CONFIG_FETCH_BIF,
+    ],
     load: already_loaded,
     verified: {
         min: "1.2.0",

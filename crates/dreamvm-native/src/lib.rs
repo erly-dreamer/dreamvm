@@ -180,9 +180,11 @@ mod fixed_atom {
 pub mod interception {
     //! Link an unchanged NIF wrapper to native Rust implementations.
     //!
-    //! **Stability: experimental.** Declare package metadata with
-    //! [`register_nif_interception`]. The native functions themselves use the
-    //! ordinary DREAM registration surface.
+    //! **Stability: experimental.** Native functions use [`bif`](crate::bif::bif).
+    //! Pass their generated `*_BIF` constants to
+    //! [`register_nif_interception`]. The declaration is checked as an exact
+    //! function set when the VM starts, so a mistyped module or omitted native
+    //! function fails before the wrapper is loaded.
     pub use dreamvm_code_server::register_nif_interception;
 }
 

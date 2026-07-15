@@ -2,7 +2,7 @@
 
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::{BifProcess, EnvOps, SchedulingPolicy};
-use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_error::{BifDeclaration, Exception, NativeOutcome};
 use dreamvm_term::Term;
 
 #[bif(module = "typed_sync_test", name = "add", arity = 2, cost = 1)]
@@ -136,4 +136,19 @@ fn raw_terms_remain_an_escape_hatch() {
         returned(raw_borrow_shim(std::slice::from_ref(&value))),
         value
     );
+}
+
+#[test]
+fn generated_descriptors_match_the_shared_inventory() {
+    assert_eq!(TYPED_ADD_BIF.module, "typed_sync_test");
+    assert_eq!(TYPED_ADD_BIF.function, "add");
+    assert_eq!(TYPED_ADD_BIF.arity, 2);
+    assert_eq!(TYPED_ADD_BIF.native_impl, env!("CARGO_PKG_NAME"));
+
+    let linked: Vec<_> = inventory::iter::<BifDeclaration>()
+        .filter(|declaration| declaration.module == "typed_sync_test")
+        .copied()
+        .collect();
+    assert!(linked.contains(&TYPED_ADD_BIF));
+    assert!(linked.contains(&TYPED_WITH_ENV_BIF));
 }

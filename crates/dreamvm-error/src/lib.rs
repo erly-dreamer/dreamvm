@@ -874,6 +874,33 @@ pub type BifFn = fn(args: &[dreamvm_term::Term]) -> NativeOutcome;
 /// active scheduler policy's multiplier.
 pub type BifCostFn = fn(args: &[dreamvm_term::Term]) -> u32;
 
+/// The identity and declaring crate of one `#[bif]` function.
+///
+/// `#[bif]` emits a public, doc-hidden `*_BIF` constant of this type and
+/// submits the same value to a link-time inventory. Most applications never
+/// use the type directly. Native crates pass the generated constants to
+/// `register_nif_interception!`, which can then verify that an unchanged NIF
+/// wrapper has exactly the native functions its declaration names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BifDeclaration {
+    /// The BEAM module name.
+    pub module: &'static str,
+    /// The BEAM function name.
+    pub function: &'static str,
+    /// The BEAM arity.
+    pub arity: u32,
+    /// The Cargo package that contains the `#[bif]` declaration.
+    pub native_impl: &'static str,
+}
+
+impl std::fmt::Display for BifDeclaration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}/{}", self.module, self.function, self.arity)
+    }
+}
+
+inventory::collect!(BifDeclaration);
+
 /// A BIF registration submitted via `inventory::submit!` by the `#[bif]` macro.
 ///
 /// Each `#[bif]`-annotated function (for non-process-aware BIFs) emits one

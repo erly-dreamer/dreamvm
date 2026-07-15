@@ -7,6 +7,7 @@ register_nif_interception! {
     package: "ported_nif",
     modules: ["Elixir.PortedNif.Native"],
     library: "libported_nif",
+    functions: [CHECKSUM_BIF, SCALE_BIF, TAG_BIF],
     load: already_loaded,
     verified: {
         min: "0.1.0",

@@ -49,8 +49,11 @@ The common Rustler concepts have direct DREAM counterparts:
 
 The Elixir module and function names stay the same. Each DREAM `#[bif]` names
 the wrapper's module, function, and arity. The interception declaration names
-the library basename passed to `load_nif/2`. `dreamvm build` then links the
-native crate and packages the Mix application into one executable.
+the library basename passed to `load_nif/2` and lists the generated `*_BIF`
+constants. Those constants avoid repeating the MFA details. DREAM checks that
+the list is the exact native surface for the declared wrapper modules before it
+loads application code. `dreamvm build` then links the native crate and
+packages the Mix application into one executable.
 
 ## Differences that need a design change
 

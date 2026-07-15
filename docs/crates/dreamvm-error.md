@@ -88,6 +88,10 @@ asynchronous or higher-order variant.
 `BifRegistration` is the link-time inventory record emitted by `#[bif]` and
 collected into the runtime dispatch table. A registration carries the MFA,
 function pointer, and either a constant reduction cost or a dynamic `BifCostFn`.
+`BifDeclaration` is the smaller, execution-independent MFA record submitted by
+every `#[bif]` form. Its shared inventory lets NIF wrapper declarations verify
+one exact native surface across the stateless, environment, and process
+dispatch inventories.
 
 Whole-term algorithms that learn their work only while traversing use
 `extra_reductions`. A body records its observed work in thread-local state and

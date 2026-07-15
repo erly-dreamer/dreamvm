@@ -123,6 +123,7 @@ fn make_pid() -> Pid {
 }
 
 fn main() {
+    let _declaration: dreamvm_error::BifDeclaration = BIF_TEST_SELF_BIF;
     let mut proc = TestProcess::new();
     let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
     let caller = make_pid();

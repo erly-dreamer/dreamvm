@@ -25,6 +25,14 @@ register_nif_interception! {
     package: "native_sdk_consumer_nif",
     modules: ["Elixir.NativeSdkConsumer.Nif"],
     library: "native_sdk_consumer_nif",
+    functions: [
+        ECHO_BIF,
+        INCREMENT_BIF,
+        CURRENT_PROCESS_BIF,
+        LIST_SIZE_BIF,
+        BYTE_COUNT_BIF,
+        CONFIGURED_POOL_SIZE_BIF,
+    ],
     load: already_loaded,
     verified: {
         min: "1.0.0",

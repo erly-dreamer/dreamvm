@@ -139,7 +139,8 @@ For a function named `add`, the expansion introduces these items:
 | `add_cost_slice` | Adapts a dynamic cost to the registry callback shape | Any dynamic registration |
 | `add_bif` | Fast `-> Term` wrapper with charging and panic isolation | Pool or JIT dispatch |
 | `add_shim` | `NativeOutcome` registry adapter | Generated registry entry |
-| `ADD_MODULE`, `ADD_NAME`, `ADD_ARITY` | MFA metadata | Runtime introspection |
+| `ADD_MODULE`, `ADD_NAME`, `ADD_ARITY` | Individual MFA fields | Runtime introspection |
+| `ADD_BIF` | Typed MFA and declaring-crate descriptor | NIF interception declarations |
 | `inventory::submit!` block | Adds the BIF to its dispatch inventory | Runtime table construction |
 
 All generated implementation items are `#[doc(hidden)]`. The original
@@ -164,6 +165,11 @@ Inventory registration follows the function form:
 
 The runtime builds its dispatch tables from those inventories. Process-aware
 BIFs are not maintained in a separate hand-written registry.
+
+Every form also submits one `BifDeclaration` to a shared metadata inventory.
+This does not participate in dispatch. It gives wrapper interception checks one
+complete view across all three dispatch inventories and is the same value
+exposed through the generated `*_BIF` constant.
 
 ## Conversion, failures, and reductions
 
