@@ -13,7 +13,7 @@
 //! [`TlsDistBlockingError::TlsCertVerification`].
 //!
 //! Also exports [`NoOpServerVerifier`] and [`NoOpClientVerifier`] for use
-//! with [`TlsMode::Insecure`].
+//! with `TlsClientMode::Insecure` and `TlsServerMode::Insecure`.
 
 use std::fmt;
 use std::panic::AssertUnwindSafe;
@@ -252,8 +252,8 @@ impl ServerCertVerifier for CatchUnwindServerVerifier {
 /// 2. Calls the consumer's [`ConsumerClientVerifier`] hook under `catch_unwind`.
 ///
 /// Mirrors [`CatchUnwindServerVerifier`]'s two-step structure so the
-/// documented contract ("called after X.509 chain validation passes") is
-/// genuinely true on both the client and server sides.
+/// consumer hook runs after X.509 chain validation passes on both the
+/// client and server sides.
 pub(crate) struct CatchUnwindClientVerifier {
     pub(crate) chain: Arc<dyn ClientCertVerifier>,
     pub(crate) extra: Arc<dyn ConsumerClientVerifier>,
