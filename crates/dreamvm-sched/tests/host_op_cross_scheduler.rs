@@ -380,6 +380,72 @@ fn quiescence_fence_waits_for_a_sibling_routed_exit_to_apply() {
 }
 
 #[test]
+fn quiescence_fence_orders_sibling_work_before_a_node_wide_memory_read() {
+    let (mut schedulers, sender, receiver) = pinned_pair();
+    let process_count_before: usize = schedulers
+        .iter()
+        .map(|scheduler| scheduler.process_table().memory_stats().process_count)
+        .sum();
+
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Link {
+            from: sender.clone(),
+            to: receiver,
+            ack: None,
+        },
+    );
+    drain(&mut schedulers[RECEIVER_SCHED]);
+
+    let fence = QuiescenceAck::new();
+    let ingress = schedulers[SENDER_SCHED].host_op_sender();
+    ingress
+        .send(HostOp::TerminateLocal {
+            pid: sender,
+            reason: Some(owned(&Term::atom(Atom::known("aggregate_boom")))),
+        })
+        .expect("source scheduler remains alive");
+    ingress
+        .send(HostOp::QuiescenceFence { ack: fence.clone() })
+        .expect("source scheduler remains alive");
+
+    drain(&mut schedulers[SENDER_SCHED]);
+    assert!(
+        !fence.is_acknowledged(),
+        "the fence cannot publish while the delayed sibling still holds the routed exit"
+    );
+    drain(&mut schedulers[RECEIVER_SCHED]);
+    assert!(
+        fence.is_acknowledged(),
+        "the sibling applied the work before the read"
+    );
+
+    let (reply, reply_rx) = mpsc::channel();
+    schedulers[SENDER_SCHED]
+        .substrate_query_sender()
+        .send(SubstrateQuery::Memory {
+            reply: reply.into(),
+        })
+        .expect("query ingress remains alive");
+    let _ = schedulers[SENDER_SCHED].run_one();
+    let _ = schedulers[SENDER_SCHED].run_one();
+    assert!(
+        matches!(reply_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+        "one scheduler contribution must not become a plausible partial aggregate"
+    );
+
+    drain(&mut schedulers[RECEIVER_SCHED]);
+    let memory = reply_rx
+        .try_recv()
+        .expect("the delayed sibling completes the aggregate");
+    assert_eq!(
+        memory.process_count + 2,
+        process_count_before,
+        "the complete aggregate sees both linked processes removed before the read"
+    );
+}
+
+#[test]
 fn quiescence_fence_orders_local_ingress_before_a_liveness_query() {
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
     let first = spawn_parked(&mut scheduler, "local_first");

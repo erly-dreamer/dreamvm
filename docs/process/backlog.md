@@ -221,16 +221,6 @@ Current quality-of-life candidates:
   the aggregates once and account that one walk. For each remaining family,
   distinguish a baseline-only OTP operation from one that reports work or
   yields; do not substitute the cost of a registered fallback stub.
-- **Quiescence-fence aggregate oracle.** The applied fence now
-  waits for every scheduler and repeats when the VM-wide cross-scheduler
-  activity generation changes during a round. Deterministic tests cover the
-  original sibling-exit/query race and a transitive exit routed to a scheduler
-  that had already arrived. Migration coverage moves a target between effect
-  routing and application, then proves its offline prior owner services the
-  repeat marker without acknowledging early or stranding the waiter. The
-  remaining structural oracle is a node-wide aggregate with one deliberately
-  delayed sibling. Keep it free of timing sleeps and drive individual scheduler
-  turns as the existing regressions do.
 - **Offline scheduler auxiliary ingress.** Fence fan-out has an explicit
   control wake, but ordinary delivery and query ingress can still reach a
   parked process owned by an offline worker while `run_one_gated` has no local

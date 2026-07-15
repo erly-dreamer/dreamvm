@@ -211,14 +211,6 @@ Pure Erlang `supervisor` and `gen_server` modules run as BEAM code. Rust-native
 supervisors and services may use this boundary, but their behavior and
 lifecycle policy do not belong in the substrate adapter.
 
-## Current limitations
-
-The applied fence has deterministic local, direct sibling, transitive exit,
-and migration coverage, including a target that moves before applying its
-effect and leaves an offline prior owner in the next round. A node-wide
-aggregate oracle remains in the v0.8 backlog. This is a test gap around the
-same contract, not a reason to weaken BEAM-visible behavior.
-
 ## Validation
 
 - `src/tests.rs` checks term construction, identity, routing, sender identity,
@@ -235,7 +227,10 @@ same contract, not a reason to weaken BEAM-visible behavior.
 - `eval.rs`, `host_op.rs`, and `native_callback.rs` contain focused ownership,
   cancellation, acknowledgement, and token-isolation tests.
 - `dreamvm-sched` tests the drain's mapping onto real process, signal, timer,
-  apply, alias, and distribution paths.
+  apply, alias, and distribution paths. Its deterministic quiescence cases
+  cover local and sibling effects, transitive exit propagation, migration with
+  an offline prior owner, stopped participants, and a node-wide aggregate held
+  open by a delayed sibling.
 - `dreamvm-host-runtime` integration tests exercise the boundary with the file,
   code, I/O, global, network-kernel, erpc, and Rust supervisor hosts.
 

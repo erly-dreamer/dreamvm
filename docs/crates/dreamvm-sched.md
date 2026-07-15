@@ -339,7 +339,9 @@ already arrived. A stopped worker drops its marker and fails the waiter instead
 of leaving it blocked. An offline worker services this fence control work
 without resuming ordinary process pulling; this matters when a process migrates
 away between effect routing and application but its prior owner still belongs
-to the barrier.
+to the barrier. Node-wide reads independently wait for every scheduler's
+contribution, so a delayed sibling cannot turn a complete post-fence read into
+a plausible partial result.
 
 Host calls into BEAM are submitted as typed operations with one-shot replies.
 For a local direct call, the scheduler resolves the destination once, installs
