@@ -29,13 +29,13 @@ The component pieces already exist in the toolbox:
   IP-mode tracer port.
 - `erly-trace-events` types the event stream.
 
-Today, gluing them together is the consumer's problem -- and
+Today, gluing them together is the caller's problem, and
 the failure modes (forgotten cleanup leaving a node tracing
 indefinitely, runaway match specs drowning the tracer,
 unbounded buffer growth, broken-pipe leaks) are the reason
 ad-hoc dbg use is dangerous in production. `erly-trace-blocking`
 is the layer that owns the lifecycle: start, stream, bound,
-stop, regardless of how the consumer exits.
+stop, regardless of how the caller exits.
 
 Tool builders reach for this crate when they need:
 
@@ -48,12 +48,11 @@ Tool builders reach for this crate when they need:
   (CLI explorer, web dashboards, IDE hooks) that need a
   bounded, safe live-tracing primitive.
 
-This is the natural first crate of phase 9.5 (live runtime
-adapters): every static-side parser its profiler siblings will
-use has shipped (`erly-trace-events`, `erly-fprof`,
-`erly-eprof`, `erly-cprof`, `erly-msacc`,
-`erly-instrument`), and live tracing has the highest
-tool-builder demand of the family.
+This is the natural first crate of the live-node family: every
+static-side parser its profiler siblings will use has shipped
+(`erly-trace-events`, `erly-fprof`, `erly-eprof`, `erly-cprof`,
+`erly-msacc`, `erly-instrument`), and live tracing has the
+highest tool-builder demand of the family.
 
 References:
 
@@ -67,7 +66,7 @@ References:
   - `read_term/2` (line 2667), wire framing covered by
     `erly-trace-events`.
 - `~/github/erlang/otp/erts/preloaded/src/erlang.erl`:
-  - `trace/3` (line 6672), `trace_pattern/3` (line 10286).
+  - `trace/3` (line 6672), `trace_pattern/2,3` (lines 10286, 10327).
 - `~/github/erlang/otp/lib/kernel/src/trace.erl`: the OTP 27+
   session-based BIFs (`session_create`, `process`, `function`,
   `session_destroy`); deferred for v0.1, see Out of scope.
@@ -188,7 +187,7 @@ them via `erly_trace_blocking::_recipe_internals as recipe` so the two
 clients stay in sync without duplicating encoding logic. They are not
 part of the documented external API (`_recipe_internals` is
 `#[doc(hidden)]`) but are public by necessity of cross-crate sharing.
-External consumers that want lower-level access to RPC envelope
+External callers that want lower-level access to RPC envelope
 construction can use them; the naming convention signals that the
 interface is internal to the capability triplet.
 
@@ -205,15 +204,15 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   The pid is never registered with any peer, serves only as the
   originator-slot value the wire format demands, and inherits
   the `block_call` Gleader divergence (see `docs/by-design.md`).
-  Mode-A initiator-only consumers with no `erly-node-blocking` use this
+  Mode-A initiator-only callers with no `erly-node-blocking` use this
   path. This is the only constructor shipping today.
 
 - **Node-bound** (`Node::start_trace_blocking`, **shipped**; hosted
   on `erly-node-blocking` per ADR 0025). When a
-  consumer is running a `erly_node_blocking::Node`, the Node-bound
+  caller is running a `erly_node_blocking::Node`, the Node-bound
   constructor borrows a real local pid from the Node's
   `ProcessRegistry`, binds this client to it, and returns the
-  pid to the consumer so they can `recv` on the mailbox.
+  pid to the caller so they can `recv` on the mailbox.
   Reply routing lands in a real mailbox; `group_leader:
   self_pid` becomes meaningful (IO arrives as messages, not
   silent drops); peer-side `process_info(Pid, ...)` sees a
@@ -224,7 +223,7 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   dist as pid-targeted messages (the `dbg:tracer(process, Pid)`
   shape) would impose per-message dist framing, atom-cache
   header, and mailbox-enqueue overhead that defeats the
-  port-based design. A future consumer wanting pid-correlated
+  port-based design. A future caller wanting pid-correlated
   trace data would reach for a separate verb (e.g.
   `Node::start_trace_blocking_message_tracing`); that's a different
   data-plane shape, not something to retrofit into
@@ -452,9 +451,9 @@ disambiguation).
 ### Behavioural guarantees
 
 1. **No leaked tracer state on graceful exit.** On
-   `Drop` of `TraceSession` -- whether the consumer ran
+   `Drop` of `TraceSession`, whether the caller ran
    to a limit-hit, called `stop()`, panicked with the
-   session live, or just let it fall out of scope -- the
+   session live, or just let it fall out of scope, the
    destructor issues `dbg:stop()` over RPC and
    closes the tracer-port TCP. On `Drop` of `TraceClient`,
    the dist socket closes. Naive RPC drives `dbg:tracer`
@@ -478,35 +477,35 @@ disambiguation).
    the remote. The C driver's `close_client/1`
    (`erts/lib/runtime_tools/c_src/trace_ip_drv.c:743`)
    reverts the port to listen mode on TCP close --
-   meaning the port driver does NOT die with the consumer,
-   and a future client can reconnect to the same port and
-   drain the queued events. Trace events emitted in the
-   meantime queue in a bounded driver-side ring (default
-   200 slots, drop-oldest mode); memory growth is bounded,
-   but the trace patterns themselves persist until any
-   operator runs `dbg:stop()`. This falls under the
-   trust model's same-access caveat. A linked-anchor
-   pattern that would propagate a dist-EXIT signal into a
-   remote `dbg:stop()` is queued (see *Out of scope
-   - Deferred*); the reconnect-and-drain shape is queued
-   separately as a recovery primitive.
+    meaning the port driver does NOT die with the caller,
+    and a future client can reconnect to the same port and
+    drain the queued events. Trace events emitted in the
+    meantime queue in a bounded driver-side ring (default
+    200 slots, drop-oldest mode); memory growth is bounded,
+    but the trace patterns themselves persist until any
+    operator runs `dbg:stop()`. This falls under the
+    trust model's same-access caveat. A linked-anchor
+    pattern that would propagate a dist-EXIT signal into a
+    remote `dbg:stop()` is tracked as a known gap (see
+    *Out of scope - Known gaps*); the reconnect-and-drain
+    shape is queued separately as a recovery primitive.
 3. **`TraceClient` survives `TraceSession` errors.** A
    transient error mid-session (a malformed event in the
    stream, a remote `RemoteRefused` on a follow-up
    pattern call) ends the session and yields the error to
-   the consumer, but does not invalidate the parent
+   the caller, but does not invalidate the parent
    `TraceClient`. The next `trace()` on the same `TraceClient`
    spawns a fresh anchor and starts cleanly. Errors at the
    dist control plane (`Adapter(_)`, `Connect(_)`) *do*
-   invalidate `TraceClient`; the consumer must reconnect.
+   invalidate `TraceClient`; the caller must reconnect.
 4. **Limits are mandatory in spirit.** `Limits::default()`
    sets `read_timeout: Some(Duration::from_secs(5))` (not
    `None`); `max_events` and `max_duration` default to
    `None`. The crate documentation states "an unbounded
    session is dangerous; provide at least one of
    `max_events` or `max_duration`." We do not refuse
-   construction for an all-`None` recipe -- escape valve
-   for advanced consumers -- but the rustdoc on `Limits`
+   construction for an all-`None` recipe, escape valve
+   for advanced callers, but the rustdoc on `Limits`
    calls it out plainly. Construction enforces the
    invariant `read_timeout <= max_duration` when both are
    set, returning `InvalidRecipe` otherwise -- a quiet
@@ -518,9 +517,9 @@ disambiguation).
    `next_event` returns `Ok(None)` after stop, never
    recovering. No resync.
 6. **Match-spec opacity.** We do not implement Erlang's
-   match-spec compiler. Consumers that want
+   match-spec compiler. Callers that want
    `dbg:fun2ms`-style ergonomics build their own helper, or
-   we ship a separate `erly-match-spec` crate when a consumer
+   we ship a separate `erly-match-spec` crate when a caller
    demands it. v0.1's `PatternAction::Raw(Term)` is the
    escape valve.
 
@@ -547,9 +546,10 @@ disambiguation).
    assumption), caught at chunk-boundary review.
 7. **One concurrent session per `TraceClient`.** The borrow on
    `TraceSession<'a>` makes this a compile-time constraint.
-   Multiplexed sessions land if a consumer surfaces the need;
-   single-session is the right starting shape (matches `dbg`
-   on a single-tracer node).
+   Multiplexed sessions are blocked on the OTP 27+ session-based
+   path (legacy `dbg` is single-global-tracer by design; see
+   *Deferred*); single-session is the right starting shape
+   regardless (matches `dbg` on a single-tracer node).
 
 ## Out of scope
 
@@ -558,7 +558,7 @@ disambiguation).
 - **Match-spec compilation (`dbg:fun2ms` shape).** Erlang's
   match-spec compiler is a parse_transform; replicating it
   in Rust is a separate language-tooling crate, and a poor
-  fit for "live tracing". Consumers compose
+  fit for "live tracing". Callers compose
   `PatternAction::Default` / `ReturnTrace` /
   `ExceptionTrace` for the common cases or hand a `Raw(Term)`
   for anything bespoke.
@@ -573,14 +573,15 @@ disambiguation).
   `RemoteRefused`. We do not multiplex across operators;
   that is the OTP 27+ session-based API's job (deferred).
 - **Salsa, async.** ADR 0002 / 0003. Foundation crates do
-  not log; protocol crates stay sans-io. This crate is
-  Layer 5 (I/O-allowed, sync) -- async wrapper lands as a
-  sibling adapter when a consumer demands.
+  not log; protocol crates stay sans-io. This crate is Layer 5
+  (I/O-allowed, sync). The async sibling has shipped as
+  `erly-trace-tokio` (Status: ready, v0.1) and shares the recipe
+  shape and event stream via the `_recipe_internals` helpers.
 - **Logging.** Foundation rule: return data, don't log.
   Diagnostic info is in `TraceSummary` and `TraceClientError`.
 - **Authentication / TLS for the tracer-port channel.** dbg's
   IP transport is plain TCP. Same treatment as
-  `erly-tracer-client`: consumer layers TLS in front of
+  `erly-tracer-client`: the caller layers TLS in front of
   the Read source if a deployment shape needs it. We do
   not bake it in.
 - **Active-mode TCP for the tracer port.** Passive reads
@@ -588,104 +589,122 @@ disambiguation).
 - **Drop-frame as fatal.** OTP's `dbg` IP tracer emits drop
   frames (Op==1) when its internal queue overflows.
   `erly-trace-events` types those as `TraceEvent::Drop(N)`;
-  this crate forwards them to the consumer rather than
+  this crate forwards them to the caller rather than
   treating them as fatal. Drop frames are evidence of
-  recipe overload; the consumer decides whether to stop.
+  recipe overload; the caller decides whether to stop.
+- **Dist-channel reconnection / backoff.** If the dist
+  channel drops mid-session, the session ends: the remote
+  `dbg` state is global and the in-flight `TraceSession`'s
+  borrow is bound to the dead adapter. Resuming is a fresh
+  `trace()` call on a new connection, which the caller
+  composes. Reconnection/backoff policy is the connection
+  layer's responsibility (`erly-erldist-blocking`,
+  `erly-dist-pool-blocking`), not the tracer's; same
+  posture as the rest of the live-node family.
 
 ### Deferred (with engineering reason)
 
-- **OTP 27+ session-based `trace:*/N` BIFs.** The pinned
-  toolchain supports sessions, but erly-trace-blocking's
-  *consumers* are tool builders writing tools that connect to
-  whichever BEAM their users run. The named consumer profile
-  that forces legacy support is "ad-hoc tracer for live incident
-  inspection" (see *What this crate is*): the operator
-  reaching for this in production rarely controls the
-  target's OTP version, and the LTS BEAM in long-running
-  shops is still pre-OTP-27 in 2026 (Erlang OTP 26 remains
-  erly's deliberate legacy peer-support floor even though
-  upstream no longer maintains it). Session-based `trace:*` would also give us
-  cleaner isolation from other operators sharing the node
-  -- a real win for the tool-builder story -- but at the
-  cost of a node-version detection layer and a dual
-  encoding inside Recipe. *Engineering reason:* dual
-  encoding pulls the version-detection plumbing into v0.1
-  for a feature that the v0.1 anchor-process cleanup
-  story already covers (see Behavioural guarantee #1).
-  v0.1 ships the legacy `dbg` path with anchor-process
-  cleanup; the session-based path lands as a v0.2 follow-on
-  (likely a `Recipe::session_aware()` builder option) when
-  the cross-operator-isolation case earns it.
-- **Reconnect-and-drain recovery primitive.** The
-  `trace_ip_drv` C driver reverts to listen mode on TCP
-  close and queues subsequent events in a bounded ring;
-  a future client can reconnect to the same port and
-  drain. v0.1 does not surface a "reconnect to an
-  existing TraceClient session" API. *Engineering reason:*
-  the recovery shape is useful but its scope is wider
-  than v0.1 -- a real reconnect API also needs to
-  surface "did we miss events?" (drop-counter from the
-  driver) and "where in the stream are we?" (no
-  built-in cursor). Lands when an unattended-tracer
-  consumer surfaces the workload.
-- **Linked-anchor cleanup for `kill -9` recovery.** A
-  long-lived process spawned on the remote (`rpc:call(Node,
-  erlang, spawn, [Fun])`), linked over dist from local, that
-  traps EXIT and runs `dbg:stop()` when the dist channel
-  drops. Closes the kill-9 leak documented in Behavioural
-  guarantee #2 within `net_ticktime` (~60s default).
-  *Engineering reason:* the v0.1 same-access caveat already
-  covers this case; the verification experiment (see *Notes on
-  design choices*) showed naive RPC is sufficient for graceful
-  exit, which is the dominant case. The anchor adds remote-side
-  process management plus dist-EXIT handling complexity for a
-  case that is real but bounded. Lands when an unattended
-  long-running tracer consumer surfaces (e.g. CI soak harness),
-  or alongside the OTP 27+ session-based path which provides a
-  cleaner mechanism for the same property.
+- **OTP 27+ session-based `trace:*/N` BIFs.** Session-based
+  `trace:*` would give cleaner isolation from other operators
+  sharing the node (a real win for the tool-builder story) and
+  is the natural substrate for multiplexed sessions. *Engineering
+  reasons:* (1) the session API is explicitly experimental
+  upstream (`dbg.erl:242-243`: "The session functionality is
+  experimental in Erlang/OTP 27 and may change in future
+  releases without notice"); building typed wrappers around an
+  unstable API risks breakage across OTP releases. (2) This
+  crate's peer-OTP floor is 26.0+, where the session API is
+  unavailable; using it requires peer-version detection plus a
+  dual encoding inside `Recipe`. The v0.1 legacy `dbg` path
+  already covers graceful cleanup (Behavioural guarantee #1).
+  The session-based path is a v0.2 follow-on (likely a
+  `Recipe::session_aware()` builder option) once the upstream
+  API stabilises or the peer floor moves to 28+.
+- **Reconnect-and-drain recovery primitive.** The `trace_ip_drv`
+  C driver reverts to listen mode on TCP close and queues
+  subsequent events in a bounded ring; a future client can
+  reconnect to the same port and drain. v0.1 does not surface a
+  "reconnect to an existing TraceClient session" API. *Engineering
+  reason:* a real reconnect API needs to surface "did we miss
+  events?" (a drop-counter the driver exposes but the wire
+  framing does not propagate as a typed field) and "where in the
+  stream are we?" (the protocol has no built-in cursor). Both
+  require upstream `erly-tracer-client` / `erly-trace-events`
+  extensions before this crate can compose them honestly.
 - **Multiple concurrent sessions per `TraceClient`.** v0.1 is
-  one session at a time (compile-time enforced by the
-  borrow). *Engineering reason:* multiplexing requires a
+  one session at a time (compile-time enforced by the borrow).
+  *Engineering reason:* multiplexing requires a
   tracer-process-per-session pattern that the OTP 27+
-  session-based API was designed for; doing it under
-  legacy `dbg` is fighting the model. Lands with the
-  session-based path.
+  session-based API was designed for; the legacy `dbg` API is
+  single-global-tracer by design (one `dbg` registered process
+  per node), so doing multiplexing under it is fighting the
+  model. Blocked on the session-based path above.
+
+### Speculative ergonomics (no functional gap)
+
+These wait for a concrete authoring use case to anchor the API
+shape. The functional surface they would sugar over is complete
+today; per `docs/stewardship/scope-and-completeness.md` (§
+"Where 'no consumer yet' *is* a valid wait"), "no caller yet"
+is a valid reason to defer convenience layers.
+
 - **Built-in match-spec helpers (capture-arg-N, count-only,
-  rate-limit-action).** Convenience builders that emit raw
-  match specs for common idioms. The underlying capability
-  is complete today: `PatternAction::Raw(Term)` is the
-  escape valve and already lets a tool builder hand-assemble
-  any `[{Head, Conds, Actions}]` tuple the match-spec
-  language supports. Helper builders are speculative
-  ergonomics layered on that complete surface -- sugar, not
-  missing functionality. Per `docs/stewardship/
-  scope-and-completeness.md` (§ "Where 'no consumer yet'
-  *is* a valid wait"), the specific API form (`capture_arg(N)`
-  vs `MatchSpecBuilder::with_capture(N)`, the right coverage
-  set from among the 15+ match-spec action terms in
-  `dbg.erl:2790-2811`) needs a recipe author to anchor it.
-  Waits for that consumer; `PatternAction::Raw` is the
-  complete path in the meantime.
-- **`erly-trace-tokio`.** Async sibling adapter. ADR
-  0002 deferral; lands when an async consumer demands.
-- **Active-mode follow / push-style consumer callback.**
-  v0.1's iterator pull model is what `erly-tracer-client`
-  exposes. A push-style API (`on_event(closure)`) is a
-  trivial wrapper, deferred until a consumer surfaces a
-  workload that strictly needs it.
-- **Capture remote `process_info` snapshot at session
-  start.** Useful for cross-referencing pids in the trace
-  stream against process names. v0.1 leaves this to the
-  consumer composing `erly_cluster::process_info`.
-- **Reconnection / backoff.** If the dist channel drops
-  mid-session, the session ends. Reconnection is the
-  consumer's concern. Same posture as
-  `erly-erldist-blocking`.
-- **Criterion benchmarks.** Per the deferred-benchmark
-  pattern (ADR 0015). The hot path here is per-event
-  framing, owned by `erly-trace-events` /
-  `erly-tracer-client` and benchmarked when their first
-  consumer surfaces a budget pressure.
+  rate-limit-action).** Convenience builders that emit raw match
+  specs for common idioms. `PatternAction::Raw(Term)` is the
+  escape valve and already lets a tool builder hand-assemble any
+  `[{Head, Conds, Actions}]` tuple the match-spec language
+  supports (the 15+ match-spec action terms in `dbg.erl:2790-2811`
+  are all reachable through it). The open design question is the
+  API form (`capture_arg(N)` vs `MatchSpecBuilder::with_capture(N)`)
+  and the right coverage set; picking a shape without a recipe
+  author in the loop risks a costume API.
+- **Active-mode follow / push-style callback.** v0.1's iterator
+  pull model is what `erly-tracer-client` exposes. A push-style
+  API (`on_event(closure)`) is a trivial wrapper over the
+  iterator; layering it now would add a single-user abstraction
+  with no caller asking for it.
+- **Capture remote `process_info` snapshot at session start.**
+  Useful for cross-referencing pids in the trace stream against
+  process names. The capability composes cleanly today via
+  `erly_cluster::process_info`; baking a snapshot helper in here
+  would duplicate that surface and couple this crate to a
+  higher layer. Open question #4 tracks whether a thin
+  convenience method earns its place once a tool builder
+  composes the two and reports the friction.
+
+### Known gaps (in-domain, not yet implemented)
+
+The `Status: ready` claim is in tension with these gaps. They
+are in-domain by the tool-builder test but did not block the
+v0.1 release; a future release should close them or reclassify
+them with a concrete engineering blocker.
+
+- **Linked-anchor cleanup for `kill -9` recovery.** A long-lived
+  process spawned on the remote (`rpc:call(Node, erlang, spawn,
+  [Fun])`), linked over dist, that traps EXIT and runs
+  `dbg:stop()` when the dist channel drops. This closes the
+  kill-9 leak documented in Behavioural guarantee #2 within
+  `net_ticktime` (~60s default). The foundation primitive now
+  exists: `erly-anchor` (Status: ready, v0.1) is purpose-built
+  for cleanup-on-disconnect, and the integration is no longer
+  blocked on a foundation-side dependency. The previous
+  deferral reason ("the same-access caveat covers this case")
+  is weak: kill-9 of the *local* process is an operational
+  scenario, not a malicious-peer case, and the leaked trace
+  state is on a trusted peer. A tool builder running an
+  unattended soak harness or long-running observability agent
+  would expect the kill-9 window to close. No concrete
+  engineering blocker remains; this is implementation work that
+  should land in a follow-on release. See *Cross-references*
+  for the `erly-anchor` integration shape.
+
+### Deferred (benchmarks)
+
+- **Criterion benchmarks.** Per the deferred-benchmark pattern
+  (ADR 0015). The hot path here is per-event framing, owned by
+  `erly-trace-events` / `erly-tracer-client`. The trigger is a
+  sustained-throughput workload that pressures iterator
+  overhead, not a speculative budget.
 
 ## Definition of done for v0.1
 
@@ -706,7 +725,7 @@ disambiguation).
   ADR 0009. The cookie value flows through `connect()`'s
   `cookie: &str` parameter (matching
   `erly-erldist-blocking::connect`); no direct dep on
-  `erly-cookie` -- consumers that read cookies from disk
+  `erly-cookie`. Callers that read cookies from disk
   wire `erly-cookie` themselves.
 - Unit tests:
   - Recipe -> `dbg:tp` / `dbg:p` argument encoding (golden
@@ -777,7 +796,7 @@ opportunity, but per the trust model that is out of scope.
 
 - Workload: live tracing of a running node. Per-event
   steady-state throughput is bounded by:
-  1. The traced workload's call rate (the consumer-controlled
+  1. The traced workload's call rate (the caller-controlled
      dimension).
   2. `erly-trace-events` per-frame ETF decode cost.
   3. The TCP-socket buffer pressure on the tracer port.
@@ -791,8 +810,8 @@ opportunity, but per the trust model that is out of scope.
   `lists:foldl/3` on a workload doing 10000 calls/sec
   delivers events without the iterator becoming the
   bottleneck.
-- Benchmarks: deferred per ADR 0015. Trigger: a consumer
-  with a sustained-throughput workload that pressures
+- Benchmarks: deferred per ADR 0015. Trigger: a
+  sustained-throughput workload that pressures
   iterator overhead.
 
 ## Test strategy
@@ -860,7 +879,7 @@ I/O-allowed (Layer 5): owns a `DistConnection` and a
 `erly-erldist-blocking`, `erly-tracer-client`, and
 `thiserror`. No tokio, no async-std, no salsa, no
 logging. `Send` (the underlying adapters are `Send`);
-not `Sync` (one consumer per session, by design).
+not `Sync` (one caller per session, by design).
 
 ## Open questions
 
@@ -868,11 +887,11 @@ not `Sync` (one consumer per session, by design).
    `Recipe`. An alternative is a builder on `TraceSession`
    so the same recipe can be reused with different limits.
    v0.1 keeps it on `Recipe` for symmetry with redbug;
-   revisit if a consumer's pattern demands the split.
+   revisit if a caller's pattern demands the split.
 2. **Auto-stop on first drop frame.** A drop frame is
    evidence of overload. Should `TraceSession` auto-stop on
-   the first drop, or surface drops to the consumer and let
-   them decide? v0.1 forwards to the consumer (least
+   the first drop, or surface drops to the caller and let
+   them decide? v0.1 forwards to the caller (least
    surprising); if a tool builder regularly wants
    "stop-on-first-drop", a `Limits::max_drops: Option<u64>`
    knob is the natural addition.
@@ -883,10 +902,11 @@ not `Sync` (one consumer per session, by design).
 4. **`process_info` snapshot integration.** Cross-referencing
    pids in the event stream against names is a recurring
    need; whether this lands inside this crate as a
-   convenience method or stays as a consumer-side
+   convenience method or stays as a caller-side
    composition over `erly_cluster::process_info` is
-   open. v0.1 stays composable; revisit when the explorer
-   or a similar tool surfaces the need.
+   open. v0.1 stays composable; revisit when a tool builder
+   composes the two and reports the friction (see
+   *Speculative ergonomics*).
 5. **Per-call refresh of the tracer-port read timeout.**
    `LimitTracker::effective_read_timeout` computes the right
    per-`next_event` budget (capped at the remaining
@@ -897,16 +917,17 @@ not `Sync` (one consumer per session, by design).
    practical impact is one extra `read_timeout` of waiting on
    a quiet stream after `max_duration` elapses. Resolution
    needs an upstream `TracerClient::set_read_timeout(Duration)`
-   or `inner_mut() -> &mut R` API; lands when a consumer
-   surfaces a workload that pressures the gap.
+   or `inner_mut() -> &mut R` API; the gap is bounded to one
+   extra `read_timeout` of waiting, so it waits for an
+   upstream API extension rather than a local workaround.
 6. **`stop()` summary lost on cleanup error.**
    `TraceSession::stop` returns
    `Result<TraceSummary, TraceClientError>`, so a cleanup-RPC
    failure discards the partial summary (`events_seen`,
-   `duration`) the consumer might still want. Candidates for a
+   `duration`) the caller might still want. Candidates for a
    future API: return `(TraceSummary, Result<(), _>)`, or split
    into `into_summary` + `cleanup`. Not earned at v0.1; revisit
-   when a consumer needs the partial summary on the error path.
+   when a caller needs the partial summary on the error path.
 7. **`DEFAULT_RPC_TIMEOUT` test seam.** The 5-second per-RPC
    timeout is the canonical `erly_rpc_blocking::DEFAULT_RPC_TIMEOUT`
    re-imported in `session.rs`. The
@@ -915,7 +936,7 @@ not `Sync` (one consumer per session, by design).
    completion against a mock that never replies. A
    `pub(crate) fn with_rpc_timeout(_)` test seam (or making
    the timeout part of `ConnectOptions`) would let unit tests
-   run faster without exposing config to production consumers.
+   run faster without exposing config to production callers.
    Worth doing if the test-suite duration becomes painful or
    if a deployment surfaces a need to tune the timeout.
 
@@ -952,11 +973,12 @@ not `Sync` (one consumer per session, by design).
   unreachable on the legacy path. The ip-port
   experiment additionally confirmed the
   `trace_ip_drv` C driver's listen-mode revert on TCP
-  close: the port survives consumer disconnect and a
+  close: the port survives caller disconnect and a
   fresh client can reconnect to drain the queue. v0.1
-  ships the naive design; the linked-anchor pattern is
-  queued as a deferred enhancement for the kill-9 case
-  (see *Out of scope*).
+  ships the naive design; the linked-anchor pattern that
+  closes the kill-9 leak is tracked as a known gap (see
+  *Out of scope - Known gaps*), now that `erly-anchor`
+  provides the foundation primitive.
 - **Iterator over callback.** `dbg`'s tracer-process model
   is callback-driven; redbug's UX is callback-driven. We
   picked iterator-pull because it composes with Rust's
@@ -968,7 +990,7 @@ not `Sync` (one consumer per session, by design).
   primitives.** `dbg` is itself a layer above
   `erlang:trace/3`; using `dbg` gives us the file/port
   tracer for free. We do not surface raw `trace/3` for
-  v0.1; if a consumer needs the lower-level API for
+  v0.1; if a caller needs the lower-level API for
   meta-tracing, they can add it as a sibling crate. ADR
   0008's view-crate inheritance does not strictly apply
   (this is a wrapper, not a view), but the same logic
@@ -976,7 +998,7 @@ not `Sync` (one consumer per session, by design).
   `erlang.erl::trace/3`, for the recipe-style use case.
 - **Match-spec terms rather than match-spec strings.** We
   accept `Pattern::Raw(Term)` -- already-encoded ETF -- so
-  consumers building patterns programmatically (e.g. from
+  callers building patterns programmatically (e.g. from
   a UI) skip a string-parse round-trip. The `dbg:fun2ms`
   shape (Erlang fun -> match spec at compile time) is not
   available to us; declining match-spec compilation is the
@@ -1007,7 +1029,7 @@ not `Sync` (one consumer per session, by design).
   crate is adapter-flavoured: it owns a `DistConnection`
   directly, drives the trace lifecycle in lockstep with
   the dist control plane, and surfaces dist-level errors
-  to the consumer. Layer 6 (where `erly-cluster` sits)
+  to the caller. Layer 6 (where `erly-cluster` sits)
   is the analysis-and-toolkit tier that *consumes*
   adapters; bumping `erly-trace-blocking` there would
   require an indirection (a trait abstraction over the
@@ -1028,15 +1050,16 @@ Foundation primitives this live crate composes with:
   without code change at the call site.
 - **Cleanup on disconnect (high relevance).** `dbg`'s peer-side
   state -- tracer port, trace patterns, per-process flags --
-  outlives a hard-killed consumer (see Behavioural guarantee
+  outlives a hard-killed caller (see Behavioural guarantee
   #2). `erly-anchor` is the foundation primitive for this:
   spawn a remote anchor process linked over dist that runs
   `dbg:stop()` on EXIT, and the kill-9 leak window
-  shrinks to `net_ticktime`. This is the same shape called
-  out under *Out of scope - Deferred* as "linked-anchor
-  cleanup for kill -9 recovery"; the building block now
-  exists, so the integration is no longer blocked on a
-  foundation-side dependency.
+  shrinks to `net_ticktime`. This is the same shape tracked
+  under *Out of scope - Known gaps* as "linked-anchor cleanup
+  for kill -9 recovery"; the building block has shipped, so
+  the integration is no longer blocked on a foundation-side
+  dependency and is implementation work for a follow-on
+  release.
 - **Multi-peer.** Drive multiple `TraceClient` instances from a
   `erly-dist-pool-blocking::Pool` for cluster-wide tracing. The
   "multi-node fan-out" item that *Out of scope - Out of
@@ -1044,7 +1067,8 @@ Foundation primitives this live crate composes with:
   naturally with `erly-dist-pool-blocking` for the connection side.
 - **Discovery + fan-out.** `erly-cluster-strategy` /
   `erly-cluster-fanout` for "trace this MFA across every
-  cluster member" once a consumer surfaces it.
+  cluster member"; composes with the single-node
+  `TraceClient` surface here.
 - **Connection health.** `DistConnection::health_check` /
   `stats` / `lifecycle_events()` for observability around
   long-running trace sessions; particularly useful for soak
