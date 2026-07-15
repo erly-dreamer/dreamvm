@@ -163,12 +163,6 @@ implementation plan.
 
 Current quality-of-life candidates:
 
-- **FIX-NOW: make the native Rust logging promise true.** `DreamLogBridge` is
-  public and tested, but no production composition root installs it or supplies
-  the current VM/process context. Decide which DREAM-owned binaries install the
-  global `log` adapter, route scoped native work to the owning `Backend`, and
-  document the embedder-owned-global case. Until then, `log::info!` records do
-  not automatically enter a VM ring.
 - **FIX-NOW: give logging levels one understandable contract.** Resolved
   `[logging] level` currently configures the Rust subscriber and DREAM backend,
   while OTP's primary logger keeps its separately booted default. Define and

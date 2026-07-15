@@ -1356,8 +1356,16 @@ impl ProcessKernel {
     ) -> bool {
         let mut progressed = false;
         for host in &mut self.rust_hosts {
+            // Native hosts run between interpreter slots, so they need their
+            // own attribution boundary. This makes VM-scoped facilities such
+            // as the Rust `log` bridge observe the host's pid instead of an
+            // empty slot (or, worse, a pid left by unrelated work).
+            dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(
+                host.pid().clone(),
+            ));
             let started = Instant::now();
             let messages = host.drive(&mut self.table);
+            dreamvm_resources::async_bif::clear_current_pid();
             progressed |= messages > 0;
             observe(host.type_name(), messages, started.elapsed());
         }

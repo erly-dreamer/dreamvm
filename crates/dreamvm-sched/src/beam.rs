@@ -7032,10 +7032,13 @@ mod tests {
         /// Records how many messages it has been handed.
         struct Recorder {
             seen: Arc<AtomicUsize>,
+            observed_pid: Arc<Mutex<Option<dreamvm_term::Pid>>>,
         }
         impl RustProcess for Recorder {
             fn handle_message(&mut self, _msg: dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
                 self.seen.fetch_add(1, Ordering::SeqCst);
+                *self.observed_pid.lock().expect("pid observation lock") =
+                    dreamvm_resources::async_bif::current_pid();
                 Vec::new()
             }
         }
@@ -7046,9 +7049,11 @@ mod tests {
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
         let seen = Arc::new(AtomicUsize::new(0));
+        let observed_pid = Arc::new(Mutex::new(None));
         let (host_pid, host) = spawn_rust_process(
             Recorder {
                 seen: Arc::clone(&seen),
+                observed_pid: Arc::clone(&observed_pid),
             },
             SpawnOpts::default(),
             sched.process_table_mut(),
@@ -7074,6 +7079,20 @@ mod tests {
             seen.load(Ordering::SeqCst),
             2,
             "drive_rust_hosts must flush all queued mailbox messages through handle_message"
+        );
+        assert_eq!(
+            observed_pid
+                .lock()
+                .expect("pid observation lock")
+                .as_ref()
+                .map(dreamvm_term::Pid::inner),
+            Some(&host_pid),
+            "native work must carry its own pid through VM-scoped host services"
+        );
+        assert_eq!(
+            dreamvm_resources::async_bif::current_pid(),
+            None,
+            "the native-host attribution boundary must clear after the drive"
         );
     }
 

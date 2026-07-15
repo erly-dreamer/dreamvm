@@ -60,6 +60,31 @@ impl DreamLogBridge {
             context: Some(context),
         }
     }
+
+    /// A bridge that discovers the VM and process currently running on the
+    /// calling scheduler thread.
+    ///
+    /// DREAM's command-line and generated-application composition roots use
+    /// this bridge. Native code executed during a BEAM process slot is routed
+    /// to that VM's backend and tagged with its pid. Calls from an unscoped
+    /// host thread remain host diagnostics and go only to `tracing`.
+    #[must_use]
+    pub fn for_current_vm() -> Self {
+        Self::with_context(Box::new(current_vm_context))
+    }
+}
+
+fn current_vm_context() -> Option<VmLogContext> {
+    let services = dreamvm_resources::vm_settings::current_services()?;
+    let backend = services.logging_arc::<crate::Backend>()?;
+    let mut meta = Vec::new();
+    if let Some(pid) = dreamvm_resources::async_bif::current_pid() {
+        meta.push((
+            "pid".to_owned(),
+            format!("<0.{}.{}>", pid.inner().id(), pid.inner().serial()),
+        ));
+    }
+    Some(VmLogContext { backend, meta })
 }
 
 /// Map a `log` level to the OTP severity. `log` has no `trace` in OTP's scheme,
@@ -286,6 +311,49 @@ mod tests {
             !backend::recent_events()
                 .iter()
                 .any(|event| event.message == "host-only-marker-48c2")
+        );
+    }
+
+    #[test]
+    fn current_vm_bridge_discovers_the_slot_backend_and_pid() {
+        use std::sync::Arc;
+
+        let vm_backend = Arc::new(backend::Backend::default());
+        vm_backend.set_primary_level(Threshold::Level(Level::Debug));
+        let services = Arc::new(dreamvm_resources::vm_services::VmServices::new());
+        assert!(
+            services.install_logging(Arc::clone(&vm_backend)).is_ok(),
+            "logging backend installs once"
+        );
+        dreamvm_resources::vm_settings::set_current(
+            Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),
+            services,
+            Arc::new(dreamvm_resources::cacerts_cache::CaCertsCache::default()),
+            Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
+            Arc::new(dreamvm_resources::io_accounting::IoAccounting::default()),
+        );
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
+        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid::new(
+            erly_symbols::Pid::new(node, 42, 3, 0),
+        ));
+
+        let bridge = DreamLogBridge::for_current_vm();
+        let args = format_args!("slot-owned record");
+        bridge.log(&record(LogLevel::Info, "application::worker", &args));
+
+        dreamvm_resources::async_bif::clear_current_pid();
+        dreamvm_resources::vm_settings::clear_current();
+
+        let event = vm_backend
+            .recent_events()
+            .into_iter()
+            .find(|event| event.message == "slot-owned record")
+            .expect("the current VM backend receives the record");
+        assert!(
+            event
+                .meta
+                .iter()
+                .any(|(key, value)| key == "pid" && value == "<0.42.3>")
         );
     }
 }

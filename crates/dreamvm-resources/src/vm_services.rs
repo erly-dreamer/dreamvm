@@ -45,6 +45,19 @@ impl VmServices {
     {
         self.logging.get()?.as_ref().downcast_ref::<T>()
     }
+
+    /// Clone the attached logging backend as its concrete type.
+    ///
+    /// This is the ownership-preserving form used by process-global adapters:
+    /// they may discover the current VM through thread context, but must not
+    /// return a borrow tied to that context callback.
+    #[must_use]
+    pub fn logging_arc<T>(&self) -> Option<Arc<T>>
+    where
+        T: Any + Send + Sync,
+    {
+        Arc::downcast::<T>(Arc::clone(self.logging.get()?)).ok()
+    }
 }
 
 #[cfg(test)]
@@ -65,7 +78,12 @@ mod tests {
             services.logging::<String>().map(String::as_str),
             Some("smeg")
         );
+        let cloned = services
+            .logging_arc::<String>()
+            .expect("logging service can be cloned with its concrete type");
+        assert!(Arc::ptr_eq(&cloned, &backend));
         assert!(services.logging::<usize>().is_none());
+        assert!(services.logging_arc::<usize>().is_none());
 
         let duplicate = Arc::new(String::from("gazpacho"));
         let returned = services

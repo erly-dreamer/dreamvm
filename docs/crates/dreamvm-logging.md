@@ -69,12 +69,15 @@ for DREAM's native diagnostics but is not produced by an OTP level.
 `DreamLogBridge` adapts records from the Rust `log` facade. A context callback
 may attach an explicit VM backend and process metadata. Scoped records enter
 that VM's backend; unscoped records are host diagnostics and go only to
-`tracing`.
+`tracing`. Interpreter slots and native Rust-process drives both publish their
+own pid while application code runs.
 
 Installing a `log` bridge is explicit because `log` permits one global logger
-per process. An embedding application may already own it. The built-in DREAM
-composition roots do not yet install this adapter automatically; see the
-backlog before describing native `log` records as integrated by default.
+per process. The stock `dreamvm` executable and applications assembled by
+`dreamvm build` install a current-VM bridge. An embedding application that
+constructs VMs through the Rust SDK remains in control of its global logger;
+it can install `DreamLogBridge::for_current_vm()` or provide a richer context
+callback with `DreamLogBridge::with_context`.
 
 `tracing` calls do not require this adapter. They use the process-global
 subscriber directly.
@@ -156,8 +159,6 @@ need `just gate`.
 
 The cross-crate items are tracked in `docs/process/backlog.md`:
 
-- install and route the Rust `log` adapter in compositions that promise native
-  log integration;
 - define one clear relationship between `[logging] level`, the Rust subscriber,
   the VM backend, and OTP's primary logger level;
 - preserve invalid `error_logger_format_depth` values long enough to reproduce

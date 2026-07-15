@@ -1471,6 +1471,20 @@ pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCo
 }
 
 fn initialize_runtime_support() {
+    // The stock CLI and `dreamvm build` outputs own their process composition,
+    // so Rust crates using the `log` facade should participate in the same
+    // per-VM logging pipeline as BEAM code. Respect an embedding application
+    // that installed a global logger before entering the CLI helpers: Rust's
+    // `log` facade permits exactly one process-wide logger.
+    static LOG_BRIDGE: std::sync::Once = std::sync::Once::new();
+    LOG_BRIDGE.call_once(|| {
+        if dreamvm_logging::install_log_bridge(dreamvm_logging::DreamLogBridge::for_current_vm())
+            .is_err()
+        {
+            tracing::debug!("leaving the existing process-global Rust logger installed");
+        }
+    });
+
     // HOP 11 serving-flip repro instrument: arm the per-ref alias-reply
     // timeline capture when requested.
     dreamvm_resources::alias_trace::init_from_env();
