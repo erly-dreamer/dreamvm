@@ -37,7 +37,10 @@ cannot depend on the SDK facade.
 - `Inspect` produces the developer-facing state view used by native process
   inspection.
 - `#[derive(Encode, Decode, DecodeRef, Inspect)]` implements those traits for
-  protocol types. Generic derives add the required codec bounds themselves.
+  protocol types. Generic derives bind the field types that actually cross the
+  boundary, so a wrapper can provide an unconditional codec without forcing
+  the same bound onto its marker parameter. Redacted inspection fields need no
+  codec implementation.
 - `Bytes` is an owned BEAM binary with slice access and an explicit
   `into_vec` handoff. `Vec<T>`, including `Vec<u8>`, is a proper BEAM list.
 - `IoData` decodes binaries, byte lists, and nested iodata into a flattened

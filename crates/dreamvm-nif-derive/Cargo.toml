@@ -10,7 +10,7 @@ description = "Derive macros for DREAM's Rust-to-BEAM codec, messaging, resource
 proc-macro = true
 
 [dependencies]
-syn = { workspace = true }
+syn = { workspace = true, features = ["visit"] }
 quote = { workspace = true }
 proc-macro2 = { workspace = true }
 proc-macro-crate = { workspace = true }

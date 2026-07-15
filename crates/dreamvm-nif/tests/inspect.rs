@@ -29,6 +29,15 @@ struct HTTP2State {
     explicit_name: String,
 }
 
+struct SecretWithoutCodec;
+
+#[derive(Inspect)]
+struct GenericRedactedState<T> {
+    visible: u32,
+    #[inspect(redact)]
+    secret: T,
+}
+
 fn atom(s: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
 }
@@ -93,4 +102,17 @@ fn inspect_uses_the_same_canonical_wire_names_as_the_codec() {
         map_get(&rendered, "Exact.InspectKey"),
         Term::binary(b"kept".to_vec())
     );
+}
+
+#[test]
+fn inspect_does_not_require_redacted_fields_to_implement_encode() {
+    let state = GenericRedactedState {
+        visible: 7,
+        secret: SecretWithoutCodec,
+    };
+    let _secret_exists = &state.secret;
+    let rendered = state.inspect();
+
+    assert_eq!(map_get(&rendered, "visible"), Term::int(7));
+    assert_eq!(map_get(&rendered, "secret"), atom("$redacted"));
 }

@@ -24,6 +24,7 @@ use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::ext::IdentExt;
+use syn::visit::Visit;
 use syn::{
     Data, DeriveInput, Fields, ForeignItemFn, GenericParam, Ident, Lifetime, LifetimeParam, LitStr,
     ReturnType, Token, Type, Visibility, parse_macro_input, spanned::Spanned,
@@ -335,19 +336,194 @@ fn option_inner(ty: &Type) -> Option<&Type> {
     })
 }
 
-/// Add `T: <trait>` to every type param so a generic protocol type
-/// (`Envelope<T>`) derives without the author repeating the bound. `trait_toks`
-/// is e.g. `dreamvm_nif::Encode` (or `DecodeRef<'a>`).
-fn bound_type_params(generics: &mut syn::Generics, trait_toks: &TokenStream2) {
-    let idents: Vec<Ident> = generics.type_params().map(|tp| tp.ident.clone()).collect();
-    if idents.is_empty() {
-        return;
+/// Visit every field carried by a struct or enum.
+fn visit_fields(
+    data: &Data,
+    mut visit: impl FnMut(&syn::Field) -> syn::Result<()>,
+) -> syn::Result<()> {
+    match data {
+        Data::Struct(data) => {
+            for field in &data.fields {
+                visit(field)?;
+            }
+        }
+        Data::Enum(data) => {
+            for variant in &data.variants {
+                for field in &variant.fields {
+                    visit(field)?;
+                }
+            }
+        }
+        Data::Union(_) => {}
+    }
+    Ok(())
+}
+
+/// Add the codec bound required by every field that crosses the wire.
+///
+/// Bounds belong on field types rather than every generic parameter. This
+/// accepts wrappers such as `Wire<T>: Encode` whose implementation does not
+/// require `T: Encode`, while still inferring the ordinary `Envelope<T>` bound.
+/// Map-shaped `Option<T>` fields encode and decode their inner value directly,
+/// so their bound is attached to `T`.
+fn bound_codec_fields(
+    generics: &mut syn::Generics,
+    data: &Data,
+    deriving: &Ident,
+    trait_toks: &TokenStream2,
+    include_defaults: bool,
+) -> syn::Result<()> {
+    let type_params = generics
+        .type_params()
+        .map(|parameter| parameter.ident.clone())
+        .collect::<Vec<_>>();
+    if type_params.is_empty() {
+        return Ok(());
+    }
+    let mut codec_bounds = Vec::<Type>::new();
+    let mut default_bounds = Vec::<Type>::new();
+    visit_fields(data, |field| {
+        let attrs = parse_term_attrs(&field.attrs)?;
+        let optional = option_inner(&field.ty);
+        let ty = optional.unwrap_or(&field.ty);
+        codec_bounds.extend(codec_bound_types(ty, deriving, &type_params));
+        if include_defaults
+            && attrs.default
+            && optional.is_none()
+            && type_contains_generic(&field.ty, &type_params)
+        {
+            default_bounds.push(field.ty.clone());
+        }
+        Ok(())
+    })?;
+
+    if codec_bounds.is_empty() && default_bounds.is_empty() {
+        return Ok(());
     }
     let where_clause = generics.make_where_clause();
-    for id in idents {
+    for ty in codec_bounds {
         where_clause
             .predicates
-            .push(syn::parse_quote!(#id: #trait_toks));
+            .push(syn::parse_quote!(#ty: #trait_toks));
+    }
+    for ty in default_bounds {
+        where_clause
+            .predicates
+            .push(syn::parse_quote!(#ty: ::core::default::Default));
+    }
+    Ok(())
+}
+
+/// Return the largest field subtrees that contain generic parameters without
+/// also containing the type whose implementation is being generated.
+///
+/// A bound such as `Vec<Tree<T>>: Encode` asks the trait solver to prove the
+/// implementation it is currently selecting. Descending through that field
+/// instead lets `(T, Tree<T>)` contribute `T: Encode` while the recursive
+/// subtree contributes no redundant bound.
+fn codec_bound_types(ty: &Type, deriving: &Ident, type_params: &[Ident]) -> Vec<Type> {
+    let mut collector = CodecBoundCollector {
+        deriving,
+        type_params,
+        bounds: Vec::new(),
+    };
+    collector.visit_type(ty);
+    collector.bounds
+}
+
+struct CodecBoundCollector<'a> {
+    deriving: &'a Ident,
+    type_params: &'a [Ident],
+    bounds: Vec<Type>,
+}
+
+impl<'ast> Visit<'ast> for CodecBoundCollector<'_> {
+    fn visit_type(&mut self, ty: &'ast Type) {
+        if !type_contains_generic(ty, self.type_params) {
+            return;
+        }
+        if !type_contains_recursive_self(ty, self.deriving) {
+            self.bounds.push(ty.clone());
+            return;
+        }
+        syn::visit::visit_type(self, ty);
+    }
+
+    fn visit_type_path(&mut self, path: &'ast syn::TypePath) {
+        if is_recursive_type_path(path, self.deriving) {
+            return;
+        }
+        syn::visit::visit_type_path(self, path);
+    }
+}
+
+fn type_contains_generic(ty: &Type, type_params: &[Ident]) -> bool {
+    let mut visitor = GenericTypeVisitor {
+        type_params,
+        found: false,
+    };
+    visitor.visit_type(ty);
+    visitor.found
+}
+
+struct GenericTypeVisitor<'a> {
+    type_params: &'a [Ident],
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for GenericTypeVisitor<'_> {
+    fn visit_type_path(&mut self, path: &'ast syn::TypePath) {
+        if path.qself.is_none()
+            && path
+                .path
+                .segments
+                .first()
+                .is_some_and(|segment| self.type_params.contains(&segment.ident))
+        {
+            self.found = true;
+            return;
+        }
+        syn::visit::visit_type_path(self, path);
+    }
+}
+
+fn type_contains_recursive_self(ty: &Type, deriving: &Ident) -> bool {
+    let mut visitor = RecursiveTypeVisitor {
+        deriving,
+        found: false,
+    };
+    visitor.visit_type(ty);
+    visitor.found
+}
+
+struct RecursiveTypeVisitor<'a> {
+    deriving: &'a Ident,
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for RecursiveTypeVisitor<'_> {
+    fn visit_type_path(&mut self, path: &'ast syn::TypePath) {
+        if is_recursive_type_path(path, self.deriving) {
+            self.found = true;
+            return;
+        }
+        syn::visit::visit_type_path(self, path);
+    }
+}
+
+fn is_recursive_type_path(path: &syn::TypePath, deriving: &Ident) -> bool {
+    if path.qself.is_some() {
+        return false;
+    }
+    let segments = &path.path.segments;
+    match (segments.first(), segments.last()) {
+        (Some(first), Some(last)) => {
+            (segments.len() == 1 && (last.ident == *deriving || last.ident == "Self"))
+                || first.ident == "Self"
+                || (first.ident == "self" && last.ident == *deriving)
+        }
+        (None, None) => false,
+        _ => unreachable!("a path cannot have only one endpoint"),
     }
 }
 
@@ -398,7 +574,13 @@ fn expand_encode(input: DeriveInput, target: ExpansionTarget) -> syn::Result<Tok
     }
 
     let mut generics = input.generics.clone();
-    bound_type_params(&mut generics, &quote!(dreamvm_nif::Encode));
+    bound_codec_fields(
+        &mut generics,
+        &input.data,
+        ident,
+        &quote!(dreamvm_nif::Encode),
+        false,
+    )?;
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
     let body = match &input.data {
@@ -639,9 +821,35 @@ fn expand_inspect(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
     };
     validate_unique_map_fields(named)?;
 
-    // Non-redacted fields render via `Encode`, so bound the type params with it.
+    // Only visible fields render via `Encode`. A redacted secret is never
+    // converted and therefore does not need to implement the codec.
     let mut generics = input.generics.clone();
-    bound_type_params(&mut generics, &quote!(dreamvm_nif::Encode));
+    let type_params = generics
+        .type_params()
+        .map(|parameter| parameter.ident.clone())
+        .collect::<Vec<_>>();
+    let visible_types = named
+        .iter()
+        .filter_map(|field| {
+            let ty = &field.ty;
+            match field_inspect_redacts(&field.attrs) {
+                Ok(false) => Some(Ok(codec_bound_types(ty, ident, &type_params))),
+                Ok(true) => None,
+                Err(error) => Some(Err(error)),
+            }
+        })
+        .collect::<syn::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    if !visible_types.is_empty() {
+        let where_clause = generics.make_where_clause();
+        for ty in visible_types {
+            where_clause
+                .predicates
+                .push(syn::parse_quote!(#ty: dreamvm_nif::Encode));
+        }
+    }
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
     let mut pushes = Vec::new();
@@ -928,7 +1136,13 @@ fn expand_decode(
         Mode::Owned => quote!(dreamvm_nif::Decode),
         Mode::Ref => quote!(dreamvm_nif::DecodeRef<#life>),
     };
-    bound_type_params(&mut impl_generics_src, &trait_path);
+    bound_codec_fields(
+        &mut impl_generics_src,
+        &input.data,
+        ident,
+        &trait_path,
+        true,
+    )?;
 
     let (impl_generics, _, where_clause) = impl_generics_src.split_for_impl();
     let (_, ty_generics, _) = input.generics.split_for_impl();

@@ -94,6 +94,12 @@ An explicit `rename` or `tag` is used exactly as written. Two unit variants
 cannot share an atom tag, and two data variants cannot share a tagged-tuple
 tag.
 
+For generic protocol types, derives infer bounds from the fields they convert,
+not from every type parameter. This matters when a field wrapper owns a wire
+format that is independent of its marker type. Recursive generic protocols
+remain supported. `Inspect` applies the same rule and does not require a
+redacted field's type to implement `Encode`.
+
 An untagged enum is available for a decode-only union of newtype variants:
 
 ```rust

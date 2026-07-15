@@ -1,7 +1,7 @@
 use sdk::prelude::*;
 use sdk::bif::{CancelToken, EnvOps, Exception, Term, bif};
 use sdk::codec::{
-    BeamException, ConvError, ConvErrorPathSegment, Inspect, IoData, TermBuilder,
+    BeamException, ConvError, ConvErrorPathSegment, Inspect, IoData, TermBuilder, TermRef,
 };
 use sdk::config::{AppEnvError, AppEnvLookupError, app_env};
 use sdk::embed::{
@@ -335,6 +335,46 @@ pub struct BorrowedLabel<'a> {
 #[derive(Debug, Decode, Encode)]
 pub struct Envelope<T> {
     pub value: T,
+}
+
+/// A wrapper can own its wire contract without requiring its marker type to
+/// implement the codec.
+pub struct WireMarker<T>(std::marker::PhantomData<fn() -> T>);
+
+impl<T> Encode for WireMarker<T> {
+    fn encode(&self, builder: &mut TermBuilder) {
+        ().encode(builder);
+    }
+}
+
+impl<T> Decode for WireMarker<T> {
+    fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
+        <()>::decode(term).map(|()| Self(std::marker::PhantomData))
+    }
+}
+
+impl<'a, T> DecodeRef<'a> for WireMarker<T> {
+    fn decode_ref(term: TermRef<'a>) -> Result<Self, ConvError> {
+        <()>::decode_ref(term).map(|()| Self(std::marker::PhantomData))
+    }
+}
+
+pub struct MarkerWithoutCodec;
+
+#[derive(Decode, DecodeRef, Encode)]
+pub struct FieldBoundEnvelope<T> {
+    pub marker: WireMarker<T>,
+}
+
+/// Prove facade derives bind the field's contract instead of leaking a bound
+/// onto every generic parameter.
+pub fn field_bound_derive_contract() -> Result<(), ConvError> {
+    let term = OwnedTerm::encode_owned(FieldBoundEnvelope::<MarkerWithoutCodec> {
+        marker: WireMarker(std::marker::PhantomData),
+    });
+    let _: FieldBoundEnvelope<MarkerWithoutCodec> = term.decode()?;
+    let _: FieldBoundEnvelope<MarkerWithoutCodec> = term.borrow().decode_ref()?;
+    Ok(())
 }
 
 #[derive(Debug, Decode)]

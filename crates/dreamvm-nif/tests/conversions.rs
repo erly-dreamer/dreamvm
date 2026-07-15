@@ -5,6 +5,7 @@
 //! `dreamvm-test/tests/nif_convert.rs`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::marker::PhantomData;
 
 use dreamvm_nif::{
     BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, EncodeExt, IoData, TermRef,
@@ -39,6 +40,108 @@ struct BorrowedPair<'left, 'right> {
     right: &'right [u8],
 }
 
+struct WireOnly<T>(PhantomData<fn() -> T>);
+
+impl<T> WireOnly<T> {
+    fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T> Encode for WireOnly<T> {
+    fn encode(&self, builder: &mut dreamvm_nif::TermBuilder) {
+        ().encode(builder);
+    }
+}
+
+impl<T> Decode for WireOnly<T> {
+    fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
+        <()>::decode(term).map(|()| Self::new())
+    }
+}
+
+impl<'a, T> DecodeRef<'a> for WireOnly<T> {
+    fn decode_ref(term: TermRef<'a>) -> Result<Self, ConvError> {
+        <()>::decode_ref(term).map(|()| Self::new())
+    }
+}
+
+struct HasNoCodec;
+
+#[derive(Encode, Decode, DecodeRef)]
+struct FieldBoundEnvelope<T> {
+    value: WireOnly<T>,
+}
+
+#[derive(Encode, Decode)]
+enum RecursiveEnvelope<T> {
+    Value(T),
+    Children(Vec<RecursiveEnvelope<T>>),
+}
+
+#[derive(Encode, Decode)]
+enum MixedRecursiveField<T> {
+    Empty,
+    Children(Vec<(T, MixedRecursiveField<T>)>),
+}
+
+#[derive(Encode, Decode)]
+enum RecursiveWireEnvelope<T> {
+    Value(WireOnly<T>),
+    Children(Vec<RecursiveWireEnvelope<T>>),
+}
+
+mod unrelated {
+    use super::*;
+
+    pub(super) struct QualifiedEnvelope<T>(PhantomData<fn() -> T>);
+
+    impl<T> QualifiedEnvelope<T> {
+        pub(super) fn new() -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    impl<T> Encode for QualifiedEnvelope<T> {
+        fn encode(&self, builder: &mut dreamvm_nif::TermBuilder) {
+            ().encode(builder);
+        }
+    }
+
+    impl<T> Decode for QualifiedEnvelope<T> {
+        fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
+            <()>::decode(term).map(|()| Self::new())
+        }
+    }
+}
+
+#[derive(Encode, Decode)]
+struct QualifiedEnvelope<T> {
+    value: unrelated::QualifiedEnvelope<T>,
+}
+
+trait WireAssociation {
+    type Value;
+}
+
+impl WireAssociation for HasNoCodec {
+    type Value = i64;
+}
+
+#[derive(Encode, Decode)]
+struct AssociatedEnvelope<T: WireAssociation> {
+    value: T::Value,
+}
+
+#[derive(Encode, Decode)]
+struct CodecWithoutDefault(i64);
+
+#[derive(Encode, Decode)]
+struct GenericDefaultList<T> {
+    #[term(default)]
+    values: Vec<T>,
+}
+
 #[test]
 fn generic_derives_add_their_own_codec_bounds() {
     let encoded = Envelope { value: 42_i64 }.into_term();
@@ -53,6 +156,63 @@ fn generic_derives_add_their_own_codec_bounds() {
     .into_term();
     let borrowed = BorrowedEnvelope::<&str>::decode_ref(TermRef::new(&encoded));
     assert_eq!(borrowed, Ok(BorrowedEnvelope { value: "hello" }));
+}
+
+#[test]
+fn generic_derives_bound_the_converted_field_instead_of_every_parameter() {
+    let encoded = FieldBoundEnvelope::<HasNoCodec> {
+        value: WireOnly::new(),
+    }
+    .into_term();
+
+    assert!(FieldBoundEnvelope::<HasNoCodec>::decode(TermRef::new(&encoded)).is_ok());
+    assert!(FieldBoundEnvelope::<HasNoCodec>::decode_ref(TermRef::new(&encoded)).is_ok());
+}
+
+#[test]
+fn field_bound_inference_keeps_recursive_protocols_usable() {
+    let encoded = RecursiveEnvelope::Children(vec![RecursiveEnvelope::Value(42_i64)]).into_term();
+    assert!(RecursiveEnvelope::<i64>::decode(TermRef::new(&encoded)).is_ok());
+}
+
+#[test]
+fn recursive_field_inference_keeps_generic_sibling_bounds() {
+    let encoded =
+        MixedRecursiveField::Children(vec![(7_i64, MixedRecursiveField::Empty)]).into_term();
+    assert!(MixedRecursiveField::<i64>::decode(TermRef::new(&encoded)).is_ok());
+}
+
+#[test]
+fn recursive_self_does_not_reintroduce_a_marker_bound() {
+    let encoded = RecursiveWireEnvelope::Children(vec![RecursiveWireEnvelope::Value(WireOnly::<
+        HasNoCodec,
+    >::new())])
+    .into_term();
+    assert!(RecursiveWireEnvelope::<HasNoCodec>::decode(TermRef::new(&encoded)).is_ok());
+}
+
+#[test]
+fn qualified_type_with_the_same_name_is_not_treated_as_self() {
+    let encoded = QualifiedEnvelope::<HasNoCodec> {
+        value: unrelated::QualifiedEnvelope::new(),
+    }
+    .into_term();
+    assert!(QualifiedEnvelope::<HasNoCodec>::decode(TermRef::new(&encoded)).is_ok());
+}
+
+#[test]
+fn associated_wire_type_receives_its_own_codec_bound() {
+    let encoded = AssociatedEnvelope::<HasNoCodec> { value: 17 }.into_term();
+    assert!(AssociatedEnvelope::<HasNoCodec>::decode(TermRef::new(&encoded)).is_ok());
+}
+
+#[test]
+fn generic_default_bounds_the_field_instead_of_its_element() {
+    let empty_map = Term::map_from_pairs(Vec::new());
+    assert!(
+        GenericDefaultList::<CodecWithoutDefault>::decode(TermRef::new(&empty_map))
+            .is_ok_and(|decoded| decoded.values.is_empty())
+    );
 }
 
 #[test]
