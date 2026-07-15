@@ -296,6 +296,14 @@ Current quality-of-life candidates:
   host tasks. The daemon boots on the scheduler's final thread, and internal
   `AwaitMailbox` specialists can resume one short continuation before bytecode
   continues.
+- **Per-process resource policy.** The VM-wide message- and signal-queue caps
+  are useful node backstops, but the Rust SDK cannot assign different limits to
+  individual BEAM or native processes. Design one host-side spawn policy for
+  mailbox length, signal-queue length, memory, and scheduling budget, with
+  introspection and typed termination reasons. Keep the default OTP-compatible
+  and do not present in-process limits as a hostile-tenant sandbox. Avoid
+  inventing an OTP `process_flag` name that stock BEAM rejects; the Rust-owned
+  configuration boundary can be additive without changing pure-BEAM behavior.
 - **Distribution topology policy.** Named `Vm` instances and fixed local
   clusters already compose through the public SDK with explicit Tokio, EPMD,
   scheduler, listener, peer, and shutdown ownership. The next layer is dynamic

@@ -1193,13 +1193,12 @@ impl ProcessBifCtx<'_> {
     /// Drain-and-forward the running process's own mailbox in receive order.
     ///
     /// This is the in-VM equivalent of OTP's `receive ... after 0`
-    /// self-mailbox sweep used by `inet:tcp_sync_input/3` (under
-    /// `controlling_process/2`) and `pg`'s `demonitor` flush: scan the caller's
-    /// mailbox, and for each message let `decide` choose its fate --
+    /// self-mailbox sweep used by `inet:tcp_sync_input/3` under
+    /// `controlling_process/2`: scan the caller's mailbox, and for each message
+    /// let `decide` choose its fate --
     /// [`SweepAction::Keep`] (stays put), [`SweepAction::Remove`] (excised), or
     /// [`SweepAction::Forward(to)`] (excised here, re-sent to `to`). FIFO order
-    /// and the parallel seq_trace token queue are preserved by
-    /// [`ProcessTable::sweep_self_mailbox`].
+    /// is preserved by [`ProcessTable::sweep_self_mailbox`].
     ///
     /// The signal queue is drained **first** (the same `drain_signals` the
     /// `loop_rec` receive path runs before scanning the mailbox), so any
@@ -1210,8 +1209,8 @@ impl ProcessBifCtx<'_> {
     /// Returns `(forwarded, removed)` counts (the `sweep_self_mailbox` tally:
     /// `Forward`s to a live target, and `Remove`s).
     ///
-    /// OTP: `lib/kernel/src/inet.erl:4584` (`tcp_controlling_process/2` ->
-    /// `tcp_sync_input/3`), `lib/kernel/src/pg.erl` (`demonitor` flush).
+    /// OTP: `lib/kernel/src/inet.erl` (`tcp_controlling_process/2` ->
+    /// `tcp_sync_input/3`).
     fn flush_mailbox_matching<D>(
         &mut self,
         who: &erly_symbols::Pid,

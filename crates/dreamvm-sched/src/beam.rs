@@ -1352,10 +1352,9 @@ impl Scheduler {
     /// max_message_queue_len`).
     ///
     /// `0` means OFF / unbounded (the default). A non-zero `N` arms the
-    /// additive cap: a process whose mailbox length reaches `N` is terminated
+    /// cap: a process whose mailbox length reaches `N` is terminated
     /// with `{message_queue_overflow, N}` at its next scheduler slot boundary.
-    /// The boot path calls this from the resolved `SchedulerConfig`; with the
-    /// default (`None` -> `0`) the mailbox path stays byte-for-byte C BEAM.
+    /// The boot path calls this from the resolved `SchedulerConfig`.
     ///
     /// Takes `&self` (interior mutability via `AtomicU64`), like
     /// [`Self::set_dist_buf_busy_limit`].

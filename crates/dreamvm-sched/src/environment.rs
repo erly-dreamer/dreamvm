@@ -416,19 +416,12 @@ pub struct Environment {
 
     /// DREAM-only mailbox hard cap (`[resilience] max_message_queue_len`).
     ///
-    /// `0` (the default) means OFF / unbounded: the mailbox path is byte-for-
-    /// byte C BEAM, so a conforming program observes BEAM semantics unchanged.
-    /// A non-zero `N` arms the additive cap: a process whose mailbox length
-    /// reaches `N` is terminated with `{message_queue_overflow, N}` at its next
-    /// scheduler slot boundary (the O3-colocated check in `run_loop`). Messages
-    /// are never dropped or reordered.
+    /// `0` (the default) leaves mailboxes unbounded, matching OTP. A non-zero
+    /// `N` terminates an owner whose mailbox reaches `N` with
+    /// `{message_queue_overflow, N}` at its next scheduler boundary. Messages
+    /// are not dropped or reordered. This setting is VM-wide.
     ///
-    /// VM-wide rather than per-process: a `process_flag` C BEAM rejects with
-    /// `badarg` would be non-additive. The operator sets one VM policy; this
-    /// atomic is its single source of truth.
-    ///
-    /// `AtomicU64` for `Arc<Environment>` readiness; `Ordering::Relaxed` per
-    /// the module-level rationale. See `docs/design/mailbox-oom-resilience.md`.
+    /// See `docs/design/mailbox-oom-resilience.md`.
     pub max_message_queue_len: AtomicU64,
 
     /// DREAM-only off-heap (in-transit) signal-queue hard cap (the

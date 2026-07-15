@@ -4886,8 +4886,8 @@ impl ProcessTable {
     /// - [`SweepAction::Keep`]: the message stays, keeping its relative receive
     ///   order. The receive cursor is left clean (rescans from the head next
     ///   receive), exactly as an `after 0` drain leaves it.
-    /// - [`SweepAction::Remove`]: the message is dropped (the `pg` `demonitor`
-    ///   flush case). No term crosses a process boundary.
+    /// - [`SweepAction::Remove`]: the message is dropped. No term crosses a
+    ///   process boundary.
     /// - [`SweepAction::Forward`]: the message is removed here and re-sent
     ///   to `to` via [`ProcessTable::send`] (the `inet` `controlling_process/2`
     ///   ownership-handoff case). Routing through `send` is deliberate: it
@@ -4903,20 +4903,15 @@ impl ProcessTable {
     /// and is NOT counted in `forwarded`. Returns `(0, 0)` if `who` is not in
     /// the table.
     ///
-    /// # Token handling
-    ///
-    /// The seq_trace token rides each `InboxEntry::Message`, so excising a
-    /// message in [`crate::inbox::Inbox::sweep`] excises its token with it --
-    /// there is no parallel queue to keep aligned (the prior `mailbox_tokens`
-    /// lockstep is retired). A `Forward` re-sends with no token, matching
-    /// `inet`'s plain-`!` re-send of buffered socket data.
+    /// A message's seq-trace token is removed with it. A `Forward` re-sends
+    /// without a token, matching `inet`'s plain `!` send of buffered socket
+    /// data.
     ///
     /// # OTP reference
     ///
-    /// `lib/kernel/src/pg.erl` (`demonitor` flush) and `lib/kernel/src/inet.erl`
-    /// (`tcp_sync_input` / `udp_sync_input` under `controlling_process/2`) are
-    /// both self-mailbox `receive ... after 0` drains; this is their in-VM
-    /// primitive.
+    /// `lib/kernel/src/inet.erl` implements `tcp_sync_input` and
+    /// `udp_sync_input` as self-mailbox `receive ... after 0` drains during
+    /// `controlling_process/2` handoff.
     pub fn sweep_self_mailbox<D>(&mut self, who: &ErlPid, decide: D) -> (usize, usize)
     where
         D: FnMut(&Term) -> SweepAction<ErlPid>,
@@ -4926,10 +4921,8 @@ impl ProcessTable {
             return (0, 0);
         };
 
-        // Phase 1: iterate the message entries, excising Remove + Forward
-        // messages and keeping the rest in receive order. `Inbox::sweep` resets
-        // the save pointer and carries each message's token away with it, so no
-        // separate token-queue excision is needed.
+        // Excise Remove + Forward messages while retaining the order of the
+        // remaining inbox. `Inbox::sweep` also resets the save pointer.
         let removed = proc.inbox.sweep(decide);
 
         // Collect the forward set before releasing the &mut borrow on `proc`,
@@ -12068,8 +12061,7 @@ mod tests {
 
     #[test]
     fn sweep_self_mailbox_remove_drops_only_matched_keeps_order() {
-        // The pg `demonitor` flush shape: drop the matched messages, keep the
-        // rest in receive order.
+        // Drop matched messages and keep the rest in receive order.
         let mut t = table();
         let p = t.spawn(SpawnOpts::default());
         for n in [1, 2, 3, 4, 5] {
@@ -12184,12 +12176,9 @@ mod tests {
 
     #[test]
     fn sweep_self_mailbox_carries_tokens_with_their_messages() {
-        // The seq_trace token now rides each `InboxEntry::Message`, so a sweep
-        // that removes messages excises their tokens with them and leaves the
-        // surviving messages' tokens intact. The prior positional
-        // `mailbox_tokens` lockstep is retired; a desync is structurally
-        // impossible. Attach a distinguishing token to the message that
-        // survives and confirm it is still attached after the sweep.
+        // A sweep removes each message's seq-trace token with it and leaves
+        // surviving messages' tokens attached. Give the surviving message a
+        // distinguishing token and verify it remains attached.
         let mut t = table();
         let p = t.spawn(SpawnOpts::default());
         {

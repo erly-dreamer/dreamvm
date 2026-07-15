@@ -609,22 +609,13 @@ pub struct SchedulerConfig {
     /// `[resilience] max_message_queue_len` -- DREAM-only hard cap on a
     /// process's mailbox length.
     ///
-    /// `None` (the default, and the `0` sentinel) means OFF / unbounded: the
-    /// mailbox path is byte-for-byte the C BEAM path, so a conforming program
-    /// observes BEAM semantics unchanged. This is the *only* provably-additive
-    /// default (Hyrum's Law: any non-zero default changes the observable
-    /// semantics for some legitimate burst-and-drain workload).
+    /// `None` (the default, and the `0` sentinel) leaves mailbox length
+    /// unbounded, matching OTP. `Some(N)` for `N > 0` terminates an owner whose
+    /// mailbox reaches `N` with `{message_queue_overflow, N}` at its next
+    /// scheduler boundary. Messages are not dropped or reordered.
     ///
-    /// `Some(N)` (N > 0) arms the additive resilience bound: when a process's
-    /// mailbox length reaches `N`, the owning process is terminated with the
-    /// trappable exit reason `{message_queue_overflow, N}` at its next
-    /// scheduler slot boundary (see `dreamvm-sched`'s O3-colocated check).
-    /// Messages are never dropped or reordered -- the whole mailbox is
-    /// reclaimed by the normal exit cascade, exactly as a `max_heap_size` kill
-    /// reclaims it.
-    ///
-    /// There is no OTP `+`-flag analogue (OTP has no mailbox cap of any kind),
-    /// so this is a DREAM-only `dream.toml` knob, not a `vm.args` passthrough.
+    /// OTP has no equivalent setting, so this is a `dream.toml` option rather
+    /// than a `vm.args` passthrough.
     /// See `docs/design/mailbox-oom-resilience.md`.
     pub max_message_queue_len: Option<u64>,
 

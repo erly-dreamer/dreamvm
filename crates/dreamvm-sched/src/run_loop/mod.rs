@@ -1919,29 +1919,10 @@ impl Scheduler {
                 }
             }
 
-            // M3: DREAM-only mailbox hard cap (`[resilience] max_message_queue_len`).
-            //
-            // The additive resilience bound, enforced at the SAME slot boundary the
-            // O3 `long_message_queue` warning fires from -- so an operator who wired
-            // `system_monitor` sees the queue cross the watermark (the `true` edge
-            // above) BEFORE the cap kill, never after. The cap is the backstop under
-            // that warning, not a replacement for it.
-            //
-            // Default OFF (cap == 0): this block is a single Relaxed load and a
-            // branch, then bails -- the mailbox path stays byte-for-byte C BEAM, so
-            // a conforming program never observes the cap (proven by the cap-off
-            // differential fixture). When armed (cap > 0) and the process that just
-            // ran has a mailbox length >= cap, terminate the OWNING process with the
-            // trappable reason `{message_queue_overflow, N}` via the normal exit
-            // cascade. Messages are NEVER dropped or reordered: the whole mailbox is
-            // reclaimed as part of teardown, exactly as a `max_heap_size` kill
-            // reclaims it. The flooding sender is not penalised (it did nothing
-            // wrong at the language level; back-pressure is an application concern
-            // OTP also leaves to the application).
-            //
-            // A DREAM-specific reason (not OTP's `killed`) keeps the cap honest in a
-            // crash report: reusing `killed` would be indistinguishable from a real
-            // `max_heap_size` breach. See `docs/design/mailbox-oom-resilience.md`.
+            // Enforce the optional mailbox cap at the same boundary as the
+            // `long_message_queue` monitor check above. Zero disables the cap.
+            // A breach terminates the owner through the normal exit cascade;
+            // no message is selectively dropped.
             let cap = self
                 .env
                 .max_message_queue_len

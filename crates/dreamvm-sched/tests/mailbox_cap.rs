@@ -1,37 +1,17 @@
-//! M3 integration tests for the additive `max_message_queue_len` mailbox cap.
+//! Integration coverage for the `max_message_queue_len` mailbox cap.
 //!
-//! # What these tests cover
+//! OTP has no mailbox cap, so only the disabled path has an OTP oracle. These
+//! tests cover the DREAM-specific configured behavior as well as the
+//! compatibility boundary:
 //!
-//! The DREAM-only hard mailbox cap (`[resilience] max_message_queue_len`). OTP
-//! has NO mailbox cap of any kind, so there is no differential oracle for the
-//! cap-ARMED behaviour -- it is a DREAM extension. The *additive* guarantee is
-//! proven by the cap-OFF path: with the default (cap off) the exact same
-//! fixture behaves byte-for-byte like C BEAM (unbounded mailbox, same FIFO
-//! ordering, no kill).
-//!
-//! - **Cap armed -> typed kill** (`mailbox_cap_overflow`, cap on): a producer
-//!   floods a consumer parked in a non-matching selective receive past the cap.
-//!   The consumer is terminated with `{message_queue_overflow, N}`; a LINKED
-//!   observer receives the propagated reason. No message is dropped or
-//!   reordered -- the cap kills the process, never discards a message.
-//!
-//! - **Cap off == C BEAM** (`mailbox_cap_overflow`, cap off, the additive
-//!   proof): the same flood does NOT kill the consumer; it drains the whole
-//!   mailbox in FIFO order and acks. This is exactly C BEAM behaviour
-//!   (verified differentially against OTP 29.0.1: the unbounded mailbox grows
-//!   and drains in order, no kill).
-//!
-//! - **Below-cap semantics untouched** (`mailbox_cap_fifo_intact`, cap on but
-//!   not breached): with the cap armed at 50 and the mailbox kept under it,
-//!   FIFO + selective-receive semantics are byte-for-byte normal -- the cap is
-//!   a process-kill backstop, not a mailbox mutation.
+//! - a breach terminates the owner with `{message_queue_overflow, N}`;
+//! - disabling the cap preserves the pinned OTP result for the same flood;
+//! - staying below the cap preserves FIFO and selective receive.
 //!
 //! # Why a custom harness
 //!
-//! The cap is a VM-wide config knob (`Scheduler::set_max_message_queue_len`),
-//! not settable from inside a `.beam`. These tests build a scheduler, arm (or
-//! leave off) the cap, then drive the fixture -- the only way to exercise both
-//! the armed and off paths against the SAME fixture.
+//! The cap is VM-wide and cannot be set from inside a `.beam`, so the harness
+//! configures the scheduler before driving the fixture.
 
 use std::sync::Arc;
 
@@ -124,10 +104,8 @@ fn expect_tagged_int(result: &Term) -> (String, i64) {
     }
 }
 
-/// Cap ARMED: the flooded consumer is terminated with
-/// `{message_queue_overflow, N}` and the linked observer (run/0) receives the
-/// propagated reason. The fixture floods 40 messages; the cap is armed at 10,
-/// so the queue crosses it and the kill fires. run/0 returns `{killed, 10}`.
+/// A configured cap terminates the flooded consumer and propagates its reason
+/// to the linked observer.
 #[test]
 fn mailbox_cap_breach_kills_with_typed_reason() {
     let result = run_fixture_with_cap("mailbox_cap_overflow", 10);
@@ -136,17 +114,15 @@ fn mailbox_cap_breach_kills_with_typed_reason() {
     assert_eq!(n, 10, "the reason tuple carries the configured cap N");
 }
 
-/// Cap OFF (the additive proof, differential vs C BEAM): the SAME flood does
-/// not kill the consumer; it drains all 40 messages in FIFO order and acks.
-/// This is byte-for-byte C BEAM behaviour -- the cap is invisible to a program
-/// that never enabled it. run/0 returns `{survived, 40}`.
+/// With the cap disabled, the same flood has the pinned OTP result: the
+/// consumer drains all 40 messages in FIFO order.
 #[test]
-fn mailbox_cap_off_is_byte_for_byte_c_beam() {
+fn mailbox_cap_disabled_matches_otp() {
     let result = run_fixture_with_cap("mailbox_cap_overflow", 0);
     let (tag, n) = expect_tagged_int(&result);
     assert_eq!(
         tag, "survived",
-        "with the cap off the consumer must NOT be killed (matches C BEAM)"
+        "with the cap off the consumer must survive, matching OTP"
     );
     assert_eq!(
         n, 40,
@@ -154,11 +130,7 @@ fn mailbox_cap_off_is_byte_for_byte_c_beam() {
     );
 }
 
-/// Cap ARMED but mailbox kept under it: FIFO + selective-receive semantics are
-/// untouched. The cap is armed at 50; the fixture queues 11 messages (well
-/// under) and asserts a selective receive pulls the priority message out of
-/// order while the {flood, _} prefix stays in strict FIFO order behind it.
-/// Proves the cap does not perturb below-threshold mailbox semantics.
+/// Staying below a configured cap preserves FIFO and selective receive.
 #[test]
 fn mailbox_cap_below_threshold_preserves_fifo_and_selective_receive() {
     let result = run_fixture_with_cap("mailbox_cap_fifo_intact", 50);
