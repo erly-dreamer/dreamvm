@@ -34,9 +34,9 @@ use dreamvm_term::arena_kernel::Region;
 
 /// Initial young-generation collection threshold.
 ///
-/// Matches BEAM's `H_DEFAULT_SIZE = 233` from `erl_vm.h`. The snapshot
-/// collector measures top-level terms; the arena collector currently measures
-/// cons cells, so this is not yet an exact physical-word limit in both modes.
+/// Matches BEAM's `H_DEFAULT_SIZE = 233` from `erl_vm.h`. The value is in BEAM
+/// words. The arena collector currently compares it with cons-cell occupancy,
+/// which is tracked as a known accounting gap in the project backlog.
 pub const INITIAL_HEAP_SIZE: usize = 233;
 
 /// Minimum binary virtual heap size for a fresh process.
@@ -273,34 +273,17 @@ impl ProcessHeap {
         Self::with_capacity(INITIAL_HEAP_SIZE)
     }
 
-    /// Create a new `ProcessHeap` with a given initial young-generation
-    /// *limit* (in term slots). The old-generation limit starts at `0`: OTP
+    /// Create a heap with the given initial young-generation limit.
+    ///
+    /// The old-generation limit starts at `0`: OTP
     /// allocates no old heap until the first minor GC finds mature data to
     /// promote (`erl_gc.c:1429`), so a freshly spawned process reports
     /// `process_info(total_heap_size) == heap_size` and
     /// `old_heap_block_size == 0`.
     ///
-    /// ## Grow-on-demand backing store
-    ///
-    /// The `young` generation's backing `Vec` starts at capacity 0 and grows
-    /// on demand as terms are allocated, rather than eagerly reserving
-    /// `initial_young` slots up front. The `young_limit` (the GC trigger,
-    /// observed by `process_info(heap_size)`) is still set to `initial_young`,
-    /// so GC fires at exactly the same occupancy as an eager allocation would.
-    /// The only thing that changes is *when* the backing memory is faulted in:
-    /// an idle process that allocates nothing holds a zero-capacity heap
-    /// instead of `initial_young` term slots (~13 kB at the BEAM default).
-    ///
-    /// This diverges from OTP's eager `H_DEFAULT_SIZE`-word allocation
-    /// (`erl_process.c:12587-12593`) but is observationally identical for
-    /// valid bytecode: the limit still gates GC at `initial_young`, and
-    /// `process_info(heap_size)` reads `young_limit`, not the `Vec`'s backing
-    /// capacity. `Vec::push` grows geometrically (amortised O(1)), so an
-    /// active process that fills the heap pays a handful of reallocs, not one
-    /// per term. The heap `Vec` is accessed only by value (`alloc`) and by
-    /// length (`young_len`); no borrow or pointer into the backing store is
-    /// ever held across an `alloc`, so growth-induced reallocation cannot
-    /// invalidate anything.
+    /// Snapshot backing vectors start empty and grow on demand. The configured
+    /// limit remains the value reported through process introspection; it is not
+    /// a Rust allocation capacity.
     pub fn with_capacity(initial_young: usize) -> Self {
         Self {
             young: Vec::new(),
@@ -401,11 +384,10 @@ impl ProcessHeap {
         dreamvm_term::set_current_arena(self.young_region_ptr());
     }
 
-    /// C9 cross-process leak diagnostic: register this process's live cons-region
-    /// slab address ranges (young + old) under `owner_id` in the global foreign-
-    /// pointer registry, so a per-op check can tell when a pointer in one
-    /// process's registers addresses ANOTHER process's region. Diagnostic-only;
-    /// the scheduler calls it at context-in under `DREAMVM_GC_LEAK_POISON`.
+    /// Register this process's region ranges for foreign-pointer diagnostics.
+    ///
+    /// The scheduler calls this at context-in only when
+    /// `DREAMVM_GC_LEAK_POISON` is enabled.
     #[cfg(feature = "unsafe-arena")]
     pub fn record_region_ranges(&self, owner_id: u64) {
         let mut ranges = self.regions.young.slab_ranges();
@@ -413,13 +395,11 @@ impl ProcessHeap {
         dreamvm_term::record_owner_ranges(owner_id, &ranges);
     }
 
-    /// C9 missed-root finder: scan every cell in this process's OLD region for an
-    /// interior (cons head/tail, or boxed interior) that is a dangling cross-
-    /// process / freed-region pointer relative to `self_id`. Returns
-    /// `Some((owner, freed, addr))` for the first hit. This catches a survivor
-    /// cell whose interior young pointer the trace failed to rewrite -- including
-    /// a BOXED interior the cons-only `verify_region_has_no_young_pointers` misses
-    /// -- even when the cell is no longer reachable from any current root field.
+    /// Find the first old-generation pointer owned by another process or an
+    /// already-freed region.
+    ///
+    /// Returns `(owner, freed, address)`. This diagnostic can find an omitted
+    /// root whose interior pointer was not rewritten during collection.
     #[cfg(feature = "unsafe-arena")]
     pub fn scan_old_for_foreign(&self, self_id: u64) -> Option<(u64, bool, usize)> {
         crate::collector::scan_region_for_foreign(&self.regions.old, self_id)
@@ -439,10 +419,8 @@ impl ProcessHeap {
     ///
     /// The scheduler consults this to decide when to trigger a minor GC.
     pub fn young_full(&self) -> bool {
-        // C4 flip (SE-7): the GC trigger counts the young `Region`'s cells, not
-        // the snapshot `Vec` (which the flip no longer populates). The
-        // `young_limit` threshold is unchanged, so the trigger fires at the same
-        // occupancy and `process_info` stays lockstep.
+        // The arena collector counts cells in its young region. The snapshot
+        // collector counts values in its young vector.
         #[cfg(feature = "unsafe-arena")]
         {
             self.regions.young.len() >= self.young_limit
@@ -479,8 +457,8 @@ impl ProcessHeap {
 
     /// Current number of live terms in the young generation.
     pub fn young_len(&self) -> usize {
-        // C4 flip: the young region's live cons-cell count (the real young-gen
-        // occupancy). Pre-flip: the snapshot `Vec` length.
+        // Arena occupancy is the live cons-cell count; snapshot occupancy is the
+        // number of stored values.
         #[cfg(feature = "unsafe-arena")]
         {
             self.regions.young.len()
@@ -538,40 +516,17 @@ impl ProcessHeap {
         self.old_limit
     }
 
-    /// Run a minor GC: promote surviving young terms to the old generation.
+    /// Collect the snapshot young generation and promote surviving values.
     ///
-    /// ## Algorithm
+    /// This convenience entry point is for the safe snapshot model and focused
+    /// tests. It treats a candidate as live when it is structurally equal to a
+    /// root, so separate equal allocations cannot be distinguished. Runtime
+    /// integration uses [`gc_minor_roots`](Self::gc_minor_roots), which rewrites
+    /// the arena collector's actual pointers.
     ///
-    /// 1. Walk the root set. A young term is "live" if it compares equal
-    ///    (`Term::eq`) to any root. Dead terms are passed to the drop hook
-    ///    (if registered) and then dropped.
-    /// 2. Live young terms are cloned and appended to the old generation.
-    /// 3. The young generation is cleared.
-    /// 4. If the old generation is now over `old_limit`, grow `old_limit`
-    ///    by the growth factor.
-    /// 5. If `minor_gc_count` has reached `max_minor_gcs`, escalate to a
-    ///    major GC automatically (calls `gc_major` internally).
-    ///
-    /// ## Root set semantics
-    ///
-    /// `roots` is the set of terms the interpreter currently holds live
-    /// (register file, stack slots). Any young-generation term not
-    /// reachable from `roots` is considered dead and is freed.
-    ///
-    /// ## BEAM equivalence note
-    ///
-    /// BEAM's minor GC walks the process stack, argument registers, and
-    /// heap fragments; it moves (copies + forwards) each live term. DREAM's
-    /// safe-Rust implementation achieves the same observable state: live
-    /// terms survive in old-gen; dead terms are freed. The mechanism differs
-    /// (clone vs pointer-copy) but the post-GC invariant is identical.
-    ///
-    /// ## Parameters
-    ///
-    /// - `roots`: slice of live terms (by value; the caller clones from
-    ///   its register file / stack).
-    /// - `hook`: optional drop hook for resource cleanup. Pass `None`
-    ///   until `dreamvm-resources` is wired up by `dreamvm-process` (B1).
+    /// The optional hook runs before each dead term is dropped. Collection
+    /// escalates to a major sweep when old space is full or the configured minor
+    /// count has been reached.
     pub fn gc_minor(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
         // Adapt the value-slice convenience API to the borrowed-slot core.
         // Used by the standalone heap tests and benches, which build roots as
@@ -585,10 +540,8 @@ impl ProcessHeap {
     ///
     /// This is the live-VM entry point: roots are reached as
     /// in-place-rewritable slots, not cloned into a value snapshot. The
-    /// structural-`=:=` liveness pass reads them through `roots.iter()`; the
-    /// arena collector rewrites them through `roots.slots_mut()`.
-    /// Behaviour is identical to [`gc_minor`][ProcessHeap::gc_minor] given the
-    /// same set of root terms.
+    /// snapshot collector reads them through `roots.iter()`; the arena
+    /// collector rewrites them through `roots.slots_mut()`.
     pub fn gc_minor_roots(
         &mut self,
         roots: &mut Rootset<'_>,
@@ -605,13 +558,9 @@ impl ProcessHeap {
         }
     }
 
-    /// C4 copying-collector flip (C2 components 3+4): minor GC as a real Cheney
-    /// scan over the per-process young `Region` (from-space), promoting survivors
-    /// into the old `Region` (to-space, SE-8). Replaces the snapshot-`Vec`-`=:=`
-    /// filter (design section 9.4). The rootset slots are rewritten in place to
-    /// point into the old region; the dead from-space cells' boxed heads get the
-    /// `ResourceDropHook` via `reclaim_dead` (SE-4); then from-space is
-    /// bulk-reclaimed and a fresh young region installed (SE-3).
+    /// Minor Cheney collection over the process's young region. Survivors move
+    /// to old space, root slots and interior pointers are rewritten, and dead
+    /// boxed resources pass through the drop hook before from-space is reclaimed.
     #[cfg(feature = "unsafe-arena")]
     fn gc_minor_arena(
         &mut self,
@@ -647,7 +596,7 @@ impl ProcessHeap {
             &mut regions.old,
         );
 
-        // C8 diagnostic: before reclaiming from-space, assert no root's closure
+        // Before reclaiming from-space, optionally assert no root's closure
         // still points into the young region the scan just relocated out of
         // (DREAMVM_GC_VERIFY-gated; the inets_probe dangling-pointer tripwire).
         crate::collector::verify_no_dangling_young(roots.iter(), &regions.young);
@@ -658,7 +607,7 @@ impl ProcessHeap {
         // the root-walk above cannot see it.
         crate::collector::verify_region_has_no_young_pointers(&regions.old, &regions.young);
 
-        // Dead young cells' boxed heads -> the drop hook (SE-4, strictly after
+        // Dead young cells' boxed heads reach the drop hook strictly after
         // the scan). Then discard from-space wholesale.
         let boxed_dropped = crate::collector::reclaim_dead(&regions.young, hook);
         let old_after = regions.old.len();
@@ -766,30 +715,12 @@ impl ProcessHeap {
         }
     }
 
-    /// Run a major (full) GC: collect both young and old generations.
+    /// Collect both snapshot generations into one fresh young generation.
     ///
-    /// ## Algorithm
-    ///
-    /// 1. Merge young + old into a single candidate list.
-    /// 2. Walk the root set; any term matching a root is live.
-    /// 3. Live terms are moved into a fresh young generation.
-    /// 4. Dead terms get the drop hook invoked, then are dropped.
-    /// 5. The old generation is DISCARDED (`old_limit -> 0`, old empty).
-    /// 6. `minor_gc_count` is reset to zero.
-    ///
-    /// ## BEAM equivalence note
-    ///
-    /// BEAM's `major_collection` (`erl_gc.c:1819` "Major collection. DISCARD the
-    /// old heap") sweeps ALL live data -- young and old -- into a single fresh
-    /// young heap and frees the old heap outright (`OLD_HEAP = OLD_HTOP = OLD_HEND
-    /// = NULL`). DREAM matches that shape: after a major GC all survivors are in
-    /// the young generation and the old generation is empty with `old_limit == 0`,
-    /// so `process_info(garbage_collection_info)` reports `old_heap_block_size ==
-    /// 0` / `old_heap_size == 0` like C BEAM.
-    ///
-    /// ## Parameters
-    ///
-    /// Same as [`gc_minor`][ProcessHeap::gc_minor].
+    /// This has the same structural-equality limitation as
+    /// [`gc_minor`](Self::gc_minor). Dead terms pass through the optional drop
+    /// hook. The old generation is discarded and the minor counter resets.
+    /// Runtime integration should use [`gc_major_roots`](Self::gc_major_roots).
     pub fn gc_major(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
         let refs: Vec<&Term> = roots.iter().collect();
         let start = Instant::now();
@@ -822,12 +753,9 @@ impl ProcessHeap {
         }
     }
 
-    /// C4 flip major GC (`major_collection`, `erl_gc.c:1819`): both young and old
-    /// regions become from-space; a single fresh `Region` is to-space;
-    /// `cheney_collect` runs over the union; both from-spaces are bulk-reclaimed.
-    /// The compacted survivors become the new YOUNG region and the old region is
-    /// DISCARDED (`old_limit -> 0`), matching OTP's post-fullsweep single-heap
-    /// shape. `adjust_after_fullsweep` (`erl_gc.c:2030`) sizes the young heap.
+    /// Major Cheney collection. Young and old become from-space, and all
+    /// survivors move to one fresh young region. Old space is discarded and
+    /// `adjust_after_fullsweep` sizes the resulting heap.
     #[cfg(feature = "unsafe-arena")]
     fn gc_major_arena(
         &mut self,
@@ -857,12 +785,12 @@ impl ProcessHeap {
         // survivors now share one to-space region.
         let [young_kept, old_kept] = scan_words.forwarded_words;
 
-        // C8 diagnostic: assert no root closure points into EITHER freed
+        // Optionally assert no root closure points into either freed
         // from-space (young or the pre-swap old) after the major scan.
         crate::collector::verify_no_dangling_young(roots.iter(), &regions.young);
         crate::collector::verify_no_dangling_young(roots.iter(), &regions.old);
 
-        // Dead cells in BOTH from-spaces fire the drop hook (SE-4, post-scan).
+        // Dead cells in both from-spaces fire the drop hook after the scan.
         let boxed_dropped = crate::collector::reclaim_dead(&regions.young, hook)
             .saturating_add(crate::collector::reclaim_dead(&regions.old, hook));
         let young_dropped = young_before.saturating_mul(2).saturating_sub(young_kept);
@@ -870,7 +798,7 @@ impl ProcessHeap {
 
         // DISCARD the old heap, OTP `major_collection` (erl_gc.c:1819): the
         // compacted survivors become the new YOUNG region, the old region is freed
-        // outright. Install the survivor region as the current arena (SE-3: cons
+        // outright. Install the survivor region as the current arena (cons
         // now bumps ABOVE the mature survivors, OTP's post-fullsweep single-heap
         // shape) and bulk-discard both from-spaces.
         let dead_old = std::mem::replace(&mut regions.old, Region::new());
@@ -1131,7 +1059,7 @@ fn grow_to_fit(current: usize, need: usize) -> usize {
 /// `grow_to_fit` is monotonic, so a slot whose survivors fit the current limit
 /// leaves it untouched.
 ///
-/// # The old limit -- fixed between fullsweeps (the runaway-bug fix)
+/// # The old limit -- fixed between full sweeps
 ///
 /// C BEAM's old generation is a FIXED-size region between fullsweeps: it is sized
 /// once when first allocated (to `erts_next_heap_size(size_before, 1)`, the young
@@ -1149,13 +1077,10 @@ fn grow_to_fit(current: usize, need: usize) -> usize {
 /// `gc_minor` call, escalating to a fullsweep that reclaims any dead promoted
 /// terms and (via `adjust_after_fullsweep`) re-sizes old to the true survivors.
 ///
-/// The previous code grew `old_limit` to fit the CUMULATIVE old occupancy on
-/// every minor. For a long-running garbage allocator that re-promotes a trickle
-/// of soon-dead garbage each slot, cumulative old grew without bound and
-/// `old_limit` chased it, so `old_full()` never tripped, no fullsweep ever fired,
-/// and the dead promoted terms accumulated in old forever -- the heap grew
-/// monotonically though the live set was bounded. Keeping the limit fixed between
-/// fullsweeps is what bounds it.
+/// Keeping the limit fixed lets cumulative promotion reach `old_full()` and
+/// trigger the full sweep that reclaims dead promoted data. Growing the limit
+/// after every minor collection would let old space chase its occupancy and
+/// accumulate dead promoted terms without bound.
 fn size_limits_after_minor(
     size_before: usize,
     young_limit: &mut usize,
@@ -1174,7 +1099,7 @@ fn size_limits_after_minor(
     // (erl_gc.c:1440). `old_after > 0` is DREAM's `mature_size != 0`: nothing
     // promoted means no old heap (old_limit stays 0). After the first tenure the
     // limit stays fixed so cumulative tenuring fills it and the next minor
-    // escalates to a fullsweep (the runaway-bug fix).
+    // escalates to a full sweep.
     if old_before == 0 && old_after > 0 {
         *old_limit = next_heap_size(size_before, 1);
     }

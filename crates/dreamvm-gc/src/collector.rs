@@ -54,25 +54,18 @@ use dreamvm_term::arena_kernel::{
 use crate::hook::ResourceDropHook;
 
 thread_local! {
-    /// GAP-9 diagnostic: which scan phase is currently reading a word, so the
+    /// Which scan phase is currently reading a word, so the diagnostic
     /// tripwire can name the holder kind (root slot / to-space cell / old-cons
     /// in-place / boxed interior) that carried the dangling pointer.
     static TRIPWIRE_CTX: std::cell::Cell<&'static str> = const { std::cell::Cell::new("?") };
 }
 
-/// GAP-9 tripwire (LEAK_POISON-gated): assert that a cons cell classified
-/// "not from-space" by the generational scan does NOT address a region a prior
-/// minor GC already freed. With `DREAMVM_GC_LEAK_POISON` set, freed young slabs
-/// are leaked + their `[base,end)` ranges recorded (`record_freed_range`), so a
+/// Detect a cons cell classified as "not from-space" that addresses a region a
+/// prior minor GC already freed. With `DREAMVM_GC_LEAK_POISON` set, freed young
+/// slabs are retained and their `[base,end)` ranges recorded, so a
 /// stale interior pointer the trace failed to rewrite lands in a freed range and
-/// fires HERE -- at the GC that re-encounters it, before the UAF deref -- naming
-/// the dangling cell. O(freed-ranges) per old-cons classification, never on the
-/// cons hot path; a no-op (one cached env read) unless the env var is set. The
-/// env read is cached so it is not a per-cons syscall.
-/// Is the GAP-9 tripwire armed? `DREAMVM_GC_LEAK_POISON` is read once and cached
-/// in a relaxed atomic, so the steady-state cost is a single relaxed load + a
-/// branch -- cheap enough to leave on the GC scan path, and a compile-time no-op
-/// for the non-poison build's behaviour (the env var is unset in production).
+/// trips before dereference. The environment setting is read once and cached;
+/// the disabled path is one relaxed load and a branch.
 #[inline]
 fn tripwire_armed() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -88,7 +81,7 @@ fn tripwire_armed() -> bool {
     }
 }
 
-/// Tag the current scan phase for the GAP-9 tripwire's holder-naming. Gated so
+/// Tag the current scan phase for the leak-poison diagnostic. Gated so
 /// the non-poison GC scan path never touches the thread-local.
 #[inline]
 fn set_tripwire_ctx(ctx: &'static str) {
@@ -110,7 +103,7 @@ fn debug_dangle_tripwire(addr: usize) {
         static FIRED: AtomicU8 = AtomicU8::new(0);
         if FIRED.swap(1, Ordering::Relaxed) == 0 {
             eprintln!(
-                "GAP-9 missed-forwarding tripwire: a cons cell at {addr:#x} classified \
+                "GC missed-forwarding tripwire: a cons cell at {addr:#x} classified \
                  'not from-space' by the generational scan addresses a young region a \
                  PRIOR minor GC already freed (freeing owner {owner:#x}, current scan \
                  context = {ctx})."
@@ -120,7 +113,7 @@ fn debug_dangle_tripwire(addr: usize) {
 }
 
 /// Relocate one from-space cons cell into `to_space`, returning the to-space
-/// [`ConsPtr`]. The `MOVE_CONS` analogue (design section 2.2 step 4):
+/// [`ConsPtr`].
 ///
 /// - If `from` already carries a forwarding mark (copied earlier this cycle),
 ///   return the stored forwarding pointer -- this is the copy-once / dedup
@@ -132,7 +125,7 @@ fn debug_dangle_tripwire(addr: usize) {
 /// The head/tail words are moved through as raw words; their interior cons
 /// pointers (if any) are still from-space addresses at this point and are fixed
 /// up later when the Cheney scan reaches this to-space cell.
-pub fn evacuate(from: ConsPtr, to_space: &mut Region) -> ConsPtr {
+fn evacuate(from: ConsPtr, to_space: &mut Region) -> ConsPtr {
     // SAFETY: `from` is a live from-space cons cell (the caller -- a root slot or
     // a scan-cursor word classified `ConsWord::Cons` -- guarantees it). Reading
     // the forwarding state and the head/tail words does not move out.
@@ -169,20 +162,18 @@ thread_local! {
     static GC_SCRATCH: RefCell<GcScratch> = RefCell::new(GcScratch::default());
 }
 
-/// The scan's mutable bookkeeping, threaded through evacuation so the boxed
-/// walk is iterative (an explicit work-stack), not recursive (design section
-/// 9.9.1's contingency made the default): a pathologically deep boxed nesting
-/// (`{{{...}}}`) must not overflow the Rust stack.
+/// Mutable scan state. Explicit work stacks keep deeply nested boxes and old
+/// cons cycles off the Rust call stack.
 struct Scan<F> {
-    /// SE-9 (section 9.9.4): boxed-payload addresses already walked this cycle,
+    /// Boxed-payload addresses already walked this cycle,
     /// so a shared box reached twice does not re-evacuate its (now to-space)
     /// interior cons. Cons cells use the forwarding mark instead; this is only
     /// for the boxes the collector does NOT move.
     ///
     /// It ALSO holds the addresses of non-from-space ("old"-generation) cons
     /// cells already scanned in place during a generational minor GC: those
-    /// cells are not relocated (only the young generation moves, design section
-    /// 2.2 / SE-8), but they must be scanned once to fix up any interior
+    /// cells are not relocated during a minor collection, but they must be
+    /// scanned once to fix up any interior
     /// pointer into the young from-space, and tracked so an old-cons cycle
     /// terminates (they carry no forwarding mark, having not moved).
     visited: HashSet<usize>,
@@ -217,13 +208,13 @@ struct Scan<F> {
 }
 
 /// Evacuate the cons pointer in `word` (if it is one) into `to_space`, returning
-/// the rewritten word. Three cases (design section 9.9.1):
+/// the rewritten word. There are three cases:
 ///
 /// - **Cons:** relocate the cell, return the re-tagged to-space word.
-/// - **Boxed:** the box is NOT moved (it stays RAII-owned, design section 4.4),
+/// - **Boxed:** the box is not moved,
 ///   but its interior `Term` slots must be walked. Rather than recurse (which a
 ///   deep `{{{...}}}` would stack-overflow), enqueue the box on
-///   `scan.pending_boxes` for the iterative driver to walk. SE-9: a box already
+///   `scan.pending_boxes` for the iterative driver to walk. A box already
 ///   in `visited` is skipped (its interior is already walked / enqueued). The
 ///   word is returned UNCHANGED (the box's address never moves).
 /// - **Other (immediate):** returned unchanged.
@@ -256,7 +247,7 @@ fn evacuate_word<F: Fn(usize) -> Option<usize>>(
                 // (deduped by the visited-set, which also terminates an old-cons
                 // cycle that carries no forwarding mark).
                 //
-                // GAP-9 tripwire (LEAK_POISON-gated, O(freed-ranges), cheap): a
+                // Leak-poison tripwire (O(freed-ranges)): a
                 // cons word reaching this branch must address a LIVE cell (a real
                 // old-gen survivor or an off-heap literal) -- NEVER a slab a prior
                 // minor GC already freed. If it addresses a recorded freed range,
@@ -271,7 +262,7 @@ fn evacuate_word<F: Fn(usize) -> Option<usize>>(
             }
         }
         ConsWord::Boxed(boxed_word) => {
-            // The box's address (the pointer bits) keys the SE-9 visited-set;
+            // The box's address keys the visited set;
             // first sight enqueues it for the iterative interior walk. O(distinct
             // boxed payloads), paid only for compound terms, never on the cons
             // hot path (sieve/ring elements are immediate ints: zero boxes).
@@ -297,7 +288,7 @@ fn evacuate_word<F: Fn(usize) -> Option<usize>>(
 /// `Term` slots, evacuating each interior cons and rewriting the slot in place
 /// inside the still-RAII box. A nested box found during the walk is enqueued
 /// (not recursed), so depth is bounded by the work-stack, not the call stack
-/// (design section 9.9.1 -- the explicit-stack contingency). The interior cons
+/// The interior cons
 /// cells land in `to_space` and are picked up by the main Cheney cursor's
 /// transitive scan.
 fn drain_pending<F: Fn(usize) -> Option<usize>>(to_space: &mut Region, scan: &mut Scan<F>) {
@@ -348,15 +339,14 @@ fn drain_pending<F: Fn(usize) -> Option<usize>>(to_space: &mut Region, scan: &mu
 /// collector rewrites each with the relocated to-space word. A root that is an
 /// immediate is left untouched; a boxed root is not moved but its interior is
 /// walked.
-pub fn cheney_collect<'a>(
+#[cfg(test)]
+fn cheney_collect<'a>(
     roots: impl IntoIterator<Item = &'a mut Term>,
     to_space: &mut Region,
 ) -> usize {
-    // The isolated-kernel / single-space contract: EVERY cons is from-space, so
-    // every reachable cell is relocated into `to_space`. The S2 / C1.5 tests and
-    // the under-the-flip MAJOR GC over a unioned from-space both want this shape
-    // (major's predicate degenerates to "all reachable cons move"). The
-    // generational minor GC uses [`cheney_collect_generational`].
+    // In this single-space entry every cons is from-space, so every reachable
+    // cell relocates into `to_space`. Generational collection uses the
+    // region-aware entry below.
     cheney_collect_with(roots, |_| true, to_space)
 }
 
@@ -369,8 +359,7 @@ pub(crate) struct CheneyWordTally {
 /// Generational Cheney scan: relocate only cons cells the `from` predicate marks
 /// as from-space into `to_space`; leave others (old-generation cells on a minor
 /// GC, off-heap `Box`-RAII literals) in place, scanning them once for interior
-/// young pointers. The live-VM minor-GC entry (design section 2.2 step 5 /
-/// SE-8): `from = young.owns_addr`, `to_space = old`.
+/// young pointers.
 /// Generational Cheney scan with the from-space given as a slice of regions
 /// (the live-VM entry; safe -- the from-space predicate is built from each
 /// region's safe `owns_addr`, so no unsafe region deref leaks into
@@ -413,10 +402,10 @@ pub(crate) fn cheney_collect_regions<'a>(
 }
 
 /// Generational Cheney scan with a from-space predicate, into an empty
-/// `to_space` (scan cursor starts at 0). The S2/C1.5 kernel-test and
-/// single-space entry; [`cheney_collect_with_start`] is the variant that seeds
+/// `to_space` (scan cursor starts at 0). [`cheney_collect_with_start`] seeds
 /// the cursor for a non-empty to-space (a minor GC promoting into old).
-pub fn cheney_collect_with<'a, F: Fn(usize) -> bool>(
+#[cfg(test)]
+fn cheney_collect_with<'a, F: Fn(usize) -> bool>(
     roots: impl IntoIterator<Item = &'a mut Term>,
     from: F,
     to_space: &mut Region,
@@ -429,7 +418,8 @@ pub fn cheney_collect_with<'a, F: Fn(usize) -> bool>(
 /// promotes survivors into a NON-EMPTY old region does not re-scan the
 /// already-promoted cells (which would re-evacuate their children and corrupt
 /// the graph; the region-aware collector uses the same starting-cursor rule).
-pub fn cheney_collect_with_start<'a, F: Fn(usize) -> bool>(
+#[cfg(test)]
+fn cheney_collect_with_start<'a, F: Fn(usize) -> bool>(
     roots: impl IntoIterator<Item = &'a mut Term>,
     from: F,
     to_space: &mut Region,
@@ -556,35 +546,22 @@ fn cheney_collect_with_origins<'a, F: Fn(usize) -> Option<usize>>(
     }
 }
 
-/// Fire the `ResourceDropHook` for the boxed heads of DEAD from-space cells,
-/// then let those payloads drop -- the C4 boxed-payload reclamation (C2
-/// component 4, design section 9.5). Under the flip cons `Drop` is a total
-/// no-op, so the spine-walk that used to drop a dead list's boxed heads is gone;
-/// the GC must do it, mirroring OTP's `sweep_off_heap` dead branch
-/// (`erl_gc.c:3057-3078`): a payload's reclamation is driven by ABSENCE from the
-/// reach-set (here: the cell was never forwarded).
+/// Drop boxed payloads owned by dead from-space cells, invoking the optional
+/// resource hook first. A cell is dead when the completed trace left it without
+/// a forwarding mark.
 ///
-/// MUST run STRICTLY AFTER [`cheney_collect_with`] returns and BEFORE
-/// `from_space.bulk_reclaim()` (SE-4): the `is_forwarded` test is only valid
+/// This must run after the Cheney trace and before
+/// `from_space.bulk_reclaim()`: the `is_forwarded` test is only valid
 /// once the full transitive closure is forwarded, else a cell reached late in
 /// the scan would be wrongly reclaimed.
 ///
-/// - A FORWARDED cell (live; relocated to to-space) has a `TAG_MOVED` head + a
-///   raw-address tail, both immediates -- skipped (its head/tail payloads moved
-///   to to-space, which now owns them).
-/// - An UN-FORWARDED cell (dead) holds its original head/tail words. Each is
-///   reconstituted as a `Term` and dropped: a boxed head fires the hook (a
-///   `Resource`'s `force_close` at `strong_count() == 1`, an `Arc` decrement)
-///   and drops the box; a cons head/tail (another dead cell) drops as a no-op
-///   under the flip, so the boxed payloads each dead cell DIRECTLY owns are
-///   freed exactly once. This is sound for the same reason the pre-flip
-///   `drop_word` spine-walk was: a cons cell's boxed head is uniquely owned by
-///   that cell (boxed `Clone` deep-copies; cons `Clone` shares the CELL, not the
-///   boxed payload).
-pub fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) -> usize {
-    // Boxed-head skip: a boxed word is the ONLY thing a dead cell owns that this
-    // walk must free (fire the drop hook, drop the payload); cons / immediate
-    // words drop as no-ops under the flip. If no cell in this region was ever
+/// Forwarded cells transferred ownership of their head and tail words to
+/// to-space and are skipped. An unforwarded cell retains its original words;
+/// boxed words are reconstructed and dropped once, while cons and immediate
+/// words require no destructor work.
+pub(crate) fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) -> usize {
+    // A boxed word is the only thing a dead cell owns that this walk must free;
+    // cons and immediate words need no destructor work. If no cell in this region was ever
     // bumped with a boxed head/tail (`saw_boxed`), no dead cell owns a boxed
     // payload, so the whole per-cell walk -- reconstitute head+tail, classify,
     // drop -- is pure overhead. Skip it. This is the pure-list (integer-element)
@@ -596,13 +573,8 @@ pub fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) ->
         return 0;
     }
     let mut reclaimed_boxed_words = 0usize;
-    // Walk the cells slab-by-slab (`Region::cells`), NOT by global index through
-    // `cell_at`: `cell_at(idx)` re-walks the slab list from the front on every
-    // call (O(slabs)), so `for idx in 0..len { cell_at(idx) }` is O(cells *
-    // slabs) = O(cells^2 / slab_capacity) -- a quadratic that dominates any
-    // workload building a large cons structure (a list-mode socket recv conses
-    // one cell per payload byte, so a 1 MB frame is ~250 slabs and reclaim was
-    // ~67% of the run). The slab-sequential iterator is O(cells).
+    // Walk cells slab-by-slab. Repeated indexed lookup starts at the first slab
+    // and would make a large region quadratic in its slab count.
     for cell in from_space.cells() {
         // SAFETY: `cell` is a live (initialized) from-space cell within the bump
         // extent; reading its forwarding state and words does not move out.
@@ -614,7 +586,7 @@ pub fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) ->
         // cell is unreachable (never forwarded), so we are the sole owner.
         // `from_word` takes ownership; dropping fires the hook for boxed heads
         // and is a no-op for cons / immediates (cons `Drop` is a total no-op
-        // under the flip). Each boxed payload is owned by exactly one cell, so
+        // in the arena representation). Each boxed payload word is owned here, so
         // no double-free.
         unsafe {
             let (hw, tw) = (cell.head_word(), cell.tail_word());
@@ -622,11 +594,8 @@ pub fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) ->
                 let t = from_word(w);
                 // Only a BOXED word can carry a `Repr::Resource`; a cons or
                 // immediate word (small int, nil, ...) never does. Gate the hook's
-                // virtual dispatch on the tag so a pure-list workload -- millions
-                // of dead cons cells whose head/tail are cons/immediate words --
-                // pays zero per-word hook cost (a `Repr::Resource` term IS boxed,
-                // so no resource close is ever missed). This matches the doc above:
-                // "a boxed head fires the hook; a cons head/tail drops as a no-op".
+                // virtual dispatch on the tag so pure-list workloads pay no
+                // per-word hook cost. Resource terms are always boxed.
                 if matches!(classify_word(w), ConsWord::Boxed(_)) {
                     if t.boxed_strong_count() == 1 {
                         reclaimed_boxed_words = reclaimed_boxed_words
@@ -643,14 +612,12 @@ pub fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) ->
     reclaimed_boxed_words
 }
 
-/// C9 missed-root finder: scan every cell in the OLD region for an interior
+/// Scan every cell in old space for an interior
 /// (cons head/tail, or boxed interior) that is a dangling cross-process /
 /// freed-region pointer relative to `self_id`. Returns `Some((owner, freed,
-/// addr))` for the first hit. Catches a survivor cell whose interior young
-/// pointer the trace failed to rewrite -- including a BOXED interior the
-/// cons-only `verify_region_has_no_young_pointers` misses -- even when the cell
-/// is unreachable from any current root field. Diagnostic-only.
-pub fn scan_region_for_foreign(old: &Region, self_id: u64) -> Option<(u64, bool, usize)> {
+/// addr))` for the first hit. This diagnostic can catch a survivor whose
+/// interior young pointer was not rewritten.
+pub(crate) fn scan_region_for_foreign(old: &Region, self_id: u64) -> Option<(u64, bool, usize)> {
     // `cells` (slab-sequential, O(cells)), not `cell_at` per index -- see
     // `reclaim_dead` for why the indexed form is quadratic on a large region.
     for cell in old.cells() {
@@ -668,17 +635,11 @@ pub fn scan_region_for_foreign(old: &Region, self_id: u64) -> Option<(u64, bool,
     None
 }
 
-/// C8 diagnostic (gated on `DREAMVM_GC_VERIFY`): after a collection completes but
-/// BEFORE the from-space young region is bulk-reclaimed, walk every root's
-/// transitive closure (cons spine + boxed interiors) and assert that NO reachable
-/// word points into `young_from` (the about-to-be-freed young region) and that no
-/// reachable cons/boxed word carries a reserved primary tag. A violation is a
-/// dangling pointer the trace failed to rewrite -- the exact `inets_probe`
-/// silent-corruption class (a later read of the reused slab is the `0b100`
-/// reserved-tag panic). Printing the path AT THE GC pinpoints the source instead
-/// of the symptom. No-op unless the env var is set; never compiled out (cheap
-/// guard), so it ships as a latent diagnostic.
-pub fn verify_no_dangling_young<'a>(
+/// With `DREAMVM_GC_VERIFY` enabled, walk every root after tracing and before
+/// reclamation. No reachable word may point into `young_from` or carry a
+/// reserved primary tag. A violation identifies missed pointer rewriting at the
+/// collection that caused it rather than at a later dereference.
+pub(crate) fn verify_no_dangling_young<'a>(
     roots: impl IntoIterator<Item = &'a Term>,
     young_from: &Region,
 ) {
@@ -695,7 +656,7 @@ pub fn verify_no_dangling_young<'a>(
                 assert!(
                     !young_from.owns_addr(addr),
                     "DANGLING young cons pointer survived the collection: {w:#x} \
-                     addresses freed young from-space (the inets_probe UAF source)"
+                     addresses freed young from-space"
                 );
                 if !seen.insert(addr) {
                     continue;
@@ -734,34 +695,20 @@ pub fn verify_no_dangling_young<'a>(
     }
 }
 
-/// C8/C11 diagnostic (DREAMVM_GC_VERIFY-gated): after a minor scan, every cell in
-/// `to_space` (old) must have had its interior young pointers rewritten. Scan the
-/// whole region; if any cell's head/tail still addresses `young_from`, the cell
-/// was reachable at runtime from a root the rootset MISSED (the trace never
-/// visited it). This is the missing-root finder the root-walk verifier cannot be.
-///
-/// **C11 -- the boxed-interior axis.** The original cons-only scan checked each
-/// old cell's head/tail *cons* word but stopped at a *boxed* word: a tuple / map
-/// / fun payload held by an old cell whose INTERIOR cons points into the freed
-/// young slab was INVISIBLE to it (and so its stale pre-relocation alias was never
-/// flagged). The C10 `inets_probe` residual is exactly this shape: a
-/// `lists:filtermap` result whose customised-header tails live in a boxed payload
-/// the cons-only verifier never descended into. C11 extends the verifier to walk
-/// every old cell's boxed-payload interiors recursively (via the C1.5
-/// [`visit_boxed_interior_slots`] primitive), so a boxed-interior young pointer
-/// fires the same assertion. A scan-local visited-set keeps shared / cyclic boxes
-/// O(distinct payloads) and terminating.
-pub fn verify_region_has_no_young_pointers(to_space: &Region, young_from: &Region) {
+/// With `DREAMVM_GC_VERIFY` enabled, scan all old-space cells and their boxed
+/// interiors after a minor collection. None may retain a pointer into young
+/// from-space. This complements the root walk by finding stale interiors in a
+/// cell omitted from the root set. A visited set keeps shared and cyclic boxes
+/// bounded by the number of distinct payloads.
+pub(crate) fn verify_region_has_no_young_pointers(to_space: &Region, young_from: &Region) {
     if std::env::var_os("DREAMVM_GC_VERIFY").is_none() {
         return;
     }
     verify_region_has_no_young_pointers_inner(to_space, young_from);
 }
 
-/// The env-gate-free core of [`verify_region_has_no_young_pointers`]. Split out so
-/// the C11 boxed-interior verifier can be unit-tested directly (the public wrapper
-/// is `DREAMVM_GC_VERIFY`-gated; a unit test must not depend on a global env var,
-/// which would race parallel tests sharing the live `gc_minor_arena` verify path).
+/// Environment-independent core used by focused tests. Tests call this directly
+/// rather than mutating a process-wide environment variable in parallel.
 fn verify_region_has_no_young_pointers_inner(to_space: &Region, young_from: &Region) {
     // Boxed payloads reached this scan (keyed on the box's pointer bits), so a
     // shared / cyclic box is descended exactly once.
@@ -783,13 +730,12 @@ fn verify_region_has_no_young_pointers_inner(to_space: &Region, young_from: &Reg
     }
 }
 
-/// C11 helper: assert `word` (and, if it is a boxed payload, the transitive
+/// Assert `word` (and, if it is a boxed payload, the transitive
 /// closure of its INTERIOR cons / boxed slots) holds no pointer into the freed
 /// `young_from` region. A cons word is checked directly; a boxed word is
 /// descended into via [`visit_boxed_interior_slots`] (deduped through
 /// `seen_boxes` for shared / cyclic payloads). `whence` names the holder for the
-/// panic message so the verifier pinpoints the exact stale-alias holder (the C10
-/// boxed-interior candidate).
+/// panic message.
 fn check_word_no_young(
     word: u64,
     young_from: &Region,
@@ -809,14 +755,13 @@ fn check_word_no_young(
             // pointed-to cell is safe to read and reads POISON -- which catches a
             // dangling pointer into ANY freed generation, not just the latest
             // `young_from`. We descend into live (relocated) cells to find a stale
-            // interior tail (the C10 spine-through-old-survivors shape).
+            // interior tail.
             0b001 => {
                 let addr = (w & !0b111) as usize;
                 assert!(
                     !young_from.owns_addr(addr),
                     "{holder}: cons word {w:#x} still points into the freed young region \
-                     -- a stale PRE-RELOCATION alias the trace never rewrote (the C10 \
-                     inets_probe UAF). Reached via the C11 boxed-interior verifier."
+                     -- a stale pre-relocation alias the trace never rewrote"
                 );
                 if !seen_cons.insert(addr) {
                     continue;
@@ -834,15 +779,14 @@ fn check_word_no_young(
                         cw != POISON,
                         "{holder}: cons cell {addr:#x} reads POISON ({cw:#x}) -- it lives in \
                          a freed/leaked region; the slot pointing here is a stale \
-                         PRE-RELOCATION alias the trace never rewrote (the C10 inets_probe \
-                         UAF). Found by the C11 boxed-interior verifier."
+                         pre-relocation alias the trace never rewrote"
                     );
                     work.push((cw, format!("{holder} -> cons interior")));
                 }
             }
             // Boxed: descend into the payload's interior slots. The box's address
             // never moves, so it is not itself a young pointer; its INTERIOR may
-            // be (the C10 candidate-(a) hole).
+            // be.
             0b000 => {
                 let box_addr = (w & !0b111) as usize;
                 if box_addr == 0 || !seen_boxes.insert(box_addr) {

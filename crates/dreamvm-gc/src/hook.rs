@@ -5,15 +5,9 @@
 //! `dreamvm-resources` can run any `Drop` logic associated with the
 //! dying term before the `Term` itself is dropped.
 //!
-//! ## Coupling to `dreamvm-resources`
-//!
-//! The trait is defined here (layer 6, `dreamvm-gc`) rather than in
-//! `dreamvm-resources` (layer 5) because the GC is the consumer: it
-//! calls the hook, not the other way around. The runtime installs
-//! [`ForceCloseResourceDropHook`] at the GC call sites in `dreamvm-sched`
-//! (per-slot trigger) and `dreamvm-process` (hibernate), so a dropped
-//! `Repr::Resource` term runs its destructor when its last reference is
-//! collected.
+//! The GC owns the callback because it decides when a term is dead. Runtime
+//! layers install [`ForceCloseResourceDropHook`] at ordinary and hibernating
+//! collection sites.
 //!
 //! The hook slot is still optional: [`ProcessHeap`][crate::ProcessHeap]
 //! accepts `None` for paths that cannot hold resource terms (and for the
@@ -27,19 +21,13 @@ use dreamvm_term::{ReprView, Term};
 
 /// Callback invoked by the GC for each term found dead during collection.
 ///
-/// Implementors (in `dreamvm-resources`) inspect the term and, if it
-/// carries a `ResourceRef`, release the underlying Rust value
-/// deterministically before the `Term` is dropped.
+/// Implementors inspect the term and release any associated Rust resource
+/// before the `Term` is dropped.
 ///
 /// ## Contract
 ///
-/// - Called at most once per dead term, in an unspecified order relative
-///   to other dead terms in the same GC pass. The arena collector
-///   (`reclaim_dead`) invokes the hook only for dead BOXED terms -- a
-///   `Repr::Resource` is always boxed, so no resource is missed, but an impl
-///   must not rely on being called for cons / immediate dead terms (they can
-///   carry no resource). This keeps the per-word hook cost off a pure-list
-///   workload.
+/// - Called at most once per dead boxed term, in an unspecified order. Resource
+///   terms are boxed, so limiting callbacks to boxed terms cannot miss one.
 /// - Called before the `Term`'s `Drop` impl runs (i.e. before the
 ///   `Vec` or `Box` inside the term is freed).
 /// - The hook must not allocate into the `ProcessHeap` that is currently
@@ -59,125 +47,40 @@ pub trait ResourceDropHook: Send + 'static {
 // ForceCloseResourceDropHook
 // ---------------------------------------------------------------------------
 
-/// A `ResourceDropHook` that runs a `Repr::Resource` term's destructor when the
-/// GC collects the *last* term reference to it -- matching OTP's NIF-resource
-/// destructor semantics.
+/// Closes a resource when collection removes its final term and resource
+/// reference.
 ///
-/// This is the production hook installed at the GC call sites:
-/// - `dreamvm-sched`: `gc_minor` in the per-slot GC trigger.
-/// - `dreamvm-process::SignalDispatch::hibernate`.
+/// A resource has two reference-counted layers: terms may share one boxed term,
+/// and distinct boxed terms may share one [`ResourceRef`](dreamvm_term::ResourceRef).
+/// The hook closes only when both layers have a strong count of one. Collecting
+/// an old term copy therefore cannot close a resource still held by another
+/// process or a runtime resource table. Non-resource terms are ignored.
 ///
-/// ## Contract
+/// This matches the lifecycle of an OTP NIF resource: its destructor runs when
+/// the final reference is released. Explicit close remains separate and may
+/// release an operating-system handle before the final term is collected.
 ///
-/// For each dead term:
-/// - If the term is `Repr::Resource(ref)` **and this dropped term is the final
-///   `Arc` holder** (`strong_count() == 1`): call `ref.close()`, which calls
-///   `ErasedResource::force_close()` on the underlying `ResourceInner<T>`,
-///   running `T::drop` immediately (idempotent if already closed). After the
-///   hook returns, the GC drops the `Term`, dropping this last `Arc` and freeing
-///   the allocation.
-/// - If the term is `Repr::Resource(ref)` but **another holder still exists**
-///   (`strong_count() > 1`): do *not* close. Another process's term copy, the
-///   inet/ssl resource table's clone, or a driver task's clone is still live.
-///   The hook returns without running the destructor; the GC drops this `Term`,
-///   decrementing the count. The real close happens when the genuinely-last
-///   holder is collected (or via the explicit-close path on `gen_tcp:close/1`).
-/// - For all other term variants: no-op; the term's own `Drop` impl runs
-///   when the GC drops the `Term` value normally.
-///
-/// ## Why the last-reference gate is required
-///
-/// A `Repr::Resource` term is a ref-counted handle. Message-passing copies
-/// terms and `gen_tcp:controlling_process/2` hands a socket between processes;
-/// both clone the `Arc` (bump `strong_count`). The Bandit / Thousand-Island
-/// acceptor accepts a socket then *hands it* to a connection process. If the
-/// acceptor's now-stale term copy is GC'd and the hook closed unconditionally,
-/// it would run the destructor -- and, for a socket, mark the shared
-/// `ResourceInner` closed -- out from under the connection process that still
-/// holds a live copy. That is silent connection breakage. Gating on
-/// `strong_count() == 1` ensures only the genuinely-final holder triggers the
-/// destructor, exactly like OTP's `enif_release_resource` refcount.
-///
-/// ## Interaction with the inet/ssl resource tables
-///
-/// The inet/ssl socket tables (`SOCKET_TABLE` / `LISTENER_TABLE`) hold their own
-/// `Resource<T>` clone for each registered socket, so a registered socket's
-/// `strong_count` is `>= 2` until the table entry is removed. That clone is the
-/// real refcount floor that keeps the resource alive across GC of any single
-/// term copy -- the GC hook will (correctly) never close a still-registered
-/// socket. (Note: a trapping blocking-I/O BIF driver task -- `accept`/`recv`/
-/// `send` -- captures the *inner-half* `Arc` via `clone_inner()`, which is a
-/// separate refcount from the `ResourceInner` `Arc` that `strong_count()`
-/// measures; the driver task does NOT bump `strong_count`. The table's
-/// `Resource<T>` clone is what holds the count at `>= 2`.) The fd is released by
-/// the deterministic explicit-close path: `gen_tcp:close/1` and owner-EOL (the
-/// scheduler's `close_owned_sockets_for_owner` sweep on process exit) close the
-/// OS fd via the inner half handles *and* remove the table entry. Once the table
-/// entry is gone and the last user term is collected, this hook's
-/// `strong_count() == 1` gate fires and runs the `ResourceInner` destructor for
-/// the leftover allocation. So the close still happens on the right event, and
-/// an in-use socket is never closed prematurely.
-///
-/// ## `ResourceRef::is_closed()` is not "fd closed" for sockets
-///
-/// The explicit-close path (`gen_tcp:close/1` / the owner-EOL sweep) closes the
-/// socket by taking the *inner halves* out (`socket_close`) and removing the
-/// table entry; it does **not** call `force_close` on the `ResourceInner`. So
-/// after an explicit close the `ResourceInner` still holds `Some(SocketState)`
-/// (with emptied halves) and `ResourceRef::is_closed()` returns `false` until
-/// this hook later force-closes the leftover allocation on the last term drop.
-/// `is_closed()` therefore means "the `ResourceInner` was force-closed", not
-/// "the OS fd is closed". Do not treat `is_closed()` as a socket-usability
-/// signal.
-///
-/// ## OTP analogy
-///
-/// OTP's `enif_release_resource` / `enif_make_resource` lifecycle: the resource
-/// type's destructor runs only when the *last* reference to a NIF resource is
-/// released (`enif_release_resource` decrements the refcount; the dtor fires at
-/// zero). DREAM's hook achieves the same semantics for `Repr::Resource` terms by
-/// gating `force_close` on `strong_count() == 1`.
-/// OTP source: `erts/emulator/beam/erl_nif.c:2955-2972` --
-/// `nif_resource_dtor_prologue` (line 2959) / `run_resource_dtor` (line 2972).
-///
-/// ## Thread safety
-///
-/// `ForceCloseResourceDropHook` is `Send + 'static`. It has no state;
-/// `force_close` is thread-safe because `ResourceInner<T>` uses a `Mutex`.
+/// OTP source: `erts/emulator/beam/erl_nif.c`,
+/// `nif_resource_dtor_prologue` and `run_resource_dtor`.
 pub struct ForceCloseResourceDropHook;
 
 impl ResourceDropHook for ForceCloseResourceDropHook {
     /// Run a resource term's destructor only if the GC is collecting its last
     /// reference.
     ///
-    /// If `term` is `Repr::Resource(ref)` and `ref.strong_count() == 1` (this
-    /// dropped term is the final `Arc` holder), calls `ref.close()` to run the
-    /// destructor immediately (drops the wrapped `T`, idempotent). If another
-    /// holder still exists (`strong_count() > 1`), the hook is a no-op: closing
-    /// now would tear the resource out from under the other holder. All non-
-    /// resource term variants are silently ignored; their `Drop` impls run
-    /// normally when the GC drops the `Term` value.
+    /// Shared resource or boxed-term references keep the resource open.
     fn on_term_dropped(&self, term: &Term) {
         if let ReprView::Resource(resource_ref) = term.view() {
-            // Last-reference gate: only the final holder runs the destructor. TWO
-            // refcount layers must both be at their floor (C4 `Arc<Boxed>` flip,
-            // SE-12):
+            // Both reference-counted layers must be at their floor:
             //
-            // - The OUTER `Arc<Boxed>` count (`term.boxed_strong_count()`): under
-            //   the flip a `Term::clone` SHARES the box (an `Arc` bump), so N
-            //   `Term`s can name ONE `Boxed::Resource` cell holding ONE
-            //   `ResourceRef`. If a shared dead cell is reclaimed while a sibling
+            // - The outer `Arc<Boxed>` count: a `Term::clone` shares the box, so
+            //   several terms can name one `Boxed::Resource` cell. If a shared
+            //   dead cell is reclaimed while a sibling
             //   cell still names the box, closing now would tear the resource out
             //   from under the sibling. `boxed_strong_count() == 1` means this is
-            //   the last `Term` reference to the box -- the box frees right after
-            //   the GC drops this `Term`. (Flip OFF this is always `1`; the gate
-            //   reduces to the inner count, preserving the pre-flip behaviour.)
-            // - The INNER `ResourceRef` count (`resource_ref.strong_count()`):
-            //   another process's term copy (a `deep_copy`, which clones the inner
-            //   `Arc`) or the inet/ssl resource-table `Resource<T>` clone keeps the
-            //   inner count > 1; the genuine last drop closes it. (A trapping
-            //   driver task holds only the inner-half `Arc`, a separate refcount,
-            //   so it does not figure into this count.)
+            //   the last `Term` reference to the box.
+            // - The inner `ResourceRef` count: another process's term copy or a
+            //   runtime resource-table clone keeps the resource alive.
             if term.boxed_strong_count() == 1 && resource_ref.strong_count() == 1 {
                 resource_ref.close();
             }

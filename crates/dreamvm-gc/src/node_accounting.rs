@@ -31,9 +31,9 @@ impl GcAccounting {
     /// Relaxed ordering is sufficient: these are monotone statistical counters
     /// with no happens-before relationship to heap contents.
     pub fn record(&self, stats: &GcStats) {
-        self.collections.fetch_add(1, Ordering::Relaxed);
-        self.words_reclaimed
-            .fetch_add(stats.total_dropped() as u64, Ordering::Relaxed);
+        saturating_add(&self.collections, 1);
+        let reclaimed = u64::try_from(stats.total_dropped()).unwrap_or(u64::MAX);
+        saturating_add(&self.words_reclaimed, reclaimed);
     }
 
     /// Snapshot `(number_of_collections, reclaimed_words)` for this VM.
@@ -45,10 +45,17 @@ impl GcAccounting {
     }
 }
 
+fn saturating_add(counter: &AtomicU64, amount: u64) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_add(amount))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::GcAccounting;
     use crate::GcStats;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     fn stats_with_dropped(young: usize, old: usize) -> GcStats {
@@ -77,5 +84,16 @@ mod tests {
 
         let recreated = GcAccounting::new();
         assert_eq!(recreated.totals(), (0, 0));
+    }
+
+    #[test]
+    fn reclaimed_word_total_saturates_instead_of_wrapping() {
+        let accounting = GcAccounting::new();
+        accounting
+            .words_reclaimed
+            .store(u64::MAX, Ordering::Relaxed);
+        accounting.record(&stats_with_dropped(1, 0));
+
+        assert_eq!(accounting.totals(), (1, u64::MAX));
     }
 }

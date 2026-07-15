@@ -26,13 +26,14 @@ use std::time::Duration;
 /// `resize_words` is the words moved by a heap resize/grow (OTP's
 /// `adjust_size`; zero when the heap was not resized).
 ///
-/// The floor of 1 matches OTP's `if (reds < 1) return 1`; OTP's `int`
-/// ceiling (`INT_MAX`) is not reproduced because DREAM's reduction
-/// budget is `usize`-wide and a single collection cannot move more than
-/// `usize::MAX` words.
+/// The result is floored at one and capped at `i32::MAX`, matching OTP's
+/// signed-int return type. Intermediate arithmetic saturates so diagnostic or
+/// synthetic inputs cannot overflow before the cap is applied.
 #[must_use]
 pub fn gc_cost(live_words: usize, resize_words: usize) -> usize {
-    (live_words / 10 + resize_words / 100).max(1)
+    (live_words / 10)
+        .saturating_add(resize_words / 100)
+        .clamp(1, i32::MAX as usize)
 }
 
 // ---------------------------------------------------------------------------
@@ -84,12 +85,16 @@ pub struct GcStats {
 impl GcStats {
     /// Total machine words that survived the collection.
     pub fn total_kept(&self) -> usize {
-        self.young_kept + self.old_kept + self.unattributed_kept
+        self.young_kept
+            .saturating_add(self.old_kept)
+            .saturating_add(self.unattributed_kept)
     }
 
     /// Total machine words that were freed.
     pub fn total_dropped(&self) -> usize {
-        self.young_dropped + self.old_dropped + self.unattributed_dropped
+        self.young_dropped
+            .saturating_add(self.old_dropped)
+            .saturating_add(self.unattributed_dropped)
     }
 
     /// Reduction cost to charge the process for this collection.
@@ -137,5 +142,36 @@ impl GcStats {
     pub fn hibernate_reduction_cost(&self) -> usize {
         let live = self.total_kept();
         gc_cost(live, live)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GcStats, gc_cost};
+    use std::time::Duration;
+
+    #[test]
+    fn gc_cost_applies_the_otp_floor_and_ceiling_without_overflow() {
+        assert_eq!(gc_cost(0, 0), 1);
+        assert_eq!(gc_cost(100, 100), 11);
+        assert_eq!(gc_cost(usize::MAX, usize::MAX), i32::MAX as usize);
+    }
+
+    #[test]
+    fn aggregate_totals_saturate_for_synthetic_diagnostics() {
+        let stats = GcStats {
+            young_kept: usize::MAX,
+            young_dropped: usize::MAX,
+            old_kept: 1,
+            old_dropped: 1,
+            unattributed_kept: 1,
+            unattributed_dropped: 1,
+            elapsed: Duration::ZERO,
+        };
+
+        assert_eq!(stats.total_kept(), usize::MAX);
+        assert_eq!(stats.total_dropped(), usize::MAX);
+        assert_eq!(stats.reduction_cost(), i32::MAX as usize);
+        assert_eq!(stats.hibernate_reduction_cost(), i32::MAX as usize);
     }
 }

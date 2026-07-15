@@ -263,6 +263,23 @@ Current quality-of-life candidates:
   starting with a differential latency/interleaving case that distinguishes a
   continuation from post-return charging. Keep each continuation's owned state
   explicit and charge only the work completed in that slice.
+- **GC collector-contract gaps.** Close three correctness boundaries before
+  treating every feature configuration and size report as interchangeable:
+
+  - The safe snapshot fallback retains candidates by structural `=:=` equality.
+    Separate equal allocations therefore survive together when only one is
+    rooted, delaying resource cleanup and inflating heap/accounting state. Give
+    the fallback allocation identity or narrow it to an explicitly non-runtime
+    test model.
+  - Arena limits use OTP's BEAM-word values, while young/old fullness and
+    allocation pressure compare them with cons-cell counts. Boxes live outside
+    those region limits. Move triggers, growth policy, and process-info sizes to
+    one physical-word unit and cover mixed cons/boxed graphs against OTP.
+  - The thread-local arena installation seam is callable from safe Rust even
+    though dropping its `ProcessHeap` before context-out leaves a dangling
+    pointer used by later `Term::cons`. Replace the raw
+    install/clear protocol with a lifetime guard or make the full cross-crate
+    unsafe contract explicit without weakening the workspace unsafe policy.
 - **GC boxed-word accounting residual.** `GcStats`, reduction charging, and
   `statistics(garbage_collection)` now use machine words in both collectors;
   arena cons cells count as two words and major forwarding marks retain exact
