@@ -1,13 +1,12 @@
 # Native counter
 
-This example runs a typed Rust service inside an embedded DREAM VM. It shows
-the smallest complete native process journey:
+This example runs a typed Rust service inside an embedded DREAM VM. It covers:
 
-- define a request and its reply type;
-- implement a typed gen server;
-- start DREAM inside the Rust application;
-- spawn the service and receive a VM-scoped process handle;
-- make typed calls through that handle.
+- defining a request and its reply type;
+- implementing a typed gen server;
+- starting DREAM inside the Rust application;
+- spawning the service and receiving a VM-scoped process handle;
+- making typed calls through that handle.
 
 It does not require an Erlang or Elixir installation. From the DREAM repository
 root, run:

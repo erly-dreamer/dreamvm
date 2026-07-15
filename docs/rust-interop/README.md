@@ -1,104 +1,138 @@
 # Rust and BEAM interoperability
 
-DREAM lets Rust and BEAM code share pids, mailboxes, links, monitors, and
-supervision in one executable. Rust application code uses the `dreamvm-native`
-SDK. Erlang, Elixir, and Gleam code sees ordinary BEAM terms and protocols.
+DREAM lets Rust, Erlang, Elixir, and Gleam code use the same pids, mailboxes,
+links, monitors, registered names, and supervision protocols. Rust application
+code normally depends on the `dreamvm-native` SDK.
 
-## Start with a working example
+## Try a Rust service
 
-From a DREAM source checkout, run the smallest typed Rust service:
+From a DREAM source checkout, run the native counter:
 
 ```console
 cargo run --manifest-path examples/native-counter/Cargo.toml
 ```
 
-The example selects the `native-processes` feature, so it boots a live process
-runtime without linking the BEAM bytecode engine. Once `dreamvm` is
-[installed](../install.md), `dreamvm new --native PATH` creates a standalone
-project with the same capability and a live-VM test.
+This example needs only Rust. It starts a VM, spawns a typed service, makes two
+calls, and shuts the VM down cleanly. Its manifest selects the Rust-only
+`native-processes` feature, so it does not link the BEAM bytecode engine.
 
-Choose the example closest to the application you are building:
+The same behavior is covered by an automated test:
 
-- [Native counter](../../examples/native-counter/) is the smallest typed Rust
-  service hosted by a native-only DREAM runtime.
-- [Tokio host](../../examples/tokio-host/) lends an existing runtime to DREAM,
-  awaits a typed call, and performs graceful shutdown off the async workers.
-- [Native supervision](../../examples/native-supervision/) restarts a failed
-  async Rust worker behind one registered name.
-- [Process homes](../../examples/process-homes/) uses the Rust-only
-  `native-processes` feature and demonstrates async tasks, bounded OS threads,
-  and scheduler fibers.
-- [Embedded rules](../../examples/embedded-rules/) compiles and packages an
-  Erlang application during the Rust build, then uses a generated typed import
-  to call a module which calls a typed Rust service in the same VM.
-- [Embedded Elixir](../../examples/embedded-elixir/) boots Elixir from a Rust
-  application, reloads a module, and calls a typed Rust service with both
-  DREAM-owned and host-lent Tokio runtimes.
-- [Native extension](../../examples/native-extension/) defines BEAM-callable
-  Rust functions, keeps shared state in a resource, and reads live OTP
-  application configuration.
-- [Interop testing](../../examples/interop-testing/) tests an Erlang caller and
-  a typed Rust service in one live VM.
-- [Erlang interop](../../examples/erlang-interop/) assembles a rebar3
-  application and typed Rust service behind an ordinary `gen_server` protocol.
-- [Supervised counter](../../examples/supervised-counter/) assembles an Elixir
-  application whose OTP supervisor owns a Rust service.
-- [Gleam interop](../../examples/gleam-interop/) assembles a Gleam module and a
-  typed Rust service that share an ordinary `gen_server` protocol.
+```console
+cargo test --manifest-path examples/native-counter/Cargo.toml
+```
 
-The examples use public APIs and are exercised by the repository checks.
-DREAM's crates are not published to crates.io yet. Standalone Rust examples
-use paths into this source tree; assembled examples use the exact SDK version
-carried in the distribution executable's source bundle.
+After [installing `dreamvm`](../install.md), you can generate a standalone
+project with the same setup:
 
-## Choose the SDK feature set
+```console
+dreamvm new --native sample-service
+cd sample-service
+cargo test
+```
 
-`dreamvm-native` has two additive feature levels:
+DREAM's crates are not published to crates.io yet. The generated project keeps
+the matching SDK sources under `.dreamvm/source`.
 
-| Feature selection | Includes | Choose it when |
+## Choose what the binary can run
+
+`dreamvm-native` has two additive feature sets:
+
+| Dependency | What it includes | Choose it when |
 | --- | --- | --- |
-| Default features (`beam`) | Native processes plus BEAM loading, execution, BIF authoring, imports, and runtime bundles | The application runs Erlang, Elixir, or Gleam code |
-| `default-features = false, features = ["native-processes"]` | Native pids, mailboxes, links, monitors, supervision, and all three Rust process homes | The application only needs DREAM's Rust process model |
+| Default features (`beam`) | Native processes, BEAM execution, code loading, BIF authoring, typed imports, distribution, and runtime bundles | The application runs Erlang, Elixir, Gleam, or other `.beam` modules |
+| `default-features = false, features = ["native-processes"]` | Native pids, mailboxes, links, monitors, supervision, embedding, and all Rust process homes | The application uses DREAM's process model only from Rust |
 
-The `beam` feature includes `native-processes`. Normal Cargo feature unification
-therefore remains additive if another dependency requests the full VM.
+The default `beam` feature includes `native-processes`, so Cargo feature
+unification can add BEAM support without removing the Rust process APIs.
 
-## Follow a task guide
+The feature set controls what is compiled into the binary. It does not decide
+what a particular VM loads. A Rust-only build has no BEAM engine. In a
+BEAM-capable build, `DreamConfig::new()` still starts with an empty BEAM code
+path. The application adds a runtime bundle or filesystem library directories
+and chooses which applications to start. See
+[Embedding DREAM](14-embedding.md) for host-owned VMs and
+[Building a mixed application](07-assembly.md) for redistributed executables.
 
-- [Coming from Rust](11-coming-from-rust.md) introduces the SDK, typed
-  protocols, process homes, and the Rust-only build.
-- [Coming from Erlang or Elixir](12-coming-from-erlang.md) shows how a native
-  service fits into BEAM protocols, tests, and supervision trees.
-- [Embedding DREAM](14-embedding.md) covers VM ownership, runtime contents,
-  Tokio integration, multiple local VMs, and shutdown. The checked
-  [embedded Elixir](../../examples/embedded-elixir/) and
-  [Tokio-host](../../examples/tokio-host/) examples provide the BEAM-capable
-  and Rust-only async application paths.
-- [Building a mixed application](07-assembly.md) covers `dreamvm build`, native
-  crates, Mix/rebar3/Gleam projects, runtime profiles, and application startup.
-- [Terms and codecs](02-terms-and-codec.md), [messaging](04-messaging.md), and
-  [failures and cancellation](05-lifecycle.md) describe the main protocol
-  contracts.
-- [Rust process recipes](cookbook.md) collects mailbox stashing, queued-message
-  drains, detached replies, and supervision patterns.
-- [Calling BEAM from Rust](06-imports.md) covers typed imports.
-- [Testing](../../examples/interop-testing/) uses `dreamvm-test` for a live
-  Rust-and-Erlang protocol test, then shows the committed fixture and OTP oracle
-  path for compatibility work.
+## Learn the four main concepts
 
-Before choosing a hot boundary, read
-[Performance at the Rust and BEAM boundary](15-performance.md) and measure the
-application's real message shapes. Current user-visible constraints are kept
-in [Known limitations](../known-limitations.md).
+- `Dream` owns one running VM and its shutdown. Several `Dream` instances can
+  run in one OS process with separate VM state.
+- `Node` is the cloneable host-side handle for spawning processes, making
+  calls, and sending messages. BEAM-capable builds also use it to evaluate
+  loaded modules.
+- A native process has an ordinary pid and mailbox. Its *process home* chooses
+  where its Rust body executes: Tokio, a bounded OS thread, or a scheduler
+  fiber. The home does not change its BEAM-visible identity.
+- `ProcessHandle` keeps host-side routing attached to the VM that created the
+  process. Use `handle.pid()` when a protocol needs the canonical pid value.
 
-## Reference material
+The [process homes guide](01-tiers.md) explains the execution tradeoffs.
+[Coming from Rust](11-coming-from-rust.md) walks through the SDK from startup
+to testing.
 
-- [Process homes](01-tiers.md)
-- [Native call context and suspension](03-env-and-suspend.md)
-- [Observability](08-observability.md)
-- [Interop lints](13-lints.md)
-- [SDK surface inventory](16-surface-inventory.md)
+## Pick the first API
 
-The generated surface inventory is useful when checking whether a type or
-macro is part of the public SDK. The crate rustdoc remains the authority for an
-individual item's current signature and error behavior.
+| Start with | When it fits |
+| --- | --- |
+| `TypedGenServer` | A stateful service with typed calls, casts, or info messages |
+| `ProcessSpec::async_task` | A receive loop that uses async Rust libraries or I/O |
+| `ProcessSpec::thread` | Blocking, thread-affine, or FFI work |
+| `ProcessSpec::fiber` | A short sequential receive loop that should park on the VM scheduler |
+| `#[bif]` | A short operation that belongs inside one BEAM function call |
+
+`TypedGenServer` is usually the easiest starting point for a service. The three
+`ProcessSpec` constructors create the same kind of process in different
+execution homes. A BIF is different: it runs as part of its BEAM caller and
+does not receive a new pid or mailbox.
+
+## Choose an example
+
+For Rust-only applications:
+
+- [Native counter](../../examples/native-counter/) is the smallest typed
+  service.
+- [Tokio host](../../examples/tokio-host/) lends an application's existing
+  Tokio runtime to DREAM.
+- [Native supervision](../../examples/native-supervision/) restarts a failed
+  Rust worker behind a registered name.
+- [Process homes](../../examples/process-homes/) compares async, thread, and
+  fiber receive loops.
+
+For mixed Rust and BEAM applications:
+
+- [Embedded rules](../../examples/embedded-rules/) compiles and packages an
+  Erlang application from a Rust build.
+- [Embedded Elixir](../../examples/embedded-elixir/) boots and reloads Elixir
+  from a Rust application.
+- [Supervised counter](../../examples/supervised-counter/) lets an Elixir
+  supervisor own a Rust service.
+- [Erlang interop](../../examples/erlang-interop/) and
+  [Gleam interop](../../examples/gleam-interop/) assemble complete
+  language-specific applications.
+
+For extensions and tests:
+
+- [Native extension](../../examples/native-extension/) defines BEAM-callable
+  Rust functions and resource-backed state.
+- [Interop testing](../../examples/interop-testing/) exercises an Erlang caller
+  and Rust service in one live VM, then shows the fixture-and-oracle path for
+  compatibility tests.
+
+Every example above uses the public SDK and has automated coverage.
+
+## Continue by task
+
+- [Coming from Rust](11-coming-from-rust.md)
+- [Coming from Erlang or Elixir](12-coming-from-erlang.md)
+- [Terms and codecs](02-terms-and-codec.md)
+- [Messaging](04-messaging.md)
+- [Failures and cancellation](05-lifecycle.md)
+- [Calling BEAM from Rust](06-imports.md)
+- [Rust process recipes](cookbook.md)
+- [Performance at the boundary](15-performance.md)
+- [Known limitations](../known-limitations.md)
+
+The [SDK surface inventory](16-surface-inventory.md) lists the public facade.
+Crate rustdoc is the authority for an item's current signature, errors, and
+cancellation behavior.

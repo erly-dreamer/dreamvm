@@ -1,50 +1,33 @@
 # Coming from Rust
 
-DREAM is useful when a Rust application needs the BEAM process model or needs
-to run Erlang, Elixir, or Gleam code in the same executable. It is not a
-replacement for Tokio's I/O ecosystem: DREAM uses Tokio for async Rust process
-homes and adds pids, mailboxes, links, monitors, naming, and supervision.
+DREAM adds BEAM-compatible processes to a Rust application: pids, mailboxes,
+links, monitors, registered names, exit reasons, and supervision. It also lets
+those processes run Erlang, Elixir, or Gleam modules in the same VM.
 
-## Decide whether DREAM fits
-
-Stay with ordinary Rust tasks and channels when they already express the
-application's ownership and failure policy. Adding a VM is unlikely to help a
-service that neither runs BEAM code nor needs BEAM-compatible process
-semantics.
-
-DREAM becomes useful when the application needs one or more of these:
-
-- Rust and BEAM code exchange the same terms and address the same processes.
-- An Erlang or Elixir supervisor should own a Rust service.
-- Links and monitors should propagate process failure across the language
-  boundary.
-- Rust should call BEAM modules without introducing a separate network
-  service.
-- Rust services need registered names, mailbox protocols, and restart policy
-  that BEAM code can use later.
-
-A DREAM process is not just a Tokio task with a channel. Its pid, mailbox,
-links, monitors, registered name, and exit reason are VM state visible through
-the same protocols on both sides.
+DREAM uses Tokio for async Rust work. It does not replace Tokio's I/O
+ecosystem. Use ordinary tasks and channels when they already express the
+application's ownership and failure policy.
 
 ## Run the smallest service
 
-From the DREAM source tree, run the checked native-only example:
+From the DREAM source tree:
 
 ```console
 cargo run --manifest-path examples/native-counter/Cargo.toml
 ```
 
-It prints:
+The program prints:
 
 ```text
 count: 42
 shutdown: Drained
 ```
 
-The program defines a typed request and reply, starts an embedded process
-runtime, calls the service through its VM-scoped handle, and checks that
-shutdown drains cleanly:
+It needs no Erlang or Elixir installation. The example starts a native-only VM,
+spawns a typed counter, calls it through a VM-scoped handle, and performs a
+bounded graceful shutdown.
+
+The service follows this shape:
 
 ```rust
 use dreamvm_native::prelude::*;
@@ -56,7 +39,7 @@ struct Increment {
     by: u64,
 }
 
-#[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
+#[derive(Clone, Decode, Encode)]
 #[term(tuple)]
 struct Count {
     value: u64,
@@ -82,36 +65,29 @@ impl HandleCall<Increment> for Counter {
         TypedCallReply::Reply(Count { value: self.value })
     }
 }
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dream = Dream::start_blocking(DreamConfig::new())?;
-    let name = Atom::known("counter");
-    let counter = dream
-        .node()
-        .spawn_typed_gen_server_blocking(name, Counter { value: 0 })?;
-
-    let count = counter.call_blocking(
-        Increment { by: 42 },
-        std::time::Duration::from_secs(2),
-    )?;
-    assert_eq!(count, Count { value: 42 });
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
-    Ok(())
-}
 ```
 
-Use `Atom::known` for fixed names written in the program. For a name supplied
-at runtime, use `dream.node().intern_atom(name)`. That constructor applies this
-VM's atom quota and returns `AtomTableError` when the name cannot be admitted.
-Inside a `#[bif]` body, use `env.intern_atom(name)`; capacity failures become
-the BEAM `system_limit` exception.
+The host starts the VM and service:
 
-The [complete example](../../examples/native-counter/src/main.rs) adds a
-second request that reads the state. Its manifest enables only the
-`native-processes` feature.
+```rust
+let dream = Dream::start_blocking(DreamConfig::new())?;
+let counter = dream.node().spawn_typed_gen_server_blocking(
+    Atom::known("counter"),
+    Counter { value: 0 },
+)?;
 
-After [installing `dreamvm`](../install.md), generate a standalone project with
-the same capability:
+let count = counter.call_blocking(
+    Increment { by: 42 },
+    std::time::Duration::from_secs(2),
+)?;
+assert_eq!(count.value, 42);
+assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+```
+
+The [complete source](../../examples/native-counter/src/main.rs) adds a second
+request and an automated test.
+
+After [installing `dreamvm`](../install.md), create a standalone Rust project:
 
 ```console
 dreamvm new --native sample-service
@@ -119,20 +95,47 @@ cd sample-service
 cargo test
 ```
 
-The generated test boots a live VM and makes a typed call. Its
-`.dreamvm/source` directory carries the SDK sources until DREAM's crates are
-published.
+The generated test boots a live VM and makes a typed call. Until DREAM's crates
+are published, `.dreamvm/source` contains the SDK sources that match the
+generator.
 
-## Choose the dependency features
+## Know the pieces
 
-The default dependency includes the complete BEAM-capable SDK:
+The host-facing API has four main pieces:
+
+- `Dream` owns one running VM, its runtime resources, and its shutdown.
+- `DreamConfig` chooses Tokio ownership, thread limits, and shutdown policy.
+  BEAM-capable builds also configure code paths, runtime contents, and
+  applications there.
+- `Node` is the cloneable handle host tasks and threads use to spawn, call,
+  send, and evaluate within the VM.
+- `ProcessHandle` identifies a process together with the VM that created it.
+  Its `pid()` is the canonical pid used in encoded terms and diagnostics.
+
+One OS process may host several `Dream` instances. Their process tables,
+registered names, code state, and lifecycle are separate. They still share the
+address space, allocator, native code, and process-wide host facilities, so
+they are not security sandboxes or independent crash domains.
+
+Independent VMs can produce equal pid values. Prefer a `ProcessHandle` for
+host-side calls and sends because it keeps the VM association. Use
+`Node::bind_pid` only when a trusted protocol gives you a raw pid known to
+belong to that node; binding does not check whether the process is alive.
+
+Use `Atom::known("name")` for fixed names written in the program. For a name
+chosen at runtime, call `node.intern_atom(name)` so it is admitted through that
+VM's atom quota.
+
+## Choose the dependency feature
+
+Use the default dependency when the application may run BEAM modules:
 
 ```toml
 [dependencies]
 dreamvm-native = { path = "../dreamvm/crates/dreamvm-native" }
 ```
 
-Use the Rust-only process kernel when the application does not load or execute
+Use the Rust-only process runtime when the application does not load or execute
 BEAM code:
 
 ```toml
@@ -144,58 +147,53 @@ dreamvm-native = {
 }
 ```
 
-`native-processes` retains local pids, mailboxes, links, monitors,
-supervision, embedding, and the async, thread, and fiber process homes. It
-omits bytecode execution, BIF implementations, ETS, ports, distribution, and
-code loading. The checked [process homes example](../../examples/process-homes/)
-uses this configuration.
+`native-processes` keeps local pids, mailboxes, links, monitors, registered
+names, supervision, embedding, introspection, and the async, thread, and fiber
+process homes. It omits bytecode execution, BIF implementations, ETS, ports,
+distribution, code loading, and runtime bundles.
 
-The default `beam` feature adds those BEAM facilities and includes
-`native-processes`. If any dependency in the final Cargo graph enables `beam`,
-Cargo feature unification produces the BEAM-capable build.
+The default `beam` feature includes `native-processes` and adds the BEAM
+facilities. If any dependency enables `beam`, normal Cargo feature unification
+produces a BEAM-capable build.
+
+This Cargo choice and the VM's runtime contents are separate:
+
+- the feature says what the binary is capable of running;
+- `DreamConfig` says what this VM actually loads.
+
+`DreamConfig::new()` begins with an empty BEAM code path even in a
+BEAM-capable build. Add a `RuntimeBundle` or filesystem library directories
+when the VM should load Erlang, Elixir, Gleam, or application modules.
 
 ## Choose a process API
 
-Choose a home per service. One application can use several:
+A *process home* is the execution context for a native process. Every home
+still produces a process with a pid, mailbox, links, monitors, name, exit
+reason, and supervision behavior.
 
-| API | Execution home | Use it for |
+| Start with | Execution home | Good fit |
 | --- | --- | --- |
-| `TypedGenServer` | Tokio task managed by the host runtime | Stateful callback-shaped services with typed calls, casts, and info messages |
-| `ProcessSpec::async_task` | Tokio task | Receive loops that use async Rust libraries or I/O |
+| `TypedGenServer` | Tokio task managed by DREAM | Stateful callback-shaped services with typed calls, casts, and info messages |
+| `ProcessSpec::async_task` | Tokio task | Receive loops using async libraries or I/O |
 | `ProcessSpec::thread` | Dedicated, admission-controlled OS thread | Blocking libraries, FFI, or thread-affine work |
-| `ProcessSpec::fiber` | Stackful coroutine on the DREAM scheduler thread | Short, sequential mailbox loops that benefit from blocking-looking control flow |
+| `ProcessSpec::fiber` | Coroutine stack on a DREAM scheduler thread | Short sequential receive loops using cooperative VM operations |
 
-Set `DreamConfig::thread_ceiling` when using thread homes. A spawn beyond the
-ceiling returns `SpawnProcessError::PoolSaturated`; DREAM does not silently
-create another thread or queue the process.
+`TypedGenServer` is the easiest default for a stateful service. Use
+`ProcessSpec` when the body reads more naturally as a receive loop.
 
-Fibers have fixed stacks and cooperate with the scheduler only through their
-`recv`, `call`, `send`, and sleep operations. An ordinary blocking call inside
-a fiber blocks its scheduler thread. Use a thread home for blocking libraries
-and an async home for async I/O.
+Set `DreamConfig::thread_ceiling` before using thread homes. A spawn beyond the
+ceiling returns `SpawnProcessError::PoolSaturated` instead of queuing work or
+creating an unbounded thread.
 
-The [native supervision example](../../examples/native-supervision/) shows a
-Rust-authored supervisor restarting an async worker. The
-[process homes example](../../examples/process-homes/) runs one protocol
-through all three receive-loop homes and a Rust supervision tree.
+Fibers cooperate only through `Fiber` operations such as `recv`, `send`,
+`call`, and `sleep`. An ordinary blocking call inside a fiber blocks its
+scheduler thread. Use a thread process for blocking libraries and an async
+process for async I/O.
 
-## Keep process handles with their VM
+[Choose where native Rust runs](01-tiers.md) gives the detailed contracts and
+links to the process-home examples.
 
-`Dream` owns one running local VM. `Dream::node()` returns the cloneable `Node`
-handle used by host threads and tasks. Spawn operations return a
-`ProcessHandle` that remembers which VM created it.
-
-Use the handle for calls and sends when possible. `handle.pid()` exposes the
-ordinary BEAM pid for encoded protocols and diagnostics. Independent local VMs
-can produce equal pid values, so a `Node` rejects a process handle from another
-VM instead of routing by the colliding value. `Node::bind_pid` is an explicit
-assertion that a raw pid belongs to that node; it is not a liveness check.
-
-Do not call `Dream::*_blocking` or `Node::*_blocking` from a Tokio worker. The
-async start, spawn, and stop methods can be awaited directly. See
-[Embedding DREAM](14-embedding.md).
-
-## Define protocols as ordinary BEAM terms
+## Define protocols as BEAM terms
 
 `Encode` and `Decode` convert Rust values to the terms BEAM callers already
 use. There is no second transport format.
@@ -211,23 +209,44 @@ use. There is no second transport format.
 | Derived struct | Map by default, or a tuple with `#[term(tuple)]` |
 
 `Vec<u8>` follows the generic list rule. Use `Bytes` when the protocol expects
-a binary. Borrowed `&[u8]` and `&str` decodes remain tied to the source term;
-use owned values across suspension or thread boundaries.
+a binary. Borrowed `&[u8]` and `&str` decodes stay tied to the source term; use
+owned values across suspension or thread boundaries.
 
 `#[reply(T)]` associates a request with its reply type. Typed receivers still
-have open BEAM mailboxes. A term outside the declared protocol reaches the
-service as `Delivery::Foreign`, and `handle_foreign` decides what to do with
-it. See [Terms and codecs](02-terms-and-codec.md) and
-[Messaging](04-messaging.md) for the supported shapes and destination rules.
+have open mailboxes. Terms outside the declared protocol arrive as
+`Delivery::Foreign`, and the service decides whether to ignore, log, or stop.
 
-## Test the boundary in a real VM
+See [Terms and codecs](02-terms-and-codec.md) for supported shapes and
+[Messaging](04-messaging.md) for destinations, calls, replies, and mailbox
+behavior.
 
-Add `dreamvm-test` as a development dependency. Choose `Vm` for a loaded module
-and one completed MFA at a time. Choose `LiveVm` when registered processes,
-mailboxes, or state must survive across operations.
+## Use async and blocking APIs in the right place
 
-`stub_server` is useful when the code under test expects another process that
-speaks an application protocol. Using the `Increment` request defined above:
+`Dream::start`, `Node::spawn_*`, calls, sends, and `Dream::stop` have async
+forms for Tokio tasks. Their `*_blocking` twins are for ordinary OS threads.
+Do not call a blocking twin from a Tokio worker.
+
+By default DREAM owns a Tokio runtime for typed services and async process
+homes. An async application can lend its existing runtime:
+
+```rust
+let dream = Dream::start(
+    DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()),
+)
+.await?;
+```
+
+The application must keep a lent runtime alive until every VM using it has
+stopped. Stopping DREAM does not stop the borrowed runtime. The
+[Tokio host](../../examples/tokio-host/) shows startup, a typed call, and
+graceful async shutdown.
+
+## Test the boundary in a live VM
+
+Add `dreamvm-test` as a development dependency. `LiveVm` keeps registered
+processes and mailbox state alive across operations. `stub_server` replaces a
+service callback while retaining the normal process, registration, gen-call,
+and reply paths:
 
 ```rust
 use dreamvm_test::{LiveVm, stub_server};
@@ -241,83 +260,71 @@ assert_eq!(
     counter.call_blocking(
         Increment { by: 42 },
         std::time::Duration::from_secs(2),
-    )?,
-    Count { value: 42 }
+    )?.value,
+    42,
 );
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-This is a registered DREAM process using the normal gen-server mailbox and
-reply path. The closure only replaces the service callback. It can capture
-mutable state when a test needs responses to depend on earlier calls. Start a
-`LiveVm::with_otp()` or `LiveVm::with_elixir()` when inline BEAM code should
-call the same stub through `gen_server:call` or `GenServer.call`.
+Use `LiveVm::with_otp()` or `LiveVm::with_elixir()` when inline BEAM code
+should call the same service. Explicit `*_root` constructors let a test select
+toolchain-managed installations without discovering them from `PATH`.
 
-```rust
-let vm = LiveVm::with_otp()?;
-let _counter = stub_server::<Increment>(&vm, "counter", |request| Count {
-    value: request.by,
-})?;
+Inline compilation is convenient for protocol tests, but code compiled inside
+DREAM is not an independent compatibility reference. When behavior must match
+C BEAM, use committed `.beam` fixtures built by the selected OTP toolchain and
+replay an oracle captured from that same toolchain.
 
-let result = vm.eval_erl(
-    "gen_server:call(counter, {increment, 42}).",
-    std::time::Duration::from_secs(2),
-)?;
-let count = Count::decode(TermRef::new(&result))?;
-assert_eq!(count, Count { value: 42 });
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
-
-The `with_otp` and `with_elixir` constructors discover installed language
-modules. They do not boot the application controller or supervision trees.
-Use `LiveVm::with_otp_root(path)` when a test should use a toolchain-managed
-OTP installation without consulting environment variables or `PATH`. For
-Elixir, pass both pinned installations to
-`LiveVm::with_elixir_roots(otp_root, elixir_root)`. The explicit constructors
-do not run `erl` or `elixir` to discover paths. An already configured
-`dreamvm_test::Vm` can also be handed to `LiveVm::start(vm)` without adding the
-lower-level `dreamvm` crate to the test project.
-Inline compilation is appropriate for short protocol modules, but it is not an
-independent compatibility reference because the compiler runs inside DREAM.
-Use committed `.beam` fixtures produced by the pinned OTP toolchain and
-`dreamvm_test::replay` when the result must be compared with C BEAM.
-
-The checked [interop testing example](../../examples/interop-testing/) shows
-both workflows, including the missing-toolchain error.
+The [interop testing](../../examples/interop-testing/) example shows
+both paths and the missing-toolchain diagnostic.
 
 ## Add BEAM code deliberately
 
-With the default `beam` feature, `DreamConfig::new()` starts with an empty code
-path and no OTP application boot. Add an OTP-style filesystem code path for
-development, or install an immutable `RuntimeBundle` when the executable
-carries its runtime. OTP and Elixir bundle profiles start their base
-applications. For a filesystem path or application payload, add
-`DreamConfig::start_application("my_app")` when the application should be
-running before `Dream::start` returns.
+With the default `beam` feature, choose how the VM receives its modules:
 
-Continue with [Embedding DREAM](14-embedding.md) for host-owned VMs or
-[Building a mixed application](07-assembly.md) for a redistributed executable.
-The [supervised counter](../../examples/supervised-counter/) is the smallest
-checked Mix application whose Elixir supervisor owns a Rust service.
+- add filesystem library directories for development;
+- install an immutable `RuntimeBundle` for an embedded application; or
+- use `dreamvm build` to assemble Rust crates and locked Mix, rebar3, or Gleam
+  projects into a redistributed executable.
 
-## Plan for process failure
+Making an application available on the code path does not necessarily start
+it. Configure application startup when the service should be running before
+`Dream::start` returns.
+
+Start with [Embedded rules](../../examples/embedded-rules/) for a Rust-owned
+Erlang application, [Embedded Elixir](../../examples/embedded-elixir/) for a
+host-owned Elixir VM, or [Supervised counter](../../examples/supervised-counter/)
+when an Elixir supervisor should own the Rust service. The
+[embedding guide](14-embedding.md) and [assembly guide](07-assembly.md) cover
+the configuration choices.
+
+## Plan for failure and shutdown
 
 A Rust `Result` describes an operation inside a process. Process exits, links,
-monitors, and supervisor restarts are lifecycle events in the VM.
+monitors, and supervisor restarts are VM lifecycle events.
+
+Dropping a `ProcessHandle` does not stop its process. A process normally stops
+by returning from its body, returning a stop action, receiving an application
+stop message, following a link, or participating in VM shutdown.
+
+Call `Dream::stop` for bounded graceful shutdown. Dropping `Dream` performs
+immediate teardown instead. Dropping a pending call future cancels the caller's
+wait, not the target process.
 
 DREAM catches unwinding panics at supported native boundaries and converts
 them into a BEAM exception or process exit. The final binary must use
-`panic = "unwind"`; `Dream::start` rejects an aborting panic strategy. Unsafe
-memory errors, fatal signals, out-of-memory termination, and faults in linked
-native libraries can still terminate the OS process.
+`panic = "unwind"`. Unsafe memory errors, fatal signals, out-of-memory
+termination, and faults in linked native libraries can still terminate the OS
+process.
 
-Call `Dream::stop` for bounded graceful shutdown. Dropping a process handle
-does not stop its process. Dropping `Dream` is an immediate teardown fallback,
-not the application-master drain performed by `stop`.
-
-Multiple local VMs isolate their VM state and lifecycle, but share an address
-space, allocator, native code, and process-wide host facilities. They are not
-security sandboxes or separate crash domains. See
-[Failures and cancellation](05-lifecycle.md) and
+See [Failures and cancellation](05-lifecycle.md) and
 [Known limitations](../known-limitations.md) before choosing an isolation or
 upgrade strategy.
+
+## Continue from here
+
+- [Choose where native Rust runs](01-tiers.md)
+- [Rust process recipes](cookbook.md)
+- [Embedding DREAM](14-embedding.md)
+- [Building a mixed application](07-assembly.md)
+- [Calling BEAM from Rust](06-imports.md)
+- [Performance at the boundary](15-performance.md)
