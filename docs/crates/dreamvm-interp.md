@@ -127,6 +127,10 @@ more. Errors and `noconnect` returns do not pay the success-only charge. The
 specialised operator, registered process BIFs, and port intercept all use that
 same contract.
 
+`erlang:apply/2,3` are specialised call instructions rather than ordinary
+BIFs. Their call transition costs one reduction through the normal CallExt
+baseline; the target BIF, when there is one, adds its own registered cost.
+
 `DispatchStep` is the internal control channel between opcode handlers and the
 loop. Its terminal variants become typed `InterpError` handoffs at the public
 boundary. Do not smuggle scheduler state through sentinel terms or string

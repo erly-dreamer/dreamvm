@@ -10475,16 +10475,6 @@ fn splice_autoloaded_module(
     Ok(())
 }
 
-/// Reduction cost for `erlang:apply/2`.
-///
-/// OTP charges roughly the same as other simple BIFs (`bif.c` `apply_2`
-/// uses the default reduction increment for a BIF call). The intercept
-/// before iter 36 didn't charge any reductions, which is a divergence
-/// from OTP -- a tight loop of `apply(F, [])` would consume zero
-/// reductions and never yield. Five lines up with the cost of
-/// `erlang:apply/3` and the lists HO BIFs.
-const APPLY2_COST: u32 = 5;
-
 /// The result of validating and preparing an `erlang:apply/2` call.
 ///
 /// Both the CallExt and CallExtOnly paths share the same validation +
@@ -10503,9 +10493,9 @@ const APPLY2_COST: u32 = 5;
 /// BIF result so the call sites can write it into `x_regs[0]` (CallExt)
 /// or tail-return it (CallExtOnly) without ever swapping `cur_module`.
 ///
-/// The regular fast path lands in [`UserCall`](Self::UserCall): args +
-/// captured env laid into `process.x_regs[0..arity+env]`, reductions
-/// charged, target module + entry IP resolved.
+/// The regular fast path lands in [`UserCall`](Self::UserCall): arguments and
+/// captured values are laid into `process.x_regs`, then the target module and
+/// entry IP are returned to the caller.
 enum Apply2Setup {
     /// Dispatch into a user-module closure body. The caller swaps
     /// `cur_module` to `target_module`, sets `process.ip = entry_ip`,
@@ -10628,14 +10618,14 @@ pub fn resolve_wire_decoded_local_fun(
 }
 
 /// Validate and prepare the dispatch for an `erlang:apply(Fun, Args)`
-/// intercept. Iter-36 dedup of the previously-duplicated apply/2 bodies in
-/// the CallExt and CallExtOnly arms. Adds reduction charging at the same
-/// time (closing iter-36's "apply/2 didn't charge reductions" gap).
+/// intercept shared by the CallExt and CallExtOnly arms.
 ///
-/// On success, returns the dispatch setup with args+env already laid into
-/// `process.x_regs` and reductions charged. The caller chooses the return
-/// semantics: CallExt pushes a `ReturnFrame { return_ip: ip+1, ... }`
-/// before swapping `cur_module`; CallExtOnly just swaps.
+/// On success, returns the dispatch setup with arguments and captured values
+/// already laid into `process.x_regs`. The surrounding CallExt instruction
+/// supplies the one reduction OTP charges in `DISPATCH_FUN`; apply/2 has no
+/// additional BIF charge. The caller chooses the return semantics: CallExt
+/// pushes a return frame before swapping `cur_module`; CallExtOnly tail-calls
+/// directly.
 ///
 /// Errors are propagated via `Result` and re-raised by the caller (the
 /// `raise_exc!` macro expands to `continue` and cannot be used from a
@@ -10722,7 +10712,6 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
             )),
             other => other,
         };
-        process.charge_reductions(APPLY2_COST);
         // Trace only when a subscriber has enabled the target+level; the
         // `as_str()` borrows are free but we gate them here to make the
         // policy explicit.
@@ -10834,8 +10823,6 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     for (i, env_t) in closure.env.iter().enumerate() {
         process.x_regs[arity_usize + i] = env_t.clone();
     }
-
-    process.charge_reductions(APPLY2_COST);
 
     // Trace only when a subscriber has enabled the target+level.
     if tracing::enabled!(target: "dreamvm_interp::dispatch", tracing::Level::TRACE) {
@@ -38370,6 +38357,7 @@ mod tests {
         process.x_regs[0] = Term::fun(closure);
         process.x_regs[1] = Term::cons(Term::from(99i64), Term::nil());
         process.ip = 0;
+        let budget = process.fcalls;
 
         let result = run(&mut process, &module, &bif_table, None)
             .expect("apply/2 on a valid closure must succeed");
@@ -38377,6 +38365,15 @@ mod tests {
             result,
             Term::from(99i64),
             "apply/2 must expand [99] and invoke the identity closure, yielding 99"
+        );
+        // Charged instructions: driver Label, CallExt apply/2, closure Label,
+        // closure Return, and driver Return. OTP's i_apply_fun reaches the
+        // closure through DISPATCH_FUN, which supplies the ordinary call
+        // reduction; it does not add a five-reduction BIF cost.
+        assert_eq!(
+            budget - process.fcalls,
+            5,
+            "apply/2 must cost the same one-reduction call transition as apply/3"
         );
     }
 
@@ -38406,6 +38403,7 @@ mod tests {
         // Improper list: [1 | 2] (tail is an integer, not nil).
         process.x_regs[1] = Term::cons(Term::from(1i64), Term::from(2i64));
         process.ip = 0;
+        let budget = process.fcalls;
 
         let err = run(&mut process, &module, &bif_table, None).unwrap_err();
         match err {
@@ -38419,6 +38417,11 @@ mod tests {
             }
             other => panic!("expected Exception(error:badarg), got {other:?}"),
         }
+        assert_eq!(
+            budget - process.fcalls,
+            2,
+            "a rejected apply/2 pays only the driver Label and CallExt baseline"
+        );
     }
 
     /// `erlang:apply(NotAFun, Args)` raises error:badfun when the first arg is

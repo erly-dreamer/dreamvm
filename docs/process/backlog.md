@@ -185,7 +185,10 @@ Current quality-of-life candidates:
   charge, so its current baseline-only contract is intentional. The send family
   is complete: the operator, `send/2`, `send/3`, and the port intercept pay the
   one-reduction instruction/call cost plus OTP's four-reduction success charge,
-  while errors and no-connect returns keep only the baseline.
+  while errors and no-connect returns keep only the baseline. `apply/2,3` are
+  also complete: they keep the one-reduction call transition used by OTP's
+  specialised apply instructions, then charge a resolved BIF's own cost when
+  applicable.
 - **GC boxed-word accounting residual.** `GcStats`, reduction charging, and
   `statistics(garbage_collection)` now use machine words in both collectors;
   arena cons cells count as two words and major forwarding marks retain exact
