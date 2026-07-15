@@ -7936,23 +7936,52 @@ mod tests {
         (cert_pem, key_pem)
     }
 
-    /// Write PEM bytes to a named temp file; return the path string.
+    /// A PEM path that removes its file when the test no longer needs it.
+    struct TempPem(tempfile::NamedTempFile);
+
+    impl TempPem {
+        fn path(&self) -> &std::path::Path {
+            self.0.path()
+        }
+    }
+
+    impl std::ops::Deref for TempPem {
+        type Target = str;
+
+        fn deref(&self) -> &Self::Target {
+            self.path().to_str().expect("temporary PEM path is UTF-8")
+        }
+    }
+
+    /// Write PEM bytes to a uniquely named file owned by the returned path.
     ///
-    /// The filename carries a process-unique atomic counter in addition to the
-    /// pid so that two tests running in parallel never write to (and read back)
-    /// the same path -- a shared path would race (one test reads a half-written
-    /// cert and `ssl:listen/2` fails). The prefix is kept for readability.
-    fn write_temp_pem(prefix: &str, pem: &[u8]) -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = format!(
-            "/tmp/dreamvm-ssl-test-{prefix}-{}-{seq}.pem",
-            std::process::id()
-        );
-        let mut f = std::fs::File::create(&path).expect("create temp pem file");
-        f.write_all(pem).expect("write pem");
-        path
+    /// The readable prefix and process id make failures diagnosable, while
+    /// `tempfile` supplies collision-safe names for parallel tests. Callers
+    /// keep the returned owner alive until the TLS operation has read the PEM.
+    fn write_temp_pem(prefix: &str, pem: &[u8]) -> TempPem {
+        let filename_prefix = format!("dreamvm-ssl-test-{prefix}-{}-", std::process::id());
+        let mut file = tempfile::Builder::new()
+            .prefix(&filename_prefix)
+            .suffix(".pem")
+            .tempfile()
+            .expect("create temp pem file");
+        file.write_all(pem).expect("write pem");
+        TempPem(file)
+    }
+
+    #[test]
+    fn temp_pem_is_removed_when_its_owner_drops() {
+        let path = {
+            let pem = write_temp_pem("cleanup-proof", b"test pem contents");
+            let path = pem.path().to_owned();
+            assert_eq!(
+                std::fs::read(&path).expect("read temp PEM"),
+                b"test pem contents"
+            );
+            path
+        };
+
+        assert!(!path.exists(), "dropping TempPem must remove its file");
     }
 
     /// Build an `ssl:listen/2` opts list with certfile + keyfile paths.

@@ -202,17 +202,46 @@ fn extract_inner(t: &Term) -> &Term {
 // PEM temp-file helpers
 // ---------------------------------------------------------------------------
 
-fn write_temp_pem(prefix: &str, pem: &[u8]) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = format!(
-        "/tmp/dreamvm-ssl-oracle-{prefix}-{}-{seq}.pem",
-        std::process::id()
-    );
-    let mut f = std::fs::File::create(&path).expect("create temp pem file");
-    f.write_all(pem).expect("write pem");
-    path
+struct TempPem(tempfile::NamedTempFile);
+
+impl TempPem {
+    fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+impl std::ops::Deref for TempPem {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.path().to_str().expect("temporary PEM path is UTF-8")
+    }
+}
+
+fn write_temp_pem(prefix: &str, pem: &[u8]) -> TempPem {
+    let filename_prefix = format!("dreamvm-ssl-oracle-{prefix}-{}-", std::process::id());
+    let mut file = tempfile::Builder::new()
+        .prefix(&filename_prefix)
+        .suffix(".pem")
+        .tempfile()
+        .expect("create temp pem file");
+    file.write_all(pem).expect("write pem");
+    TempPem(file)
+}
+
+#[test]
+fn temp_pem_is_removed_when_its_owner_drops() {
+    let path = {
+        let pem = write_temp_pem("cleanup-proof", b"test pem contents");
+        let path = pem.path().to_owned();
+        assert_eq!(
+            std::fs::read(&path).expect("read temp PEM"),
+            b"test pem contents"
+        );
+        path
+    };
+
+    assert!(!path.exists(), "dropping TempPem must remove its file");
 }
 
 // ---------------------------------------------------------------------------
@@ -362,8 +391,14 @@ fn spawn_server(server_cfg_name: &str) -> ServerHandle {
 // Connect options builder
 // ---------------------------------------------------------------------------
 
-fn build_connect_opts(variant: &str, ca_cert_path: Option<&str>) -> Term {
-    match variant {
+struct ConnectOptions {
+    term: Term,
+    _owned_pem: Option<TempPem>,
+}
+
+fn build_connect_opts(variant: &str, ca_cert_path: Option<&str>) -> ConnectOptions {
+    let mut owned_pem = None;
+    let term = match variant {
         "verify_none" => list(vec![Term::tuple(vec![
             atom_term("verify"),
             atom_term("verify_none"),
@@ -381,13 +416,15 @@ fn build_connect_opts(variant: &str, ca_cert_path: Option<&str>) -> Term {
             // A cert that did NOT sign the server cert.
             let (wrong_ca_pem, _) = gen_self_signed();
             let wrong_ca_path = write_temp_pem("wrong-ca", &wrong_ca_pem);
-            list(vec![
+            let term = list(vec![
                 Term::tuple(vec![atom_term("verify"), atom_term("verify_peer")]),
                 Term::tuple(vec![
                     atom_term("cacertfile"),
                     binary(wrong_ca_path.as_bytes()),
                 ]),
-            ])
+            ]);
+            owned_pem = Some(wrong_ca_path);
+            term
         }
 
         "verify_peer_no_ca" => list(vec![Term::tuple(vec![
@@ -434,6 +471,10 @@ fn build_connect_opts(variant: &str, ca_cert_path: Option<&str>) -> Term {
         ]),
 
         other => panic!("unknown connect_opts variant: {other:?}"),
+    };
+    ConnectOptions {
+        term,
+        _owned_pem: owned_pem,
     }
 }
 
@@ -536,7 +577,7 @@ fn tls_handshake_oracle_passes() {
         let server = spawn_server(&entry.server_config);
 
         // Resolve CA cert path for the verify_peer_trusted_ca scenario.
-        let ca_path_storage: Option<String> = if entry.connect_opts == "verify_peer_trusted_ca" {
+        let ca_path_storage: Option<TempPem> = if entry.connect_opts == "verify_peer_trusted_ca" {
             let ca_pem = server
                 .ca_cert_pem
                 .as_deref()
@@ -551,7 +592,7 @@ fn tls_handshake_oracle_passes() {
         let args = &[
             binary(entry.connect_host.as_bytes()),
             int(server.port as i64),
-            opts,
+            opts.term.clone(),
         ];
         let result = dispatch(&table, "ssl", "connect", args);
 
