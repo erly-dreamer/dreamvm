@@ -1,6 +1,6 @@
 //! Pretty-printer for `.appup` values.
 //!
-//! Emits source-level Erlang -- the same shape OTP's `file:consult/1`
+//! Emits source-level Erlang in the same shape OTP's `file:consult/1`
 //! would parse back. Uses the shortest equivalent form: an
 //! `UpdateInstruction` with all defaults round-trips as `{update, foo}`,
 //! not as the 8-tuple with all fields spelled out.

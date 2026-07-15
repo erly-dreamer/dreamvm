@@ -73,7 +73,7 @@ pub struct VersionRegex(pub Vec<u8>);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Instruction {
     // ---- High-level instructions ----------------------------------------
-    /// `{update, Mod, ...}` -- synchronized code replacement.
+    /// `{update, Mod, ...}`: synchronized code replacement.
     ///
     /// OTP documents eight wire forms across six tuple arities (2, 3, 4, 6,
     /// 7, 8). The 3-tuple arity covers three semantic forms: the supervisor
@@ -119,7 +119,7 @@ pub enum Instruction {
         modules: Vec<Atom>,
     },
 
-    /// `point_of_no_return` -- bare atom.
+    /// `point_of_no_return`, a bare atom.
     PointOfNoReturn,
 
     /// `{load, {Mod, PrePurge, PostPurge}}`.
@@ -170,10 +170,10 @@ pub enum Instruction {
         args: Vec<Term>,
     },
 
-    /// `restart_new_emulator` -- bare atom.
+    /// `restart_new_emulator`, a bare atom.
     RestartNewEmulator,
 
-    /// `restart_emulator` -- bare atom.
+    /// `restart_emulator`, a bare atom.
     RestartEmulator,
 }
 
@@ -240,7 +240,7 @@ pub enum SuspendTimeout {
 /// Code-change mode for an `update` instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    /// Simple module swap -- no `code_change/3` callback needed. Default.
+    /// Simple module swap with no `code_change/3` callback needed. Default.
     Soft,
     /// Advanced change: pass `Extra` to the `code_change/3` callback.
     Advanced(Term),
@@ -347,9 +347,9 @@ pub struct RemoveLowInstruction {
 /// One element of a `suspend` target list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SuspendTarget {
-    /// Bare module atom -- use the default timeout.
+    /// Bare module atom; uses the default timeout.
     Module(Atom),
-    /// `{Mod, Timeout}` tuple -- explicit timeout.
+    /// `{Mod, Timeout}` tuple with an explicit timeout.
     WithTimeout {
         /// The module.
         module: Atom,

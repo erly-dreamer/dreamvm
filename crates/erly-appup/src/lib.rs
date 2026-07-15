@@ -104,7 +104,7 @@ pub use types::{
 /// consumption). All instruction defaults are materialised on parse;
 /// consumers always see a fully-populated value.
 ///
-/// Errors carry no source positions -- `.appup` terms have none.
+/// Errors do not carry source positions; `.appup` terms have none.
 pub fn from_term(term: &erly_etf::Term) -> Result<Appup, AppupError> {
     parse::from_term(term)
 }

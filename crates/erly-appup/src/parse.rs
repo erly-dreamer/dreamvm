@@ -27,8 +27,8 @@ use crate::types::{
 /// on a `.appup` source file (typically re-encoded as ETF for offline
 /// consumption).
 ///
-/// All instruction defaults are materialised on parse. Errors carry no
-/// source positions -- `.appup` terms have none.
+/// All instruction defaults are materialised on parse. Errors do not
+/// carry source positions; `.appup` terms have none.
 pub fn from_term(term: &Term) -> Result<Appup, AppupError> {
     let tuple = as_tuple(term).ok_or(AppupError::MalformedToplevel {
         detail: ToplevelDetail::NotATuple,
