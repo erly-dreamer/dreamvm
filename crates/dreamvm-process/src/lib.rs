@@ -57,6 +57,7 @@ pub mod inbox_directory;
 pub mod live_set;
 pub mod name_registry;
 mod pending;
+mod pending_work_limits;
 mod pid_gen;
 mod process;
 pub mod process_bif;
@@ -75,6 +76,10 @@ pub use live_set::{LiveSet, SharedLiveSet};
 pub use name_registry::{NameRegistry, SharedNameRegistry};
 #[doc(hidden)]
 pub use pending::{PendingMessage, PendingMessageTracker};
+pub use pending_work_limits::{
+    PendingWorkDefaultsStore, PendingWorkKind, PendingWorkLimit, PendingWorkLimitError,
+    PendingWorkLimits,
+};
 pub use pid_gen::PidGenerator;
 pub use process::{
     CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver, FiberPark,

@@ -923,7 +923,7 @@ impl Scheduler {
                 // poll: a connect trap that arms its socket's default `{active, true}`
                 // delivery (`gen_tcp:connect` with no explicit `{active, _}`) calls
                 // Registries are set once before the loop by VmGlobalGuard.
-                self.enforce_fiber_queue_limits();
+                self.enforce_fiber_pending_work_limits();
                 self.resume_completed_traps();
 
                 // Drain the persistent DistInbox and apply every queued event to the
@@ -1189,12 +1189,13 @@ impl Scheduler {
             // names the bound that tripped). Signals are NEVER dropped or reordered:
             // the whole queue is reclaimed by the normal exit cascade.
             //
-            // Default OFF (cap == 0): a single Relaxed load and a branch, then bails
-            // -- the signal path stays byte-for-byte C BEAM.
-            let sig_cap = self
-                .env
-                .max_signal_queue_len
-                .load(std::sync::atomic::Ordering::Relaxed);
+            // With no effective cap, the queue-length work is skipped and the
+            // ordinary unbounded signal behavior is unchanged.
+            let sig_limit = self.kernel.table.effective_pending_work_limit(
+                &erl_pid,
+                dreamvm_process::PendingWorkKind::PendingSignals,
+            );
+            let sig_cap = sig_limit.map(dreamvm_process::PendingWorkLimit::get).unwrap_or(0);
             let mut signal_queue_len = 0usize;
             let mut sigq_over_cap = false;
             let mut running_slot = RunningSlotContext::default();
@@ -1238,7 +1239,9 @@ impl Scheduler {
                     .expect("atom table cap");
                 let reason = Term::tuple(vec![
                     Term::atom_indexed(overflow_atom),
-                    Term::int(sig_cap as i64),
+                    Term::int(i64::from(
+                        sig_limit.expect("positive cap has a checked limit"),
+                    )),
                 ]);
                 self.pool.remove_task(&erl_pid);
                 self.close_owned_ports_with_reason(&erl_pid, &reason);
@@ -1943,10 +1946,11 @@ impl Scheduler {
             // `long_message_queue` monitor check above. Zero disables the cap.
             // A breach terminates the owner through the normal exit cascade;
             // no message is selectively dropped.
-            let cap = self
-                .env
-                .max_message_queue_len
-                .load(std::sync::atomic::Ordering::Relaxed);
+            let limit = self.kernel.table.effective_pending_work_limit(
+                &erl_pid,
+                dreamvm_process::PendingWorkKind::PendingMessages,
+            );
+            let cap = limit.map(dreamvm_process::PendingWorkLimit::get).unwrap_or(0);
             let mailbox_over_cap = cap > 0
                 && self.kernel.table.get(&erl_pid).is_some_and(|proc| {
                     (proc.pending_message_len() as u64) >= cap
@@ -1972,7 +1976,9 @@ impl Scheduler {
                     .expect("atom table cap");
                 let reason = Term::tuple(vec![
                     Term::atom_indexed(overflow_atom),
-                    Term::int(cap as i64),
+                    Term::int(i64::from(
+                        limit.expect("positive cap has a checked limit"),
+                    )),
                 ]);
                 self.pool.remove_task(&erl_pid);
                 self.close_owned_ports_with_reason(&erl_pid, &reason);

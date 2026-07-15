@@ -45,7 +45,7 @@ Sibling tables in one VM share the state that must have node-wide meaning:
 - `PidGenerator` and the atom table;
 - registered-name and alias registries;
 - the live-pid set and inbox directory;
-- process spawn defaults;
+- process spawn defaults and pending-work limits;
 - OS-signal ingress and scheduler routing hooks.
 
 Those values are supplied when the scheduler set is assembled. Separate VMs
@@ -68,7 +68,8 @@ identity. A genuinely foreign node remains on the distribution path.
 `ProcessTable` is the lifecycle coordinator for its resident processes. Its
 public surface covers:
 
-- spawn and spawn-link, including configured process limits and defaults;
+- spawn and spawn-link, including configured process limits, defaults, and
+  checked per-process pending-work constraints;
 - local and routed sends;
 - link, unlink, monitor, demonitor, and exit propagation;
 - local registered names and aliases;
@@ -152,6 +153,31 @@ that outer staging buffer. A native process may also attach a generation-local
 bridge tracker to its rare state. `Process::pending_*_len` combines these stores
 for scheduler limits and typed introspection, while `Inbox::message_len`
 remains the BEAM-visible inner mailbox depth.
+
+### Pending-work limits
+
+`PendingWorkLimit` is the checked finite domain for pending-message and
+pending-signal caps: `1..=i64::MAX`. Unbounded policy is represented by
+`None`, not by a sentinel inside the process layer. `PendingWorkLimits` is the
+two-field value used both for VM defaults and process-local constraints (`None`
+means unbounded in that layer).
+
+Every scheduler table in a VM shares one `PendingWorkDefaultsStore`; separate VMs
+receive separate stores. A process stores only finite local constraints in its
+lazy rare state, so the ordinary unconstrained process pays no allocation.
+Limits are numerically checked when constructed. Spawn admission remains
+independent of the current VM defaults.
+
+VM defaults remain live, preserving the existing runtime configuration
+semantics. Effective policy is the tighter of the current VM default and the
+stored process constraints. A later VM-wide tightening therefore applies to
+existing processes, while a later relaxation cannot erase a process's own
+tighter choice. `ProcessSummary` reports both current pending counts and these
+effective limits. Bytecode processes, fibers, Rust process hosts, and the
+native-only kernel all enforce the same lookup. When both VM defaults are
+unbounded and no resident process has local constraints, a table-local key set
+keeps the scheduler check on its constant-time fast path. When defaults are
+unbounded but local constraints exist, enforcement visits only those processes.
 
 Same-scheduler delivery must ingest older staged entries before appending a new
 direct entry. This prevents migration from reordering two sends from the same
@@ -303,16 +329,22 @@ Without `unsafe-arena`, the crate forbids unsafe Rust.
 - `min_heap_size` sets initial capacity and is reported through process flags,
   but garbage collection does not yet enforce it as a continuing post-GC heap
   floor.
+- Higher Rust facades do not yet project pending-work limits into `ProcessSpec`,
+  `ServiceSpec`, or supervisor builders. That work should reuse
+  `PendingWorkLimit`/`PendingWorkLimits` rather than introduce another policy type.
+  The existing VM configuration keys feed the checked store through the
+  scheduler boundary; a future configuration cleanup can expose the checked
+  value earlier without changing process-layer semantics.
 - The in-process runtime is not a hostile-tenant isolation boundary. Process
   ownership and per-VM registries prevent accidental state sharing; they do not
   sandbox native code or malicious bytecode.
 
 ## Verification
 
-Crate tests cover pid allocation, spawn defaults and flags, lifecycle cleanup,
-links, monitors, aliases, registered names, liveness, signal classification,
-arrival ordering, selective receive, staged delivery, migration, timers, and
-distribution handoff values.
+Crate tests cover pid allocation, spawn defaults and flags, pending-work limit
+bounds and composition, lifecycle cleanup, links, monitors, aliases, registered
+names, liveness, signal classification, arrival ordering, selective receive,
+staged delivery, migration, timers, and distribution handoff values.
 
 `tests/offheap_msg_fragment.rs` exercises message roots in both safe and
 `unsafe-arena` configurations. The process oracle in `tests/oracle.rs` uses

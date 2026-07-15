@@ -4,7 +4,7 @@
 //! owning scheduler mutates it through `&mut`; sibling tables communicate by
 //! staging typed effects rather than sharing mutable process records. Tables in
 //! one VM share the pid generator, name and alias registries, live-pid view,
-//! spawn defaults, and inbox directory.
+//! spawn and pending-work defaults, and inbox directory.
 //!
 //! # Spawn coordination
 //!
@@ -101,6 +101,9 @@ use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
 use crate::live_set::SharedLiveSet;
 use crate::name_registry::SharedNameRegistry;
+use crate::pending_work_limits::{
+    PendingWorkDefaultsStore, PendingWorkKind, PendingWorkLimit, PendingWorkLimits,
+};
 use crate::pid_gen::PidGenerator;
 use crate::process::{
     ExitStatusReason, FiberCallTarget, FiberPark, MsgToken, PendingIntrospect, Process,
@@ -131,13 +134,10 @@ const LOCAL_REF_NODE_SENTINEL: &str = "nonode@nohost";
 const NON_DISTRIBUTED_NODE: &str = "nonode@nohost";
 
 // ---------------------------------------------------------------------------
-// SpawnError -- error from try_spawn / try_spawn_link
+// SpawnLimitError -- error from try_spawn / try_spawn_link
 // ---------------------------------------------------------------------------
 
-/// The `+P` process-limit was reached.
-///
-/// `try_spawn` / `try_spawn_link` return this when `ProcessTable::len() >=
-/// max_processes`. The BIF layer maps it to `error:system_limit`.
+/// The `+P` process-table limit prevented a process from being created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpawnLimitError;
 
@@ -1367,6 +1367,11 @@ struct PendingWorkIndex {
 pub struct ProcessTable {
     /// All live processes, keyed by a packed local-pid `u64` (see [`LocalPidMap`]).
     processes: LocalPidMap,
+    /// Resident processes with explicit pending-work constraints.
+    ///
+    /// This preserves the unbounded-default O(1) scheduler fast path without
+    /// copying VM defaults into every process.
+    pending_work_limited_processes: HashSet<LocalPidKey>,
     /// PID generator for this node.
     ///
     /// Held as `Arc<PidGenerator>` so an in-process erly host (the
@@ -1399,6 +1404,8 @@ pub struct ProcessTable {
     /// Every table shard in one VM holds the same `Arc`; standalone tables and
     /// independently built VMs receive a fresh store.
     spawn_defaults: Arc<SpawnDefaultsStore>,
+    /// Pending-work defaults shared by every table shard in this VM.
+    pending_work_defaults: Arc<PendingWorkDefaultsStore>,
     /// Pending wakeups accumulated by process BIF shims and monitor notifications.
     ///
     /// Signal-triggered and message-arrival wakeups share this buffer.
@@ -1869,7 +1876,11 @@ impl ProcessTable {
     /// Create an empty process table with a local PID generator (same as
     /// [`Self::with_pid_gen`] with `PidGenerator::local()`).
     pub fn new(atom_table: Arc<AtomTable>) -> Self {
-        Self::new_with_spawn_defaults(atom_table, Arc::new(SpawnDefaultsStore::new()))
+        Self::new_with_defaults(
+            atom_table,
+            Arc::new(SpawnDefaultsStore::new()),
+            Arc::new(PendingWorkDefaultsStore::new()),
+        )
     }
 
     /// Create an empty process table with an explicit VM-owned defaults store.
@@ -1877,12 +1888,27 @@ impl ProcessTable {
         atom_table: Arc<AtomTable>,
         spawn_defaults: Arc<SpawnDefaultsStore>,
     ) -> Self {
+        Self::new_with_defaults(
+            atom_table,
+            spawn_defaults,
+            Arc::new(PendingWorkDefaultsStore::new()),
+        )
+    }
+
+    /// Create an empty table with both VM-owned default stores.
+    pub fn new_with_defaults(
+        atom_table: Arc<AtomTable>,
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+        pending_work_defaults: Arc<PendingWorkDefaultsStore>,
+    ) -> Self {
         Self {
             processes: LocalPidMap::new(),
+            pending_work_limited_processes: HashSet::new(),
             pid_gen: Arc::new(PidGenerator::local()),
             wire_node_alias: None,
             atom_table,
             spawn_defaults,
+            pending_work_defaults,
             pending_wakeups: Vec::new(),
             pending_fiber_apply_cancels: Vec::new(),
             os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new()),
@@ -1955,10 +1981,11 @@ impl ProcessTable {
     /// counter the table spawns from (ADR 0015 C6). The timer wheel still
     /// inherits the generator's node atom so timer refs carry the live name.
     pub fn with_arc_pid_gen(pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
-        Self::with_arc_pid_gen_and_spawn_defaults(
+        Self::with_arc_pid_gen_and_defaults(
             pid_gen,
             atom_table,
             Arc::new(SpawnDefaultsStore::new()),
+            Arc::new(PendingWorkDefaultsStore::new()),
         )
     }
 
@@ -1968,13 +1995,30 @@ impl ProcessTable {
         atom_table: Arc<AtomTable>,
         spawn_defaults: Arc<SpawnDefaultsStore>,
     ) -> Self {
+        Self::with_arc_pid_gen_and_defaults(
+            pid_gen,
+            atom_table,
+            spawn_defaults,
+            Arc::new(PendingWorkDefaultsStore::new()),
+        )
+    }
+
+    /// Create a table with shared PID state and both VM-owned default stores.
+    pub fn with_arc_pid_gen_and_defaults(
+        pid_gen: Arc<PidGenerator>,
+        atom_table: Arc<AtomTable>,
+        spawn_defaults: Arc<SpawnDefaultsStore>,
+        pending_work_defaults: Arc<PendingWorkDefaultsStore>,
+    ) -> Self {
         let timers = TimerWheel::with_node(pid_gen.node().clone());
         Self {
             processes: LocalPidMap::new(),
+            pending_work_limited_processes: HashSet::new(),
             pid_gen,
             wire_node_alias: None,
             atom_table,
             spawn_defaults,
+            pending_work_defaults,
             pending_wakeups: Vec::new(),
             pending_fiber_apply_cancels: Vec::new(),
             os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new()),
@@ -2529,6 +2573,82 @@ impl ProcessTable {
     /// The VM-owned defaults used by subsequent spawns on this table.
     pub fn spawn_defaults(&self) -> &SpawnDefaultsStore {
         &self.spawn_defaults
+    }
+
+    /// The VM-owned defaults used to resolve effective pending-work limits.
+    pub fn pending_work_defaults(&self) -> &PendingWorkDefaultsStore {
+        &self.pending_work_defaults
+    }
+
+    /// Clone the store shared by sibling process tables in this VM.
+    #[must_use]
+    pub fn pending_work_defaults_store(&self) -> Arc<PendingWorkDefaultsStore> {
+        Arc::clone(&self.pending_work_defaults)
+    }
+
+    /// Resolve one resident process's effective pending-work limits.
+    #[must_use]
+    pub fn effective_pending_work_limits(&self, pid: &ErlPid) -> Option<PendingWorkLimits> {
+        let process = self.get(pid)?;
+        Some(
+            self.pending_work_defaults
+                .effective(process.pending_work_limits()),
+        )
+    }
+
+    /// Resolve one effective finite pending-work limit for a local process.
+    ///
+    /// The scheduler calls this for a pid it is already driving. The common
+    /// inherit-only path reads the shared defaults and checks the small
+    /// constrained-process key set without probing the process map. A process
+    /// lookup is needed only when this pid actually carries local constraints.
+    #[must_use]
+    pub fn effective_pending_work_limit(
+        &self,
+        pid: &ErlPid,
+        kind: PendingWorkKind,
+    ) -> Option<PendingWorkLimit> {
+        let defaults = self.pending_work_defaults.get();
+        let inherited = match kind {
+            PendingWorkKind::PendingMessages => defaults.pending_messages(),
+            PendingWorkKind::PendingSignals => defaults.pending_signals(),
+        };
+        if self.pending_work_limited_processes.is_empty() {
+            return inherited;
+        }
+
+        let key = self.local_pid_key(pid)?;
+        if !self.pending_work_limited_processes.contains(&key) {
+            return inherited;
+        }
+
+        let process = self.processes.get_by_key(key)?;
+        let effective = defaults.tightened_with(process.pending_work_limits());
+        match kind {
+            PendingWorkKind::PendingMessages => effective.pending_messages(),
+            PendingWorkKind::PendingSignals => effective.pending_signals(),
+        }
+    }
+
+    /// Return whether any resident process has explicit pending-work constraints.
+    #[must_use]
+    pub fn has_pending_work_limited_processes(&self) -> bool {
+        !self.pending_work_limited_processes.is_empty()
+    }
+
+    /// Iterate only resident processes with explicit pending-work constraints.
+    ///
+    /// Scheduler enforcement uses this candidate set when both VM defaults
+    /// are unbounded, keeping work proportional to explicitly limited
+    /// processes instead of all resident processes.
+    pub fn pending_work_limited_pids(&self) -> impl Iterator<Item = ErlPid> + '_ {
+        self.pending_work_limited_processes
+            .iter()
+            .filter_map(|key| {
+                self.processes
+                    .get_by_key(*key)
+                    .map(|process| process.canonical_pid().clone())
+            })
     }
 
     /// Re-intern an atom through this table so its packed index resolves via
@@ -4091,6 +4211,8 @@ impl ProcessTable {
             _ => return None,
         }
         let mut process = self.processes.remove(pid)?;
+        self.pending_work_limited_processes
+            .remove(&LocalPidMap::local_key(pid));
         // Migrate the `receive ... after T` timer WITH the process. Its live entry
         // sits in THIS (origin) scheduler's per-table timer wheel, which the
         // destination cannot see; left behind, it fires here with the process gone
@@ -4116,6 +4238,10 @@ impl ProcessTable {
     /// identity sets (pids / refs), not pointers into any table -- identity is
     /// location-independent, so no rewriting is needed on the new home.
     pub fn install_migrated(&mut self, pid: ErlPid, mut process: Process) {
+        if !process.pending_work_limits().is_empty() {
+            self.pending_work_limited_processes
+                .insert(LocalPidMap::local_key(&pid));
+        }
         // Decoupled-delivery (ADR 0022): re-publish the migrated process's
         // producer into the shared directory + REFRESH its home to this scheduler
         // (the process just moved here), so a `Wake` posted after this reaches the
@@ -4166,9 +4292,9 @@ impl ProcessTable {
     /// Returns the new process's canonical PID. The process starts in
     /// `Runnable` state (ready for the scheduler to pick up).
     ///
-    /// **Internal-use only.** This variant does not check the `max_processes`
-    /// limit; it panics if the limit is hit. BEAM code paths must use
-    /// [`Self::try_spawn`] so they can propagate `error:system_limit`.
+    /// **Internal-use only.** This convenience panics when the process limit is
+    /// reached. BEAM code paths must use [`Self::try_spawn`] so they can map the
+    /// typed error correctly.
     ///
     /// # Spawn steps (BEAM-faithful)
     ///
@@ -4183,14 +4309,13 @@ impl ProcessTable {
     /// the run queue.
     pub fn spawn(&mut self, opts: SpawnOpts) -> ErlPid {
         self.spawn_impl(None, opts, false)
-            .expect("ProcessTable::spawn: process limit hit on an internal-only spawn path; use try_spawn from BEAM code")
+            .expect("ProcessTable::spawn: +P process limit reached; use try_spawn to handle SpawnLimitError")
     }
 
     /// Spawn a new process, enforcing the `+P` limit.
     ///
-    /// Returns `Ok(pid)` on success or `Err(SpawnLimitError)` when the table
-    /// has reached `max_processes`. The BIF layer maps the error to
-    /// `error:system_limit`.
+    /// Returns [`SpawnLimitError`] when the table is full. The BIF layer maps
+    /// it to `error:system_limit`.
     ///
     /// OTP: `bif.c::spawn_3` checks the return value of `create_process`
     /// (`erl_process.c`) and raises `EXC_SYSTEM_LIMIT` on failure.
@@ -4227,8 +4352,9 @@ impl ProcessTable {
     /// The link is established before either process runs, closing the
     /// spawn-link race that bare `spawn` + `link` has.
     ///
-    /// **Internal-use only.** Does not check the `max_processes` limit.
-    /// Use [`Self::try_spawn_link`] from BEAM code paths.
+    /// **Internal-use only.** This convenience panics when the `+P` process
+    /// limit is reached. Use [`Self::try_spawn_link`] to handle
+    /// [`SpawnLimitError`].
     ///
     /// OTP citation: `erlang:spawn_link/1,3` -- internally calls
     /// `erts_internal:create_process` with the `link` flag set so the link
@@ -4239,15 +4365,15 @@ impl ProcessTable {
         }
         let child_pid = self
             .spawn_impl(Some(parent_pid.clone()), opts, true)
-            .expect("ProcessTable::spawn_link: process limit hit on an internal-only spawn path; use try_spawn_link from BEAM code");
+            .expect("ProcessTable::spawn_link: +P process limit reached; use try_spawn_link to handle SpawnLimitError");
         Some(child_pid)
     }
 
     /// Spawn a new process and link it to `parent`, enforcing the `+P` limit.
     ///
     /// Returns `Ok(Some(pid))` on success, `Ok(None)` when the parent is not
-    /// in the table (programmer error), and `Err(SpawnLimitError)` when the
-    /// `max_processes` limit is hit.
+    /// in the table (programmer error), and [`SpawnLimitError`] when the `+P`
+    /// process limit is reached.
     pub fn try_spawn_link(
         &mut self,
         parent_pid: &ErlPid,
@@ -4371,7 +4497,7 @@ impl ProcessTable {
 
     /// Internal spawn: issues PID, creates process, optionally links to parent.
     ///
-    /// Returns `Err(SpawnLimitError)` when the `max_processes` limit is reached.
+    /// Returns a typed error before allocating a pid or publishing state.
     fn spawn_impl(
         &mut self,
         parent: Option<ErlPid>,
@@ -4386,6 +4512,7 @@ impl ProcessTable {
             return Err(SpawnLimitError);
         }
 
+        let has_pending_work_limits = !opts.pending_work_limits.is_empty();
         let erl_pid = self.pid_gen.next();
         let pid = Pid::new(erl_pid.clone());
         let defaults = self.spawn_defaults.get();
@@ -4413,6 +4540,10 @@ impl ProcessTable {
         }
 
         self.processes.insert(erl_pid.clone(), process);
+        if has_pending_work_limits {
+            self.pending_work_limited_processes
+                .insert(LocalPidMap::local_key(&erl_pid));
+        }
 
         // Record the pid in the node-global live set (K-A chunk 5f), so a
         // cross-scheduler `is_process_alive` sees it even when it is later homed
@@ -6701,6 +6832,8 @@ impl ProcessTable {
             proc.status = ProcessStatus::Exited;
         }
         self.processes.remove(pid);
+        self.pending_work_limited_processes
+            .remove(&LocalPidMap::local_key(pid));
         // Decoupled-delivery (ADR 0022): scrub the dead pid's producer entry from
         // the shared directory in the same path that removes the `Process`. No-op
         // at +S 1, and for a never-published pid.
@@ -6823,6 +6956,8 @@ impl ProcessTable {
             proc.status = ProcessStatus::Exited;
         }
         self.processes.remove(pid);
+        self.pending_work_limited_processes
+            .remove(&LocalPidMap::local_key(pid));
         // Decoupled-delivery (ADR 0022): scrub the dead pid's producer entry from
         // the shared directory in the same path that removes the `Process`. No-op
         // at +S 1, and for a never-published pid.
@@ -7281,6 +7416,9 @@ impl ProcessTable {
     /// state; Rust-side heap is NOT included (`dreamvm:native_info` owns that).
     pub fn process_summary(&self, pid: &ErlPid) -> Option<dreamvm_bif_traits::ProcessSummary> {
         let proc = self.processes.get(pid)?;
+        let pending_work_limits = self
+            .pending_work_defaults
+            .effective(proc.pending_work_limits());
         Some(dreamvm_bif_traits::ProcessSummary {
             pid: pid.clone(),
             registered_name: self.registered_name(pid),
@@ -7288,6 +7426,12 @@ impl ProcessTable {
             message_queue_len: proc.inbox.message_len(),
             pending_message_count: proc.pending_message_len(),
             pending_signal_count: proc.pending_signal_len(),
+            pending_message_limit: pending_work_limits
+                .pending_messages()
+                .map(PendingWorkLimit::get),
+            pending_signal_limit: pending_work_limits
+                .pending_signals()
+                .map(PendingWorkLimit::get),
             heap_words: proc.heap.young_len() + proc.heap.old_len(),
             reductions: proc.reductions,
             initial_call: proc
@@ -11099,7 +11243,7 @@ mod tests {
     // +P process-limit enforcement (#res-1)
     // -----------------------------------------------------------------------
 
-    /// `try_spawn` returns `Err(SpawnLimitError)` once the limit is hit, matching
+    /// `try_spawn` returns `SpawnLimitError` once the limit is hit, matching
     /// OTP's `error:system_limit` shape from `create_process`.
     ///
     /// OTP source: `bif.c::spawn_3` checks the return value of `create_process`
@@ -11120,7 +11264,7 @@ mod tests {
 
         // One over the limit must fail.
         let result = t.try_spawn(SpawnOpts::default());
-        assert!(result.is_err(), "try_spawn must return Err at limit");
+        assert_eq!(result, Err(SpawnLimitError));
     }
 
     /// `try_spawn_link` also enforces the limit.
@@ -11135,13 +11279,207 @@ mod tests {
         // One more spawn to fill the table.
         t.try_spawn(SpawnOpts::default()).expect("second spawn ok");
 
-        // Now the table is at capacity; try_spawn_link must return Err(SpawnLimitError).
+        // Now the table is at capacity; try_spawn_link must return SpawnLimitError.
         let result = t.try_spawn_link(&parent, SpawnOpts::default());
         assert_eq!(
             result,
             Err(SpawnLimitError),
             "try_spawn_link must return Err at limit"
         );
+    }
+
+    fn pending_work_limit(value: u64) -> PendingWorkLimit {
+        PendingWorkLimit::new(value).expect("valid test pending-work limit")
+    }
+
+    #[test]
+    fn process_limit_above_vm_default_is_accepted_and_effective_vm_wins() {
+        let mut table = table();
+        table
+            .pending_work_defaults()
+            .set(PendingWorkLimits::new().with_pending_messages(pending_work_limit(10)));
+        let pid = table
+            .try_spawn(SpawnOpts {
+                pending_work_limits: PendingWorkLimits::new()
+                    .with_pending_messages(pending_work_limit(20)),
+                ..SpawnOpts::default()
+            })
+            .expect("a process-local ceiling cannot weaken the VM ceiling");
+        assert_eq!(
+            table.effective_pending_work_limit(&pid, PendingWorkKind::PendingMessages),
+            Some(pending_work_limit(10))
+        );
+    }
+
+    #[test]
+    fn live_vm_changes_compose_with_a_resident_process_constraint() {
+        let mut table = table();
+        table
+            .pending_work_defaults()
+            .set(PendingWorkLimits::new().with_pending_messages(pending_work_limit(100)));
+        let pid = table
+            .try_spawn(SpawnOpts {
+                pending_work_limits: PendingWorkLimits::new()
+                    .with_pending_messages(pending_work_limit(80)),
+                ..SpawnOpts::default()
+            })
+            .unwrap();
+        assert_eq!(
+            table.effective_pending_work_limit(&pid, PendingWorkKind::PendingMessages),
+            Some(pending_work_limit(80))
+        );
+
+        table
+            .pending_work_defaults()
+            .set(PendingWorkLimits::new().with_pending_messages(pending_work_limit(50)));
+        assert_eq!(
+            table.effective_pending_work_limit(&pid, PendingWorkKind::PendingMessages),
+            Some(pending_work_limit(50))
+        );
+
+        table
+            .pending_work_defaults()
+            .set(PendingWorkLimits::new().with_pending_messages(pending_work_limit(200)));
+        assert_eq!(
+            table.effective_pending_work_limit(&pid, PendingWorkKind::PendingMessages),
+            Some(pending_work_limit(80))
+        );
+    }
+
+    #[test]
+    fn vm_tightening_does_not_make_the_same_process_spec_fail_on_restart() {
+        let mut table = table();
+        let opts = SpawnOpts {
+            pending_work_limits: PendingWorkLimits::new()
+                .with_pending_messages(pending_work_limit(100)),
+            ..SpawnOpts::default()
+        };
+        table.try_spawn(opts.clone()).unwrap();
+        table
+            .pending_work_defaults()
+            .set(PendingWorkLimits::new().with_pending_messages(pending_work_limit(50)));
+        let restarted = table
+            .try_spawn(opts)
+            .expect("VM tightening must not turn a safe process spec into a spawn-limit error");
+
+        assert_eq!(
+            table.effective_pending_work_limit(&restarted, PendingWorkKind::PendingMessages),
+            Some(pending_work_limit(50))
+        );
+    }
+
+    #[test]
+    fn pending_work_defaults_are_shared_by_siblings_but_isolated_between_vms() {
+        let atoms = Arc::new(AtomTable::default());
+        let pid_gen = Arc::new(PidGenerator::local());
+        let spawn_defaults = Arc::new(SpawnDefaultsStore::new());
+        let pending_work_defaults = Arc::new(PendingWorkDefaultsStore::new());
+        let first = ProcessTable::with_arc_pid_gen_and_defaults(
+            Arc::clone(&pid_gen),
+            Arc::clone(&atoms),
+            Arc::clone(&spawn_defaults),
+            Arc::clone(&pending_work_defaults),
+        );
+        let sibling = ProcessTable::with_arc_pid_gen_and_defaults(
+            pid_gen,
+            Arc::clone(&atoms),
+            spawn_defaults,
+            pending_work_defaults,
+        );
+        let separate_vm = ProcessTable::new(atoms);
+
+        first
+            .pending_work_defaults()
+            .set(PendingWorkLimits::new().with_pending_signals(pending_work_limit(7)));
+        assert_eq!(
+            sibling.pending_work_defaults().get().pending_signals(),
+            Some(pending_work_limit(7))
+        );
+        assert!(separate_vm.pending_work_defaults().get().is_empty());
+    }
+
+    #[test]
+    fn ordinary_process_keeps_unbounded_queue_lookup_on_the_inherit_fast_path() {
+        let mut table = table();
+        let pid = table.try_spawn(SpawnOpts::default()).unwrap();
+
+        assert!(table.pending_work_defaults().get().is_empty());
+        assert!(!table.has_pending_work_limited_processes());
+        assert!(table.get(&pid).unwrap().pending_work_limits().is_empty());
+        assert_eq!(
+            table.effective_pending_work_limit(&pid, PendingWorkKind::PendingMessages),
+            None
+        );
+        assert_eq!(
+            table.effective_pending_work_limit(&pid, PendingWorkKind::PendingSignals),
+            None
+        );
+        assert!(table.get(&pid).unwrap().pending_work_limits().is_empty());
+    }
+
+    #[test]
+    fn pending_work_constraints_move_with_migrated_process() {
+        let atoms = Arc::new(AtomTable::default());
+        let pid_gen = Arc::new(PidGenerator::local());
+        let spawn_defaults = Arc::new(SpawnDefaultsStore::new());
+        let pending_work_defaults = Arc::new(PendingWorkDefaultsStore::new());
+        pending_work_defaults
+            .set(PendingWorkLimits::new().with_pending_messages(pending_work_limit(100)));
+        let mut owner = ProcessTable::with_arc_pid_gen_and_defaults(
+            Arc::clone(&pid_gen),
+            Arc::clone(&atoms),
+            Arc::clone(&spawn_defaults),
+            Arc::clone(&pending_work_defaults),
+        );
+        let mut sibling = ProcessTable::with_arc_pid_gen_and_defaults(
+            pid_gen,
+            atoms,
+            spawn_defaults,
+            pending_work_defaults,
+        );
+        let pid = owner
+            .try_spawn(SpawnOpts {
+                pending_work_limits: PendingWorkLimits::new()
+                    .with_pending_messages(pending_work_limit(25)),
+                ..SpawnOpts::default()
+            })
+            .unwrap();
+
+        let process = owner.pack_for_migration(&pid).expect("process migrates");
+        assert!(!owner.has_pending_work_limited_processes());
+        sibling.install_migrated(pid.clone(), process);
+        assert!(sibling.has_pending_work_limited_processes());
+        assert_eq!(
+            sibling
+                .effective_pending_work_limit(&pid, PendingWorkKind::PendingMessages)
+                .map(PendingWorkLimit::get),
+            Some(25)
+        );
+    }
+
+    #[test]
+    fn process_summary_distinguishes_current_counts_from_effective_limits() {
+        let mut table = table();
+        table.pending_work_defaults().set(
+            PendingWorkLimits::new()
+                .with_pending_messages(pending_work_limit(100))
+                .with_pending_signals(pending_work_limit(50)),
+        );
+        let pid = table
+            .try_spawn(SpawnOpts {
+                pending_work_limits: PendingWorkLimits::new()
+                    .with_pending_messages(pending_work_limit(10)),
+                ..SpawnOpts::default()
+            })
+            .unwrap();
+        assert!(table.send(&pid, Term::from(1i64)));
+        assert!(table.send(&pid, Term::from(2i64)));
+
+        let summary = table.process_summary(&pid).expect("resident process");
+        assert_eq!(summary.pending_message_count, 2);
+        assert_eq!(summary.pending_signal_count, 0);
+        assert_eq!(summary.pending_message_limit, Some(10));
+        assert_eq!(summary.pending_signal_limit, Some(50));
     }
 
     /// A pid on a *remote* node, as carried by an inbound DOP_SPAWN_REQUEST.

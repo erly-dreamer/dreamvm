@@ -35,6 +35,10 @@ pub struct ProcessSummary {
     pub pending_message_count: usize,
     /// Process signals admitted but not yet folded or handled.
     pub pending_signal_count: usize,
+    /// Effective pending-message limit, or `None` when unbounded.
+    pub pending_message_limit: Option<u64>,
+    /// Effective pending-signal limit, or `None` when unbounded.
+    pub pending_signal_limit: Option<u64>,
     /// VM-tracked heap words (young + old).
     ///
     /// This does not include Rust heap allocations owned by a native process.

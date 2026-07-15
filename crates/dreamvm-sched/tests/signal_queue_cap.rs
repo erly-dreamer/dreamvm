@@ -169,7 +169,7 @@ fn expect_tagged_int(result: &Term) -> (String, i64) {
 #[test]
 fn signal_queue_cap_breach_kills_with_typed_reason() {
     let mut sched = make_scheduler();
-    sched.set_max_signal_queue_len(10);
+    sched.set_max_signal_queue_len(10).unwrap();
     assert_eq!(sched.max_signal_queue_len(), 10, "cap wired through");
 
     let pid = spawn_parked(&mut sched);
@@ -255,7 +255,7 @@ fn signal_queue_cap_off_is_byte_for_byte_c_beam() {
 #[test]
 fn signal_queue_cap_below_threshold_drains_normally() {
     let mut sched = make_scheduler();
-    sched.set_max_signal_queue_len(50);
+    sched.set_max_signal_queue_len(50).unwrap();
 
     let pid = spawn_parked(&mut sched);
 
@@ -293,7 +293,7 @@ fn signal_queue_cap_fires_exactly_at_boundary() {
     // N, flood EXACTLY N, and assert the kill fires -- the boundary case the
     // `>=` (not `>`) comparison pins.
     let mut sched = make_scheduler();
-    sched.set_max_signal_queue_len(16);
+    sched.set_max_signal_queue_len(16).unwrap();
 
     let pid = spawn_parked(&mut sched);
     flood_link_signals(&mut sched, &pid, 16);
@@ -319,7 +319,7 @@ fn signal_queue_cap_fires_exactly_at_boundary() {
 #[test]
 fn signal_queue_cap_one_under_boundary_survives() {
     let mut sched = make_scheduler();
-    sched.set_max_signal_queue_len(16);
+    sched.set_max_signal_queue_len(16).unwrap();
 
     let pid = spawn_parked(&mut sched);
     // 15 = cap - 1: must NOT trip; the process drains and survives.

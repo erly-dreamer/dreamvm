@@ -3070,12 +3070,12 @@ async fn run_node(
     // `ModuleNotLoaded` auto-load hook respects Embedded mode (no disk search).
     scheduler.set_boot_mode(config.boot.boot_mode);
 
-    // M3: wire the DREAM-only mailbox hard cap (`[resilience]
-    // max_message_queue_len`). `None` -> `0` (OFF / unbounded), the default,
-    // which keeps the mailbox path byte-for-byte C BEAM. A non-zero value arms
-    // the additive cap enforced at the O3 slot-boundary check.
+    // Wire the optional mailbox hard cap. An absent setting leaves the VM
+    // unbounded; a finite value arms the additional owner-boundary check.
     if let Some(cap) = config.scheduler.max_message_queue_len {
-        scheduler.set_max_message_queue_len(cap);
+        scheduler
+            .set_max_message_queue_len(cap)
+            .map_err(|error| DaemonError::usage(error.to_string()))?;
         tracing::info!(
             max_message_queue_len = cap,
             "[resilience] mailbox hard cap armed; processes exceeding it are \
@@ -3083,12 +3083,11 @@ async fn run_node(
         );
     }
 
-    // M5: wire the DREAM-only off-heap (in-transit) signal-queue hard cap
-    // (`[resilience] max_signal_queue_len`). Same OFF-by-default contract as the
-    // mailbox cap above; a non-zero value arms the additive cap enforced at the
-    // same M3 slot-boundary check, so the two caps compose.
+    // Wire the optional pending-signal hard cap under the same unbounded default.
     if let Some(cap) = config.scheduler.max_signal_queue_len {
-        scheduler.set_max_signal_queue_len(cap);
+        scheduler
+            .set_max_signal_queue_len(cap)
+            .map_err(|error| DaemonError::usage(error.to_string()))?;
         tracing::info!(
             max_signal_queue_len = cap,
             "[resilience] signal-queue hard cap armed; processes exceeding it are \

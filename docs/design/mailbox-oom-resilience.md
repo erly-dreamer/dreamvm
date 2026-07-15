@@ -62,20 +62,23 @@ The cap defaults to off because every positive default would change the
 behavior of some valid OTP workload. Configuring it is an explicit resilience
 choice, not an OTP compatibility setting.
 
-## Current boundary
+## Policy boundary
 
-`max_message_queue_len` is one atomic policy value for the VM. DREAM does not
-yet expose a per-process override. Per-process and workload-class resource
-policy is tracked in the interop backlog rather than disguised as an OTP
-`process_flag` that stock BEAM does not recognize.
+Sibling scheduler tables share one live, checked pending-work-default store for
+the VM; separate VMs receive separate stores. `SpawnOpts` may carry process-local
+pending-message or pending-signal constraints. Effective policy takes the
+tighter finite value at each level, so a local value can never exempt a process
+from the VM bound. This algebra also keeps spawn admission independent of live
+default changes. Processes without local constraints inherit the VM policy
+without allocating rare state.
 
 `ProcessSummary::message_queue_len` retains BEAM's meaning: messages currently
 in the inner mailbox. `pending_message_count` is the resilience view. It also
 includes cross-scheduler staging and messages forwarded to async, thread,
 gen_server, supervisor, and runtime-host channels until the receiving body
 takes them. `pending_signal_count` applies the same rule before signals are
-folded or handled. Both the BEAM scheduler and native-only process kernel
-enforce their caps against these complete counts.
+folded or handled. Bytecode processes and every native process home enforce
+their effective limits against these complete counts.
 
 A message-count cap is useful for both on-heap and off-heap queues, but it is
 not a byte limit. On-heap byte growth is covered by `max_heap_size`; an

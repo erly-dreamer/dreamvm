@@ -45,23 +45,18 @@ impl Scheduler {
     /// consume a delivery. Fibers do not pass through the ordinary bytecode
     /// slot epilogue or the Rust-host registry, so this is their corresponding
     /// scheduler boundary.
-    pub(super) fn enforce_fiber_queue_limits(&mut self) {
-        let signal_cap = self
-            .env
-            .max_signal_queue_len
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let message_cap = self
-            .env
-            .max_message_queue_len
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if signal_cap == 0 && message_cap == 0 {
+    pub(super) fn enforce_fiber_pending_work_limits(&mut self) {
+        let defaults = self.kernel.table.pending_work_defaults().get();
+        if defaults.is_empty() && !self.kernel.table.has_pending_work_limited_processes() {
             return;
         }
-
-        let fibers: Vec<_> = self
-            .kernel
-            .table
-            .iter_pids()
+        let candidates: Vec<_> = if defaults.is_empty() {
+            self.kernel.table.pending_work_limited_pids().collect()
+        } else {
+            self.kernel.table.iter_pids().collect()
+        };
+        let fibers: Vec<_> = candidates
+            .into_iter()
             .filter(|pid| {
                 self.kernel
                     .table
@@ -71,15 +66,17 @@ impl Scheduler {
             .collect();
         for pid in fibers {
             let overflow = self.kernel.table.get(&pid).and_then(|process| {
-                if signal_cap > 0 && process.pending_signal_len() as u64 >= signal_cap {
-                    Some(("signal_queue_overflow", signal_cap))
-                } else if message_cap > 0
-                    && process.pending_message_len() as u64 >= message_cap
-                {
-                    Some(("message_queue_overflow", message_cap))
-                } else {
-                    None
-                }
+                let limits = defaults.tightened_with(process.pending_work_limits());
+                let signal_limit = limits.pending_signals();
+                let message_limit = limits.pending_messages();
+                signal_limit
+                    .filter(|limit| process.pending_signal_len() as u64 >= limit.get())
+                    .map(|limit| ("signal_queue_overflow", limit))
+                    .or_else(|| {
+                        message_limit
+                            .filter(|limit| process.pending_message_len() as u64 >= limit.get())
+                            .map(|limit| ("message_queue_overflow", limit))
+                    })
             });
             let Some((reason_name, cap)) = overflow else {
                 continue;
@@ -89,7 +86,7 @@ impl Scheduler {
                 .atom_table
                 .intern(reason_name)
                 .expect("atom table cap");
-            let reason = Term::tuple(vec![Term::atom_indexed(atom), Term::int(cap as i64)]);
+            let reason = Term::tuple(vec![Term::atom_indexed(atom), Term::int(i64::from(cap))]);
             self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
         }
     }
@@ -564,11 +561,49 @@ impl Scheduler {
     /// ordinary drain order. System tasks therefore cannot overtake an older
     /// exit or be acknowledged before their work. Frame introspection uses its
     /// established frame-less fallback after the signal stream is settled.
+    /// Queue limits are checked on both sides of the fold because a trapped
+    /// signal can become a mailbox message.
     pub(crate) fn drain_taskless_process_work(&mut self, pid: &ErlPid) {
+        if let Some(limit) = self.taskless_queue_limit_reached(
+            pid,
+            dreamvm_process::PendingWorkKind::PendingSignals,
+        ) {
+            let reason = Term::tuple2(
+                Term::atom(erly_symbols::Atom::known("signal_queue_overflow")),
+                Term::int(i64::from(limit)),
+            );
+            self.terminate_process_immediately(pid, ExitReason::Abnormal(reason));
+            return;
+        }
         self.drain_native_process_signals(pid);
+        if let Some(limit) = self.taskless_queue_limit_reached(
+            pid,
+            dreamvm_process::PendingWorkKind::PendingMessages,
+        ) {
+            let reason = Term::tuple2(
+                Term::atom(erly_symbols::Atom::known("message_queue_overflow")),
+                Term::int(i64::from(limit)),
+            );
+            self.terminate_process_immediately(pid, ExitReason::Abnormal(reason));
+            return;
+        }
         if self.kernel.table.get(pid).is_some() {
             self.reap_taskless_introspect(pid);
         }
+    }
+
+    fn taskless_queue_limit_reached(
+        &self,
+        pid: &ErlPid,
+        kind: dreamvm_process::PendingWorkKind,
+    ) -> Option<dreamvm_process::PendingWorkLimit> {
+        let limit = self.kernel.table.effective_pending_work_limit(pid, kind)?;
+        let process = self.kernel.table.get(pid)?;
+        let pending = match kind {
+            dreamvm_process::PendingWorkKind::PendingMessages => process.pending_message_len(),
+            dreamvm_process::PendingWorkKind::PendingSignals => process.pending_signal_len(),
+        };
+        (pending as u64 >= limit.get()).then_some(limit)
     }
 
     /// Build the frame-less fallback reply for a parked introspect request on a
@@ -2325,27 +2360,38 @@ impl Scheduler {
             return;
         }
 
+        let pending_work_defaults = self.kernel.table.pending_work_defaults().get();
+        let queue_checks_armed =
+            !pending_work_defaults.is_empty() || self.kernel.table.has_pending_work_limited_processes();
+
         // A native host has no interpreter slot where the ordinary queue-cap
         // checks can run. Enforce the same owner-termination policy around its
         // signal fold and mailbox drive, using the process-owned pending counts
         // so work already handed to an async/thread/service bridge remains
         // visible. No individual message or signal is dropped.
-        let signal_cap = self
-            .env
-            .max_signal_queue_len
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if signal_cap > 0 {
-            let overloaded: Vec<_> = self
-                .kernel
-                .rust_host_pids()
-                .into_iter()
-                .filter(|pid| {
-                    self.kernel.table.get(pid).is_some_and(|process| {
-                        process.pending_signal_len() as u64 >= signal_cap
-                    })
+        let signal_candidates = if pending_work_defaults.pending_signals().is_some() {
+            self.kernel.rust_host_pids()
+        } else if queue_checks_armed {
+            self.kernel.pending_work_limited_rust_host_pids()
+        } else {
+            Vec::new()
+        };
+        let overloaded: Vec<_> = signal_candidates
+            .into_iter()
+            .filter_map(|pid| {
+                self.kernel.table.get(&pid).and_then(|process| {
+                    let limit = self
+                        .kernel
+                        .table
+                        .pending_work_defaults()
+                        .effective(process.pending_work_limits())
+                        .pending_signals()?;
+                    (process.pending_signal_len() as u64 >= limit.get())
+                        .then_some((pid, limit))
                 })
-                .collect();
-            for pid in overloaded {
+            })
+            .collect();
+        for (pid, limit) in overloaded {
                 let atom = self
                     .env
                     .atom_table
@@ -2353,10 +2399,9 @@ impl Scheduler {
                     .expect("atom table cap");
                 let reason = Term::tuple(vec![
                     Term::atom_indexed(atom),
-                    Term::int(signal_cap as i64),
+                    Term::int(i64::from(limit)),
                 ]);
                 self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
-            }
         }
 
         if self.kernel.rust_hosts_is_empty() {
@@ -2364,22 +2409,29 @@ impl Scheduler {
         }
         self.drain_rust_host_signals();
 
-        let message_cap = self
-            .env
-            .max_message_queue_len
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if message_cap > 0 {
-            let overloaded: Vec<_> = self
-                .kernel
-                .rust_host_pids()
-                .into_iter()
-                .filter(|pid| {
-                    self.kernel.table.get(pid).is_some_and(|process| {
-                        process.pending_message_len() as u64 >= message_cap
-                    })
+        let message_candidates = if pending_work_defaults.pending_messages().is_some() {
+            self.kernel.rust_host_pids()
+        } else if queue_checks_armed {
+            self.kernel.pending_work_limited_rust_host_pids()
+        } else {
+            Vec::new()
+        };
+        let overloaded: Vec<_> = message_candidates
+            .into_iter()
+            .filter_map(|pid| {
+                self.kernel.table.get(&pid).and_then(|process| {
+                    let limit = self
+                        .kernel
+                        .table
+                        .pending_work_defaults()
+                        .effective(process.pending_work_limits())
+                        .pending_messages()?;
+                    (process.pending_message_len() as u64 >= limit.get())
+                        .then_some((pid, limit))
                 })
-                .collect();
-            for pid in overloaded {
+            })
+            .collect();
+        for (pid, limit) in overloaded {
                 let atom = self
                     .env
                     .atom_table
@@ -2387,10 +2439,9 @@ impl Scheduler {
                     .expect("atom table cap");
                 let reason = Term::tuple(vec![
                     Term::atom_indexed(atom),
-                    Term::int(message_cap as i64),
+                    Term::int(i64::from(limit)),
                 ]);
                 self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
-            }
         }
 
         if self.kernel.rust_hosts_is_empty() {

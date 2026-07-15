@@ -402,21 +402,24 @@ same unified signal stream means an older fatal exit wins and the unfinished
 task replies `false`; a task-less code check returns `false` because there are
 no BEAM frames to inspect.
 
-At BEAM process slots, the scheduler enforces these optional
-resilience bounds:
+The scheduler and native process owners enforce these optional resilience
+bounds:
 
 - `max_heap_size` follows the process heap policy and exits the process when the
   configured action requires it.
 - `max_message_queue_len` terminates the owner with
-  `{message_queue_overflow, N}` at a boundary.
+  `{message_queue_overflow, N}` at its next owner boundary.
 - `max_signal_queue_len` terminates the owner with
   `{signal_queue_overflow, N}` at slot entry.
 
-A zero queue cap disables the DREAM-specific bound. Caps never silently drop or
-reorder messages or signals. Termination follows the normal exit cascade so
-links, monitors, resource ownership, and reporting remain consistent.
-The native-only process kernel and native host bridge channels do not yet apply
-these queue caps; host-runtime records that API limitation.
+A zero queue cap disables the DREAM-specific bound. Sibling schedulers share
+the VM defaults, and process-local constraints compose by taking the tighter
+finite value. Caps apply to
+bytecode processes and every native home, including native-only VMs; complete
+pending counts remain process-owned across host bridge channels. Enforcement
+never silently drops or reorders messages or signals. Termination follows the
+normal exit cascade so links, monitors, resource ownership, and reporting
+remain consistent.
 
 ## Shutdown
 

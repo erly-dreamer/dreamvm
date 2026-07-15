@@ -43,7 +43,7 @@ fn run_fixture_with_cap(fixture_name: &str, cap: u64) -> Term {
 
     let mut sched = Scheduler::new(atom_table, bif_table);
     if cap > 0 {
-        sched.set_max_message_queue_len(cap);
+        sched.set_max_message_queue_len(cap).unwrap();
         assert_eq!(sched.max_message_queue_len(), cap, "cap wired through");
     } else {
         assert_eq!(sched.max_message_queue_len(), 0, "cap defaults OFF");

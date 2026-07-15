@@ -116,11 +116,6 @@ pub struct ProcessKernel {
     external_ingress_notify: Arc<tokio::sync::Notify>,
     reply_scope: ReplyScope,
     resource_owner_registry: Arc<ResourceOwnerRegistry>,
-    /// Native-only pending-message backstop. The BEAM scheduler keeps the
-    /// corresponding VM setting in its shared environment.
-    max_message_queue_len: AtomicU64,
-    /// Native-only pending-signal backstop.
-    max_signal_queue_len: AtomicU64,
     /// VM-wide collection totals used by BEAM-visible system GC requests.
     ///
     /// Native-only kernels cannot receive `erts_internal` system tasks. In a
@@ -229,8 +224,6 @@ impl ProcessKernel {
             external_ingress_notify: Arc::new(tokio::sync::Notify::new()),
             reply_scope,
             resource_owner_registry: Arc::new(ResourceOwnerRegistry::new()),
-            max_message_queue_len: AtomicU64::new(0),
-            max_signal_queue_len: AtomicU64::new(0),
             #[cfg(feature = "beam")]
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
         }
@@ -748,6 +741,14 @@ impl ProcessKernel {
             .collect()
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn pending_work_limited_rust_host_pids(&self) -> Vec<ErlPid> {
+        self.table
+            .pending_work_limited_pids()
+            .filter(|pid| self.rust_hosts.iter().any(|host| host.pid() == pid))
+            .collect()
+    }
+
     /// Notify a native host of process exit and release closed host drivers.
     pub(crate) fn notify_rust_host_exit(&mut self, pid: &ErlPid, reason: Term) {
         for host in self.rust_hosts.iter_mut().filter(|host| host.pid() == pid) {
@@ -784,9 +785,8 @@ impl ProcessKernel {
         progressed |= self.drain_host_ops();
         progressed |= self.drain_queries();
         progressed |= self.drain_spawn_requests();
-        progressed |= self.enforce_pending_signal_limit();
+        progressed |= self.enforce_pending_limits();
         progressed |= self.drain_native_signals();
-        progressed |= self.enforce_pending_message_limit();
         progressed |= self.drive_hosts();
         progressed |= self.drive_fibers();
         self.finish_quiescence_fences();
@@ -800,68 +800,120 @@ impl ProcessKernel {
     /// Set the native-only per-process pending-message backstop. Zero disables
     /// the limit. A process at or above the limit exits through the ordinary
     /// cascade with `{message_queue_overflow, Limit}`.
-    pub fn set_max_message_queue_len(&self, cap: u64) {
-        self.max_message_queue_len.store(cap, Ordering::Relaxed);
+    pub fn set_max_message_queue_len(
+        &self,
+        cap: u64,
+    ) -> Result<(), dreamvm_process::PendingWorkLimitError> {
+        let limit = if cap == 0 {
+            None
+        } else {
+            Some(dreamvm_process::PendingWorkLimit::new(cap)?)
+        };
+        self.table
+            .pending_work_defaults()
+            .set_limit(dreamvm_process::PendingWorkKind::PendingMessages, limit);
+        Ok(())
     }
 
     /// Current native-only pending-message backstop.
     pub fn max_message_queue_len(&self) -> u64 {
-        self.max_message_queue_len.load(Ordering::Relaxed)
+        self.table
+            .pending_work_defaults()
+            .get()
+            .pending_messages()
+            .map(dreamvm_process::PendingWorkLimit::get)
+            .unwrap_or(0)
     }
 
     /// Set the native-only per-process pending-signal backstop. Zero disables
     /// the limit. A process at or above the limit exits through the ordinary
     /// cascade with `{signal_queue_overflow, Limit}`.
-    pub fn set_max_signal_queue_len(&self, cap: u64) {
-        self.max_signal_queue_len.store(cap, Ordering::Relaxed);
+    pub fn set_max_signal_queue_len(
+        &self,
+        cap: u64,
+    ) -> Result<(), dreamvm_process::PendingWorkLimitError> {
+        let limit = if cap == 0 {
+            None
+        } else {
+            Some(dreamvm_process::PendingWorkLimit::new(cap)?)
+        };
+        self.table
+            .pending_work_defaults()
+            .set_limit(dreamvm_process::PendingWorkKind::PendingSignals, limit);
+        Ok(())
     }
 
     /// Current native-only pending-signal backstop.
     pub fn max_signal_queue_len(&self) -> u64 {
-        self.max_signal_queue_len.load(Ordering::Relaxed)
+        self.table
+            .pending_work_defaults()
+            .get()
+            .pending_signals()
+            .map(dreamvm_process::PendingWorkLimit::get)
+            .unwrap_or(0)
     }
 
-    fn enforce_pending_signal_limit(&mut self) -> bool {
-        let cap = self.max_signal_queue_len();
-        self.enforce_pending_limit(cap, true)
-    }
-
-    fn enforce_pending_message_limit(&mut self) -> bool {
-        let cap = self.max_message_queue_len();
-        self.enforce_pending_limit(cap, false)
-    }
-
-    fn enforce_pending_limit(&mut self, cap: u64, signals: bool) -> bool {
-        if cap == 0 {
+    fn enforce_pending_limits(&mut self) -> bool {
+        let defaults = self.table.pending_work_defaults().get();
+        if defaults.is_empty() && !self.table.has_pending_work_limited_processes() {
             return false;
         }
-        let overloaded: Vec<_> = self
-            .table
-            .iter_pids()
-            .filter(|pid| {
-                self.table.get(pid).is_some_and(|process| {
-                    let pending = if signals {
-                        process.pending_signal_len()
-                    } else {
-                        process.pending_message_len()
-                    };
-                    pending as u64 >= cap
-                })
-            })
-            .collect();
-        let reason_atom = if signals {
-            "signal_queue_overflow"
+        let overloaded = if defaults.is_empty() {
+            Self::collect_queue_overloads(&self.table, self.table.pending_work_limited_pids())
         } else {
-            "message_queue_overflow"
+            Self::collect_queue_overloads(&self.table, self.table.iter_pids())
         };
-        for pid in &overloaded {
+        for (pid, kind, cap) in &overloaded {
+            let reason_atom = match kind {
+                dreamvm_process::PendingWorkKind::PendingSignals => "signal_queue_overflow",
+                dreamvm_process::PendingWorkKind::PendingMessages => "message_queue_overflow",
+            };
             let reason = Term::tuple2(
                 Term::atom(erly_symbols::Atom::known(reason_atom)),
-                Term::int(cap as i64),
+                Term::int(i64::from(*cap)),
             );
             self.terminate_process(pid, ExitReason::Abnormal(reason));
         }
         !overloaded.is_empty()
+    }
+
+    fn collect_queue_overloads(
+        table: &ProcessTable,
+        pids: impl Iterator<Item = ErlPid>,
+    ) -> Vec<(
+        ErlPid,
+        dreamvm_process::PendingWorkKind,
+        dreamvm_process::PendingWorkLimit,
+    )> {
+        pids.filter_map(|pid| {
+            let process = table.get(&pid)?;
+            let limits = table
+                .pending_work_defaults()
+                .effective(process.pending_work_limits());
+            limits
+                .pending_signals()
+                .filter(|limit| process.pending_signal_len() as u64 >= limit.get())
+                .map(|limit| {
+                    (
+                        pid.clone(),
+                        dreamvm_process::PendingWorkKind::PendingSignals,
+                        limit,
+                    )
+                })
+                .or_else(|| {
+                    limits
+                        .pending_messages()
+                        .filter(|limit| process.pending_message_len() as u64 >= limit.get())
+                        .map(|limit| {
+                            (
+                                pid.clone(),
+                                dreamvm_process::PendingWorkKind::PendingMessages,
+                                limit,
+                            )
+                        })
+                })
+        })
+        .collect()
     }
 
     /// Park briefly while waiting for local ingress.
@@ -1408,8 +1460,41 @@ impl ProcessKernel {
             .chain(self.fibers.keys().cloned())
             .collect();
         let mut progressed = false;
-        for pid in pids {
-            progressed |= self.drain_native_process_signals(&pid);
+        for pid in &pids {
+            progressed |= self.drain_native_process_signals(pid);
+        }
+        let defaults = self.table.pending_work_defaults().get();
+        let candidates = if defaults.pending_messages().is_some() {
+            pids
+        } else if !self.table.has_pending_work_limited_processes() {
+            return progressed;
+        } else {
+            self.table
+                .pending_work_limited_pids()
+                .filter(|limited| pids.iter().any(|native| native == limited))
+                .collect()
+        };
+        // A folded signal can become a mailbox message. Recheck only the
+        // native homes selected by VM policy or a process-local constraint. With
+        // unbounded defaults, ordinary native homes do no post-fold work.
+        let overloaded: Vec<_> = candidates
+            .into_iter()
+            .filter_map(|pid| {
+                self.table.get(&pid).and_then(|process| {
+                    let limit = defaults
+                        .tightened_with(process.pending_work_limits())
+                        .pending_messages()?;
+                    (process.pending_message_len() as u64 >= limit.get()).then_some((pid, limit))
+                })
+            })
+            .collect();
+        for (pid, limit) in overloaded {
+            let reason = Term::tuple2(
+                Term::atom(erly_symbols::Atom::known("message_queue_overflow")),
+                Term::int(i64::from(limit)),
+            );
+            self.terminate_process(&pid, ExitReason::Abnormal(reason));
+            progressed = true;
         }
         progressed
     }
@@ -2346,7 +2431,7 @@ mod tests {
     #[test]
     fn native_signal_limit_uses_typed_overflow_reason() {
         let mut kernel = ProcessKernel::new();
-        kernel.set_max_signal_queue_len(1);
+        kernel.set_max_signal_queue_len(1).unwrap();
         let observer = kernel.table.spawn(SpawnOpts::default());
         let target = kernel.table.spawn(SpawnOpts::default());
         let monitor_ref = ErlRef::new(kernel.table.local_node().clone(), 0, &[2])
@@ -2363,7 +2448,7 @@ mod tests {
                 from: DreamPid::new(observer.clone()),
             });
 
-        assert!(kernel.enforce_pending_signal_limit());
+        assert!(kernel.enforce_pending_limits());
         assert!(!kernel.table.is_alive(&target));
         let (_, signal) = kernel
             .table
@@ -2384,6 +2469,48 @@ mod tests {
             ReprView::Atom(atom) if atom.atom().as_str() == "signal_queue_overflow"
         ));
         assert!(matches!(parts[1].view(), ReprView::Int(1)));
+    }
+
+    #[test]
+    fn unbounded_queue_policy_keeps_native_scan_fast_path_disarmed() {
+        let mut kernel = ProcessKernel::new();
+        assert!(kernel.table.pending_work_defaults().get().is_empty());
+        assert!(!kernel.table.has_pending_work_limited_processes());
+        assert!(!kernel.enforce_pending_limits());
+    }
+
+    #[test]
+    fn invalid_legacy_queue_cap_is_typed_and_does_not_mutate_policy() {
+        let kernel = ProcessKernel::new();
+        let rejected = dreamvm_process::PendingWorkLimit::MAX + 1;
+        let error = kernel.set_max_message_queue_len(rejected).unwrap_err();
+        assert_eq!(error.value(), rejected);
+        assert_eq!(kernel.max_message_queue_len(), 0);
+        assert!(kernel.table.pending_work_defaults().get().is_empty());
+    }
+
+    #[test]
+    fn per_process_limit_is_enforced_under_unbounded_vm_default() {
+        let mut kernel = ProcessKernel::new();
+        for _ in 0..100 {
+            kernel.table.spawn(SpawnOpts::default());
+        }
+        let pid = kernel
+            .table
+            .try_spawn(SpawnOpts {
+                pending_work_limits: dreamvm_process::PendingWorkLimits::new()
+                    .with_pending_messages(dreamvm_process::PendingWorkLimit::new(1).unwrap()),
+                ..SpawnOpts::default()
+            })
+            .unwrap();
+        assert_eq!(
+            kernel.table.pending_work_limited_pids().collect::<Vec<_>>(),
+            vec![pid.clone()],
+            "unbounded VM defaults inspect only the explicitly limited process"
+        );
+        assert!(kernel.table.send(&pid, Term::from(1i64)));
+        assert!(kernel.enforce_pending_limits());
+        assert!(!kernel.table.is_alive(&pid));
     }
 
     #[test]

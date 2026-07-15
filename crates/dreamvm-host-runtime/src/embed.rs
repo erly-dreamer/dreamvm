@@ -319,6 +319,10 @@ impl IntoIterator for NativeImportTargets {
 /// Why an embedded [`Vm::start`] refused to boot.
 #[derive(Debug, thiserror::Error)]
 pub enum BootError {
+    /// A configured pending-work limit cannot be represented by the VM.
+    #[error("invalid pending-work limit: {0}")]
+    PendingWorkLimit(#[from] dreamvm_process::PendingWorkLimitError),
+
     /// The binary was compiled with `panic = "abort"`, but native panic
     /// isolation requires unwinding at the call boundary.
     #[error(
@@ -648,16 +652,16 @@ impl VmConfig {
 
     /// Set a VM-wide mailbox length backstop.
     ///
-    /// A non-zero `limit` terminates a BEAM process whose mailbox reaches the
-    /// limit with `{message_queue_overflow, Limit}` at its next scheduler
-    /// boundary. Zero, the default, leaves mailboxes unbounded and preserves
+    /// A non-zero `limit` terminates a process whose complete pending-message
+    /// count reaches the limit with `{message_queue_overflow, Limit}` at its
+    /// next owner boundary. The count remains process-owned while messages move
+    /// through bytecode mailboxes, fibers, async or thread homes, and hosted
+    /// services. Zero, the default, leaves queues unbounded and preserves
     /// ordinary OTP behavior. Messages below the limit are neither dropped nor
     /// reordered.
     ///
-    /// This is a resilience bound for BEAM processes in this VM, not a
-    /// hostile-tenant isolation boundary. Native process homes and hosted
-    /// services currently forward deliveries into separate Rust channels that
-    /// this limit does not count.
+    /// This is a resilience bound for processes in this VM, not a hostile-tenant
+    /// isolation boundary.
     #[must_use]
     pub fn max_message_queue_len(mut self, limit: u64) -> Self {
         self.max_message_queue_len = limit;
@@ -666,15 +670,14 @@ impl VmConfig {
 
     /// Set a VM-wide in-transit signal-queue length backstop.
     ///
-    /// A non-zero `limit` terminates a BEAM process whose pending signal queue
-    /// reaches the limit with `{signal_queue_overflow, Limit}` at its next
-    /// scheduler boundary. Zero, the default, leaves the queue unbounded and
-    /// preserves ordinary OTP behavior. Signals below the limit are neither
-    /// dropped nor reordered.
+    /// A non-zero `limit` terminates a process whose pending signal count reaches
+    /// the limit with `{signal_queue_overflow, Limit}` before that process folds
+    /// the signals. The policy applies to every process home. Zero, the default,
+    /// leaves the queue unbounded and preserves ordinary OTP behavior. Signals
+    /// below the limit are neither dropped nor reordered.
     ///
-    /// This is a resilience bound for BEAM processes in this VM, not a
-    /// hostile-tenant isolation boundary. Native process homes do not currently
-    /// apply this backstop.
+    /// This is a resilience bound for processes in this VM, not a hostile-tenant
+    /// isolation boundary.
     #[must_use]
     pub fn max_signal_queue_len(mut self, limit: u64) -> Self {
         self.max_signal_queue_len = limit;
@@ -833,8 +836,8 @@ impl Vm {
         scheduler
             .native_import_state()
             .set_strict_imports(config.strict_imports);
-        scheduler.set_max_message_queue_len(config.max_message_queue_len);
-        scheduler.set_max_signal_queue_len(config.max_signal_queue_len);
+        scheduler.set_max_message_queue_len(config.max_message_queue_len)?;
+        scheduler.set_max_signal_queue_len(config.max_signal_queue_len)?;
 
         let validation = crate::validate_native_registrations(&mut scheduler);
         if validation.imports.should_fail_boot() {

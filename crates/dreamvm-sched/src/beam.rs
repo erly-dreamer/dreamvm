@@ -1029,10 +1029,11 @@ impl Scheduler {
         let port_id_generator = self.io.port_table.id_generator();
         let pid_gen = self.kernel.table.arc_pid_gen();
         let atom_table = Arc::clone(&env.atom_table);
-        let mut table = ProcessTable::with_arc_pid_gen_and_spawn_defaults(
+        let mut table = ProcessTable::with_arc_pid_gen_and_defaults(
             pid_gen,
             Arc::clone(&atom_table),
             Arc::clone(&env.vm_registries.spawn_defaults),
+            self.kernel.table.pending_work_defaults_store(),
         );
         table.set_os_signal_inbox(Arc::clone(&env.vm_registries.os_signal_inbox));
         if let Some(lookup) = self.kernel.table.export_lookup() {
@@ -1361,46 +1362,74 @@ impl Scheduler {
     /// with `{message_queue_overflow, N}` at its next scheduler slot boundary.
     /// The boot path calls this from the resolved `SchedulerConfig`.
     ///
-    /// Takes `&self` (interior mutability via `AtomicU64`), like
-    /// [`Self::set_dist_buf_busy_limit`].
-    pub fn set_max_message_queue_len(&self, cap: u64) {
-        self.env
-            .max_message_queue_len
-            .store(cap, std::sync::atomic::Ordering::Relaxed);
+    /// Returns an error without changing policy when `cap` is too large to be
+    /// represented in the overflow reason. Takes `&self`; the shared defaults
+    /// store provides interior mutability.
+    pub fn set_max_message_queue_len(
+        &self,
+        cap: u64,
+    ) -> Result<(), dreamvm_process::PendingWorkLimitError> {
+        let limit = if cap == 0 {
+            None
+        } else {
+            Some(dreamvm_process::PendingWorkLimit::new(cap)?)
+        };
+        self.kernel.table.pending_work_defaults().set_limit(
+            dreamvm_process::PendingWorkKind::PendingMessages,
+            limit,
+        );
+        Ok(())
     }
 
     /// Return the configured mailbox hard cap (`0` = OFF). Companion getter for
     /// [`Self::set_max_message_queue_len`].
     pub fn max_message_queue_len(&self) -> u64 {
-        self.env
-            .max_message_queue_len
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.kernel
+            .table
+            .pending_work_defaults()
+            .get()
+            .pending_messages()
+            .map(dreamvm_process::PendingWorkLimit::get)
+            .unwrap_or(0)
     }
 
-    /// Set the DREAM-only off-heap (in-transit) signal-queue hard cap (M5).
+    /// Set the DREAM-only pending-signal hard cap.
     ///
     /// `0` means OFF / unbounded (the default). A non-zero `N` arms the
     /// additive cap: a process whose typed signal queue reaches `N` is
-    /// terminated with `{signal_queue_overflow, N}` at its next scheduler slot
-    /// boundary (the M3-colocated check in `run_loop`). OTP places no length
-    /// bound on the in-transit signal queue, so this is an additive DREAM
-    /// correctness bound; with the default (`0`) the signal-queue path stays
-    /// byte-for-byte C BEAM. Signals are never dropped or reordered.
+    /// terminated with `{signal_queue_overflow, N}` at its next owner boundary.
+    /// OTP places no length bound on the pending signal queue, so the default
+    /// (`0`) preserves OTP's unbounded behavior. Signals are never dropped or
+    /// reordered.
     ///
-    /// Takes `&self` (interior mutability via `AtomicU64`), like
-    /// [`Self::set_max_message_queue_len`].
-    pub fn set_max_signal_queue_len(&self, cap: u64) {
-        self.env
-            .max_signal_queue_len
-            .store(cap, std::sync::atomic::Ordering::Relaxed);
+    /// Returns an error without changing policy when `cap` is too large to be
+    /// represented in the overflow reason.
+    pub fn set_max_signal_queue_len(
+        &self,
+        cap: u64,
+    ) -> Result<(), dreamvm_process::PendingWorkLimitError> {
+        let limit = if cap == 0 {
+            None
+        } else {
+            Some(dreamvm_process::PendingWorkLimit::new(cap)?)
+        };
+        self.kernel.table.pending_work_defaults().set_limit(
+            dreamvm_process::PendingWorkKind::PendingSignals,
+            limit,
+        );
+        Ok(())
     }
 
     /// Return the configured signal-queue hard cap (`0` = OFF). Companion getter
     /// for [`Self::set_max_signal_queue_len`].
     pub fn max_signal_queue_len(&self) -> u64 {
-        self.env
-            .max_signal_queue_len
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.kernel
+            .table
+            .pending_work_defaults()
+            .get()
+            .pending_signals()
+            .map(dreamvm_process::PendingWorkLimit::get)
+            .unwrap_or(0)
     }
 
     /// Set the code-loading mode for this scheduler (task #109).
@@ -6984,6 +7013,66 @@ mod tests {
         // task. The reply route is under test here; runnable scheduling is not.
         // A real task is woken by `drain_table_signal_wakeups`, while a taskless
         // entry deliberately remains outside the run queue.
+    }
+
+    #[test]
+    fn taskless_drain_checks_signal_limits_before_fold_and_message_limits_after() {
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let sender = sched.process_table_mut().spawn(SpawnOpts::default());
+        let signal_limited = sched
+            .process_table_mut()
+            .try_spawn(SpawnOpts {
+                pending_work_limits: dreamvm_process::PendingWorkLimits::new()
+                    .with_pending_signals(
+                        dreamvm_process::PendingWorkLimit::new(1)
+                            .expect("valid pending-work limit"),
+                    ),
+                ..SpawnOpts::default()
+            })
+            .unwrap();
+        sched
+            .process_table_mut()
+            .get_mut(&signal_limited)
+            .unwrap()
+            .push_signal(dreamvm_process::Signal::Exit {
+                from: dreamvm_term::Pid::new(sender.clone()),
+                reason: ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+
+        sched.drain_taskless_process_work(&signal_limited);
+        assert!(!sched.process_table().is_alive(&signal_limited));
+
+        let message_limited = sched
+            .process_table_mut()
+            .try_spawn(SpawnOpts {
+                pending_work_limits: dreamvm_process::PendingWorkLimits::new()
+                    .with_pending_messages(
+                        dreamvm_process::PendingWorkLimit::new(1)
+                            .expect("valid pending-work limit"),
+                    ),
+                ..SpawnOpts::default()
+            })
+            .unwrap();
+        let process = sched
+            .process_table_mut()
+            .get_mut(&message_limited)
+            .unwrap();
+        process.flags.trap_exit = true;
+        process.push_signal(dreamvm_process::Signal::Exit {
+            from: dreamvm_term::Pid::new(sender),
+            reason: ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+            link_exit: false,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+
+        sched.drain_taskless_process_work(&message_limited);
+        assert!(!sched.process_table().is_alive(&message_limited));
     }
 
     /// A `HostOp::Send { LocalPid }` lands in the target mailbox after one

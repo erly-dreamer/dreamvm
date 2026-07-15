@@ -41,7 +41,7 @@ fn vm_with_message_cap(cap: u64) -> SchedulerRuntime {
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let sched = Scheduler::new();
-    sched.set_max_message_queue_len(cap);
+    sched.set_max_message_queue_len(cap).unwrap();
     SchedulerRuntime::spawn(sched)
 }
 

@@ -414,42 +414,6 @@ pub struct Environment {
     /// on other state.
     pub dist_buf_busy_limit: AtomicU64,
 
-    /// DREAM-only mailbox hard cap (`[resilience] max_message_queue_len`).
-    ///
-    /// `0` (the default) leaves mailboxes unbounded, matching OTP. A non-zero
-    /// `N` terminates an owner whose mailbox reaches `N` with
-    /// `{message_queue_overflow, N}` at its next scheduler boundary. Messages
-    /// are not dropped or reordered. This setting is VM-wide.
-    ///
-    /// See `docs/design/mailbox-oom-resilience.md`.
-    pub max_message_queue_len: AtomicU64,
-
-    /// DREAM-only off-heap (in-transit) signal-queue hard cap (the
-    /// `max_message_queue_len` sibling for the outer signal queue).
-    ///
-    /// `0` (the default) means OFF / unbounded: the signal-queue path is
-    /// byte-for-byte C BEAM. OTP places NO length bound on the in-transit
-    /// signal queue (`sig_inq` is an unbounded linked list; `erl_message.h`
-    /// `ErtsSignalInQueue` carries no length field, and `erl_proc_sig_queue.c`
-    /// never rejects an enqueue), so this is an additive DREAM correctness
-    /// bound, not an OTP-mirrored one.
-    ///
-    /// A non-zero `N` arms the cap: a process whose typed signal queue
-    /// (`Process::signal_queue` -- the not-yet-folded Exit / Down / Monitor /
-    /// Link / Unlink signals) reaches `N` is terminated with
-    /// `{signal_queue_overflow, N}` at its next scheduler slot boundary (the
-    /// slot-boundary check in `run_loop`). Signals are never dropped or
-    /// reordered: the whole queue is reclaimed as part of teardown. Every
-    /// signal push that targets a parked process wakes it (Waiting -> Runnable),
-    /// so a flooded target always gets a slot for the check to fire.
-    ///
-    /// VM-wide rather than per-process for the same reason as
-    /// [`Self::max_message_queue_len`]: the single-tenant operator sets one
-    /// policy; a per-process field every process shares unchanged would be a
-    /// costume. `AtomicU64` for `Arc<Environment>` readiness; `Relaxed` per the
-    /// module-level rationale.
-    pub max_signal_queue_len: AtomicU64,
-
     /// VM-global halt trigger.
     ///
     /// Set by whichever scheduler observes a halt request (`init:stop`,
@@ -597,8 +561,6 @@ impl Environment {
             init_args_generation: AtomicU64::new(0),
             boot_mode: AtomicBootMode::new(BootMode::Interactive),
             dist_buf_busy_limit: AtomicU64::new(1_048_576),
-            max_message_queue_len: AtomicU64::new(0),
-            max_signal_queue_len: AtomicU64::new(0),
             halt_cell: SharedHaltCell::new(),
             // Scheduler-set construction replaces this with the configured `+S`.
             scheduler_count: AtomicU32::new(1),

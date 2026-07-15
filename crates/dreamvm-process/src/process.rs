@@ -37,6 +37,7 @@ use erly_symbols::Ref as ErlRef;
 
 use crate::inbox::Inbox;
 use crate::pending::PendingMessageTracker;
+use crate::pending_work_limits::PendingWorkLimits;
 use crate::signal_queue::Signal;
 
 // ---------------------------------------------------------------------------
@@ -1833,6 +1834,12 @@ pub struct SpawnOpts {
     ///
     /// OTP `spawn_opt` option `{message_queue_data, off_heap | on_heap}`.
     pub message_queue_data_off_heap: Option<bool>,
+
+    /// Pending-work limits for this process.
+    ///
+    /// Missing fields add no process-local constraint. Effective policy takes
+    /// the tighter finite value from the live VM defaults and these limits.
+    pub pending_work_limits: PendingWorkLimits,
 }
 
 // ---------------------------------------------------------------------------
@@ -2448,6 +2455,11 @@ impl SpawnIntent {
 /// cluster rather than silently re-inflating the hot record.
 #[derive(Default)]
 pub struct ProcessRareState {
+    /// The process's explicit pending-work constraints.
+    ///
+    /// VM defaults stay in the shared table store. Keeping only an actual
+    /// constraint here leaves the common process's cold-state box unallocated.
+    pub(crate) pending_work_limits: Option<PendingWorkLimits>,
     /// Messages already forwarded out of the VM inbox but not yet received by
     /// this native process body's async or thread execution home.
     pub native_pending_messages: Option<PendingMessageTracker>,
@@ -3097,6 +3109,8 @@ impl Process {
     /// [`Self::new`] remains useful for standalone constructed processes and
     /// applies the ordinary OTP defaults.
     pub fn new_with_defaults(pid: Pid, opts: SpawnOpts, defaults: &SpawnDefaults) -> Self {
+        let pending_work_limits =
+            (!opts.pending_work_limits.is_empty()).then_some(opts.pending_work_limits);
         let initial_heap = opts.min_heap_size.unwrap_or(defaults.min_heap_size);
         // Per-spawn `fullsweep_after` takes precedence over the VM-wide default.
         //
@@ -3164,9 +3178,15 @@ impl Process {
             pending_apply_fun: Vec::new(),
             initial_call: None,
             reductions: 0,
-            // The cold cluster starts unmaterialised; a process that never
-            // touches a rare feature pays nothing for it.
-            rare: None,
+            // An unconstrained process policy is the common case and keeps the
+            // cold cluster unmaterialised. Only an explicit finite constraint
+            // pays for the box.
+            rare: pending_work_limits.map(|pending_work_limits| {
+                Box::new(ProcessRareState {
+                    pending_work_limits: Some(pending_work_limits),
+                    ..ProcessRareState::default()
+                })
+            }),
         }
     }
 
@@ -3201,6 +3221,15 @@ impl Process {
     #[inline]
     pub fn rare_opt(&self) -> Option<&ProcessRareState> {
         self.rare.as_deref()
+    }
+
+    /// Return this process's explicit pending-work constraints without
+    /// materialising cold state.
+    #[must_use]
+    pub fn pending_work_limits(&self) -> PendingWorkLimits {
+        self.rare_opt()
+            .and_then(|rare| rare.pending_work_limits)
+            .unwrap_or_default()
     }
 
     /// Attach the generation-local counter used by a channel-backed native
@@ -3928,6 +3957,30 @@ mod tests {
             p.rare_opt().is_none(),
             "fresh process must have no materialised rare state (links live there)"
         );
+    }
+
+    #[test]
+    fn only_finite_queue_constraints_materialise_rare_state() {
+        let inherited = Process::new(
+            make_pid(),
+            SpawnOpts {
+                pending_work_limits: PendingWorkLimits::new(),
+                ..SpawnOpts::default()
+            },
+        );
+        assert!(inherited.rare_opt().is_none());
+
+        let process_limits = PendingWorkLimits::new().with_pending_messages(
+            crate::PendingWorkLimit::new(10).expect("valid test queue limit"),
+        );
+        let constrained = Process::new(
+            make_pid(),
+            SpawnOpts {
+                pending_work_limits: process_limits,
+                ..SpawnOpts::default()
+            },
+        );
+        assert_eq!(constrained.pending_work_limits(), process_limits);
     }
 
     #[test]
