@@ -1,23 +1,15 @@
-//! Tokio-runtime bridge for `erly-io-host-core`.
+//! Intercept peer processes' `io` output on a tokio-driven Rust node and route
+//! it to a caller-supplied sink.
 //!
-//! `erly-io-host-tokio` is a thin convenience layer that wires
-//! [`erly_io_host_core::IoHost`] into the `erly-node-tokio` drive loop.
-//! It re-exports the core types you need to operate the host and provides a
-//! concrete [`IoHost`] type alias (hiding the mailbox type parameter) plus an
-//! async [`handle_mailbox_event`] helper.
+//! This crate wires [`erly_io_host_core::IoHost`] into the
+//! [`erly_node_tokio::Node`] drive loop. It re-exports the core host types,
+//! exposes a concrete [`IoHost`] alias pinned to the tokio async mailbox, and
+//! provides an async [`handle_mailbox_event`] helper that turns a drained
+//! [`MailboxEvent`] into the substrate event the host understands.
 //!
-//! ## Asymmetry vs the blocking bridge
+//! ## Quick start
 //!
-//! `erly-node-blocking` surfaces inbound `'$gen_call'` messages as
-//! structured `MailboxEvent::GenCall` variants. `erly-node-tokio` does NOT:
-//! its [`MailboxEvent`] has no `GenCall` variant. However, the io_protocol
-//! (`{io_request, From, MRef, Request}`) is a **plain message**, not a
-//! `'$gen_call'`, so this asymmetry is irrelevant here. Both bridges route
-//! inbound messages through [`SubstrateEvent::Message`] identically.
-//!
-//! ## Drive-loop sketch
-//!
-//! ```ignore
+//! ```no_run
 //! use erly_io_host_tokio::{IoHost, IoRequest, IoSink, handle_mailbox_event};
 //! use erly_node_tokio::{Node, NodeConfig};
 //!
@@ -31,32 +23,63 @@
 //!     }
 //! }
 //!
-//! let node = Node::new(config)?;
+//! let node = Node::new(NodeConfig::default())?;
 //! let mut io = {
 //!     let mut sub = node.substrate().await;
 //!     IoHost::with_substrate(&mut sub, StderrSink)?
-//! }; // guard dropped; host persists as IoHost<AsyncMailbox, StderrSink>
+//! };
 //!
-//! loop {
-//!     let event = io.mailbox().recv().await.expect("mailbox alive");
+//! while let Ok(event) = io.mailbox().recv().await {
 //!     handle_mailbox_event(&mut io, &node, event).await?;
 //! }
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! ## Shutdown
+//! ## Background
 //!
-//! `Drop` does **not** unregister the `group_leader` name -- async teardown
-//! is not possible in `Drop`. Call the core's `IoHost::shutdown` explicitly
-//! (via [`IoHost::shutdown`]) before dropping if the node will be reused or
-//! another `IoHost` will be started on the same node.
+//! [`erly_io_host_core`] implements the io_protocol group-leader state machine
+//! and explains the BEAM `io` / group-leader concept the host serves. This
+//! bridge exists because the drive loop that pumps events into the host has a
+//! runtime shape: asynchronous under tokio, blocking in the sibling crate.
+//! Such runtime-specific glue cannot live in the runtime-neutral core, so the
+//! bridge re-exports the core's public types and supplies the one adapter
+//! function that turns a tokio [`MailboxEvent`] into the substrate event the
+//! core consumes.
 //!
-//! See `docs/crates/erly-io-host-tokio.md` for full scope.
+//! ## Main entry points
 //!
-//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! (ADR 0009): depends on `erly-io-host-core` (8), `erly-node-tokio` (7),
-//! and `erly-node-substrate` (6).
+//! - [`IoHost`] - the host handle bound to the tokio `Node`'s async mailbox,
+//!   generic over your [`IoSink`] impl `S`. Construct via
+//!   [`IoHost::with_substrate`] inside a substrate guard; drive it by feeding
+//!   drained events to [`handle_mailbox_event`].
+//! - [`handle_mailbox_event`] - async helper that lifts one [`MailboxEvent`]
+//!   into a substrate event and dispatches it to the host.
+//! - [`IoRequest`], [`IoSink`], [`IoHostError`] - re-exported from
+//!   [`erly_io_host_core`].
+//!
+//! ## Related crates
+//!
+//! - `erly-io-host-core` - the substrate-generic io_protocol group-leader host
+//!   this bridge drives.
+//! - `erly-io-host-blocking` - the blocking sibling, for `!Send`
+//!   single-threaded drivers.
+//! - `erly-node-tokio` - the tokio node whose mailbox and substrate this
+//!   bridge binds to.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The host runs inside your tokio task; [`handle_mailbox_event`]
+//! acquires the node's substrate lock per call and releases it across each
+//! `.await`. The public async surface is cancellation-safe: dropping the
+//! future leaves the host state consistent.
+//!
+//! Limitations: this crate is a thin bridge. Request decoding, the [`IoSink`]
+//! contract, and reply shaping all live in [`erly_io_host_core`]; see that
+//! crate for the full request surface. Teardown is manual: [`IoHost::shutdown`]
+//! must be called explicitly before the host is dropped if the node will be
+//! reused or another host will bind the `group_leader` name, because `Drop`
+//! cannot perform the async unregister.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -69,21 +92,18 @@ use erly_node_tokio::{MailboxEvent, Node, NodeError};
 /// An io_protocol group-leader host bound to the tokio `Node`'s async mailbox
 /// type.
 ///
-/// This is a concrete type alias over
-/// `erly_io_host_core::IoHost<erly_node_tokio::AsyncMailbox, S>`. Consumers
-/// use this alias rather than the generic form; the mailbox type parameter is
-/// hidden at the bridge tier.
+/// Concrete alias for `erly_io_host_core::IoHost<erly_node_tokio::AsyncMailbox, S>`.
+/// Use this rather than the generic form; the mailbox type parameter is an
+/// internal detail of the substrate layer.
 pub type IoHost<S> = erly_io_host_core::IoHost<erly_node_tokio::AsyncMailbox, S>;
 
-/// Feed one [`MailboxEvent`] from the host's async mailbox into the host.
+/// Feed one [`MailboxEvent`] drained from the host's async mailbox into the host.
 ///
-/// Maps `MailboxEvent::Message(t)` -> `SubstrateEvent::Message(t)` and
-/// dispatches to [`IoHost::handle_event`]. All other event types (Exit,
-/// Killed, MonitorDown) are silently ignored -- the io host only acts on
-/// plain `{io_request, ...}` messages.
-///
-/// The io_protocol uses plain `!` messages, NOT `'$gen_call'`; no
-/// `decode_gen_call` step is needed here (unlike `erly-code-host-tokio`).
+/// Lifts `MailboxEvent::Message(t)` into a [`SubstrateEvent::Message`] and
+/// dispatches it to [`IoHost::handle_event`]. All other event types (exit,
+/// monitor-down, killed) are silently ignored: the io host only acts on plain
+/// `{io_request, ...}` messages. The io_protocol is carried by plain `!`
+/// messages rather than `'$gen_call'`, so no gen_call decoding is needed.
 ///
 /// # Errors
 ///
