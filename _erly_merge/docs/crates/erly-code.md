@@ -90,12 +90,13 @@ round trip through an `Adapter`, and feeds replies to these decoders.
 ### Destructive verbs
 
 `code:purge/1` and `code:soft_purge/1` are included in this codec (not
-deferred to a separate control crate) per the session decision for this
-wishlist sweep: mutating verbs land in the existing `-live` crate alongside
-the reads when they belong to the same code-server BIF family. Future
-tier-based feature flags can carve out read-only-by-construction subsets if
-a caller surfaces who needs that property. That carve-out is not earned
-at v0.1.
+deferred to a separate control crate) per the BIF-codec-completeness
+discipline: mutating verbs belong in the codec alongside the reads
+when they share the same code-server BIF family and the same
+encode-RPC-parse-reply shape. Future tier-based feature flags can
+carve out read-only-by-construction subsets if a caller surfaces who
+needs that property. That carve-out is speculative ergonomics, not
+v0.1 scope.
 
 Trust implications: these verbs take the BEAM down a side-effect path with
 real consequences. `purge` kills processes. `soft_purge` changes the
@@ -196,33 +197,48 @@ consolidation discipline.
 
 ### Out of domain
 
-- **`code:load_file/1`, `code:load_binary/3`, `code:load_abs/1`.**
-  Module loading verbs; they cross the boundary from inspection into
-  code-server mutation at the load-path level. A separate crate covering
-  load operations would need a distinct safety and error-model design.
-- **`code:add_path/1`, `code:set_path/1`, `code:del_path/1`, and
-  related code-path manipulation.** Code-path management is a lifecycle
-  concern that belongs in a separate control crate, not alongside
-  stateless BIF codecs.
-- **`code:start_link/0`, `code:start/0`.** Code-server lifecycle verbs.
-  Out of domain for a BIF-wrapper codec.
-- **`code:get_object_code/1`.** Returns the raw `.beam` bytes; closer to
-  a format extraction tool than a code-server status query. Not the same
-  caller profile.
-- **`code:ensure_loaded/1`, `code:ensure_modules_loaded/1`.**
-  Load-on-demand verbs with side effects at the module-loader level;
-  out of the inspection + purge domain this crate covers.
-- **`code:is_loaded/1`.** Superseded by `module_status/1` for callers
-  who need to distinguish loaded/not-loaded; `is_loaded/1` provides less
-  information.
-- **Async / tokio.** ADR 0002 deferral. Foundation crates are sans-io.
+- **`code:get_object_code/1`.** Returns the raw `.beam` bytes;
+  closer to a format extraction tool than a code-server status
+  query. Not the same caller profile.
+- **`code:start_link/0`, `code:start/0`.** Code-server lifecycle
+  verbs. The code server is always running on a functioning
+  node; these are not BIF-style encode-RPC-parse-reply calls a
+  tool builder reaches for.
+- **`code:is_loaded/1`.** Superseded by `module_status/1` for
+  callers who need to distinguish loaded/not-loaded;
+  `is_loaded/1` provides less information.
+- **Async / tokio.** ADR 0002 deferral. Foundation crates are
+  sans-io.
 - **Salsa.** ADR 0003.
 
-(No deferred entries. The `module_status/0` bulk form, `code:get_path/0`,
-and `code:get_mode/0` are implemented in the v0.1 surface -- all three
-pass the tool-builder test for deployment orchestrators inspecting
-code-server state, none has an engineering blocker. The differential
-oracle landed in the same release pass.)
+### Known gaps
+
+The following `code` module BIFs share the same codec shape as
+the v0.1 surface (encode args, send RPC, parse typed reply) and
+belong in this codec per the BIF-codec-completeness discipline.
+The v0.1 reasoning that excluded them ("cross the boundary from
+inspection into code-server mutation," "belongs in a separate
+control crate") is the exact mutation-split pattern the
+discipline rejects: `purge` and `soft_purge` are also mutations,
+and no `-control` sibling exists or is on the roadmap.
+
+- **Module loading: `code:load_file/1`, `code:load_binary/3`,
+  `code:load_abs/1`.** Encode a module name (and binary for
+  `load_binary/3`), parse `{module, _}` success or
+  `{error, Reason}` failure.
+- **Code-path management: `code:add_path/1`, `code:add_pathz/1`,
+  `code:add_patha/1`, `code:del_path/1`, `code:replace_path/2`,
+  `code:set_path/1`.** Encode path string(s), parse `true` /
+  `false` / `{error, bad_directory}` reply.
+- **Load-on-demand: `code:ensure_loaded/1`,
+  `code:ensure_modules_loaded/1`.** Encode module name(s),
+  parse `{module, _}` / `{error, _}` reply. Same shape as
+  `load_file/1`.
+
+The `module_status/0` bulk form, `code:get_path/0`, and
+`code:get_mode/0` are implemented in the v0.1 surface and pass
+the tool-builder test. The differential oracle landed in the
+same release pass.
 
 ## Definition of done for v0.1
 
@@ -361,11 +377,11 @@ None open.
 
 **Mixed read + mutate in one pair.** `purge` and `soft_purge` land here
 alongside the read verbs rather than in a speculative `-control` sibling.
-The session decision: mutating verbs belong in the existing `-live` crate
-when they belong to the same BIF family and there is no stronger
-architectural reason to split. Future feature flags can carve out a
-read-only subset for callers who need that guarantee statically; not
-earned at v0.1.
+The BIF-codec-completeness discipline: mutating verbs belong in the codec
+when they belong to the same BIF family and share the same
+encode-RPC-parse-reply shape. Future feature flags can carve out a
+read-only subset for callers who need that guarantee statically;
+speculative ergonomics, not v0.1 scope.
 
 **`SoftPurgeResult` is a sum type, not a boolean.** OTP's `soft_purge/1`
 returns `boolean()` at the Erlang level, but the two values have distinct
