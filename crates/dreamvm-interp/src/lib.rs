@@ -6272,6 +6272,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                         // Promote curr -> old; curr becomes None.
                         entry.old = entry.curr.take();
                         entry.repr_old = entry.repr.take();
+                        entry.source_path_old = entry.source_path.take();
                         true
                     }
                 },
@@ -44701,6 +44702,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dispatch_code_bif_delete_moves_loaded_filename_with_old_generation() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer, LoadedFilename};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(Pid::new(caller));
+        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let bif_resolver = BifTable::new();
+        let factorial = erly_symbols::Atom::from_utf8(b"factorial").unwrap();
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_path = Some(code_path);
+
+        process.x_regs[0] = Term::atom(factorial.clone());
+        process.x_regs[1] = Term::atom(erly_symbols::Atom::from_utf8(b"cover_compiled").unwrap());
+        process.x_regs[2] =
+            Term::binary(dreamvm_test_fixtures::fixture_bytes("factorial").to_vec());
+        assert!(matches!(
+            dispatch_code_bif(&mut process, &mut ctx, "load_binary", 3, &bif_resolver),
+            Some(Ok(_))
+        ));
+
+        process.x_regs[0] = Term::atom(factorial.clone());
+        assert!(matches!(
+            dispatch_code_bif(&mut process, &mut ctx, "delete", 1, &bif_resolver),
+            Some(Ok(_))
+        ));
+
+        let guard = code_server.lock().unwrap();
+        let entry = guard
+            .entry(&factorial)
+            .expect("deleted module remains as old code");
+        assert!(entry.curr.is_none());
+        assert!(entry.source_path.is_none());
+        assert_eq!(
+            entry.source_path_old.as_ref(),
+            Some(&LoadedFilename::Atom("cover_compiled".to_string()))
+        );
     }
 
     // `code:load_binary/3` with an *atom* filename: which/1 + is_loaded/1 must

@@ -607,6 +607,7 @@ pub(crate) fn dispatch_code_loading_bif(
                         (Some(_), None) => {
                             entry.old = entry.curr.take();
                             entry.repr_old = entry.repr.take();
+                            entry.source_path_old = entry.source_path.take();
                             Outcome::Deleted
                         }
                     },

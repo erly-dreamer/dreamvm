@@ -10,9 +10,10 @@
 //!
 //! Staging never changes the callable generations. A successful hook commits
 //! the complete candidate, moving `curr` to `old` when necessary. A failed hook
-//! drops only the candidate. If `old` or `pending` is occupied, staging is
-//! rejected without changing any generation. [`CodeServer::load_module`] keeps
-//! the older immediate stage-and-commit behavior for callers without a hook
+//! drops only the candidate. Staging is rejected if a candidate is pending or
+//! both callable slots are occupied; an old generation left by deletion does
+//! not block the empty current slot. [`CodeServer::load_module`] keeps the
+//! older immediate stage-and-commit behavior for callers without a hook
 //! transaction.
 //!
 //! OTP source: `lib/kernel/src/code_server.erl` -- `load_code/4` and
@@ -259,8 +260,8 @@ pub enum LoadResult {
     /// The caller should consider running `soft_purge` on the old version
     /// when the old generation is no longer needed.
     Upgraded,
-    /// Immediate load rejected because an `old` generation or pending
-    /// candidate already occupies its slot.
+    /// Immediate load rejected because both callable generations or a pending
+    /// candidate already occupy the available slots.
     ///
     /// OTP's occupied-old case is `{error, not_purged}`. The compatibility API
     /// uses the same result while a staged transaction is in progress.
@@ -273,7 +274,7 @@ pub enum StageModuleError {
     /// The old generation is still resident and must be purged first.
     #[error("old generation for module {module} has not been purged")]
     NotPurged {
-        /// Module whose old slot is occupied.
+        /// Module whose current and old callable slots are both occupied.
         module: Atom,
     },
     /// Another candidate is already awaiting an `on_load` decision.
@@ -538,11 +539,13 @@ impl CodeServer {
 
     /// Stage a candidate generation without changing the callable module.
     ///
-    /// A module may have one pending candidate. Staging is accepted only when
-    /// both the old and pending slots are free; rejection leaves the current
-    /// generation and any existing candidate untouched. `source_path` travels
-    /// with the candidate so commit publishes executable code, loader metadata,
-    /// and filename as one generation.
+    /// A module may have one pending candidate. Staging is rejected when a
+    /// candidate is already pending or both callable slots are occupied. A
+    /// deleted module has an empty current slot and a retained old generation;
+    /// that shape may stage a replacement into the empty current slot.
+    /// Rejection leaves every existing generation untouched. `source_path`
+    /// travels with the candidate so commit publishes executable code, loader
+    /// metadata, and filename as one generation.
     pub fn stage_module(
         &mut self,
         module: Arc<DreamModule>,
@@ -554,7 +557,7 @@ impl CodeServer {
             if entry.pending.is_some() {
                 return Err(StageModuleError::PendingCandidate { module: name });
             }
-            if entry.old.is_some() {
+            if entry.curr.is_some() && entry.old.is_some() {
                 return Err(StageModuleError::NotPurged { module: name });
             }
         }
@@ -696,8 +699,8 @@ impl CodeServer {
     /// - No existing entry:   install as `curr`. Returns `Loaded`.
     /// - `curr` exists, no `old`: promote `curr` -> `old`, install new `curr`.
     ///   Returns `Upgraded`.
-    /// - `old` or `pending` is occupied: finalize or purge it first. Returns
-    ///   `NotPurged`.
+    /// - Both `curr` and `old`, or `pending`, are occupied: finalize or purge
+    ///   first. Returns `NotPurged`.
     ///
     /// OTP source: `code_server.erl::load_code/4` -- the prepare-old path
     /// and the `not_purged` return when the old slot is occupied.
@@ -762,17 +765,20 @@ impl CodeServer {
     ///
     /// This is the purge-state probe the cluster-reload coordinator needs at
     /// *prepare* time so that a `prepared` vote implies the per-node commit can
-    /// install. A module that is unregistered or holds only a `curr` can load.
-    /// An occupied `old` or `pending` slot makes the immediate compatibility
-    /// load return [`LoadResult::NotPurged`].
+    /// install. A module that is unregistered, holds only a `curr`, or holds
+    /// only a deleted `old` generation can load. A pending candidate or two
+    /// occupied callable slots makes the immediate compatibility load return
+    /// [`LoadResult::NotPurged`].
     ///
     /// OTP analogue: `code_server.erl::load_code/4`'s prepare-old path returns
-    /// `{error, not_purged}` only when the old slot is occupied; this is the
-    /// pure predicate version of that branch.
+    /// `{error, not_purged}` when preparing a new generation would require a
+    /// third callable slot; this is the pure predicate version of that branch.
     pub fn can_load(&self, name: &Atom) -> bool {
         match self.modules.get(name) {
             None => true,
-            Some(entry) => entry.old.is_none() && entry.pending.is_none(),
+            Some(entry) => {
+                entry.pending.is_none() && !(entry.curr.is_some() && entry.old.is_some())
+            }
         }
     }
 
@@ -1511,7 +1517,7 @@ mod tests {
     }
 
     #[test]
-    fn occupied_old_slot_rejects_staging_without_mutating_current() {
+    fn two_occupied_callable_slots_reject_staging_without_mutating_current() {
         let mut cs = CodeServer::new();
         let name = make_atom("m");
         let (v1, repr1) = make_module("m");
@@ -1523,13 +1529,52 @@ mod tests {
         let (v3, repr3) = make_module("m");
         assert_eq!(
             cs.stage_module(v3, repr3, None)
-                .expect_err("an occupied old generation rejects staging"),
+                .expect_err("two occupied callable generations reject staging"),
             StageModuleError::NotPurged {
                 module: name.clone()
             }
         );
         assert!(Arc::ptr_eq(&cs.lookup_current(&name).unwrap(), &v2_ptr));
         assert!(cs.pending_module(&name).is_none());
+    }
+
+    #[test]
+    fn deleted_old_generation_leaves_current_slot_available_for_reload() {
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        let old_path = LoadedFilename::Path(PathBuf::from("/old/m.beam"));
+        let new_path = LoadedFilename::Path(PathBuf::from("/new/m.beam"));
+        let (old, old_repr) = make_module("m");
+        let old_ptr = Arc::clone(&old);
+        let old_repr_ptr = Arc::clone(&old_repr);
+        cs.load_module(old, old_repr);
+        cs.set_loaded_filename(&name, old_path.clone());
+
+        // Registry shape after code:delete/1: the complete current
+        // generation becomes old and the current slot is empty.
+        let entry = cs.entry_mut(&name).expect("loaded module has an entry");
+        entry.old = entry.curr.take();
+        entry.repr_old = entry.repr.take();
+        entry.source_path_old = entry.source_path.take();
+        assert!(
+            cs.can_load(&name),
+            "delete leaves room for replacement code"
+        );
+
+        let (replacement, replacement_repr) = make_module("m");
+        let replacement_ptr = Arc::clone(&replacement);
+        let token = cs
+            .stage_module(replacement, replacement_repr, Some(new_path.clone()))
+            .expect("an empty current slot accepts a replacement candidate");
+        assert!(cs.lookup_current(&name).is_none());
+        assert_eq!(cs.commit_staged_module(token), Ok(LoadResult::Loaded));
+
+        let entry = cs.entry(&name).expect("reload keeps the module registered");
+        assert!(Arc::ptr_eq(entry.curr.as_ref().unwrap(), &replacement_ptr));
+        assert!(Arc::ptr_eq(entry.old.as_ref().unwrap(), &old_ptr));
+        assert!(Arc::ptr_eq(entry.repr_old.as_ref().unwrap(), &old_repr_ptr));
+        assert_eq!(entry.source_path.as_ref(), Some(&new_path));
+        assert_eq!(entry.source_path_old.as_ref(), Some(&old_path));
     }
 
     #[test]
@@ -1663,6 +1708,18 @@ mod tests {
     }
 
     #[test]
+    fn can_load_is_true_when_only_deleted_old_present() {
+        let mut cs = CodeServer::new();
+        let name = make_atom("m");
+        let (dm, repr) = make_module("m");
+        cs.load_module(dm, repr);
+        let entry = cs.entry_mut(&name).unwrap();
+        entry.old = entry.curr.take();
+        entry.repr_old = entry.repr.take();
+        assert!(cs.can_load(&name), "empty current slot can be reloaded");
+    }
+
+    #[test]
     fn can_load_is_false_when_both_slots_occupied() {
         let mut cs = CodeServer::new();
         for _ in 0..2 {
@@ -1671,7 +1728,7 @@ mod tests {
         }
         assert!(
             !cs.can_load(&make_atom("m")),
-            "occupied old slot would NotPurged at commit; can_load must say no"
+            "two occupied callable slots would return NotPurged; can_load must say no"
         );
         // And it agrees with what a real load would actually return.
         let (dm3, repr3) = make_module("m");

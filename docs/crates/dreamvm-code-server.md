@@ -43,7 +43,9 @@ and at most one non-callable pending candidate per module. Hook-aware loaders
 use an explicit transaction:
 
 - `stage_module` installs a pending candidate without changing `curr` or
-  `old`. An occupied old or pending slot rejects the stage without mutation.
+  `old`. A pending candidate or two occupied callable slots rejects the stage
+  without mutation. A deleted module has only `old`, so its empty current slot
+  remains available for reload.
 - `pending_module` lets the hook runner inspect the candidate without making it
   current.
 - `commit_staged_module` moves the complete current generation to `old`, when
@@ -64,8 +66,8 @@ The module representation, executable module, and loaded filename move between
 generations together. `LoadedFilename` preserves OTP's term distinction between
 a filesystem path and atoms such as `preloaded` or `cover_compiled`.
 `rollback_to_old` reverses a committed upgrade while the prior generation is
-still available. `can_load` is the side-effect-free old-and-pending-slot check
-used by higher-level reload coordination.
+still available. `can_load` is the side-effect-free callable-slot and pending
+candidate check used by higher-level reload coordination.
 
 `ensure_loaded` is the eager loading path. It short-circuits when a current
 generation exists; otherwise it resolves `<module>.beam`, reads and parses the
@@ -208,7 +210,8 @@ This registry is metadata and diagnostics. The interpreter owns the actual
 
 ## Failure contracts
 
-- Staging with an occupied old or pending slot is rejected without mutation;
+- Staging with a pending candidate or two occupied callable slots is rejected
+  without mutation; a deleted old generation can be reloaded;
   an existing generation is never discarded implicitly.
 - A stale staged-module token cannot commit or abort another candidate, even
   for the same module name.
