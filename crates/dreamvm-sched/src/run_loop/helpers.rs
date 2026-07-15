@@ -820,16 +820,16 @@ pub(super) fn apply_nodedown_to_table(
         }
     }
 
-    // 2.6. Calls that had not yet reached monitor establishment belong to the
+    // 2.6. Channel monitors that had not yet reached establishment belong to the
     // dropped connection attempt too. Never let them cross an incarnation
     // boundary and attach to a replacement peer with the same node name.
-    let (stale_calls, keep): (Vec<_>, Vec<_>) =
-        std::mem::take(&mut table.pending_off_vm_remote_calls)
+    let (stale_monitors, keep): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut table.pending_off_vm_remote_channel_monitors)
             .into_iter()
-            .partition(|call| call.target.node_name() == node);
-    table.pending_off_vm_remote_calls = keep;
-    for call in stale_calls {
-        table.complete_channel_alias_server_down(&call.ref_, reason_atom.clone());
+            .partition(|monitor| monitor.target.node_name() == node);
+    table.pending_off_vm_remote_channel_monitors = keep;
+    for monitor in stale_monitors {
+        table.complete_channel_alias_server_down(&monitor.ref_, reason_atom.clone());
     }
 
     // 3. monitor_nodes subscribers -> {nodedown, Node[, Info]}. A physical

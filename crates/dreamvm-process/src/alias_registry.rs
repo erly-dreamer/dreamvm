@@ -33,9 +33,10 @@ pub fn new_shared() -> SharedAliasRegistry {
     Arc::new(RwLock::new(AliasRegistry::default()))
 }
 
-/// A one-shot, non-blocking sender for an off-VM reply term.
+/// A one-shot, non-blocking sender for an off-VM completion.
 ///
-/// The off-VM `call`/`eval` path registers a [`AliasTarget::Channel`] alias so a
+/// The off-VM call, eval, and wait paths register an [`AliasTarget::Channel`]
+/// alias so a
 /// reply sent to that alias -- by native code or the eval helper, running on the
 /// scheduler thread -- is routed back to the waiting caller instead of a process
 /// mailbox. The concrete channel (a `tokio` oneshot in the scheduler / host
@@ -67,7 +68,7 @@ impl CompletionSender {
     }
 
     /// Wrap a one-shot sender that distinguishes an ordinary reply from the
-    /// exact reason reported when a monitored server exits.
+    /// exact reason reported when a monitored process exits.
     ///
     /// This is the off-VM equivalent of a BEAM caller receiving either
     /// `{Tag, Reply}` or `{'DOWN', MonitorRef, process, Server, Reason}`. Eval
@@ -104,16 +105,16 @@ impl fmt::Debug for CompletionSender {
 /// What an alias ref resolves to.
 ///
 /// `Pid` is the ordinary BEAM alias bound by `erlang:alias/0,1`; a send delivers
-/// to that process's mailbox. `Channel` is the off-VM reply route; a send
-/// hands the reply term to a waiting caller's channel. Only `Pid` is ever
+/// to that process's mailbox. `Channel` is an off-VM completion route; a send
+/// hands the term to the waiting operation's channel. Only `Pid` is ever
 /// BEAM-visible.
 #[derive(Debug)]
 pub enum AliasTarget {
     /// An ordinary BEAM alias: the ref resolves to an owning process and a send
     /// delivers to that process's mailbox.
     Pid(ErlPid),
-    /// The off-VM reply route: the ref resolves to a waiting caller's reply
-    /// channel and a send hands the reply term to it. Never BEAM-visible.
+    /// The off-VM completion route: the ref resolves to a waiting operation's
+    /// channel and a send hands the term to it. Never BEAM-visible.
     Channel(CompletionSender),
 }
 
@@ -121,9 +122,9 @@ pub enum AliasTarget {
 #[derive(Debug, Default)]
 pub struct AliasRegistry {
     alias_to_target: HashMap<ErlRef, AliasTarget>,
-    /// Monitored off-VM calls, indexed in both directions so reply/cancel can
-    /// remove one route and process exit can complete every call watching that
-    /// server without scanning unrelated aliases.
+    /// Monitored off-VM channel routes, indexed in both directions so completion
+    /// or cancellation can remove one route and process exit can complete every
+    /// operation watching that process without scanning unrelated aliases.
     channel_monitor_target: HashMap<ErlRef, ErlPid>,
     channel_monitors_by_target: HashMap<ErlPid, HashSet<ErlRef>>,
     /// The subset of live aliases created as *priority aliases*
@@ -157,9 +158,9 @@ impl AliasRegistry {
         self.priority_aliases.insert(alias);
     }
 
-    /// Record `alias` -> a channel reply route. Used by the off-VM
-    /// `call`/`eval` path to register where a reply to `alias` should flow. Never
-    /// a priority alias (channel aliases are not BEAM-visible).
+    /// Record `alias` -> a channel completion route. Off-VM calls, evals, and
+    /// waits use these routes instead of a process mailbox. Never a priority
+    /// alias (channel aliases are not BEAM-visible).
     pub fn insert_channel(&mut self, alias: ErlRef, sender: CompletionSender) {
         self.remove_channel_monitor(&alias);
         self.alias_to_target
@@ -167,8 +168,8 @@ impl AliasRegistry {
     }
 
     /// Record a channel alias and bind its terminal lifetime to `target`.
-    /// Reply, cancellation, and target exit all consume the same alias entry,
-    /// so exactly one outcome wins.
+    /// Completion, cancellation, and target exit all consume the same alias
+    /// entry, so exactly one outcome wins.
     pub fn insert_monitored_channel(
         &mut self,
         alias: ErlRef,
@@ -193,7 +194,7 @@ impl AliasRegistry {
 
     /// Resolve an alias ref to its owner pid, if it is a live *process* alias.
     ///
-    /// A channel alias (the off-VM reply route) is never a BEAM-visible pid
+    /// A channel alias (the off-VM completion route) is never a BEAM-visible pid
     /// target, so pid resolution -- send routing, `is_alive` / demonitor liveness
     /// checks -- skips it and answers `None`.
     pub fn get(&self, alias: &ErlRef) -> Option<ErlPid> {
@@ -204,12 +205,14 @@ impl AliasRegistry {
     }
 
     /// Take the channel sender for `alias`, if it is a live *channel* alias,
-    /// unregistering it in the same step (a channel reply route is one-shot).
+    /// unregistering it in the same step (a channel completion route is
+    /// one-shot).
     ///
     /// A live `Pid` alias, or an absent alias, is left untouched and answers
     /// `None`. This is the cold off-VM path: the hot BEAM `Pid` send resolves via
     /// [`Self::get`] and never reaches here. Because taking the sender is the
-    /// unregister, a late second reply resolves to nothing and drops silently.
+    /// unregister, a late second completion resolves to nothing and drops
+    /// silently.
     pub fn take_channel(&mut self, alias: &ErlRef) -> Option<CompletionSender> {
         match self.alias_to_target.get(alias) {
             Some(AliasTarget::Channel(_)) => {}

@@ -103,9 +103,13 @@ wrong process table. `Node::assume_pid_scope` explicitly asserts that a raw pid
 should be routed through this node; it does not check locality, liveness, or
 reachability. Equality and hashing use both the pid and the identity of that
 private VM scope, so clones are the same key while colliding pids from separate
-VMs remain distinct. Calls, casts, and bare sends are available through either
-the handle or its `Node`. Casts and sends share destination resolution and
-bounded ingress; only the cast's standard `'$gen_cast'` envelope differs.
+VMs remain distinct. Calls, casts, bare sends, and lifecycle waits are available
+through the handle. `ProcessHandle::wait` returns the exact BEAM monitor reason;
+its blocking twin is for ordinary host threads. The handle is an address rather
+than an owning join handle: dropping it does not stop the process, and waiting
+after the process has gone returns `noproc`. Local and remote waits use the same
+monitor contract. Casts and sends share destination resolution and bounded
+ingress; only the cast's standard `'$gen_cast'` envelope differs.
 
 Dynamic atom names use the same ownership boundary. `Node::intern_atom`
 admits a runtime-selected name through that VM's atom table and returns the
@@ -459,6 +463,8 @@ at the callback boundary that declares `erly_etf::Term`.
   `panic = "abort"` because abort cannot be contained at a process boundary.
 - Gen_call replies use alias routing. Cancelling a call unregisters its alias,
   so late replies are dropped instead of becoming mailbox messages.
+- Process waits register a channel alias and monitor atomically. Exit,
+  cancellation, and remote connection loss consume that one route.
 
 ## Cancellation, quiescence, and shutdown
 
@@ -472,6 +478,12 @@ compilation applies one deadline to its complete pipeline. A cancelled final
 load can still have installed the module before its reply was dropped. Sends
 complete once the scheduler accepts the message; they do not wait for the
 receiver to consume it.
+
+`ProcessHandle::wait` has no built-in timeout. Async callers can wrap it in
+`tokio::time::timeout`; dropping the future unregisters its local monitor or
+sends a distribution demonitor after remote establishment. A registered waiter
+receives the later exact reason. If exit wins the registration race, the result
+is `noproc`. This is monitor behavior, not a retained process tombstone.
 
 The blocking call, eval, source-compilation, introspection, lifecycle, and spawn
 variants park their calling thread. They run directly on ordinary OS threads

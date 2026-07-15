@@ -212,7 +212,7 @@ pub struct SchedulerIo {
 
     /// The transient runner pid backing each in-flight eval, keyed by its
     /// channel-alias ref, so
-    /// [`HostOp::CancelEval`](dreamvm_node_substrate::HostOp::CancelEval) can
+    /// [`HostOp::CancelChannelAlias`](dreamvm_node_substrate::HostOp::CancelChannelAlias) can
     /// kill the runner by alias (`exit(runner, kill)`). Populated when the eval
     /// runner is spawned, cleared on the runner's exit or on cancel. Empty for
     /// every scheduler with no in-flight eval.

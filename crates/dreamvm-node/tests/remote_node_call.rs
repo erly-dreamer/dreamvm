@@ -370,6 +370,93 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_process_waits_preserve_down_reasons_and_cancel_with_demonitor() {
+    let fixture = FixtureLibrary::remote_call_probe();
+    let cluster = LocalCluster::start(
+        LocalClusterConfig::new(COOKIE)
+            .tokio_handle(tokio::runtime::Handle::current())
+            .node(ALPHA, VmConfig::new().library_dir(fixture.root()))
+            .node(BETA, VmConfig::new().library_dir(fixture.root())),
+    )
+    .await
+    .expect("start a connected two-VM cluster");
+    let alpha = cluster.node(ALPHA).expect("alpha").clone();
+    let beta = cluster.node(BETA).expect("beta").clone();
+
+    let exiting = beta
+        .spawn_service_blocking(ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil))
+        .expect("spawn remote wait target");
+    let exiting_pid = exiting.pid().clone();
+    let remote = alpha.assume_pid_scope(wire_pid(BETA, &exiting_pid));
+    let wait_task = tokio::spawn({
+        let remote = remote.clone();
+        async move { remote.wait().await }
+    });
+    wait_for_monitor_state(&beta, &exiting_pid, true).await;
+    let _: Result<i64, CallError> = exiting
+        .call(
+            ProbeRequest {
+                action: atom("stop"),
+            },
+            OPERATION_TIMEOUT,
+        )
+        .await;
+    let reason = tokio::time::timeout(OPERATION_TIMEOUT, wait_task)
+        .await
+        .expect("remote DOWN reaches waiter")
+        .expect("wait task remains live")
+        .expect("monitor completion");
+    let decoded: (Atom, Atom) = reason.decode().expect("structured remote exit reason");
+    assert_eq!(
+        (decoded.0.as_str(), decoded.1.as_str()),
+        ("shutdown", "maintenance")
+    );
+
+    let noproc = remote.wait().await.expect("stale remote pid completes");
+    assert_eq!(
+        noproc.decode::<Atom>().expect("noproc atom").as_str(),
+        "noproc"
+    );
+
+    let unavailable = alpha.assume_pid_scope(Pid::new(atom("missing_peer@127.0.0.1"), 1, 0, 0));
+    let noconnection = unavailable
+        .wait()
+        .await
+        .expect("unreachable peer completes");
+    assert_eq!(
+        noconnection
+            .decode::<Atom>()
+            .expect("noconnection atom")
+            .as_str(),
+        "noconnection"
+    );
+
+    let cancelled = beta
+        .spawn_service_blocking(ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil))
+        .expect("spawn cancellation target");
+    let cancelled_pid = cancelled.pid().clone();
+    let cancelled_remote = alpha.assume_pid_scope(wire_pid(BETA, &cancelled_pid));
+    let cancelled_task = tokio::spawn(async move { cancelled_remote.wait().await });
+    wait_for_monitor_state(&beta, &cancelled_pid, true).await;
+    cancelled_task.abort();
+    assert!(
+        cancelled_task
+            .await
+            .expect_err("aborted wait task")
+            .is_cancelled()
+    );
+    wait_for_monitor_state(&beta, &cancelled_pid, false).await;
+
+    drop(cancelled);
+    let outcomes = cluster.stop().await;
+    assert!(
+        outcomes
+            .iter()
+            .all(|(_, outcome)| *outcome == ShutdownOutcome::Drained)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn async_context_links_and_monitors_across_embedded_named_vms() {
     let fixture = FixtureLibrary::remote_call_probe();
     let cluster = LocalCluster::start(

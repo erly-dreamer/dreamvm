@@ -3505,7 +3505,7 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
-    use dreamvm_process::{ProcessPriority, SpawnOpts};
+    use dreamvm_process::{OffVmRemoteAction, ProcessPriority, SpawnOpts};
     use dreamvm_resources::{DistEvent, NifResource, OnOwnerDown, Resource, ResourceOwnerError};
     use dreamvm_term::{AtomIndex, Term};
 
@@ -5301,8 +5301,8 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         use dreamvm_process::{
-            CompletionSender, OffVmRemoteCallTarget, PendingOffVmRemoteCall,
-            PendingOffVmRemoteDemonitor,
+            CompletionSender, OffVmRemoteChannelTarget, PendingOffVmRemoteChannelMonitor,
+            PendingOffVmRemoteChannelDemonitor,
         };
         use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 
@@ -5316,11 +5316,11 @@ mod tests {
             .parse::<erly_symbols::Atom>()
             .expect("atom");
         let target = ErlPid::new(peer, 8, 0, 0);
-        let call = PendingOffVmRemoteCall {
+        let call = PendingOffVmRemoteChannelMonitor {
             ref_: alias.clone(),
             wire_watcher: ErlPid::new(local, 0, 83, 0),
-            target: OffVmRemoteCallTarget::Pid(target.clone()),
-            envelope: off(Term::from(1i64)),
+            target: OffVmRemoteChannelTarget::Pid(target.clone()),
+            action: OffVmRemoteAction::Call(off(Term::from(1i64))),
         };
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let outcomes_w = Arc::clone(&outcomes);
@@ -5332,7 +5332,7 @@ mod tests {
         );
         sched
             .process_table_mut()
-            .establish_off_vm_remote_call(&call);
+            .establish_off_vm_remote_channel_monitor(&call);
         let reply = Term::from(42i64);
         let late = Term::from(99i64);
 
@@ -5365,8 +5365,8 @@ mod tests {
         assert_eq!(
             sched
                 .process_table_mut()
-                .take_pending_off_vm_remote_demonitors(),
-            vec![PendingOffVmRemoteDemonitor {
+                .take_pending_off_vm_remote_channel_demonitors(),
+            vec![PendingOffVmRemoteChannelDemonitor {
                 target_node: "remote@host".to_string(),
                 ref_: alias,
             }],
@@ -5622,7 +5622,7 @@ mod tests {
         assert!(
             sched
                 .process_table_mut()
-                .take_pending_off_vm_remote_demonitors()
+                .take_pending_off_vm_remote_channel_demonitors()
                 .is_empty(),
             "a terminal monitor exit must not send a redundant demonitor"
         );
@@ -5633,7 +5633,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         use dreamvm_process::{
-            CompletionSender, OffVmRemoteCallTarget, PendingOffVmRemoteCall,
+            CompletionSender, OffVmRemoteChannelTarget, PendingOffVmRemoteChannelMonitor,
         };
 
         let atom_table = AtomTable::default();
@@ -5655,11 +5655,11 @@ mod tests {
         );
         sched
             .process_table_mut()
-            .queue_off_vm_remote_call(PendingOffVmRemoteCall {
+            .queue_off_vm_remote_channel_monitor(PendingOffVmRemoteChannelMonitor {
                 ref_: ref_.clone(),
                 wire_watcher: ErlPid::new(local, 0, 90, 0),
-                target: OffVmRemoteCallTarget::Pid(ErlPid::new(peer, 9, 0, 0)),
-                envelope: off(Term::from(90i64)),
+                target: OffVmRemoteChannelTarget::Pid(ErlPid::new(peer, 9, 0, 0)),
+                action: OffVmRemoteAction::Call(off(Term::from(90i64))),
             });
 
         sched.apply_dist_events(vec![DistEvent::NodeDown {
@@ -5682,7 +5682,7 @@ mod tests {
             *outcomes.lock().expect("outcome lock"),
             vec![Err(off(noconnection))]
         );
-        assert!(sched.process_table().pending_off_vm_remote_calls.is_empty());
+        assert!(sched.process_table().pending_off_vm_remote_channel_monitors.is_empty());
     }
 
     /// A cross-scheduler `Monitor` whose target is already DEAD delivers an
@@ -6813,7 +6813,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         use dreamvm_process::{
-            CompletionSender, MonitorNodesOpts, OffVmRemoteCallTarget, PendingOffVmRemoteCall,
+            CompletionSender, MonitorNodesOpts, OffVmRemoteChannelTarget, PendingOffVmRemoteChannelMonitor,
             SpawnOpts, signal_queue::Signal,
         };
         use dreamvm_resources::{DistInboxNodeDownCause, DistMonitorRecipient};
@@ -6847,11 +6847,11 @@ mod tests {
         );
         sched
             .process_table_mut()
-            .establish_off_vm_remote_call(&PendingOffVmRemoteCall {
+            .establish_off_vm_remote_channel_monitor(&PendingOffVmRemoteChannelMonitor {
                 ref_: channel_ref.clone(),
                 wire_watcher: ErlPid::new(local, 0, 204, 0),
-                target: OffVmRemoteCallTarget::Pid(remote.clone()),
-                envelope: off(Term::from(1i64)),
+                target: OffVmRemoteChannelTarget::Pid(remote.clone()),
+                action: OffVmRemoteAction::Call(off(Term::from(1i64))),
             });
 
         sched.apply_dist_events(vec![DistEvent::NodeDown {
@@ -6903,7 +6903,7 @@ mod tests {
         assert!(
             sched
                 .process_table_mut()
-                .take_pending_off_vm_remote_demonitors()
+                .take_pending_off_vm_remote_channel_demonitors()
                 .is_empty(),
             "terminal cleanup does not emit a demonitor"
         );

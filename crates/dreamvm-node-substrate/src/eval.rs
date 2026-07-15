@@ -140,7 +140,7 @@ impl EvalHandle {
         &self.reply_scope
     }
 
-    /// Arm cancellation for one off-VM eval or call reply alias.
+    /// Arm cancellation for one off-VM eval, call, or wait alias.
     ///
     /// The returned guard queues cleanup when dropped unless a terminal reply,
     /// timeout, or dispatch failure consumes it first. Cleanup rides the
@@ -241,12 +241,13 @@ impl EvalHandle {
         })
     }
 
-    /// Cancel the eval keyed by `alias` (the caller timed out or abandoned its
-    /// future). Reclaims any not-yet-drained reply sender, then queues the
-    /// [`HostOp::CancelEval`] that unregisters the channel alias and kills the
-    /// runner. Cleanup uses the VM-scoped trusted lane, so it never waits for or
-    /// loses to saturated external-ingress capacity. A closed lane means the VM
-    /// is already gone and has no surviving alias or runner to reclaim.
+    /// Cancel work keyed by `alias` after its caller times out or abandons it.
+    ///
+    /// Reclaims any not-yet-drained completion sender, then queues
+    /// [`HostOp::CancelChannelAlias`]. Cleanup uses the VM-scoped trusted lane,
+    /// so it never waits for or loses to saturated external-ingress capacity.
+    /// A closed lane means the VM is already gone and has no surviving alias or
+    /// eval runner to reclaim.
     pub async fn cancel(&self, alias: Ref) {
         self.queue_cancel(alias);
     }
@@ -258,8 +259,48 @@ impl EvalHandle {
 
     fn queue_cancel(&self, alias: Ref) {
         self.reclaim(&alias);
-        let _ = self.cleanup.send(HostOp::CancelEval { alias });
+        let _ = self.cleanup.send(HostOp::CancelChannelAlias { alias });
         self.wake();
+    }
+
+    /// Register a monitor-only completion for `target`.
+    ///
+    /// The sender is deposited before the op becomes visible, matching calls
+    /// and eval. Dropping the caller's cancellation guard removes both the
+    /// alias and the local or remote monitor.
+    pub async fn request_wait(
+        &self,
+        alias: Ref,
+        reply: CompletionSender,
+        target: Pid,
+    ) -> Result<(), EvalDispatchError> {
+        let op = self.deposit_wait(alias.clone(), reply, target);
+        let result = self.ingress.send(op).await;
+        self.wake();
+        result.map_err(|_| {
+            self.reclaim(&alias);
+            EvalDispatchError::SchedulerGone
+        })
+    }
+
+    /// Blocking sibling of [`Self::request_wait`].
+    ///
+    /// The caller must apply its runtime-context guard before entering this
+    /// method. It waits for bounded ingress capacity rather than turning
+    /// temporary backpressure into an operation failure.
+    pub fn request_wait_blocking(
+        &self,
+        alias: Ref,
+        reply: CompletionSender,
+        target: Pid,
+    ) -> Result<(), EvalDispatchError> {
+        let op = self.deposit_wait(alias.clone(), reply, target);
+        let result = self.ingress.blocking_send(op);
+        self.wake();
+        result.map_err(|_| {
+            self.reclaim(&alias);
+            EvalDispatchError::SchedulerGone
+        })
     }
 
     /// Deposit `reply` under `alias`, then queue an off-VM `gen_call`: register
@@ -400,6 +441,18 @@ impl EvalHandle {
         }
     }
 
+    fn deposit_wait(&self, alias: Ref, reply: CompletionSender, target: Pid) -> HostOp {
+        self.pending
+            .lock()
+            .expect("eval registry poisoned")
+            .insert(alias.clone(), reply);
+        HostOp::Wait {
+            alias,
+            watcher: self.caller.clone(),
+            target,
+        }
+    }
+
     /// Deposit the reply sender under `alias` and build the op. The deposit
     /// happens-before the op is visible to the drain (same `Mutex`), so the
     /// drain always finds the sender.
@@ -434,14 +487,14 @@ impl EvalHandle {
     }
 }
 
-/// Cancel-on-drop ownership for one off-VM eval or call reply route.
+/// Cancel-on-drop ownership for one off-VM eval, call, or wait route.
 ///
 /// The guard is synchronous because destructors cannot await bounded ingress
 /// capacity. Its VM-scoped [`EvalHandle`] queues one best-effort
-/// [`HostOp::CancelEval`] on the scheduler's trusted lane, which unregisters a
-/// call alias and monitor and additionally kills an eval runner. `Option::take`
-/// makes explicit cancellation and normal completion mutually exclusive with
-/// the destructor path.
+/// [`HostOp::CancelChannelAlias`] on the scheduler's trusted lane. It
+/// unregisters a call or wait alias and monitor, and additionally kills an eval
+/// runner. `Option::take` makes explicit cancellation and normal completion
+/// mutually exclusive with the destructor path.
 pub struct EvalCancellationGuard {
     handle: EvalHandle,
     alias: Option<Ref>,
@@ -502,7 +555,7 @@ mod cancellation_guard_tests {
 
         assert_eq!(
             cleanup_rx.try_recv(),
-            Ok(HostOp::CancelEval { alias }),
+            Ok(HostOp::CancelChannelAlias { alias }),
             "explicit cancellation queues the cleanup op"
         );
         assert!(

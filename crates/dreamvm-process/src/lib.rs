@@ -97,9 +97,9 @@ pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 pub use signals::{ExitDelivery, ExitReason, MonitorRef, SignalDispatch};
 pub use table::{
     DistExitTarget, DistSendTarget, DistSpawnOutcome, DistSpawnReplyState, FastSend, LocalPidKey,
-    NameRegError, OffVmRemoteCallTarget, PendingDistDemonitor, PendingDistExit, PendingDistLink,
-    PendingDistLinkExit, PendingDistMonitor, PendingDistNameMonitorBind, PendingDistSend,
-    PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink, PendingOffVmRemoteCall,
-    PendingOffVmRemoteDemonitor, ProcessSnapshot, ProcessTable, RegName, SendError,
-    SpawnLimitError,
+    NameRegError, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor,
+    PendingDistExit, PendingDistLink, PendingDistLinkExit, PendingDistMonitor,
+    PendingDistNameMonitorBind, PendingDistSend, PendingDistSpawnReply, PendingDistSpawnRequest,
+    PendingDistUnlink, PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor,
+    ProcessSnapshot, ProcessTable, RegName, SendError, SpawnLimitError,
 };

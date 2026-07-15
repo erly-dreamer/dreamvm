@@ -138,6 +138,12 @@ Both `Node::call` and `ProcessHandle::call` require a `Duration`. Their blocking
 twins require the same explicit deadline for ordinary OS-thread callers. A call
 timeout releases its reply alias without stopping the target service.
 
+`ProcessHandle::wait` is the lifecycle counterpart: it returns the process's
+exact BEAM monitor reason as an `OwnedTerm`. It has no built-in timeout, so an
+async caller composes the deadline it needs and a host thread uses
+`wait_blocking`. Dropping a pending async wait unregisters its monitor; it never
+terminates the target.
+
 `Node::multi_call` and `multi_call_blocking` apply one deadline to the whole
 fan-out and return an ordered `Vec<MultiCallOutcome<_>>`. Each outcome retains
 its `NodeDest` and either the decoded reply or its `CallError`, so callers can

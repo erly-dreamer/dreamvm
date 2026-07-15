@@ -1305,7 +1305,28 @@ impl ProcessKernel {
                     }
                 }
             }
-            HostOp::CancelEval { alias } => {
+            HostOp::Wait {
+                alias,
+                watcher: _,
+                target,
+            } => {
+                let sender = self
+                    .eval_pending
+                    .lock()
+                    .expect("eval pending poisoned")
+                    .remove(&alias);
+                if let Some(sender) = sender {
+                    if !self.table.is_local_node(target.node()) {
+                        sender.server_down(Term::atom(erly_symbols::Atom::known("noconnection")));
+                    } else if let Err(sender) = self
+                        .table
+                        .insert_monitored_channel_alias(alias, target, sender)
+                    {
+                        sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
+                    }
+                }
+            }
+            HostOp::CancelChannelAlias { alias } => {
                 self.eval_pending
                     .lock()
                     .expect("eval pending poisoned")

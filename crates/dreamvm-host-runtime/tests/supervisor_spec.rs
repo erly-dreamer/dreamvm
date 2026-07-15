@@ -368,7 +368,15 @@ fn running_supervisor_manages_dynamic_children_through_their_full_lifecycle() {
     supervisor
         .terminate_child_blocking(id.clone())
         .expect("termination waits for the child to stop");
-    assert!(first.summary_blocking().expect("summary query").is_none());
+    assert_eq!(
+        first
+            .wait_blocking()
+            .expect("stopped address reports monitor result")
+            .decode::<Atom>()
+            .expect("atom reason")
+            .as_str(),
+        "noproc"
+    );
     let children = supervisor.children_blocking().expect("list stopped child");
     assert!(matches!(children[0].status, SupervisorChildStatus::Stopped));
 

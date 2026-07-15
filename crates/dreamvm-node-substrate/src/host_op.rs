@@ -804,7 +804,7 @@ pub enum HostOp {
         args: Vec<OffHeapTerm>,
     },
 
-    /// Cancel the eval keyed by the channel alias `alias`.
+    /// Cancel work keyed by the channel alias `alias`.
     ///
     /// The caller owns the eval timeout: on expiry it pushes this op, and the
     /// drain unregisters the channel alias, so a late reply drops silently, and
@@ -812,12 +812,11 @@ pub enum HostOp {
     /// must not run forever -- OTP's `erpc` kills the runner on timeout too
     /// (`erpc.erl` `execute_call` under the `{'DOWN', ..., timeout}` arm).
     ///
-    /// Also the cancel path for a timed-out [`Self::Call`]: it unregisters the
-    /// same channel-alias registry entry and its local server monitor (the
-    /// `eval_runners` kill step is a no-op for a call, which spawns no runner).
-    CancelEval {
-        /// The channel-alias ref the timed-out [`Self::Eval`] / [`Self::Call`]
-        /// was keyed by.
+    /// Calls and process waits use the same cleanup path to unregister their
+    /// channel alias and monitor. The eval-runner kill is a no-op for those
+    /// operations because they spawn no runner.
+    CancelChannelAlias {
+        /// The channel-alias ref the operation was keyed by.
         alias: Ref,
     },
 
@@ -835,7 +834,8 @@ pub enum HostOp {
     /// `alias` before pushing this op; the drain pops it back out. For a local
     /// destination it resolves the server, binds the channel alias as a monitor,
     /// and only then delivers the request. Reply, exit, or cancellation consumes
-    /// that one route. The caller owns the timeout via [`Self::CancelEval`].
+    /// that one route. The caller owns the timeout via
+    /// [`Self::CancelChannelAlias`].
     Call {
         /// The caller-minted channel-alias ref: the reply route and cancel
         /// key (correlates to the deposited `CompletionSender`).
@@ -848,6 +848,20 @@ pub enum HostOp {
         dest: SendDest,
         /// The fully-built `{'$gen_call', {From, [alias | Ref]}, Req}` term.
         envelope: OffHeapTerm,
+    },
+
+    /// Wait for one process to exit through a monitored channel alias.
+    ///
+    /// Local registration is atomic with the process table's live-set check.
+    /// A remote target establishes `DOP_MONITOR_P` and completes through the
+    /// same channel route when `DOWN` arrives. No request message is sent.
+    Wait {
+        /// Caller-minted channel alias and monitor reference.
+        alias: Ref,
+        /// Synthetic off-VM pid placed in a remote monitor frame.
+        watcher: Pid,
+        /// Exact process being monitored.
+        target: Pid,
     },
 
     /// Ordered marker on the external-ingress lane.

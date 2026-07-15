@@ -670,9 +670,9 @@ pub struct PendingDistMonitor {
     pub watched_name: Option<erly_symbols::Atom>,
 }
 
-/// Exact remote target of an off-VM monitored call.
+/// Exact remote target of an off-VM channel monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OffVmRemoteCallTarget {
+pub enum OffVmRemoteChannelTarget {
     /// A remote process pid.
     Pid(ErlPid),
     /// A registered process name on a remote node.
@@ -684,7 +684,7 @@ pub enum OffVmRemoteCallTarget {
     },
 }
 
-impl OffVmRemoteCallTarget {
+impl OffVmRemoteChannelTarget {
     /// Peer node name used to select the connection.
     pub fn node_name(&self) -> &str {
         match self {
@@ -694,50 +694,59 @@ impl OffVmRemoteCallTarget {
     }
 }
 
-/// One off-VM remote call waiting for atomic monitor-then-request dispatch.
-///
-/// The same `ref_` is the distribution monitor ref and the `[alias | Ref]`
-/// reply tag carried inside `envelope`.
+/// Work performed after an off-VM remote monitor is established.
 #[derive(Debug, Clone)]
-pub struct PendingOffVmRemoteCall {
-    /// Shared monitor and reply-alias reference.
-    pub ref_: ErlRef,
-    /// Synthetic off-VM caller pid placed in `DOP_MONITOR_P` and the request.
-    pub wire_watcher: ErlPid,
-    /// Exact pid or registered-name target.
-    pub target: OffVmRemoteCallTarget,
-    /// Detached `'$gen_call'` request envelope.
-    pub envelope: dreamvm_term::OffHeapTerm,
+pub enum OffVmRemoteAction {
+    /// Wait only; the eventual monitor exit is the completion.
+    MonitorOnly,
+    /// Send a detached `'$gen_call'` request after monitor establishment.
+    Call(dreamvm_term::OffHeapTerm),
 }
 
-impl PendingOffVmRemoteCall {
+/// One off-VM channel monitor waiting for distribution establishment.
+///
+/// The same `ref_` is the distribution monitor ref and, for a call action, the
+/// `[alias | Ref]` reply tag carried inside its request envelope.
+#[derive(Debug, Clone)]
+pub struct PendingOffVmRemoteChannelMonitor {
+    /// Shared monitor and reply-alias reference.
+    pub ref_: ErlRef,
+    /// Synthetic off-VM caller pid placed in `DOP_MONITOR_P` and any request.
+    pub wire_watcher: ErlPid,
+    /// Exact pid or registered-name target.
+    pub target: OffVmRemoteChannelTarget,
+    /// Action performed after the monitor reaches the connection.
+    pub action: OffVmRemoteAction,
+}
+
+impl PendingOffVmRemoteChannelMonitor {
     /// This record owns detached request data and has no process-GC roots.
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
         let Self {
             ref_: _ref,
             wire_watcher: _wire_watcher,
             target: _target,
-            envelope: _envelope,
+            action: _action,
         } = self;
         std::iter::empty()
     }
 }
 
-/// Cleanup for a remote call whose reply alias was consumed locally.
+/// Cleanup for a remote channel monitor whose alias was consumed locally.
 ///
 /// The connection monitor table owns the exact wire watcher and target, so
 /// cleanup only needs the peer and shared reference. The node driver removes
 /// the local entry even when the wire send fails; an uncertain connection is
 /// then closed so the peer cannot retain an orphaned monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingOffVmRemoteDemonitor {
+pub struct PendingOffVmRemoteChannelDemonitor {
     /// Peer whose connection owns the channel monitor.
     pub target_node: String,
     /// Shared monitor and reply-alias reference.
     pub ref_: ErlRef,
 }
 
-impl PendingOffVmRemoteDemonitor {
+impl PendingOffVmRemoteChannelDemonitor {
     /// This record carries no process-arena terms.
     pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
         let Self {
@@ -748,16 +757,16 @@ impl PendingOffVmRemoteDemonitor {
     }
 }
 
-/// Connection-established half of an off-VM remote call.
+/// Connection-established half of an off-VM channel monitor.
 #[derive(Debug, Clone)]
-struct EstablishedOffVmRemoteCall {
+struct EstablishedOffVmRemoteChannelMonitor {
     ref_: ErlRef,
-    target: OffVmRemoteCallTarget,
+    target: OffVmRemoteChannelTarget,
 }
 
-impl EstablishedOffVmRemoteCall {
-    fn into_demonitor(self) -> PendingOffVmRemoteDemonitor {
-        PendingOffVmRemoteDemonitor {
+impl EstablishedOffVmRemoteChannelMonitor {
+    fn into_demonitor(self) -> PendingOffVmRemoteChannelDemonitor {
+        PendingOffVmRemoteChannelDemonitor {
             target_node: self.target.node_name().to_owned(),
             ref_: self.ref_,
         }
@@ -1530,15 +1539,16 @@ pub struct ProcessTable {
     /// with reason `noconnection` to the watcher.
     pub pending_dist_monitors: Vec<PendingDistMonitor>,
 
-    /// Off-VM remote calls awaiting monitor-then-request dispatch.
-    pub pending_off_vm_remote_calls: Vec<PendingOffVmRemoteCall>,
+    /// Off-VM channel monitors awaiting distribution establishment.
+    pub pending_off_vm_remote_channel_monitors: Vec<PendingOffVmRemoteChannelMonitor>,
 
-    /// Remote calls whose connection monitor was established successfully.
-    established_off_vm_remote_calls: HashMap<ErlRef, EstablishedOffVmRemoteCall>,
+    /// Off-VM channel monitors established on a live connection.
+    established_off_vm_remote_channel_monitors:
+        HashMap<ErlRef, EstablishedOffVmRemoteChannelMonitor>,
 
-    /// Established off-VM calls whose reply or cancellation consumed the
-    /// local alias and must retire their connection monitor.
-    pub pending_off_vm_remote_demonitors: Vec<PendingOffVmRemoteDemonitor>,
+    /// Established off-VM channel monitors whose local alias was consumed and
+    /// whose connection monitor must now be retired.
+    pub pending_off_vm_remote_channel_demonitors: Vec<PendingOffVmRemoteChannelDemonitor>,
 
     /// Resolved inbound name monitors waiting to be bound into their peer
     /// connection records. Drained before local-exit fanout each daemon turn.
@@ -1919,9 +1929,9 @@ impl ProcessTable {
             pending_self_signal_drain: false,
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
-            pending_off_vm_remote_calls: Vec::new(),
-            established_off_vm_remote_calls: HashMap::new(),
-            pending_off_vm_remote_demonitors: Vec::new(),
+            pending_off_vm_remote_channel_monitors: Vec::new(),
+            established_off_vm_remote_channel_monitors: HashMap::new(),
+            pending_off_vm_remote_channel_demonitors: Vec::new(),
             pending_dist_name_monitor_binds: Vec::new(),
             dist_name_monitor_targets: HashMap::new(),
             pending_dist_demonitors: Vec::new(),
@@ -2029,9 +2039,9 @@ impl ProcessTable {
             pending_self_signal_drain: false,
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
-            pending_off_vm_remote_calls: Vec::new(),
-            established_off_vm_remote_calls: HashMap::new(),
-            pending_off_vm_remote_demonitors: Vec::new(),
+            pending_off_vm_remote_channel_monitors: Vec::new(),
+            established_off_vm_remote_channel_monitors: HashMap::new(),
+            pending_off_vm_remote_channel_demonitors: Vec::new(),
             pending_dist_name_monitor_binds: Vec::new(),
             dist_name_monitor_targets: HashMap::new(),
             pending_dist_demonitors: Vec::new(),
@@ -2234,14 +2244,14 @@ impl ProcessTable {
                     .flat_map(PendingDistMonitor::term_roots_mut),
             )
             .chain(
-                self.pending_off_vm_remote_calls
+                self.pending_off_vm_remote_channel_monitors
                     .iter_mut()
-                    .flat_map(PendingOffVmRemoteCall::term_roots_mut),
+                    .flat_map(PendingOffVmRemoteChannelMonitor::term_roots_mut),
             )
             .chain(
-                self.pending_off_vm_remote_demonitors
+                self.pending_off_vm_remote_channel_demonitors
                     .iter_mut()
-                    .flat_map(PendingOffVmRemoteDemonitor::term_roots_mut),
+                    .flat_map(PendingOffVmRemoteChannelDemonitor::term_roots_mut),
             )
             .chain(
                 self.pending_dist_links
@@ -2310,14 +2320,14 @@ impl ProcessTable {
                     .flat_map(PendingDistMonitor::term_roots_mut),
             )
             .chain(
-                self.pending_off_vm_remote_calls
+                self.pending_off_vm_remote_channel_monitors
                     .iter_mut()
-                    .flat_map(PendingOffVmRemoteCall::term_roots_mut),
+                    .flat_map(PendingOffVmRemoteChannelMonitor::term_roots_mut),
             )
             .chain(
-                self.pending_off_vm_remote_demonitors
+                self.pending_off_vm_remote_channel_demonitors
                     .iter_mut()
-                    .flat_map(PendingOffVmRemoteDemonitor::term_roots_mut),
+                    .flat_map(PendingOffVmRemoteChannelDemonitor::term_roots_mut),
             )
             .chain(
                 self.pending_dist_links
@@ -2363,22 +2373,29 @@ impl ProcessTable {
         std::mem::take(&mut self.pending_dist_monitors)
     }
 
-    /// Queue one off-VM remote call for monitor-then-request dispatch.
-    pub fn queue_off_vm_remote_call(&mut self, call: PendingOffVmRemoteCall) {
-        self.pending_off_vm_remote_calls.push(call);
+    /// Queue one off-VM channel monitor for distribution establishment.
+    pub fn queue_off_vm_remote_channel_monitor(
+        &mut self,
+        monitor: PendingOffVmRemoteChannelMonitor,
+    ) {
+        self.pending_off_vm_remote_channel_monitors.push(monitor);
     }
 
-    /// Drain off-VM calls awaiting distribution establishment.
-    pub fn take_pending_off_vm_remote_calls(&mut self) -> Vec<PendingOffVmRemoteCall> {
-        std::mem::take(&mut self.pending_off_vm_remote_calls)
+    /// Drain off-VM channel monitors awaiting distribution establishment.
+    pub fn take_pending_off_vm_remote_channel_monitors(
+        &mut self,
+    ) -> Vec<PendingOffVmRemoteChannelMonitor> {
+        std::mem::take(&mut self.pending_off_vm_remote_channel_monitors)
     }
 
     /// Drain established channel monitors whose alias was consumed locally.
-    pub fn take_pending_off_vm_remote_demonitors(&mut self) -> Vec<PendingOffVmRemoteDemonitor> {
-        std::mem::take(&mut self.pending_off_vm_remote_demonitors)
+    pub fn take_pending_off_vm_remote_channel_demonitors(
+        &mut self,
+    ) -> Vec<PendingOffVmRemoteChannelDemonitor> {
+        std::mem::take(&mut self.pending_off_vm_remote_channel_demonitors)
     }
 
-    /// Whether the reply alias is still live.
+    /// Whether the channel alias is still live.
     pub fn has_channel_alias(&self, alias: &ErlRef) -> bool {
         self.alias_table
             .read()
@@ -2386,27 +2403,30 @@ impl ProcessTable {
             .contains_channel(alias)
     }
 
-    /// Mark a remote call's connection monitor established.
-    pub fn establish_off_vm_remote_call(&mut self, call: &PendingOffVmRemoteCall) {
-        self.established_off_vm_remote_calls.insert(
-            call.ref_.clone(),
-            EstablishedOffVmRemoteCall {
-                ref_: call.ref_.clone(),
-                target: call.target.clone(),
+    /// Mark a remote channel monitor established on its connection.
+    pub fn establish_off_vm_remote_channel_monitor(
+        &mut self,
+        monitor: &PendingOffVmRemoteChannelMonitor,
+    ) {
+        self.established_off_vm_remote_channel_monitors.insert(
+            monitor.ref_.clone(),
+            EstablishedOffVmRemoteChannelMonitor {
+                ref_: monitor.ref_.clone(),
+                target: monitor.target.clone(),
             },
         );
     }
 
     /// Forget established state after a failed request send.
-    pub fn forget_established_off_vm_remote_call(&mut self, ref_: &ErlRef) {
-        self.established_off_vm_remote_calls.remove(ref_);
+    pub fn forget_established_off_vm_remote_channel_monitor(&mut self, ref_: &ErlRef) {
+        self.established_off_vm_remote_channel_monitors.remove(ref_);
     }
 
-    fn cancel_pending_off_vm_remote_call(&mut self, ref_: &ErlRef) -> bool {
-        let before = self.pending_off_vm_remote_calls.len();
-        self.pending_off_vm_remote_calls
-            .retain(|call| &call.ref_ != ref_);
-        self.pending_off_vm_remote_calls.len() != before
+    fn cancel_pending_off_vm_remote_channel_monitor(&mut self, ref_: &ErlRef) -> bool {
+        let before = self.pending_off_vm_remote_channel_monitors.len();
+        self.pending_off_vm_remote_channel_monitors
+            .retain(|monitor| &monitor.ref_ != ref_);
+        self.pending_off_vm_remote_channel_monitors.len() != before
     }
 
     /// Remember which process an inbound registered-name monitor selected and
@@ -7171,9 +7191,8 @@ impl ProcessTable {
             .insert(alias, owner);
     }
 
-    /// Record an alias `ErlRef` -> a channel reply route in the node-global
-    /// alias table (v0.8 R1). Used by the off-VM `call`/`eval` path so a reply
-    /// sent to `alias` flows back to the waiting caller's channel instead of a
+    /// Record an alias `ErlRef` -> a channel completion route in the node-global
+    /// alias table. Off-VM calls, evals, and waits use these routes instead of a
     /// process mailbox. Channel aliases are never BEAM-visible.
     pub fn insert_channel_alias(&mut self, alias: ErlRef, sender: CompletionSender) {
         self.alias_table
@@ -7182,13 +7201,13 @@ impl ProcessTable {
             .insert_channel(alias, sender);
     }
 
-    /// Register one off-VM reply alias as a monitor of `target`.
+    /// Register one off-VM channel alias as a monitor of `target`.
     ///
     /// The alias write lock serializes registration with target exit. The live
     /// set is inspected while that lock is held, and exit removes the pid while
-    /// holding the same lock, so a call cannot slip between the target's monitor
-    /// fan-out and its liveness removal. `Err(sender)` means the target was
-    /// already gone and lets the scheduler report `noproc` immediately.
+    /// holding the same lock, so registration cannot slip between the target's
+    /// monitor fan-out and its liveness removal. `Err(sender)` means the target
+    /// was already gone and lets the scheduler report `noproc` immediately.
     pub fn insert_monitored_channel_alias(
         &mut self,
         alias: ErlRef,
@@ -7217,9 +7236,12 @@ impl ProcessTable {
             .expect("alias registry poisoned")
             .take_channel(&alias);
         if sender.is_some() {
-            self.cancel_pending_off_vm_remote_call(&alias);
-            if let Some(established) = self.established_off_vm_remote_calls.remove(&alias) {
-                self.pending_off_vm_remote_demonitors
+            self.cancel_pending_off_vm_remote_channel_monitor(&alias);
+            if let Some(established) = self
+                .established_off_vm_remote_channel_monitors
+                .remove(&alias)
+            {
+                self.pending_off_vm_remote_channel_demonitors
                     .push(established.into_demonitor());
             }
         }
@@ -7232,8 +7254,9 @@ impl ProcessTable {
     /// emit `DOP_DEMONITOR_P`: the remote monitor is already gone.
     pub fn complete_channel_alias_server_down(&mut self, alias: &ErlRef, reason: Term) -> bool {
         let alias = self.localize_ref_for_lookup(alias).into_owned();
-        self.cancel_pending_off_vm_remote_call(&alias);
-        self.established_off_vm_remote_calls.remove(&alias);
+        self.cancel_pending_off_vm_remote_channel_monitor(&alias);
+        self.established_off_vm_remote_channel_monitors
+            .remove(&alias);
         let sender = self
             .alias_table
             .write()
@@ -8001,14 +8024,14 @@ mod tests {
         ErlRef::new(node, 0, &[n]).expect("valid ref")
     }
 
-    fn pending_remote_call(n: u32) -> PendingOffVmRemoteCall {
+    fn pending_remote_call(n: u32) -> PendingOffVmRemoteChannelMonitor {
         let local = "nonode@nohost".parse::<Atom>().expect("valid atom");
         let peer = "peer@host".parse::<Atom>().expect("valid atom");
-        PendingOffVmRemoteCall {
+        PendingOffVmRemoteChannelMonitor {
             ref_: make_ref(n),
             wire_watcher: ErlPid::new(local, 0, n, 0),
-            target: OffVmRemoteCallTarget::Pid(ErlPid::new(peer, n, 0, 0)),
-            envelope: off(Term::from(n as i64)),
+            target: OffVmRemoteChannelTarget::Pid(ErlPid::new(peer, n, 0, 0)),
+            action: OffVmRemoteAction::Call(off(Term::from(n as i64))),
         }
     }
 
@@ -8991,11 +9014,15 @@ mod tests {
         let mut table = table();
         let call = pending_remote_call(41);
         table.insert_channel_alias(call.ref_.clone(), CompletionSender::new(|_| {}));
-        table.queue_off_vm_remote_call(call.clone());
+        table.queue_off_vm_remote_channel_monitor(call.clone());
 
         assert!(table.take_channel_alias(&call.ref_).is_some());
-        assert!(table.pending_off_vm_remote_calls.is_empty());
-        assert!(table.take_pending_off_vm_remote_demonitors().is_empty());
+        assert!(table.pending_off_vm_remote_channel_monitors.is_empty());
+        assert!(
+            table
+                .take_pending_off_vm_remote_channel_demonitors()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -9003,13 +9030,13 @@ mod tests {
         let mut table = table();
         let call = pending_remote_call(42);
         table.insert_channel_alias(call.ref_.clone(), CompletionSender::new(|_| {}));
-        table.establish_off_vm_remote_call(&call);
+        table.establish_off_vm_remote_channel_monitor(&call);
 
         assert!(table.take_channel_alias(&call.ref_).is_some());
-        assert!(table.pending_off_vm_remote_calls.is_empty());
+        assert!(table.pending_off_vm_remote_channel_monitors.is_empty());
         assert_eq!(
-            table.take_pending_off_vm_remote_demonitors(),
-            vec![PendingOffVmRemoteDemonitor {
+            table.take_pending_off_vm_remote_channel_demonitors(),
+            vec![PendingOffVmRemoteChannelDemonitor {
                 target_node: "peer@host".to_string(),
                 ref_: call.ref_,
             }]
@@ -9030,7 +9057,7 @@ mod tests {
                 outcomes_w.lock().expect("outcome lock").push(outcome)
             }),
         );
-        table.establish_off_vm_remote_call(&call);
+        table.establish_off_vm_remote_channel_monitor(&call);
         let reason = Term::atom(Atom::known("noproc"));
 
         assert!(table.complete_channel_alias_server_down(&call.ref_, reason.clone()));
@@ -9038,8 +9065,68 @@ mod tests {
             *outcomes.lock().expect("outcome lock"),
             vec![Err(off(reason))]
         );
-        assert!(table.take_pending_off_vm_remote_demonitors().is_empty());
+        assert!(
+            table
+                .take_pending_off_vm_remote_channel_demonitors()
+                .is_empty()
+        );
         assert!(!table.has_channel_alias(&call.ref_));
+    }
+
+    #[test]
+    fn cancelling_local_channel_monitor_removes_alias_and_exit_subscription() {
+        use std::sync::{Arc, Mutex};
+
+        let mut table = table();
+        let target = table.spawn(SpawnOpts::default());
+        let alias =
+            ErlRef::new(table.local_node().clone(), 0, &[44, 0, 0]).expect("valid channel alias");
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let outcomes_w = Arc::clone(&outcomes);
+        table
+            .insert_monitored_channel_alias(
+                alias.clone(),
+                target.clone(),
+                CompletionSender::new_monitored(move |outcome| {
+                    outcomes_w.lock().expect("outcome lock").push(outcome)
+                }),
+            )
+            .expect("live target accepts monitor");
+
+        assert!(table.has_channel_alias(&alias));
+        assert!(table.take_channel_alias(&alias).is_some());
+        assert!(!table.has_channel_alias(&alias));
+        table.exit_process(&target, ExitReason::Normal);
+        assert!(
+            outcomes.lock().expect("outcome lock").is_empty(),
+            "cancelled monitor must not receive the later exit"
+        );
+    }
+
+    #[test]
+    fn channel_monitor_rejects_a_stale_pid_generation() {
+        let mut table = table();
+        let live = table.spawn(SpawnOpts::default());
+        let stale = ErlPid::new(
+            live.node().clone(),
+            live.id(),
+            live.serial().wrapping_add(1),
+            live.creation(),
+        );
+        let alias =
+            ErlRef::new(table.local_node().clone(), 0, &[45, 0, 0]).expect("valid channel alias");
+
+        assert!(table.is_alive(&live));
+        assert!(
+            table
+                .insert_monitored_channel_alias(
+                    alias,
+                    stale,
+                    CompletionSender::new_monitored(|_| {})
+                )
+                .is_err(),
+            "a live slot must not make another pid generation monitorable"
+        );
     }
 
     /// Sending to a dead local alias (alias_table has no entry for the ref)

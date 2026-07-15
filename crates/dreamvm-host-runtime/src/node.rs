@@ -313,6 +313,9 @@ pub struct VmScopeId(usize);
 /// Equality and hashing include both the canonical pid and the identity of
 /// that private VM scope. Clones compare equal, while equal pid values from
 /// independent VMs remain distinct keys in maps and sets.
+///
+/// This is a scoped address, not an owning join handle. Dropping it does not
+/// stop the process; [`Self::wait`] observes process exit through a monitor.
 #[derive(Clone)]
 pub struct ProcessHandle {
     node: Node,
@@ -597,6 +600,82 @@ impl ProcessHandle {
         &self,
     ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, IntrospectionError> {
         self.node.process_summary_blocking(self)
+    }
+
+    /// Wait until this process exits and return its exact BEAM monitor reason.
+    ///
+    /// This handle is a scoped address, not an owning join handle. If the
+    /// process has already exited before the monitor is registered, the result
+    /// is `noproc`; a monitor registered first observes the process's later
+    /// reason. The wait has no built-in timeout. Compose one around this future
+    /// when needed; dropping it unregisters the monitor.
+    pub async fn wait(&self) -> Result<OwnedTerm, WaitError> {
+        let eval = self.node.eval.clone();
+        let alias = eval.mint_alias();
+        let mut cancellation = eval.cancel_on_drop(alias.clone());
+        let (sender, rx) = monitored_completion_channel();
+        if eval
+            .request_wait(alias, sender, self.pid.clone())
+            .await
+            .is_err()
+        {
+            cancellation.disarm();
+            return Err(WaitError::VmStopped);
+        }
+        match rx.await {
+            Ok(Err(reason)) => {
+                cancellation.disarm();
+                Ok(OwnedTerm::from_raw(reason.as_term()))
+            }
+            Ok(Ok(completion)) => {
+                cancellation.disarm();
+                Err(WaitError::UnexpectedCompletion(OwnedTerm::from_raw(
+                    completion.as_term(),
+                )))
+            }
+            Err(_) => {
+                cancellation.cancel();
+                Err(WaitError::VmStopped)
+            }
+        }
+    }
+
+    /// Blocking counterpart to [`Self::wait`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
+    pub fn wait_blocking(&self) -> Result<OwnedTerm, WaitError> {
+        crate::blocking::run(|| {
+            let eval = self.node.eval.clone();
+            let alias = eval.mint_alias();
+            let mut cancellation = eval.cancel_on_drop(alias.clone());
+            let (sender, rx) = blocking_monitored_completion_channel();
+            if eval
+                .request_wait_blocking(alias, sender, self.pid.clone())
+                .is_err()
+            {
+                cancellation.disarm();
+                return Err(WaitError::VmStopped);
+            }
+            match rx.recv() {
+                Ok(Err(reason)) => {
+                    cancellation.disarm();
+                    Ok(OwnedTerm::from_raw(reason.as_term()))
+                }
+                Ok(Ok(completion)) => {
+                    cancellation.disarm();
+                    Err(WaitError::UnexpectedCompletion(OwnedTerm::from_raw(
+                        completion.as_term(),
+                    )))
+                }
+                Err(_) => {
+                    cancellation.cancel();
+                    Err(WaitError::VmStopped)
+                }
+            }
+        })
     }
 
     /// Call this process and decode its typed reply.
@@ -1612,7 +1691,7 @@ impl Node {
         let alias = eval.mint_alias();
         let mut cancellation = eval.cancel_on_drop(alias.clone());
         let envelope = OffHeapTerm::detach(&build_gen_call_envelope(eval.caller(), &alias, req));
-        let (sender, rx) = call_completion_channel();
+        let (sender, rx) = monitored_completion_channel();
         async move {
             match deadline
                 .run(eval.request_call(alias.clone(), sender, dest, envelope))
@@ -1676,7 +1755,7 @@ impl Node {
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
             let envelope =
                 build_gen_call_envelope(self.eval.caller(), &alias, encode_owned_to_term(req));
-            let (sender, rx) = blocking_call_completion_channel();
+            let (sender, rx) = blocking_monitored_completion_channel();
             if let Err(error) =
                 self.eval
                     .try_request_call(alias, sender, dest, OffHeapTerm::detach(&envelope))
@@ -1812,7 +1891,7 @@ impl Node {
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
             let envelope =
                 build_gen_call_envelope(self.eval.caller(), &alias, req.borrow().raw().clone());
-            let (sender, rx) = call_completion_channel();
+            let (sender, rx) = monitored_completion_channel();
             match self.eval.try_request_call(
                 alias,
                 sender,
@@ -2938,6 +3017,32 @@ impl std::fmt::Display for NodeDestError {
 
 impl std::error::Error for NodeDestError {}
 
+/// Why [`ProcessHandle::wait`] could not observe a monitor reason.
+#[derive(Debug)]
+pub enum WaitError {
+    /// The VM stopped before it could report a monitor reason.
+    VmStopped,
+    /// The monitor-only route received an ordinary reply instead of `DOWN`.
+    /// The unexpected detached term is retained for diagnosis.
+    UnexpectedCompletion(OwnedTerm),
+}
+
+impl std::fmt::Display for WaitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::VmStopped => f.write_str("VM stopped before process wait completed"),
+            Self::UnexpectedCompletion(term) => {
+                write!(
+                    f,
+                    "process wait received a non-monitor completion: {term:?}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for WaitError {}
+
 /// Why a [`Node::call`] did not produce a decoded reply.
 #[derive(Debug)]
 pub enum CallError {
@@ -3414,11 +3519,11 @@ fn blocking_completion_channel() -> (CompletionSender, std::sync::mpsc::Receiver
     (sender, rx)
 }
 
-type CallCompletion = Result<OffHeapTerm, OffHeapTerm>;
+type MonitoredCompletion = Result<OffHeapTerm, OffHeapTerm>;
 
-fn call_completion_channel() -> (
+fn monitored_completion_channel() -> (
     CompletionSender,
-    tokio::sync::oneshot::Receiver<CallCompletion>,
+    tokio::sync::oneshot::Receiver<MonitoredCompletion>,
 ) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let sender = CompletionSender::new_monitored(move |completion| {
@@ -3427,8 +3532,10 @@ fn call_completion_channel() -> (
     (sender, rx)
 }
 
-fn blocking_call_completion_channel()
--> (CompletionSender, std::sync::mpsc::Receiver<CallCompletion>) {
+fn blocking_monitored_completion_channel() -> (
+    CompletionSender,
+    std::sync::mpsc::Receiver<MonitoredCompletion>,
+) {
     let (tx, rx) = std::sync::mpsc::channel();
     let sender = CompletionSender::new_monitored(move |completion| {
         let _ = tx.send(completion);

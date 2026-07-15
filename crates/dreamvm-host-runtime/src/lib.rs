@@ -223,7 +223,7 @@ pub use node::{
     CallError, DetachedReplyError, IntoNodeDest, IntrospectionError, MultiCallOutcome, Node,
     NodeDest, NodeDestError, ProcessHandle, ProcessHome, RegisteredNameOwner, ResolveError,
     SendError, SpawnError, SupervisorChild, SupervisorChildCounts, SupervisorChildStatus,
-    SupervisorHandle,
+    SupervisorHandle, WaitError,
 };
 #[cfg(feature = "beam")]
 pub use node::{CompileError, EvalError};

@@ -533,7 +533,7 @@ pub mod process {
         SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
         SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
         ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer,
-        TypedHibernate, calls,
+        TypedHibernate, WaitError, calls,
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{CompileError, EvalError, NativeFiber, register_native_fiber};

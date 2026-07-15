@@ -18,8 +18,8 @@ use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::{MonitorObject, Signal, SystemTaskKind};
 use dreamvm_process::{
     ExitReason, FiberCallTarget, FiberDeliver, FiberPark, MailboxAwaitResolution, MailboxAwaitState,
-    MonitorRef, MsgToken, OffVmRemoteCallTarget, PendingDistDemonitor, PendingDistLink,
-    PendingDistMonitor, PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteCall,
+    MonitorRef, MsgToken, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistLink,
+    PendingDistMonitor, PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteChannelMonitor,
     ProcessStatus, RegName, SeqTraceToken, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
@@ -3049,8 +3049,8 @@ impl Scheduler {
             ),
 
             // Cancel a timed-out eval: unregister the alias and kill the runner.
-            // See `apply_host_cancel_eval`.
-            HostOp::CancelEval { alias } => self.apply_host_cancel_eval(alias),
+            // See `apply_host_cancel_channel_alias`.
+            HostOp::CancelChannelAlias { alias } => self.apply_host_cancel_channel_alias(alias),
 
             // Off-VM gen_call (v0.8 C3): register the reply channel alias and send
             // the '$gen_call' envelope to the server. See `apply_host_call`.
@@ -3060,6 +3060,11 @@ impl Scheduler {
                 dest,
                 envelope,
             } => self.apply_host_call(alias, from, dest, envelope),
+            HostOp::Wait {
+                alias,
+                watcher,
+                target,
+            } => self.apply_host_wait(alias, watcher, target),
             HostOp::QuiescenceFence { ack } => self.kernel.accept_quiescence_fence(ack),
         }
     }
@@ -3105,11 +3110,11 @@ impl Scheduler {
                     .insert_channel_alias(alias.clone(), sender);
                 self.kernel
                     .table
-                    .queue_off_vm_remote_call(PendingOffVmRemoteCall {
+                    .queue_off_vm_remote_channel_monitor(PendingOffVmRemoteChannelMonitor {
                         ref_: alias,
                         wire_watcher: from,
-                        target: OffVmRemoteCallTarget::Pid(pid.clone()),
-                        envelope,
+                        target: OffVmRemoteChannelTarget::Pid(pid.clone()),
+                        action: OffVmRemoteAction::Call(envelope),
                     });
                 return;
             }
@@ -3119,14 +3124,14 @@ impl Scheduler {
                     .insert_channel_alias(alias.clone(), sender);
                 self.kernel
                     .table
-                    .queue_off_vm_remote_call(PendingOffVmRemoteCall {
+                    .queue_off_vm_remote_channel_monitor(PendingOffVmRemoteChannelMonitor {
                         ref_: alias,
                         wire_watcher: from,
-                        target: OffVmRemoteCallTarget::Name {
+                        target: OffVmRemoteChannelTarget::Name {
                             node: node.clone(),
                             name: name.clone(),
                         },
-                        envelope,
+                        action: OffVmRemoteAction::Call(envelope),
                     });
                 return;
             }
@@ -3149,6 +3154,36 @@ impl Scheduler {
             Ok(()) => {
                 self.apply_host_send(from, SendDest::LocalPid(target), envelope.into_term())
             }
+            Err(sender) => {
+                sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
+            }
+        }
+    }
+
+    fn apply_host_wait(&mut self, alias: ErlRef, watcher: ErlPid, target: ErlPid) {
+        let Some(sender) = self.kernel.take_pending_eval(&alias) else {
+            return;
+        };
+        if !self.kernel.table.is_local_node(target.node()) {
+            self.kernel
+                .table
+                .insert_channel_alias(alias.clone(), sender);
+            self.kernel
+                .table
+                .queue_off_vm_remote_channel_monitor(PendingOffVmRemoteChannelMonitor {
+                    ref_: alias,
+                    wire_watcher: watcher,
+                    target: OffVmRemoteChannelTarget::Pid(target),
+                    action: OffVmRemoteAction::MonitorOnly,
+                });
+            return;
+        }
+        match self
+            .kernel
+            .table
+            .insert_monitored_channel_alias(alias, target, sender)
+        {
+            Ok(()) => {}
             Err(sender) => {
                 sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
             }
@@ -3188,7 +3223,7 @@ impl Scheduler {
         // Spawn the runner. On an unresolvable target `spawn_apply_trampoline`
         // delivers `{'EXIT', undef}` SYNCHRONOUSLY through the just-registered
         // EvalAlias route (taking the alias), and returns `None` -- so there is no
-        // runner to track. Otherwise record the runner pid so a `CancelEval` can
+        // runner to track. Otherwise record the runner pid so cancellation can
         // kill it by alias.
         if let Some(runner) = self.spawn_apply_trampoline(
             module,
@@ -3202,7 +3237,7 @@ impl Scheduler {
         }
     }
 
-    /// Dispatch a [`HostOp::CancelEval`] (the caller's eval timeout, v0.8 C3).
+    /// Dispatch a [`HostOp::CancelChannelAlias`].
     ///
     /// Unregisters the channel alias (a late reply then hits a spent alias and
     /// drops silently) and, if the runner is still alive, removes its transient
@@ -3210,7 +3245,7 @@ impl Scheduler {
     /// not run forever -- OTP's `erpc` kills the runner on timeout too. Also drops
     /// any reply sender still in `eval_pending` (a cancel that raced ahead of the
     /// `Eval` op's drain), which closes the caller's reply route.
-    fn apply_host_cancel_eval(&mut self, alias: ErlRef) {
+    fn apply_host_cancel_channel_alias(&mut self, alias: ErlRef) {
         let _ = self.kernel.table.take_channel_alias(&alias);
         self.kernel.cancel_pending_eval(&alias);
         if let Some(runner) = self.io.eval_runners.remove(&alias) {
@@ -3757,7 +3792,7 @@ impl Scheduler {
 
     /// Deliver an eval runner's outcome `{Ref, Outcome}` through its channel
     /// alias to the waiting off-VM caller (v0.8 C3). Taking the channel alias IS
-    /// the unregister, so a runner that finishes after a `CancelEval` (which
+    /// the unregister, so a runner that finishes after cancellation (which
     /// already took the alias) drops silently -- BEAM-faithful reply-to-a-spent-
     /// alias hygiene. Clears the `eval_runners` bookkeeping for a normally
     /// completing runner (a no-op after a cancel already removed it).

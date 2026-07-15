@@ -9,7 +9,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use dreamvm_process::OffVmRemoteCallTarget;
+use dreamvm_process::{OffVmRemoteAction, OffVmRemoteChannelTarget};
 use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Term};
 
@@ -48,10 +48,10 @@ impl DreamNode {
         // A spawn reply must install its link/monitor state before a same-batch
         // child exit is propagated.
         flush_pending_dist_links(self, scheduler).await;
-        flush_pending_off_vm_remote_calls(self, scheduler).await;
+        flush_pending_off_vm_remote_channel_monitors(self, scheduler).await;
         flush_pending_dist_monitors(self, scheduler).await;
         flush_pending_dist_sends(self, scheduler).await;
-        flush_pending_off_vm_remote_demonitors(self, scheduler).await;
+        flush_pending_off_vm_remote_channel_demonitors(self, scheduler).await;
         flush_pending_dist_demonitors(self, scheduler).await;
         flush_pending_dist_exits(self, scheduler).await;
         flush_pending_dist_spawn_requests(self, scheduler).await;
@@ -169,19 +169,29 @@ async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler: &mut Sched
     }
 }
 
-/// Establish and send each off-VM remote call as one ordered operation.
-async fn flush_pending_off_vm_remote_calls(node: &mut DreamNode, scheduler: &mut Scheduler) {
+/// Establish each off-VM channel monitor, then perform its optional action.
+async fn flush_pending_off_vm_remote_channel_monitors(
+    node: &mut DreamNode,
+    scheduler: &mut Scheduler,
+) {
     let pending = scheduler
         .process_table_mut()
-        .take_pending_off_vm_remote_calls();
-    for call in pending {
-        if !scheduler.process_table().has_channel_alias(&call.ref_) {
+        .take_pending_off_vm_remote_channel_monitors();
+    for pending_monitor in pending {
+        if !scheduler
+            .process_table()
+            .has_channel_alias(&pending_monitor.ref_)
+        {
             continue;
         }
 
-        let target_node = call.target.node_name().to_owned();
+        let target_node = pending_monitor.target.node_name().to_owned();
         let monitor = node
-            .send_channel_monitor_p(&call.wire_watcher, &call.target, call.ref_.clone())
+            .send_channel_monitor_p(
+                &pending_monitor.wire_watcher,
+                &pending_monitor.target,
+                pending_monitor.ref_.clone(),
+            )
             .await;
         if !matches!(monitor, Ok(true)) {
             if monitor.is_err() {
@@ -191,19 +201,21 @@ async fn flush_pending_off_vm_remote_calls(node: &mut DreamNode, scheduler: &mut
             scheduler
                 .process_table_mut()
                 .complete_channel_alias_server_down(
-                    &call.ref_,
+                    &pending_monitor.ref_,
                     Term::atom(erly_symbols::Atom::known("noconnection")),
                 );
             continue;
         }
 
-        // Keep this boundary robust if the driver is later pumped while the
-        // transport flushes (or another scheduler owner is introduced). The
-        // current single-owner driver cannot consume the alias during this
-        // await, but rechecking makes that ownership assumption non-load-bearing.
-        if !scheduler.process_table().has_channel_alias(&call.ref_) {
+        // Recheck after the await so a future concurrently pumped driver cannot
+        // leave a remote monitor behind after caller cancellation. The current
+        // single-owner driver cannot consume the alias during this await.
+        if !scheduler
+            .process_table()
+            .has_channel_alias(&pending_monitor.ref_)
+        {
             let rollback = node
-                .rollback_channel_monitor_p(&target_node, &call.ref_)
+                .rollback_channel_monitor_p(&target_node, &pending_monitor.ref_)
                 .await;
             if rollback.is_err() {
                 let inbox = scheduler.dist_inbox_sender();
@@ -214,14 +226,15 @@ async fn flush_pending_off_vm_remote_calls(node: &mut DreamNode, scheduler: &mut
 
         scheduler
             .process_table_mut()
-            .establish_off_vm_remote_call(&call);
-        let from = DreamPid::new(call.wire_watcher.clone());
-        let sent = match &call.target {
-            OffVmRemoteCallTarget::Pid(pid) => {
-                node.send(pid, &call.envelope, Some(&from), None).await
-            }
-            OffVmRemoteCallTarget::Name { node: peer, name } => {
-                node.send_reg(peer.as_str(), name.as_str(), &call.envelope, &from)
+            .establish_off_vm_remote_channel_monitor(&pending_monitor);
+        let OffVmRemoteAction::Call(envelope) = &pending_monitor.action else {
+            continue;
+        };
+        let from = DreamPid::new(pending_monitor.wire_watcher.clone());
+        let sent = match &pending_monitor.target {
+            OffVmRemoteChannelTarget::Pid(pid) => node.send(pid, envelope, Some(&from), None).await,
+            OffVmRemoteChannelTarget::Name { node: peer, name } => {
+                node.send_reg(peer.as_str(), name.as_str(), envelope, &from)
                     .await
             }
         };
@@ -230,15 +243,15 @@ async fn flush_pending_off_vm_remote_calls(node: &mut DreamNode, scheduler: &mut
         }
 
         let rollback = node
-            .rollback_channel_monitor_p(&target_node, &call.ref_)
+            .rollback_channel_monitor_p(&target_node, &pending_monitor.ref_)
             .await;
         scheduler
             .process_table_mut()
-            .forget_established_off_vm_remote_call(&call.ref_);
+            .forget_established_off_vm_remote_channel_monitor(&pending_monitor.ref_);
         scheduler
             .process_table_mut()
             .complete_channel_alias_server_down(
-                &call.ref_,
+                &pending_monitor.ref_,
                 Term::atom(erly_symbols::Atom::known("noconnection")),
             );
         // `Ok(false)` is benign: a same-batch monitor exit or physical
@@ -253,10 +266,13 @@ async fn flush_pending_off_vm_remote_calls(node: &mut DreamNode, scheduler: &mut
 
 /// Retire connection monitors after a reply or local cancellation consumes
 /// the corresponding off-VM alias.
-async fn flush_pending_off_vm_remote_demonitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
+async fn flush_pending_off_vm_remote_channel_demonitors(
+    node: &mut DreamNode,
+    scheduler: &mut Scheduler,
+) {
     let pending = scheduler
         .process_table_mut()
-        .take_pending_off_vm_remote_demonitors();
+        .take_pending_off_vm_remote_channel_demonitors();
     for entry in pending {
         // Absence is benign for the same reasons as request-send rollback: the
         // monitor can have been retired earlier in the ordered event batch.

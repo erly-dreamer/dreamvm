@@ -23,7 +23,7 @@ use erly_node_substrate::{GenCallEnvelope, NodeSubstrate};
 use erly_symbols::Atom;
 
 use super::{RuntimeCancellationState, SchedulerRuntime};
-use crate::{CallError, NodeDest, spawn_gen_server};
+use crate::{CallError, NodeDest, ProcessSpec, spawn_gen_server};
 
 #[cfg(feature = "beam")]
 const NODE: &str = "cancel@127.0.0.1";
@@ -284,6 +284,48 @@ fn scheduler() -> Scheduler {
     {
         Scheduler::new()
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_pending_process_wait_reclaims_its_alias_and_monitor() {
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler(), tokio::runtime::Handle::current());
+    let process = vm
+        .node()
+        .spawn_process(ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            let _ = ctx.recv::<Atom>().await;
+            Ok(())
+        }))
+        .await
+        .expect("spawn wait target");
+    let baseline = vm.quiesce_state().expect("scheduler running");
+
+    let mut wait = Box::pin(process.wait());
+    assert!(
+        futures_util::poll!(wait.as_mut()).is_pending(),
+        "a live process leaves its monitor wait pending"
+    );
+    assert_eq!(
+        vm.quiesce_state(),
+        Some(RuntimeCancellationState {
+            eval_pending: baseline.eval_pending,
+            channel_aliases: baseline.channel_aliases + 1,
+            eval_runners: baseline.eval_runners,
+        }),
+        "the accepted wait owns one monitored channel alias"
+    );
+
+    drop(wait);
+    assert_eq!(
+        vm.quiesce_state(),
+        Some(baseline),
+        "dropping the wait removes its alias and target subscription"
+    );
+
+    process
+        .send(atom("stop"))
+        .await
+        .expect("release wait target");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

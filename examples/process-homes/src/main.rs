@@ -54,7 +54,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     ))?;
     let echo_pid = echo.pid().clone();
     let (fiber_call_tx, fiber_call_rx) = mpsc::channel();
-    let _fiber_call = node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+    let fiber_call = node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
         let result = fiber
             .call(echo_pid, JobProtocol::Run(41), Deadline::ms(1_000))
             .expect("native fiber call succeeds");
@@ -65,6 +65,11 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
         fiber_call_rx.recv_timeout(Duration::from_secs(1))?,
         JobResult { value: 42 }
     );
+    // A ProcessHandle is an address rather than a retained join result. For a
+    // short-lived process, the monitor either registers before exit and sees
+    // `normal`, or arrives after reclamation and sees `noproc`.
+    let fiber_reason = fiber_call.wait_blocking()?.decode::<Atom>()?;
+    assert!(matches!(fiber_reason.as_str(), "normal" | "noproc"));
 
     let (fiber_waiting_tx, fiber_waiting_rx) = mpsc::channel();
     let (worker_exit_tx, worker_exit_rx) = mpsc::channel();

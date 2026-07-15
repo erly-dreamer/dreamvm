@@ -1,0 +1,258 @@
+//! Public process lifecycle waits use monitor semantics, not liveness polling.
+
+use std::time::Duration;
+
+#[cfg(feature = "beam")]
+use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "beam")]
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::{ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, WaitError};
+use dreamvm_sched::Scheduler;
+use erly_symbols::Atom;
+
+fn atom(name: &str) -> Atom {
+    Atom::from_utf8(name.as_bytes()).expect("valid atom")
+}
+
+fn runtime() -> SchedulerRuntime {
+    #[cfg(feature = "beam")]
+    let scheduler = Scheduler::with_node(
+        AtomTable::default(),
+        BifTable::new(),
+        Some("wait@127.0.0.1"),
+    );
+    #[cfg(not(feature = "beam"))]
+    let scheduler = Scheduler::new();
+    SchedulerRuntime::spawn(scheduler)
+}
+
+fn async_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime")
+}
+
+#[test]
+fn async_wait_returns_exact_normal_and_structured_reasons() {
+    let vm = runtime();
+    let normal = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            let _ = ctx.recv::<Atom>().await;
+            Ok(())
+        }))
+        .expect("spawn normal process");
+    let abnormal = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            let _ = ctx.recv::<Atom>().await;
+            Err(ExitReason::shutdown("finished".to_owned()))
+        }))
+        .expect("spawn abnormal process");
+
+    async_runtime().block_on(async {
+        let (normal_reason, abnormal_reason, _, _) = tokio::join!(
+            normal.wait(),
+            abnormal.wait(),
+            normal.send(atom("go")),
+            abnormal.send(atom("go")),
+        );
+        assert_eq!(
+            normal_reason
+                .expect("normal monitor completion")
+                .decode::<Atom>()
+                .expect("atom reason")
+                .as_str(),
+            "normal"
+        );
+        let structured = abnormal_reason
+            .expect("abnormal monitor completion")
+            .decode::<(Atom, String)>()
+            .expect("shutdown tuple");
+        assert_eq!(structured.0.as_str(), "shutdown");
+        assert_eq!(structured.1, "finished");
+    });
+}
+
+#[test]
+fn already_dead_is_noproc_and_multiple_waiters_all_complete() {
+    let vm = runtime();
+    let process = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            let _ = ctx.recv::<Atom>().await;
+            Ok(())
+        }))
+        .expect("spawn process");
+
+    async_runtime().block_on(async {
+        let first = process.clone();
+        let second = process.clone();
+        let (one, two, _) = tokio::join!(first.wait(), second.wait(), process.send(atom("go")));
+        for reason in [one, two] {
+            assert_eq!(
+                reason
+                    .expect("registered waiter")
+                    .decode::<Atom>()
+                    .expect("atom reason")
+                    .as_str(),
+                "normal"
+            );
+        }
+
+        let replacement = vm
+            .node()
+            .spawn_process(ProcessSpec::async_task(|mut ctx| async move {
+                ctx.ready();
+                let _ = ctx.recv::<Atom>().await;
+                Ok(())
+            }))
+            .await
+            .expect("spawn replacement generation");
+        assert_ne!(
+            process.pid(),
+            replacement.pid(),
+            "a reclaimed slot must not revive the stale pid generation"
+        );
+
+        assert_eq!(
+            process
+                .wait()
+                .await
+                .expect("already-dead completion")
+                .decode::<Atom>()
+                .expect("atom reason")
+                .as_str(),
+            "noproc"
+        );
+        let (replacement_reason, _) =
+            tokio::join!(replacement.wait(), replacement.send(atom("go")));
+        assert_eq!(
+            replacement_reason
+                .expect("replacement completion")
+                .decode::<Atom>()
+                .expect("atom reason")
+                .as_str(),
+            "normal"
+        );
+    });
+}
+
+#[test]
+fn registration_exit_race_never_hangs() {
+    let vm = runtime();
+    let rt = async_runtime();
+    for iteration in 0..64 {
+        let process = vm
+            .node()
+            .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+                ctx.ready();
+                let _ = ctx.recv::<Atom>().await;
+                Ok(())
+            }))
+            .expect("spawn raced process");
+        rt.block_on(async {
+            let reason = if iteration % 2 == 0 {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    let (reason, _) = tokio::join!(process.wait(), process.send(atom("go")));
+                    reason
+                })
+                .await
+                .expect("wait cannot hang")
+            } else {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    let (_, reason) = tokio::join!(process.send(atom("go")), process.wait());
+                    reason
+                })
+                .await
+                .expect("wait cannot hang")
+            };
+            let reason = reason.expect("monitor completion");
+            let reason = reason.decode::<Atom>().expect("atom reason");
+            assert!(matches!(reason.as_str(), "normal" | "noproc"));
+        });
+    }
+}
+
+#[test]
+fn blocking_wait_returns_reason_and_obeys_runtime_context_guard() {
+    let vm = runtime();
+    let process = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            let _ = ctx.recv::<Atom>().await;
+            Ok(())
+        }))
+        .expect("spawn process");
+    let release = process.clone();
+    let thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        release.send_blocking(atom("go")).expect("release process");
+    });
+    assert_eq!(
+        process
+            .wait_blocking()
+            .expect("blocking wait")
+            .decode::<Atom>()
+            .expect("atom reason")
+            .as_str(),
+        "normal"
+    );
+    thread.join().expect("release thread");
+
+    let current_thread = async_runtime();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        current_thread.block_on(async { process.wait_blocking() })
+    }));
+    assert!(
+        panic.is_err(),
+        "blocking wait must reject current-thread Tokio"
+    );
+
+    let multi_thread = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("multi-thread runtime");
+    assert_eq!(
+        multi_thread
+            .block_on(async { process.wait_blocking() })
+            .expect("blocking wait hands off a multi-thread worker")
+            .decode::<Atom>()
+            .expect("atom reason")
+            .as_str(),
+        "noproc"
+    );
+}
+
+#[test]
+fn vm_stop_closes_an_established_wait_and_rejects_later_ingress() {
+    let vm = runtime();
+    let process = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            let _ = ctx.recv::<Atom>().await;
+            Ok(())
+        }))
+        .expect("spawn parked process");
+    let stale_handle = process.clone();
+    let rt = async_runtime();
+    let task = rt.spawn(async move { process.wait().await });
+    rt.block_on(async { tokio::time::sleep(Duration::from_millis(20)).await });
+    drop(vm);
+
+    assert!(matches!(
+        rt.block_on(task).expect("wait task joins"),
+        Err(WaitError::VmStopped)
+    ));
+    assert!(matches!(
+        rt.block_on(stale_handle.wait()),
+        Err(WaitError::VmStopped)
+    ));
+}

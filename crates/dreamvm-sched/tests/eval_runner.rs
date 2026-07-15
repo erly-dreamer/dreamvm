@@ -16,7 +16,7 @@
 //! - `eval_probe:boom()` -> `{raise, exit, byebye, []}`
 //! - an unresolvable target -> `{raise, error, undef, [{M,F,Args,[]}]}`
 //!
-//! A timed-out eval (`CancelEval`) unregisters the alias -- closing the caller's
+//! A timed-out eval (`CancelChannelAlias`) unregisters the alias -- closing the caller's
 //! reply channel -- and kills the runner.
 //!
 //! Skips when the pinned `erlc` is absent, matching the repo's other
@@ -336,7 +336,7 @@ fn cancel_racing_ahead_of_the_eval_drain_drops_silently() {
 
     // Queue the eval AND its cancel before pumping. The cancel reclaims the reply
     // sender from the pending registry (closing the channel) and queues a
-    // CancelEval; when the Eval op is finally drained it finds no pending sender,
+    // CancelChannelAlias; when the Eval op is finally drained it finds no pending sender,
     // registers no alias, and spawns no runner. A late reply has nowhere to go --
     // it drops silently, BEAM-faithful reply-to-a-spent-alias hygiene.
     let handle = sched.eval_handle();

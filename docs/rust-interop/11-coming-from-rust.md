@@ -318,6 +318,11 @@ Dropping a `ProcessHandle` does not stop its process. A process normally stops
 by returning from its body, returning a stop action, receiving an application
 stop message, following a link, or participating in VM shutdown.
 
+Await `ProcessHandle::wait` when host code needs the exact exit reason. It is a
+BEAM monitor wait rather than Rust join ownership: an already-gone process
+returns `noproc`, and dropping the wait future removes the monitor without
+stopping the target.
+
 Call `Vm::stop` for bounded graceful shutdown. Dropping `Vm` performs
 immediate teardown instead. Dropping a pending call future cancels the caller's
 wait, not the target process.

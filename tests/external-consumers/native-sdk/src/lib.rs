@@ -25,7 +25,7 @@ use sdk::process::{
     MultiCallOutcome, NativeFiber, NodeDest, NodeDestError, Port, ProcessEffectError, ProcessMonitor,
     RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, ServiceStart, SpawnError,
     SpecError, SupervisorChildStartError, SupervisorOperationError, SupervisorStartError,
-    TryRecvError, atom, register_native_fiber, register_native_gen_server,
+    TryRecvError, WaitError, atom, register_native_fiber, register_native_gen_server,
     register_native_typed_gen_server,
 };
 use sdk::resources::{
@@ -572,6 +572,16 @@ pub fn process_summary_blocking(
     process: &ProcessHandle,
 ) -> Result<Option<ProcessSummary>, IntrospectionError> {
     process.summary_blocking()
+}
+
+/// Await a process's exact BEAM monitor reason through the one-crate SDK.
+pub async fn wait_for_process(process: &ProcessHandle) -> Result<OwnedTerm, WaitError> {
+    process.wait().await
+}
+
+/// Blocking lifecycle wait for an ordinary host thread.
+pub fn wait_for_process_blocking(process: &ProcessHandle) -> Result<OwnedTerm, WaitError> {
+    process.wait_blocking()
 }
 
 /// Await node-wide process memory totals.

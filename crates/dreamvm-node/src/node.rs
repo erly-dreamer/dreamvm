@@ -25,7 +25,7 @@ use dreamvm_distribution::{
 use dreamvm_host_runtime::{PgHostHandle, PgOutboundEvents};
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{
-    ExitReason, MonitorNodesOpts, NodeTypeOpt, OffVmRemoteCallTarget, ProcessTable,
+    ExitReason, MonitorNodesOpts, NodeTypeOpt, OffVmRemoteChannelTarget, ProcessTable,
 };
 use dreamvm_resources::{
     DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject, DistMonitorRecipient,
@@ -2265,11 +2265,11 @@ impl DreamNode {
         }
     }
 
-    /// Establish the connection-owned monitor for one off-VM remote call.
+    /// Establish one connection-owned off-VM channel monitor.
     pub async fn send_channel_monitor_p(
         &mut self,
         wire_watcher: &ErlPid,
-        target: &OffVmRemoteCallTarget,
+        target: &OffVmRemoteChannelTarget,
         ref_: ErlRef,
     ) -> Result<bool, NodeCoordError> {
         let target_node = target.node_name();
@@ -2278,12 +2278,12 @@ impl DreamNode {
             return Ok(false);
         };
         match target {
-            OffVmRemoteCallTarget::Pid(pid) => {
+            OffVmRemoteChannelTarget::Pid(pid) => {
                 peer.conn
                     .send_channel_monitor_p(wire_watcher, pid, ref_, local_id.as_ref())
                     .await
             }
-            OffVmRemoteCallTarget::Name { node, name } => {
+            OffVmRemoteChannelTarget::Name { node, name } => {
                 let placeholder = ErlPid::new(node.clone(), 0, 0, 0);
                 peer.conn
                     .send_channel_monitor_p_named(

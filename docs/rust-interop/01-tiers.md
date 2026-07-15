@@ -198,6 +198,8 @@ identity and lifecycle:
 - a body return, stop action, panic boundary, link, or VM shutdown determines
   the process exit;
 - dropping a `ProcessHandle` does not stop the process;
+- `ProcessHandle::wait` observes an exit reason without taking ownership of the
+  process;
 - call deadlines cancel the caller's wait, not the target process.
 
 Async, thread, and fiber contexts expose home-appropriate forms of typed send,
