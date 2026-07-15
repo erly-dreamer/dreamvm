@@ -29,6 +29,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+mod support;
+
 /// The `mise`-pinned OTP install root. `None` when not installed (CI without
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
@@ -89,16 +91,8 @@ client(Port, Count) ->
 /// Compile `evalwedge.erl` with the pinned OTP `erlc` into a fresh temp dir and
 /// return the ebin dir holding `evalwedge.beam`. The compiled module is what both
 /// front doors load off the code path.
-fn compile_stream_module(otp_root: &Path, tag: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "dream-evalwedge-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("mk temp ebin");
+fn compile_stream_module(otp_root: &Path, tag: &str) -> support::TempDir {
+    let dir = support::tempdir(&format!("evalwedge-{tag}"));
     let src = dir.join("evalwedge.erl");
     let mut f = std::fs::File::create(&src).expect("write evalwedge.erl");
     f.write_all(STREAM_MODULE_SRC.as_bytes())
@@ -161,27 +155,25 @@ fn eval_cmd(bin: &Path, prefix: &[&str], ebin: &Path, count: u32, otp_root: &Pat
 /// `escript` front door: an escript that adds the ebin to the path and calls the
 /// SAME `evalwedge:run/1`. Under the bug this leg passes where `-eval` wedges;
 /// encoding both pins the front-door asymmetry.
-fn escript_cmd(bin: &Path, prefix: &[&str], ebin: &Path, count: u32, otp_root: &Path) -> Command {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let script = std::env::temp_dir().join(format!(
-        "dream-evalwedge-{}-{nanos}.escript",
-        std::process::id()
-    ));
+fn escript_cmd(
+    bin: &Path,
+    prefix: &[&str],
+    ebin: &Path,
+    count: u32,
+    otp_root: &Path,
+) -> (Command, support::TempFile) {
     let body = format!(
         "#!/usr/bin/env escript\n%%! -noshell +S1\n\
          main(_) -> code:add_pathz(\"{}\"), evalwedge:run({count}).\n",
         ebin.display()
     );
-    std::fs::write(&script, body).expect("write escript");
+    let script = support::tempfile("evalwedge", ".escript", body);
     let mut cmd = Command::new(bin);
     cmd.args(prefix)
         .arg(&script)
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
-    cmd
+    (cmd, script)
 }
 
 /// A sustained one-directional `{packet, 4}` stream folds the SAME crc on DREAM
@@ -218,10 +210,9 @@ fn dream_eval_path_stream_matches_otp_both_front_doors() {
         "sanity: OTP 29.0.1 -eval did not complete the stream (got {otp_eval:?}); \
          the guard is too tight for the oracle itself"
     );
-    let otp_escript = run_guarded(
-        escript_cmd(&otp_bin(&otp_root, "escript"), &[], &ebin, COUNT, &otp_root),
-        guard,
-    );
+    let (otp_escript_cmd, _otp_script) =
+        escript_cmd(&otp_bin(&otp_root, "escript"), &[], &ebin, COUNT, &otp_root);
+    let otp_escript = run_guarded(otp_escript_cmd, guard);
     assert_eq!(
         otp_escript, otp_eval,
         "sanity: OTP escript and -eval must fold the same crc"
@@ -229,10 +220,9 @@ fn dream_eval_path_stream_matches_otp_both_front_doors() {
 
     // The contract: DREAM matches OTP through BOTH front doors. Under the wedge
     // the `-eval` leg returns TIMEOUT here while the escript leg passes.
-    let dream_escript = run_guarded(
-        escript_cmd(&dream_bin(), &["escript"], &ebin, COUNT, &otp_root),
-        guard,
-    );
+    let (dream_escript_cmd, _dream_script) =
+        escript_cmd(&dream_bin(), &["escript"], &ebin, COUNT, &otp_root);
+    let dream_escript = run_guarded(dream_escript_cmd, guard);
     assert_eq!(
         dream_escript, otp_escript,
         "DREAM escript front door diverged from OTP 29.0.1"
@@ -241,7 +231,6 @@ fn dream_eval_path_stream_matches_otp_both_front_doors() {
         eval_cmd(&dream_bin(), &["erl"], &ebin, COUNT, &otp_root),
         guard,
     );
-    let _ = std::fs::remove_dir_all(&ebin);
     assert_eq!(
         dream_eval, otp_eval,
         "DREAM -eval front door diverged from OTP 29.0.1: expected {otp_eval:?}, got \

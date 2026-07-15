@@ -161,20 +161,12 @@ fn elixir_file_copy_battery_matches_otp() {
         return;
     };
 
-    let script_path = std::env::temp_dir().join(format!(
-        "dream_elixir_file_ops_battery_{}.exs",
-        std::process::id()
-    ));
-    std::fs::write(&script_path, BATTERY).expect("write battery .exs");
+    let script_path = support::tempfile("elixir-file-ops", ".exs", BATTERY);
 
     // Per-engine scratch dirs: the two runs must not share filesystem state
     // (an `:exclusive` open would otherwise see the other VM's file).
-    let otp_scratch =
-        std::env::temp_dir().join(format!("dream_fileops_otp_{}", std::process::id()));
-    let dream_scratch =
-        std::env::temp_dir().join(format!("dream_fileops_dream_{}", std::process::id()));
-    std::fs::create_dir_all(&otp_scratch).expect("otp scratch");
-    std::fs::create_dir_all(&dream_scratch).expect("dream scratch");
+    let otp_scratch = support::tempdir("fileops-otp");
+    let dream_scratch = support::tempdir("fileops-dream");
 
     // Reference: pinned OTP + Elixir.
     let mut sys = Command::new(elixir_root.join("bin").join("elixir"));
@@ -201,10 +193,6 @@ fn elixir_file_copy_battery_matches_otp() {
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
     let actual = run_bounded(dream, Duration::from_secs(40));
-
-    let _ = std::fs::remove_file(&script_path);
-    let _ = std::fs::remove_dir_all(&otp_scratch);
-    let _ = std::fs::remove_dir_all(&dream_scratch);
 
     assert!(
         !actual.timed_out,
