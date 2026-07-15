@@ -42,6 +42,31 @@ and 0.735 B instructions and 0.382 B cycles for OTP. Boot represented at most
 28% of a row. Instruction standard deviation was at most 0.18%; cycle standard
 deviation was between 0.2% and 1.5%.
 
+## Wrapper-classification follow-up
+
+The small-call profile exposed a dispatch bug rather than an intrinsic Jiffy
+cost. Native-only modules were checking every code-path entry for a possible
+BEAM wrapper on every call. Dispatch now classifies wrapper-required BIFs once
+from the validated NIF-interception registry and reads that policy directly by
+`BifRef`.
+
+A release rebuild on the corrected tree used the same fixture, counts, boot
+subtraction, and five repetitions. The affected rows now read:
+
+| Direction | Records | Iterations | DREAM instructions | OTP instructions | Instruction ratio | Cycle ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| encode | 1 | 150,000 | 3.396 B | 2.349 B | 1.45 | 1.77 |
+| decode | 1 | 100,000 | 7.867 B | 1.918 B | 4.10 | 6.55 |
+| decode | 200 | 1,500 | 12.892 B | 3.273 B | 3.94 | 5.57 |
+
+The 153-byte encode instruction ratio fell from 19.12 to 1.45; decode fell
+from 18.53 to 4.10. A fresh end-to-end decode profile contains no
+`CodePath::which`, embedded-archive membership, path-formatting, or filesystem
+metadata symbols. Its leading self costs are the decoder continuation (18.43%),
+boxed allocation (6.42%), hash-map insertion (5.93%), and region allocation
+(4.85%). The small and large decode rows now point at the same term-construction
+and ownership work instead of two different bottlenecks.
+
 ## Attribution
 
 Encode improves sharply as the document grows. At 23 KiB it is within the 2x
@@ -68,7 +93,7 @@ That is a VM dispatch and module-resolution concern, not JSON parsing work.
 ## Decision
 
 Retire the combined 2.09x-instruction / 2.81x-cycle result. Large encode needs
-no lane from this measurement. Large decode remains above guidance, with term
-construction and ownership as the attributable lead. Small-call overhead
-belongs to the broader loaded-module dispatch path. Do not tune the JSON parser
-for either gap without a new profile showing a more specific target.
+no lane from this measurement. The native-only dispatch bug is corrected.
+Decode remains above guidance at both sizes, with term construction and
+ownership as the attributable lead. Do not tune the JSON parser without a new
+profile showing a more specific target.
