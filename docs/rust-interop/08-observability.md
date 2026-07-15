@@ -287,13 +287,12 @@ let memory = node.memory_stats().await?;
 println!("process heap words: {}", memory.total_heap_words);
 ```
 
-These async methods ask the owning scheduler for a point-in-time value. Their
-`summary_blocking`, `process_summary_blocking`, and `memory_stats_blocking`
-twins follow the same blocking-context contract as the rest of the Rust SDK. A
-process handle from another VM returns
-`IntrospectionError::ForeignProcessHandle`. The memory totals cover VM-managed
-process heaps and mailboxes, not Rust allocations, ETS storage, or binary
-carriers.
+These async methods ask the owning scheduler for a point-in-time value.
+`ProcessHandle::summary_blocking` and `Node::memory_stats_blocking` follow the
+same blocking-context contract as the rest of the Rust SDK. A process handle
+always queries the VM that created it; use `Node::assume_pid_scope` when all you
+have is a raw pid. The memory totals cover VM-managed process heaps and
+mailboxes, not Rust allocations, ETS storage, or binary carriers.
 
 For how Rust panics and BEAM exits appear to linked processes and monitors, see
 [Failures, exits, and cancellation](05-lifecycle.md).

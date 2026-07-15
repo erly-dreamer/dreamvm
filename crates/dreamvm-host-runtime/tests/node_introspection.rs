@@ -4,7 +4,7 @@
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::{IntrospectionError, SchedulerRuntime};
+use dreamvm_host_runtime::SchedulerRuntime;
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::Scheduler;
 
@@ -41,18 +41,19 @@ fn node_reads_process_and_memory_state_without_raw_terms() {
 }
 
 #[test]
-fn process_reads_reject_a_handle_from_another_vm() {
+fn process_handle_reads_from_its_originating_vm() {
     let mut first = scheduler();
     let first_pid = first.process_table_mut().spawn(SpawnOpts::default());
     let first = SchedulerRuntime::spawn(first);
 
-    let second = SchedulerRuntime::spawn(scheduler());
-    let foreign = first.node().assume_pid_scope(first_pid);
+    let _second = SchedulerRuntime::spawn(scheduler());
+    let process = first.node().assume_pid_scope(first_pid.clone());
 
-    assert!(matches!(
-        second.node().process_summary_blocking(&foreign),
-        Err(IntrospectionError::ForeignProcessHandle)
-    ));
+    let summary = process
+        .summary_blocking()
+        .expect("the handle retains its originating VM")
+        .expect("process is alive");
+    assert_eq!(summary.pid, first_pid);
 }
 
 #[test]

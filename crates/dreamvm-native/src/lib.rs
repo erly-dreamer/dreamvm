@@ -524,19 +524,20 @@ pub mod process {
     pub use crate::fixed_atom::atom;
     pub use dreamvm_host_runtime::AtomTableError;
     pub use dreamvm_host_runtime::{
-        AsyncCtx, AutoShutdown, CallError, Child, ChildType, DetachedReplyError, EvalDispatchError,
-        ExitReason, ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage,
-        Node, NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits,
+        AsyncCtx, AutoShutdown, CallError, Child, ChildType, DetachedReplyError, ExitReason,
+        ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage, Node,
+        NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits,
         ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec, RecvTimeout,
-        RegisteredNameOwner, ResolveError, RestartType, SendError, ServiceSpec, ServiceStart,
-        Shutdown, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
-        SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
-        SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
-        ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer,
-        TypedHibernate, WaitError, calls,
+        RegisteredNameOwner, RestartType, SendError, ServiceSpec, ServiceStart, Shutdown,
+        SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
+        SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
+        SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
+        TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, WaitError, calls,
     };
     #[cfg(feature = "beam")]
-    pub use dreamvm_host_runtime::{CompileError, EvalError, NativeFiber, register_native_fiber};
+    pub use dreamvm_host_runtime::{
+        CompileError, EvalError, NativeFiber, ResolveError, register_native_fiber,
+    };
     pub use dreamvm_host_runtime::{Hibernate, HibernateAfter};
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{register_native_gen_server, register_native_typed_gen_server};

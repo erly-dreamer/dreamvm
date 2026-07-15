@@ -207,7 +207,6 @@ pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host}
 pub use scheduler_runtime::SchedulerRuntime;
 pub use scheduler_runtime::{DEFAULT_SHUTDOWN_TIMEOUT, SchedulerRuntimeService, ShutdownOutcome};
 // Public embedding surface.
-pub use dreamvm_node_substrate::EvalDispatchError;
 #[cfg(feature = "beam")]
 pub use embed::{
     AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
@@ -221,12 +220,12 @@ pub use embed::{BootError, Vm, VmConfig};
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
 pub use node::{
     CallError, DetachedReplyError, IntoNodeDest, IntrospectionError, MultiCallOutcome, Node,
-    NodeDest, NodeDestError, ProcessHandle, ProcessHome, RegisteredNameOwner, ResolveError,
-    SendError, SpawnError, SupervisorChild, SupervisorChildCounts, SupervisorChildStatus,
-    SupervisorHandle, WaitError,
+    NodeDest, NodeDestError, ProcessHandle, ProcessHome, RegisteredNameOwner, SendError,
+    SpawnError, SupervisorChild, SupervisorChildCounts, SupervisorChildStatus, SupervisorHandle,
+    WaitError,
 };
 #[cfg(feature = "beam")]
-pub use node::{CompileError, EvalError};
+pub use node::{CompileError, EvalError, ResolveError};
 // Async and bounded-thread process homes.
 pub use process_tier::{
     AsyncCtx, DEFAULT_THREAD_CEILING, ExitReasonExt, ProcessSpec, RecvTimeout,

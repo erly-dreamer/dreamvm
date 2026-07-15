@@ -380,7 +380,7 @@ async fn multi_call_scatters_and_gathers_partial_results() {
 }
 
 #[tokio::test]
-async fn multi_call_retains_a_closed_ingress_dispatch_error() {
+async fn multi_call_reports_a_stopped_vm() {
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let node = runtime_assembly::node_from_runtime_parts(
         sched.eval_handle(),
@@ -400,16 +400,11 @@ async fn multi_call_retains_a_closed_ingress_dispatch_error() {
         .await;
 
     assert_eq!(outcomes.len(), 1);
-    assert!(matches!(
-        outcomes[0].result(),
-        Err(CallError::Dispatch(
-            dreamvm_host_runtime::EvalDispatchError::SchedulerGone
-        ))
-    ));
+    assert!(matches!(outcomes[0].result(), Err(CallError::VmStopped)));
 }
 
 #[test]
-fn multi_call_blocking_gathers_partial_results_off_the_worker() {
+fn multi_call_blocking_preserves_input_order_across_mixed_outcomes() {
     // The thread-tier twin: same scatter/gather from a non-async thread while the
     // VM drives replies on the SchedulerRuntime thread.
     let rt = runtime();
@@ -762,6 +757,44 @@ async fn call_timeout_includes_the_ingress_wait() {
         0,
         "timing out before ingress must reclaim the pending reply sender"
     );
+}
+
+#[test]
+fn call_blocking_timeout_includes_the_ingress_wait() {
+    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let node = node_with_saturated_ingress(&sched);
+
+    let outcome: Result<i64, CallError> = node.call_blocking(
+        atom("sum"),
+        SumReq { a: 20, b: 22 },
+        std::time::Duration::from_millis(25),
+    );
+
+    assert!(matches!(outcome, Err(CallError::Timeout)));
+    assert_eq!(
+        sched.off_vm_eval_pending_count(),
+        0,
+        "an admission timeout must reclaim the pending reply sender"
+    );
+}
+
+#[test]
+fn call_blocking_reports_vm_stop_while_waiting_for_ingress() {
+    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let node = node_with_saturated_ingress(&sched);
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        drop(sched);
+    });
+
+    let outcome: Result<i64, CallError> = node.call_blocking(
+        atom("sum"),
+        SumReq { a: 20, b: 22 },
+        std::time::Duration::from_secs(2),
+    );
+
+    assert!(matches!(outcome, Err(CallError::VmStopped)));
+    stopper.join().expect("stopper thread completes");
 }
 
 #[test]

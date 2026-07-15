@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
-    Child, Node, ProcessHandle, ProcessSpec, ShutdownOutcome, SupervisorSpec, Vm, VmConfig,
+    Child, ProcessHandle, ProcessSpec, ShutdownOutcome, SupervisorSpec, Vm, VmConfig,
 };
 use dreamvm_resources::{NifResource, OnOwnerDown, Resource, ResourceOwnerError};
 use erly_symbols::{Atom, Pid};
@@ -44,13 +44,10 @@ impl Drop for DropSignal {
     }
 }
 
-async fn wait_until_reaped(node: Node, process: ProcessHandle) {
+async fn wait_until_reaped(process: ProcessHandle) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let summary = node
-                .process_summary(&process)
-                .await
-                .expect("process belongs to this VM");
+            let summary = process.summary().await.expect("scheduler answers");
             if summary.is_none() {
                 break;
             }
@@ -105,7 +102,7 @@ async fn cancelling_fiber_initialization_reaps_the_child_before_shutdown() {
             .is_cancelled()
     );
 
-    wait_until_reaped(node.clone(), node.assume_pid_scope(pid.clone())).await;
+    wait_until_reaped(node.assume_pid_scope(pid.clone())).await;
     tokio::time::timeout(Duration::from_secs(5), dropped_rx)
         .await
         .expect("cancelled fiber stack is dropped")
@@ -166,7 +163,7 @@ async fn cancelling_supervisor_initialization_reaps_the_in_flight_child() {
             .is_cancelled()
     );
 
-    wait_until_reaped(node.clone(), node.assume_pid_scope(pid)).await;
+    wait_until_reaped(node.assume_pid_scope(pid)).await;
 
     assert_eq!(vm.stop().await, ShutdownOutcome::Drained);
 }

@@ -538,7 +538,7 @@ impl Vm {
         match result {
             Ok(term) => Ok(term.into_raw()),
             Err(EvalError::Timeout) => Err(TestVmError::CallTimeout { timeout }),
-            Err(EvalError::Closed) => Err(TestVmError::SchedulerStopped),
+            Err(EvalError::VmStopped) => Err(TestVmError::SchedulerStopped),
             Err(error) => Err(TestVmError::Eval(error)),
         }
     }

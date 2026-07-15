@@ -135,6 +135,11 @@ static BLOCKING_MULTI_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<GenCal
     OnceLock::new();
 static SHUTDOWN_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<GenCallEnvelope>>>> =
     OnceLock::new();
+static ORDERED_MULTI_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<GenCallEnvelope>>>> =
+    OnceLock::new();
+static ORDERED_IMMEDIATE: OnceLock<Mutex<Option<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
+static SHUTDOWN_MULTI_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<GenCallEnvelope>>>> =
+    OnceLock::new();
 
 struct BlockingDeferredServer;
 
@@ -184,6 +189,99 @@ impl GenServer for ShutdownDeferredServer {
             .expect("test installed shutdown-call sender")
             .send(envelope.clone())
             .expect("test receives shutdown-call envelope");
+        CallReply::Defer { envelope, state }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+struct OrderedDeferredServer;
+
+impl GenServer for OrderedDeferredServer {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        ORDERED_MULTI_CALL
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .expect("ordered multi-call sender poisoned")
+            .as_ref()
+            .expect("test installed ordered multi-call sender")
+            .send(envelope.clone())
+            .expect("test receives ordered deferred envelope");
+        CallReply::Defer { envelope, state }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+struct OrderedImmediateServer;
+
+impl GenServer for OrderedImmediateServer {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        ORDERED_IMMEDIATE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .expect("ordered immediate sender poisoned")
+            .as_ref()
+            .expect("test installed ordered immediate sender")
+            .send(())
+            .expect("test observes immediate completion");
+        CallReply::Reply {
+            reply_term: EtfTerm::Integer(7),
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+struct ShutdownMultiCallServer;
+
+impl GenServer for ShutdownMultiCallServer {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        SHUTDOWN_MULTI_CALL
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .expect("shutdown multi-call sender poisoned")
+            .as_ref()
+            .expect("test installed shutdown multi-call sender")
+            .send(envelope.clone())
+            .expect("test receives shutdown multi-call envelope");
         CallReply::Defer { envelope, state }
     }
 
@@ -448,7 +546,7 @@ async fn vm_shutdown_closes_a_pending_monitored_call() {
         .expect("server observed pending call");
 
     drop(vm);
-    assert!(matches!(call.await, Err(CallError::Closed)));
+    assert!(matches!(call.await, Err(CallError::VmStopped)));
 
     *SHUTDOWN_CALL
         .get()
@@ -540,6 +638,126 @@ async fn blocking_multi_call_timeout_reclaims_pending_alias_and_drops_late_reply
         .lock()
         .expect("blocking multi-call sender poisoned") = None;
     drop(vm);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_multi_call_preserves_input_order_after_out_of_order_replies() {
+    let (deferred_tx, deferred_rx) = std::sync::mpsc::channel();
+    *ORDERED_MULTI_CALL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .expect("ordered multi-call sender poisoned") = Some(deferred_tx);
+    let (immediate_tx, immediate_rx) = std::sync::mpsc::channel();
+    *ORDERED_IMMEDIATE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .expect("ordered immediate sender poisoned") = Some(immediate_tx);
+
+    #[cfg(feature = "beam")]
+    let mut scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    #[cfg(not(feature = "beam"))]
+    let mut scheduler = Scheduler::new();
+    spawn_gen_server::<OrderedDeferredServer>(
+        &mut scheduler,
+        atom("ordered_deferred"),
+        EtfTerm::Nil,
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn ordered deferred server");
+    spawn_gen_server::<OrderedImmediateServer>(
+        &mut scheduler,
+        atom("ordered_immediate"),
+        EtfTerm::Nil,
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn ordered immediate server");
+    let mut reply = DreamSubstrateTx::new(
+        scheduler.host_op_sender(),
+        scheduler.arc_pid_gen(),
+        scheduler.arc_atom_table(),
+    );
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
+    let node = vm.node().clone();
+
+    let calls = tokio::task::spawn_blocking(move || {
+        node.multi_call_blocking::<Hold>(
+            vec![
+                NodeDest::Name(atom("ordered_deferred")),
+                NodeDest::Name(atom("ordered_immediate")),
+            ],
+            Hold,
+            Duration::from_secs(5),
+        )
+    });
+    let envelope = deferred_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("deferred call reaches its server");
+    immediate_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second input completes before the first replies");
+    reply
+        .reply_gen_call(&envelope, EtfTerm::Integer(42))
+        .expect("release the first input after the second completed");
+
+    let outcomes = calls.await.expect("blocking multi-call task");
+    assert!(matches!(outcomes[0].result(), Ok(value) if *value == 42));
+    assert!(matches!(outcomes[1].result(), Ok(value) if *value == 7));
+
+    *ORDERED_MULTI_CALL
+        .get()
+        .expect("ordered multi-call sender initialized")
+        .lock()
+        .expect("ordered multi-call sender poisoned") = None;
+    *ORDERED_IMMEDIATE
+        .get()
+        .expect("ordered immediate sender initialized")
+        .lock()
+        .expect("ordered immediate sender poisoned") = None;
+    drop(vm);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_multi_call_reports_vm_stop_while_a_reply_is_pending() {
+    let (envelope_tx, envelope_rx) = std::sync::mpsc::channel();
+    *SHUTDOWN_MULTI_CALL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .expect("shutdown multi-call sender poisoned") = Some(envelope_tx);
+
+    #[cfg(feature = "beam")]
+    let mut scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    #[cfg(not(feature = "beam"))]
+    let mut scheduler = Scheduler::new();
+    spawn_gen_server::<ShutdownMultiCallServer>(
+        &mut scheduler,
+        atom("shutdown_multi_call"),
+        EtfTerm::Nil,
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn shutdown multi-call server");
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
+    let node = vm.node().clone();
+
+    let calls = tokio::task::spawn_blocking(move || {
+        node.multi_call_blocking::<Hold>(
+            vec![NodeDest::Name(atom("shutdown_multi_call"))],
+            Hold,
+            Duration::from_secs(60),
+        )
+    });
+    envelope_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("server observed the pending multi-call");
+    drop(vm);
+
+    let outcomes = calls.await.expect("blocking multi-call task");
+    assert!(matches!(outcomes[0].result(), Err(CallError::VmStopped)));
+
+    *SHUTDOWN_MULTI_CALL
+        .get()
+        .expect("shutdown multi-call sender initialized")
+        .lock()
+        .expect("shutdown multi-call sender poisoned") = None;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

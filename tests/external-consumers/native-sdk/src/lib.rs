@@ -19,8 +19,8 @@ use sdk::messaging::{
 };
 use sdk::process::{
     AtomError, AtomTableError, CallError, CallReply, CastReply, Child, CompileError,
-    DetachedReplyError, EtfTerm, EvalDispatchError, EvalError, Fiber, FiberCallError,
-    FiberEvalError, FiberRecvTimeout,
+    DetachedReplyError, EtfTerm, EvalError, Fiber, FiberCallError, FiberEvalError,
+    FiberRecvTimeout,
     FiberUnroutableDest, GenCallEnvelope, GenServer, InfoReply, IntoNodeDest, Mfa, MfaParseError,
     MultiCallOutcome, NativeFiber, NodeDest, NodeDestError, Port, ProcessEffectError, ProcessMonitor,
     RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, ServiceStart, SpawnError,
@@ -667,7 +667,6 @@ pub fn assert_public_error_contracts() {
     assert_error::<ConvError>();
     assert_error::<DestError>();
     assert_error::<DetachedReplyError>();
-    assert_error::<EvalDispatchError>();
     assert_error::<EvalError>();
     assert_error::<FiberCallError>();
     assert_error::<FiberEvalError>();
@@ -951,8 +950,8 @@ mod tests {
     use sdk::imports::ImportError;
     use sdk::messaging::{Dest, NodeDownReason, NodeInfo};
     use sdk::process::{
-        AtomError, AtomTableError, CallError, EvalDispatchError, EvalError, FiberCallError,
-        FiberEvalError, NodeDest, NodeDestError, ResolveError, SpawnError,
+        AtomError, AtomTableError, CallError, EvalError, FiberCallError, FiberEvalError, NodeDest,
+        NodeDestError, ResolveError, SpawnError,
     };
 
     #[test]
@@ -1192,11 +1191,7 @@ mod tests {
                 .is_some_and(|error| error.is::<RuntimeArchiveError>())
         );
 
-        let eval = EvalError::Dispatch(EvalDispatchError::Full);
-        assert!(
-            eval.source()
-                .is_some_and(|error| error.is::<EvalDispatchError>())
-        );
+        assert!(EvalError::VmStopped.source().is_none());
 
         let invalid_name = FiberEvalError::InvalidFunctionName {
             name: "f".repeat(256),
@@ -1234,7 +1229,7 @@ mod tests {
 
         let resolve = ResolveError::Eval {
             module: "global".to_owned(),
-            source: EvalError::Dispatch(EvalDispatchError::Full),
+            source: EvalError::Timeout,
         };
         assert!(
             resolve
@@ -1300,12 +1295,12 @@ mod tests {
         assert!(app_env_lookup.to_string().contains("ac_tab unavailable"));
 
         let import_dispatch = ImportError::Dispatch {
-            source: Box::new(EvalDispatchError::Full),
+            source: Box::new(std::io::Error::other("import dispatch failed")),
         };
         assert!(
             import_dispatch
                 .source()
-                .is_some_and(|error| error.is::<EvalDispatchError>())
+                .is_some_and(|error| error.is::<std::io::Error>())
         );
     }
 

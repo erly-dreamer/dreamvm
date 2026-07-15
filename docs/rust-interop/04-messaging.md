@@ -252,7 +252,9 @@ Off-VM `Node` operations accept `IntoNodeDest`. The common inputs are:
 A `ProcessHandle` combines a canonical BEAM pid with private VM scope. DREAM
 can run more than one independent local VM, and those VMs can mint equal pid
 values. Passing a handle to a different VM's `Node` therefore returns
-`ForeignProcessHandle` instead of silently routing it to the wrong VM.
+`CallError::Destination(NodeDestError::ForeignProcessHandle { .. })` or the
+matching `SendError::Destination` instead of silently routing it to the wrong
+VM.
 
 When a trusted protocol supplies a canonical local or remote pid, attach the
 routing scope explicitly:

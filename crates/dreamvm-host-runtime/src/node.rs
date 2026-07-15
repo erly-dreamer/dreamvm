@@ -48,6 +48,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use dreamvm_messaging::runtime::{ReplyTarget, into_scoped_reply_parts};
@@ -63,7 +64,7 @@ use dreamvm_nif::{
 };
 #[cfg(feature = "beam")]
 use dreamvm_nif::{ExceptionClass, encode_to_term};
-use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryError, QueryHandle, SendDest};
+use dreamvm_node_substrate::{EvalHandle, QueryHandle, SendDest};
 use dreamvm_process::CompletionSender;
 pub use dreamvm_process::RegName as RegisteredNameOwner;
 use dreamvm_sched::{
@@ -136,6 +137,38 @@ impl BlockingDeadline {
         self.started.elapsed() >= self.timeout
     }
 
+    /// Drive a future from an ordinary thread until it completes or this
+    /// deadline expires. The future's waker unparks this thread, so this does
+    /// not need a Tokio runtime and does not poll on a fixed interval.
+    fn run<F: Future>(self, future: F) -> Option<F::Output> {
+        struct ThreadWake(std::thread::Thread);
+
+        impl Wake for ThreadWake {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+
+        let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+        let mut context = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return Some(output);
+            }
+            let remaining = self.remaining();
+            if remaining.is_zero() {
+                return None;
+            }
+            std::thread::park_timeout(remaining);
+        }
+    }
+
     fn recv<T>(
         self,
         rx: &std::sync::mpsc::Receiver<T>,
@@ -175,9 +208,8 @@ pub enum EvalError {
         /// The number of arguments supplied for this eval.
         argument_count: usize,
     },
-    /// The eval could not be queued onto the VM's ingress lane (the VM is gone,
-    /// or the non-blocking path found the bounded lane full).
-    Dispatch(EvalDispatchError),
+    /// The VM stopped before the operation completed.
+    VmStopped,
     /// The caller-supplied deadline elapsed while waiting for ingress or a
     /// reply. The runner has been cancelled (killed) if it started.
     Timeout,
@@ -189,9 +221,6 @@ pub enum EvalError {
     /// The VM reply did not have the protocol shape required by the operation.
     /// The complete unexpected reply is detached for inspection.
     InvalidReply(OwnedTerm),
-    /// The reply channel closed with no value: the VM shut down mid-eval, or the
-    /// eval was cancelled from elsewhere.
-    Closed,
 }
 
 #[cfg(feature = "beam")]
@@ -212,7 +241,7 @@ impl std::fmt::Display for EvalError {
                 "eval target {target} expects {} argument(s), received {argument_count}",
                 target.arity
             ),
-            Self::Dispatch(e) => write!(f, "eval dispatch failed: {e}"),
+            Self::VmStopped => f.write_str("VM stopped before eval completed"),
             Self::Timeout => write!(f, "eval timed out (runner cancelled)"),
             Self::Raised(exception) => write!(f, "eval raised {exception}"),
             Self::Decode(error) => write!(f, "eval reply decode failed: {error}"),
@@ -220,7 +249,6 @@ impl std::fmt::Display for EvalError {
                 f,
                 "invalid eval reply (expected a tagged eval result): {reply:?}"
             ),
-            Self::Closed => write!(f, "eval reply channel closed with no value"),
         }
     }
 }
@@ -232,7 +260,6 @@ impl std::error::Error for EvalError {
             Self::InvalidModuleName { source, .. } | Self::InvalidFunctionName { source, .. } => {
                 Some(source)
             }
-            Self::Dispatch(error) => Some(error),
             Self::Raised(exception) => Some(exception),
             Self::Decode(error) => Some(error),
             _ => None,
@@ -563,12 +590,9 @@ impl Encode for SupervisorHandle {
 /// Why an application-facing runtime-state read could not be completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum IntrospectionError {
-    /// The process handle belongs to a different VM.
-    #[error("process handle belongs to another VM")]
-    ForeignProcessHandle,
     /// The VM stopped before its scheduler could answer.
-    #[error(transparent)]
-    SchedulerStopped(#[from] QueryError),
+    #[error("VM stopped before introspection completed")]
+    VmStopped,
 }
 
 impl ProcessHandle {
@@ -588,18 +612,28 @@ impl ProcessHandle {
     pub async fn summary(
         &self,
     ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, IntrospectionError> {
-        self.node.process_summary(self).await
+        self.node
+            .query
+            .process_summary(&self.pid)
+            .await
+            .map_err(|_| IntrospectionError::VmStopped)
     }
 
     /// Blocking counterpart to [`Self::summary`].
     ///
     /// # Panics
     ///
-    /// Follows [`Node::process_summary_blocking`]'s runtime-context contract.
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn summary_blocking(
         &self,
     ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, IntrospectionError> {
-        self.node.process_summary_blocking(self)
+        crate::blocking::run(|| {
+            self.node
+                .query
+                .process_summary_blocking(&self.pid)
+                .map_err(|_| IntrospectionError::VmStopped)
+        })
     }
 
     /// Wait until this process exits and return its exact BEAM monitor reason.
@@ -979,43 +1013,6 @@ impl Node {
             .map(|index| index.atom().clone())
     }
 
-    /// Read one process's current BEAM-visible state.
-    ///
-    /// The handle must belong to this VM. `Ok(None)` means the process exited
-    /// before the scheduler handled the query.
-    pub async fn process_summary(
-        &self,
-        process: &ProcessHandle,
-    ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, IntrospectionError> {
-        if !process.belongs_to(self) {
-            return Err(IntrospectionError::ForeignProcessHandle);
-        }
-        self.query
-            .process_summary(process.pid())
-            .await
-            .map_err(IntrospectionError::from)
-    }
-
-    /// Blocking counterpart to [`Self::process_summary`].
-    ///
-    /// # Panics
-    ///
-    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
-    /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    pub fn process_summary_blocking(
-        &self,
-        process: &ProcessHandle,
-    ) -> Result<Option<dreamvm_bif_traits::ProcessSummary>, IntrospectionError> {
-        crate::blocking::run(|| {
-            if !process.belongs_to(self) {
-                return Err(IntrospectionError::ForeignProcessHandle);
-            }
-            self.query
-                .process_summary_blocking(process.pid())
-                .map_err(IntrospectionError::from)
-        })
-    }
-
     /// Read node-wide process memory totals.
     ///
     /// These totals cover VM-managed process heaps and mailbox lengths. They do
@@ -1023,7 +1020,10 @@ impl Node {
     pub async fn memory_stats(
         &self,
     ) -> Result<dreamvm_bif_traits::MemoryStats, IntrospectionError> {
-        self.query.memory().await.map_err(IntrospectionError::from)
+        self.query
+            .memory()
+            .await
+            .map_err(|_| IntrospectionError::VmStopped)
     }
 
     /// Blocking counterpart to [`Self::memory_stats`].
@@ -1038,7 +1038,7 @@ impl Node {
         crate::blocking::run(|| {
             self.query
                 .memory_blocking()
-                .map_err(IntrospectionError::from)
+                .map_err(|_| IntrospectionError::VmStopped)
         })
     }
 
@@ -1267,9 +1267,9 @@ impl Node {
             .await
         {
             Some(Ok(())) => {}
-            Some(Err(error)) => {
+            Some(Err(_stopped)) => {
                 cancellation.disarm();
-                return Err(EvalError::Dispatch(error));
+                return Err(EvalError::VmStopped);
             }
             None => {
                 cancellation.cancel();
@@ -1284,7 +1284,7 @@ impl Node {
             }
             Some(Err(_closed)) => {
                 cancellation.cancel();
-                Err(EvalError::Closed)
+                Err(EvalError::VmStopped)
             }
             None => {
                 // The caller owns the timeout: unregister the alias and kill the
@@ -1442,9 +1442,16 @@ impl Node {
         let alias = self.eval.mint_alias();
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let (sender, rx) = blocking_completion_channel();
-        if let Err(error) = self.eval.try_request(alias, sender, module, function, args) {
-            cancellation.disarm();
-            return Err(EvalError::Dispatch(error));
+        match deadline.run(self.eval.request(alias, sender, module, function, args)) {
+            Some(Ok(())) => {}
+            Some(Err(_stopped)) => {
+                cancellation.disarm();
+                return Err(EvalError::VmStopped);
+            }
+            None => {
+                cancellation.cancel();
+                return Err(EvalError::Timeout);
+            }
         }
 
         match deadline.recv(&rx) {
@@ -1458,7 +1465,7 @@ impl Node {
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 cancellation.cancel();
-                Err(EvalError::Closed)
+                Err(EvalError::VmStopped)
             }
         }
     }
@@ -1661,7 +1668,7 @@ impl Node {
         let dest = self
             .resolve_dest(to.into_node_dest(), remaining)
             .await
-            .map_err(CallError::Resolve)?;
+            .map_err(call_resolution_error)?;
         self.dispatch_call(dest, encode_owned_to_term(req), deadline)
             .await
     }
@@ -1676,7 +1683,7 @@ impl Node {
         let dest = self
             .resolve_dest(to, remaining)
             .await
-            .map_err(CallError::Resolve)?;
+            .map_err(call_resolution_error)?;
         self.dispatch_call(dest, req.borrow().raw().clone(), deadline)
             .await
     }
@@ -1698,9 +1705,9 @@ impl Node {
                 .await
             {
                 Some(Ok(())) => {}
-                Some(Err(error)) => {
+                Some(Err(_stopped)) => {
                     cancellation.disarm();
-                    return Err(CallError::Dispatch(error));
+                    return Err(CallError::VmStopped);
                 }
                 None => {
                     cancellation.cancel();
@@ -1719,7 +1726,7 @@ impl Node {
                 }
                 Some(Err(_closed)) => {
                     cancellation.cancel();
-                    Err(CallError::Closed)
+                    Err(CallError::VmStopped)
                 }
                 None => {
                     cancellation.cancel();
@@ -1732,7 +1739,7 @@ impl Node {
     /// The thread-tier twin of [`Self::call`]: block the calling thread until the
     /// reply arrives, the VM closes the reply channel, or `timeout` elapses.
     /// One deadline covers destination validation, request construction,
-    /// non-blocking VM ingress, and the reply wait. A timeout unregisters the
+    /// VM ingress, and the reply wait. A timeout unregisters the
     /// reply alias, so a late reply is dropped. Local and remote targets use the
     /// same monitored `ServerDown` contract as [`Self::call`].
     ///
@@ -1756,12 +1763,21 @@ impl Node {
             let envelope =
                 build_gen_call_envelope(self.eval.caller(), &alias, encode_owned_to_term(req));
             let (sender, rx) = blocking_monitored_completion_channel();
-            if let Err(error) =
-                self.eval
-                    .try_request_call(alias, sender, dest, OffHeapTerm::detach(&envelope))
-            {
-                cancellation.disarm();
-                return Err(CallError::Dispatch(error));
+            match deadline.run(self.eval.request_call(
+                alias,
+                sender,
+                dest,
+                OffHeapTerm::detach(&envelope),
+            )) {
+                Some(Ok(())) => {}
+                Some(Err(_stopped)) => {
+                    cancellation.disarm();
+                    return Err(CallError::VmStopped);
+                }
+                None => {
+                    cancellation.cancel();
+                    return Err(CallError::Timeout);
+                }
             }
 
             match deadline.recv(&rx) {
@@ -1779,7 +1795,7 @@ impl Node {
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     cancellation.cancel();
-                    Err(CallError::Closed)
+                    Err(CallError::VmStopped)
                 }
             }
         })
@@ -1832,8 +1848,8 @@ impl Node {
     /// single shared `timeout`. It follows the same runtime-context contract as
     /// [`Self::call_blocking`].
     ///
-    /// Runtime-free, mirroring `call_blocking`: it issues each request through
-    /// the non-blocking ingress lane, then polls the reply channels against one
+    /// Runtime-free, mirroring `call_blocking`: it waits for ingress capacity,
+    /// then gathers indexed completions through one channel against one
     /// deadline (the VM drives each reply from its own thread). A dest that does
     /// not reply by the deadline, whose call errors, or that needs the off-VM
     /// resolver (`{global,_}`/`{via,_,_}`) returns its full [`CallError`] in the
@@ -1860,8 +1876,6 @@ impl Node {
         req: R,
         timeout: Duration,
     ) -> Vec<MultiCallOutcome<R::Reply>> {
-        use tokio::sync::oneshot::error::TryRecvError;
-
         let deadline = BlockingDeadline::new(timeout);
         let req = OwnedTerm::encode_owned(req);
         let mut outcomes: Vec<MultiCallSlot<R::Reply>> = dests
@@ -1872,9 +1886,14 @@ impl Node {
             })
             .collect();
 
-        // Scatter: sync-resolve + non-blocking send per dest, keeping each dest
-        // paired with its result slot and reply receiver.
-        let mut pending = Vec::new();
+        let (completion_tx, completion_rx) =
+            std::sync::mpsc::channel::<(usize, MonitoredCompletion)>();
+        let mut cancellations = Vec::with_capacity(outcomes.len());
+        cancellations.resize_with(outcomes.len(), || None);
+        let mut pending = 0usize;
+
+        // Scatter: sync-resolve and admit each call under the shared deadline.
+        // Every completion carries its input index into one gather channel.
         for (index, slot) in outcomes.iter_mut().enumerate() {
             if deadline.expired() {
                 slot.result = Some(Err(CallError::Timeout));
@@ -1891,56 +1910,67 @@ impl Node {
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
             let envelope =
                 build_gen_call_envelope(self.eval.caller(), &alias, req.borrow().raw().clone());
-            let (sender, rx) = monitored_completion_channel();
-            match self.eval.try_request_call(
+            let indexed_tx = completion_tx.clone();
+            let sender = CompletionSender::new_monitored(move |completion| {
+                let _ = indexed_tx.send((index, completion));
+            });
+            match deadline.run(self.eval.request_call(
                 alias,
                 sender,
                 send_dest,
                 OffHeapTerm::detach(&envelope),
-            ) {
-                Ok(()) => pending.push((index, rx, cancellation)),
-                Err(error) => {
+            )) {
+                Some(Ok(())) => {
+                    cancellations[index] = Some(cancellation);
+                    pending += 1;
+                }
+                Some(Err(_stopped)) => {
                     cancellation.disarm();
-                    slot.result = Some(Err(CallError::Dispatch(error)));
+                    slot.result = Some(Err(CallError::VmStopped));
+                }
+                None => {
+                    cancellation.cancel();
+                    slot.result = Some(Err(CallError::Timeout));
                 }
             }
         }
+        drop(completion_tx);
 
-        // Gather: poll every receiver against one deadline.
-        while !pending.is_empty() {
-            let mut still = Vec::with_capacity(pending.len());
-            for (index, mut rx, mut cancellation) in pending.drain(..) {
-                match rx.try_recv() {
-                    Ok(Ok(term)) => {
-                        cancellation.disarm();
-                        outcomes[index].result =
-                            Some(decode_call_reply::<R::Reply>(term.as_term()));
+        // Gather: each terminal completion is O(1), regardless of fan-out.
+        while pending > 0 {
+            match deadline.recv(&completion_rx) {
+                Ok((index, completion)) => {
+                    let Some(mut cancellation) = cancellations[index].take() else {
+                        continue;
+                    };
+                    cancellation.disarm();
+                    outcomes[index].result = Some(match completion {
+                        Ok(term) => decode_call_reply::<R::Reply>(term.as_term()),
+                        Err(reason) => {
+                            Err(CallError::ServerDown(OwnedTerm::from_raw(reason.as_term())))
+                        }
+                    });
+                    pending -= 1;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    for (index, cancellation) in cancellations.iter_mut().enumerate() {
+                        if let Some(mut cancellation) = cancellation.take() {
+                            cancellation.cancel();
+                            outcomes[index].result = Some(Err(CallError::Timeout));
+                        }
                     }
-                    Ok(Err(reason)) => {
-                        cancellation.disarm();
-                        outcomes[index].result = Some(Err(CallError::ServerDown(
-                            OwnedTerm::from_raw(reason.as_term()),
-                        )));
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    for (index, cancellation) in cancellations.iter_mut().enumerate() {
+                        if let Some(mut cancellation) = cancellation.take() {
+                            cancellation.cancel();
+                            outcomes[index].result = Some(Err(CallError::VmStopped));
+                        }
                     }
-                    Err(TryRecvError::Empty) => still.push((index, rx, cancellation)),
-                    Err(TryRecvError::Closed) => {
-                        cancellation.cancel();
-                        outcomes[index].result = Some(Err(CallError::Closed));
-                    }
+                    break;
                 }
             }
-            pending = still;
-            if pending.is_empty() {
-                break;
-            }
-            if deadline.expired() {
-                for (index, _rx, mut cancellation) in pending.drain(..) {
-                    cancellation.cancel();
-                    outcomes[index].result = Some(Err(CallError::Timeout));
-                }
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
         }
 
         outcomes
@@ -1975,11 +2005,11 @@ impl Node {
         let dest = self
             .resolve_dest(to, Self::RESOLVE_TIMEOUT)
             .await
-            .map_err(SendError::Resolve)?;
+            .map_err(send_resolution_error)?;
         self.eval
             .send(dest, term)
             .await
-            .map_err(SendError::Dispatch)
+            .map_err(|_| SendError::VmStopped)
     }
 
     /// Send `msg` synchronously, waiting only for VM ingress capacity. The
@@ -2005,7 +2035,7 @@ impl Node {
                 .map_err(SendError::Destination)?;
             self.eval
                 .send_blocking(dest, term.into_term())
-                .map_err(SendError::Dispatch)
+                .map_err(|_| SendError::VmStopped)
         })
     }
 
@@ -2060,15 +2090,17 @@ impl Node {
         &self,
         dest: NodeDest,
         timeout: Duration,
-    ) -> Result<SendDest, ResolveError> {
+    ) -> Result<SendDest, ResolveDestError> {
         #[cfg(not(feature = "beam"))]
         let _ = timeout;
         match dest {
             NodeDest::Process(handle) => {
                 if !handle.belongs_to(self) {
-                    return Err(ResolveError::ForeignProcessHandle {
-                        pid: handle.into_pid(),
-                    });
+                    return Err(ResolveDestError::Destination(
+                        NodeDestError::ForeignProcessHandle {
+                            pid: handle.into_pid(),
+                        },
+                    ));
                 }
                 Ok(pid_to_send_dest(handle.into_pid(), self.eval.node()))
             }
@@ -2109,7 +2141,7 @@ impl Node {
         module: &str,
         name: &OwnedTerm,
         timeout: Duration,
-    ) -> Result<SendDest, ResolveError> {
+    ) -> Result<SendDest, ResolveDestError> {
         let outcome = self
             .eval_outcome(
                 module,
@@ -2118,16 +2150,22 @@ impl Node {
                 timeout,
             )
             .await
-            .map_err(|source| ResolveError::Eval {
-                module: module.to_owned(),
-                source,
+            .map_err(|source| {
+                if matches!(source, EvalError::VmStopped) {
+                    ResolveDestError::VmStopped
+                } else {
+                    ResolveDestError::Resolve(ResolveError::Eval {
+                        module: module.to_owned(),
+                        source,
+                    })
+                }
             })?;
         match outcome.view() {
             ReprView::Pid(pid) => Ok(pid_to_send_dest(pid.inner().clone(), self.eval.node())),
-            _ => Err(ResolveError::NotPid {
+            _ => Err(ResolveDestError::Resolve(ResolveError::NotPid {
                 module: module.to_owned(),
                 returned: OwnedTerm::from_raw(&outcome),
-            }),
+            })),
         }
     }
 
@@ -2932,15 +2970,10 @@ impl std::error::Error for SpawnError {
 }
 
 /// Why a `{global, _}` or `{via, _, _}` destination could not be resolved.
+#[cfg(feature = "beam")]
 #[derive(Debug)]
 pub enum ResolveError {
-    /// A process handle belongs to another VM.
-    ForeignProcessHandle {
-        /// The canonical pid carried by the rejected handle.
-        pid: Pid,
-    },
     /// Calling the destination registry's `whereis_name/1` failed.
-    #[cfg(feature = "beam")]
     Eval {
         /// Registry module (`global` or the requested `via` module).
         module: String,
@@ -2948,7 +2981,6 @@ pub enum ResolveError {
         source: EvalError,
     },
     /// The registry returned a value other than a pid.
-    #[cfg(feature = "beam")]
     NotPid {
         /// Registry module (`global` or the requested `via` module).
         module: String,
@@ -2957,17 +2989,13 @@ pub enum ResolveError {
     },
 }
 
+#[cfg(feature = "beam")]
 impl std::fmt::Display for ResolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ForeignProcessHandle { pid } => {
-                write!(f, "process handle for {pid:?} belongs to another VM")
-            }
-            #[cfg(feature = "beam")]
             Self::Eval { module, source } => {
                 write!(f, "{module}:whereis_name/1 failed: {source}")
             }
-            #[cfg(feature = "beam")]
             Self::NotPid { module, returned } => {
                 write!(
                     f,
@@ -2978,19 +3006,49 @@ impl std::fmt::Display for ResolveError {
     }
 }
 
+#[cfg(feature = "beam")]
 impl std::error::Error for ResolveError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            #[cfg(feature = "beam")]
             Self::Eval { source, .. } => Some(source),
-            Self::ForeignProcessHandle { .. } => None,
-            #[cfg(feature = "beam")]
             Self::NotPid { .. } => None,
         }
     }
 }
 
-/// Why a destination cannot be used by a blocking [`Node`] operation.
+enum ResolveDestError {
+    #[cfg(feature = "beam")]
+    VmStopped,
+    #[cfg(feature = "beam")]
+    Resolve(ResolveError),
+    Destination(NodeDestError),
+}
+
+fn call_resolution_error(error: ResolveDestError) -> CallError {
+    match error {
+        #[cfg(feature = "beam")]
+        ResolveDestError::VmStopped => CallError::VmStopped,
+        #[cfg(feature = "beam")]
+        ResolveDestError::Resolve(error) => CallError::Resolve(error),
+        ResolveDestError::Destination(error) => CallError::Destination(error),
+    }
+}
+
+fn send_resolution_error(error: ResolveDestError) -> SendError {
+    match error {
+        #[cfg(feature = "beam")]
+        ResolveDestError::VmStopped => SendError::VmStopped,
+        #[cfg(feature = "beam")]
+        ResolveDestError::Resolve(error) => SendError::Resolve(error),
+        ResolveDestError::Destination(error) => SendError::Destination(error),
+    }
+}
+
+/// Why a destination cannot be used by a [`Node`] operation.
+///
+/// VM-scoped process handles are checked by both async and blocking methods.
+/// Global and `via` names are valid asynchronously but cannot be resolved by a
+/// blocking method.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeDestError {
     /// The process handle was created by another VM's `Node`.
@@ -3046,8 +3104,8 @@ impl std::error::Error for WaitError {}
 /// Why a [`Node::call`] did not produce a decoded reply.
 #[derive(Debug)]
 pub enum CallError {
-    /// The call could not be queued onto the VM's ingress lane.
-    Dispatch(EvalDispatchError),
+    /// The VM stopped before the operation completed.
+    VmStopped,
     /// The deadline elapsed during ingress or the reply wait. The alias is
     /// unregistered, so a late reply is dropped. Resolver timeouts retain their
     /// [`ResolveError`] context in [`Self::Resolve`].
@@ -3055,8 +3113,6 @@ pub enum CallError {
     /// The monitored server exited before replying. Carries the exact BEAM
     /// monitor reason (`noproc` for an absent local pid or name).
     ServerDown(OwnedTerm),
-    /// The reply channel closed with no value (the VM shut down mid-call).
-    Closed,
     /// The reply did not decode into the requested reply type.
     Decode(ConvError),
     /// The reply did not have the `{Tag, Reply}` gen-call shape. The complete
@@ -3064,22 +3120,24 @@ pub enum CallError {
     InvalidReply(OwnedTerm),
     /// A destination could not be resolved to a pid. With `beam`, this also
     /// covers failed `global` and `via` lookups.
+    #[cfg(feature = "beam")]
     Resolve(ResolveError),
-    /// The destination cannot be used by the blocking path.
+    /// The process handle belongs to another VM, or the blocking path was
+    /// given a destination that requires asynchronous resolution.
     Destination(NodeDestError),
 }
 
 impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Dispatch(e) => write!(f, "call dispatch failed: {e}"),
+            Self::VmStopped => f.write_str("VM stopped before call completed"),
             Self::Timeout => write!(f, "call timed out"),
             Self::ServerDown(reason) => write!(f, "call server exited: {reason:?}"),
-            Self::Closed => write!(f, "call reply channel closed with no value"),
             Self::Decode(error) => write!(f, "call reply decode failed: {error}"),
             Self::InvalidReply(reply) => {
                 write!(f, "invalid call reply (expected {{Tag, Reply}}): {reply:?}")
             }
+            #[cfg(feature = "beam")]
             Self::Resolve(error) => write!(f, "call destination resolution failed: {error}"),
             Self::Destination(e) => write!(f, "call destination invalid: {e}"),
         }
@@ -3089,8 +3147,8 @@ impl std::fmt::Display for CallError {
 impl std::error::Error for CallError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Dispatch(error) => Some(error),
             Self::Decode(error) => Some(error),
+            #[cfg(feature = "beam")]
             Self::Resolve(error) => Some(error),
             Self::Destination(error) => Some(error),
             _ => None,
@@ -3129,19 +3187,21 @@ impl std::error::Error for DetachedReplyError {
 /// Why a [`Node::send`] or [`Node::cast`] could not be delivered.
 #[derive(Debug)]
 pub enum SendError {
-    /// The send could not be queued onto the VM's ingress lane.
-    Dispatch(EvalDispatchError),
+    /// The VM stopped before the operation was queued.
+    VmStopped,
     /// A destination could not be resolved to a pid.
+    #[cfg(feature = "beam")]
     Resolve(ResolveError),
-    /// The blocking path was given a destination that needs async resolution,
-    /// or a process handle belonging to another VM.
+    /// The process handle belongs to another VM, or the blocking path was
+    /// given a destination that requires asynchronous resolution.
     Destination(NodeDestError),
 }
 
 impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Dispatch(e) => write!(f, "send dispatch failed: {e}"),
+            Self::VmStopped => f.write_str("VM stopped before send was queued"),
+            #[cfg(feature = "beam")]
             Self::Resolve(error) => write!(f, "send destination resolution failed: {error}"),
             Self::Destination(error) => write!(f, "send destination invalid: {error}"),
         }
@@ -3151,9 +3211,10 @@ impl std::fmt::Display for SendError {
 impl std::error::Error for SendError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Dispatch(error) => Some(error),
+            #[cfg(feature = "beam")]
             Self::Resolve(error) => Some(error),
             Self::Destination(error) => Some(error),
+            Self::VmStopped => None,
         }
     }
 }
@@ -3471,15 +3532,12 @@ fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportErr
     match e {
         EvalError::Timeout => ImportError::Timeout,
         EvalError::Raised(exception) => raised_import_error(exception, reg),
-        EvalError::Dispatch(source) => ImportError::Dispatch {
-            source: Box::new(source),
-        },
         error @ (EvalError::InvalidModuleName { .. }
         | EvalError::InvalidFunctionName { .. }
         | EvalError::ArityMismatch { .. }) => ImportError::Dispatch {
             source: Box::new(error),
         },
-        EvalError::Closed => ImportError::Closed,
+        EvalError::VmStopped => ImportError::Closed,
         EvalError::Decode(error) => ImportError::Decode(error),
         EvalError::InvalidReply(reply) => ImportError::InvalidReply(reply),
     }

@@ -401,3 +401,50 @@ async fn eval_timeout_includes_the_ingress_wait() {
         "timing out before ingress must reclaim the pending reply sender"
     );
 }
+
+#[test]
+fn eval_blocking_timeout_includes_the_ingress_wait() {
+    let sched = scheduler();
+    let node = node_with_saturated_ingress(&sched);
+
+    let outcome: Result<i64, EvalError> = node.eval_blocking(
+        "node_eval_probe",
+        "add",
+        &[20_i64, 22],
+        Duration::from_millis(25),
+    );
+
+    assert!(matches!(outcome, Err(EvalError::Timeout)));
+    assert_eq!(
+        sched.off_vm_eval_pending_count(),
+        0,
+        "an admission timeout must reclaim the pending reply sender"
+    );
+}
+
+#[test]
+fn eval_blocking_waits_for_ingress_capacity_without_an_async_runtime() {
+    let sched = scheduler();
+    let node = node_with_saturated_ingress(&sched);
+    let (runtime_tx, runtime_rx) = std::sync::mpsc::channel();
+
+    let starter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(25));
+        runtime_tx
+            .send(SchedulerRuntime::spawn(sched))
+            .expect("test retains the started VM");
+    });
+
+    let result: i64 = node
+        .eval_blocking(
+            "node_eval_probe",
+            "add",
+            &[20_i64, 22],
+            Duration::from_secs(2),
+        )
+        .expect("released capacity admits and completes the eval");
+    assert_eq!(result, 42);
+
+    starter.join().expect("starter thread completes");
+    drop(runtime_rx.recv().expect("started VM remains alive"));
+}

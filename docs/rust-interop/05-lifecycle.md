@@ -131,8 +131,8 @@ process handles, local names, and `{name, node}` pairs are converted for you,
 so sharing an existing collection does not require a second allocation or a
 manual clone loop.
 
-The result keeps the full `CallError`, including resolution, dispatch, timeout,
-closed-channel, invalid-reply, and decode failures. `multi_call_blocking` has
+The result keeps the full `CallError`, including resolution, destination,
+timeout, VM shutdown, invalid-reply, and decode failures. `multi_call_blocking` has
 the same ordered shape, but `global` and `via` destinations return
 `CallError::Destination(NodeDestError::NeedsAsyncResolver)` because registry
 lookup requires the async BEAM resolver.
