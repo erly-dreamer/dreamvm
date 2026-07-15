@@ -59,7 +59,12 @@ Rust task or thread
 ```
 
 Calls and sends to an existing process follow this path in both feature modes.
-They do not require an interpreter. With `beam` enabled, `Node::eval` and
+They do not require an interpreter. A local call installs its server monitor
+before delivering the request. An absent pid or name returns
+`CallError::ServerDown(noproc)` promptly; if the server exits during the call,
+the error retains its exact BEAM reason as an `OwnedTerm`. Reply, exit, timeout,
+and cancellation consume the same alias registration, so only one terminal
+outcome wins and a late reply is dropped. With `beam` enabled, `Node::eval` and
 `Node::eval_terms` add a different final leg: the BEAM scheduler creates a
 transient process and runs the requested MFA through the interpreter. The
 owned-term form accepts heterogeneous arguments and leaves the reply detached
@@ -343,12 +348,13 @@ and supervision APIs.
 
 Async calls and evals apply one deadline to bounded ingress, execution, and the
 reply. A global or via call includes name resolution in that same deadline. A
-call timeout or future drop unregisters its reply alias. Eval cancellation also
-kills the transient BEAM runner when it has started and reclaims a request that
-is still waiting for ingress. Source compilation applies one deadline to its
-complete pipeline. A cancelled final load can still have installed the module
-before its reply was dropped. Sends complete once the scheduler accepts the
-message; they do not wait for the receiver to consume it.
+call timeout or future drop unregisters its reply alias and local server
+monitor. Eval cancellation also kills the transient BEAM runner when it has
+started and reclaims a request that is still waiting for ingress. Source
+compilation applies one deadline to its complete pipeline. A cancelled final
+load can still have installed the module before its reply was dropped. Sends
+complete once the scheduler accepts the message; they do not wait for the
+receiver to consume it.
 
 The blocking call, eval, source-compilation, lifecycle, and spawn variants park
 the calling OS thread and must not run on a Tokio worker. Blocking calls, evals,

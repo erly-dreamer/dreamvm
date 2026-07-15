@@ -7,9 +7,11 @@
 //!
 //! Each request deposits its [`CompletionSender`] in [`EvalPending`] before
 //! queueing the corresponding [`HostOp`]. The alias identifies both the reply
-//! sender and cancellation request. Normal returns and raises have different
-//! tagged outcomes, so returning an `{'EXIT', Reason}` tuple is not confused
-//! with raising.
+//! sender and cancellation request. Local calls bind that alias to the resolved
+//! server before request delivery, so reply and server exit race through one
+//! terminal route. Normal eval returns and raises have different tagged
+//! outcomes, so returning an `{'EXIT', Reason}` tuple is not confused with
+//! raising.
 //!
 //! Requests enter through a bounded channel. Async methods wait for capacity;
 //! `try_*` methods return [`EvalDispatchError::Full`]. Cancellation uses the
@@ -252,9 +254,10 @@ impl EvalHandle {
     /// Deposit `reply` under `alias`, then queue an off-VM `gen_call`: register
     /// the reply channel alias and send the pre-built `'$gen_call'` `envelope`
     /// to `dest`, waiting for bounded ingress capacity. The reply routes back
-    /// through the channel alias (the `reply_gen_call` local-alias route); the
-    /// caller owns the timeout via [`Self::cancel`]. Reclaims on a gone
-    /// scheduler.
+    /// through the channel alias (the `reply_gen_call` local-alias route). The
+    /// scheduler binds local calls to their resolved server before delivery;
+    /// reply or server exit consumes the alias. The caller owns the timeout via
+    /// [`Self::cancel`]. Reclaims on a gone scheduler.
     ///
     /// # Errors
     ///
@@ -425,9 +428,9 @@ impl EvalHandle {
 /// The guard is synchronous because destructors cannot await bounded ingress
 /// capacity. Its VM-scoped [`EvalHandle`] queues one best-effort
 /// [`HostOp::CancelEval`] on the scheduler's trusted lane, which unregisters a
-/// call alias and additionally kills an eval runner. `Option::take` makes
-/// explicit cancellation and normal completion mutually exclusive with the
-/// destructor path.
+/// call alias and monitor and additionally kills an eval runner. `Option::take`
+/// makes explicit cancellation and normal completion mutually exclusive with
+/// the destructor path.
 pub struct EvalCancellationGuard {
     handle: EvalHandle,
     alias: Option<Ref>,

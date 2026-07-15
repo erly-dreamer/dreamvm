@@ -133,6 +133,8 @@ struct Hold;
 
 static BLOCKING_MULTI_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<GenCallEnvelope>>>> =
     OnceLock::new();
+static SHUTDOWN_CALL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<GenCallEnvelope>>>> =
+    OnceLock::new();
 
 struct BlockingDeferredServer;
 
@@ -152,6 +154,36 @@ impl GenServer for BlockingDeferredServer {
             .expect("test installed blocking multi-call sender")
             .send(envelope.clone())
             .expect("test receives blocking multi-call envelope");
+        CallReply::Defer { envelope, state }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+struct ShutdownDeferredServer;
+
+impl GenServer for ShutdownDeferredServer {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        SHUTDOWN_CALL
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .expect("shutdown-call sender poisoned")
+            .as_ref()
+            .expect("test installed shutdown-call sender")
+            .send(envelope.clone())
+            .expect("test receives shutdown-call envelope");
         CallReply::Defer { envelope, state }
     }
 
@@ -187,6 +219,200 @@ impl GenServer for ImmediateServer {
     fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
     }
+}
+
+struct ExitWithoutReply;
+
+impl GenServer for ExitWithoutReply {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::StopNoReply {
+            reason: EtfTerm::Tuple(vec![
+                EtfTerm::Atom(atom("server_crash")),
+                EtfTerm::Integer(42),
+            ]),
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+struct ReplyThenExit;
+
+impl GenServer for ReplyThenExit {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Stop {
+            reply_term: EtfTerm::Integer(7),
+            reason: EtfTerm::Atom(atom("normal")),
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+fn scheduler() -> Scheduler {
+    #[cfg(feature = "beam")]
+    {
+        Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE))
+    }
+    #[cfg(not(feature = "beam"))]
+    {
+        Scheduler::new()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn absent_local_call_reports_noproc_without_consuming_the_deadline() {
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler(), tokio::runtime::Handle::current());
+    let baseline = vm.quiesce_state().expect("scheduler running");
+    let started = std::time::Instant::now();
+
+    let result: Result<i64, CallError> = vm
+        .node()
+        .call(atom("absent_server"), Hold, Duration::from_secs(5))
+        .await;
+
+    let Err(CallError::ServerDown(reason)) = result else {
+        panic!("absent server must report ServerDown(noproc), got {result:?}");
+    };
+    assert_eq!(
+        reason.decode::<Atom>().expect("atom reason").as_str(),
+        "noproc"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(vm.quiesce_state(), Some(baseline));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_exit_completes_call_with_the_exact_reason() {
+    let mut scheduler = scheduler();
+    let pid = spawn_gen_server::<ExitWithoutReply>(
+        &mut scheduler,
+        atom("exit_without_reply"),
+        EtfTerm::Nil,
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn exiting server");
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
+    let baseline = vm.quiesce_state().expect("scheduler running");
+    let handle = vm.node().bind_pid(pid);
+
+    let result: Result<i64, CallError> = vm
+        .node()
+        .call(atom("exit_without_reply"), Hold, Duration::from_secs(5))
+        .await;
+
+    let Err(CallError::ServerDown(reason)) = result else {
+        panic!("server exit must complete the call, got {result:?}");
+    };
+    assert_eq!(
+        reason.decode::<(Atom, i64)>().expect("tuple reason"),
+        (atom("server_crash"), 42)
+    );
+    assert_eq!(vm.quiesce_state(), Some(baseline));
+
+    let absent_pid: Result<i64, CallError> = handle.call(Hold, Duration::from_secs(5)).await;
+    let Err(CallError::ServerDown(reason)) = absent_pid else {
+        panic!("an exited pid must report ServerDown(noproc), got {absent_pid:?}");
+    };
+    assert_eq!(
+        reason.decode::<Atom>().expect("atom reason").as_str(),
+        "noproc"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reply_wins_when_the_server_exits_after_sending_it() {
+    let mut scheduler = scheduler();
+    let pid = spawn_gen_server::<ReplyThenExit>(
+        &mut scheduler,
+        atom("reply_then_exit"),
+        EtfTerm::Nil,
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn reply-then-exit server");
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
+    let baseline = vm.quiesce_state().expect("scheduler running");
+
+    let reply: i64 = vm
+        .node()
+        .call(atom("reply_then_exit"), Hold, Duration::from_secs(5))
+        .await
+        .expect("reply must beat the later DOWN");
+
+    assert_eq!(reply, 7);
+    assert_eq!(vm.quiesce_state(), Some(baseline));
+
+    let after_exit: Result<i64, CallError> = vm
+        .node()
+        .bind_pid(pid)
+        .call(Hold, Duration::from_secs(5))
+        .await;
+    let Err(CallError::ServerDown(reason)) = after_exit else {
+        panic!("the normal self-exit must reclaim the server, got {after_exit:?}");
+    };
+    assert_eq!(
+        reason.decode::<Atom>().expect("atom reason").as_str(),
+        "noproc"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_shutdown_closes_a_pending_monitored_call() {
+    let (envelope_tx, envelope_rx) = std::sync::mpsc::channel();
+    *SHUTDOWN_CALL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .expect("shutdown-call sender poisoned") = Some(envelope_tx);
+    let mut scheduler = scheduler();
+    spawn_gen_server::<ShutdownDeferredServer>(
+        &mut scheduler,
+        atom("shutdown_deferred"),
+        EtfTerm::Nil,
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn shutdown-deferred server");
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
+    let node = vm.node().clone();
+    let mut call = Box::pin(node.call(atom("shutdown_deferred"), Hold, Duration::from_secs(60)));
+    assert!(futures_util::poll!(call.as_mut()).is_pending());
+    envelope_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("server observed pending call");
+
+    drop(vm);
+    assert!(matches!(call.await, Err(CallError::Closed)));
+
+    *SHUTDOWN_CALL
+        .get()
+        .expect("shutdown sender cell initialized")
+        .lock()
+        .expect("shutdown-call sender poisoned") = None;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

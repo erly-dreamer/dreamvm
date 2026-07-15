@@ -201,8 +201,10 @@ let reply = node
 
 Sending to a dead pid succeeds silently, as it does with BEAM's `!` operator.
 Errors report dispatch or destination-resolution failures, not remote process
-liveness. Calls can additionally fail on timeout, VM shutdown, an invalid
-reply envelope, or reply decoding.
+liveness. Local calls monitor the resolved server before sending. They return
+`CallError::ServerDown` with `noproc` for an absent target or the exact BEAM
+reason when the server exits, in addition to timeout, VM shutdown, invalid
+reply-envelope, and reply-decoding failures.
 
 Blocking callers use `ProcessHandle::call_blocking`, `Node::call_blocking`, or
 their `send_blocking` counterparts. Blocking calls require a timeout and drop

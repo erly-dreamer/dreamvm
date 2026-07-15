@@ -17,7 +17,9 @@
 //!   a small Erlang source module with the compiler running inside this VM,
 //!   then install it. Both forms have one timeout for the complete pipeline.
 //! - [`Node::call`] and [`Node::call_blocking`] make a `gen_call` to an existing
-//!   process using the OTP 24+ alias-form envelope.
+//!   process using the OTP 24+ alias-form envelope. Local calls monitor the
+//!   server first and return [`CallError::ServerDown`] with its BEAM exit reason
+//!   if it dies before replying.
 //! - [`Node::multi_call`] and [`Node::multi_call_blocking`] apply one deadline
 //!   to a fan-out and return an ordered [`MultiCallOutcome`] for every
 //!   destination, including the full [`CallError`] for failures.
@@ -634,8 +636,8 @@ impl NodeDest {
 /// Multi-call returns one outcome per input destination, in the same order.
 /// Keeping the [`CallError`] beside its destination lets callers distinguish
 /// timeout, resolution, dispatch, shutdown, reply-shape, and decoding
-/// failures. An absent or crashed server currently appears as a timeout; see
-/// [`Node::call`] for that liveness contract.
+/// failures. Local server exits retain the same [`CallError::ServerDown`]
+/// reason as an individual [`Node::call`].
 #[derive(Debug)]
 pub struct MultiCallOutcome<T> {
     destination: NodeDest,
@@ -1376,12 +1378,15 @@ impl Node {
     /// deadline covers global or via resolution, bounded VM ingress, and the
     /// reply wait. A resolver timeout retains its [`ResolveError`] context. A
     /// timeout after resolution unregisters the call alias, so a late reply is
-    /// dropped. A process handle from another VM is rejected before dispatch.
+    /// dropped. Local calls establish a monitor before request delivery; an
+    /// absent server reports `ServerDown(noproc)`, while a server that exits
+    /// mid-call retains its exact BEAM reason. A process handle from another VM
+    /// is rejected before dispatch.
     ///
     /// # Cancellation
     ///
-    /// Dropping the returned future unregisters its reply alias. A later reply
-    /// is discarded.
+    /// Dropping the returned future unregisters its reply alias and local
+    /// monitor. A later reply is discarded.
     pub async fn call<R: Request>(
         &self,
         to: impl IntoNodeDest,
@@ -1398,7 +1403,7 @@ impl Node {
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let envelope =
             OffHeapTerm::detach(&build_gen_call_envelope(self.eval.caller(), &alias, req));
-        let (sender, rx) = completion_channel();
+        let (sender, rx) = call_completion_channel();
         match deadline
             .run(
                 self.eval
@@ -1418,9 +1423,13 @@ impl Node {
         }
 
         match deadline.run(rx).await {
-            Some(Ok(reply)) => {
+            Some(Ok(Ok(reply))) => {
                 cancellation.disarm();
                 decode_call_reply::<R::Reply>(reply.as_term())
+            }
+            Some(Ok(Err(reason))) => {
+                cancellation.disarm();
+                Err(CallError::ServerDown(OwnedTerm::from_raw(reason.as_term())))
             }
             Some(Err(_closed)) => {
                 cancellation.cancel();
@@ -1437,7 +1446,8 @@ impl Node {
     /// reply arrives, the VM closes the reply channel, or `timeout` elapses.
     /// One deadline covers destination validation, request construction,
     /// non-blocking VM ingress, and the reply wait. A timeout unregisters the
-    /// reply alias, so a late reply is dropped.
+    /// reply alias, so a late reply is dropped. Local targets use the same
+    /// monitored `ServerDown` contract as [`Self::call`].
     ///
     /// # Panics
     ///
@@ -1456,7 +1466,7 @@ impl Node {
         let alias = self.eval.mint_alias();
         let mut cancellation = self.eval.cancel_on_drop(alias.clone());
         let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req);
-        let (sender, rx) = blocking_completion_channel();
+        let (sender, rx) = blocking_call_completion_channel();
         if let Err(error) =
             self.eval
                 .try_request_call(alias, sender, dest, OffHeapTerm::detach(&envelope))
@@ -1466,9 +1476,13 @@ impl Node {
         }
 
         match deadline.recv(&rx) {
-            Ok(reply) => {
+            Ok(Ok(reply)) => {
                 cancellation.disarm();
                 decode_call_reply::<R::Reply>(reply.as_term())
+            }
+            Ok(Err(reason)) => {
+                cancellation.disarm();
+                Err(CallError::ServerDown(OwnedTerm::from_raw(reason.as_term())))
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 cancellation.cancel();
@@ -1486,9 +1500,9 @@ impl Node {
     ///
     /// Each dest is called through the ordinary [`Self::call`] machinery (its
     /// own alias + reply route), and the calls are awaited concurrently against
-    /// one `timeout`-derived deadline rather than independent deadlines. A
-    /// The returned [`MultiCallOutcome`] values stay in input order, regardless
-    /// of completion order. Every failure retains the same [`CallError`] that
+    /// one `timeout`-derived deadline rather than independent deadlines. The
+    /// returned [`MultiCallOutcome`] values stay in input order, regardless of
+    /// completion order. Every failure retains the same [`CallError`] that
     /// an individual [`Self::call`] would return.
     ///
     /// `req` is cloned once per dest, so `R: Clone`.
@@ -1564,7 +1578,7 @@ impl Node {
             let alias = self.eval.mint_alias();
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
             let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req.clone());
-            let (sender, rx) = completion_channel();
+            let (sender, rx) = call_completion_channel();
             match self.eval.try_request_call(
                 alias,
                 sender,
@@ -1584,10 +1598,16 @@ impl Node {
             let mut still = Vec::with_capacity(pending.len());
             for (index, mut rx, mut cancellation) in pending.drain(..) {
                 match rx.try_recv() {
-                    Ok(term) => {
+                    Ok(Ok(term)) => {
                         cancellation.disarm();
                         outcomes[index].result =
                             Some(decode_call_reply::<R::Reply>(term.as_term()));
+                    }
+                    Ok(Err(reason)) => {
+                        cancellation.disarm();
+                        outcomes[index].result = Some(Err(CallError::ServerDown(
+                            OwnedTerm::from_raw(reason.as_term()),
+                        )));
                     }
                     Err(TryRecvError::Empty) => still.push((index, rx, cancellation)),
                     Err(TryRecvError::Closed) => {
@@ -2733,10 +2753,12 @@ pub enum CallError {
     /// The call could not be queued onto the VM's ingress lane.
     Dispatch(EvalDispatchError),
     /// The deadline elapsed during ingress or the reply wait. The alias is
-    /// unregistered, so a late reply is dropped. A crashed or absent server
-    /// also surfaces here. Resolver timeouts retain their [`ResolveError`]
-    /// context in [`Self::Resolve`].
+    /// unregistered, so a late reply is dropped. Resolver timeouts retain their
+    /// [`ResolveError`] context in [`Self::Resolve`].
     Timeout,
+    /// The monitored server exited before replying. Carries the exact BEAM
+    /// monitor reason (`noproc` for an absent local pid or name).
+    ServerDown(OwnedTerm),
     /// The reply channel closed with no value (the VM shut down mid-call).
     Closed,
     /// The reply did not decode into the requested reply type.
@@ -2755,6 +2777,7 @@ impl std::fmt::Display for CallError {
         match self {
             Self::Dispatch(e) => write!(f, "call dispatch failed: {e}"),
             Self::Timeout => write!(f, "call timed out"),
+            Self::ServerDown(reason) => write!(f, "call server exited: {reason:?}"),
             Self::Closed => write!(f, "call reply channel closed with no value"),
             Self::Decode(error) => write!(f, "call reply decode failed: {error}"),
             Self::InvalidReply(detail) => write!(f, "invalid call reply: {detail}"),
@@ -3153,6 +3176,7 @@ fn encode_args<A: Encode>(args: &[A]) -> Vec<OffHeapTerm> {
 
 /// Decode the internal eval wire: `{Ref, {return, Value}}` or
 /// `{Ref, {raise, Class, Reason, Stacktrace}}`.
+#[cfg(feature = "beam")]
 fn completion_channel() -> (
     CompletionSender,
     tokio::sync::oneshot::Receiver<OffHeapTerm>,
@@ -3164,10 +3188,33 @@ fn completion_channel() -> (
     (sender, rx)
 }
 
+#[cfg(feature = "beam")]
 fn blocking_completion_channel() -> (CompletionSender, std::sync::mpsc::Receiver<OffHeapTerm>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let sender = CompletionSender::new(move |term| {
         let _ = tx.send(term);
+    });
+    (sender, rx)
+}
+
+type CallCompletion = Result<OffHeapTerm, OffHeapTerm>;
+
+fn call_completion_channel() -> (
+    CompletionSender,
+    tokio::sync::oneshot::Receiver<CallCompletion>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let sender = CompletionSender::new_monitored(move |completion| {
+        let _ = tx.send(completion);
+    });
+    (sender, rx)
+}
+
+fn blocking_call_completion_channel()
+-> (CompletionSender, std::sync::mpsc::Receiver<CallCompletion>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sender = CompletionSender::new_monitored(move |completion| {
+        let _ = tx.send(completion);
     });
     (sender, rx)
 }

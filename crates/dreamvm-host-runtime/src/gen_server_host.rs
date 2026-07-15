@@ -489,7 +489,12 @@ async fn drive<G: GenServer>(
     init_timeout: Timeout,
     init_continue: Option<EtfTerm>,
 ) {
-    let mut tx = DreamSubstrateTx::new(host_op_tx, Arc::clone(&pid_gen), Arc::clone(&atom_table));
+    let mut tx = DreamSubstrateTx::with_self_pid(
+        host_op_tx,
+        Arc::clone(&pid_gen),
+        Arc::clone(&atom_table),
+        pid.clone(),
+    );
     let mut timer = TimeoutTimer::new();
 
     // OTP `{ok, State, {continue, C}}`: run the init continue chain BEFORE
@@ -501,7 +506,8 @@ async fn drive<G: GenServer>(
             // parks on the same unbounded receive as a hibernated server.
             ContinueControl::Hibernate(next) => state = next,
             ContinueControl::Stop { reason, state } => {
-                G::terminate(reason, state);
+                G::terminate(reason.clone(), state);
+                exit_self_or_reclaim(&mut tx, &pid, reason);
                 return;
             }
         }
@@ -572,7 +578,12 @@ async fn drive_hibernating<G: Hibernate>(
     init_continue: Option<EtfTerm>,
     hibernate_after: HibernateAfter,
 ) {
-    let mut tx = DreamSubstrateTx::new(host_op_tx, Arc::clone(&pid_gen), Arc::clone(&atom_table));
+    let mut tx = DreamSubstrateTx::with_self_pid(
+        host_op_tx,
+        Arc::clone(&pid_gen),
+        Arc::clone(&atom_table),
+        pid.clone(),
+    );
     let mut timer = TimeoutTimer::new();
 
     let mut hibernate_now = false;
@@ -584,7 +595,8 @@ async fn drive_hibernating<G: Hibernate>(
                 hibernate_now = true;
             }
             ContinueControl::Stop { reason, state } => {
-                G::terminate(reason, state);
+                G::terminate(reason.clone(), state);
+                exit_self_or_reclaim(&mut tx, &pid, reason);
                 return;
             }
         }
@@ -609,7 +621,7 @@ async fn drive_hibernating<G: Hibernate>(
                     match G::resume(dormant) {
                         Ok(next_state) => state = next_state,
                         Err(reason) => {
-                            let _ = tx.exit(pid.clone(), reason);
+                            exit_self_or_reclaim(&mut tx, &pid, reason);
                             return;
                         }
                     }
@@ -633,7 +645,7 @@ async fn drive_hibernating<G: Hibernate>(
                                 // No state to hand `terminate`: the working set is
                                 // exactly what could not be rebuilt. Exit with the
                                 // author's reason and let the supervisor restart.
-                                let _ = tx.exit(pid.clone(), reason);
+                                exit_self_or_reclaim(&mut tx, &pid, reason);
                                 return;
                             }
                         }
@@ -718,7 +730,8 @@ fn serve_one<G: GenServer>(
         }
         ApplyResult::Hibernate(next) => Served::Hibernate(next),
         ApplyResult::Stop { reason, state } => {
-            G::terminate(reason, state);
+            G::terminate(reason.clone(), state);
+            exit_self_or_reclaim(tx, pid, reason);
             Served::Stopped
         }
         // OTP gen_server.erl:2511-2516: terminate runs FIRST, the reply fires
@@ -729,10 +742,23 @@ fn serve_one<G: GenServer>(
             reason,
             state,
         } => {
-            G::terminate(reason, state);
+            G::terminate(reason.clone(), state);
             let _ = tx.reply_gen_call(&envelope, reply_term);
+            exit_self_or_reclaim(tx, pid, reason);
             Served::Stopped
         }
+    }
+}
+
+/// Exit a hosted process with its callback-owned reason, or at least reclaim
+/// the backing pid if that ETF value cannot cross the DREAM term boundary.
+///
+/// The ordinary path queues the exact reason. The fallback is deliberately
+/// only a lifecycle fail-safe: atom quotas and other conversion failures must
+/// not leave a live pid whose drive task has already returned.
+fn exit_self_or_reclaim(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: EtfTerm) {
+    if tx.exit(pid.clone(), reason).is_err() {
+        tx.terminate_local(pid);
     }
 }
 

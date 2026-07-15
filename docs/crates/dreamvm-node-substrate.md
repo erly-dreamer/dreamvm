@@ -138,15 +138,20 @@ not depend on wider process-table reads.
 External eval and direct-call requests use a bounded Tokio channel. Awaiting
 methods apply backpressure; `try_*` methods report `EvalDispatchError::Full`.
 Each request has a fresh local channel alias that is both its reply route and
-its cancellation key. The reply distinguishes a returned value from a raised
-class, reason, and stacktrace, so a value shaped like `{'EXIT', Reason}` remains
-an ordinary return.
+its cancellation key. For a local direct call, that same registration monitors
+the resolved server before the request is delivered. Reply, server exit, and
+cancellation all consume it through the VM-wide alias registry, preventing
+double completion and making `noproc` or the server's exact exit reason
+available to the off-VM caller. Eval replies instead distinguish a returned
+value from a raised class, reason, and stacktrace, so a value shaped like
+`{'EXIT', Reason}` remains an ordinary return.
 
 Cancellation uses the trusted `HostOp` lane rather than the bounded request
 lane. `EvalCancellationGuard` can therefore queue alias cleanup from `Drop`
 without blocking or losing cleanup merely because request ingress is full.
-The scheduler unregisters the alias and, for eval, terminates the transient
-runner. A late reply to a spent alias is dropped by normal alias semantics.
+The scheduler unregisters the alias and its local call monitor and, for eval,
+terminates the transient runner. A late reply to a spent alias is dropped by
+normal alias semantics.
 
 `NativeCallbackHandle` deposits a one-shot sender in a shared token registry,
 then queues an MFA or fun apply. The scheduler runs the callback as a real BEAM

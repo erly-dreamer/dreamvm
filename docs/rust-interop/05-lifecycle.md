@@ -95,7 +95,10 @@ actually raises.
 
 `Node::call` sends a gen_call message and waits for a typed reply. A malformed
 reply becomes `CallError::Decode` or `CallError::InvalidReply`. A timeout
-becomes `CallError::Timeout`.
+becomes `CallError::Timeout`. Local calls monitor the resolved server before
+request delivery. An absent pid or name returns
+`CallError::ServerDown(noproc)`; a server that exits mid-call returns
+`CallError::ServerDown(reason)` with the exact BEAM reason as an `OwnedTerm`.
 
 `Node::multi_call` sends one cloned request to several destinations under one
 shared deadline. It returns one `MultiCallOutcome` per input, in the same order:
@@ -116,12 +119,11 @@ the same ordered shape, but `global` and `via` destinations return
 `CallError::Destination(NodeDestError::NeedsAsyncResolver)` because registry
 lookup requires the async BEAM resolver.
 
-The off-VM `Node::call` path does not turn a server crash into a
-`BeamException`. An absent or crashed server may simply produce no reply and
-therefore time out. Fiber calls monitor their target and can return
-`FiberCallError::ServerDown(reason)` when the target exits. These are different
-caller contracts; do not assume every call surface reports liveness the same
-way.
+Server exit is a process-lifecycle outcome, not a `BeamException`: exceptions
+describe BEAM code that raised inside an eval or import. `Node::call` and
+`Fiber::call` both report a local target exit through their `ServerDown`
+variants. Their error types differ because `Node::call` owns an off-VM typed
+reply boundary, while a fiber is itself a VM process.
 
 Sending is deliberately weaker than calling. A send to a dead pid succeeds and
 the message is dropped, as on the BEAM. Use a monitor or a call when the
@@ -172,7 +174,8 @@ A `TypedGenServer` normally returns `TypedCallReply::Reply` from a call and a
 `TypedAction::Continue` from casts or info messages. The stop variants carry an
 open `EtfTerm` reason. That reason is passed to `terminate` and becomes the
 process exit reason. A stop-without-reply leaves the caller waiting until its
-own timeout, just like the corresponding OTP gen_server return.
+monitor observes the service exit; the call returns `ServerDown(reason)` rather
+than waiting out its timeout.
 
 Typed services do not trap linked exits by default. This matches an ordinary
 OTP `gen_server`: an abnormal linked exit stops the service. Override
@@ -288,9 +291,9 @@ Request/reply operations clean up the work governed by their explicit timeout:
   parsing, compiling, and loading. Dropping it cancels the active eval runner.
   Completed stages are not rolled back, so cancellation can race with a final
   module load that already took effect.
-- `Node::call(..., timeout)` unregisters its reply alias. A late reply is
-  dropped; dropping the pending Rust future performs the same alias cleanup,
-  and the target server is not killed.
+- `Node::call(..., timeout)` unregisters its reply alias and local server
+  monitor. A late reply is dropped; dropping the pending Rust future performs
+  the same cleanup, and the target server is not killed.
 - `Node::call_blocking(..., timeout)` applies the same deadline and alias
   cleanup while parking an ordinary OS thread.
 - `Node::eval_blocking(..., timeout)` and

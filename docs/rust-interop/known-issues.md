@@ -10,6 +10,25 @@ not keep resolved items.
 
 ## Missing runtime mechanisms
 
+### Remote off-VM calls do not yet own a distribution monitor
+
+`Node::call` and `call_blocking` monitor local pids and registered names before
+request delivery. They report `CallError::ServerDown` promptly with `noproc` or
+the server's exact exit reason, and their multi-call forms inherit the same
+behavior. Calls to a remote pid or `{Name, Node}` still use the alias reply
+route without a connection-owned monitor. A missing remote process, peer exit,
+or disconnect can therefore consume the caller's deadline and return `Timeout`
+instead of a reason such as `noconnection`.
+
+Closing this requires the distribution connection's local-monitor table to
+support an off-VM channel observer, including reply/cancel demonitor, inbound
+`MONITOR_P_EXIT`, reconnect fencing, and node-down fan-out. A synthetic local
+pid is not sufficient: its mailbox does not exist, and treating the local alias
+registry as connection state would miss disconnect cleanup.
+
+Owner: `dreamvm-node`, distribution monitoring, and the host-runtime call
+boundary.
+
 ### Assembly is not hermetic; development coverage is incomplete
 
 Runtime inspection is self-contained: `dreamvm doctor` validates the selected

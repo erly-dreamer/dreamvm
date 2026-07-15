@@ -753,8 +753,8 @@ pub enum HostOp {
     /// (`erpc.erl` `execute_call` under the `{'DOWN', ..., timeout}` arm).
     ///
     /// Also the cancel path for a timed-out [`Self::Call`]: it unregisters the
-    /// same channel-alias registry entry (the `eval_runners` kill step is a no-op
-    /// for a call, which spawns no runner).
+    /// same channel-alias registry entry and its local server monitor (the
+    /// `eval_runners` kill step is a no-op for a call, which spawns no runner).
     CancelEval {
         /// The channel-alias ref the timed-out [`Self::Eval`] / [`Self::Call`]
         /// was keyed by.
@@ -772,8 +772,10 @@ pub enum HostOp {
     /// [`Self::Eval`], the [`CompletionSender`](dreamvm_process::CompletionSender)
     /// cannot ride this `Clone + Eq` wire, so the
     /// [`EvalHandle`](crate::EvalHandle) deposits it in the eval registry keyed by
-    /// `alias` before pushing this op; the drain pops it back out and registers
-    /// the channel alias. The caller owns the timeout via [`Self::CancelEval`].
+    /// `alias` before pushing this op; the drain pops it back out. For a local
+    /// destination it resolves the server, binds the channel alias as a monitor,
+    /// and only then delivers the request. Reply, exit, or cancellation consumes
+    /// that one route. The caller owns the timeout via [`Self::CancelEval`].
     Call {
         /// The caller-minted channel-alias ref: the reply route and cancel
         /// key (correlates to the deposited `CompletionSender`).

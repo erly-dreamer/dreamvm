@@ -6445,16 +6445,21 @@ impl ProcessTable {
         // ref itself is removed from the alias hash table at that point. The
         // alias table is node-global (K-A chunk 5e), so the sweep removes the
         // dying pid's aliases from the shared registry under its write lock.
-        self.alias_table
-            .write()
-            .expect("alias registry poisoned")
-            .remove_owned_by(pid);
+        let off_vm_callers = {
+            let mut aliases = self.alias_table.write().expect("alias registry poisoned");
+            let callers = aliases.take_channel_monitors(pid);
+            aliases.remove_owned_by(pid);
 
-        // Drop the pid from the node-global live set (K-A chunk 5f): the process
-        // has exited, so a cross-scheduler `is_process_alive` must now answer
-        // `false`. This pairs with the spawn-time insert; migration never touches
-        // the set, so only a real exit clears it. Locks only the pid's shard.
-        self.live_set.remove(pid);
+            // Keep monitor registration and exit atomic across sibling
+            // schedulers: registration checks this live set while holding the
+            // same alias lock. Once the pid leaves the set, a later call reports
+            // `noproc` instead of installing a monitor that can never fire.
+            self.live_set.remove(pid);
+            callers
+        };
+        for caller in off_vm_callers {
+            caller.server_down(reason_term.clone());
+        }
 
         // Remove the process from the table.
         if let Some(proc) = self.processes.get_mut(pid) {
@@ -6566,15 +6571,17 @@ impl ProcessTable {
 
         // Drain alias_table entries owned by the halting process (same reason
         // as in exit_process: prevents stale dead-pid entries accumulating).
-        self.alias_table
-            .write()
-            .expect("alias registry poisoned")
-            .remove_owned_by(pid);
-
-        // Drop the pid from the node-global live set (K-A chunk 5f), same as
-        // exit_process: the process is gone, so cross-scheduler liveness must
-        // answer `false`. Locks only the pid's shard.
-        self.live_set.remove(pid);
+        let abandoned_callers = {
+            let mut aliases = self.alias_table.write().expect("alias registry poisoned");
+            let callers = aliases.take_channel_monitors(pid);
+            aliases.remove_owned_by(pid);
+            // See `exit_process`: this lock pairing closes the registration vs
+            // exit race. Halt does not deliver DOWN, so dropping these senders
+            // makes callers observe VM closure instead of a fabricated reason.
+            self.live_set.remove(pid);
+            callers
+        };
+        drop(abandoned_callers);
 
         // Remove the process from the table.
         if let Some(proc) = self.processes.get_mut(pid) {
@@ -6803,6 +6810,27 @@ impl ProcessTable {
             .write()
             .expect("alias registry poisoned")
             .insert_channel(alias, sender);
+    }
+
+    /// Register one off-VM reply alias as a monitor of `target`.
+    ///
+    /// The alias write lock serializes registration with target exit. The live
+    /// set is inspected while that lock is held, and exit removes the pid while
+    /// holding the same lock, so a call cannot slip between the target's monitor
+    /// fan-out and its liveness removal. `Err(sender)` means the target was
+    /// already gone and lets the scheduler report `noproc` immediately.
+    pub fn insert_monitored_channel_alias(
+        &mut self,
+        alias: ErlRef,
+        target: ErlPid,
+        sender: CompletionSender,
+    ) -> Result<(), CompletionSender> {
+        let mut aliases = self.alias_table.write().expect("alias registry poisoned");
+        if !self.live_set.contains(&target) {
+            return Err(sender);
+        }
+        aliases.insert_monitored_channel(alias, target, sender);
+        Ok(())
     }
 
     /// Take the channel sender for `alias`, if it is a live *channel* alias,

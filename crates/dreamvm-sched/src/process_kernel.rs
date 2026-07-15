@@ -905,11 +905,12 @@ impl ProcessKernel {
             }
             HostOp::Exit { from, to, reason } => {
                 if let Some(process) = self.table.get_mut(&to) {
+                    let normal_kills = from == to;
                     process.push_signal(Signal::Exit {
                         from: DreamPid::new(from),
                         reason: ExitReason::from_exit_term(reason.into_term()),
                         link_exit: false,
-                        normal_kills: false,
+                        normal_kills,
                         trace_token: None,
                         priority: false,
                     });
@@ -983,8 +984,39 @@ impl ProcessKernel {
                     .expect("eval pending poisoned")
                     .remove(&alias);
                 if let Some(sender) = sender {
-                    self.table.insert_channel_alias(alias, sender);
-                    self.send(from, dest, envelope.into_term());
+                    let local_target = match &dest {
+                        SendDest::LocalPid(pid) => Some(pid.clone()),
+                        SendDest::LocalName(name) => self
+                            .table
+                            .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
+                            .and_then(|target| match target {
+                                RegName::Pid(pid) => Some(pid),
+                                RegName::Port(_) => None,
+                            }),
+                        SendDest::RemotePid(_)
+                        | SendDest::RemoteName { .. }
+                        | SendDest::AliasRef { .. }
+                        | SendDest::LocalAliasRef { .. } => {
+                            self.table.insert_channel_alias(alias, sender);
+                            self.send(from, dest, envelope.into_term());
+                            return;
+                        }
+                    };
+                    let Some(target) = local_target else {
+                        sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
+                        return;
+                    };
+                    match self
+                        .table
+                        .insert_monitored_channel_alias(alias, target.clone(), sender)
+                    {
+                        Ok(()) => {
+                            self.send(from, SendDest::LocalPid(target), envelope.into_term());
+                        }
+                        Err(sender) => {
+                            sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")))
+                        }
+                    }
                 }
             }
             HostOp::CancelEval { alias } => {

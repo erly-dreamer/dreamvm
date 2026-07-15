@@ -234,74 +234,32 @@ fn call_blocking_reaches_a_supervised_gen_server_over_the_alias_wire() {
 }
 
 #[test]
-fn call_blocking_timeout_reclaims_the_reply_alias() {
-    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let node = Node::new(
-        sched.eval_handle(),
-        dreamvm_node_substrate::QueryHandle::new(sched.substrate_query_sender()),
-        sched.spawn_child_sender(),
-        sched.arc_atom_table(),
-        ThreadTierPool::new(1),
-    );
-    let caller = std::thread::spawn(move || {
-        let reply: Result<i64, CallError> = node.call_blocking(
-            atom("missing_server"),
-            SumReq { a: 20, b: 22 },
-            std::time::Duration::from_secs(1),
-        );
-        reply
-    });
+fn call_blocking_to_an_absent_name_returns_noproc_promptly() {
+    let rt = runtime();
+    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let vm = SchedulerRuntime::spawn(sched);
+    let started = std::time::Instant::now();
 
-    // Wait for the caller to deposit its reply sender before driving the VM.
-    // Running the scheduler in this loop can admit and remove the deposit
-    // between observations, which makes the intermediate assertion race under
-    // full-suite contention.
-    let admission_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while sched.off_vm_eval_pending_count() == 0 && std::time::Instant::now() < admission_deadline {
-        std::thread::yield_now();
-    }
-    assert_eq!(
-        sched.off_vm_eval_pending_count(),
-        1,
-        "the caller must deposit one reply route before scheduler admission"
+    let result: Result<i64, CallError> = vm.node().call_blocking(
+        atom("missing_server"),
+        SumReq { a: 20, b: 22 },
+        std::time::Duration::from_secs(5),
     );
 
-    let aliases = sched.process_table().alias_registry_handle();
-    let registration_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    while aliases.read().expect("alias registry poisoned").is_empty()
-        && std::time::Instant::now() < registration_deadline
-    {
-        let _ = sched.run_one();
-        std::thread::yield_now();
-    }
+    let Err(CallError::ServerDown(reason)) = result else {
+        panic!("absent server must report ServerDown(noproc), got {result:?}");
+    };
     assert_eq!(
-        aliases.read().expect("alias registry poisoned").len(),
-        1,
-        "scheduler admission must register the reply channel alias"
+        reason.decode::<Atom>().expect("atom reason").as_str(),
+        "noproc"
     );
-    assert_eq!(
-        sched.off_vm_eval_pending_count(),
-        0,
-        "scheduler admission must consume the pending reply route"
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "noproc must not consume the five-second call deadline"
     );
 
-    assert!(matches!(
-        caller.join().expect("caller thread"),
-        Err(CallError::Timeout)
-    ));
-
-    let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    while !aliases.read().expect("alias registry poisoned").is_empty()
-        && std::time::Instant::now() < cleanup_deadline
-    {
-        let _ = sched.run_one();
-        std::thread::yield_now();
-    }
-    assert_eq!(
-        aliases.read().expect("alias registry poisoned").len(),
-        0,
-        "timeout must unregister the reply alias so a late reply is dropped"
-    );
+    drop(vm);
+    drop(rt);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -344,7 +302,11 @@ async fn multi_call_scatters_and_gathers_partial_results() {
     assert!(
         matches!(outcomes[0].destination(), NodeDest::Name(name) if name.as_str() == "nonexistent")
     );
-    assert!(matches!(outcomes[0].result(), Err(CallError::Timeout)));
+    assert!(matches!(
+        outcomes[0].result(),
+        Err(CallError::ServerDown(reason))
+            if reason.decode::<Atom>().is_ok_and(|reason| reason.as_str() == "noproc")
+    ));
     assert!(matches!(outcomes[1].destination(), NodeDest::Name(name) if name.as_str() == "sum_a"));
     assert!(matches!(outcomes[1].result(), Ok(reply) if *reply == 42));
     assert!(
@@ -412,7 +374,11 @@ fn multi_call_blocking_gathers_partial_results_off_the_worker() {
 
     assert_eq!(outcomes.len(), 4);
     assert!(matches!(outcomes[0].destination(), NodeDest::Name(name) if name.as_str() == "gone"));
-    assert!(matches!(outcomes[0].result(), Err(CallError::Timeout)));
+    assert!(matches!(
+        outcomes[0].result(),
+        Err(CallError::ServerDown(reason))
+            if reason.decode::<Atom>().is_ok_and(|reason| reason.as_str() == "noproc")
+    ));
     assert!(matches!(outcomes[1].destination(), NodeDest::Name(name) if name.as_str() == "msum"));
     assert!(matches!(outcomes[1].result(), Ok(reply) if *reply == 42));
     assert!(

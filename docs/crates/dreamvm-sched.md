@@ -322,11 +322,16 @@ pass drains at most one bounded burst. This supplies backpressure without
 blocking a scheduler thread or dropping an effect.
 
 Host calls into BEAM are submitted as typed operations with one-shot replies.
-The scheduler performs the application under the target process's ownership;
-the caller waits off-thread. Authoritative process queries use the same
-request/reply shape and route to the pid's resident scheduler. Node names use
-the shared registry, and memory queries gather one contribution from every
-scheduler. Break-menu process info and the process-killer list use the same
+For a local direct call, the scheduler resolves the destination once, installs
+an off-VM monitor before request delivery, and arbitrates reply against process
+exit in the VM-wide alias registry. The caller therefore receives `noproc` or
+the server's exact exit reason without waiting out its deadline. Reply,
+cancellation, and exit each consume the same route, so a reply/exit race cannot
+complete twice. The scheduler performs the application under the target
+process's ownership; the caller waits off-thread. Authoritative process queries
+use the same request/reply shape and route to the pid's resident scheduler. Node
+names use the shared registry, and memory queries gather one contribution from
+every scheduler. Break-menu process info and the process-killer list use the same
 fan-out and merge records in OTP process-table order. System info gathers only
 the process-owned totals while snapshotting shared atom, code, module, and ETS
 state once. ETS and port break views still need an ownership-aware node-wide

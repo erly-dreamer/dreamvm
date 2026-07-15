@@ -2613,18 +2613,19 @@ impl Scheduler {
             // target converts it to `{'EXIT', From, Reason}` and a
             // non-trapping target dies. Distinct from `TerminateLocal`, which
             // unconditionally reclaims the slot. Mirrors `do_exit_2` in
-            // `dreamvm-bif-erlang` without the self-exit `normal_kills` quirk
-            // (the host is the sender, never the target).
+            // `dreamvm-bif-erlang`, including the self-exit `normal_kills`
+            // quirk when a native host exits its own backing process.
             HostOp::Exit { from, to, reason } => {
                 let exit_reason = term_to_exit_reason_sched(reason.into_term());
                 if self.kernel.table.is_alive(&to)
                     && let Some(proc) = self.kernel.table.get_mut(&to)
                 {
+                    let normal_kills = from == to;
                     proc.push_signal(Signal::Exit {
                         from: DreamPid::new(from),
                         reason: exit_reason,
                         link_exit: false,
-                        normal_kills: false,
+                        normal_kills,
                         trace_token: None,
                         priority: false,
                     });
@@ -2841,8 +2842,50 @@ impl Scheduler {
         let Some(sender) = sender else {
             return;
         };
-        self.kernel.table.insert_channel_alias(alias, sender);
-        self.apply_host_send(from, dest, envelope);
+
+        // OTP `gen:do_call/4` establishes the monitor before delivering the
+        // request. Local calls do the same atomically at the scheduler-owned
+        // boundary. Registered names are resolved once and the request is sent
+        // to that exact pid, so a concurrent re-registration cannot make the
+        // monitor and delivery refer to different servers.
+        let local_target = match &dest {
+            SendDest::LocalPid(pid) => Some(pid.clone()),
+            SendDest::LocalName(name) => self
+                .kernel
+                .table
+                .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
+                .and_then(|target| match target {
+                    RegName::Pid(pid) => Some(pid),
+                    RegName::Port(_) => None,
+                }),
+            SendDest::RemotePid(_)
+            | SendDest::RemoteName { .. }
+            | SendDest::AliasRef { .. }
+            | SendDest::LocalAliasRef { .. } => {
+                // Remote monitored completion is connection-owned and needs a
+                // distribution hook; preserve the existing remote call route
+                // until that hook is available rather than claiming a local
+                // monitor covers peer disconnects.
+                self.kernel.table.insert_channel_alias(alias, sender);
+                self.apply_host_send(from, dest, envelope);
+                return;
+            }
+        };
+
+        let Some(target) = local_target else {
+            sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
+            return;
+        };
+        match self.kernel.table.insert_monitored_channel_alias(
+            alias,
+            target.clone(),
+            sender,
+        ) {
+            Ok(()) => self.apply_host_send(from, SendDest::LocalPid(target), envelope),
+            Err(sender) => {
+                sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
+            }
+        }
     }
 
     /// Dispatch a [`HostOp::Eval`] (the off-VM `eval` primitive, v0.8 C3).
