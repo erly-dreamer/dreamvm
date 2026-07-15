@@ -59,20 +59,20 @@ fn native_import_diagnostics_and_strict_mode_are_per_vm() {
 
 #[test]
 fn dropping_and_recreating_a_vm_does_not_reuse_import_state() {
-    let (old, environment_default) = {
+    let old = {
         let vm = scheduler();
         let state = vm.native_import_state();
-        let environment_default = state.strict_imports();
-        state.set_strict_imports(!environment_default);
+        assert!(!state.strict_imports());
+        state.set_strict_imports(true);
         state.revalidate_module("isolation_import_target", |_, _, _| {
             ImportTargetStatus::MissingExport
         });
-        (state, environment_default)
+        state
     };
 
     let recreated = scheduler().native_import_state();
     assert!(!Arc::ptr_eq(&old, &recreated));
-    assert_eq!(recreated.strict_imports(), environment_default);
+    assert!(!recreated.strict_imports());
     assert!(recreated.dangling_imports().is_empty());
 }
 

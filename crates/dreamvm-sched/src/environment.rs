@@ -581,7 +581,7 @@ impl Environment {
             code_server: Arc::new(Mutex::new(CodeServer::new())),
             code_path: Arc::new(RwLock::new(CodePath::new())),
             persistent_term_table: Arc::new(PtTable::new()),
-            native_imports: Arc::new(NativeImportState::from_env()),
+            native_imports: Arc::new(NativeImportState::new(false)),
             vm_registries,
             logging_backend,
             socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),

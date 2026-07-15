@@ -409,17 +409,6 @@ impl NativeImportState {
         }
     }
 
-    /// Construct a VM's state from `DREAM_STRICT_IMPORTS` (`1` or `true`).
-    ///
-    /// Call once while constructing the VM. Later environment changes do not
-    /// mutate an existing runtime.
-    pub fn from_env() -> Self {
-        let strict = std::env::var("DREAM_STRICT_IMPORTS")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        Self::new(strict)
-    }
-
     /// Validate every linked import against this VM's export oracle.
     pub fn validate_registered_imports(
         &self,

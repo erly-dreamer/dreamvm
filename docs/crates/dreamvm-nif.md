@@ -117,7 +117,8 @@ The immutable import inventory is process-wide; every VM owns a separate
 validates through the target scheduler, and every module visibility path
 (explicit load, autoload, atomic load, and reload) revalidates that VM's state.
 Embedded applications set the policy through `VmConfig::strict_imports`;
-`DREAM_STRICT_IMPORTS` remains the fallback when the builder is not used.
+the default is permissive and no process environment variable is sampled by
+the VM.
 
 Application-environment accessors distinguish three outcomes: `Undefined`
 for an absent key, `Decode` for a value of the wrong Rust type, and `Lookup`

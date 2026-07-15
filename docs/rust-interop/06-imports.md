@@ -368,9 +368,10 @@ Imports resolve the MFA at call time. A successful reload therefore serves the
 next call without rebuilding the Rust binary.
 
 From BEAM code, `dreamvm:native_info(NativePid)` includes the VM's current
-`dangling_imports` list. `DREAM_STRICT_IMPORTS=1` or `true` remains a
-compatibility default when `VmConfig::strict_imports` is not called. An
-explicit builder value wins over the environment for that VM.
+`dangling_imports` list. `VmConfig::new()` is permissive. If an application
+wants to choose the policy from an environment variable or configuration file,
+it should parse that input itself and pass the resulting boolean to
+`VmConfig::strict_imports`.
 
 ## Prefer a process boundary for state or waiting
 

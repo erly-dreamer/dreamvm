@@ -310,9 +310,8 @@ pub struct VmConfig {
     beam_environment: BeamEnvironment,
     /// Command names which VM-spawned programs resolve to this executable.
     child_commands: Option<ChildCommandPolicy>,
-    /// Explicit native-import reload posture. `None` preserves the
-    /// `DREAM_STRICT_IMPORTS` compatibility fallback sampled by the VM.
-    strict_imports: Option<bool>,
+    /// Native-import reload posture for this VM.
+    strict_imports: bool,
     /// Explicit overall shutdown deadline. `None` lets the kernel
     /// `shutdown_timeout` environment value win, then falls back to five seconds.
     shutdown_timeout: Option<Duration>,
@@ -336,7 +335,7 @@ impl VmConfig {
             start_applications: Vec::new(),
             beam_environment: BeamEnvironment::default(),
             child_commands: None,
-            strict_imports: None,
+            strict_imports: false,
             shutdown_timeout: None,
             runtime_service_factory: None,
         }
@@ -496,12 +495,13 @@ impl VmConfig {
     /// generation remains active. When disabled, the load succeeds and later
     /// calls to the missing import return `ImportError::Undef`.
     ///
-    /// Calling this method overrides the `DREAM_STRICT_IMPORTS` compatibility
-    /// environment variable for this VM. Without an explicit choice, DREAM
-    /// continues to sample that variable when it constructs the VM.
+    /// The default is `false`: normal BEAM hot-code loading may remove an
+    /// imported export, and the next typed call returns `ImportError::Undef`.
+    /// Configuration is explicit and per VM; DREAM does not read process
+    /// environment variables to choose this policy.
     #[must_use]
     pub fn strict_imports(mut self, enabled: bool) -> Self {
-        self.strict_imports = Some(enabled);
+        self.strict_imports = enabled;
         self
     }
 
@@ -686,11 +686,9 @@ impl Vm {
         .join()
         .map_err(|_| BootError::BootPanicked)?;
 
-        if let Some(strict_imports) = config.strict_imports {
-            scheduler
-                .native_import_state()
-                .set_strict_imports(strict_imports);
-        }
+        scheduler
+            .native_import_state()
+            .set_strict_imports(config.strict_imports);
 
         let validation = crate::validate_native_registrations(&mut scheduler);
         if validation.imports.should_fail_boot() {
@@ -908,6 +906,13 @@ mod tests {
         ));
         // The permit arm: the default `panic = "unwind"` boots.
         assert!(check_panic_strategy(false).is_ok());
+    }
+
+    #[test]
+    fn strict_import_policy_is_explicit_and_per_config() {
+        assert!(!VmConfig::new().strict_imports);
+        assert!(VmConfig::new().strict_imports(true).strict_imports);
+        assert!(!VmConfig::new().strict_imports(false).strict_imports);
     }
 
     #[test]
