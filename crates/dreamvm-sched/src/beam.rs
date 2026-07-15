@@ -2340,14 +2340,14 @@ impl Scheduler {
         self.io.sched_inbox_tx.clone()
     }
 
-    /// Return the cross-scheduler-inbox wake signal (multi-scheduler R2).
+    /// Return the scheduler-inbox wake signal.
     ///
-    /// Mirrors [`Self::dist_inbox_notify`]: a sibling that enqueues onto this
-    /// scheduler's inbox signals the returned `Notify` so an idle target wakes
-    /// and drains rather than waiting for the park timeout. Lives in the
-    /// scheduler (layer 7) so `cross_sched.rs` (layer 5) stays sans-IO per ADR
-    /// 0002. At N=1 nothing signals it.
-    pub fn cross_sched_inbox_notify(&self) -> Arc<tokio::sync::Notify> {
+    /// A sibling that enqueues cross-scheduler work and an off-thread module
+    /// preparation both signal this `Notify`. An idle owner can therefore wake
+    /// and drain either inbox without waiting for its park timeout. The signal
+    /// lives in the scheduler (layer 7) so the lower resource layers stay
+    /// sans-IO per ADR 0002.
+    pub fn scheduler_inbox_notify(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.io.sched_inbox_notify)
     }
 
@@ -8230,7 +8230,7 @@ mod tests {
     /// receive-timer so `next_timer_deadline()` returns Some and the park sleeps
     /// toward it. A cross-scheduler outbox is installed (the N>1 marker) so the
     /// park takes the async notify-select path under the fix. The scheduler's
-    /// `cross_sched_inbox_notify()` is then fired (standing in for a sibling's
+    /// `scheduler_inbox_notify()` is then fired (standing in for a sibling's
     /// route+poke). With the fix the inbox notify wakes the park promptly; before
     /// it, the timer-park ignored the inbox notify and slept toward the 5000 ms
     /// deadline -- the assertion fails. The 5000 ms timer is well clear of the
@@ -8261,7 +8261,7 @@ mod tests {
         let sender = sched.cross_sched_inbox_sender();
         sched.install_cross_sched_outbox(0, vec![sender], Box::new(|_| 0));
 
-        let inbox_notify = sched.cross_sched_inbox_notify();
+        let inbox_notify = sched.scheduler_inbox_notify();
         let start = Instant::now();
         let park = tokio::task::spawn_blocking(move || {
             sched.park_until_next_timer();

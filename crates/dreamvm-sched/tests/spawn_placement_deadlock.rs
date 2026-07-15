@@ -133,7 +133,7 @@ fn run_placement_fanout_trial(n: usize, k: i64) -> usize {
     // long interval once it has reached a verdict (clean join, no harness hang).
     let notifies: Vec<Arc<tokio::sync::Notify>> = schedulers
         .iter()
-        .map(|s| s.cross_sched_inbox_notify())
+        .map(|s| s.scheduler_inbox_notify())
         .collect();
 
     let stop = Arc::new(AtomicBool::new(false));

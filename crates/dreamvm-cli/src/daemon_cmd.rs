@@ -5765,7 +5765,7 @@ fn run_erl_shim_flags_scaled(
     let handle = tokio::runtime::Handle::current();
     let inbox_notifies: Vec<Arc<tokio::sync::Notify>> = siblings
         .iter()
-        .map(|s| s.cross_sched_inbox_notify())
+        .map(|s| s.scheduler_inbox_notify())
         .collect();
     let handles: Vec<std::thread::JoinHandle<()>> = siblings
         .into_iter()
@@ -9043,7 +9043,7 @@ async fn drive_scheduler_until_signal(
     // already exiting) but write a crashdump each, so we wake-then-join cleanly.
     let sibling_inbox_notifies: Vec<Arc<tokio::sync::Notify>> = siblings
         .iter()
-        .map(|s| s.cross_sched_inbox_notify())
+        .map(|s| s.scheduler_inbox_notify())
         .collect();
     let sibling_handles: Vec<std::thread::JoinHandle<()>> = siblings
         .into_iter()
@@ -9438,8 +9438,9 @@ async fn run_until_signal(
     // Idle backstop used ONLY when there are zero connected peers (task #5
     // chunk 5).
     //
-    // `dist_inbox_notify` wakes the idle select for INTERNALLY-produced events
-    // (a completed trap, a host reply, the receive-timer) the moment they land.
+    // Scheduler wake signals unblock the idle select for internally-produced
+    // events (a completed trap, a host reply, the receive timer, or a finished
+    // module preparation) the moment they land.
     // But it does NOT cover raw INBOUND dist frames: it is fired only by
     // `poll_all` itself after a read, so a frame arriving on a peer socket while
     // the select is parked wakes nothing. With peers connected the idle arm
@@ -9457,6 +9458,12 @@ async fn run_until_signal(
     // Dist-inbox wake signal. Exposed by the scheduler (layer 7) so
     // `dreamvm-resources` (layer 5) stays sans-IO per ADR 0002.
     let dist_notify = scheduler.dist_inbox_notify();
+    // General scheduler-inbox wake signal. Cross-scheduler messages and
+    // off-thread module preparation both use this edge. The latter matters on
+    // a peerless distributed node: without it, each autoload continuation can
+    // wait for the five-second idle backstop before the scheduler applies the
+    // prepared module.
+    let scheduler_notify = scheduler.scheduler_inbox_notify();
     // Active-mode socket-delivery wake signal. A socket reader task that pushes
     // a `SocketMessage` (an `{active, once|true|N}` delivery to a parked
     // `receive {tcp, S, _}`) fires this so the idle select drains the delivery
@@ -9664,10 +9671,12 @@ async fn run_until_signal(
             // Wake on (in priority order):
             //   1. Shutdown signal -- break out of the loop.
             //   2. Completed inbound handshake -- reattach acceptor.
-            //   3. Dist-inbox notify -- an INTERNAL producer (a completed trap,
-            //      a host reply, the receive-timer) pushed events; loop
-            //      immediately so run_one drains them without delay.
-            //   4. Socket-delivery notify -- a socket reader task pushed an
+            //   3. Dist-inbox notify -- an internal dist/host/timer producer
+            //      pushed events; loop immediately so run_one drains them.
+            //   4. Scheduler-inbox notify -- cross-scheduler work or an
+            //      off-thread module preparation completed; loop immediately
+            //      so run_one applies it.
+            //   5. Socket-delivery notify -- a socket reader task pushed an
             //      active-mode `SocketMessage` (an `{active, once|true|N}`
             //      delivery to a parked `receive {tcp, S, _}`); loop immediately
             //      so deliver_async_io_messages drains it. Unlike a raw inbound
@@ -9675,7 +9684,7 @@ async fn run_until_signal(
             //      fires the notify the moment it buffers a read, so a parked
             //      idle scheduler does not wait out the re-poll -- the fix for
             //      the `{active, once}` stall that blocked ssh handshakes.
-            //   5. Idle re-poll deadline -- the wait that bounds how long an
+            //   6. Idle re-poll deadline -- the wait that bounds how long an
             //      INBOUND dist frame can sit unread in a peer's socket buffer.
             //
             // Why arm 3 is NOT enough for inbound frames: `dist_notify` is
@@ -9703,6 +9712,7 @@ async fn run_until_signal(
                 _ = shutdown_signals.recv() => break,
                 _ = distribution.wait_listener_ready(), if distribution.listener_is_running() => {}
                 _ = dist_notify.notified() => {}
+                _ = scheduler_notify.notified() => {}
                 _ = socket_notify.notified() => {}
                 _ = tokio::time::sleep(idle_wait) => {}
             }

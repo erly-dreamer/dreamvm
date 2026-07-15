@@ -434,7 +434,7 @@ fn wire_scheduler_refs(
         .collect();
     let notifies: Vec<Arc<tokio::sync::Notify>> = scheds
         .iter()
-        .map(|s| s.cross_sched_inbox_notify())
+        .map(|s| s.scheduler_inbox_notify())
         .collect();
     let query_senders: Vec<_> = scheds
         .iter()

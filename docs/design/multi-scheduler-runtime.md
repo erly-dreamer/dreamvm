@@ -654,9 +654,10 @@ Commit: `feat(sched): per-scheduler signal inbox + drain (multi-sched R2)`.
 **Landed shape (R2).** The inbox is a `Channel<CrossSchedSignal>` pair on
 `SchedulerIo` (`sched_inbox_tx`/`sched_inbox_rx`) plus a
 `sched_inbox_notify` (`Arc<Notify>`, the idle-wake mirror of
-`dist_inbox_notify`). `Scheduler::cross_sched_inbox_sender()` /
-`cross_sched_inbox_notify()` expose the producer half + wake signal; the
-N>1 flip (R6) collects every scheduler's sender into the routing registry.
+`dist_inbox_notify`). `Scheduler::cross_sched_inbox_sender()` exposes the
+producer half; `scheduler_inbox_notify()` exposes the shared scheduler-inbox
+wake signal. The N>1 flip (R6) collects every scheduler's sender into the
+routing registry.
 `drain_scheduler_inbox` runs in the `run_one` prologue ordered after
 `drain_host_ops` (so: dist inbox -> host ops -> scheduler inbox -> dequeue);
 `apply_cross_sched_signal` maps each variant onto the same `ProcessTable`
@@ -847,7 +848,7 @@ globally unique across the N tables. Each sibling owns a distinct
 `build` (i) calls `set_scheduler_counts(N, M)` (R5 seam) so
 `system_info(schedulers)` reports `N` and `schedulers_online` reports the
 startup or runtime-adjusted `M`, (ii) collects
-every scheduler's `cross_sched_inbox_sender()` + `cross_sched_inbox_notify()`
+every scheduler's `cross_sched_inbox_sender()` + `scheduler_inbox_notify()`
 + `Pool::stealers()` (R3) into the routing registry, and (iii) installs the
 cross-scheduler outbox (R2 `install_cross_sched_outbox`) on every
 scheduler's `ProcessTable` with the home resolver. **N=1 installs no outbox**
