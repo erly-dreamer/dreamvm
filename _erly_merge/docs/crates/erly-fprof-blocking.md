@@ -5,16 +5,16 @@ Release: v0.1
 Layer: 5 (depends on `erly-symbols`, `erly-etf`,
 `erly-fprof`, `erly-rpc`, `erly-erldist-blocking`)
 Peer-OTP: 26.0+ (fprof has been in OTP since early releases; the
-trace-to-file lifecycle wrapped here -- `trace/1` start/stop,
-`profile/0,1` -- has been stable since at least OTP 19; 26.0 is
+trace-to-file lifecycle wrapped here (`trace/1` start/stop,
+`profile/0,1`) has been stable since at least OTP 19; 26.0 is
 the minimum supported range per `mise.toml`)
 
 ## What this crate is
 
 A typed blocking wrapper over OTP's fprof trace lifecycle. A tool builder
 calls `FprofClient::sample(filename, duration)` to run a controlled
-trace window -- start tracing, sleep remotely, stop tracing, profile
-the trace file -- in one call. Alternatively the fine-grained controls
+trace window (start tracing, sleep remotely, stop tracing, profile
+the trace file) in one call. Alternatively the fine-grained controls
 (`trace_start`, `trace_stop`, `profile`, `profile_file`) are available
 for multi-step or longer profiling passes.
 
@@ -47,7 +47,7 @@ scp, a custom Erlang RPC chunk-reader, or a future
 `erly-file-transfer-trigger` crate are all valid solutions. Once the
 file is local, pass it to `erly_fprof::open` or `erly_fprof::parse`.
 
-Rationale: fprof's `analyse/0,1` returns `ok` and writes text -- it
+Rationale: fprof's `analyse/0,1` returns `ok` and writes text; it
 does NOT return a typed data term. There is no OTP BIF that returns the
 trace event stream over RPC. Adding a file-transfer side-channel here
 would introduce OS/network assumptions incompatible with the sans-io and
@@ -121,10 +121,10 @@ impl<A: Adapter> FprofClient<A> {
     pub fn rpc_timeout(&self) -> Duration;
     pub fn set_rpc_timeout(&mut self, timeout: Duration);
 
-    // Connectivity probe: sends erlang:whereis(user) to bootstrap the
-    // default group-leader and returns the peer's user-process atom
-    // on success. Used internally at connect time; also available to
-    // callers as a lightweight GL-bootstrap check.
+    // Connectivity probe: sends erlang:node/0 as a zero-side-effect
+    // liveness round-trip and returns the peer's node atom on
+    // success. The group-leader bootstrap (erlang:whereis(user)) is
+    // internal to connect and not exposed by probe.
     pub fn probe(&mut self) -> Result<Atom, FprofClientError>;
 
     pub fn peer(&self) -> &PeerInfo;
@@ -157,7 +157,7 @@ impl<A: Adapter> FprofClient<A> {
     /// Error semantics: if `trace_start` succeeds and a later step
     /// fails, `trace_stop` is always attempted before returning. If
     /// both the sleep and the trailing stop fail, the sleep error is
-    /// returned and the stop error is dropped -- the remote node may
+    /// returned and the stop error is dropped; the remote node may
     /// therefore have residual `call_count` breakpoints set. Callers
     /// that need to guarantee cleanup on a degraded connection should
     /// reissue `trace_stop` explicitly, or pair with `erly-anchor`
@@ -214,7 +214,7 @@ live.profile_file("myapp.trace")?;
 ### Identity sources
 
 Per ADR 0022, every client-style crate that synthesises caller
-identity exposes two constructors -- one for the **standalone**
+identity exposes two constructors: one for the **standalone**
 shape (no `erly-node-blocking` present; identity is fabricated) and one
 for the **Node-bound** shape (a hosting `erly-node-blocking`'s
 `ProcessRegistry` is the source of truth for the local pid).
@@ -253,29 +253,44 @@ constructor was used.
   side-channel here would couple this crate to OS/network assumptions
   incompatible with the sans-io and single-responsibility principles.
 - **`fprof:analyse/0,1`.** Returns `ok` and writes text to a file or
-  group leader -- no typed data term is available. The analysis step
-  for structured output belongs in `erly-fprof-analyse` (deferred;
-  see `docs/crates/erly-fprof.md`). For in-process analysis on the
-  remote, call `fprof:analyse` directly (not via this crate).
+  group leader: no typed data term is available. Typed analysis lives
+  in `erly-fprof` (`FprofAnalysis::compute`), run on the retrieved
+  trace file; the remote-side `fprof:analyse` text dump is not useful
+  for a typed tool. For in-process text analysis on the remote, call
+  `fprof:analyse` directly (not via this crate).
 - **`fprof:apply/N`.** Traces a single MFA call synchronously. The
-  start/stop with a remote sleep covers the common case without
-  introducing the apply-form complexity. A future caller with an
-  apply-style workflow can compose `trace_start` + RPC-trigger +
-  `trace_stop` directly.
-- **Streaming trace events (async tier).** Would need a different
-  abstraction (port driver, long-poll, etc.). Deferred until a
-  caller surfaces with this requirement.
+  existing primitives cover the same workflow: `trace_start(file,
+  FprofProcs::All)` followed by a caller-chosen RPC trigger and
+  `trace_stop` produces an equivalent trace, because `{procs, all}`
+  traces every process including the one the RPC runs in. Wrapping
+  `apply/N` as a one-call sugar would not add capability the
+  composition lacks.
+- **Streaming trace events (async tier).** A different abstraction
+  (port driver, long-poll, etc.); not the request-response RPC shape
+  this crate wraps. Belongs in a streaming-focused crate if it lands.
 - **Salsa, async.** ADR 0002 / 0003.
+
+### Known gaps (in-domain, not yet implemented)
+
+- **`fprof:start/0` / `fprof:stop/0` server lifecycle.** These start
+  and stop the fprof gen_server process; distinct from `trace_stop`
+  (which stops tracing but leaves the server running). The
+  `erly-eprof-blocking` sibling ships the equivalent
+  `eprof:start/0` / `eprof:stop/0` pair as part of its surface, so
+  the asymmetry is a completeness gap. `start/0` is largely redundant
+  (`trace/1` and `profile/0,1` auto-start the server), but `stop/0`
+  is the only way to clear the fprof server's ETS state between
+  profiling sessions. No engineering blocker; the gap is in tension
+  with `Status: ready`.
+- **`cpu_time` option on `trace_start`.** Encodes as `cpu_time` or
+  `{cpu_time, true}` in the `trace/1` options list (fprof.erl line
+  898, handling at lines 924-930). The current `trace_start(filename,
+  procs)` signature has no slot for it; a tool builder doing CPU-time
+  profiling would expect the option. No engineering blocker; the gap
+  is in tension with `Status: ready`.
 
 ### Deferred (with engineering reason)
 
-- **`fprof:start/0` / `fprof:stop/0` server lifecycle.** These start
-  and stop the fprof gen_server process itself; `trace/1` and
-  `profile/0,1` start it automatically if absent. Wrapping them
-  explicitly provides marginal value in v0.1; add them when a caller
-  surfaces that needs explicit server lifecycle control.
-- **`cpu_time` option.** Timestamps in CPU time instead of wallclock.
-  Deferred until a caller surfaces with CPU-time measurement needs.
 - **Criterion benchmarks.** Per the deferred-benchmark pattern
   (ADR 0015).
 
@@ -311,7 +326,7 @@ never panics on unexpected input from the peer.
 
 - Workload: occasional profiling sessions (trace window seconds to
   minutes); not a hot path.
-- Budget: "don't be embarrassing" -- a profiling session with a 30s
+- Budget: "don't be embarrassing": a profiling session with a 30s
   window completes within 30s + handshake overhead. The heavy work
   (trace file decode, aggregation) is in `erly-fprof` + the operator's
   post-retrieval pipeline, not here.
@@ -340,10 +355,11 @@ never panics on unexpected input from the peer.
 
 1. **`profile` timeout.** The profiling step reads the trace file;
    for large traces (hundreds of MB) this could take longer than
-   `FPROF_RPC_TIMEOUT` (30s). For v0.1 the 30s default is
-   sufficient for realistic short-window profiling. A caller-supplied
-   timeout override is the natural next step if a caller surfaces
-   with very large trace files.
+   `FPROF_RPC_TIMEOUT` (30s). Callers facing large trace files can
+   raise the per-client budget via `set_rpc_timeout` before issuing
+   `profile_file`. A per-call override on `profile_file` itself is
+   speculative ergonomics; the existing `set_rpc_timeout` mechanism
+   covers the workload.
 
 ## Notes on design choices
 
