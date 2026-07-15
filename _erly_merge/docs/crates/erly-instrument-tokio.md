@@ -84,8 +84,8 @@ impl InstrumentTokioClient<DistConnection> {
     ) -> Result<Self, InstrumentTokioClientError>;
 
     /// Node-bound construction lives on the host crate per ADR 0025:
-    /// see `Node::start_instrument_tokio` in `erly-node-tokio` (deferred
-    /// to Wave 6 alongside the tokio node). Borrows a real local pid
+    /// see `Node::start_instrument_tokio` in `erly-node-tokio` (not yet
+    /// implemented; see Deferred section). Borrows a real local pid
     /// from the Node's ProcessRegistry and returns
     /// `(InstrumentTokioClient, Pid)`.
 }
@@ -149,8 +149,8 @@ These are forwarded verbatim to the same `encode_allocations_call`
 Per ADR 0022. The standalone `connect` constructor synthesises a
 fabricated `self_pid` from the supplied `HandshakeIdentity`
 (creation must be non-zero per ADR 0012). Node-bound construction
-is deferred to Wave 6 alongside `erly-node-tokio` (see Deferred
-section).
+(`Node::start_instrument_tokio`) is not yet implemented on
+`erly-node-tokio` (see Deferred section).
 
 ### Error type
 
@@ -235,21 +235,27 @@ deltas:
 
 - **Node-bound construction (`Node::start_instrument_tokio`).**
   Lives on `erly-node-tokio` per ADR 0025. *Engineering reason:*
-  `erly-node-tokio`'s public API surface is not yet stabilised;
-  sequenced to Wave 6 alongside the tokio node buildout.
+  the entry point is not yet implemented on the tokio node;
+  the standalone `connect` constructor covers Mode-A
+  initiator-only callers today.
 - **Criterion benchmarks.** Per ADR 0015. Hot-path cost is the
   network round-trip and ETF decode owned by `erly-etf` /
   `erly-instrument`; the wrapper overhead is one `AsyncClient`
   dispatch per call. *Trigger:* a caller with a high-frequency
   async snapshot workload that pressures wrapper overhead.
-- **Streaming / paginated snapshots.** Same engineering reason as
-  the blocking sibling: OTP's BIFs return monolithic terms;
+- **Streaming / paginated snapshots.** Same engineering reason
+  as the blocking sibling: OTP's BIFs return monolithic terms;
   synthesised pagination would require multiple calls with
-  `scheduler_ids` partitions. Lands when a caller surfaces a
-  workload where per-call reply size is the bottleneck.
-- **Per-call read-timeout knob.** v0.1 uses a 5s default
-  matching the blocking sibling. *Trigger:* caller workload
-  needing per-call deviation.
+  `scheduler_ids` partitions, introducing a time-skew the
+  single-call snapshot avoids. *Speculative ergonomics:* the
+  manual partitioning path covers the use case; a built-in
+  iterator is sugar on the complete surface.
+- **Per-call read-timeout override.** v0.1 exposes a per-client
+  timeout via `set_rpc_timeout` (5s default, matching the
+  blocking sibling). *Speculative ergonomics:* per-method-call
+  timeout override is sugar on the per-client knob -- a caller
+  can set, call, reset. Waits for a consumer to justify the
+  signature widening.
 
 ## ADR-0008 oracle posture
 
