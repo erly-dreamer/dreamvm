@@ -139,8 +139,9 @@ negotiate the version in `PortResponse::Found(NodeRegistration)`.
 - `NamesEntry::name` and `NodeRegistration::name` are owned
   `String` rather than `Atom`. EPMD's reply is bytes; we do not
   intern unless a caller asks. The bytes are validated UTF-8
-  on decode and surfaced as `String`; an `Atom`-typed
-  convenience accessor lands when a caller needs interning.
+  on decode and surfaced as `String`. An `Atom`-typed
+  convenience accessor is speculative ergonomics; per
+  `simplicity.md` it waits for a consumer to justify the shape.
 
 ### `RegisterRequest` shape
 
@@ -299,10 +300,10 @@ registration; `accepted()` must be checked.
   selection, port (default 4369 per `erl_epmd.erl:47`) override
   -- none of it touches this crate. The state machine consumes
   already-connected bytes.
-- **Salsa, async, logging.** Per ADRs 0002 and 0003 a
-  `erly-epmd-tokio` adapter is a focused crate with clear shape
-  and purpose; it ships when its scope doc is nailed down, not on
-  caller demand. This crate stays sans-io and
+- **Salsa, async, logging.** Per ADRs 0002 and 0003 the
+  runtime-bearing siblings `erly-epmd-blocking` (sync) and
+  `erly-epmd-tokio` (async) are separate crates per the ADR
+  0029 capability-triplet rule; this crate stays sans-io and
   `Send + Sync + 'static`.
 - **DoS hardening.** Per stewardship trust model, protocol
   crates trust authenticated peers; EPMD is unauthenticated but
@@ -334,19 +335,22 @@ registration; `accepted()` must be checked.
   captured-bytes fixture from a live daemon is required to anchor
   the oracle, and that capture has not yet been done. See Open
   question 4.
-- **`erly-symbols` types in the surface.** Tool-builder test:
-  a tool builder holding typed identities (`NodeName`, `Atom`)
-  expects symmetric ergonomics. Engineering reason for deferral:
-  the additive change (`RegisterRequest::with_node_name`,
-  `NamesEntry::name_atom()`) is straightforward but is best
-  designed alongside the persistent-connection-handle shape in
-  the adapter scope doc so the two surfaces compose cleanly.
-  See Open question 5.
+- **`erly-symbols` types in the surface.** The functional
+  surface (pass node names in, get them back) is complete via
+  `&str` / `String`. The additive accessors
+  (`RegisterRequest::with_node_name`,
+  `NamesEntry::name_atom()`) are speculative ergonomics layered
+  on that complete surface; per `simplicity.md`'s
+  "zero-user abstraction is worse" rule they wait for a
+  consumer to justify the shape. See Open question 5.
 - **Oracle gap: `PORT2_RESP` with non-empty `extra`.** The wire
   field is exercised by the unit tests but no oracle entry pins
-  OTP-emitted `extra` bytes. Adding one requires extending the
-  probe's pre-register helper; lands at the next regeneration
-  cycle. See Open question 7.
+  OTP-emitted `extra` bytes. The oracle xtask's pre-register
+  helper would have to be extended to thread an `extra` payload
+  through `erl_epmd:register_node/3` (which OTP's client always
+  sends empty); without that, regenerating the oracle cannot
+  produce an entry that exercises this branch. See Open
+  question 7.
 
 ## Definition of done for v0.1
 
@@ -407,9 +411,11 @@ registration; `accepted()` must be checked.
   per-entry `String` allocation; a registration is bounded by
   name length (max 1020 bytes / 255 code points per
   `epmd_srv.c:1378-1380`).
-- Benchmarks: not earned. If a workload surfaces where this
-  becomes hot (an observability tool polling `NAMES_RESP` at
-  high rate against a wide cluster), reconsider; the measurement
+- Benchmarks: none. Cold-path per ADR 0015 shape 1; no
+  consumer presses a latency budget on a one-shot startup or
+  interactive operation. A measured workload (e.g. an
+  observability tool polling `NAMES_RESP` at high rate against
+  a wide cluster) would force the issue; the measurement
   target would be `NAMES_RESP` decode for a thousand-entry
   cluster.
 
@@ -477,8 +483,9 @@ registration; `accepted()` must be checked.
   encoder output remains pinned by the oracle.
 - **Fuzz target.** Deferred. Same posture as `erly-etf` and
   `erly-beam-format`: oracle + per-error unit tests cover the
-  wire-shape branches; fuzzing lands when a regression motivates
-  it.
+  wire-shape branches; fuzzing infrastructure is not yet in the
+  workspace. The trigger for adding it is a regression that the
+  existing oracle / unit tests fail to catch.
 
 ## Runtime stance
 
@@ -500,20 +507,21 @@ choices.
    and unregisters via `Drop`-driven `shutdown(Both)`. Out of
    domain in this crate (sans-io); referenced here so the
    shape is discoverable from the protocol doc.
-2. **Streaming decode shape.** Deferred. The existing
-   buffer-at-a-time API is sufficient for all current EPMD
-   message sizes; a `Decoder::feed_bytes(&[u8]) -> Vec<Event>`
-   shape lands when an adapter pattern surfaces a friction point
-   against the complete-buffer interface.
+2. **Streaming decode shape.** Speculative ergonomics. The
+   existing buffer-at-a-time API is sufficient for all current
+   EPMD message sizes; a `Decoder::feed_bytes(&[u8]) -> Vec<Event>`
+   shape is sugar layered on that complete surface and waits
+   for an adapter pattern to justify the shape per
+   `simplicity.md`.
 3. **Legacy `ALIVE_REQ` interop.** Deferred pending pre-OTP-21
    captured-bytes fixture. See Out of scope / Deferred section.
 4. **`EPMD_DUMP_REQ`.** Deferred pending reference probing of
    the DUMP response shape. See Out of scope / Deferred section.
    (`EPMD_STOP_REQ` is out of domain; see Out of scope / Out of
    domain.)
-5. **`erly-symbols` types in the surface.** Deferred; best
-   designed alongside the adapter surface. See Out of scope /
-   Deferred section.
+5. **`erly-symbols` types in the surface.** Speculative
+   ergonomics on a complete surface; waits for a consumer to
+   justify the shape. See Out of scope / Deferred section.
 6. **EPMD address override.** Resolved in the
    `erly-epmd-blocking` scope doc:
    `ConnectOptions::from_env()` honours `ERL_EPMD_PORT` and
@@ -537,8 +545,9 @@ are tempting:
   would be more "state machine"-like but would hide the simple
   pairing behind framework. The free-function shape mirrors
   OTP's own `do_register_node` / `wait_for_reg_reply` split and
-  is easier to test. If a streaming-decode case forces it, we
-  add the `Client` shape additively (Open question 2).
+  is easier to test. A `Client` shape can be added additively
+  if the speculative streaming-decode surface of Open question
+  2 ever justifies it.
 - **Both `ALIVE2_*_RESP` shapes accepted at decode, only modern
   emitted at encode.** The decoder accepts tag 118
   (`ALIVE2_X_RESP`, 32-bit creation) and tag 121
