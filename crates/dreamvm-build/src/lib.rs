@@ -50,7 +50,9 @@
 //! necessarily the project root. It must contain `ebin/<name>.app`; files below
 //! `ebin` and an optional `priv` directory are included recursively. A Mix or
 //! rebar3 build commonly places that shape below `_build/<profile>/lib/<name>`;
-//! Gleam produces the same OTP layout below its Erlang build directory.
+//! Gleam produces the same OTP layout below its Erlang build directory. Copy a
+//! producer's linked `priv` directory into a regular staging tree before
+//! packaging it; archives never follow symbolic links.
 //!
 //! One call packages one application. It does not discover the applications
 //! named in the `.app` dependency list. Package each dependency and add every
@@ -59,10 +61,11 @@
 //! discovery are a better fit. Compiler tools are build-time inputs; the
 //! resulting archive does not need them at runtime.
 //!
-//! This crate has no Cargo features. Native libraries and executable port
-//! resources may be copied as files, but packaging alone does not make them
-//! runnable. See the repository's `examples/embedded-rules` project for a
-//! checked build script and clean-copy runtime test.
+//! This crate has no Cargo features. Native libraries, object files, and
+//! executable `priv` resources are rejected because an immutable archive cannot
+//! make them runnable on the target host. See the repository's
+//! `examples/embedded-rules` project for a checked build script and clean-copy
+//! runtime test.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -71,7 +74,7 @@ use std::path::{Path, PathBuf};
 use dreamvm_code_server::{
     APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, ApplicationBundleError,
     MAX_APP_RESOURCE_BYTES, MAX_APPLICATION_FILE_BYTES, MAX_APPLICATION_FILES,
-    MAX_APPLICATION_TOTAL_BYTES, validate_application_archive,
+    MAX_APPLICATION_TOTAL_BYTES, validate_application_archive, validate_application_identity,
 };
 use sha2::{Digest, Sha256};
 
@@ -90,6 +93,14 @@ pub enum PackApplicationError {
     /// The input contains a symlink or another unsupported filesystem object.
     #[error("application input must be a regular file or directory: {0}")]
     UnsupportedFileType(PathBuf),
+    /// The input contains target-specific content that an archive cannot run.
+    #[error("cannot package {kind} {path}; embedded files cannot be executed by the target host")]
+    UnsupportedAsset {
+        /// Path to the unsupported input.
+        path: PathBuf,
+        /// Kind of target-specific asset found.
+        kind: &'static str,
+    },
     /// A payload limit or path invariant was violated.
     #[error("invalid application input: {0}")]
     InvalidInput(String),
@@ -99,18 +110,19 @@ pub enum PackApplicationError {
     /// Writing an archive entry failed.
     #[error("cannot write application archive: {0}")]
     Write(#[source] std::io::Error),
-    /// The completed archive failed the runtime's canonical validation.
-    #[error("packed application failed validation: {0}")]
+    /// The identity or completed archive failed canonical validation.
+    #[error("application archive is not valid: {0}")]
     Validate(#[source] ApplicationBundleError),
 }
 
 /// Package one built OTP application into DREAM's deterministic archive format.
 ///
 /// `root` is one application directory, not a release or project directory. It
-/// contains `ebin/<name>.app` and may contain `priv/`. Files under those two
-/// trees are included recursively; sibling directories such as `src`,
-/// `include`, and project build metadata are not included. Only regular files
-/// are accepted.
+/// contains `ebin/<name>.app` and may contain compiled modules and `priv/`.
+/// Files under `ebin` and `priv` are included recursively; sibling directories
+/// such as `src`, `include`, and project build metadata are not included. Only
+/// regular files are accepted. A second `ebin/*.app` resource is an identity
+/// conflict and is rejected.
 ///
 /// This function does not invoke a language compiler or follow application
 /// dependencies. The `.app` resource, generated index, paths, sizes, and
@@ -123,9 +135,9 @@ pub enum PackApplicationError {
 /// # Errors
 ///
 /// Returns [`PackApplicationError`] when an input cannot be read, contains a
-/// symlink or unsupported file type, exceeds the application payload limits,
-/// cannot be encoded, or does not describe `name` and `version` in its `.app`
-/// resource.
+/// symlink, target-specific native or executable asset, or unsupported file
+/// type; exceeds the application payload limits; cannot be encoded; or does not
+/// describe `name` and `version` in its `.app` resource.
 pub fn pack_application(
     name: impl AsRef<str>,
     version: impl AsRef<str>,
@@ -134,16 +146,38 @@ pub fn pack_application(
     let name = name.as_ref();
     let version = version.as_ref();
     let root = root.as_ref();
+    validate_application_identity(name, version).map_err(PackApplicationError::Validate)?;
     let mut files = BTreeMap::<String, Vec<u8>>::new();
     let mut total_bytes = 0_u64;
+    let app_resource_path = format!("ebin/{name}.app");
 
     require_directory(root, "application root")?;
     let ebin = root.join("ebin");
     require_directory(&ebin, "application ebin")?;
-    collect_application_tree(root, &ebin, &mut files, &mut total_bytes)?;
+    collect_application_tree(
+        root,
+        &ebin,
+        &app_resource_path,
+        false,
+        &mut files,
+        &mut total_bytes,
+    )?;
     let priv_dir = root.join("priv");
     if optional_directory(&priv_dir)? {
-        collect_application_tree(root, &priv_dir, &mut files, &mut total_bytes)?;
+        collect_application_tree(
+            root,
+            &priv_dir,
+            &app_resource_path,
+            true,
+            &mut files,
+            &mut total_bytes,
+        )?;
+    }
+    if !files.contains_key(&app_resource_path) {
+        return Err(PackApplicationError::InvalidInput(format!(
+            "required application resource {app_resource_path:?} was not found below {}",
+            root.display()
+        )));
     }
 
     let mut index = format!("{APPLICATION_INDEX_HEADER}\nname={name}\nversion={version}\n");
@@ -189,6 +223,8 @@ pub fn pack_application(
 fn collect_application_tree(
     root: &Path,
     directory: &Path,
+    app_resource_path: &str,
+    reject_executables: bool,
     files: &mut BTreeMap<String, Vec<u8>>,
     total_bytes: &mut u64,
 ) -> Result<(), PackApplicationError> {
@@ -215,37 +251,38 @@ fn collect_application_tree(
                 path: path.clone(),
                 source,
             })?;
+        let relative = archive_relative_path(root, &path)?;
         if file_type.is_dir() {
-            collect_application_tree(root, &path, files, total_bytes)?;
+            collect_application_tree(
+                root,
+                &path,
+                app_resource_path,
+                reject_executables,
+                files,
+                total_bytes,
+            )?;
             continue;
         }
         if !file_type.is_file() {
             return Err(PackApplicationError::UnsupportedFileType(path));
         }
-
-        let relative = path
-            .strip_prefix(root)
-            .map_err(|_| {
-                PackApplicationError::InvalidInput(format!(
-                    "{} is outside application root {}",
-                    path.display(),
-                    root.display()
-                ))
-            })?
-            .to_str()
-            .ok_or_else(|| {
-                PackApplicationError::InvalidInput(format!(
-                    "application path is not valid UTF-8: {}",
-                    path.display()
-                ))
-            })?
-            .replace('\\', "/");
+        reject_unsupported_asset(&path, reject_executables)?;
+        if relative.starts_with("ebin/")
+            && Path::new(&relative)
+                .extension()
+                .is_some_and(|extension| extension == "app")
+            && relative != app_resource_path
+        {
+            return Err(PackApplicationError::InvalidInput(format!(
+                "unexpected application resource {relative:?}; this archive must contain only {app_resource_path:?}"
+            )));
+        }
         if files.len() + 1 >= MAX_APPLICATION_FILES {
             return Err(PackApplicationError::InvalidInput(format!(
                 "application payload has too many files; limit is {MAX_APPLICATION_FILES} including .dreamvm/index"
             )));
         }
-        let limit = if relative.ends_with(".app") {
+        let limit = if relative == app_resource_path {
             MAX_APP_RESOURCE_BYTES as u64
         } else {
             MAX_APPLICATION_FILE_BYTES
@@ -265,6 +302,92 @@ fn collect_application_tree(
             return Err(PackApplicationError::InvalidInput(format!(
                 "duplicate application path {relative:?}"
             )));
+        }
+    }
+    Ok(())
+}
+
+fn archive_relative_path(root: &Path, path: &Path) -> Result<String, PackApplicationError> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        PackApplicationError::InvalidInput(format!(
+            "{} is outside application root {}",
+            path.display(),
+            root.display()
+        ))
+    })?;
+    let mut normalized = String::new();
+    for component in relative.components() {
+        let std::path::Component::Normal(component) = component else {
+            return Err(PackApplicationError::InvalidInput(format!(
+                "application path is not relative: {}",
+                path.display()
+            )));
+        };
+        let component = component.to_str().ok_or_else(|| {
+            PackApplicationError::InvalidInput(format!(
+                "application path is not valid UTF-8: {}",
+                path.display()
+            ))
+        })?;
+        if component.contains('\\') || component.chars().any(char::is_control) {
+            return Err(PackApplicationError::InvalidInput(format!(
+                "application path cannot be represented in the bundle index: {}",
+                path.display()
+            )));
+        }
+        if !normalized.is_empty() {
+            normalized.push('/');
+        }
+        normalized.push_str(component);
+    }
+    if normalized.is_empty() {
+        return Err(PackApplicationError::InvalidInput(format!(
+            "application payload path is empty: {}",
+            path.display()
+        )));
+    }
+    Ok(normalized)
+}
+
+fn reject_unsupported_asset(
+    path: &Path,
+    reject_executables: bool,
+) -> Result<(), PackApplicationError> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let native_asset = file_name.ends_with(".so")
+        || file_name.contains(".so.")
+        || [
+            ".dylib", ".dll", ".a", ".o", ".lib", ".obj", ".exe", ".com", ".bat", ".cmd",
+        ]
+        .iter()
+        .any(|extension| file_name.ends_with(extension));
+    if native_asset {
+        return Err(PackApplicationError::UnsupportedAsset {
+            path: path.to_owned(),
+            kind: "a native library, object, or executable resource",
+        });
+    }
+
+    #[cfg(unix)]
+    if reject_executables {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = std::fs::metadata(path)
+            .map_err(|source| PackApplicationError::Read {
+                path: path.to_owned(),
+                source,
+            })?
+            .permissions()
+            .mode();
+        if mode & 0o111 != 0 {
+            return Err(PackApplicationError::UnsupportedAsset {
+                path: path.to_owned(),
+                kind: "an executable priv resource",
+            });
         }
     }
     Ok(())
@@ -380,7 +503,73 @@ mod tests {
         let first = pack_application("probe", "1.0.0", root.path()).unwrap();
         let second = pack_application("probe", "1.0.0", root.path()).unwrap();
         assert_eq!(first, second);
-        EmbeddedApplication::from_zip_bytes("probe", "1.0.0", first).unwrap();
+        EmbeddedApplication::from_zip_bytes("probe", "1.0.0", first.clone()).unwrap();
+
+        std::fs::write(root.path().join("priv/message.txt"), b"changed").unwrap();
+        let changed = pack_application("probe", "1.0.0", root.path()).unwrap();
+        assert_ne!(first, changed, "payload changes must change archive bytes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_permissions_do_not_change_canonical_metadata_or_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = application_tree();
+        let resource = root.path().join("priv/message.txt");
+        let set_mode = |mode| {
+            let mut permissions = std::fs::metadata(&resource).unwrap().permissions();
+            permissions.set_mode(mode);
+            std::fs::set_permissions(&resource, permissions).unwrap();
+        };
+
+        set_mode(0o600);
+        let first = pack_application("probe", "1.0.0", root.path()).unwrap();
+        set_mode(0o640);
+        let second = pack_application("probe", "1.0.0", root.path()).unwrap();
+        assert_eq!(first, second);
+
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(first)).unwrap();
+        let entry = archive.by_name("priv/message.txt").unwrap();
+        assert_eq!(entry.unix_mode().unwrap() & 0o777, APPLICATION_FILE_MODE);
+        let modified = entry.last_modified();
+        let canonical = zip::DateTime::default();
+        assert_eq!(modified.datepart(), canonical.datepart());
+        assert_eq!(modified.timepart(), canonical.timepart());
+    }
+
+    #[test]
+    fn resource_only_application_is_valid() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("ebin")).unwrap();
+        std::fs::write(
+            root.path().join("ebin/probe.app"),
+            b"{application, probe, [{vsn, \"1.0.0\"}, {modules, []}, {applications, []}] }.",
+        )
+        .unwrap();
+
+        let bytes = pack_application("probe", "1.0.0", root.path()).unwrap();
+        EmbeddedApplication::from_zip_bytes("probe", "1.0.0", bytes).unwrap();
+    }
+
+    #[test]
+    fn missing_application_resource_is_reported_before_encoding() {
+        let root = application_tree();
+        std::fs::remove_file(root.path().join("ebin/probe.app")).unwrap();
+
+        let error = pack_application("probe", "1.0.0", root.path()).unwrap_err();
+        assert!(matches!(error, PackApplicationError::InvalidInput(_)));
+        assert!(error.to_string().contains("ebin/probe.app"));
+        assert!(error.to_string().contains("was not found"));
+    }
+
+    #[test]
+    fn invalid_identity_is_rejected_before_the_input_tree_is_read() {
+        let error = pack_application("../probe", "1.0.0", "missing").unwrap_err();
+        assert!(matches!(
+            error,
+            PackApplicationError::Validate(ApplicationBundleError::InvalidIdentity { .. })
+        ));
     }
 
     #[test]
@@ -413,6 +602,56 @@ mod tests {
         let error = pack_application("probe", "2.0.0", root.path()).unwrap_err();
         assert!(matches!(error, PackApplicationError::Validate(_)));
         assert!(error.to_string().contains("identity"));
+    }
+
+    #[test]
+    fn another_application_resource_is_rejected() {
+        let root = application_tree();
+        std::fs::write(
+            root.path().join("ebin/other.app"),
+            b"{application, other, [{vsn, \"1.0.0\"}] }.",
+        )
+        .unwrap();
+
+        let error = pack_application("probe", "1.0.0", root.path()).unwrap_err();
+        assert!(matches!(error, PackApplicationError::InvalidInput(_)));
+        assert!(error.to_string().contains("ebin/other.app"));
+        assert!(error.to_string().contains("ebin/probe.app"));
+    }
+
+    #[test]
+    fn native_assets_are_rejected_instead_of_becoming_inert_data() {
+        let root = application_tree();
+        std::fs::write(root.path().join("priv/probe.so.1"), b"native").unwrap();
+
+        let error = pack_application("probe", "1.0.0", root.path()).unwrap_err();
+        assert!(matches!(
+            error,
+            PackApplicationError::UnsupportedAsset { .. }
+        ));
+        assert!(error.to_string().contains("priv/probe.so.1"));
+        assert!(error.to_string().contains("cannot be executed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_priv_resources_are_rejected_instead_of_losing_their_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = application_tree();
+        let executable = root.path().join("priv/worker");
+        std::fs::write(&executable, b"#!/bin/sh\n").unwrap();
+        let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&executable, permissions).unwrap();
+
+        let error = pack_application("probe", "1.0.0", root.path()).unwrap_err();
+        assert!(matches!(
+            error,
+            PackApplicationError::UnsupportedAsset { .. }
+        ));
+        assert!(error.to_string().contains("executable priv resource"));
+        assert!(error.to_string().contains("priv/worker"));
     }
 
     #[cfg(unix)]
@@ -458,5 +697,17 @@ mod tests {
         let error = pack_application("probe", "1.0.0", root.path()).unwrap_err();
         assert!(matches!(error, PackApplicationError::InvalidInput(_)));
         assert!(error.to_string().contains("UTF-8"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_index_delimiters_in_paths_are_rejected_without_rewriting() {
+        let root = application_tree();
+        std::fs::write(root.path().join("priv/bad\\name"), b"backslash").unwrap();
+
+        let error = pack_application("probe", "1.0.0", root.path()).unwrap_err();
+        assert!(matches!(error, PackApplicationError::InvalidInput(_)));
+        assert!(error.to_string().contains("cannot be represented"));
+        assert!(error.to_string().contains("bad\\name"));
     }
 }

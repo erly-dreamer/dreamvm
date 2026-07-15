@@ -53,6 +53,19 @@ pub enum ApplicationBundleError {
     /// Two ZIP entries name the same destination.
     #[error("duplicate embedded application path {0:?}")]
     DuplicatePath(String),
+    /// A payload is outside the application archive's supported trees.
+    #[error("unsupported embedded application path {0:?}; payloads must be below ebin/ or priv/")]
+    UnsupportedPath(String),
+    /// The archive carries an application resource for another identity.
+    #[error(
+        "unexpected application resource {path:?}; this archive must contain only {expected:?}"
+    )]
+    UnexpectedAppResource {
+        /// Resource found in the archive.
+        path: String,
+        /// Resource selected by the archive identity.
+        expected: String,
+    },
     /// The archive has no generated index.
     #[error("embedded application archive has no .dreamvm/index")]
     MissingIndex,
@@ -153,13 +166,32 @@ pub fn validate_application_archive(
     version: &str,
     bytes: &[u8],
 ) -> Result<(), ApplicationBundleError> {
+    validate_application_identity(name, version)?;
+    validate_archive(name, version, bytes)
+}
+
+/// Validate an application name and version before building an archive.
+///
+/// Both values become part of a virtual path and the line-oriented bundle
+/// index. They therefore use the same portable ASCII subset as
+/// [`validate_application_archive`].
+///
+/// # Errors
+///
+/// Returns [`ApplicationBundleError::InvalidIdentity`] when either value is
+/// empty, is `.` or `..`, or contains a character outside ASCII letters,
+/// digits, `.`, `-`, and `_`.
+pub fn validate_application_identity(
+    name: &str,
+    version: &str,
+) -> Result<(), ApplicationBundleError> {
     if !valid_identity_part(name) || !valid_identity_part(version) {
         return Err(ApplicationBundleError::InvalidIdentity {
             name: name.to_owned(),
             version: version.to_owned(),
         });
     }
-    validate_archive(name, version, bytes)
+    Ok(())
 }
 
 fn validate_archive(
@@ -185,6 +217,7 @@ fn validate_archive(
             .map_err(|error| ApplicationBundleError::InvalidArchive(error.to_string()))?;
         let path = entry.name().to_string();
         validate_relative_path(&path)?;
+        validate_application_payload_path(expected_name, &path)?;
         let unix_mode = entry.unix_mode().unwrap_or(0);
         if unix_mode & 0o170000 != 0o100000 {
             return Err(ApplicationBundleError::InvalidArchive(format!(
@@ -346,6 +379,7 @@ fn validate_archive(
 fn validate_relative_path(path: &str) -> Result<(), ApplicationBundleError> {
     if path.is_empty()
         || path.contains('\\')
+        || path.chars().any(char::is_control)
         || path.starts_with('/')
         || path.ends_with('/')
         || path
@@ -362,6 +396,35 @@ fn validate_relative_path(path: &str) -> Result<(), ApplicationBundleError> {
             || component.as_os_str() == ".."
     }) {
         return Err(ApplicationBundleError::InvalidPath(path.to_string()));
+    }
+    Ok(())
+}
+
+fn validate_application_payload_path(
+    expected_name: &str,
+    path: &str,
+) -> Result<(), ApplicationBundleError> {
+    if path == ".dreamvm/index" {
+        return Ok(());
+    }
+    let Some((tree, relative)) = path.split_once('/') else {
+        return Err(ApplicationBundleError::UnsupportedPath(path.to_owned()));
+    };
+    if !matches!(tree, "ebin" | "priv") || relative.is_empty() {
+        return Err(ApplicationBundleError::UnsupportedPath(path.to_owned()));
+    }
+    if tree == "ebin"
+        && Path::new(relative)
+            .extension()
+            .is_some_and(|ext| ext == "app")
+    {
+        let expected = format!("ebin/{expected_name}.app");
+        if path != expected {
+            return Err(ApplicationBundleError::UnexpectedAppResource {
+                path: path.to_owned(),
+                expected,
+            });
+        }
     }
     Ok(())
 }
@@ -398,6 +461,7 @@ fn parse_index(
         let mut fields = record.split('\t');
         let path = fields.next().unwrap_or_default().to_string();
         validate_relative_path(&path)?;
+        validate_application_payload_path(expected_name, &path)?;
         let size = fields
             .next()
             .and_then(|value| value.parse::<u64>().ok())
@@ -635,6 +699,54 @@ mod tests {
     fn rejects_path_traversal_before_install() {
         let index = format!("{APPLICATION_INDEX_HEADER}\nname=probe\nversion=1.0.0\n");
         let archive = zip_with_index(index.as_bytes(), &[("../escape", b"bad")]);
+        assert!(matches!(
+            EmbeddedApplication::from_zip_bytes("probe", "1.0.0", archive),
+            Err(ApplicationBundleError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_payloads_outside_ebin_and_priv() {
+        let entries = [
+            ("ebin/probe.app", APP),
+            ("src/probe.erl", b"-module(probe)." as &[u8]),
+        ];
+        let error = EmbeddedApplication::from_zip_bytes(
+            "probe",
+            "1.0.0",
+            indexed_zip(&entries, &entries, "probe", "1.0.0"),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            ApplicationBundleError::UnsupportedPath("src/probe.erl".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejects_an_application_resource_for_another_identity() {
+        let entries = [("ebin/other.app", APP), ("ebin/probe.app", APP)];
+        let error = EmbeddedApplication::from_zip_bytes(
+            "probe",
+            "1.0.0",
+            indexed_zip(&entries, &entries, "probe", "1.0.0"),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            ApplicationBundleError::UnexpectedAppResource {
+                path: "ebin/other.app".to_owned(),
+                expected: "ebin/probe.app".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_control_characters_in_payload_paths() {
+        let index = format!("{APPLICATION_INDEX_HEADER}\nname=probe\nversion=1.0.0\n");
+        let archive = zip_with_index(index.as_bytes(), &[("priv/bad\tname", b"bad")]);
         assert!(matches!(
             EmbeddedApplication::from_zip_bytes("probe", "1.0.0", archive),
             Err(ApplicationBundleError::InvalidPath(_))

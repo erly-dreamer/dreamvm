@@ -18,8 +18,10 @@ tree. Runtime code consumes the bytes through
 The input is the application subdirectory containing `ebin/<name>.app`, not
 necessarily the language project's root. Mix and rebar3 commonly place this
 shape below `_build/<profile>/lib/<name>`; Gleam produces the same OTP layout
-below its Erlang build directory. A direct `erlc` build can create the shape in
-Cargo's `OUT_DIR` and copy its `.app` resource alongside the compiled modules.
+below its Erlang build directory. Some producers represent `priv` with a
+symlink. Copy that content into a regular staging tree before calling the
+packer. A direct `erlc` build can create the complete shape in Cargo's
+`OUT_DIR`.
 
 One call packages one application. It does not follow the applications named
 in the `.app` dependency list. A hand-written build script packages every
@@ -35,19 +37,23 @@ policies.
 
 ## Archive contract
 
-- The root contains `ebin/<name>.app`, compiled modules, and optional `priv`
-  files.
+- The root contains `ebin/<name>.app`, any compiled modules, and optional
+  `priv` files. An application with no modules is valid; the `.app` resource is
+  still required.
 - Only the `ebin` and `priv` trees enter the archive. Source, include, project
   configuration, and other siblings are left out.
 - Inputs must be regular files and directories with UTF-8 paths. Symlinks and
   other filesystem objects are rejected.
+- One archive has one application identity. Another `ebin/*.app` resource is a
+  conflict rather than an implicit dependency.
 - Paths, file counts, individual sizes, and aggregate size use the limits in
   `dreamvm-code-server`.
 - The `.app` name and literal version must match the values passed to
   `pack_application`.
 - Output order, timestamps, modes, and compression settings are deterministic.
-- Native libraries and executable port resources are not made runnable by
-  packaging them. Their target-aware materialization remains CLI backlog work.
+- Native libraries, object files, and executable port resources are rejected
+  rather than packaged as inert files. Their target-aware materialization
+  remains assembly backlog work.
 - The crate has no Cargo features and does not invoke compiler tools. Those are
   chosen and run by the application's build script.
 

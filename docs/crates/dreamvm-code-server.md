@@ -136,8 +136,9 @@ An `EmbeddedApplication` has a manifest name and version, an
 eagerly verifies that all three identities agree and that the index exactly
 describes every payload path, size, mode, and SHA-256. Validation also rejects
 unsafe or duplicate paths, links and other non-regular entries, non-canonical
-indexes, unexpected files, payload tampering, duplicate application names, and
-payloads beyond these bounds:
+indexes, files outside `ebin` and `priv`, a second application resource,
+payload tampering, duplicate application names, and payloads beyond these
+bounds:
 
 - 16,384 archive entries;
 - 128 MiB per regular file;
