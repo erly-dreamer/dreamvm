@@ -15,7 +15,8 @@ OTP's `auth:read_cookie` read-or-create semantics. Two callers (the
 EPMD client and the distribution protocol crate) need the same
 path-and-permission rules; centralising them here prevents drift.
 
-Reference: `lib/kernel/src/auth.erl::read_cookie/1`,
+Reference: `lib/kernel/src/auth.erl::{read_cookie/0,
+read_cookie/1}`,
 `create_cookie/1`, and the surrounding `check_attributes/4` and
 `check_cookie/2` clauses in the OTP source tree.
 
@@ -101,11 +102,10 @@ from the type):
   "erlang")`, and with both env vars unset that call exits in
   `filename:basedir_join_home/1` (a failing
   `{ok,[[Home]]} = init:get_argument(home)` match at
-  `filename.erl:1475`) before `auth.erl` reaches its later
+  `filename.erl:1476`) before `auth.erl` reaches its later
   `"No home for cookie file"` branch (`auth.erl:475`). We surface
   a typed error rather than crashing. Distinct from `NotFound`
   (which means the file is absent at a known path).
-
 The `FileKind` type is a small enum with variants `Directory`,
 `Fifo`, `Other(String)` -- enough for the error message without
 pulling in a full `std::fs::FileType` re-export. There is no
@@ -129,8 +129,9 @@ pulling in a full `std::fs::FileType` re-export. There is no
   crate accepts an `Atom` directly when a trusted string is the
   source; callers that have a cookie from a flag or env var pass it
   there or route it through `read_from_path` against a temp file.
-  If a `Cookie::trusted_from_str`-shaped constructor surfaces a real
-  caller, it belongs in this crate, but the need has not arisen.
+  If a `Cookie::trusted_from_str`-shaped constructor is needed,
+  it belongs in this crate; the current `Atom`-direct path in
+  the dist crate covers callers with a trusted string today.
 - **Windows ACL permission validation.** OTP's `check_attributes/4`
   skips the mode check on non-Unix targets; we do the same. Windows
   ACL validation is a distinct system-level concern, not part of
@@ -155,8 +156,8 @@ pulling in a full `std::fs::FileType` re-export. There is no
   `dirs-sys` crate family; the Linux-only implementation uses a
   small inline env-var helper that does not generalise to macOS
   or Windows without new OS-specific branches and a CI test matrix
-  that covers those targets. Deferred until a deployment surface
-  on macOS or Windows surfaces a failing test or a filed issue.
+  that covers those targets. Deferred until a macOS or Windows
+  deployment produces a failing test or a filed issue.
   The `NoHomeAndNoXdg` error variant provides a typed signal in the
   meantime; macOS/Windows callers that encounter it can fall back
   to `read_from_path` with a manually computed platform path.
@@ -258,13 +259,15 @@ for any runtime.
 ## Open questions
 
 1. **macOS and Windows XDG-equivalent path.** See Deferred section.
-   Trigger for revisiting: a deployment surface on macOS or Windows
-   where `$HOME` is unset surfaces a failing test or a filed issue.
-2. **Flag and env-var cookie sources.** If a `Cookie::trusted_from_str`
-   caller emerges (likely an embedded tool wanting
-   `RELEASE_COOKIE` semantics without the file dance), the
-   constructor belongs here with a safety-aware name and a
-   documented contract. No concrete caller has surfaced.
+   Revisit when a macOS or Windows deployment where `$HOME` is
+   unset produces a failing test or a filed issue.
+2. **Flag and env-var cookie sources.** A `Cookie::trusted_from_str`
+   constructor (likely for an embedded tool wanting
+   `RELEASE_COOKIE` semantics without the file dance) would
+   belong here with a safety-aware name and a documented
+   contract. The current `Atom`-direct path in the dist crate
+   covers the need; the constructor is speculative ergonomics
+   that waits for a concrete caller profile.
 3. **Cookie length cap.** OTP does not impose a documented cap
    on cookie length beyond the atom-name 255-character limit.
    v0.1 inherits whatever `Atom::from_utf8` enforces.
@@ -278,17 +281,16 @@ for any runtime.
    directory is created and torn down within a single
    `gen-cookie-oracle` run.
 5. **Committed fixture files.** Pre-considered and decided
-   against in v0.1: see Test strategy. Re-evaluate if a
-   caller surfaces a workflow where setting modes at runtime
-   is awkward (a system test against a real BEAM installation,
-   perhaps).
+   against in v0.1: see Test strategy. Revisit if a concrete
+   workflow finds setting modes at runtime awkward (a system
+   test against a real BEAM installation, perhaps).
 6. **Atomic cookie file creation.** `create_at_path` uses
    `std::fs::write` (open-truncate-write), not an atomic
    `O_EXCL`-then-rename pattern. Two processes racing to create
    the same cookie file can both write partial content; OTP's
    `create_cookie/1` has the same window. For single-process
-   tooling this is not a problem. Revisit if a caller
-   deployment spins up multiple processes that each try to
+   tooling this is not a problem. Revisit if a deployment
+   spins up multiple processes that each try to
    `ensure_default` concurrently (containers, CI workers).
 
 ## Notes on design choices
