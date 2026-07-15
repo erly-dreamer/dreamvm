@@ -90,8 +90,9 @@ one `MultiCallOutcome` per input destination, in input order. Each outcome keeps
 either the decoded reply or the complete `CallError`; partial success never
 reduces resolution, destination, timeout, shutdown, invalid-reply, or decoding
 failures to an unexplained destination. One deadline covers the complete
-fan-out. The blocking form cannot run the BEAM resolver, so `global` and `via`
-outcomes contain `CallError::Destination(NodeDestError::NeedsAsyncResolver)`.
+fan-out. The blocking form runs `global` and `via` lookup through its blocking
+BEAM runner under that same deadline, so both forms accept the same destination
+set and retain lookup failures as `CallError::Resolve`.
 
 `NodeDest::global` and `NodeDest::via` encode arbitrary Rust names into
 `OwnedTerm` once. The matching enum fields remain inspectable through the
@@ -559,10 +560,6 @@ runtime remains the embedder's responsibility.
 - Coexisting VMs share one OS process, allocator, native code, tracing
   subscriber, CPU topology, and other process-wide facilities. This is not a
   hostile-tenant or crash-isolation boundary.
-- Blocking multi-call currently polls outstanding receivers every millisecond,
-  making large fan-outs O(n) per poll. Use the async form when a destination
-  needs `global` or `via` resolution; fibers run those callbacks through the
-  scheduler.
 - `compile_and_load` and `compile_and_load_blocking` have no filesystem or epp
   context. They do not resolve includes or preserve source-file chunks like
   `erlc`.

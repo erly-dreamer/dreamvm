@@ -1318,7 +1318,9 @@ mod tests {
                 .is_some_and(|error| error.is::<AtomError>())
         );
 
-        let call = CallError::Destination(NodeDestError::NeedsAsyncResolver);
+        let call = CallError::Destination(NodeDestError::ForeignProcessHandle {
+            pid: Pid::new(Atom::known("foreign@host"), 1, 0, 0),
+        });
         assert!(
             call.source()
                 .is_some_and(|error| error.is::<NodeDestError>())

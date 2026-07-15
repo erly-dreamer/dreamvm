@@ -279,10 +279,25 @@ pid. It does not look up the process or check locality, liveness, or
 reachability. Use `process.pid()` when the canonical identity is needed in a
 message or log; `ProcessHandle` also implements `Encode` as that pid.
 
-Async `Node::send`, `Node::cast`, and `Node::call` resolve `global` and `via`
+`Node::send`, `Node::cast`, and `Node::call` resolve `global` and `via`
 destinations by calling the registry's `whereis_name/1`. Their blocking forms
-cannot run that async resolver and return `NeedsAsyncResolver` for those two
-destination forms.
+run the same lookup instead of supporting a smaller destination set. A call's
+caller-supplied deadline covers lookup, ingress, and the reply. Sends and casts
+have no operation deadline; only registry lookup is capped at five seconds,
+after which they wait normally for VM ingress capacity. Async callers can wrap
+the complete operation in their executor's timeout when they need a tighter
+bound.
+
+This host-side contract is deliberately a little stronger than
+`gen_server:cast/2`. OTP invokes a `global` or `via` registry's `send/2`
+callback and always reports `ok`, even when that callback fails. `Node` first
+uses the registry's required `whereis_name/1` callback, then submits the bare
+message or cast envelope through DREAM's ordinary bounded ingress. The Rust
+caller therefore gets `SendError::Resolve` for a failed lookup and has a clean
+cancellation point before the final send is accepted. Once `send` or `cast`
+returns `Ok(())`, the message is queued and cannot be recalled. This changes
+only the Rust host API; BEAM code calling `gen_server:cast/2` keeps OTP's
+always-`ok` behavior.
 
 ### `Dest` inside a process home
 

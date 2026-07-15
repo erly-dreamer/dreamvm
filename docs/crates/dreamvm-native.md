@@ -149,9 +149,9 @@ terminates the target.
 fan-out and return an ordered `Vec<MultiCallOutcome<_>>`. Each outcome retains
 its `NodeDest` and either the decoded reply or its `CallError`, so callers can
 handle partial success without losing why an individual destination failed.
-The blocking form reports `global` and `via` destinations as
-`NodeDestError::NeedsAsyncResolver`; it does not hide them among generic
-non-repliers.
+The blocking form resolves `global` and `via` destinations through the same
+registry callback as the async form. Lookup failures retain their
+`CallError::Resolve` context instead of becoming generic non-repliers.
 
 `Fiber::multi_call` is the scheduler-owned counterpart for pid destinations.
 It returns an ordered `Vec<FiberMultiCallOutcome<_>>`, including one slot for

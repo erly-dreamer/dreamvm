@@ -433,10 +433,7 @@ fn multi_call_blocking_preserves_input_order_across_mixed_outcomes() {
     );
     assert!(matches!(outcomes[2].result(), Err(CallError::Decode(_))));
     assert!(matches!(outcomes[3].destination(), NodeDest::Global(_)));
-    assert!(matches!(
-        outcomes[3].result(),
-        Err(CallError::Destination(_))
-    ));
+    assert!(matches!(outcomes[3].result(), Err(CallError::Resolve(_))));
 
     drop(vm);
     drop(rt);
@@ -714,6 +711,20 @@ async fn call_resolves_a_via_dest_through_whereis_name() {
         .expect("via-resolved call");
     assert_eq!(reply, 42);
 
+    let blocking_node = vm.node().clone();
+    let blocking_dest = via_dest("fiber_via_registry", &target);
+    let blocking_reply: i64 = tokio::task::spawn_blocking(move || {
+        blocking_node.call_blocking(
+            blocking_dest,
+            SumReq { a: 20, b: 22 },
+            std::time::Duration::from_secs(5),
+        )
+    })
+    .await
+    .expect("blocking caller joins")
+    .expect("blocking via-resolved call");
+    assert_eq!(blocking_reply, 42);
+
     drop(vm);
 }
 
@@ -780,21 +791,21 @@ fn call_blocking_reports_vm_stop_while_waiting_for_ingress() {
 }
 
 #[test]
-fn call_to_an_unresolved_global_dest_is_a_typed_error() {
+fn blocking_call_to_an_unresolved_global_dest_is_a_typed_resolve_error() {
     let rt = runtime();
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
     let vm = SchedulerRuntime::spawn(sched);
 
-    // `{global, Name}` needs an off-VM resolver (a follow-on) -- a typed error,
-    // not a hang.
+    // Blocking calls run the same resolver as async calls and retain its typed
+    // error rather than rejecting the destination form.
     let outcome: Result<i64, CallError> = vm.node().call_blocking(
         NodeDest::global(atom("svc")),
         SumReq { a: 1, b: 1 },
         std::time::Duration::from_secs(2),
     );
     assert!(
-        matches!(outcome, Err(CallError::Destination(_))),
-        "a global dest must be a typed destination error, got {outcome:?}"
+        matches!(outcome, Err(CallError::Resolve(_))),
+        "a missing global resolver must be a typed resolve error, got {outcome:?}"
     );
 
     drop(vm);

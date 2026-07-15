@@ -134,9 +134,9 @@ manual clone loop.
 
 The result keeps the full `CallError`, including resolution, destination,
 timeout, VM shutdown, invalid-reply, and decode failures. `multi_call_blocking`
-has the same ordered shape, but `global` and `via` destinations return
-`CallError::Destination(NodeDestError::NeedsAsyncResolver)` because registry
-lookup requires the async BEAM resolver.
+has the same ordered shape and resolves `global` and `via` destinations through
+the blocking BEAM runner. Registry lookup spends the same shared deadline as
+ingress and reply collection, so it cannot create a second timeout window.
 
 Inside a scheduler-owned process, `Fiber::multi_call` provides the same
 ordered, one-outcome-per-input contract for pids. Its

@@ -161,7 +161,7 @@ fn blocking_casts_share_send_destination_and_dead_pid_semantics() {
             dreamvm_host_runtime::NodeDest::global(atom("channel_counter_global")),
             Bump(1),
         ),
-        Err(SendError::Destination(NodeDestError::NeedsAsyncResolver))
+        Err(SendError::Resolve(_))
     ));
 
     process

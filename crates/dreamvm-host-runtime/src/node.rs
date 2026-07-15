@@ -25,10 +25,9 @@
 //!   destination, including the full [`CallError`] for failures.
 //! - [`Node::send`] is fire-and-forget `!` (a gen_server sees it as
 //!   `handle_info`), while [`Node::cast`] wraps the payload in the standard
-//!   `'$gen_cast'` envelope. The async call, cast, and send methods resolve a
+//!   `'$gen_cast'` envelope. Call, cast, and send methods resolve a
 //!   `{global, Name}` / `{via, Mod, Name}` destination via `Mod:whereis_name`
-//!   eval. Their blocking counterparts cannot await that resolver, so those
-//!   destinations stay a typed `NodeDestError::NeedsAsyncResolver` there.
+//!   eval in both their async and blocking forms.
 //! - [`Node::spawn_service`] launches a raw or typed Rust service from a
 //!   reusable specification and returns a VM-scoped [`ProcessHandle`].
 //! - [`Node::intern_atom`] admits a runtime-selected atom name through this
@@ -1764,7 +1763,7 @@ impl Node {
 
     /// The thread-tier twin of [`Self::call`]: block the calling thread until the
     /// reply arrives, the VM closes the reply channel, or `timeout` elapses.
-    /// One deadline covers destination validation, request construction,
+    /// One deadline covers destination resolution, request construction,
     /// VM ingress, and the reply wait. A timeout unregisters the
     /// reply alias, so a late reply is dropped. Local and remote targets use the
     /// same monitored `ServerDown` contract as [`Self::call`].
@@ -1782,8 +1781,8 @@ impl Node {
         crate::blocking::run(|| {
             let deadline = BlockingDeadline::new(timeout);
             let dest = self
-                .resolve_dest_blocking(to.into_node_dest())
-                .map_err(CallError::Destination)?;
+                .resolve_dest_blocking(to.into_node_dest(), deadline)
+                .map_err(call_resolution_error)?;
             let alias = self.eval.mint_alias();
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
             let envelope =
@@ -1876,12 +1875,13 @@ impl Node {
     ///
     /// Runtime-free, mirroring `call_blocking`: it waits for ingress capacity,
     /// then gathers indexed completions through one channel against one
-    /// deadline (the VM drives each reply from its own thread). A dest that does
-    /// not reply by the deadline, whose call errors, or that needs the off-VM
-    /// resolver (`{global,_}`/`{via,_,_}`) returns its full [`CallError`] in the
-    /// corresponding outcome. Once the method returns, each unfinished reply
-    /// alias has been unregistered and a late reply is discarded. Completed
-    /// reply aliases finish normally and are not cancelled.
+    /// deadline (the VM drives each reply from its own thread). Global and
+    /// `via` lookup runs through the blocking BEAM runner and spends that same
+    /// deadline. A destination that does not reply or whose lookup or call
+    /// fails returns its full [`CallError`] in the corresponding outcome. Once
+    /// the method returns, each unfinished reply alias has been unregistered
+    /// and a late reply is discarded. Completed reply aliases finish normally
+    /// and are not cancelled.
     ///
     /// # Panics
     ///
@@ -1925,10 +1925,10 @@ impl Node {
                 slot.result = Some(Err(CallError::Timeout));
                 continue;
             }
-            let send_dest = match self.resolve_dest_blocking(slot.destination.clone()) {
+            let send_dest = match self.resolve_dest_blocking(slot.destination.clone(), deadline) {
                 Ok(send_dest) => send_dest,
                 Err(error) => {
-                    slot.result = Some(Err(CallError::Destination(error)));
+                    slot.result = Some(Err(call_resolution_error(error)));
                     continue;
                 }
             };
@@ -2014,8 +2014,9 @@ impl Node {
     /// Send `msg` to `to` without waiting for a reply, awaiting ingress
     /// capacity. The fire-and-forget BEAM `!`: a bare send lands in the target's
     /// mailbox (a gen_server sees it as `handle_info`). `{global, _}` /
-    /// `{via, _, _}` dests are resolved via `Mod:whereis_name` eval with the
-    /// node's fixed resolver timeout.
+    /// `{via, _, _}` dests are resolved via `Mod:whereis_name` eval with a
+    /// five-second lookup bound. That bound does not cover the later wait for
+    /// VM ingress capacity.
     ///
     /// # Cancellation
     ///
@@ -2041,9 +2042,9 @@ impl Node {
     /// Send `msg` synchronously, waiting only for VM ingress capacity. The
     /// message is fire-and-forget once queued.
     ///
-    /// Process handles, local names, and `{Name, Node}` destinations are
-    /// supported. Global and `via` names require the async resolver and return
-    /// [`SendError::Destination`].
+    /// Global and `via` names use the same five-second registry lookup bound as
+    /// [`Self::send`]. That bound covers only `whereis_name/1`; after lookup,
+    /// this method waits normally for VM ingress capacity.
     ///
     /// # Panics
     ///
@@ -2057,8 +2058,8 @@ impl Node {
     fn send_encoded_blocking(&self, to: NodeDest, term: OffHeapTerm) -> Result<(), SendError> {
         crate::blocking::run(|| {
             let dest = self
-                .resolve_dest_blocking(to)
-                .map_err(SendError::Destination)?;
+                .resolve_dest_blocking(to, BlockingDeadline::new(Self::RESOLVE_TIMEOUT))
+                .map_err(send_resolution_error)?;
             self.eval
                 .send_blocking(dest, term.into_term())
                 .map_err(|_| SendError::VmStopped)
@@ -2073,8 +2074,8 @@ impl Node {
     /// successful dispatch does not confirm that the destination is alive or
     /// that it handled the message.
     ///
-    /// Global and `via` destinations use the same asynchronous resolver as
-    /// [`Self::send`].
+    /// Global and `via` destinations use the same five-second registry lookup
+    /// bound as [`Self::send`].
     ///
     /// # Cancellation
     ///
@@ -2089,9 +2090,9 @@ impl Node {
 
     /// Cast `msg` synchronously, waiting only for VM ingress capacity.
     ///
-    /// Process handles, local names, and `{Name, Node}` destinations are
-    /// supported. Global and `via` names require the async resolver and return
-    /// [`SendError::Destination`].
+    /// Global and `via` names use the same five-second registry lookup bound as
+    /// [`Self::cast`]. That bound covers only `whereis_name/1`; after lookup,
+    /// this method waits normally for VM ingress capacity.
     ///
     /// # Panics
     ///
@@ -2102,8 +2103,8 @@ impl Node {
         self.send_encoded_blocking(to.into_node_dest(), OffHeapTerm::detach(&envelope))
     }
 
-    /// The default bound on a `{global,_}`/`{via,_,_}` resolver eval for a
-    /// `Node::send` (which carries no timeout of its own).
+    /// The default bound on a `{global,_}`/`{via,_,_}` resolver eval for sends
+    /// and casts, which carry no timeout of their own.
     const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// Resolve a [`NodeDest`] to a [`SendDest`]. Process handles, names, and
@@ -2142,13 +2143,19 @@ impl Node {
         }
     }
 
-    fn resolve_dest_blocking(&self, dest: NodeDest) -> Result<SendDest, NodeDestError> {
+    fn resolve_dest_blocking(
+        &self,
+        dest: NodeDest,
+        deadline: BlockingDeadline,
+    ) -> Result<SendDest, ResolveDestError> {
         match dest {
             NodeDest::Process(handle) => {
                 if !handle.belongs_to(self) {
-                    return Err(NodeDestError::ForeignProcessHandle {
-                        pid: handle.into_pid(),
-                    });
+                    return Err(ResolveDestError::Destination(
+                        NodeDestError::ForeignProcessHandle {
+                            pid: handle.into_pid(),
+                        },
+                    ));
                 }
                 Ok(pid_to_send_dest(handle.into_pid(), self.eval.node()))
             }
@@ -2156,7 +2163,11 @@ impl Node {
             #[cfg(feature = "beam")]
             NodeDest::NameOnNode(name, node) => Ok(name_to_send_dest(name, node, self.eval.node())),
             #[cfg(feature = "beam")]
-            NodeDest::Global(_) | NodeDest::Via(_, _) => Err(NodeDestError::NeedsAsyncResolver),
+            NodeDest::Global(name) => {
+                self.resolve_whereis_blocking(Atom::known("global"), &name, deadline)
+            }
+            #[cfg(feature = "beam")]
+            NodeDest::Via(module, name) => self.resolve_whereis_blocking(module, &name, deadline),
         }
     }
 
@@ -2190,6 +2201,42 @@ impl Node {
             ReprView::Pid(pid) => Ok(pid_to_send_dest(pid.inner().clone(), self.eval.node())),
             _ => Err(ResolveDestError::Resolve(ResolveError::NotPid {
                 module: module.to_owned(),
+                returned: OwnedTerm::from_raw(&outcome),
+            })),
+        }
+    }
+
+    /// Blocking counterpart to [`Self::resolve_whereis`], sharing the caller's
+    /// deadline instead of creating a second timeout window.
+    #[cfg(feature = "beam")]
+    fn resolve_whereis_blocking(
+        &self,
+        module: Atom,
+        name: &OwnedTerm,
+        deadline: BlockingDeadline,
+    ) -> Result<SendDest, ResolveDestError> {
+        let module_name = module.as_str().to_owned();
+        let outcome = self
+            .eval_blocking_detached_atoms(
+                module,
+                Atom::known("whereis_name"),
+                vec![name.clone().into_off_heap()],
+                deadline,
+            )
+            .map_err(|source| {
+                if matches!(source, EvalError::VmStopped) {
+                    ResolveDestError::VmStopped
+                } else {
+                    ResolveDestError::Resolve(ResolveError::Eval {
+                        module: module_name.clone(),
+                        source,
+                    })
+                }
+            })?;
+        match outcome.view() {
+            ReprView::Pid(pid) => Ok(pid_to_send_dest(pid.inner().clone(), self.eval.node())),
+            _ => Err(ResolveDestError::Resolve(ResolveError::NotPid {
+                module: module_name,
                 returned: OwnedTerm::from_raw(&outcome),
             })),
         }
@@ -3126,8 +3173,6 @@ fn send_resolution_error(error: ResolveDestError) -> SendError {
 /// Why a destination cannot be used by a [`Node`] operation.
 ///
 /// VM-scoped process handles are checked by both async and blocking methods.
-/// Global and `via` names are valid asynchronously but cannot be resolved by a
-/// blocking method.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeDestError {
     /// The process handle was created by another VM's `Node`.
@@ -3135,9 +3180,6 @@ pub enum NodeDestError {
         /// The canonical pid carried by the rejected handle.
         pid: Pid,
     },
-    /// Global and via names require the async resolver.
-    #[cfg(feature = "beam")]
-    NeedsAsyncResolver,
 }
 
 impl std::fmt::Display for NodeDestError {
@@ -3146,8 +3188,6 @@ impl std::fmt::Display for NodeDestError {
             Self::ForeignProcessHandle { pid } => {
                 write!(f, "process handle for {pid:?} belongs to another VM")
             }
-            #[cfg(feature = "beam")]
-            Self::NeedsAsyncResolver => f.write_str("destination requires the async resolver"),
         }
     }
 }
