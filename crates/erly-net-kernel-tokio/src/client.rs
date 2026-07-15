@@ -59,7 +59,7 @@ impl NetKernelClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> NetKernelClient<A> {
     /// Build a `NetKernelClient` from caller-supplied parts.
     ///
-    /// ADR-0024 constructor for sharing an existing adapter across
+    /// Constructor for sharing an existing adapter across
     /// multiple BIF families or wiring a non-default transport (TLS,
     /// bespoke). Bypasses [`NetKernelClient::connect`] when the consumer
     /// already holds an authenticated `(adapter, rpc, peer_info)`

@@ -1,25 +1,17 @@
-//! Async tokio client for the OTP `net_kernel` query surface.
+//! Async tokio client for OTP `net_kernel` queries.
 //!
-//! Pairs with the sans-io codec in `erly-net-kernel` per ADR 0017: the
-//! codec owns the wire shapes and decoders; this crate owns the async
-//! connection-driving client. A tool builder calls
-//! [`NetKernelClient::connect`] and gets typed values back without
-//! hand-assembling RPC envelopes or per-reply term decoding.
-//!
-//! See `docs/crates/erly-net-kernel-tokio.md` for full scope, behavioural
-//! guarantees, performance budget, test strategy, and design notes.
-//!
-//! Layer 5 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! over `erly-erldist-tokio` (also layer 5) per ADR 0009.
+//! Connects to a BEAM node over the Erlang distribution protocol and calls
+//! `net_kernel` BIFs with typed results, each method an async round-trip.
 //!
 //! ## Quick start
 //!
 //! ```no_run
-//! use erly_net_kernel_tokio::{NetKernelClient, ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole};
+//! use erly_net_kernel_tokio::{
+//!     ConnectOptions, DFlags, HandshakeIdentity, HandshakeRole, NetKernelClient,
+//! };
 //! use erly_symbols::NodeName;
 //!
-//! # #[tokio::main]
-//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let local = HandshakeIdentity::new(
 //!     NodeName::parse("erly@127.0.0.1").unwrap(),
 //!     1,
@@ -27,17 +19,66 @@
 //!     DFlags::default(),
 //! );
 //! let peer = NodeName::parse("target@127.0.0.1").unwrap();
-//! let client = NetKernelClient::connect(&local, &peer, "cookie", &ConnectOptions::default()).await?;
+//!
+//! let client = NetKernelClient::connect(
+//!     &local, &peer, "cookie", &ConnectOptions::default(),
+//! ).await?;
 //!
 //! let node = client.nodename().await?;
-//! if let erly_net_kernel_tokio::NodeName::Named(a) = node {
-//!     eprintln!("remote node: {}", a.as_str());
-//! }
+//! eprintln!("remote node: {:?}", node);
+//!
+//! let state = client.get_state().await?;
+//! eprintln!("started: {:?}", state.started);
 //!
 //! client.close().await;
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Background
+//!
+//! This crate is the async sibling in the `net_kernel` family. The sans-io
+//! codec ([`erly_net_kernel`]) owns the wire shapes and reply parsers; this
+//! crate owns the async connection lifecycle and the request/reply round-trip.
+//! You call [`NetKernelClient::connect`], await methods, and get typed values
+//! back without hand-assembling RPC envelopes.
+//!
+//! If you are coming from the BEAM side: this is like calling
+//! `rpc:call(Node, net_kernel, get_state, [])` from inside a GenServer, where
+//! the caller's process is free to handle other messages while the RPC is in
+//! flight, except the reply is typed (a [`DistState`] struct rather than a
+//! raw map).
+//!
+//! If you need blocking rather than async, use `erly-net-kernel-blocking`. If
+//! you need full protocol control (custom transport, pooling, etc.), use the
+//! [`erly_net_kernel`] codec directly.
+//!
+//! ## Main entry points
+//!
+//! - [`NetKernelClient`] - the async client handle. Construct via
+//!   [`NetKernelClient::connect`] (standalone) or
+//!   [`NetKernelClient::with_adapter`] (pre-existing transport).
+//! - `nodename`, `get_state`, `get_net_ticktime`, `allowed` - read-only
+//!   distribution-state queries (all `async`).
+//! - `close` - async shutdown.
+//! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
+//!
+//! The codec types ([`NodeName`], [`DistState`], [`AllowedNodes`],
+//! [`NetTicktime`], etc.) are re-exported so you do not need a separate
+//! `erly-net-kernel` dependency for the common cases.
+//!
+//! ## Related crates
+//!
+//! - `erly-net-kernel` - the sans-io codec shared by both clients.
+//! - `erly-net-kernel-blocking` - blocking sibling with the same API shape.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. The client drives a per-peer background task. All public async
+//! methods are cancellation-safe: dropping the future leaves the client state
+//! consistent, though a cancellation mid-call may leave the peer-side
+//! `net_kernel` gen_server with an in-flight request that will eventually
+//! time out.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
