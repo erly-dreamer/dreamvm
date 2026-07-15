@@ -1,30 +1,31 @@
-//! `process` submodule -- per-process introspection verbs.
+//! `process` submodule: per-process introspection verbs.
 //!
-//! Wraps the canonical OTP introspection BIFs:
+//! Wraps the OTP introspection BIFs:
 //! - `erlang:processes/0` (list all pids)
 //! - `erlang:process_info/2` (keyed info for one process)
 //! - `erlang:registered/0` (registered names)
-//! - `erlang:whereis/1` (name -> pid)
+//! - `erlang:whereis/1` (name to pid)
 //! - `erlang:is_process_alive/1` (liveness check)
 //!
-//! Reference: `~/github/erlang/otp/erts/preloaded/src/erlang.erl`.
+//! Reference: `erts/preloaded/src/erlang.erl`.
 //!
 //! Every public function returns a `(PendingId, DistMessage, ReplyParser<T>)`
 //! triple per the crate-wide sans-io contract.
 //!
 //! `info` delegates to `erly-process-info`'s public encoders and
-//! decoders (per ADR 0017). The other four verbs stay cluster-local
-//! because they are not in `erly-process-info`'s scope.
+//! decoders so the wire shape lives in one place. The other four verbs
+//! stay cluster-local because they are not in `erly-process-info`'s
+//! scope.
 //!
 //! # `ProcessInfoKeys` naming
 //!
 //! `ProcessInfoKeys::DEFAULT` (constant) and
-//! `ProcessInfoKeys::default_set()` (constructor) name the curated
-//! 23-key subset that mirrors the v0.1 pre-consolidation default.
+//! `ProcessInfoKeys::default_set()` (constructor) name a curated
+//! 23-key subset covering the keys most introspection tools want.
 //! `ProcessInfoKeys::all()` returns every unit variant of
-//! `erly_process_info::Item` (40 keys) -- the parameterized
+//! `erly_process_info::Item` (40 keys); the parameterized
 //! `DictionaryKey(Term)` is excluded because it requires a
-//! per-call key argument; consumers wanting dictionary-key queries
+//! per-call key argument. Consumers wanting dictionary-key queries
 //! mix them into a custom `Vec<Item>`.
 
 use erly_etf::Term;
@@ -48,20 +49,17 @@ use erly_erldist::DistMessage;
 
 /// The closed `Item` enum mirroring OTP's `pi_args[]` table (41 variants).
 ///
-/// Replaces the pre-consolidation `ProcessInfoKey`; the variant set is a
-/// strict superset, so existing constructors keep compiling. The
-/// parameterized `DictionaryKey(Term)` variant is new and corresponds to
-/// the `{dictionary, Key}` per-key process-dictionary query form.
+/// The parameterized `DictionaryKey(Term)` variant corresponds to the
+/// `{dictionary, Key}` per-key process-dictionary query form.
 pub use erly_process_info::Item;
 
 /// Typed reply struct for `process_info/2`.
 ///
-/// The new shape carries `links: Option<Vec<LinkTarget>>` (handling
-/// linked ports, which the pre-consolidation `Vec<Pid>` was wrong about
-/// per the OTP `process_info(_, links)` spec), `monitors: Option<Vec<MonitorTarget>>`
-/// (richer enum including port + name-on-node forms), and several
-/// additional optional fields. Field-by-field shape lives in
-/// `docs/crates/erly-process-info.md`.
+/// Carries `links: Option<Vec<LinkTarget>>` (linked ports are
+/// represented, matching the OTP `process_info(_, links)` spec),
+/// `monitors: Option<Vec<MonitorTarget>>` (a richer enum including
+/// port and name-on-node forms), and several additional optional
+/// fields.
 pub use erly_process_info::ProcessInfo;
 
 pub use erly_process_info::{
@@ -77,28 +75,27 @@ pub use erly_process_info::{
 /// A typed request set for `erlang:process_info/2`.
 ///
 /// Thin wrapper over `Vec<Item>` carrying two stable named sets:
-/// [`ProcessInfoKeys::DEFAULT`] (the curated 23-key subset that
-/// mirrors the v0.1 pre-consolidation default) and the every-unit-
-/// variant set returned by [`ProcessInfoKeys::all`] (every unit
-/// variant of `Item`; the parameterized `DictionaryKey(Term)` is
-/// excluded).
+/// [`ProcessInfoKeys::DEFAULT`] (a curated 23-key subset covering the
+/// keys most introspection tools want) and the every-unit-variant set
+/// returned by [`ProcessInfoKeys::all`] (every unit variant of `Item`;
+/// the parameterized `DictionaryKey(Term)` is excluded).
 ///
 /// Construct with [`ProcessInfoKeys::default_set`],
 /// [`ProcessInfoKeys::all`], or wrap an existing `Vec<Item>`
 /// directly. Order matters: OTP returns the result list in the
 /// same order as the keys passed in. Duplicates are not deduplicated
-/// by this wrapper -- the inner `Vec` is the source of truth.
+/// by this wrapper; the inner `Vec` is the source of truth.
 #[derive(Debug, Clone)]
 pub struct ProcessInfoKeys(pub Vec<Item>);
 
 impl ProcessInfoKeys {
     /// The curated default subset, in a stable order.
     ///
-    /// Mirrors the v0.1 pre-consolidation set: 23 of the most useful
-    /// `process_info` keys for general introspection. Consumers that
-    /// want the full unit-variant surface use [`ProcessInfoKeys::all`];
-    /// consumers that want a different mix construct a custom
-    /// `ProcessInfoKeys` from a `Vec<Item>` directly.
+    /// A 23-key set covering the `process_info` keys most useful for
+    /// general introspection. Consumers that want the full unit-variant
+    /// surface use [`ProcessInfoKeys::all`]; consumers that want a
+    /// different mix construct a custom `ProcessInfoKeys` from a
+    /// `Vec<Item>` directly.
     pub const DEFAULT: &'static [Item] = &[
         Item::CurrentFunction,
         Item::CurrentLocation,
@@ -163,15 +160,16 @@ pub struct RegisteredEntry {
 /// Target of a `erlang:whereis/1` resolution.
 ///
 /// OTP's `erlang:whereis/1` returns `pid() | port() | undefined`
-/// (`erts/preloaded/src/erlang.erl` whereis/1 spec). A name registered
-/// via `register/2` against a port (e.g. a `gen_tcp:listen` socket
-/// registered for service discovery, or a custom driver registered
-/// under a symbolic name) resolves to a `port()`, not a `pid()`.
+/// (`erts/preloaded/src/erlang.erl` `whereis/1` spec). A name registered
+/// via `register/2` against a port (for example a `gen_tcp:listen`
+/// socket registered for service discovery, or a custom driver
+/// registered under a symbolic name) resolves to a `port()`, not a
+/// `pid()`.
 ///
-/// `LinkTarget` from `erly-process-info` covers a wider domain
-/// (`Pid | Port | Atom`) for `process_info(_, links)`; the cluster-local
-/// `whereis` reply only ever carries Pid or Port, so a narrow enum here
-/// keeps the type honest. Cross-crate reuse would be a costume.
+/// The `whereis` reply only ever carries a pid or a port, so a narrow
+/// enum here matches the wire shape exactly. The wider `LinkTarget`
+/// from `erly-process-info` covers `Pid | Port | Atom` for
+/// `process_info(_, links)` and is a separate domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WhereisTarget {
     /// The name resolved to a process pid.
@@ -210,9 +208,9 @@ fn parse_pid_list(t: Term) -> Result<Vec<Pid>, ReplyParseError> {
 ///
 /// Reply is decoded by `erly-process-info::parse_process_info_reply`
 /// and returns either `Ok(Some(ProcessInfo))` (process alive) or
-/// `Ok(None)` (process has exited). Per ADR 0017, the wire shape and
-/// reply types are owned by `erly-process-info`; this verb is a thin
-/// shim that wraps the codec into cluster's sans-io triple.
+/// `Ok(None)` (process has exited). The wire shape and reply types are
+/// owned by `erly-process-info`; this verb is a thin shim that wraps
+/// the codec into cluster's sans-io triple.
 pub fn info(
     rpc: &mut Rpc,
     pid: Pid,

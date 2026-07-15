@@ -20,9 +20,7 @@ use erly_symbols::NodeNameError;
 /// `TermDescription` rather than the full decoded term, which may be
 /// arbitrarily large.
 ///
-/// Mirrors the diagnostic convention used across erly. This local version is
-/// richer than `erly-etf`'s shared shape where cluster benefits from more
-/// domain-specific variants.
+/// Mirrors the diagnostic convention used across the erly crates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TermDescription {
     /// An atom, with its string value.
@@ -255,7 +253,7 @@ pub enum ReplyParseError {
     /// The `Reason` term is described (not embedded) to keep the error
     /// small; the term itself is dropped after construction. Callers can
     /// distinguish this from `UnexpectedShape` (malformed wire) because
-    /// here the reply was well-formed -- the remote end said it failed.
+    /// here the reply was well-formed; the remote end reported a failure.
     RemoteError {
         /// Human-readable description of the call that returned the error.
         context: &'static str,
@@ -402,15 +400,14 @@ pub enum SessionError<E> {
     /// function not found, exception in the callee, etc.).
     BadRpc(erly_etf::Term),
     /// The RPC state machine returned `Status::Unknown` for a pending id
-    /// that should still be in flight; this indicates the underlying
-    /// connection was lost.
+    /// that should still be in flight; the underlying connection was lost.
     ///
-    /// `reason` carries the OTP-`nodedown_reason`-faithful coarse cause
-    /// observed from the [`erly_erldist::DistEvent::Closed`] event that
-    /// purged the pending entry. `None` if the drive loop hit
-    /// `Status::Unknown` without seeing a `Closed` event in the current
-    /// poll's event batch -- defensive, should not occur under the
-    /// current state-machine invariants.
+    /// `reason` carries the coarse cause, in OTP's `nodedown_reason`
+    /// vocabulary, observed from the [`erly_erldist::DistEvent::Closed`]
+    /// event that purged the pending entry. It is `None` when the drive
+    /// loop sees `Status::Unknown` without a `Closed` event in the same
+    /// poll batch, which the current state-machine invariants do not
+    /// produce.
     NodeDown {
         /// The dist-layer close reason captured from the observed `Closed`
         /// event; `None` if no `Closed` was seen in the same poll batch.

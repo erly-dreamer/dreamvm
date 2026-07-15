@@ -1,4 +1,4 @@
-//! `app` submodule -- OTP application and supervision tree introspection.
+//! `app` submodule: OTP application and supervision tree introspection.
 //!
 //! Wraps:
 //! - `application:which_applications/0` (running applications)
@@ -18,8 +18,7 @@
 //!
 //! `which_applications` and `loaded_applications` delegate to
 //! `erly-app-runtime`'s public encoders and decoders so the wire
-//! shape lives in one place (per ADR 0017, the sans-io codec is the
-//! canonical home). `supervision_tree`, `count_children`,
+//! shape lives in one place. `supervision_tree`, `count_children`,
 //! `application_master`, and `application_master_child` stay local:
 //! none of these verbs are in `erly-app-runtime`'s scope.
 
@@ -36,12 +35,12 @@ use erly_symbols::{Atom, Pid};
 // ---------------------------------------------------------------------------
 
 /// The `Child` field from `supervisor:which_children/1`. OTP returns either a
-/// pid or one of two sentinel atoms; this enum preserves the distinction. Per
-/// `~/github/erlang/otp/lib/stdlib/src/supervisor.erl` (`child()` type at
-/// line 343 plus `restarting` handling), pids belong to running children,
-/// `Restarting` means the child crashed and is being restarted, `Undefined`
-/// means no process started yet (a `simple_one_for_one` empty slot, or a
-/// child that won't restart).
+/// pid or one of two sentinel atoms; this enum preserves the distinction.
+/// Pids belong to running children, `Restarting` means the child crashed and
+/// a restart is in progress, and `Undefined` means no process has started (a
+/// `simple_one_for_one` empty slot, or a child configured not to restart).
+/// Reference: `lib/stdlib/src/supervisor.erl` (`child()` type,
+/// `which_children/1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildState {
     /// The child has a running pid.

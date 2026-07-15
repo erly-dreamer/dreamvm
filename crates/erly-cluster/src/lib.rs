@@ -1,31 +1,89 @@
-//! Read-only BEAM-cluster introspection toolkit.
+//! Typed `rpc:call` requests for BEAM cluster introspection, with reply
+//! parsers that decode the OTP terms into Rust values.
 //!
-//! A single crate with four submodules (`process`, `app`, `ets`, `system`)
-//! plus a `Session` ergonomics layer. Each submodule exposes typed functions
-//! that build `rpc:call` requests and supply the corresponding reply parser.
+//! Each submodule wraps one OTP BIF family: [`process`] (process and
+//! registry state), [`app`] (applications and supervision trees),
+//! [`ets`] (ETS tables), [`system`] (node-wide system info, memory,
+//! statistics, nodes), and [`code`] (loaded modules). Every verb builds
+//! a `(PendingId, DistMessage, ReplyParser<T>)` triple: send the message
+//! over your dist adapter, poll the RPC state machine until the reply
+//! arrives, then call `ReplyParser::parse` for the typed result. The
+//! [`Session`] ergonomics layer collapses those steps into one call over
+//! any [`Adapter`] implementation.
 //!
-//! ## Sans-io contract
+//! ## Quick start
 //!
-//! Every submodule entry point returns a
-//! `(PendingId, DistMessage, ReplyParser<T>)` triple:
+//! ```
+//! use erly_cluster::process;
+//! use erly_rpc::{LocalCaller, Rpc};
+//! use erly_symbols::NodeName;
+//! use std::num::NonZeroU32;
 //!
-//! 1. Call the cluster-side verb to get the triple.
-//! 2. Send the `DistMessage` over your connection.
-//! 3. Poll until `Rpc::poll(pending_id)` is `Ready(reply)`.
-//! 4. Hand the `reply` to `ReplyParser::parse` to get the typed result.
+//! let local = LocalCaller::new(
+//!     NodeName::parse("erly@127.0.0.1").unwrap(),
+//!     NonZeroU32::new(1).unwrap(),
+//! );
+//! let mut rpc = Rpc::new(local, /* spawn_negotiated = */ true);
 //!
-//! The `Session` ergonomics layer collapses these four steps into one call
-//! for the synchronous case (enabled by the `blocking` feature).
+//! // Build an `erlang:processes/0` request: a pending id, the wire
+//! // message, and a parser that decodes the reply into `Vec<Pid>`.
+//! let (id, msg, parser) = process::list(&mut rpc).unwrap();
+//! let _ = (id, msg, parser);
+//! ```
 //!
-//! ## Features
+//! ## Background
 //!
-//! - `blocking`: gates `impl Adapter for erly_erldist_blocking::DistConnection`
-//!   and the `Session` convenience wrapper.
+//! A running Erlang node exposes its state (processes, applications,
+//! ETS tables, memory, scheduler counts) through BIFs that other nodes
+//! can invoke over the distribution protocol via `rpc:call/4`. This
+//! crate encodes those calls as [`erly_etf::Term`] values and decodes
+//! the replies into typed structs, so a Rust tool can walk a live
+//! cluster without parsing ETF by hand.
 //!
-//! See `docs/crates/erly-cluster.md` for full scope, performance budget,
-//! test strategy, and open questions.
+//! **Sans-io** means these are pure encode/decode functions: the crate
+//! owns no socket and no runtime. Your code feeds it bytes from
+//! whatever transport you use, the same way a `gen_server`'s
+//! `handle_info` callback is driven by the VM rather than calling
+//! `recv` on a socket directly.
 //!
-//! Layer 6 per `crates/xtask/src/main.rs::layer_map`. Sans-io per ADR 0002.
+//! ## Main entry points
+//!
+//! **Submodules** (one verb family each): [`process`], [`app`], [`ets`],
+//! [`system`], [`code`]. Each exposes free functions returning the
+//! sans-io triple.
+//!
+//! **Ergonomics layer**: [`Session`] borrows an [`Rpc`] state machine
+//! and an [`Adapter`], and drives the full send-poll-parse round trip
+//! per call. It also surfaces `Timeout`, `NodeDown`, and `BadRpc`
+//! failures as typed [`SessionError`] values.
+//!
+//! **Types and errors**: [`ReplyParser`] (the one-shot decoder),
+//! [`ClusterError`] (encode-side), [`ReplyParseError`] (decode-side),
+//! [`SessionError`] (drive-loop). Re-exports from the delegated codecs
+//! (`erly-process-info`, `erly-system-info`, `erly-app-runtime`,
+//! `erly-code`, `erly-net-kernel`, `erly-global`) live in each
+//! submodule.
+//!
+//! ## Related crates
+//!
+//! - `erly-cluster-blocking` - blocking client that owns the dist
+//!   connection and drives this codec. Start there if you want typed
+//!   replies over a TCP connection without managing the adapter
+//!   yourself.
+//! - `erly-cluster-tokio` - async tokio sibling.
+//! - `erly-rpc` - the sans-io RPC state machine this crate builds on.
+//! - `erly-erldist` - the distribution protocol codec and the
+//!   [`Adapter`] trait.
+//!
+//! ## Runtime stance and limitations
+//!
+//! Sans-io. Pure functions over [`erly_etf::Term`]; no threads, no
+//! logging, no feature flags. The verbs cover the read-only OTP
+//! introspection surface plus `erlang:system_flag/2` (the one mutating
+//! BIF that shares this crate's call shape); broader mutation workflows
+//! live in the `erly-cluster-mutate` sibling. Recursive
+//! supervision-tree walks return one level per call, and full ETS
+//! table scans are driven by the caller.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -120,8 +178,6 @@ use erly_rpc::Rpc;
 /// Tools that need to multiplex trace events or other non-RPC work with
 /// RPC calls should use the bare submodule APIs and drive the round trip
 /// themselves.
-///
-/// See `docs/crates/erly-cluster.md` scope doc for design notes.
 pub struct Session<'a, A> {
     rpc: &'a mut Rpc,
     adapter: &'a mut A,
@@ -384,7 +440,7 @@ impl<'a, A: Adapter> Session<'a, A> {
         self.drive(id, msg, parser, timeout)
     }
 
-    /// Call `ets:info(Table, fixed)` -- whether the table is currently fixed
+    /// Call `ets:info(Table, fixed)`: whether the table is currently fixed
     /// by any process. `Ok(None)` if the table does not exist.
     pub fn ets_fixed(
         &mut self,
@@ -395,7 +451,7 @@ impl<'a, A: Adapter> Session<'a, A> {
         self.drive(id, msg, parser, timeout)
     }
 
-    /// Call `ets:info(Table, safe_fixed_monotonic_time)` -- the table's
+    /// Call `ets:info(Table, safe_fixed_monotonic_time)`: the table's
     /// fixation state, with the fixation time and per-process hold counts when
     /// fixed. `Ok(None)` if the table does not exist.
     pub fn ets_fixation(
@@ -502,7 +558,7 @@ impl<'a, A: Adapter> Session<'a, A> {
         self.drive(id, msg, parser, timeout)
     }
 
-    /// Call `erlang:nodes(connected)` -- visible AND hidden peers.
+    /// Call `erlang:nodes(connected)`: visible and hidden peers.
     ///
     /// `nodes/0` returns visible (published) nodes only; hidden initiator-side
     /// peers (no `DFLAG_PUBLISHED`) are invisible. Partition diagnostics and
@@ -515,22 +571,16 @@ impl<'a, A: Adapter> Session<'a, A> {
         self.drive(id, msg, parser, timeout)
     }
 
-    /// Call `erlang:node/0` -- zero-side-effect readiness probe.
+    /// Call `erlang:node/0`: a zero-side-effect readiness probe.
     ///
-    /// Returns the peer's own node name atom. Matches the `probe()`
-    /// convention adopted across the `-blocking` family
-    /// (`erly_trace_blocking::TraceClient::probe`,
-    /// `erly_eprof_blocking::EprofClient::probe`,
-    /// `erly_fprof_blocking::FprofClient::probe`).
-    ///
-    /// Useful for absorbing the fresh-connection `NodeDown` race: under
-    /// load, BEAM's `net_kernel` accepts handshakes a beat before the
-    /// dist control plane is fully stable, so the first RPC on a brand-
-    /// new connection can see `Status::Unknown` (surfaced as
-    /// [`SessionError::NodeDown`]). A probe call (typically wrapped in
-    /// `erly_otp_harness::try_with_retry` with a `NodeDown`-tolerant
-    /// classifier) is the deterministic readiness sentinel before any
-    /// real work.
+    /// Returns the peer's own node name atom. Useful for absorbing the
+    /// fresh-connection `NodeDown` race: under load, BEAM's `net_kernel`
+    /// accepts handshakes a beat before the dist control plane is fully
+    /// stable, so the first RPC on a brand-new connection can return
+    /// [`SessionError::NodeDown`]. Calling `probe` first (with a short
+    /// retry loop) is a deterministic readiness check before issuing real
+    /// work. Mirrors the `probe()` convention used by the
+    /// `erly-*-blocking` client crates.
     pub fn probe(
         &mut self,
         timeout: Duration,
@@ -855,7 +905,7 @@ impl<'a, A: Adapter> Session<'a, A> {
 /// pending entry (which is what turns the next `rpc.poll` into
 /// [`Status::Unknown`]). A poll typically yields at most one `Closed`
 /// per batch (the dist connection emits it exactly once); if multiple
-/// were ever observed, the last one wins -- which is fine because the
+/// were ever observed, the last one wins, which is fine because the
 /// upstream invariant is that subsequent batches carry no further
 /// events on a closed connection.
 fn observe_close_reason(events: &[DistEvent]) -> Option<erly_erldist::NodeDownReason> {

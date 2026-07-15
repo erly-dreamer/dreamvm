@@ -1,4 +1,4 @@
-//! `code` submodule -- code-server introspection verbs.
+//! `code` submodule: code-server introspection verbs.
 //!
 //! Wraps:
 //! - `code:all_loaded/0` (loaded modules and their source locations)

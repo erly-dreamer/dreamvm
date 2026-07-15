@@ -1,4 +1,4 @@
-//! `ets` submodule -- ETS table introspection verbs.
+//! `ets` submodule: ETS table introspection verbs.
 //!
 //! Wraps:
 //! - `ets:all/0` (list all ETS tables)
@@ -68,7 +68,7 @@ impl EtsTableId {
 /// Construct with [`EtsInfoKeys::default_set`], [`EtsInfoKeys::all`],
 /// or wrap an existing `Vec<EtsInfoKey>` directly. Order matters: OTP
 /// returns the result list in the same order as the keys passed in.
-/// Duplicates are not deduplicated by this wrapper -- the inner `Vec`
+/// Duplicates are not deduplicated by this wrapper; the inner `Vec`
 /// is the source of truth.
 #[derive(Debug, Clone)]
 pub struct EtsInfoKeys(pub Vec<EtsInfoKey>);
@@ -245,9 +245,9 @@ pub struct EtsInfo {
 /// defers reclamation of objects deleted during traversal until every
 /// fixation is released; a table left fixed is a known memory-growth symptom
 /// (OTP's `ets` docs flag tables "fixed for too long"). The
-/// `safe_fixed_monotonic_time` form is the time-warp-safe one OTP recommends;
-/// the legacy `safe_fixed` (wall-clock `erlang:timestamp/0`) form is
-/// deliberately not modelled (see the crate scope doc, Out of scope).
+/// `safe_fixed_monotonic_time` form is the time-warp-safe one OTP recommends.
+/// The legacy `safe_fixed` (wall-clock `erlang:timestamp/0`) form is not
+/// modelled by this crate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EtsFixation {
     /// The table is not fixed by any process.
@@ -479,9 +479,9 @@ fn apply_ets_info_key(
 
 /// Build a request for `ets:info(Table, fixed)`.
 ///
-/// Reply is `true | false` -- whether the table is currently fixed by any
+/// Reply is `true | false` (whether the table is currently fixed by any
 /// process, including the temporary fixations that `select`/`match`
-/// traversals take -- or `undefined` if the table does not exist. The parser
+/// traversals take), or `undefined` if the table does not exist. The parser
 /// maps `undefined` to `Ok(None)` so a missing table is distinguishable from
 /// an unfixed one.
 ///
@@ -520,7 +520,7 @@ pub fn fixation(
     Ok((id, msg, ReplyParser::new(parse_fixation)))
 }
 
-/// Issue `ets:info(Table, Item)` -- the keyed two-arg form.
+/// Issue `ets:info(Table, Item)`: the keyed two-arg form.
 fn info_2_call(rpc: &mut Rpc, table: &EtsTableId, item: &str) -> (PendingId, DistMessage) {
     let ets = Atom::known("ets");
     let info_f = Atom::known("info");
@@ -583,8 +583,8 @@ fn parse_fixation(t: Term) -> Result<Option<EtsFixation>, ReplyParseError> {
 /// performs a `code:which/1` probe before issuing the call and surfaces
 /// [`ClusterError::CompanionRequired`] when the module is absent.
 ///
-/// Reference: `erly_companion:ets_first_keys/2` in
-/// `crates/erly-companion-beams/companion/erly_companion.erl`.
+/// Reference: the `erly_companion:ets_first_keys/2` function provided by
+/// the `erly-companion-beams` companion module.
 pub fn first_keys(
     rpc: &mut Rpc,
     table: EtsTableId,

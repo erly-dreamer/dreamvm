@@ -1,4 +1,4 @@
-//! `system` submodule -- node-wide system introspection verbs.
+//! `system` submodule: node-wide system introspection verbs.
 //!
 //! Wraps:
 //! - `erlang:system_info/1` (single-key-per-call shape)
@@ -9,12 +9,11 @@
 //! - `erlang:nodes/1` (filtered form)
 //!
 //! `system_info`, `system_flag`, `memory`, `statistics`, and
-//! `nodes(Filter)` delegate to `erly-system-info` per ADR 0017.
-//! `nodes/0` and `nodes(connected)` stay cluster-local (the wider
-//! `nodes_with_info` form is in erly-system-info but the bare
-//! `nodes()` shape is fine to keep here).
+//! `nodes(Filter)` delegate to `erly-system-info` so the wire shape
+//! lives in one place. `nodes/0` and `nodes(connected)` stay
+//! cluster-local.
 //!
-//! Reference: `~/github/erlang/otp/erts/preloaded/src/erlang.erl`.
+//! Reference: `erts/preloaded/src/erlang.erl`.
 
 use erly_etf::Term;
 use erly_rpc::{PendingId, Rpc};
@@ -37,21 +36,17 @@ use erly_erldist::DistMessage;
 // Types re-exported from erly-system-info (per ADR 0017)
 // ---------------------------------------------------------------------------
 
-/// The closed `SystemInfoKey` enum (erly-system-info's OTP-28-complete
-/// set replaces cluster's pre-consolidation 11-variant subset).
+/// The closed `SystemInfoKey` enum, the OTP system-info key set owned by
+/// `erly-system-info`.
 pub use erly_system_info::SystemInfoKey;
 
 /// Typed value union per `SystemInfoKey`.
 ///
-/// Wider than cluster's pre-consolidation `String | Integer(u64)`:
-/// adds variants for typed enumerations (`EmuFlavor`, `BuildKind`,
-/// `TimeOffset`, `TimeWarpMode`), booleans, signed integers, the
+/// Carries variants for typed enumerations (`EmuFlavor`, `BuildKind`,
+/// `TimeOffset`, `TimeWarpMode`), booleans, signed integers
+/// (`Integer(i64)`, for `Creation` and `StartTime` keys that carry
+/// signed values), unsigned integers (`UnsignedInteger(u64)`), the
 /// `LogicalProcessors(Option<u32>)` shape, and heap-size lists.
-///
-/// Migration note: pre-consolidation `SystemInfoValue::Integer(u64)`
-/// is now `SystemInfoValue::UnsignedInteger(u64)`; the signed
-/// `Integer(i64)` variant is for `Creation` and `StartTime` keys
-/// that genuinely carry signed values.
 pub use erly_system_info::SystemInfoValue;
 
 /// Assembled `SystemInfo` struct keyed by `SystemInfoKey`.
@@ -116,7 +111,7 @@ pub fn statistics(
 /// needed. Out-of-range values for flags capped at `i32::MAX`
 /// surface as [`ClusterError::SystemFlagValueOverflow`].
 ///
-/// Reference: `~/github/erlang/otp/erts/preloaded/src/erlang.erl::system_flag/2`.
+/// Reference: `erts/preloaded/src/erlang.erl` `system_flag/2`.
 pub fn system_flag(
     rpc: &mut Rpc,
     flag: SystemFlag,
@@ -137,7 +132,7 @@ pub fn system_flag(
 /// Returns the subset of connected nodes matching `filter`. Delegates to
 /// `erly-system-info` for both the encoding and the reply decoding.
 ///
-/// Reference: `~/github/erlang/otp/erts/preloaded/src/erlang.erl::nodes/1`.
+/// Reference: `erts/preloaded/src/erlang.erl` `nodes/1`.
 pub fn nodes_filtered(
     rpc: &mut Rpc,
     filter: NodeFilter,
@@ -182,18 +177,13 @@ pub fn schedulers_online(
 
 /// Build a request for `erlang:node/0`.
 ///
-/// Returns the peer's own node name atom. Zero side effects on the peer;
-/// the canonical readiness probe matching the convention adopted across
-/// the `-blocking` family (`TraceClient::probe`, `EprofClient::probe`,
-/// `FprofClient::probe`). Cluster's `Session::probe` is the consumer-facing
-/// wrapper around this codec.
-///
-/// Useful for absorbing the fresh-connection NodeDown race: under load,
-/// BEAM's `net_kernel` accepts handshakes a beat before the dist control
-/// plane is fully stable, and the first RPC can see `Status::Unknown`.
-/// A probe call (typically wrapped in `try_with_retry` with a `NodeDown`
-/// classifier) provides a deterministic readiness sentinel before real
-/// work proceeds.
+/// Returns the peer's own node name atom with zero side effects on the
+/// peer, which makes it a useful readiness probe: under load, BEAM's
+/// `net_kernel` accepts handshakes a beat before the dist control plane
+/// is fully stable, so the first RPC on a new connection can return
+/// [`crate::Status::Unknown`]. Calling this first (with a retry loop) is a
+/// deterministic readiness check before issuing real work.
+/// [`crate::Session::probe`] is the ergonomics-layer wrapper.
 pub fn node(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Atom>), ClusterError> {
     let erlang = Atom::known("erlang");
     let node = Atom::known("node");
@@ -225,18 +215,17 @@ pub fn nodes(
     Ok((id, msg, parser))
 }
 
-/// Build a request for `erlang:nodes(connected)` -- every connected peer,
+/// Build a request for `erlang:nodes(connected)`: every connected peer,
 /// including hidden nodes.
 ///
 /// `erlang:nodes/0` (no arg) returns visible (published) nodes only; a
 /// hidden peer connected via initiator-side dist without `DFLAG_PUBLISHED`
 /// is invisible to that call. Partition diagnostics and any consumer that
 /// asks "who is this peer connected to?" wants the full connection set;
-/// `nodes(connected)` is the OTP-faithful spelling.
+/// `nodes(connected)` is the OTP spelling for that.
 ///
-/// See `~/github/erlang/otp/erts/preloaded/src/erlang.erl::nodes/1`
-/// and `lib/kernel/src/net_kernel.erl::request/1` for the
-/// `{nodes_info, [connected]}` net_kernel path.
+/// Reference: `erts/preloaded/src/erlang.erl` `nodes/1` and
+/// `lib/kernel/src/net_kernel.erl` (`{nodes_info, [connected]}` path).
 pub fn nodes_connected(
     rpc: &mut Rpc,
 ) -> Result<(PendingId, DistMessage, ReplyParser<Vec<NodeName>>), ClusterError> {
