@@ -18,33 +18,33 @@ Everything shared with the blocking sibling lives in `erly-genserver-core`
 mappers, `apply_outcome`). This crate contributes only the async-specific
 pieces:
 
-- **`AsyncGenServer` trait** -- async methods (`init`, `handle_call`,
+- **`AsyncGenServer` trait**: async methods (`init`, `handle_call`,
   `handle_cast`, `handle_info`, `handle_sys`, `terminate`) returning
   `impl Future + Send`. `handle_sys` has the same default-ignore
   implementation as `GenServer::handle_sys` in core. All reply enums
   come from core.
-- **`spawn_genserver`** -- async entry point: acquires a substrate guard,
+- **`spawn_genserver`**: async entry point; acquires a substrate guard,
   allocates a local pid via `NodeSubstrate::spawn_local_named`, calls
   `G::init`, and spawns the drive loop as a tokio task.
-- **Internal async `dispatch_async`** -- mirrors core's sync
+- **Internal async `dispatch_async`**: mirrors core's sync
   `dispatch_event` exactly, with `.await` on each callback. Consumes
   core's `classify` + mappers; routing logic is not duplicated.
-- **`run_drive_loop`** (private) -- the async convenience driver, owned
+- **`run_drive_loop`** (private): the async convenience driver, owned
   internally by `spawn_genserver`. Carries the receive-timeout leg: each
   mailbox event is threaded through core's `TimeoutTimer::intercept` before
   dispatch and the applied outcome's `ContinueTimeout` arms the next timer
   (`AsyncGenServer::init_timeout` supplies the init timeout). `erly-node-tokio`'s
-  `Node` hosts no timer engine, so a timeout return panics loud at the arm --
+  `Node` hosts no timer engine, so a timeout return panics loud at the arm;
   the leg is usable only on a timer-hosting substrate, matching the blocking
   sibling.
-- **`handle_node_event`** -- free-function driver helper; see below.
+- **`handle_node_event`**: free-function driver helper; see below.
 
 All other public items are re-exported from `erly-genserver-core`.
 
 ### Free-function driver helper
 
 - `handle_node_event<G: AsyncGenServer>(&Node, state, NodeEvent) ->
-  impl Future<Output = ApplyResult<G::State>>` -- maps
+  impl Future<Output = ApplyResult<G::State>>`: maps
   `NodeEvent::PeerConnected` to `SubstrateEvent::NodeUp` and
   `NodeEvent::PeerDisconnected` to `SubstrateEvent::NodeDown` (with the
   typed `NodeDownCause` lowered to its OTP `nodedown_reason` atom term),
@@ -59,12 +59,15 @@ All other public items are re-exported from `erly-genserver-core`.
 ### In scope
 
 - `AsyncGenServer` trait with `fn init`, `fn handle_call`, `fn handle_cast`,
-  `fn handle_info`, `fn handle_sys` (default: ignore), `fn terminate` --
+  `fn handle_info`, `fn handle_sys` (default: ignore), `fn terminate`,
   all returning `impl Future + Send`.
-- Reply types re-exported from core: `CallReply<S>` (`Reply`, `Defer`,
-  `Stop`, `StopNoReply`), `CastReply<S>` (`Continue`, `Stop`), `InfoReply<S>`
-  (`Continue`, `Stop`), `SysReply<S>` (`Reply`, `Ignore`).
-- `spawn_genserver::<G>(node, name, init_args)` -- async entry point.
+- Reply types re-exported from core: `CallReply<S>` (`Reply`,
+  `ReplyTimeout`, `ReplyHibernate`, `Defer`, `DeferTimeout`,
+  `DeferHibernate`, `Stop`, `StopNoReply`), `CastReply<S>` (`Continue`,
+  `ContinueTimeout`, `Hibernate`, `Stop`), `InfoReply<S>` (`Continue`,
+  `ContinueTimeout`, `Hibernate`, `Stop`), `SysReply<S>` (`Reply`,
+  `Ignore`).
+- `spawn_genserver::<G>(node, name, init_args)`: async entry point.
   Returns `Pid` on success, `GenServerError<NodeError>` on failure.
 - Drive loop event routing via core's `classify` over `SubstrateEvent`:
   - `SubstrateEvent::GenCall` routes to `handle_call`.
@@ -90,7 +93,7 @@ All other public items are re-exported from `erly-genserver-core`.
 - `GenServerError<NodeError>` re-exported from core: `Substrate(NodeError)`
   on pid allocation / name registration failure; `InitFailed { reason }`
   on init failure.
-- `handle_node_event` -- free-function peer-lifecycle driver; see "What
+- `handle_node_event`: free-function peer-lifecycle driver; see "What
   this crate is" above.
 
 ### Out of scope
@@ -101,16 +104,34 @@ Inherits `erly-genserver-core`'s out-of-domain entries: concrete drive
 loops over foreign runtimes, `AsyncGenServer` has no sync analogue here,
 and `supervisor` behaviour belongs to `erly-supervisor-host-*`.
 
-#### Deferred (with engineering reason)
+### Known gaps (in-domain, not yet implemented)
 
-- **No automatic name unregistration on stop** (deferred, same trade-off
-  as the blocking sibling): the drive loop does not call `unregister` when
-  the server stops via a `Stop` reply. Callers that need auto-unregister
-  should call it from `terminate`.
-- **No `trap_exit` opt-in from `spawn_genserver`** (deferred; low caller
-  demand): the default mailbox uses `trap_exit = false`. Callers that
-  want to trap exits must subscribe a custom mailbox and wire the drive loop
-  manually.
+- **`trap_exit` not wired from the async trait.** The sync `GenServer`
+  trait in core has a `trap_exit()` class method that `spawn_genserver`
+  reads at spawn time; `AsyncGenServer` has no equivalent, and this
+  crate's `spawn_genserver` hardcodes `trap_exit: false`. A tool builder
+  whose Erlang/Elixir gen_server sets `process_flag(trap_exit, true)`
+  (required for graceful shutdown) would expect the typed override. No
+  engineering blocker; adding a `trap_exit()` method to the async trait
+  and reading it in `spawn_genserver` mirrors the sync path. In tension
+  with `Status: ready`.
+- **Continue path absent from the async trait.** The sync `GenServer`
+  trait in core has `handle_continue`, `init_continue`, and
+  `ContinueReply`; `AsyncGenServer` has none of these. The continue
+  machinery (`dispatch_continue`, `ContinueApply`) is also not
+  re-exported. This crate inherits the gap from core (see
+  `docs/crates/erly-genserver-core.md` Known gaps) and adds its own:
+  the async trait does not expose the continue surface at all. In
+  tension with `Status: ready`.
+
+### Deferred (with engineering reason)
+
+- **Automatic name unregistration on stop.** Same trade-off as the
+  blocking sibling: the drive loop does not call `unregister` when the
+  server stops via a `Stop` reply. Callers that need auto-unregister
+  can call `node.unregister_name(name)` from `terminate`. Threading the
+  name into the drive loop is straightforward; the narrow open question
+  is what to do when `terminate` itself panics before unregister runs.
 
 ## ADR-0008 oracle posture
 
@@ -126,7 +147,7 @@ the bridge integration tests (`tests/callback_dispatch.rs`,
 
 ## Dependencies
 
-- `erly-genserver-core` (layer 8, same-layer DAG per ADR 0009) -- reply
+- `erly-genserver-core` (layer 8, same-layer DAG per ADR 0009): reply
   enums (`CallReply`, `CastReply`, `InfoReply`, `SysReply`),
   `Dispatch` / `Outcome` / `ApplyResult`, `GenServerError<E>`, `classify`,
   the outcome mappers (`outcome_from_call_reply`,
@@ -135,13 +156,13 @@ the bridge integration tests (`tests/callback_dispatch.rs`,
   composes these into its own async dispatch (`dispatch_async`) rather
   than reusing the sync `dispatch_event` from core, since the callbacks
   are `async fn`.
-- `erly-node-substrate` (layer 6) -- `SubstrateEvent`, `SystemMessage`,
+- `erly-node-substrate` (layer 6): `SubstrateEvent`, `SystemMessage`,
   `GenCallEnvelope` (used directly in the async trait).
-- `erly-node-tokio` (layer 7) -- `Node`, `AsyncMailbox`, `MailboxEvent`,
+- `erly-node-tokio` (layer 7): `Node`, `AsyncMailbox`, `MailboxEvent`,
   `NodeSubstrateGuard` (via `node.substrate().await`).
-- `erly-symbols` -- `Atom`, `Pid`.
-- `erly-etf` -- `Term`.
-- `tokio` (features: `sync`, `rt`, `macros`) -- `tokio::spawn`.
+- `erly-symbols`: `Atom`, `Pid`.
+- `erly-etf`: `Term`.
+- `tokio` (features: `sync`, `rt`, `macros`): `tokio::spawn`.
 
 ## Runtime stance
 
