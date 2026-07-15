@@ -246,26 +246,13 @@ fn dream_dialyzer_live_analysis_matches_otp() {
         eprintln!("skip: dream_dialyzer_live_analysis_matches_otp requires mise OTP 29.0.1");
         return;
     };
-    let dir = std::env::temp_dir().join(format!(
-        "dream-dialyzer-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).expect("mkdir dialyzer temp");
+    let scratch = tempfile::tempdir().expect("create dialyzer tempdir");
+    let dir = scratch.path();
 
-    let driver = compile_probes(&otp_root, &dir);
+    let driver = compile_probes(&otp_root, dir);
 
     // Sanity gate: OTP 29.0.1 must build the PLT and find every discrepancy.
-    let otp_lines = run_driver(
-        &otp_bin(&otp_root, "escript"),
-        &[],
-        &driver,
-        &dir,
-        &otp_root,
-    );
+    let otp_lines = run_driver(&otp_bin(&otp_root, "escript"), &[], &driver, dir, &otp_root);
     assert!(
         otp_lines.contains(&"plt_files|2".to_string()),
         "sanity: OTP 29.0.1 plt_build did not write a 2-module PLT -- output:\n{}",
@@ -280,8 +267,7 @@ fn dream_dialyzer_live_analysis_matches_otp() {
 
     // The contract: DREAM matches OTP line-for-line across the whole battery --
     // the PLT file count and the full warning set (tag + MFA file + location).
-    let dream_lines = run_driver(&dream_bin(), &["escript"], &driver, &dir, &otp_root);
-    let _ = std::fs::remove_dir_all(&dir);
+    let dream_lines = run_driver(&dream_bin(), &["escript"], &driver, dir, &otp_root);
     assert_eq!(
         dream_lines,
         otp_lines,

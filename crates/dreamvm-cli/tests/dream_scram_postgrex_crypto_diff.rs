@@ -20,7 +20,7 @@
 //! self-referential), then DREAM is checked against the oracle.
 
 mod support;
-use support::{otp_root, result_lines, run_dream_escript, run_otp_escript};
+use support::{otp_root, result_lines, run_dream_escript, run_otp_escript, tempdir};
 
 const BATTERY: &str = r##"#!/usr/bin/env escript
 %%! -noshell
@@ -76,15 +76,7 @@ fn dream_scram_crypto_matches_otp_and_rfc7677() {
     let Some(otp_root) = otp_root() else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!(
-        "dream-scram-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).expect("mkdir scram temp");
+    let dir = tempdir("scram");
     let script = dir.join("scram_battery.escript");
     std::fs::write(&script, BATTERY).expect("write scram battery");
 
@@ -104,7 +96,6 @@ fn dream_scram_crypto_matches_otp_and_rfc7677() {
     );
 
     let dream = result_lines(&run_dream_escript(&otp_root, &script, &[]));
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         dream, otp,
         "DREAM SCRAM-SHA-256 computation diverged from OTP 29.0.1 -- a divergence \

@@ -111,20 +111,13 @@ fn dream_run_result_pretty_print_matches_otp() {
     };
 
     // Compile the fixture with the pinned erlc into a temp dir.
-    let dir = std::env::temp_dir().join(format!(
-        "dream-run-pretty-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let scratch = tempfile::tempdir().expect("create temp dir");
+    let dir = scratch.path();
     let src = dir.join("run_pretty_probe.erl");
     std::fs::write(&src, FIXTURE_SRC).expect("write fixture source");
 
     let erlc = Command::new(otp_bin(&otp_root, "erlc"))
-        .current_dir(&dir)
+        .current_dir(dir)
         .arg("run_pretty_probe.erl")
         .output()
         .expect("spawn erlc");
@@ -140,7 +133,7 @@ fn dream_run_result_pretty_print_matches_otp() {
         // OTP oracle: render the term exactly as `io:format("~p~n", [T])`.
         let eval = format!("io:format(\"~p~n\",[run_pretty_probe:{case}()])");
         let otp = Command::new(otp_bin(&otp_root, "erl"))
-            .current_dir(&dir)
+            .current_dir(dir)
             .args(["-noshell", "-pa", ".", "-eval", &eval, "-s", "init", "stop"])
             .output()
             .expect("spawn erl oracle");
@@ -148,7 +141,7 @@ fn dream_run_result_pretty_print_matches_otp() {
 
         // DREAM: `dreamvm run <beam> run_pretty_probe:<case>/0`.
         let dream = Command::new(dream_bin())
-            .current_dir(&dir)
+            .current_dir(dir)
             .args([
                 "run",
                 beam.to_str().unwrap(),
@@ -165,6 +158,4 @@ fn dream_run_result_pretty_print_matches_otp() {
              DREAM:\n{dream_out}\n--- OTP:\n{otp_out}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -15,7 +15,7 @@
 //! `tag|value` projection must match line-for-line.
 
 mod support;
-use support::{otp_root, result_lines, run_dream_escript, run_otp_escript};
+use support::{otp_root, result_lines, run_dream_escript, run_otp_escript, tempdir};
 
 const BATTERY: &str = r##"#!/usr/bin/env escript
 %%! -noshell
@@ -61,15 +61,7 @@ fn dream_compression_matches_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!(
-        "dream-compress-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).expect("mkdir compression temp");
+    let dir = tempdir("compression");
     let script = dir.join("compression_battery.escript");
     std::fs::write(&script, BATTERY).expect("write compression battery");
 
@@ -86,7 +78,6 @@ fn dream_compression_matches_otp() {
     );
 
     let dream = result_lines(&run_dream_escript(&otp_root, &script, &[]));
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         dream, otp,
         "DREAM compression diverged from OTP 29.0.1 -- a compressed-SHA mismatch \

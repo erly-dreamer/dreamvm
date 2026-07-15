@@ -77,7 +77,7 @@
 
 mod support;
 
-use support::otp_root;
+use support::{otp_root, tempdir};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -524,15 +524,7 @@ fn dream_digraph_sofs_matches_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
-    let dir = std::env::temp_dir().join(format!(
-        "dream-digraph-sofs-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).expect("mkdir digraph/sofs temp");
+    let dir = tempdir("digraph-sofs");
 
     otp_compile_driver(&otp_root, &dir);
     let runner = write_runner(&dir);
@@ -550,7 +542,6 @@ fn dream_digraph_sofs_matches_otp() {
 
     // The contract: DREAM matches OTP line-for-line across the whole battery.
     let dream_lines = run_escript(&dream_bin(), &["escript"], &runner, &otp_root);
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM digraph/sofs result diverged from OTP 29.0.1 (a divergence routes \
