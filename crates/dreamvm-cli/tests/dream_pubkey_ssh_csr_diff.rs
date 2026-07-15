@@ -258,8 +258,7 @@ pubkey_sweep(FixDir) ->
   io:format("aes256_roundtrip=~p~n",  [EcKeyBack =:= EcKey]).
 "#;
 
-fn write_probe() -> PathBuf {
-    let dir = tempdir("probe");
+fn write_probe(dir: &Path) -> PathBuf {
     let path = dir.join("pubkey_ssh_csr_probe.escript");
     std::fs::write(&path, PROBE).expect("write probe escript");
     path
@@ -323,7 +322,11 @@ fn dream_pubkey_ssh_csr_matches_otp() {
         );
     }
 
-    let probe = write_probe();
+    // Keep the directory owner alive until both child processes have opened
+    // the probe. Returning only its path would remove the file at function
+    // return because `TempDir` cleans up on drop.
+    let probe_dir = tempdir("probe");
+    let probe = write_probe(&probe_dir);
 
     // OTP baseline.
     let otp_lines = run_probe(
