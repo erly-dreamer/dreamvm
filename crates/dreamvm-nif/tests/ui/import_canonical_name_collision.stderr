@@ -1,0 +1,5 @@
+error: more than one import resolves to the BEAM function `http_status/1`; rename one Rust declaration so each import has a distinct target
+  --> tests/ui/import_canonical_name_collision.rs:10:8
+   |
+10 |     fn HttpStatus(code: u16) -> bool;
+   |        ^^^^^^^^^^

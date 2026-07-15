@@ -86,10 +86,13 @@ enum Command {
 - `#[term(tuple)]` on a named variant makes its fields positional, such as
   `{move, X, Y}`.
 
-Names are converted to snake case. Initialisms split one letter at a time, so
-`TCPReady` becomes `t_c_p_ready`; use `rename` or `tag` when that is not the
-wire name you want. Two unit variants cannot share an atom tag, and two data
-variants cannot share a tagged-tuple tag.
+Names inferred from Rust identifiers use one canonical snake-case conversion.
+Acronyms stay together, digits stay with their surrounding word, and raw
+identifier syntax is not part of the wire name: `TCPReady` becomes
+`tcp_ready`, `HTTP2Error` becomes `http2_error`, and `r#type` becomes `type`.
+An explicit `rename` or `tag` is used exactly as written. Two unit variants
+cannot share an atom tag, and two data variants cannot share a tagged-tuple
+tag.
 
 An untagged enum is available for a decode-only union of newtype variants:
 

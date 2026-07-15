@@ -23,6 +23,25 @@ mod config {
     pub(super) fn database() -> String;
 }
 
+#[allow(non_snake_case)]
+#[dreamvm_nif::app_env("wire_names")]
+mod canonical_config {
+    #[env]
+    pub(super) fn TCPPort() -> u16;
+
+    #[env]
+    pub(super) fn version2ID() -> u32;
+
+    #[env]
+    pub(super) fn r#type() -> String;
+
+    #[env]
+    pub(super) fn already_snake() -> bool;
+
+    #[env("explicit_key2")]
+    pub(super) fn ExplicitName() -> i64;
+}
+
 // A test host standing in for the application controller: a static config map,
 // read-through on every `get_env`.
 struct MapHost(HashMap<(String, String), Term>);
@@ -56,6 +75,38 @@ fn accessor_reads_through_and_decodes_typed() {
     ]);
     assert_eq!(config::pool_size(&h).unwrap(), 16u32);
     assert_eq!(config::database(&h).unwrap(), "postgres://db");
+}
+
+#[test]
+fn inferred_app_env_keys_use_canonical_wire_names() {
+    let h = host(vec![
+        (("wire_names", "tcp_port"), enc(&4369_u16)),
+        (("wire_names", "version2_id"), enc(&2_u32)),
+        (("wire_names", "type"), enc(&"worker".to_owned())),
+        (("wire_names", "already_snake"), enc(&true)),
+        (("wire_names", "explicit_key2"), enc(&-1_i64)),
+    ]);
+    assert_eq!(canonical_config::TCPPort(&h).unwrap(), 4369);
+    assert_eq!(canonical_config::version2ID(&h).unwrap(), 2);
+    assert_eq!(canonical_config::r#type(&h).unwrap(), "worker");
+    assert!(canonical_config::already_snake(&h).unwrap());
+    assert_eq!(canonical_config::ExplicitName(&h).unwrap(), -1);
+
+    let mut keys: Vec<_> = registered_app_env()
+        .filter(|registration| registration.app == "wire_names")
+        .map(|registration| registration.key)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "already_snake",
+            "explicit_key2",
+            "tcp_port",
+            "type",
+            "version2_id",
+        ]
+    );
 }
 
 #[test]

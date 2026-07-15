@@ -32,6 +32,25 @@ mod arith {
     pub(super) fn double(x: i64) -> i64;
 }
 
+#[allow(non_snake_case)]
+#[beam_module("wire_names")]
+mod canonical_imports {
+    #[import]
+    pub(super) fn TCPReady() -> bool;
+
+    #[import]
+    pub(super) fn HTTP2Status(code: u16) -> bool;
+
+    #[import]
+    pub(super) fn version2ID() -> bool;
+
+    #[import]
+    pub(super) fn r#type() -> bool;
+
+    #[import]
+    pub(super) fn already_snake() -> bool;
+}
+
 /// Stands in for a real call context: decodes the pre-encoded arg terms, runs
 /// the "MFA", and hands back the encoded outcome term.
 struct MockHost;
@@ -104,6 +123,20 @@ impl InlineImportHost for InlineHost {
     }
 }
 
+struct WireNameHost;
+
+impl BlockingImportHost for WireNameHost {
+    fn invoke_import(
+        &self,
+        reg: &BeamImportRegistration,
+        _args: &[Term],
+        _timeout: std::time::Duration,
+    ) -> Result<Term, ImportError> {
+        assert_eq!(reg.module, "wire_names");
+        Ok(encode_to_term(&true))
+    }
+}
+
 /// A host that always reports the target as gone -- a stale reload dropped it.
 struct UndefHost;
 
@@ -131,6 +164,32 @@ fn blocking_import_round_trips_through_the_host() {
         5
     );
     assert_eq!(arith::double(&InlineHost, 21).unwrap(), 42);
+}
+
+#[test]
+fn imports_use_canonical_function_names_without_changing_rust_wrapper_names() {
+    let timeout = std::time::Duration::from_secs(1);
+    assert!(canonical_imports::TCPReady_blocking(&WireNameHost, timeout).unwrap());
+    assert!(canonical_imports::HTTP2Status_blocking(&WireNameHost, 200, timeout).unwrap());
+    assert!(canonical_imports::version2ID_blocking(&WireNameHost, timeout).unwrap());
+    assert!(canonical_imports::type_blocking(&WireNameHost, timeout).unwrap());
+    assert!(canonical_imports::already_snake_blocking(&WireNameHost, timeout).unwrap());
+
+    let mut functions: Vec<_> = registered_imports()
+        .filter(|registration| registration.module == "wire_names")
+        .map(|registration| (registration.function, registration.arity))
+        .collect();
+    functions.sort_unstable();
+    assert_eq!(
+        functions,
+        vec![
+            ("already_snake", 0),
+            ("http2_status", 1),
+            ("tcp_ready", 0),
+            ("type", 0),
+            ("version2_id", 0),
+        ]
+    );
 }
 
 #[test]

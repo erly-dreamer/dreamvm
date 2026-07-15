@@ -1,0 +1,5 @@
+error: more than one atom variant uses the BEAM tag `http_ready`; give each variant a unique `#[term(rename = "...")]`
+ --> tests/ui/duplicate_variant_tag_canonical.rs:7:5
+  |
+7 |     HttpReady,
+  |     ^^^^^^^^^

@@ -53,8 +53,9 @@ function, and decodes its return term as `Quote`. Although the declaration says
 Use an Elixir module's full atom name, such as `"Elixir.MyApp.Pricing"`. Erlang
 and Gleam modules use their lowercase module atom, such as `"lists"` or
 `"my_app_worker"`. Invalid module names are compile errors. The Rust function
-name becomes the BEAM function name, and the number of arguments determines
-the arity.
+name is converted to canonical snake case for the BEAM function name, and the
+number of arguments determines the arity. For example, `HTTPStatus` targets
+`http_status`, while a raw Rust identifier such as `r#type` targets `type`.
 
 Every item inside the module needs `#[import]` or `#[import(inline)]`. The
 body-less declarations cannot be async, take `self`, or be generic. Plain

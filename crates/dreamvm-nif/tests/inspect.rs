@@ -18,6 +18,17 @@ struct SessionState {
     token: String,
 }
 
+#[allow(non_snake_case)]
+#[derive(Inspect)]
+struct HTTP2State {
+    r#type: u8,
+    TCPCount: u32,
+    version2ID: u64,
+    already_snake: bool,
+    #[term(rename = "Exact.InspectKey")]
+    explicit_name: String,
+}
+
 fn atom(s: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
 }
@@ -61,4 +72,25 @@ fn inspect_renders_fields_and_redacts_marked_ones() {
 fn redacted_and_opaque_sentinels_are_the_documented_atoms() {
     assert_eq!(dreamvm_nif::__private::redacted(), atom("$redacted"));
     assert_eq!(dreamvm_nif::__private::opaque(), atom("$opaque"));
+}
+
+#[test]
+fn inspect_uses_the_same_canonical_wire_names_as_the_codec() {
+    let rendered = HTTP2State {
+        r#type: 1,
+        TCPCount: 2,
+        version2ID: 3,
+        already_snake: true,
+        explicit_name: "kept".to_owned(),
+    }
+    .inspect();
+
+    assert_eq!(map_get(&rendered, "type"), Term::int(1));
+    assert_eq!(map_get(&rendered, "tcp_count"), Term::int(2));
+    assert_eq!(map_get(&rendered, "version2_id"), Term::int(3));
+    assert_eq!(map_get(&rendered, "already_snake"), atom("true"));
+    assert_eq!(
+        map_get(&rendered, "Exact.InspectKey"),
+        Term::binary(b"kept".to_vec())
+    );
 }

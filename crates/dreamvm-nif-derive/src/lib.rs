@@ -10,14 +10,20 @@
 //! variants are tried in declaration order, so their wire shapes should be
 //! distinct.
 //!
+//! Inferred BEAM names use canonical snake case: acronym runs stay together
+//! and raw Rust identifier syntax is removed. Explicit names are emitted
+//! exactly as written.
+//!
 //! Generated decoders compare fixed atom names without interning input. They
 //! also reject duplicate map keys and duplicate tags when the Rust type is
 //! compiled.
 
+use heck::ToSnakeCase;
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
+use syn::ext::IdentExt;
 use syn::{
     Data, DeriveInput, Fields, ForeignItemFn, GenericParam, Ident, Lifetime, LifetimeParam, LitStr,
     ReturnType, Token, Type, Visibility, parse_macro_input, spanned::Spanned,
@@ -175,7 +181,7 @@ fn validate_unique_map_fields(
     for field in fields {
         let ident = field.ident.as_ref().expect("named field has an identifier");
         let attrs = parse_term_attrs(&field.attrs)?;
-        let name = attrs.rename.unwrap_or_else(|| ident.to_string());
+        let name = attrs.rename.unwrap_or_else(|| inferred_wire_name(ident));
         if !names.insert(name.clone()) {
             return Err(syn::Error::new_spanned(
                 field,
@@ -197,7 +203,7 @@ fn validate_unique_variant_tags(
         let attrs = parse_term_attrs(&variant.attrs)?;
         let tag = attrs
             .rename
-            .unwrap_or_else(|| to_snake_case(&variant.ident.to_string()));
+            .unwrap_or_else(|| inferred_wire_name(&variant.ident));
         let names = if matches!(variant.fields, Fields::Unit) {
             &mut atoms
         } else {
@@ -297,22 +303,18 @@ fn validate_field_attribute_locations(fields: &Fields, tuple_shaped: bool) -> sy
     Ok(())
 }
 
-/// `Ping` -> `ping`, `DataFrame` -> `data_frame`. Acronyms split per-letter
-/// (`TCP` -> `t_c_p`); use `#[term(rename = "...")]` / `#[term(tag = "...")]`
-/// to override.
-fn to_snake_case(s: &str) -> String {
-    let mut out = String::new();
-    for (i, ch) in s.char_indices() {
-        if ch.is_uppercase() {
-            if i != 0 {
-                out.push('_');
-            }
-            out.extend(ch.to_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
+/// The Rust spelling without a raw-identifier prefix.
+fn rust_identifier(ident: &Ident) -> String {
+    ident.unraw().to_string()
+}
+
+/// The canonical BEAM name inferred from a Rust identifier.
+///
+/// Raw identifiers name the underlying word (`r#type` -> `type`), while
+/// acronym runs stay together (`TCPReady` -> `tcp_ready`). Explicit wire-name
+/// attributes bypass this conversion.
+fn inferred_wire_name(ident: &Ident) -> String {
+    rust_identifier(ident).to_snake_case()
 }
 
 /// The inner type of a surface `Option<..>`, else `None`. Map decode treats an
@@ -449,7 +451,7 @@ fn encode_struct_body(
         let tag = container
             .tag
             .clone()
-            .unwrap_or_else(|| to_snake_case(&ident.to_string()));
+            .unwrap_or_else(|| inferred_wire_name(ident));
         let mut elems = vec![quote! { dreamvm_nif::__private::atom(#tag) }];
         for (i, f) in fields.iter().enumerate() {
             let access = match &f.ident {
@@ -472,7 +474,7 @@ fn encode_struct_body(
         for f in fields {
             let id = f.ident.as_ref().unwrap();
             let attrs = parse_term_attrs(&f.attrs)?;
-            let key = attrs.rename.unwrap_or_else(|| id.to_string());
+            let key = attrs.rename.unwrap_or_else(|| inferred_wire_name(id));
             if option_inner(&f.ty).is_some() {
                 // None omits the key (the symmetric partner of absent -> None).
                 pushes.push(quote! {
@@ -530,7 +532,7 @@ fn encode_struct_owned_body(
         let tag = container
             .tag
             .clone()
-            .unwrap_or_else(|| to_snake_case(&ident.to_string()));
+            .unwrap_or_else(|| inferred_wire_name(ident));
         let elems = bindings
             .iter()
             .map(|binding| quote! { dreamvm_nif::__private::encode_owned(#binding) });
@@ -550,7 +552,7 @@ fn encode_struct_owned_body(
         for field in &named.named {
             let id = field.ident.as_ref().expect("named field");
             let attrs = parse_term_attrs(&field.attrs)?;
-            let key = attrs.rename.unwrap_or_else(|| id.to_string());
+            let key = attrs.rename.unwrap_or_else(|| inferred_wire_name(id));
             if option_inner(&field.ty).is_some() {
                 pushes.push(quote! {
                     if let ::core::option::Option::Some(__v) = #id {
@@ -587,10 +589,11 @@ fn encode_struct_owned_body(
 
 /// Derive `Inspect` for typed service state exposed through `sys:get_state/1`.
 ///
-/// Each named field renders as `field => value` through its `Encode`
-/// implementation. `#[inspect(redact)]` renders that field as `'$redacted'`.
-/// Only structs with named fields are supported.
-#[proc_macro_derive(Inspect, attributes(inspect))]
+/// Each named field renders under its canonical wire name through its `Encode`
+/// implementation. `#[term(rename = "...")]` supplies an explicit key, and
+/// `#[inspect(redact)]` renders the value as `'$redacted'`. Only structs with
+/// named fields are supported.
+#[proc_macro_derive(Inspect, attributes(inspect, term))]
 pub fn derive_inspect(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_inspect(input, ExpansionTarget::Component)
@@ -600,7 +603,7 @@ pub fn derive_inspect(input: TokenStream) -> TokenStream {
 
 #[doc(hidden)]
 #[allow(non_snake_case)]
-#[proc_macro_derive(NativeInspect, attributes(inspect))]
+#[proc_macro_derive(NativeInspect, attributes(inspect, term))]
 pub fn derive_native_inspect(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     expand_inspect(input, ExpansionTarget::NativeFacade)
@@ -634,6 +637,7 @@ fn expand_inspect(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
             ));
         }
     };
+    validate_unique_map_fields(named)?;
 
     // Non-redacted fields render via `Encode`, so bound the type params with it.
     let mut generics = input.generics.clone();
@@ -643,7 +647,8 @@ fn expand_inspect(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
     let mut pushes = Vec::new();
     for f in named {
         let id = f.ident.as_ref().expect("named field has an ident");
-        let key = id.to_string();
+        let attrs = parse_term_attrs(&f.attrs)?;
+        let key = attrs.rename.unwrap_or_else(|| inferred_wire_name(id));
         if field_inspect_redacts(&f.attrs)? {
             pushes.push(quote! {
                 __pairs.push((
@@ -713,7 +718,7 @@ fn encode_enum_body(e: &syn::DataEnum, owned: bool) -> syn::Result<TokenStream2>
         let tag = vattrs
             .rename
             .clone()
-            .unwrap_or_else(|| to_snake_case(&vid.to_string()));
+            .unwrap_or_else(|| inferred_wire_name(vid));
 
         let arm = match &v.fields {
             Fields::Unit => quote! {
@@ -749,7 +754,7 @@ fn encode_enum_body(e: &syn::DataEnum, owned: bool) -> syn::Result<TokenStream2>
                     for f in &named.named {
                         let id = f.ident.as_ref().unwrap();
                         let fattrs = parse_term_attrs(&f.attrs)?;
-                        let key = fattrs.rename.unwrap_or_else(|| id.to_string());
+                        let key = fattrs.rename.unwrap_or_else(|| inferred_wire_name(id));
                         if option_inner(&f.ty).is_some() {
                             pushes.push(quote! {
                                 if let ::core::option::Option::Some(__v) = #id {
@@ -981,7 +986,7 @@ fn decode_struct_body(
         let tag = container
             .tag
             .clone()
-            .unwrap_or_else(|| to_snake_case(&ident.to_string()));
+            .unwrap_or_else(|| inferred_wire_name(ident));
         let arity = fields.len() + 1;
         let elem_helper = mode.elem_helper();
         let mut inits = Vec::new();
@@ -1019,7 +1024,7 @@ fn decode_struct_body(
         for f in fields {
             let id = f.ident.as_ref().unwrap();
             let attrs = parse_term_attrs(&f.attrs)?;
-            let key = attrs.rename.unwrap_or_else(|| id.to_string());
+            let key = attrs.rename.unwrap_or_else(|| inferred_wire_name(id));
             let getter = if option_inner(&f.ty).is_some() {
                 let helper = mode.opt_helper();
                 quote! { dreamvm_nif::__private::#helper(__term, #key)? }
@@ -1057,7 +1062,7 @@ fn decode_enum_body(
         let tag = vattrs
             .rename
             .clone()
-            .unwrap_or_else(|| to_snake_case(&vid.to_string()));
+            .unwrap_or_else(|| inferred_wire_name(vid));
         variant_tags.push(tag.clone());
 
         match &v.fields {
@@ -1109,7 +1114,7 @@ fn decode_enum_body(
                     for f in &named.named {
                         let id = f.ident.as_ref().unwrap();
                         let fattrs = parse_term_attrs(&f.attrs)?;
-                        let key = fattrs.rename.unwrap_or_else(|| id.to_string());
+                        let key = fattrs.rename.unwrap_or_else(|| inferred_wire_name(id));
                         let getter = if option_inner(&f.ty).is_some() {
                             let opt_helper = mode.opt_helper();
                             quote! {
@@ -1181,7 +1186,7 @@ fn decode_untagged_body(
     let mut variant_names = Vec::new();
     for v in variants {
         let vid = &v.ident;
-        let variant_name = to_snake_case(&vid.to_string());
+        let variant_name = inferred_wire_name(vid);
         variant_names.push(variant_name);
         let Fields::Unnamed(unnamed) = &v.fields else {
             return Err(syn::Error::new_spanned(
@@ -1302,7 +1307,8 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
 /// so it is counted by `dreamvm:resource_info`.
 ///
 /// Generates the mechanical [`NifResource`] impl -- the reported name (default:
-/// snake_case of the type ident; override with `name = "..."`) and a private
+/// canonical snake case of the type ident; override with `name = "..."`) and a
+/// private
 /// per-type live-instance counter -- and submits a `ResourceTypeInfo` so the
 /// type shows up in `dreamvm:resource_info/0` even at zero live instances. It does
 /// **not** touch the type definition and does **not** generate owner-down
@@ -1352,7 +1358,7 @@ fn expand_resource(
         ));
     }
 
-    // Parse the optional `name = "..."`; default to snake_case(ident).
+    // Parse the optional `name = "..."`; otherwise use the canonical inferred name.
     let mut name: Option<String> = None;
     if !args.is_empty() {
         let parser = syn::meta::parser(|meta| {
@@ -1368,7 +1374,7 @@ fn expand_resource(
         });
         syn::parse::Parser::parse2(parser, args)?;
     }
-    let name = name.unwrap_or_else(|| to_snake_case(&ident.to_string()));
+    let name = name.unwrap_or_else(|| inferred_wire_name(ident));
     let resources_path = sdk_component_path(SdkComponent::Resources, target);
 
     Ok(quote! {
@@ -1611,8 +1617,21 @@ fn expand_beam_module(
     let declared_names: std::collections::HashSet<String> = module
         .fns
         .iter()
-        .map(|function| function.sig.ident.to_string())
+        .map(|function| rust_identifier(&function.sig.ident))
         .collect();
+    let mut declared_targets = std::collections::HashSet::new();
+    for function in &module.fns {
+        let wire_name = inferred_wire_name(&function.sig.ident);
+        let arity = function.sig.inputs.len();
+        if !declared_targets.insert((wire_name.clone(), arity)) {
+            return Err(syn::Error::new_spanned(
+                &function.sig.ident,
+                format!(
+                    "more than one import resolves to the BEAM function `{wire_name}/{arity}`; rename one Rust declaration so each import has a distinct target"
+                ),
+            ));
+        }
+    }
 
     let mut items = Vec::new();
     for f in &module.fns {
@@ -1637,8 +1656,9 @@ fn expand_beam_module(
         check_import_signature(f)?;
 
         let fn_name = &f.sig.ident;
-        let blocking_fn_name = format_ident!("{}_blocking", fn_name);
-        let fiber_fn_name = format_ident!("{}_fiber", fn_name);
+        let rust_fn_name = fn_name.unraw();
+        let blocking_fn_name = format_ident!("{}_blocking", rust_fn_name);
+        let fiber_fn_name = format_ident!("{}_fiber", rust_fn_name);
         if !inline {
             for generated_name in [&blocking_fn_name, &fiber_fn_name] {
                 if declared_names.contains(&generated_name.to_string()) {
@@ -1654,7 +1674,8 @@ fn expand_beam_module(
         }
         let fn_vis = &f.vis;
         let fn_docs = f.attrs.iter().filter(|attr| attr.path().is_ident("doc"));
-        let fn_str = fn_name.to_string();
+        let fn_str = inferred_wire_name(fn_name);
+        let rust_fn_str = rust_identifier(fn_name);
 
         let args: Vec<&syn::PatType> = f
             .sig
@@ -1685,7 +1706,7 @@ fn expand_beam_module(
             .collect();
 
         let ok_ty = import_return_type(&f.sig.output)?;
-        let reg_name = format_ident!("{}_IMPORT", fn_str.to_uppercase());
+        let reg_name = format_ident!("{}_{}_IMPORT", rust_fn_str.to_uppercase(), arity);
         let reg_init = quote! {
             dreamvm_nif::imports::BeamImportRegistration {
                 module: #module_str,
@@ -1812,7 +1833,7 @@ fn expand_beam_module(
 //
 //     #[app_env("skutter")]
 //     mod config {
-//         #[env]              fn pool_size() -> u32;    // key = function name
+//         #[env]              fn pool_size() -> u32;    // inferred wire name
 //         #[env("db_url")]    fn database() -> String;  // explicit key
 //     }
 //
@@ -1873,7 +1894,7 @@ fn is_valid_atom(s: &str) -> bool {
         && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
 }
 
-/// Parse `#[env]` (key = function name) or `#[env("key")]` (explicit key).
+/// Parse `#[env]` (canonical wire name) or `#[env("key")]` (explicit key).
 fn parse_env_attr(attr: &syn::Attribute, fn_name: &str) -> syn::Result<String> {
     match &attr.meta {
         syn::Meta::Path(_) => Ok(fn_name.to_string()),
@@ -1971,6 +1992,7 @@ fn expand_app_env(
     let mod_vis = &module.vis;
 
     let mut items = Vec::new();
+    let mut declared_keys = std::collections::HashSet::new();
     for f in &module.fns {
         let mut env_attrs = f
             .attrs
@@ -1992,8 +2014,16 @@ fn expand_app_env(
         let fn_name = &f.sig.ident;
         let fn_vis = &f.vis;
         let fn_docs = f.attrs.iter().filter(|attr| attr.path().is_ident("doc"));
-        let fn_str = fn_name.to_string();
-        let key = parse_env_attr(env_attr, &fn_str)?;
+        let fn_str = rust_identifier(fn_name);
+        let key = parse_env_attr(env_attr, &inferred_wire_name(fn_name))?;
+        if !declared_keys.insert(key.clone()) {
+            return Err(syn::Error::new_spanned(
+                fn_name,
+                format!(
+                    "more than one app-env accessor uses the BEAM key `{key}`; give each accessor a unique explicit `#[env(\"...\")]` key"
+                ),
+            ));
+        }
         check_env_signature(f)?;
         let ty = env_return_type(f)?;
         let type_name = quote!(#ty).to_string();
@@ -2050,4 +2080,32 @@ fn expand_app_env(
             #(#items)*
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inferred_wire_name;
+    use proc_macro2::Span;
+    use syn::Ident;
+
+    #[test]
+    fn inferred_names_handle_raw_identifiers_acronyms_and_digits() {
+        let cases = [
+            ("TCPReady", "tcp_ready"),
+            ("HTTP2Server", "http2_server"),
+            ("version2ID", "version2_id"),
+            ("already_snake", "already_snake"),
+        ];
+        for (rust, beam) in cases {
+            assert_eq!(
+                inferred_wire_name(&Ident::new(rust, Span::call_site())),
+                beam
+            );
+        }
+
+        assert_eq!(
+            inferred_wire_name(&Ident::new_raw("type", Span::call_site())),
+            "type"
+        );
+    }
 }

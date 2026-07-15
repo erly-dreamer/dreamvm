@@ -282,12 +282,116 @@ enum OptionalPayload {
     Configure { retries: u32, note: Option<String> },
 }
 
+#[allow(non_snake_case)]
+#[derive(Debug, PartialEq, Decode, Encode)]
+struct CanonicalFieldNames {
+    r#type: u8,
+    TCPStatus: u16,
+    version2ID: u32,
+    already_snake: bool,
+    #[term(rename = "Exact.WireName")]
+    explicit_name: i64,
+}
+
+#[derive(Debug, PartialEq, Decode, Encode)]
+#[term(tuple)]
+struct HTTP2Response(u16);
+
+#[allow(clippy::upper_case_acronyms)]
+#[derive(Debug, PartialEq, Decode, Encode)]
+enum CanonicalVariantNames {
+    TCPReady,
+    HTTP2Error(u16),
+    AlreadySnake,
+    #[term(rename = "Exact.Variant")]
+    Explicit,
+}
+
+#[dreamvm_nif::resource]
+struct HTTP2Session;
+
+#[allow(non_camel_case_types)]
+#[dreamvm_nif::resource]
+struct r#match;
+
+#[dreamvm_nif::resource(name = "Exact.Resource")]
+struct ExplicitResourceName;
+
 #[test]
 fn struct_map_default_round_trips() {
     let p = Point { x: 3, y: -4 };
     let t = Point { x: 3, y: -4 }.to_term();
     assert!(t.is_map(), "struct defaults to a map");
     assert_eq!(Point::decode(TermRef::new(&t)), Ok(p));
+}
+
+#[test]
+fn inferred_wire_names_are_canonical_and_explicit_names_are_unchanged() {
+    let value = CanonicalFieldNames {
+        r#type: 1,
+        TCPStatus: 200,
+        version2ID: 7,
+        already_snake: true,
+        explicit_name: -1,
+    };
+    let encoded = value.to_term();
+
+    for key in [
+        "type",
+        "tcp_status",
+        "version2_id",
+        "already_snake",
+        "Exact.WireName",
+    ] {
+        assert!(
+            dreamvm_nif::__private::map_get(&encoded, key).is_some(),
+            "missing inferred map key {key:?}"
+        );
+    }
+    assert!(dreamvm_nif::__private::map_get(&encoded, "r#type").is_none());
+    assert_eq!(
+        CanonicalFieldNames::decode(TermRef::new(&encoded)),
+        Ok(value)
+    );
+
+    let record = HTTP2Response(204).to_term();
+    let elements = record.as_tuple().expect("tagged tuple");
+    assert_eq!(
+        elements[0].as_atom().map(|atom| atom.atom().as_str()),
+        Some("http2_response")
+    );
+
+    let variants = [
+        (CanonicalVariantNames::TCPReady, "tcp_ready"),
+        (CanonicalVariantNames::AlreadySnake, "already_snake"),
+        (CanonicalVariantNames::Explicit, "Exact.Variant"),
+    ];
+    for (variant, expected) in variants {
+        assert_eq!(
+            variant.to_term().as_atom().map(|atom| atom.atom().as_str()),
+            Some(expected)
+        );
+    }
+    let error = CanonicalVariantNames::HTTP2Error(500).to_term();
+    assert_eq!(
+        error.as_tuple().expect("tagged tuple")[0]
+            .as_atom()
+            .map(|atom| atom.atom().as_str()),
+        Some("http2_error")
+    );
+
+    assert_eq!(
+        <HTTP2Session as dreamvm_nif::NifResource>::RESOURCE_NAME,
+        "http2_session"
+    );
+    assert_eq!(
+        <r#match as dreamvm_nif::NifResource>::RESOURCE_NAME,
+        "match"
+    );
+    assert_eq!(
+        <ExplicitResourceName as dreamvm_nif::NifResource>::RESOURCE_NAME,
+        "Exact.Resource"
+    );
 }
 
 #[test]

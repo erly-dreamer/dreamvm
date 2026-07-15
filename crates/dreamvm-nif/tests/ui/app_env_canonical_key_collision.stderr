@@ -1,0 +1,5 @@
+error: more than one app-env accessor uses the BEAM key `http_port`; give each accessor a unique explicit `#[env("...")]` key
+  --> tests/ui/app_env_canonical_key_collision.rs:10:8
+   |
+10 |     fn HttpPort() -> u16;
+   |        ^^^^^^^^

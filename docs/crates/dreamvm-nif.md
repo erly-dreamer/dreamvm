@@ -88,6 +88,13 @@ absent and decodes as `None`. Tuple protocols have a fixed arity and should be
 used when the wire format is intentionally fixed. The derives reject map
 fields or same-shaped enum variants that resolve to the same wire name.
 
+Inferred names use canonical snake case across codec fields and tags, imports,
+application-environment keys, inspection maps, and resources. Acronyms remain
+one word (`TCPReady` becomes `tcp_ready`), digits remain attached
+(`HTTP2Error` becomes `http2_error`), and a raw identifier contributes only
+its underlying name (`r#type` becomes `type`). Explicit names are used exactly
+as written.
+
 Borrowed byte slices and strings decode without copying. Encoding borrowed
 buffers is intentionally unsupported because term construction must own the
 result. Use `Bytes::copy_from_slice`, `String`, or another explicit owned

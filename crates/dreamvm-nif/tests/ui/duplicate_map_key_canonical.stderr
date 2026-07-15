@@ -1,0 +1,5 @@
+error: more than one field uses the BEAM map key `http_status`; give each field a unique `#[term(rename = "...")]`
+ --> tests/ui/duplicate_map_key_canonical.rs:7:5
+  |
+7 |     HttpStatus: u16,
+  |     ^^^^^^^^^^^^^^^
