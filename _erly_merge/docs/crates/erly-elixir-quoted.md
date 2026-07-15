@@ -66,10 +66,10 @@ needs (verified via probe + realotp). This crate is justified on
 toolbox-completeness grounds, not a single named caller:
 structural anchors for formatters, refactoring tools, macro
 inspectors, LSP-style analyses, and doc-completeness linters. A
-*tier-B* semantic source-construct mapping (naming which
-`cond`/`with` an expanded branch came from) is the only thing
-that would consume this crate's spans, and that is deferred (no
-caller; many-to-many under macro expansion).
+semantic source-construct mapping (naming which `cond`/`with`
+an expanded branch came from) is the only thing that would
+consume this crate's spans; that is a separate analysis concern
+(many-to-many under macro expansion), not scanner work.
 
 References:
 
@@ -279,22 +279,27 @@ No public error type at v0.1.
 ### Out of domain
 
 - **Expression-tree typing.** v0.1 surfaces function bodies
-  only as byte ranges. A future `erly-elixir-expr` (sibling
-  crate, layer 3) covers deep expression typing if a caller
-  surfaces the need. Prior-art experience suggests this is
-  substantial work earning its own crate.
+  only as byte ranges. A full Elixir expression AST is a
+  different kind of crate, not scanner work; a future
+  `erly-elixir-expr` sibling (layer 3) is the natural home.
+  Prior-art expression typers run ~2.4k LOC, confirming the
+  scope separation.
 - **Macro expansion.** Pre-expansion is what this crate sees.
   Post-expansion is erly-elixir-dbgi's domain.
 - **Module attribute decoding.** erly-exdoc owns this.
 - **Type signatures.** `@spec` / `@type` / `@callback`
   bodies are not parsed; erly-exdoc surfaces them as raw
-  source text, and a future Elixir-spec-grammar parser earns
-  its place when a caller needs it.
+  source text. A typespec-grammar parser is a separate
+  parser domain.
 - **Cross-module resolution.** `alias`, `import`, `use` are
   surfaced verbatim; resolving them to target modules is a
   separate analysis crate's job.
 - **Comment extraction.** Comments live in `erly-source`'s
   syntax tree; callers walk the rowan tree themselves.
+- **Function-default-argument expansion.** `def f(a, b \\ 0)`
+  syntactically reports `arity = 2`. The compiler emits an
+  `f/1` and `f/2` pair; that expanded view belongs in
+  erly-elixir-dbgi, which reads the compiled BEAM.
 - **OTP `-doc(...)` attribute equivalents** (Erlang OTP 27+
   `-doc` attributes): wrong language. erly-edoc + a future
   `erly-doc-attribute` cover Erlang.
@@ -302,23 +307,15 @@ No public error type at v0.1.
 
 ### Deferred (with engineering reason)
 
-- **Expression-tree typing.** *Engineering reason:* a
-  dedicated `Expr` enum covering Elixir's full surface is
-  substantial design + implementation work (~2.4k LOC in prior art).
-  Earns its place in a sibling crate when a
-  concrete caller surfaces the need.
-- **Macro-call argument decoding.** `use Foo, opts` carries
-  an arbitrary `opts` keyword list. v0.1 surfaces only the
-  module path; `opts` byte range is in `span`. Typed-opts
-  decoding earns its place if a tool builder wants it.
-- **Function-default-argument expansion.** `def f(a, b \\ 0)`
-  syntactically reports `arity = 2`. The compiler emits an
-  `f/1` and `f/2` pair. The pairing is structural; v0.1 leaves
-  it to callers. Lands here as a helper or in erly-elixir-
-  dbgi (which sees the compiler's expanded view directly).
-- **`parse_bytes(&[u8])` entry point.** *Engineering reason:*
-  matches the format-crate pattern; adds value when a caller
-  reads raw file bytes. None do yet.
+- **Macro-call argument decoding (speculative ergonomics).**
+  `use Foo, opts` carries an arbitrary `opts` keyword list.
+  v0.1 surfaces only the module path; the `opts` byte range
+  is in `span`. Typed opts decoding is sugar on an
+  already-complete surface (the span is there; callers walk
+  the tree).
+- **`parse_bytes(&[u8])` entry point (speculative
+  ergonomics).** Matches the format-crate pattern; no caller
+  reads raw file bytes through this crate today.
 
 ## Definition of done for v0.1
 
@@ -416,19 +413,18 @@ walking primitives, and `ByteRange`.
    `FunctionDef` (one per source clause). Callers wanting
    the merged "function family" view group by `(name, arity)`
    themselves. The compiler-merged shape lives in
-   erly-elixir-dbgi. Revisit if callers consistently
-   reach for the merged view.
+   erly-elixir-dbgi.
 2. **`when` guards in function heads.** v0.1 surfaces the
    full `head_span` including the `when ...` clause; no
-   separate `guard_span` field. A `head_span` + `guard_span`
-   split earns its place if a caller wants guard analysis
-   without re-parsing.
+   separate `guard_span` field. A split is speculative
+   ergonomics; callers wanting guard analysis re-parse the
+   `head_span` tail.
 3. **`defstruct`, `defprotocol`, `defimpl`, `defexception`.**
    These are top-level forms with structural meaning. v0.1
    does NOT surface them as separate types (they appear in
    the module body as function-like calls with non-recognised
-   names). A future revision could add typed variants;
-   earns its place when a caller wants them.
+   names). Typed variants are a candidate for a future
+   revision.
 
 ## Notes on design choices
 
