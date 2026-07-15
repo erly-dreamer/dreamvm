@@ -71,7 +71,7 @@
 
 #[cfg(not(loom))]
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 
@@ -157,6 +157,13 @@ pub enum SocketMessage {
     Closed,
     /// A read error occurred; the string is the POSIX-style reason atom name.
     Error(String),
+    /// An immediate `{tcp_passive, Socket}` / `{ssl_passive, Socket}` /
+    /// `{udp_passive, Socket}` notification caused by a numeric active-count
+    /// update reaching zero.
+    ///
+    /// This is queued independently of a reader registration so `{active, 0}`
+    /// also works on a socket that has never been active.
+    Passive,
     /// A UDP datagram arrived (active-mode `gen_udp`).
     ///
     /// Carried separately from `Data` because the `{udp, S, IP, Port, Data}`
@@ -348,6 +355,10 @@ pub struct SocketDeliveryRegistry {
     /// socket. Mutations still happen under `inner`; the atomic is only the
     /// disabled-default fast gate.
     registered_count: AtomicUsize,
+    /// Immediate passive notifications waiting for a scheduler. This keeps the
+    /// no-socket fast path lock-free without losing `{active, 0}` messages from
+    /// sockets that never needed a reader registration.
+    pending_passive_count: AtomicUsize,
     /// Scheduler wakeup callbacks fired by a reader task after each push so a
     /// parked scheduler drains the delivery promptly (the active-mode delivery
     /// wakeup seam). Empty until a scheduler installs one via
@@ -365,6 +376,13 @@ pub struct SocketDeliveryRegistry {
 struct RegistryInner {
     next_id: u64,
     sockets: HashMap<u64, SocketRegistration>,
+    pending_passive: VecDeque<PendingPassive>,
+}
+
+struct PendingPassive {
+    owner: Pid,
+    socket_term: OffHeapTerm,
+    kind: SocketKind,
 }
 
 impl SocketDeliveryRegistry {
@@ -374,8 +392,10 @@ impl SocketDeliveryRegistry {
             inner: Mutex::new(RegistryInner {
                 next_id: 1,
                 sockets: HashMap::new(),
+                pending_passive: VecDeque::new(),
             }),
             registered_count: AtomicUsize::new(0),
+            pending_passive_count: AtomicUsize::new(0),
             wakers: Arc::new(Mutex::new(Vec::new())),
             delivered_total: AtomicU64::new(0),
             drain_burst_high_water: AtomicUsize::new(0),
@@ -478,6 +498,25 @@ impl SocketDeliveryRegistry {
         }
     }
 
+    /// Queue the passive notification produced when a numeric `{active, N}`
+    /// update leaves the accumulated count at zero.
+    ///
+    /// OTP sends this even for zero or negative updates on an already-passive
+    /// socket, so the queue is independent of the active reader registration.
+    pub fn notify_passive(&self, owner: Pid, socket_term: Term, kind: SocketKind) {
+        {
+            let mut reg = self.inner.lock().expect("socket registry poisoned");
+            reg.pending_passive.push_back(PendingPassive {
+                owner,
+                socket_term: OffHeapTerm::detach(&socket_term),
+                kind,
+            });
+            self.pending_passive_count
+                .store(reg.pending_passive.len(), Ordering::Relaxed);
+        }
+        self.waker().wake();
+    }
+
     /// Read the current active mode of a registration, if it exists.
     pub fn active_mode(&self, id: u64) -> Option<ActiveMode> {
         let reg = self.inner.lock().expect("socket registry poisoned");
@@ -550,12 +589,36 @@ impl SocketDeliveryRegistry {
     /// site passes `|_| true` (every local pid is self-owned), so the behaviour
     /// is byte-identical to the pre-multi-scheduler drain.
     pub fn drain_where(&self, owner_keep: impl Fn(&Pid) -> bool) -> Vec<PendingDelivery> {
-        if self.registered_count.load(Ordering::Relaxed) == 0 {
+        if self.registered_count.load(Ordering::Relaxed) == 0
+            && self.pending_passive_count.load(Ordering::Relaxed) == 0
+        {
             return Vec::new();
         }
 
         let mut out = Vec::new();
         let mut reg = self.inner.lock().expect("socket registry poisoned");
+
+        // Numeric active-count updates can emit a passive notification without
+        // an active reader. Leave notifications for another scheduler queued;
+        // pulling them here would lose them just like draining another
+        // scheduler's reader channel would.
+        let mut keep = VecDeque::new();
+        while let Some(pending) = reg.pending_passive.pop_front() {
+            if owner_keep(&pending.owner) {
+                out.push(PendingDelivery {
+                    owner: pending.owner,
+                    socket_term: pending.socket_term.into_term(),
+                    kind: pending.kind,
+                    message: SocketMessage::Passive,
+                    emit_passive: false,
+                });
+            } else {
+                keep.push_back(pending);
+            }
+        }
+        reg.pending_passive = keep;
+        self.pending_passive_count
+            .store(reg.pending_passive.len(), Ordering::Relaxed);
 
         for s in reg.sockets.values_mut() {
             if s.finished {
@@ -640,6 +703,18 @@ impl SocketDeliveryRegistry {
                         });
                         s.finished = true;
                         break;
+                    }
+                    SocketMessage::Passive => {
+                        // Reader tasks do not produce this control variant; it
+                        // normally comes from `pending_passive` above. Handle it
+                        // defensively if a producer ever sends it through `rx`.
+                        out.push(PendingDelivery {
+                            owner: s.owner.clone(),
+                            socket_term: s.socket_term.as_term().clone(),
+                            kind: s.kind,
+                            message: SocketMessage::Passive,
+                            emit_passive: false,
+                        });
                     }
                 }
             }
@@ -743,6 +818,13 @@ pub fn register(owner: Pid, socket_term: Term, kind: SocketKind) -> u64 {
 #[cfg(not(loom))]
 pub fn arm(id: u64, active: ActiveMode, owner: Pid, rx: Option<Receiver<SocketMessage>>) -> bool {
     current_or_fallback().arm(id, active, owner, rx)
+}
+
+/// Queue the immediate passive notification produced by a numeric active-count
+/// update reaching zero.
+#[cfg(not(loom))]
+pub fn notify_passive(owner: Pid, socket_term: Term, kind: SocketKind) {
+    current_or_fallback().notify_passive(owner, socket_term, kind);
 }
 
 /// Read the current active mode of a registration, if it exists.
@@ -899,6 +981,7 @@ where
             delivery.socket_term.clone(),
             atom(reason),
         ]),
+        SocketMessage::Passive => passive_term(delivery, atom),
     }
 }
 
@@ -978,6 +1061,32 @@ mod tests {
         let delivered = reg.drain();
         assert!(delivered.is_empty(), "passive socket must deliver nothing");
         reg.deregister(id);
+    }
+
+    #[test]
+    fn immediate_passive_notification_needs_no_reader_registration() {
+        let reg = SocketDeliveryRegistry::new();
+        let owner = test_pid(41);
+        reg.notify_passive(owner.clone(), dummy_socket_term(), SocketKind::Udp);
+
+        let delivered = reg.drain_where(|pid| pid == &owner);
+        assert_eq!(delivered.len(), 1);
+        assert!(matches!(delivered[0].message, SocketMessage::Passive));
+        assert_eq!(delivered[0].kind, SocketKind::Udp);
+        assert!(!delivered[0].emit_passive);
+        assert!(reg.drain().is_empty(), "notification is delivered once");
+    }
+
+    #[test]
+    fn immediate_passive_notification_waits_for_owning_scheduler() {
+        let reg = SocketDeliveryRegistry::new();
+        let owner = test_pid(42);
+        reg.notify_passive(owner.clone(), dummy_socket_term(), SocketKind::Tcp);
+
+        assert!(reg.drain_where(|_| false).is_empty());
+        let delivered = reg.drain_where(|pid| pid == &owner);
+        assert_eq!(delivered.len(), 1);
+        assert!(matches!(delivered[0].message, SocketMessage::Passive));
     }
 
     #[test]

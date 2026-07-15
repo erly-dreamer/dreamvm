@@ -145,10 +145,6 @@ claims that the behavior is permanently out of scope.
   socket: port-allocation memory and the port command queues (`memory`,
   `input`, and `output`). DREAM does not invent resource equivalents for those
   figures.
-- Setting an active-count option directly to zero changes the stored mode but
-  does not send the synchronous `tcp_passive` or `udp_passive` notification
-  that OTP sends. Natural exhaustion of a positive active budget does send the
-  notification.
 - UDP receive does not collect ancillary control messages. Options such as
   `recvtos`, `recvttl`, and `recvtclass` can be stored, but active delivery
   remains the five-element UDP tuple instead of OTP's ancillary-data form.

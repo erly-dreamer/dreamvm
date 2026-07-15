@@ -767,6 +767,9 @@ pub struct SocketState {
     /// for a passive connect, for accepted sockets (armed via setopts on-slot),
     /// and once consumed.
     pending_active: std::sync::Mutex<Option<dreamvm_resources::socket_delivery::ActiveMode>>,
+    /// Whether a connect-time numeric active option must emit `tcp_passive`
+    /// when the off-thread connect trap resumes on its scheduler slot.
+    pending_passive: std::sync::atomic::AtomicBool,
     /// Write timeout for `gen_tcp:send/2`, set by `inet:setopts({send_timeout, N})`.
     ///
     /// `None` means no timeout (indefinite, the default). `Some(ms)` races the
@@ -783,15 +786,6 @@ pub struct SocketState {
     /// is closed (not just the BIF returning `{error, timeout}`) so the
     /// connection is definitively torn down after a send stall.
     pub(crate) send_timeout_close: std::sync::Mutex<bool>,
-    /// Per-socket `active_count` for `{active, N}` mode.
-    ///
-    /// Tracks the current Multi-mode delivery count so that a negative-delta
-    /// `setopts({active, -N})` can decrement it. The delivery registry
-    /// (`socket_delivery`) is the authoritative state for an armed reader; this
-    /// field is the shadow copy accessible synchronously from `with_value`.
-    ///
-    /// OTP: `inet_drv.c` `inet_descriptor.active_count` (Sint16).
-    pub(crate) active_count: std::sync::Mutex<i32>,
     /// Soft inet-driver options that DREAM stores but does not act on against
     /// its tokio-backed socket. These are the `INET_LOPT_*` flags (`buffer`,
     /// `packet`, `mode`, `header`, `packet_size`, `delay_send`) that live in the
@@ -869,9 +863,9 @@ impl SocketState {
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
             pending_active: std::sync::Mutex::new(None),
+            pending_passive: std::sync::atomic::AtomicBool::new(false),
             send_timeout_ms: std::sync::Mutex::new(None),
             send_timeout_close: std::sync::Mutex::new(false),
-            active_count: std::sync::Mutex::new(0),
             soft_opts: std::sync::Mutex::new(SoftOpts::default()),
         }
     }
@@ -950,6 +944,18 @@ impl SocketState {
             .take()
     }
 
+    /// Park a connect-time immediate passive notification for on-slot delivery.
+    pub(crate) fn set_pending_passive(&self) {
+        self.pending_passive
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Take the connect-time passive notification flag.
+    pub(crate) fn take_pending_passive(&self) -> bool {
+        self.pending_passive
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
     /// Return the send timeout in milliseconds, if set.
     pub(crate) fn send_timeout_ms(&self) -> Option<u64> {
         *self
@@ -980,22 +986,6 @@ impl SocketState {
             .send_timeout_close
             .lock()
             .expect("send_timeout_close mutex poisoned") = val;
-    }
-
-    /// Return the current active_count (the shadow copy).
-    pub(crate) fn active_count(&self) -> i32 {
-        *self
-            .active_count
-            .lock()
-            .expect("active_count mutex poisoned")
-    }
-
-    /// Set the active_count shadow copy.
-    pub(crate) fn set_active_count(&self, n: i32) {
-        *self
-            .active_count
-            .lock()
-            .expect("active_count mutex poisoned") = n;
     }
 
     /// Return a clone of the current soft inet-driver options.

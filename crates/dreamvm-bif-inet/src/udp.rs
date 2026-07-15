@@ -550,6 +550,7 @@ struct OpenOpts {
     sndbuf: Option<usize>,
     broadcast: bool,
     active: Option<ActiveMode>,
+    active_notify_passive: bool,
     /// `true` = binary, `false` = list. OTP's `gen_udp` default mode is `list`.
     binary_mode: bool,
 }
@@ -565,6 +566,7 @@ impl Default for OpenOpts {
             // OTP `udp_opts` defaults to `[{active, true}]` (`inet_int.hrl`);
             // an open with no `{active, _}` opens an active-true socket.
             active: Some(ActiveMode::True),
+            active_notify_passive: false,
             // OTP `gen_udp` default mode is `list`.
             binary_mode: false,
         }
@@ -649,7 +651,11 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
                     //
                     // OTP: erts/preloaded/src/prim_inet.erl:2401-2427.
                     match parse_active_value(&elems[1]) {
-                        Some(mode) => o.active = Some(mode),
+                        Some(mode) => {
+                            o.active = Some(mode);
+                            o.active_notify_passive =
+                                matches!(elems[1].view(), ReprView::Int(n) if n <= 0);
+                        }
                         None => return Err(badarg()),
                     }
                 }
@@ -665,12 +671,11 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
 /// with `einval` (which the public API surfaces as `badarg` on open and as
 /// `{error, einval}` on setopts).
 ///
-/// OTP's `prim_inet:enc_opt_val` accepts any integer `N` in `[-32768, 32767)`
-/// (`erts/preloaded/src/prim_inet.erl:2403`); `inet_drv.c` adds `N` to the
-/// running `active_count`, so a fresh socket with `N <= 0` ends up passive.
-/// DREAM's UDP active machinery tracks an absolute count, not a running delta,
-/// so non-positive `N` maps to `Passive` (the equivalent end state for a fresh
-/// socket) and positive `N` to `Multi(N)`.
+/// OTP's `prim_inet:enc_opt_val` accepts any integer `N` in `[-32768, 32767]`
+/// (`erts/preloaded/src/prim_inet.erl:2403`). At open time the count starts at
+/// zero, so non-positive `N` produces a passive socket and positive `N`
+/// produces `Multi(N)`. Live `setopts` calls use the shared delta transition in
+/// [`crate::tcp::transition_active_mode`].
 fn parse_active_value(val: &Term) -> Option<ActiveMode> {
     match val.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -852,9 +857,14 @@ fn bind_and_register_udp_socket(
     // `{active, _}` was given). A passive open arms nothing.
     if let Some(mode) = o.active
         && mode.is_active()
-        && let Some(owner_pid) = owner_clone
+        && let Some(owner_pid) = owner_clone.clone()
     {
         apply_udp_active_mode_inner(&socket_term, mode, owner_pid)?;
+    }
+    if o.active_notify_passive
+        && let Some(owner_pid) = owner_clone
+    {
+        socket_delivery::notify_passive(owner_pid, socket_term.clone(), SocketKind::Udp);
     }
 
     Ok(ok_tuple(socket_term))
@@ -1761,7 +1771,7 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
         .with_value(|us| us.clone_inner())
         .map_err(|_| badarg())?;
 
-    let mut active: Option<ActiveMode> = None;
+    let mut active_sets: Vec<crate::tcp::ParsedActiveOpt> = Vec::new();
     let mut current = opts;
     loop {
         match current.view() {
@@ -1776,6 +1786,10 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                     crate::tcp::SetoptsEntry::Reject => {
                         return Ok(Some(error_tuple(Term::atom(atom_einval()))));
                     }
+                    crate::tcp::SetoptsEntry::BadActive => {
+                        return Ok(Some(error_tuple(Term::atom(atom_einval()))));
+                    }
+                    crate::tcp::SetoptsEntry::Active(active) => active_sets.push(active),
                     crate::tcp::SetoptsEntry::Soft(set) => {
                         res.with_value(|us| {
                             us.update_soft_opts(|so| crate::tcp::apply_soft_opt(so, &set))
@@ -1815,46 +1829,46 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                     res.with_value(|us| us.set_binary_mode(binary))
                         .map_err(|_| badarg())?;
                 }
-                // Check for active option.
-                match parse_active_entry_opt(cell_h) {
-                    Ok(Some(BadOrMode::Bad)) => {
-                        return Ok(Some(error_tuple(Term::atom(atom_einval()))));
-                    }
-                    Ok(Some(BadOrMode::Mode(m))) => active = Some(m),
-                    Ok(None) => {}
-                    Err(e) => return Err(e),
-                }
                 current = cell_t;
             }
             _ => return Err(badarg()),
         }
     }
 
-    if let Some(mode) = active {
-        let owner = res.with_value(|us| us.owner()).map_err(|_| badarg())?;
-        if mode.is_active() {
-            if let Some(pid) = owner {
-                apply_udp_active_mode_inner(socket_term, mode, pid)?;
-            }
-            // No owner: accept-and-ignore (same deferral as TCP).
-        } else {
-            // Passive: re-arm existing registration if any.
-            if let Some(id) = res
+    let owner = res.with_value(|us| us.owner()).map_err(|_| badarg())?;
+    let delivery_id = res
+        .with_value(|us| us.delivery_id())
+        .map_err(|_| badarg())?;
+    let mut active_mode = delivery_id
+        .and_then(socket_delivery::active_mode)
+        .unwrap_or(ActiveMode::Passive);
+
+    // Match inet_drv's encoded-buffer order: entries are applied from the end
+    // of the Erlang list toward the front, and each numeric value is a delta.
+    for update in active_sets.into_iter().rev() {
+        let (next_mode, notify_passive) =
+            match crate::tcp::transition_active_mode(active_mode, update) {
+                Ok(next) => next,
+                Err(()) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
+            };
+
+        if let Some(pid) = owner.clone() {
+            if next_mode.is_active() {
+                apply_udp_active_mode_inner(socket_term, next_mode, pid.clone())?;
+            } else if let Some(id) = res
                 .with_value(|us| us.delivery_id())
                 .map_err(|_| badarg())?
-                && let Some(pid) = res.with_value(|us| us.owner()).map_err(|_| badarg())?
             {
-                socket_delivery::arm(id, mode, pid, None);
+                socket_delivery::arm(id, next_mode, pid.clone(), None);
+            }
+            if notify_passive {
+                socket_delivery::notify_passive(pid, socket_term.clone(), SocketKind::Udp);
             }
         }
+        active_mode = next_mode;
     }
 
     Ok(Some(Term::atom(atom_ok())))
-}
-
-enum BadOrMode {
-    Bad,
-    Mode(ActiveMode),
 }
 
 /// Parse a `{mode, binary | list}` tuple or a bare `binary` / `list` atom from
@@ -1881,24 +1895,6 @@ fn parse_mode_entry_opt(opt: &Term) -> Option<bool> {
             None
         }
         _ => None,
-    }
-}
-
-fn parse_active_entry_opt(opt: &Term) -> Result<Option<BadOrMode>, Exception> {
-    match opt.view() {
-        ReprView::Atom(_) => Ok(None),
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            if let ReprView::Atom(key) = elems[0].view()
-                && key.atom().as_str() == "active"
-            {
-                return Ok(Some(match parse_active_value(&elems[1]) {
-                    Some(m) => BadOrMode::Mode(m),
-                    None => BadOrMode::Bad,
-                }));
-            }
-            Ok(None)
-        }
-        _ => Err(badarg()),
     }
 }
 

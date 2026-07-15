@@ -660,8 +660,17 @@ fn soft_opts_from_opts(opts: &Term) -> crate::resource::SoftOpts {
 /// `true` default rather than erroring -- `connect` does not validate options
 /// here (OTP would have rejected it in `con_opt` before reaching the driver),
 /// and the worst case is a spuriously-armed reader the next `setopts` re-arms.
-fn active_mode_from_connect_opts(opts: &Term) -> ActiveMode {
-    let mut mode = ActiveMode::True; // OTP connect default: {active, true}.
+#[derive(Clone, Copy)]
+struct InitialActive {
+    mode: ActiveMode,
+    notify_passive: bool,
+}
+
+fn initial_active_from_opts(opts: &Term) -> InitialActive {
+    let mut active = InitialActive {
+        mode: ActiveMode::True,
+        notify_passive: false,
+    };
     let mut current = opts;
     while let ReprView::Cons(cell_h, cell_t) = current.view() {
         if let ReprView::Tuple(elems) = cell_h.view()
@@ -669,16 +678,32 @@ fn active_mode_from_connect_opts(opts: &Term) -> ActiveMode {
             && let ReprView::Atom(a) = elems[0].view()
             && a.atom().as_str() == "active"
         {
-            mode = match parse_active_value_ext(&elems[1]) {
-                Some(ActiveSetValue::Mode(m)) => m,
-                Some(ActiveSetValue::Delta(n)) if n > 0 => ActiveMode::Multi(n as u32),
-                Some(ActiveSetValue::Delta(_)) => ActiveMode::Passive,
-                None => ActiveMode::True,
+            active = match parse_active_value_ext(&elems[1]) {
+                Some(ActiveSetValue::Mode(mode)) => InitialActive {
+                    mode,
+                    notify_passive: false,
+                },
+                Some(ActiveSetValue::Delta(n)) if n > 0 => InitialActive {
+                    mode: ActiveMode::Multi(n as u32),
+                    notify_passive: false,
+                },
+                Some(ActiveSetValue::Delta(_)) => InitialActive {
+                    mode: ActiveMode::Passive,
+                    notify_passive: true,
+                },
+                None => InitialActive {
+                    mode: ActiveMode::True,
+                    notify_passive: false,
+                },
             };
         }
         current = cell_t;
     }
-    mode
+    active
+}
+
+fn active_mode_from_connect_opts(opts: &Term) -> InitialActive {
+    initial_active_from_opts(opts)
 }
 
 /// The `{active, _}` mode a `gen_tcp:listen` opt list records for its accepted
@@ -693,25 +718,8 @@ fn active_mode_from_connect_opts(opts: &Term) -> ActiveMode {
 /// An explicit `{active, _}` in the listen opts overrides the default (last one
 /// wins). This mirrors [`active_mode_from_connect_opts`], whose `True` seed is
 /// the same OTP `inet:connect_options/2` default.
-fn active_mode_from_listen_opts(opts: &Term) -> ActiveMode {
-    let mut mode = ActiveMode::True;
-    let mut current = opts;
-    while let ReprView::Cons(cell_h, cell_t) = current.view() {
-        if let ReprView::Tuple(elems) = cell_h.view()
-            && elems.len() == 2
-            && let ReprView::Atom(a) = elems[0].view()
-            && a.atom().as_str() == "active"
-        {
-            mode = match parse_active_value_ext(&elems[1]) {
-                Some(ActiveSetValue::Mode(m)) => m,
-                Some(ActiveSetValue::Delta(n)) if n > 0 => ActiveMode::Multi(n as u32),
-                Some(ActiveSetValue::Delta(_)) => ActiveMode::Passive,
-                None => ActiveMode::True,
-            };
-        }
-        current = cell_t;
-    }
-    mode
+fn active_mode_from_listen_opts(opts: &Term) -> InitialActive {
+    initial_active_from_opts(opts)
 }
 
 /// Register a freshly connected `SocketState` and record its connect-time
@@ -736,10 +744,13 @@ fn register_and_arm_connected_socket(
     registry: &TcpRegistry,
     state: SocketState,
     _owner: Option<dreamvm_term::Pid>,
-    mode: ActiveMode,
+    active: InitialActive,
 ) -> Term {
-    if mode.is_active() {
-        state.set_pending_active(mode);
+    if active.mode.is_active() {
+        state.set_pending_active(active.mode);
+    }
+    if active.notify_passive {
+        state.set_pending_passive();
     }
     let (_key, rref) = register_socket_on(registry, Resource::new(state));
     ok_tuple(Term::resource(rref))
@@ -765,9 +776,10 @@ pub fn arm_pending_connect_active(socket_term: &Term) -> bool {
     let Some(res) = lookup_active_socket(socket_term) else {
         return false;
     };
-    let Ok((pending, owner, existing_id, inner)) = res.with_value(|ss| {
+    let Ok((pending, notify_passive, owner, existing_id, inner)) = res.with_value(|ss| {
         (
             ss.take_pending_active(),
+            ss.take_pending_passive(),
             ss.owner(),
             ss.delivery_id(),
             ss.clone_inner(),
@@ -775,8 +787,11 @@ pub fn arm_pending_connect_active(socket_term: &Term) -> bool {
     }) else {
         return false;
     };
+    if notify_passive && let Some(owner) = owner.clone() {
+        socket_delivery::notify_passive(owner, socket_term.clone(), SocketKind::Tcp);
+    }
     let Some(mode) = pending else {
-        return false;
+        return notify_passive;
     };
     // Already armed (e.g. a setopts beat us to it): just re-arm by id.
     if let Some(id) = existing_id {
@@ -862,9 +877,10 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
             // from the scheduler slot) so the owner-EOL sweep can release the
             // listen fd if this process exits without `gen_tcp:close/1`.
             let owner = async_bif::owning_pid_attribution();
+            let active = active_mode_from_listen_opts(&opts);
             let ls = ListenerState::new(
                 listener,
-                owner,
+                owner.clone(),
                 listen_soft_opts,
                 dreamvm_resources::io_accounting::current_or_standalone(),
             );
@@ -873,10 +889,16 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
             // Default `True` when no `{active, _}` is given -- OTP's listen default
             // (`inet.erl:3187`, "cannot be changed" at :65), so accepted sockets
             // deliver `{tcp, S, _}` unprompted like OTP.
-            ls.set_listen_active(active_mode_from_listen_opts(&opts));
+            ls.set_listen_active(active.mode);
             let state = Resource::new(ls);
             let (_key, rref) = register_listener(state);
-            Ok(ok_tuple(Term::resource(rref)))
+            let socket_term = Term::resource(rref);
+            if active.notify_passive
+                && let Some(owner) = owner
+            {
+                socket_delivery::notify_passive(owner, socket_term.clone(), SocketKind::Tcp);
+            }
+            Ok(ok_tuple(socket_term))
         }
         Err(e) => Ok(error_tuple(io_error_term(&e))),
     }
@@ -2765,9 +2787,11 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
         .as_ref()
         .and_then(|res| res.with_value(|ls| ls.clone_inner()).ok());
 
-    // Accumulators for the options we care about.
-    // OTP applies opts in-order; last write wins for each key.
-    let mut active_set: Option<ParsedActiveOpt> = None;
+    // prim_inet encodes the option list in reverse and inet_drv applies that
+    // buffer in order, so duplicate active entries take effect right-to-left.
+    // Keep every entry: numeric updates accumulate and intermediate zeroes each
+    // emit their own passive notification.
+    let mut active_sets: Vec<ParsedActiveOpt> = Vec::new();
     // send_timeout: Some(None) means "clear it" (infinity), Some(Some(ms)) sets it.
     let mut send_timeout: Option<Option<u64>> = None;
     let mut send_timeout_close: Option<bool> = None;
@@ -2787,7 +2811,7 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                     SetoptsEntry::BadActive => {
                         return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
                     }
-                    SetoptsEntry::Active(a) => active_set = Some(a),
+                    SetoptsEntry::Active(a) => active_sets.push(a),
                     SetoptsEntry::SendTimeout(ms) => send_timeout = Some(ms),
                     SetoptsEntry::SendTimeoutClose(v) => send_timeout_close = Some(v),
                     SetoptsEntry::ExitOnClose(v) => exit_on_close = Some(v),
@@ -2867,51 +2891,49 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
         }
     }
 
-    // Apply the active option.
-    if let Some(parsed_active) = active_set {
-        match parsed_active {
-            ParsedActiveOpt::Mode(mode) => {
-                // Direct mode switch: reset active_count shadow.
-                if let Some(res) = socket_res_opt.as_ref() {
-                    let count = match mode {
-                        ActiveMode::Multi(n) => n as i32,
-                        _ => 0,
-                    };
-                    let _ = res.with_value(|ss| ss.set_active_count(count));
-                }
-                apply_active_mode(&socket_term, mode, SocketKind::Tcp, &|s| {
-                    lookup_active_socket(s)
-                })?;
-            }
-            ParsedActiveOpt::Delta(delta) => {
-                // Delta semantics: accumulate onto existing count.
-                // OTP: `inet_drv.c:6962` `ac += nval`.
-                let new_mode = if let Some(res) = socket_res_opt.as_ref() {
-                    res.with_value(|ss| {
-                        let current_count = ss.active_count();
-                        let new_count = current_count + (delta as i32);
-                        // Clamp to [0, 32767] (OTP's INT16_MAX cap).
-                        // Values < 0 become 0 (passive); values > 32767 are overflow
-                        // but prim_inet's guard prevents that from the Erlang side.
-                        let clamped = new_count.clamp(0, 32767);
-                        ss.set_active_count(clamped);
-                        if clamped == 0 {
-                            ActiveMode::Passive
-                        } else {
-                            ActiveMode::Multi(clamped as u32)
-                        }
-                    })
-                    .unwrap_or(ActiveMode::Passive)
-                } else {
-                    // No socket in table: accept silently (same lenient stance
-                    // as the existing setopts-on-unknown-socket behaviour).
-                    ActiveMode::Passive
-                };
-                apply_active_mode(&socket_term, new_mode, SocketKind::Tcp, &|s| {
-                    lookup_active_socket(s)
-                })?;
+    // Apply active entries in the driver's right-to-left order. Read the live
+    // delivery mode instead of a shadow counter: natural packet delivery may
+    // already have reduced a `Multi` budget since the previous setopts call.
+    let mut active_mode = if let Some(res) = socket_res_opt.as_ref() {
+        res.with_value(|ss| ss.delivery_id())
+            .ok()
+            .flatten()
+            .and_then(socket_delivery::active_mode)
+            .unwrap_or(ActiveMode::Passive)
+    } else if let Some(res) = listener_res_opt.as_ref() {
+        res.with_value(|ls| ls.listen_active())
+            .unwrap_or(ActiveMode::Passive)
+    } else {
+        ActiveMode::Passive
+    };
+    for update in active_sets.into_iter().rev() {
+        let (next_mode, notify_passive) = match transition_active_mode(active_mode, update) {
+            Ok(next) => next,
+            Err(()) => return Ok(error_tuple(Term::atom(crate::atoms::atom_einval()))),
+        };
+
+        if socket_res_opt.is_some() {
+            apply_active_mode(&socket_term, next_mode, SocketKind::Tcp, &|s| {
+                lookup_active_socket(s)
+            })?;
+        } else if let Some(res) = listener_res_opt.as_ref() {
+            let _ = res.with_value(|ls| ls.set_listen_active(next_mode));
+        }
+
+        if notify_passive {
+            let owner = socket_res_opt
+                .as_ref()
+                .and_then(|res| res.with_value(|ss| ss.owner()).ok().flatten())
+                .or_else(|| {
+                    listener_res_opt
+                        .as_ref()
+                        .and_then(|res| res.with_value(|ls| ls.owner()).ok().flatten())
+                });
+            if let Some(owner) = owner {
+                socket_delivery::notify_passive(owner, socket_term.clone(), SocketKind::Tcp);
             }
         }
+        active_mode = next_mode;
     }
 
     Ok(Term::atom(atom_ok()))
@@ -2992,6 +3014,7 @@ fn inet_apply_kernel_opt(opt: &Term, fd: impl std::os::fd::AsFd) {
 }
 
 /// The parsed active option value for `setopts`.
+#[derive(Clone, Copy)]
 pub(crate) enum ParsedActiveOpt {
     /// Direct mode switch from a non-integer value: `false` | `true` | `once`.
     /// (Integer `{active, N}` is always [`Self::Delta`] -- OTP accumulates it.)
@@ -2999,6 +3022,36 @@ pub(crate) enum ParsedActiveOpt {
     /// Delta accumulation: a signed integer `N` in `[-32768, 32767]` added onto
     /// the current count (OTP `inet_drv.c:6959` `active_count += nval`).
     Delta(i16),
+}
+
+/// Apply one classic inet active option to the current mode.
+///
+/// Integer values are signed deltas only when the current mode is `Multi`;
+/// `false`, `true`, and `once` reset the driver's count to zero. A numeric
+/// update that lands at zero requests an immediate passive notification.
+/// Aggregate overflow is `einval`, even though each encoded delta fits `i16`.
+pub(crate) fn transition_active_mode(
+    current: ActiveMode,
+    update: ParsedActiveOpt,
+) -> Result<(ActiveMode, bool), ()> {
+    match update {
+        ParsedActiveOpt::Mode(mode) => Ok((mode, false)),
+        ParsedActiveOpt::Delta(delta) => {
+            let count = match current {
+                ActiveMode::Multi(n) => i32::try_from(n).map_err(|_| ())?,
+                ActiveMode::Passive | ActiveMode::Once | ActiveMode::True => 0,
+            };
+            let next = count + i32::from(delta);
+            if !(i32::from(i16::MIN)..=i32::from(i16::MAX)).contains(&next) {
+                return Err(());
+            }
+            if next <= 0 {
+                Ok((ActiveMode::Passive, true))
+            } else {
+                Ok((ActiveMode::Multi(next as u32), false))
+            }
+        }
+    }
 }
 
 /// The outcome of parsing one `setopts` list entry.
@@ -7894,7 +7947,10 @@ mod tests {
                         &registry,
                         state,
                         None,
-                        ActiveMode::Passive,
+                        InitialActive {
+                            mode: ActiveMode::Passive,
+                            notify_passive: false,
+                        },
                     ))
                 })
                 .await
