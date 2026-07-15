@@ -371,9 +371,9 @@ pub mod process {
     //! async, thread, and fiber process tiers are available and still evolving.
     //! Scheduler-level integration stays in the runtime crates that own it.
     //!
-    //! [`Node`] spawn methods return a VM-scoped [`ProcessHandle`]. Call or send
-    //! through the handle directly, or pass it as a [`NodeDest`] to the `Node`
-    //! that created it. Independent local VMs can produce equal canonical
+    //! [`Node`] spawn methods return a VM-scoped [`ProcessHandle`]. Call, cast,
+    //! or send through the handle directly, or pass it as a [`NodeDest`] to the
+    //! `Node` that created it. Independent local VMs can produce equal canonical
     //! [`Pid`] values, so `Node` does not accept an unbound raw pid as a
     //! destination. Use [`Node::assume_pid_scope`] when a trusted protocol
     //! supplies a raw pid that should be routed through that node. This does
@@ -444,9 +444,10 @@ pub mod process {
     //! callbacks speak the [`codec`](crate::codec), not raw terms. List request
     //! types with [`calls!`](calls), then implement [`HandleCall<R>`](HandleCall)
     //! for each one; its [`Request`](crate::messaging::Request) determines the
-    //! [`TypedCallReply`] type. `handle_cast` / `handle_info` receive decoded
-    //! protocol values. The service owns its state, so callbacks update it through
-    //! `&mut self` and return only a [`TypedCallReply`] or [`TypedAction`]. Unknown
+    //! [`TypedCallReply`] type. `ProcessHandle::cast` and `Node::cast` deliver
+    //! decoded values to `handle_cast`; a bare send goes to `handle_info`. The
+    //! service owns its state, so callbacks update it through `&mut self` and
+    //! return only a [`TypedCallReply`] or [`TypedAction`]. Unknown
     //! calls stop with `{bad_call, Request}` by default; unknown casts and info
     //! messages are dropped. Override the matching channel-specific foreign
     //! callback when the service intentionally accepts an open protocol.

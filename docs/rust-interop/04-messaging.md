@@ -173,13 +173,14 @@ dropped, the alias and monitor are cancelled and a later reply is dropped.
 Treat reply delivery failure as part of the server's policy: a disappearing
 caller is often normal, but some applications may choose to stop or log.
 
-## Send messages and make calls
+## Send messages, cast, and make calls
 
-Use `send` for fire-and-forget delivery and `call` when a typed reply is part of
-the protocol:
+Use `send` for a bare mailbox message, `cast` for a gen_server cast, and `call`
+when a typed reply is part of the protocol:
 
 ```rust
 process.send(notification).await?;
+process.cast(update).await?;
 
 let reply = process
     .call(Add { left: 20, right: 22 }, Duration::from_secs(2))
@@ -191,6 +192,7 @@ The same operations are available on `Node` when the destination is not a
 
 ```rust
 node.send(atom("worker"), notification).await?;
+node.cast(atom("worker"), update).await?;
 
 let reply = node
     .call(
@@ -201,18 +203,21 @@ let reply = node
     .await?;
 ```
 
-Sending to a dead pid succeeds silently, as it does with BEAM's `!` operator.
-Errors report dispatch or destination-resolution failures, not remote process
+`send` delivers its value unchanged, so a gen_server handles it through
+`handle_info`. `cast` adds the standard `{'$gen_cast', Message}` envelope, so
+the same server handles its decoded payload through `handle_cast`. Both are
+fire-and-forget: sending or casting to a dead pid succeeds silently, and errors
+report dispatch or destination-resolution failures rather than process
 liveness. Calls monitor the resolved server before sending. They return
 `CallError::ServerDown` with `noproc` for an absent target, the exact BEAM reason
 when the server exits, or `noconnection` when a remote peer disappears, in
 addition to timeout, VM shutdown, invalid reply-envelope, and reply-decoding
 failures.
 
-Blocking callers use `ProcessHandle::call_blocking`, `Node::call_blocking`, or
-their `send_blocking` counterparts. Blocking calls require a timeout and drop
-their reply alias when it expires. A blocking send waits for ingress capacity,
-not for the receiver to consume the message. They run directly on ordinary OS
+Blocking callers use the corresponding `call_blocking`, `cast_blocking`, and
+`send_blocking` methods. Blocking calls require a timeout and drop their reply
+alias when it expires. Blocking casts and sends wait for ingress capacity, not
+for the receiver to consume the message. They run directly on ordinary OS
 threads and Tokio blocking-pool threads. A direct multi-thread Tokio call hands
 its worker off; a direct current-thread-runtime call panics. Prefer the async
 methods from async code. DREAM scheduler slots and fibers must use their own
@@ -260,9 +265,10 @@ pid. It does not look up the process or check locality, liveness, or
 reachability. Use `process.pid()` when the canonical identity is needed in a
 message or log; `ProcessHandle` also implements `Encode` as that pid.
 
-Async `Node::send` and `Node::call` resolve `global` and `via` destinations by
-calling the registry's `whereis_name/1`. Blocking sends and calls cannot run
-that async resolver and return `NeedsAsyncResolver` for those two forms.
+Async `Node::send`, `Node::cast`, and `Node::call` resolve `global` and `via`
+destinations by calling the registry's `whereis_name/1`. Their blocking forms
+cannot run that async resolver and return `NeedsAsyncResolver` for those two
+destination forms.
 
 ### `Dest` inside a process home
 

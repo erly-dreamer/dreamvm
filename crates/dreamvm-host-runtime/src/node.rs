@@ -24,10 +24,11 @@
 //!   to a fan-out and return an ordered [`MultiCallOutcome`] for every
 //!   destination, including the full [`CallError`] for failures.
 //! - [`Node::send`] is fire-and-forget `!` (a gen_server sees it as
-//!   `handle_info`). The async `call`/`send` resolve a `{global, Name}` /
-//!   `{via, Mod, Name}` dest to a pid via `Mod:whereis_name` eval; the blocking
-//!   `call_blocking` cannot await that eval, so those dests stay a typed
-//!   `NodeDestError::NeedsAsyncResolver` there.
+//!   `handle_info`), while [`Node::cast`] wraps the payload in the standard
+//!   `'$gen_cast'` envelope. The async call, cast, and send methods resolve a
+//!   `{global, Name}` / `{via, Mod, Name}` destination via `Mod:whereis_name`
+//!   eval. Their blocking counterparts cannot await that resolver, so those
+//!   destinations stay a typed `NodeDestError::NeedsAsyncResolver` there.
 //! - [`Node::spawn_gen_server`] launches a native gen_server and returns a
 //!   VM-scoped [`ProcessHandle`].
 //! - [`Node::intern_atom`] admits a runtime-selected atom name through this
@@ -630,6 +631,23 @@ impl ProcessHandle {
     /// Follows [`Node::send_blocking`]'s runtime-context contract.
     pub fn send_blocking(&self, msg: impl Encode) -> Result<(), SendError> {
         self.node.send_blocking(self, msg)
+    }
+
+    /// Cast a message to this process without waiting for a reply.
+    ///
+    /// A gen_server receives the encoded payload through `handle_cast`, unlike
+    /// [`Self::send`], which delivers a bare message through `handle_info`.
+    pub async fn cast(&self, msg: impl Encode) -> Result<(), SendError> {
+        self.node.cast(self, msg).await
+    }
+
+    /// Blocking counterpart to [`Self::cast`].
+    ///
+    /// # Panics
+    ///
+    /// Follows [`Node::cast_blocking`]'s runtime-context contract.
+    pub fn cast_blocking(&self, msg: impl Encode) -> Result<(), SendError> {
+        self.node.cast_blocking(self, msg)
     }
 
     fn belongs_to(&self, node: &Node) -> bool {
@@ -1840,8 +1858,12 @@ impl Node {
     /// recalled.
     pub async fn send(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
         let term = OffHeapTerm::detach(&encode_owned_to_term(msg));
+        self.send_encoded(to.into_node_dest(), term).await
+    }
+
+    async fn send_encoded(&self, to: NodeDest, term: OffHeapTerm) -> Result<(), SendError> {
         let dest = self
-            .resolve_dest(to.into_node_dest(), Self::RESOLVE_TIMEOUT)
+            .resolve_dest(to, Self::RESOLVE_TIMEOUT)
             .await
             .map_err(SendError::Resolve)?;
         self.eval
@@ -1862,15 +1884,56 @@ impl Node {
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
     /// Multi-thread Tokio tasks hand their worker off while this call runs.
     pub fn send_blocking(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
+        let term = OffHeapTerm::detach(&encode_owned_to_term(msg));
+        self.send_encoded_blocking(to.into_node_dest(), term)
+    }
+
+    fn send_encoded_blocking(&self, to: NodeDest, term: OffHeapTerm) -> Result<(), SendError> {
         crate::blocking::run(|| {
-            let term = OffHeapTerm::detach(&encode_owned_to_term(msg)).into_term();
             let dest = self
-                .resolve_dest_blocking(to.into_node_dest())
+                .resolve_dest_blocking(to)
                 .map_err(SendError::Destination)?;
             self.eval
-                .send_blocking(dest, term)
+                .send_blocking(dest, term.into_term())
                 .map_err(SendError::Dispatch)
         })
+    }
+
+    /// Cast `msg` to `to` without waiting for a reply, awaiting ingress
+    /// capacity.
+    ///
+    /// DREAM sends the standard `{'$gen_cast', Msg}` envelope, so a gen_server
+    /// receives the decoded payload through `handle_cast`. Like [`Self::send`],
+    /// successful dispatch does not confirm that the destination is alive or
+    /// that it handled the message.
+    ///
+    /// Global and `via` destinations use the same asynchronous resolver as
+    /// [`Self::send`].
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the returned future before the cast is accepted abandons the
+    /// operation. Once it returns `Ok(())`, the message is queued and cannot be
+    /// recalled.
+    pub async fn cast(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
+        let envelope = build_gen_cast_envelope(encode_owned_to_term(msg));
+        self.send_encoded(to.into_node_dest(), OffHeapTerm::detach(&envelope))
+            .await
+    }
+
+    /// Cast `msg` synchronously, waiting only for VM ingress capacity.
+    ///
+    /// Process handles, local names, and `{Name, Node}` destinations are
+    /// supported. Global and `via` names require the async resolver and return
+    /// [`SendError::Destination`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
+    pub fn cast_blocking(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
+        let envelope = build_gen_cast_envelope(encode_owned_to_term(msg));
+        self.send_encoded_blocking(to.into_node_dest(), OffHeapTerm::detach(&envelope))
     }
 
     /// The default bound on a `{global,_}`/`{via,_,_}` resolver eval for a
@@ -3359,7 +3422,7 @@ impl std::error::Error for CallError {
     }
 }
 
-/// Why a [`Node::send`] could not be delivered.
+/// Why a [`Node::send`] or [`Node::cast`] could not be delivered.
 #[derive(Debug)]
 pub enum SendError {
     /// The send could not be queued onto the VM's ingress lane.
@@ -3433,6 +3496,15 @@ fn build_gen_call_envelope(caller: &Pid, alias: &Ref, req: Term) -> Term {
     );
     let from = Term::tuple(vec![Term::pid(DreamPid::new(caller.clone())), alias_tag]);
     Term::tuple(vec![gen_call, from, req])
+}
+
+/// Build the standard `{'$gen_cast', Msg}` envelope. The caller detaches the
+/// complete envelope once before it crosses the scheduler ingress boundary.
+fn build_gen_cast_envelope(msg: Term) -> Term {
+    Term::tuple2(
+        Term::atom_indexed(AtomIndex::pack(Atom::known("$gen_cast"), 0, 0)),
+        msg,
+    )
 }
 
 /// Decode a `{Tag, Reply}` gen_call reply into `T`.

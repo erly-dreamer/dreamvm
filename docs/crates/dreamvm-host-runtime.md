@@ -103,7 +103,9 @@ wrong process table. `Node::assume_pid_scope` explicitly asserts that a raw pid
 should be routed through this node; it does not check locality, liveness, or
 reachability. Equality and hashing use both the pid and the identity of that
 private VM scope, so clones are the same key while colliding pids from separate
-VMs remain distinct.
+VMs remain distinct. Calls, casts, and bare sends are available through either
+the handle or its `Node`. Casts and sends share destination resolution and
+bounded ingress; only the cast's standard `'$gen_cast'` envelope differs.
 
 Dynamic atom names use the same ownership boundary. `Node::intern_atom`
 admits a runtime-selected name through that VM's atom table and returns the
