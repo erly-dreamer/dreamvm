@@ -1067,6 +1067,7 @@ fn payload_string(payload: Box<dyn std::any::Any + Send>) -> String {
 /// options compile-time facts: only a fiber spec has [`stack_size`](Self::stack_size),
 /// and every spec is started through [`Node::spawn_process`](crate::Node::spawn_process)
 /// without repeating the home at the call site.
+#[must_use = "a process specification does nothing until it is spawned or added to a supervisor"]
 pub struct ProcessSpec<H> {
     pub(crate) registration: Option<Atom>,
     pub(crate) home: H,
@@ -1212,7 +1213,6 @@ impl<H> ProcessSpec<H> {
     }
 
     /// Apply process-local pending-message and pending-signal limits.
-    #[must_use]
     pub fn pending_work_limits(mut self, limits: PendingWorkLimits) -> Self {
         self.pending_work_limits = limits;
         self

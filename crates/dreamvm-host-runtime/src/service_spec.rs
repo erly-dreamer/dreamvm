@@ -83,6 +83,7 @@ where
 /// constructors reserve the pid and optional name first, then run their future
 /// on the VM-owned Tokio runtime without holding up the scheduler.
 #[derive(Clone)]
+#[must_use = "a service specification does nothing until it is spawned or added to a supervisor"]
 pub struct ServiceSpec {
     registration: Option<Atom>,
     pending_work_limits: PendingWorkLimits,
@@ -314,14 +315,12 @@ impl ServiceSpec {
     }
 
     /// Register each service instance under `name`.
-    #[must_use]
     pub fn registered(mut self, name: Atom) -> Self {
         self.registration = Some(name);
         self
     }
 
     /// Apply process-local pending-message and pending-signal limits.
-    #[must_use]
     pub fn pending_work_limits(mut self, limits: PendingWorkLimits) -> Self {
         self.pending_work_limits = limits;
         self

@@ -25,6 +25,7 @@ type OneShotSource = Box<
 /// the description can be started only once and cannot be placed under a
 /// supervisor. Use [`ServiceSpec`](crate::ServiceSpec) when DREAM must construct
 /// fresh state for restarts.
+#[must_use = "a service start description does nothing until it is spawned"]
 pub struct ServiceStart {
     registration: Option<Atom>,
     pending_work_limits: PendingWorkLimits,
@@ -70,14 +71,12 @@ impl ServiceStart {
     }
 
     /// Register the service under `name` when it starts.
-    #[must_use]
     pub fn registered(mut self, name: Atom) -> Self {
         self.registration = Some(name);
         self
     }
 
     /// Apply process-local pending-message and pending-signal limits.
-    #[must_use]
     pub fn pending_work_limits(mut self, limits: PendingWorkLimits) -> Self {
         self.pending_work_limits = limits;
         self

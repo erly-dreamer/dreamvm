@@ -307,6 +307,7 @@ enum ChildSource {
 /// docs), `significant => false`, and `shutdown => 5000` for a worker /
 /// `infinity` for a supervisor. The setters override individual knobs.
 #[derive(Clone)]
+#[must_use = "a child specification does nothing until it is added to or started by a supervisor"]
 pub struct Child {
     spec: AuthoredChildSpec,
     source: ChildSource,
@@ -385,13 +386,6 @@ impl Child {
         }
     }
 
-    /// Override the supervisor-internal child id (defaults to the id passed to
-    /// the constructor).
-    pub fn id(mut self, id: Atom) -> Self {
-        self.spec.id = id;
-        self
-    }
-
     /// Set the restart type (`permanent` / `transient` / `temporary`). Defaults
     /// to `permanent`.
     pub fn restart(mut self, restart_type: RestartType) -> Self {
@@ -464,6 +458,7 @@ impl Child {
 /// Cloneable: a nested-supervisor child holds a `SupervisorSpec` that is
 /// re-lowered on each (re)start of that child.
 #[derive(Clone)]
+#[must_use = "a supervisor specification does nothing until it is spawned or nested"]
 pub struct SupervisorSpec {
     name: Option<Atom>,
     strategy: SupervisorStrategy,
@@ -774,12 +769,10 @@ mod tests {
             Atom::known("worker"),
             ServiceSpec::gen_server::<Worker>(EtfTerm::Nil),
         )
-        .id(Atom::known("custom_id"))
         .restart(RestartType::Transient)
         .shutdown(Shutdown::BrutalKill)
         .modules(Modules::List(vec![Atom::known("module")]))
         .significant(true);
-        assert_eq!(tuned.spec.id, Atom::known("custom_id"));
         assert_eq!(tuned.spec.restart_type, RestartType::Transient);
         assert_eq!(tuned.spec.shutdown, Shutdown::BrutalKill);
         assert_eq!(
