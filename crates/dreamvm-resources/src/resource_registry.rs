@@ -8,10 +8,11 @@
 //! ## Weak, not strong
 //!
 //! The registry holds `Weak<dyn OwnerDownHook>`, never a strong handle. A
-//! strong clone would pin the resource against GC (the exact leak the socket
-//! table has to actively sweep); with a `Weak`, a resource whose last term
-//! reference is collected while its owner is still alive is dropped normally,
-//! and the dead weak is simply skipped at owner-down time.
+//! strong clone would pin the resource against GC. Each resource keeps a small
+//! registration token that removes its weak entry when the resource closes or
+//! its last handle disappears. The token also holds the registry weakly, so a
+//! resource cannot retain the VM that created it. A dead weak encountered in a
+//! race with owner-down dispatch is harmless and is skipped.
 //!
 //! ## Install discipline
 //!
@@ -98,10 +99,41 @@ impl ResourceOwnerRegistry {
             .insert(identity, hook);
     }
 
+    pub(crate) fn register_resource(
+        self: &Arc<Self>,
+        owner: Pid,
+        hook: Weak<dyn OwnerDownHook>,
+    ) -> OwnerRegistration {
+        let identity = hook.as_ptr() as *const () as usize;
+        self.register(owner.clone(), hook);
+        OwnerRegistration {
+            registry: Arc::downgrade(self),
+            identity,
+            owner,
+        }
+    }
+
+    fn unregister(&self, identity: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(owner) = state.owner_by_hook.remove(&identity) else {
+            return;
+        };
+        let remove_owner = state.by_owner.get_mut(&owner).is_some_and(|hooks| {
+            hooks.remove(&identity);
+            hooks.is_empty()
+        });
+        if remove_owner {
+            state.by_owner.remove(&owner);
+        }
+    }
+
     /// Fire every owner-down hook registered for `owner`, then forget them.
     /// Returns the number of hooks that actually fired (live + upgradeable).
     ///
-    /// Dead weaks (resource already GC-collected) are skipped. Called from the
+    /// Dead weaks from a concurrent final drop are skipped. Called from the
     /// scheduler exit sweep before the GC force-close. Draining the entry makes
     /// the fire idempotent per owner: a second exit-sweep pass for the same pid
     /// finds nothing.
@@ -127,9 +159,10 @@ impl ResourceOwnerRegistry {
         fired
     }
 
-    /// Prune dead weaks and drop empty owner entries. Not on any hot path;
-    /// exposed for a periodic sweep / tests. The live-count observability comes
-    /// from `dreamvm:resource_info`, so this is housekeeping only.
+    /// Prune dead weaks and drop empty owner entries.
+    ///
+    /// Normal resource close and drop paths deregister directly. This remains
+    /// as defensive housekeeping and is not required on a production hot path.
     pub fn compact(&self) {
         let mut state = self
             .state
@@ -159,6 +192,41 @@ impl ResourceOwnerRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .by_owner
             .len()
+    }
+
+    /// Number of resource hooks currently held (test / diagnostic).
+    pub fn tracked_resources(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owner_by_hook
+            .len()
+    }
+}
+
+/// The information a resource needs to remove itself from its VM's registry.
+///
+/// This deliberately holds a `Weak` registry reference: keeping a resource
+/// handle outside its originating VM must not extend that VM's lifetime.
+pub(crate) struct OwnerRegistration {
+    registry: Weak<ResourceOwnerRegistry>,
+    identity: usize,
+    owner: Pid,
+}
+
+impl OwnerRegistration {
+    pub(crate) fn matches(&self, registry: &Arc<ResourceOwnerRegistry>, owner: &Pid) -> bool {
+        self.owner == *owner && self.registry.ptr_eq(&Arc::downgrade(registry))
+    }
+
+    pub(crate) fn belongs_to(&self, registry: &Arc<ResourceOwnerRegistry>) -> bool {
+        self.registry.ptr_eq(&Arc::downgrade(registry))
+    }
+
+    pub(crate) fn unregister(self) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.unregister(self.identity);
+        }
     }
 }
 

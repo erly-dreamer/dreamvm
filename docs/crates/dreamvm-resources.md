@@ -56,11 +56,16 @@ VM's `ResourceOwnerRegistry`. During process cleanup the scheduler removes that
 owner's entry and fires every still-live hook before process-heap teardown.
 
 The owner registry stores only `Weak` handles. Tracking must not keep a
-resource alive after its last BEAM or Rust handle disappears. A resource has
-one tracked owner: registering the same owner twice is idempotent, and tracking
-a new owner replaces the old registration. Hook dispatch catches panics.
-`Drop` may run on any thread; owner-visible scheduler work belongs in
-`OnOwnerDown`, and both paths must tolerate being followed by the other.
+resource alive after its last BEAM or Rust handle disappears, and a resource's
+registration token holds the registry weakly so it cannot retain its VM.
+Explicit close and final handle drop remove the registry entry directly; a
+long-lived owner therefore does not accumulate dead hooks or `Arc` control
+blocks. A resource has one tracked owner: registering the same owner twice is
+idempotent, tracking a new owner replaces the old registration, and tracking
+through a different VM registry first removes the old VM's entry. Tracking an
+already-closed resource is a no-op. Hook dispatch catches panics. `Drop` may run
+on any thread; owner-visible scheduler work belongs in `OnOwnerDown`, and both
+paths must tolerate being followed by the other.
 
 ## VM-owned state
 
@@ -189,7 +194,8 @@ are investigation tools, not behavior switches.
 Ordinary tests cover resource close/drop/downcast/poison behavior, per-VM state
 isolation, queue routing, active socket modes, owner-down hooks, metrics, and
 environment handling. `tests/nif_resource_lifecycle.rs` exercises counted and
-owner-tracked resource lifecycles.
+owner-tracked resource lifecycles, including immediate deregistration,
+concurrent owner changes, and transfers between VM registries.
 
 The `cfg(loom)` test binaries model the shared concurrency seams:
 

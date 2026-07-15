@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use crate::erased::ErasedResource;
 use crate::error::ResourceError;
 use crate::nif_resource::{NifResource, OnOwnerDown};
-use crate::resource_registry::OwnerDownHook;
+use crate::resource_registry::{OwnerDownHook, OwnerRegistration};
 // ResourceRef re-exported from dreamvm-term; used in as_resource_ref() below.
 use crate::resource_ref::ResourceRef;
 use dreamvm_term::Pid;
@@ -55,6 +55,9 @@ pub(crate) struct ResourceInner<T: ResourceState> {
     /// (a force-closed but still-referenced resource still counts until its last
     /// `Arc` is gone, matching OTP's "collected when the last handle drops").
     count: Option<&'static AtomicUsize>,
+    /// Current owner-down registration, when this resource opted into one.
+    /// The token holds the registry weakly so a resource cannot retain its VM.
+    owner_registration: Mutex<Option<OwnerRegistration>>,
 }
 
 impl<T: ResourceState> ResourceInner<T> {
@@ -63,6 +66,7 @@ impl<T: ResourceState> ResourceInner<T> {
             value: Mutex::new(Some(value)),
             type_name: std::any::type_name::<T>(),
             count: None,
+            owner_registration: Mutex::new(None),
         }
     }
 
@@ -74,6 +78,7 @@ impl<T: ResourceState> ResourceInner<T> {
             value: Mutex::new(Some(value)),
             type_name: std::any::type_name::<T>(),
             count: Some(count),
+            owner_registration: Mutex::new(None),
         }
     }
 }
@@ -101,10 +106,20 @@ impl<T: ResourceState> ErasedResource for ResourceInner<T> {
         // never unwind into the GC collector (`force_close` is called from the
         // GC drop hook). The value's storage is reclaimed regardless; only the
         // panic is contained.
+        // Serialize close with owner changes. Once the resource is closed,
+        // `track_owner` must not be able to install a fresh dead hook.
+        let mut registration = self
+            .owner_registration
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(registration) = registration.take() {
+            registration.unregister();
+        }
         let taken = match self.value.lock() {
             Ok(mut guard) => guard.take(),
             Err(poisoned) => poisoned.into_inner().take(),
         };
+        drop(registration);
         drop_caught(taken);
     }
 
@@ -120,6 +135,16 @@ impl<T: ResourceState> ErasedResource for ResourceInner<T> {
 
 impl<T: ResourceState> Drop for ResourceInner<T> {
     fn drop(&mut self) {
+        // Remove the hook while its allocation identity is still unique. This
+        // also releases the registry's Weak control-block reference instead of
+        // retaining it until the owner exits.
+        let registration = match self.owner_registration.get_mut() {
+            Ok(slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(registration) = registration {
+            registration.unregister();
+        }
         // A panicking `T::drop` on the natural (last-`Arc`-gone) collection path
         // must not unwind into the GC / `Arc` drop machinery. Take
         // the value via `get_mut` (no lock needed under `&mut self`) and drop it
@@ -393,10 +418,42 @@ impl<T: OnOwnerDown> Resource<T> {
     /// whose owner changes (a hand-off analog to `controlling_process/2`) can
     /// re-register under the new owner. Re-registering replaces the previous
     /// owner and registering the same owner twice is a no-op. Registration
-    /// holds only a `Weak` handle, so it never pins the resource against GC.
+    /// holds only weak handles, so neither the resource nor its VM is kept alive
+    /// by tracking. Closing the resource removes its registration; tracking an
+    /// already-closed resource is a no-op.
     pub fn track_owner(&self, owner: Pid) {
         let hook: std::sync::Weak<dyn OwnerDownHook> = Arc::downgrade(&self.inner) as _;
-        crate::resource_registry::current_or_fallback().register(owner, hook);
+        let registry = crate::resource_registry::current_or_fallback();
+        let mut registration = self
+            .inner
+            .owner_registration
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        // Closing and owner changes take this lock in the same order. A close
+        // that won the race leaves no value to track, while a track that won is
+        // removed by the following close.
+        let is_open = match self.inner.value.lock() {
+            Ok(value) => value.is_some(),
+            Err(_) => false,
+        };
+        if !is_open {
+            return;
+        }
+        if registration
+            .as_ref()
+            .is_some_and(|current| current.matches(&registry, &owner))
+        {
+            return;
+        }
+
+        let previous = registration.take();
+        if let Some(previous) = previous
+            && !previous.belongs_to(&registry)
+        {
+            previous.unregister();
+        }
+        *registration = Some(registry.register_resource(owner, hook));
     }
 }
 

@@ -21,7 +21,8 @@
 //! [`NifResource`] adds registered per-type live counts. [`OnOwnerDown`] is a
 //! separate opt-in lifecycle callback fired by the scheduler through
 //! [`ResourceOwnerRegistry`]. The registry holds weak handles so tracking an
-//! owner never pins a resource against collection.
+//! owner never pins a resource against collection or retains its VM. Closing a
+//! resource or dropping its last handle removes the registration immediately.
 //!
 //! # Sans-IO
 //!

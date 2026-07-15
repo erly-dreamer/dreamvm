@@ -166,7 +166,7 @@ fn panicking_drop_is_caught_on_natural_drop() {
 }
 
 // ---------------------------------------------------------------------------
-// Owner-down: fires once, before GC force-close, skips dead weaks
+// Owner-down: fires once, before GC force-close, and follows resource lifetime
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -294,7 +294,7 @@ fn concurrent_owner_updates_leave_one_registration() {
 }
 
 #[test]
-fn owner_down_skips_a_resource_already_collected() {
+fn dropping_a_resource_deregisters_before_owner_down() {
     let reg = Arc::new(ResourceOwnerRegistry::new());
     resource_registry::set_current_registry(Arc::clone(&reg));
 
@@ -306,13 +306,86 @@ fn owner_down_skips_a_resource_already_collected() {
     });
     res.track_owner(pid(2));
 
-    // Resource is collected while its owner is still alive: the weak dies.
+    // Resource is collected while its owner is still alive: its hook leaves
+    // both registry indexes immediately.
     drop(res);
     assert_eq!(drops.load(Ordering::SeqCst), 1, "collected normally");
+    assert_eq!(reg.tracked_resources(), 0);
+    assert_eq!(reg.tracked_owners(), 0);
 
-    // Owner exits later: nothing to fire (weak is dead), no panic, no re-drop.
+    // Owner exits later: nothing remains to fire, and the value is not dropped
+    // again.
     assert_eq!(reg.fire_owner_down(&pid(2)), 0);
     assert_eq!(owner_downs.load(Ordering::SeqCst), 0);
+
+    resource_registry::clear_current_registry();
+}
+
+#[test]
+fn dropped_resources_do_not_accumulate_under_a_long_lived_owner() {
+    let reg = Arc::new(ResourceOwnerRegistry::new());
+    resource_registry::set_current_registry(Arc::clone(&reg));
+    let owner = pid(22);
+
+    for _ in 0..1_000 {
+        let res = Resource::new_nif(Widget {
+            owner_downs: Arc::new(AtomicUsize::new(0)),
+            drops: Arc::new(AtomicUsize::new(0)),
+        });
+        res.track_owner(owner.clone());
+        drop(res);
+        assert_eq!(reg.tracked_resources(), 0);
+    }
+    assert_eq!(reg.tracked_owners(), 0);
+
+    resource_registry::clear_current_registry();
+}
+
+#[test]
+fn tracking_in_a_new_vm_registry_removes_the_old_vm_registration() {
+    let old_reg = Arc::new(ResourceOwnerRegistry::new());
+    let new_reg = Arc::new(ResourceOwnerRegistry::new());
+    let owner_downs = Arc::new(AtomicUsize::new(0));
+    let res = Resource::new_nif(Widget {
+        owner_downs: Arc::clone(&owner_downs),
+        drops: Arc::new(AtomicUsize::new(0)),
+    });
+    let old_owner = pid(23);
+    let new_owner = pid(24);
+
+    resource_registry::set_current_registry(Arc::clone(&old_reg));
+    res.track_owner(old_owner.clone());
+    resource_registry::set_current_registry(Arc::clone(&new_reg));
+    res.track_owner(new_owner.clone());
+
+    assert_eq!(old_reg.tracked_resources(), 0);
+    assert_eq!(old_reg.tracked_owners(), 0);
+    assert_eq!(new_reg.tracked_resources(), 1);
+    assert_eq!(old_reg.fire_owner_down(&old_owner), 0);
+    assert_eq!(new_reg.fire_owner_down(&new_owner), 1);
+    assert_eq!(owner_downs.load(Ordering::SeqCst), 1);
+
+    resource_registry::clear_current_registry();
+}
+
+#[test]
+fn a_closed_resource_cannot_acquire_an_owner_registration() {
+    let reg = Arc::new(ResourceOwnerRegistry::new());
+    resource_registry::set_current_registry(Arc::clone(&reg));
+    let res = Resource::new_nif(Widget {
+        owner_downs: Arc::new(AtomicUsize::new(0)),
+        drops: Arc::new(AtomicUsize::new(0)),
+    });
+    res.track_owner(pid(25));
+    assert_eq!(reg.tracked_resources(), 1);
+    let surviving_handle = res.clone();
+
+    res.close();
+    assert_eq!(reg.tracked_resources(), 0);
+    surviving_handle.track_owner(pid(26));
+
+    assert_eq!(reg.tracked_resources(), 0);
+    assert_eq!(reg.tracked_owners(), 0);
 
     resource_registry::clear_current_registry();
 }
