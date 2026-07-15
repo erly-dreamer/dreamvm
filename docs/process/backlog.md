@@ -221,16 +221,24 @@ Current quality-of-life candidates:
   the aggregates once and account that one walk. For each remaining family,
   distinguish a baseline-only OTP operation from one that reports work or
   yields; do not substitute the cost of a registered fallback stub.
-- **Quiescence-fence migration and aggregate oracles.** The applied fence now
+- **Quiescence-fence aggregate oracle.** The applied fence now
   waits for every scheduler and repeats when the VM-wide cross-scheduler
   activity generation changes during a round. Deterministic tests cover the
   original sibling-exit/query race and a transitive exit routed to a scheduler
-  that had already arrived. Add two focused structural oracles: migration of a
-  target between effect routing and application, and a node-wide aggregate with
-  one deliberately delayed sibling. A stopped participant already reports
-  failure instead of stranding the waiter; cover an offline worker alongside
-  the migration oracle. Keep these free of timing sleeps; the tests should drive
-  individual scheduler turns as the existing sibling regressions do.
+  that had already arrived. Migration coverage moves a target between effect
+  routing and application, then proves its offline prior owner services the
+  repeat marker without acknowledging early or stranding the waiter. The
+  remaining structural oracle is a node-wide aggregate with one deliberately
+  delayed sibling. Keep it free of timing sleeps and drive individual scheduler
+  turns as the existing regressions do.
+- **Offline scheduler auxiliary ingress.** Fence fan-out has an explicit
+  control wake, but ordinary delivery and query ingress can still reach a
+  parked process owned by an offline worker while `run_one_gated` has no local
+  runnable work. Determine whether taking a worker offline should migrate every
+  resident process or let that worker drain auxiliary ingress and evacuate only
+  newly-runnable work. Start with a parked receiver on the worker being taken
+  offline, send from an online sibling, and prove delivery without letting the
+  offline worker execute ordinary process reductions.
 - **Trap continuations for bulk BIFs.** Several OTP-trapping operations now
   charge proportional reductions in DREAM, but the Rust body still completes
   in one scheduler turn before that reduction debt takes effect. This keeps

@@ -504,6 +504,8 @@ impl Scheduler {
     /// - if pinned residue remains runnable (a port owner / mid-trap process that
     ///   could not migrate -- OTP's `ERTS_RUNQ_BOUND_FLAG` analogue), runs ONE
     ///   slot to service it (never stranding it), returning that slot's result;
+    /// - if a scheduler-set quiescence marker is waiting, runs the normal drive
+    ///   path until that marker reaches an applied-quiescent point; and
     /// - otherwise returns [`RunResult::Drained`] so the caller parks on the
     ///   existing bounded park -- the offline scheduler is now genuinely idle and
     ///   pulls no work.
@@ -521,11 +523,12 @@ impl Scheduler {
         // Offline (surplus scheduler under a reduced online count): shed work to
         // the online schedulers instead of pulling the next process.
         self.evacuate_offline_to_online(online);
-        // Pinned residue that could not migrate must still be serviced -- run a
-        // slot for it rather than parking on top of stranded work. When nothing
-        // runnable remains, report Drained so the caller's bounded park engages
-        // and this thread goes genuinely idle.
-        if self.pool.has_runnable() {
+        // Pinned residue and fence control work must still be serviced. The
+        // dedicated wake bit does not make arbitrary host ingress pull work on
+        // an offline scheduler; it is set only when another scheduler sends a
+        // quiescence marker. A pending local fence keeps driving until the
+        // ordinary Drained path completes its applied-quiescence round.
+        if self.pool.has_runnable() || self.kernel.needs_quiescence_drive() {
             self.run_one()
         } else {
             RunResult::Drained

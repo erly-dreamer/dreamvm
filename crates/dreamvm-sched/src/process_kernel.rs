@@ -66,6 +66,7 @@ struct HostOpRouter {
     notifies: Vec<Arc<tokio::sync::Notify>>,
     home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
     activity_generation: Arc<AtomicU64>,
+    quiescence_wakes: Vec<Arc<AtomicBool>>,
 }
 
 enum NativeFiberPark {
@@ -99,6 +100,8 @@ pub struct ProcessKernel {
     bounded_tx: tokio::sync::mpsc::Sender<HostOp>,
     bounded_rx: tokio::sync::mpsc::Receiver<HostOp>,
     external_ingress_active: AtomicBool,
+    #[cfg(feature = "beam")]
+    quiescence_wake: Arc<AtomicBool>,
     pending_quiescence_acks: Vec<dreamvm_node_substrate::QuiescenceAck>,
     query_tx: std::sync::mpsc::Sender<SubstrateQuery>,
     query_rx: std::sync::mpsc::Receiver<SubstrateQuery>,
@@ -206,6 +209,8 @@ impl ProcessKernel {
             bounded_tx,
             bounded_rx,
             external_ingress_active: AtomicBool::new(false),
+            #[cfg(feature = "beam")]
+            quiescence_wake: Arc::new(AtomicBool::new(false)),
             pending_quiescence_acks: Vec::new(),
             query_tx,
             query_rx,
@@ -367,6 +372,7 @@ impl ProcessKernel {
         notifies: Vec<Arc<tokio::sync::Notify>>,
         home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
         activity_generation: Arc<AtomicU64>,
+        quiescence_wakes: Vec<Arc<AtomicBool>>,
     ) {
         self.host_op_router = Some(HostOpRouter {
             home,
@@ -374,7 +380,19 @@ impl ProcessKernel {
             notifies,
             home_of,
             activity_generation,
+            quiescence_wakes,
         });
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn quiescence_wake_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.quiescence_wake)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn needs_quiescence_drive(&self) -> bool {
+        self.quiescence_wake.swap(false, Ordering::AcqRel)
+            || !self.pending_quiescence_acks.is_empty()
     }
 
     /// Forward a substrate timer operation to the scheduler that owns its
@@ -854,13 +872,19 @@ impl ProcessKernel {
         if ack.arm(participants, generation)
             && let Some(router) = &self.host_op_router
         {
-            for (home, (sender, notify)) in router.senders.iter().zip(&router.notifies).enumerate()
+            for (home, ((sender, notify), wake)) in router
+                .senders
+                .iter()
+                .zip(&router.notifies)
+                .zip(&router.quiescence_wakes)
+                .enumerate()
             {
                 if home != router.home
                     && sender
                         .send(HostOp::QuiescenceFence { ack: ack.clone() })
                         .is_ok()
                 {
+                    wake.store(true, Ordering::Release);
                     notify.notify_one();
                 }
             }
@@ -877,11 +901,17 @@ impl ProcessKernel {
             });
             if ack.finish_round(generation) {
                 if let Some(router) = &self.host_op_router {
-                    for (sender, notify) in router.senders.iter().zip(&router.notifies) {
+                    for ((sender, notify), wake) in router
+                        .senders
+                        .iter()
+                        .zip(&router.notifies)
+                        .zip(&router.quiescence_wakes)
+                    {
                         if sender
                             .send(HostOp::QuiescenceFence { ack: ack.clone() })
                             .is_ok()
                         {
+                            wake.store(true, Ordering::Release);
                             notify.notify_one();
                         }
                     }

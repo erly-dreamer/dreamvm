@@ -2123,6 +2123,10 @@ impl Scheduler {
         self.kernel.raw_host_op_sender()
     }
 
+    pub(crate) fn quiescence_wake_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.kernel.quiescence_wake_handle()
+    }
+
     pub(crate) fn install_host_op_router(
         &mut self,
         home: usize,
@@ -2130,9 +2134,16 @@ impl Scheduler {
         notifies: Vec<Arc<tokio::sync::Notify>>,
         home_of: Arc<dyn Fn(&erly_symbols::Pid) -> usize + Send + Sync>,
         activity_generation: Arc<std::sync::atomic::AtomicU64>,
+        quiescence_wakes: Vec<Arc<std::sync::atomic::AtomicBool>>,
     ) {
-        self.kernel
-            .install_host_op_router(home, senders, notifies, home_of, activity_generation);
+        self.kernel.install_host_op_router(
+            home,
+            senders,
+            notifies,
+            home_of,
+            activity_generation,
+            quiescence_wakes,
+        );
     }
 
     /// Clone the runtime child-spawn request sender.

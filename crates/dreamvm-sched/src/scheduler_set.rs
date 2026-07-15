@@ -445,6 +445,10 @@ fn wire_scheduler_refs(
         .iter()
         .map(|s| s.raw_host_op_sender())
         .collect();
+    let quiescence_wakes: Vec<_> = scheds
+        .iter()
+        .map(|scheduler| scheduler.quiescence_wake_handle())
+        .collect();
     let cross_sched_activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     // Install the cross-scheduler outbox on every scheduler's table at N>1.
@@ -469,6 +473,7 @@ fn wire_scheduler_refs(
                 notifies.clone(),
                 Arc::clone(home_of),
                 Arc::clone(&cross_sched_activity),
+                quiescence_wakes.clone(),
             );
             let senders_for_i = senders.clone();
             let resolver = Arc::clone(home_of);

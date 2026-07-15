@@ -20,6 +20,8 @@
 //!   lands in `P`'s mailbox in order -- the forward-on-miss / proxy analogue.
 //! - The override directory names `T` as `P`'s home after migration, and is
 //!   scrubbed when `P` exits.
+//! - An applied-quiescence fence follows a linked exit carried through the
+//!   handoff, and an offline prior owner still services the repeat marker.
 //!
 //! Driven single-threaded (each `Scheduler::run_one` is stepped explicitly) so
 //! the slot-boundary exchange is deterministic; the real-thread concurrency of
@@ -27,14 +29,15 @@
 //! loom harnesses in `dreamvm-resources` (exhaustive interleavings).
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
-use dreamvm_node_substrate::SubstrateQuery;
+use dreamvm_node_substrate::{HostOp, QuiescenceAck, SubstrateQuery};
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::{Pid as DreamPid, ReprView, Term};
-use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, ReprView, Term};
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
 /// A module whose single 0-arity function parks forever in `receive` -- a
 /// genuine live table entry with a mailbox, never consuming. Mirrors the
@@ -90,6 +93,120 @@ fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
         }
     }
     pid
+}
+
+fn drain(scheduler: &mut Scheduler) {
+    for _ in 0..64 {
+        if matches!(scheduler.run_one(), RunResult::Drained) {
+            return;
+        }
+    }
+    panic!("scheduler did not drain within the test budget");
+}
+
+#[test]
+fn quiescence_follows_an_effect_across_migration_and_an_offline_prior_owner() {
+    const SOURCE: usize = 0;
+    const PRIOR_OWNER: usize = 1;
+
+    let placement: Arc<std::sync::Mutex<std::collections::HashMap<ErlPid, usize>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let placement_for_resolver = Arc::clone(&placement);
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let set = SchedulerSet::build_with_home_of(
+        primary,
+        2,
+        Arc::new(move |pid: &ErlPid| {
+            *placement_for_resolver
+                .lock()
+                .expect("placement poisoned")
+                .get(pid)
+                .unwrap_or(&SOURCE)
+        }),
+    );
+    let mut schedulers = set.into_schedulers();
+    for scheduler in &mut schedulers {
+        scheduler.set_steal_enabled(false);
+    }
+
+    let source = spawn_parked_receiver(&mut schedulers[SOURCE], "fence_source");
+    let target = spawn_parked_receiver(&mut schedulers[PRIOR_OWNER], "fence_target");
+    {
+        let mut placement = placement.lock().expect("placement poisoned");
+        placement.insert(source.clone(), SOURCE);
+        placement.insert(target.clone(), PRIOR_OWNER);
+    }
+
+    schedulers[SOURCE]
+        .host_op_sender()
+        .send(HostOp::Link {
+            from: source.clone(),
+            to: target.clone(),
+            ack: None,
+        })
+        .expect("source host-op lane remains alive");
+    drain(&mut schedulers[SOURCE]);
+    drain(&mut schedulers[PRIOR_OWNER]);
+
+    let fence = QuiescenceAck::new();
+    let ingress = schedulers[SOURCE].host_op_sender();
+    ingress
+        .send(HostOp::TerminateLocal {
+            pid: source,
+            reason: Some(OffHeapTerm::detach(&Term::atom(Atom::known(
+                "migration_boom",
+            )))),
+        })
+        .expect("source host-op lane remains alive");
+    ingress
+        .send(HostOp::QuiescenceFence { ack: fence.clone() })
+        .expect("source host-op lane remains alive");
+    drain(&mut schedulers[SOURCE]);
+    assert!(
+        !fence.is_acknowledged(),
+        "the prior owner has not applied or migrated the linked exit yet"
+    );
+
+    schedulers[PRIOR_OWNER]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::MigrateRequest {
+            pid: DreamPid::new(target.clone()),
+            requester_home: SOURCE,
+        });
+    drain(&mut schedulers[PRIOR_OWNER]);
+    assert!(
+        schedulers[PRIOR_OWNER]
+            .process_table()
+            .get(&target)
+            .is_none(),
+        "the old owner packed the target before applying its linked exit"
+    );
+    assert!(
+        !fence.is_acknowledged(),
+        "the migration handoff changed the activity generation and requires another round"
+    );
+
+    drain(&mut schedulers[SOURCE]);
+    assert!(
+        schedulers[SOURCE].process_table().get(&target).is_none(),
+        "the migrated target applied the carried exit on its new owner"
+    );
+    assert!(
+        !fence.is_acknowledged(),
+        "the repeat marker still needs the prior owner's participation"
+    );
+
+    schedulers[PRIOR_OWNER]
+        .vm_registries()
+        .online_schedulers
+        .store(1, Ordering::Relaxed);
+    assert!(!schedulers[PRIOR_OWNER].is_online());
+    let _ = schedulers[PRIOR_OWNER].run_one_gated();
+    assert!(
+        fence.is_acknowledged(),
+        "an offline prior owner must service the repeat marker instead of stranding the fence"
+    );
+    assert!(fence.wait());
 }
 
 #[test]

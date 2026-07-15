@@ -68,7 +68,7 @@ The `HostOp` surface covers:
 - native timers;
 - BEAM applies requested by a native device or callback;
 - off-VM eval and direct `gen_call` requests; and
-- ordered ingress-pass fences used by runtime quiescence.
+- applied-quiescence fences used by runtime synchronization.
 
 Effects carry canonical `erly-symbols` identities and detached DREAM terms.
 Send, reply, and exit effects retain the native process's real pid as their
@@ -213,10 +213,11 @@ lifecycle policy do not belong in the substrate adapter.
 
 ## Current limitations
 
-The applied fence has deterministic direct and transitive sibling-exit
-coverage. A focused migration oracle and a node-wide aggregate oracle remain
-in the v0.8 backlog. These are test gaps around the same contract, not reasons
-to weaken BEAM-visible behavior.
+The applied fence has deterministic local, direct sibling, transitive exit,
+and migration coverage, including a target that moves before applying its
+effect and leaves an offline prior owner in the next round. A node-wide
+aggregate oracle remains in the v0.8 backlog. This is a test gap around the
+same contract, not a reason to weaken BEAM-visible behavior.
 
 ## Validation
 
