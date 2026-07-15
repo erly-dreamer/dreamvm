@@ -9,12 +9,8 @@
 //! Integer extraction handles `SmallInteger(u8)`, `Integer(i32)`
 //! (non-negative only), and `BigInt` (positive/zero, fits in u64).
 //! Negative integers and overflowing BigInts return
-//! `CprofError::InvalidCount`.
-//!
-//! The `-dialyzer({no_improper_lists, analyse/2})` pragma in
-//! `cprof.erl` (above the `analyse/2` clause) is a false-positive
-//! silencer: the actual return values are proper lists. The parser
-//! rejects improper lists with `InvalidShape`.
+//! `CprofError::InvalidCount`. Improper lists return `InvalidShape`;
+//! cprof itself never produces them.
 
 use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::Atom;

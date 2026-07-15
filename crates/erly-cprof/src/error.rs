@@ -1,3 +1,5 @@
+//! Error type for the cprof parser.
+
 /// All errors this crate can produce.
 ///
 /// Each variant maps to a distinct failure mode in the ETF-term to

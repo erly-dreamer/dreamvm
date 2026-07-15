@@ -1,3 +1,6 @@
+//! Public value types: [`CprofAnalysis`], [`CprofModule`],
+//! [`CprofFunction`], [`CprofMfa`].
+
 use erly_symbols::Atom;
 
 /// A parsed cprof analysis result.
