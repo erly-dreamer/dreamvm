@@ -442,6 +442,33 @@ processes. A spawn beyond the limit returns
 The limit does not apply to Tokio tasks, scheduler fibers, or Tokio's own
 blocking pool.
 
+## Bound VM queues
+
+An embedder can add VM-wide backstops for mailbox and in-transit signal growth:
+
+```rust
+use dreamvm_native::prelude::*;
+
+let vm = Vm::start_blocking(
+    VmConfig::new()
+        .max_message_queue_len(10_000)
+        .max_signal_queue_len(20_000),
+)?;
+# vm.stop_blocking();
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Both limits default to zero, which means unbounded and preserves ordinary OTP
+behavior. Reaching a non-zero mailbox limit exits the process with
+`{message_queue_overflow, Limit}`; reaching the signal limit exits it with
+`{signal_queue_overflow, Limit}`. Entries below the limit are not dropped or
+reordered.
+
+These settings apply to every process in one `Vm`. They are useful protection
+against accidental unbounded growth, but they do not isolate hostile code from
+the rest of the host process. Use an OS process or container when a security or
+crash boundary matters.
+
 ## Shut down explicitly
 
 `Vm::stop` waits synchronously for bounded scheduler work and joins the

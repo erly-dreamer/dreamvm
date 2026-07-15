@@ -386,6 +386,10 @@ pub struct VmConfig {
     /// The thread-tier pool ceiling: the maximum number of concurrent
     /// [`Node::spawn_process`] OS-thread processes before a spawn is refused.
     thread_ceiling: usize,
+    /// VM-wide mailbox length backstop. Zero preserves OTP's unbounded default.
+    max_message_queue_len: u64,
+    /// VM-wide in-transit signal-queue backstop. Zero leaves it unbounded.
+    max_signal_queue_len: u64,
     /// OTP-style library directories whose `<app>/ebin` children feed the code
     /// path. An empty list adds no filesystem code path; a runtime bundle may
     /// still supply BEAM modules.
@@ -419,6 +423,8 @@ impl VmConfig {
         Self {
             tokio_handle: None,
             thread_ceiling: DEFAULT_THREAD_CEILING,
+            max_message_queue_len: 0,
+            max_signal_queue_len: 0,
             library_dirs: Vec::new(),
             runtime_bundle: RuntimeBundle::minimal(ApplicationBundle::empty()),
             start_applications: Vec::new(),
@@ -617,6 +623,37 @@ impl VmConfig {
         self
     }
 
+    /// Set a VM-wide mailbox length backstop.
+    ///
+    /// A non-zero `limit` terminates a process whose mailbox reaches the limit
+    /// with `{message_queue_overflow, Limit}` at its next scheduler boundary.
+    /// Zero, the default, leaves mailboxes unbounded and preserves ordinary OTP
+    /// behavior. Messages below the limit are neither dropped nor reordered.
+    ///
+    /// This is a resilience bound for every process in this VM, not a hostile-
+    /// tenant isolation boundary.
+    #[must_use]
+    pub fn max_message_queue_len(mut self, limit: u64) -> Self {
+        self.max_message_queue_len = limit;
+        self
+    }
+
+    /// Set a VM-wide in-transit signal-queue length backstop.
+    ///
+    /// A non-zero `limit` terminates a process whose pending signal queue
+    /// reaches the limit with `{signal_queue_overflow, Limit}` at its next
+    /// scheduler boundary. Zero, the default, leaves the queue unbounded and
+    /// preserves ordinary OTP behavior. Signals below the limit are neither
+    /// dropped nor reordered.
+    ///
+    /// This is a resilience bound for every process in this VM, not a hostile-
+    /// tenant isolation boundary.
+    #[must_use]
+    pub fn max_signal_queue_len(mut self, limit: u64) -> Self {
+        self.max_signal_queue_len = limit;
+        self
+    }
+
     /// Bound the graceful work performed by [`Vm::stop`].
     ///
     /// Without an explicit value, DREAM honors a positive kernel
@@ -766,6 +803,8 @@ impl Vm {
         scheduler
             .native_import_state()
             .set_strict_imports(config.strict_imports);
+        scheduler.set_max_message_queue_len(config.max_message_queue_len);
+        scheduler.set_max_signal_queue_len(config.max_signal_queue_len);
 
         let validation = crate::validate_native_registrations(&mut scheduler);
         if validation.imports.should_fail_boot() {
@@ -1016,6 +1055,19 @@ mod tests {
         assert!(!VmConfig::new().strict_imports);
         assert!(VmConfig::new().strict_imports(true).strict_imports);
         assert!(!VmConfig::new().strict_imports(false).strict_imports);
+    }
+
+    #[test]
+    fn queue_backstops_are_explicit_and_per_config() {
+        let unbounded = VmConfig::new();
+        let bounded = VmConfig::new()
+            .max_message_queue_len(1_000)
+            .max_signal_queue_len(250);
+
+        assert_eq!(unbounded.max_message_queue_len, 0);
+        assert_eq!(unbounded.max_signal_queue_len, 0);
+        assert_eq!(bounded.max_message_queue_len, 1_000);
+        assert_eq!(bounded.max_signal_queue_len, 250);
     }
 
     #[test]

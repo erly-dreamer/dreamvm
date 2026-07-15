@@ -108,7 +108,8 @@ generator.
 The host-facing API has four main pieces:
 
 - `Vm` owns one running VM, its runtime resources, and its shutdown.
-- `VmConfig` chooses Tokio ownership, thread limits, and shutdown policy.
+- `VmConfig` chooses Tokio ownership, thread and queue limits, and shutdown
+  policy.
   BEAM-capable builds also configure code paths, runtime contents, and
   applications there.
 - `Node` is the cloneable handle host tasks and threads use to spawn, call,

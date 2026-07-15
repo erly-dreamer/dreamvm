@@ -151,8 +151,10 @@ sleep operations.
 
 `Vm::start` creates one local runtime and returns access to its `Node`.
 `VmConfig` can either lend an existing Tokio handle or let DREAM own a Tokio
-runtime. Both feature modes also configure the thread-home ceiling and shutdown
-deadline.
+runtime. Both feature modes also configure the thread-home ceiling, VM-wide
+mailbox and signal-queue backstops, and shutdown deadline. The queue limits are
+off by default, preserving OTP's unbounded behavior. They are resilience bounds
+for one VM, not hostile-tenant isolation.
 
 The `beam` configuration additionally owns:
 
