@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Top-level DREAM library -- the embeddable Vm API"
+description = "Low-level embeddable BEAM-compatible virtual machine for DREAM"
 
 [features]
 # The Cheney arena collector is enabled by default. See ADR 0009 and

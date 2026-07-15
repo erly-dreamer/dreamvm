@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Resource<T> wrappers, explicit-close BIF pattern, and Drop coordination with GC"
+description = "VM-owned native resources and lifecycle coordination for DREAM"
 
 # dreamvm-term is a dependency since P1 (v0.4): ErasedResource + ResourceRef
 # were moved there so Repr::Resource(ResourceRef) can live at layer 4 without

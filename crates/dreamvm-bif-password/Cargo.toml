@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Native Argon2id/bcrypt/scrypt password hashing with PHC/$2b$ round-trip fidelity"
+description = "Native Argon2id, bcrypt, and scrypt password hashing for DREAM"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

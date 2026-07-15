@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Typed mailbox protocols and request/reply vocabulary for native DREAM processes."
+description = "Typed mailbox protocols and request/reply messages for native DREAM processes"
 
 [dependencies]
 # Terms, identity wrappers, and detached mailbox storage.

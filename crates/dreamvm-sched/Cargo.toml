@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Single LatencyPolicy pool and top-level Scheduler coordinator; sans-io per ADR 0002"
+description = "BEAM process scheduling, runtime coordination, and reduction accounting for DREAM"
 
 [features]
 default = ["beam"]

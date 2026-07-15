@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "DREAM-Term <-> erly-etf-Term conversion plus the term_to_binary / binary_to_term external-format codec"
+description = "Erlang external term format encoding and decoding for DREAM terms"
 
 [dependencies]
 dreamvm-term       = { path = "../dreamvm-term" }

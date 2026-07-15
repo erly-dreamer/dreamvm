@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Exception machinery -- three-class taxonomy (error / exit / throw), try/catch unwinding, stack-trace generation"
+description = "BEAM exceptions, stack traces, and try/catch unwinding for DREAM"
 
 [features]
 default = []

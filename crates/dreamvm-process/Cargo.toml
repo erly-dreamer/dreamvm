@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Spawn / link / monitor / exit / hibernate process lifecycle; PID identity wraps erly_symbols::Pid"
+description = "BEAM process lifecycle, links, monitors, signals, and process tables for DREAM"
 
 [features]
 default = []

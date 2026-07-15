@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The #[dreamvm_test::test] attribute: wraps a test body with a fresh dreamvm-test VM"
+description = "Test attribute for running Rust tests inside a fresh DREAM VM"
 
 [lib]
 proc-macro = true

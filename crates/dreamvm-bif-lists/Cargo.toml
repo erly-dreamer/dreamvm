@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "lists:* BIF set (38 BIFs) on the #[bif] macro"
+description = "Native implementations of Erlang list BIFs for DREAM"
 
 [dependencies]
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }

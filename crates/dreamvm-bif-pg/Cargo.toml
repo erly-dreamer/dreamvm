@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "OTP pg process-group BIFs: client-side queries (erly-pg-tokio) plus host-side join/leave/monitor backed by a supervised pg scope server"
+description = "Native process-group operations for Erlang's pg application on DREAM"
 
 # Layer 8 per crates/xtask/src/main.rs::layer_map. Depends on dreamvm-distribution
 # (layer 8) for term conversion helpers. See docs/crates/dreamvm-bif-pg.md.

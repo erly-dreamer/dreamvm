@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "BIFs from the maps: module (plus the erts_internal map iterator-protocol primitives) for OTP behaviours and Phoenix-readiness"
+description = "Native Erlang map and map-iterator BIFs for DREAM"
 
 [dependencies]
 dreamvm-bif-lists = { path = "../dreamvm-bif-lists" }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Erlang distribution wire layer (initiator + acceptor, plaintext + TLS); consumes erly-erldist-tokio + erly-erldist-tls-tokio + erly-epmd-tokio"
+description = "Plaintext and TLS Erlang distribution transport for DREAM nodes"
 
 [dependencies]
 dreamvm-term        = { path = "../dreamvm-term" }

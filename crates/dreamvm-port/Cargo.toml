@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Erlang Port driver mechanism; OS-process + pipe wrapper with tokio async I/O"
+description = "Erlang ports, external processes, and native port drivers for DREAM"
 
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }

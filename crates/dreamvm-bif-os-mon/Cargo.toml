@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Native-Rust /proc + statvfs backend for OTP os_mon (cpu_sup/memsup/disksup metrics)"
+description = "Native system metrics for Erlang's os_mon applications on DREAM"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

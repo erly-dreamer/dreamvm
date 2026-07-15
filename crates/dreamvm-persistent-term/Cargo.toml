@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Per-VM persistent_term K-V store (RwLock<HashMap>, deep-copy-on-get)"
+description = "Per-VM implementation of Erlang persistent_term storage for DREAM"
 
 [dependencies]
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }

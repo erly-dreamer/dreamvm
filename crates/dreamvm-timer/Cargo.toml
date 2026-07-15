@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Deadline-ordered timer wheel for erlang:start_timer / cancel_timer / read_timer; time-source-agnostic (callers pass `now` in)"
+description = "Deadline-ordered BEAM process timers for DREAM"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

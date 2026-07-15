@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Test infrastructure: differential-test harness against C BEAM, fixture loaders, assertion helpers"
+description = "Differential testing, fixture loading, and assertions for DREAM"
 
 [dependencies]
 dreamvm = { path = "../dreamvm" }
