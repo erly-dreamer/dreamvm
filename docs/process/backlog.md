@@ -163,11 +163,6 @@ implementation plan.
 
 Current quality-of-life candidates:
 
-- **FIX-NOW: identify the real triggering scheduler in text crashdumps.** The
-  OTP text mapper currently writes `scheduler:1` regardless of where capture
-  was requested. Thread the capture context into the model and differential the
-  header for a crash on a non-default scheduler; never present synthetic
-  scheduler identity as observed state.
 - **Language-launcher parity.** The namespaced and multi-call help surfaces
   track the pinned OTP and Elixir option inventories without requiring host
   language binaries. Known high-level launcher gaps fail explicitly instead

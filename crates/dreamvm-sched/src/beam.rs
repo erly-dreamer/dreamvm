@@ -2850,9 +2850,16 @@ impl Scheduler {
         // Atom count: the atom table carries a len() via Arc.
         dump.atom_count = Some(self.env.atom_table.len() as u64);
 
-        // Scheduler info: one synthetic entry for the single scheduler.
+        // This method is called on the scheduler that initiated capture. OTP's
+        // header reports that scheduler's real 1-based id; do not substitute
+        // the primary scheduler when a sibling captures the dump.
+        let scheduler_id = self.id.get();
+        dump.triggering_thread = Some(format!("scheduler:{scheduler_id}"));
+
+        // This scheduler's local snapshot. Node-wide capture may append sibling
+        // snapshots at the composition root in the future.
         dump.schedulers = vec![dreamvm_logging::crashdump::SchedulerInfo {
-            id: 1,
+            id: scheduler_id,
             current_process: None,
             run_queue_len: Some(self.pool.task_count() as u64),
         }];

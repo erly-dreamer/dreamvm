@@ -121,7 +121,9 @@ process table, code server, ETS, ports, distribution, memory counters, build
 information, and recent-event ring. Missing information remains absent or
 empty; it is never invented. The text format follows OTP section syntax, but
 DREAM-specific CBOR fields are not promised to work in every OTP diagnostic
-tool.
+tool. `Calling Thread` reports the scheduler that initiated capture when that
+context is available; host-side captures retain the real thread name or id
+instead of being mislabeled as scheduler 1.
 
 ## Boundaries
 
@@ -163,12 +165,6 @@ tool.
 Run `cargo nextest run -p dreamvm-logging` and
 `cargo test -p dreamvm-logging --doc` for the crate. Workspace changes also
 need `just gate`.
-
-## Known work
-
-The remaining cross-crate items are tracked in `docs/process/backlog.md`:
-
-- report the actual triggering scheduler in OTP text crashdumps.
 
 The Rust backend's compatibility-only handler-config storage has no production
 consumer. Remove it when the scheduler isolation test no longer needs the

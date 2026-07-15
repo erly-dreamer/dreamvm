@@ -39,7 +39,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_logging::crashdump::{CrashDump, read_crashdump, write_crashdump};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerId};
 use dreamvm_term::Term;
 
 struct TableLowerer<'a>(&'a AtomTable);
@@ -357,5 +357,27 @@ fn emit_text_from_live_scheduler_produces_valid_otp_format() {
     assert!(
         text.contains("System version: DREAM test [64-bit]"),
         "{text}"
+    );
+}
+
+/// A sibling scheduler must identify itself in both the native model and
+/// OTP's `Calling Thread` header. OTP reads the current scheduler data and
+/// writes its one-based `no` (`erl_crash_dump.c::do_crash_dump`).
+#[test]
+fn sibling_capture_reports_the_triggering_scheduler() {
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let sibling = primary.new_sibling(SchedulerId(7));
+    let mut dump = CrashDump::new("sibling crash", "now", "DREAM test");
+
+    sibling.fill_crashdump(&mut dump);
+
+    assert_eq!(dump.triggering_thread.as_deref(), Some("scheduler:7"));
+    assert_eq!(dump.schedulers.len(), 1);
+    assert_eq!(dump.schedulers[0].id, 7);
+
+    let text = dreamvm_logging::crashdump_to_text(&dump);
+    assert!(
+        text.contains("Calling Thread: scheduler:7\n"),
+        "OTP text header must carry the sibling id; got:\n{text}"
     );
 }

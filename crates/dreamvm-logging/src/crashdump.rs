@@ -105,6 +105,14 @@ pub struct CrashDump {
     /// OTP "The system version of the node" (`crash_dump.md` General
     /// Information).
     pub system_version: String,
+    /// The thread that initiated capture, using OTP's `Calling Thread` value.
+    ///
+    /// Scheduler-owned captures use `scheduler:N`. Captures made before a
+    /// scheduler is available may use the host thread name or leave this
+    /// absent. The text encoder renders an absent value as `unknown`; it never
+    /// invents a scheduler number.
+    #[serde(default)]
+    pub triggering_thread: Option<String>,
     /// The number of atoms interned at dump time, when captured.
     ///
     /// OTP `Atoms: <number>` (`crash_dump.md` "Number of Atoms"). Optional: the
@@ -183,6 +191,7 @@ impl CrashDump {
             slogan: slogan.into(),
             created: created.into(),
             system_version: system_version.into(),
+            triggering_thread: None,
             atom_count: None,
             node: None,
             schedulers: Vec::new(),
@@ -531,9 +540,9 @@ pub fn write_crashdump<W: Write>(dump: &CrashDump, w: W) -> Result<(), String> {
 ///
 /// ## Section mapping (DREAM model -> erly builder)
 ///
-/// - General info -> [`CrashDumpHeader`] (`dump_version` pinned to `0.5`,
-///   `triggering_thread` to `scheduler:1` -- DREAM runs a single scheduler
-///   loop and has no taint tracking, so `taints` is `None`).
+/// - General info -> [`CrashDumpHeader`] (`dump_version` pinned to `0.5` and
+///   `triggering_thread` copied from the capture context; DREAM has no taint
+///   tracking, so `taints` is `None`).
 /// - [`CrashDump::processes`] -> [`ProcessEntry`] (`.processes`).
 /// - [`CrashDump::modules`] -> [`LoadedModulesSummary`] (`.loaded_modules`).
 /// - [`CrashDump::ets_tables`] -> [`EtsTableEntry`] (`.ets_tables`).
@@ -601,8 +610,13 @@ fn render_otp_text(dump: &CrashDump) -> String {
             .atom_count
             .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
             .unwrap_or(0),
-        // DREAM runs a single scheduler loop (break.c writes `scheduler:N`).
-        triggering_thread: "scheduler:1".to_string(),
+        // OTP writes the scheduler number when capture begins on a scheduler
+        // and the host thread name otherwise. Preserve the observed value;
+        // `unknown` is honest for older or context-free CBOR dumps.
+        triggering_thread: dump
+            .triggering_thread
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string()),
         // DREAM has no NIF/driver taint tracking; the line is absent.
         taints: None,
     };
@@ -925,6 +939,7 @@ mod tests {
             "2026-05-29T12:34:56Z",
             "DREAM 0.5.0 [erts-dream] [64-bit]",
         );
+        dump.triggering_thread = Some("scheduler:1".to_string());
         dump.atom_count = Some(12_345);
         dump.node = Some(NodeInfo {
             name: "dream@host".to_string(),

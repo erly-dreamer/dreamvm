@@ -10492,6 +10492,26 @@ fn daemon_crash_reason(payload: &str) -> Option<String> {
     Some(reason)
 }
 
+/// Return OTP's `Calling Thread` label for the thread performing capture.
+///
+/// DREAM's runtime owners name scheduler threads consistently. Translate those
+/// names to OTP's `scheduler:N` form and retain any other host thread name as
+/// observed. An unnamed thread falls back to Rust's real thread id rather than
+/// pretending the primary scheduler caused the dump.
+fn crashdump_calling_thread() -> String {
+    let current = std::thread::current();
+    match current.name() {
+        Some("dreamvm-scheduler") => "scheduler:1".to_string(),
+        Some(name) => name
+            .strip_prefix("dreamvm-scheduler-")
+            .and_then(|suffix| suffix.parse::<u32>().ok())
+            .filter(|id| *id > 0)
+            .map(|id| format!("scheduler:{id}"))
+            .unwrap_or_else(|| name.to_string()),
+        None => format!("{:?}", current.id()),
+    }
+}
+
 /// Write a crashdump to the path resolved from `ERL_CRASH_DUMP` / `dream.toml
 /// [crashdump] path` / the default `erl_crash.dump`.
 ///
@@ -10586,6 +10606,7 @@ pub fn write_crashdump_now(
         created,
         format!("DREAM {} [dream-vm] [64-bit]", env!("CARGO_PKG_VERSION")),
     );
+    dump.triggering_thread = Some(crashdump_calling_thread());
 
     // Recent logs belong to the explicitly selected VM. A host-only crash
     // before scheduler construction has no VM ring to capture.
@@ -12107,6 +12128,25 @@ mod tests {
         )
         .expect("read CBOR crashdump");
         assert_eq!(cbor.slogan, "both formats");
+    }
+
+    #[test]
+    fn crashdump_calling_thread_uses_real_scheduler_and_host_thread_names() {
+        let scheduler = std::thread::Builder::new()
+            .name("dreamvm-scheduler-7".to_string())
+            .spawn(crashdump_calling_thread)
+            .expect("spawn named scheduler thread")
+            .join()
+            .expect("join named scheduler thread");
+        assert_eq!(scheduler, "scheduler:7");
+
+        let host = std::thread::Builder::new()
+            .name("application-worker".to_string())
+            .spawn(crashdump_calling_thread)
+            .expect("spawn named host thread")
+            .join()
+            .expect("join named host thread");
+        assert_eq!(host, "application-worker");
     }
 
     #[test]
