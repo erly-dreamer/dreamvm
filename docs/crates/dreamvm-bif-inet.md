@@ -103,9 +103,11 @@ including `getaddrinfo`, interface name/index conversion, and service lookup.
 
 The native `prim_socket` host supports IPv4 and IPv6 stream and datagram
 sockets: open, bind, connect, listen, accept, send, receive, sendto, recvfrom,
-shutdown, close, endpoint queries, and a small option surface. `accept`,
-`connect`, and `recv` implement the select-handle protocol needed by blocking,
-deadline, and `nowait` calls in `socket.erl`.
+shutdown, close, endpoint queries, live-socket metadata, and a small option
+surface. `socket:info/1` reports the socket's identity, owner, lifecycle state,
+and successful I/O counters. `accept`, `connect`, and `recv` implement the
+select-handle protocol needed by blocking, deadline, and `nowait` calls in
+`socket.erl`.
 
 ## Compatibility gaps
 
@@ -159,9 +161,14 @@ claims that the behavior is permanently out of scope.
 
 ### Modern `socket`
 
-- `socket:info/0,1`, `socket:supports/0,1,2`, and the related support queries
+- `socket:info/0`, `socket:supports/0,1,2`, and the related support queries
   reach unimplemented NIF leaves and fail with `notsup` on DREAM, while the
-  standard OTP build returns data.
+  standard OTP build returns data. `socket:info/1` works for live DREAM sockets,
+  including successful byte, packet, and accept counters. A socket reference
+  is removed from DREAM's registry on close, so querying that still-held closed
+  handle raises `badarg` instead of returning OTP's final closed-state map.
+  Async waiter counts, selected-state flags, and failure/partial-I/O counter
+  details are not yet claimed to match under concurrent operations.
 - Native sockets are not registered with OTP's `socket_registry`. As a result,
   `socket:which_sockets/0,1` omits live DREAM sockets. `socket:monitor/1` can
   immediately deliver a `DOWN` message with reason `nosock`, before the socket
@@ -226,8 +233,9 @@ Behavior that must match OTP needs a real differential through the CLI test
 suite. Current coverage includes address parsing, DNS codecs and resolver
 configuration, hostname lookup, socket options and statistics, packet framing,
 HTTP active mode, controlling-process mailbox transfer, modern `socket`
-operations, modern select/nowait behavior, and `net` operations. Relevant test
-files live under `crates/dreamvm-cli/tests/` with `dream_inet_*`,
+operations and live metadata, modern select/nowait behavior, and `net`
+operations. Relevant test files live under `crates/dreamvm-cli/tests/` with
+`dream_inet_*`,
 `dream_socket_*`, and `dream_net_*` names.
 
 When adding an operation:

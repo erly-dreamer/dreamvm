@@ -187,6 +187,10 @@ fn socket_module_functions_are_not_registered_intercept_is_prim_socket() {
         t.lookup("prim_socket", "recv", 4).is_some(),
         "prim_socket:recv/4 must be registered"
     );
+    assert!(
+        t.lookup("prim_socket", "info", 1).is_some(),
+        "prim_socket:info/1 must be registered"
+    );
 }
 
 /// The native `prim_net` host registers the public `prim_net` API that

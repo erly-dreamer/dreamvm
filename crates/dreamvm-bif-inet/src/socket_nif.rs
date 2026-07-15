@@ -41,10 +41,11 @@
 //! Non-waiting ops (`open`, `bind`, `listen`, `close`, `setopt`, `getopt`,
 //! `sockname`, `peername`) stay synchronous.
 //!
-//! This is a partial host. Registry-backed `socket:info`, `supports`, monitor,
-//! and enumeration behavior; most socket options; message-vector and ancillary
-//! I/O; local/raw/SCTP sockets; and several cancellation paths still differ
-//! from standard OTP. The crate scope document tracks the precise boundary.
+//! This is a partial host. Global `socket:info`, `supports`, registry-backed
+//! monitor and enumeration behavior, closed-handle metadata, most socket
+//! options, message-vector and ancillary I/O, local/raw/SCTP sockets, and
+//! several cancellation paths still differ from standard OTP. The crate scope
+//! document tracks the precise boundary.
 //!
 //! ## Socket handle
 //!
@@ -62,6 +63,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 
@@ -299,8 +301,14 @@ enum SockState {
 struct Slot {
     domain: SockDomain,
     typ: SockType,
+    /// Effective host protocol (`IPPROTO_TCP`, `IPPROTO_UDP`, ...). A default
+    /// protocol is resolved by socket type when the slot is created, as the
+    /// OTP socket descriptor does after `socket(2)` succeeds.
+    protocol: i32,
     owner: Option<Pid>,
     state: Mutex<SockState>,
+    bound: AtomicBool,
+    counters: Mutex<SocketCounters>,
     /// Listener-only: socket-ref terms for connections that a `select`-mode
     /// accept's readiness future has already dequeued from the backlog, awaiting
     /// the caller's retry `prim_socket:accept` to hand back. FIFO. `TcpListener`
@@ -311,14 +319,63 @@ struct Slot {
 }
 
 impl Slot {
-    fn new(domain: SockDomain, typ: SockType, owner: Option<Pid>, state: SockState) -> Self {
+    fn new(
+        domain: SockDomain,
+        typ: SockType,
+        protocol: i32,
+        owner: Option<Pid>,
+        state: SockState,
+    ) -> Self {
         Slot {
             domain,
             typ,
+            protocol,
             owner,
             state: Mutex::new(state),
+            bound: AtomicBool::new(false),
+            counters: Mutex::new(SocketCounters::default()),
             pending_accepts: Mutex::new(std::collections::VecDeque::new()),
         }
+    }
+}
+
+/// Counters exposed by OTP's `socket:info/1`. DREAM updates these at the
+/// `prim_socket` operation boundary. That preserves the observable successful
+/// byte/package/accept counts without coupling the API to Tokio's internal
+/// syscall batching.
+#[derive(Clone, Default)]
+struct SocketCounters {
+    read_byte: u64,
+    read_fails: u64,
+    read_pkg: u64,
+    read_pkg_max: u64,
+    read_tries: u64,
+    read_waits: u64,
+    write_byte: u64,
+    write_fails: u64,
+    write_pkg: u64,
+    write_pkg_max: u64,
+    write_tries: u64,
+    write_waits: u64,
+    acc_success: u64,
+    acc_fails: u64,
+    acc_tries: u64,
+    acc_waits: u64,
+}
+
+impl SocketCounters {
+    fn read_success(&mut self, bytes: usize) {
+        let bytes = bytes as u64;
+        self.read_byte += bytes;
+        self.read_pkg += 1;
+        self.read_pkg_max = self.read_pkg_max.max(bytes);
+    }
+
+    fn write_success(&mut self, bytes: usize) {
+        let bytes = bytes as u64;
+        self.write_byte += bytes;
+        self.write_pkg += 1;
+        self.write_pkg_max = self.write_pkg_max.max(bytes);
     }
 }
 
@@ -734,7 +791,21 @@ pub fn bif_ps_open_4(
 
     let (ref_term, key) = mint_ref();
     let owner = async_bif::owning_pid_attribution();
-    let slot = Arc::new(Slot::new(domain, typ, owner, SockState::Raw(sock)));
+    let effective_protocol = if protocol == 0 {
+        match typ {
+            SockType::Stream => libc::IPPROTO_TCP,
+            SockType::Dgram => libc::IPPROTO_UDP,
+        }
+    } else {
+        protocol
+    };
+    let slot = Arc::new(Slot::new(
+        domain,
+        typ,
+        effective_protocol,
+        owner,
+        SockState::Raw(sock),
+    ));
     current_or_standalone_registry().insert(key, slot);
     Ok(ok_tuple(ref_term))
 }
@@ -783,6 +854,7 @@ pub fn bif_ps_bind_2(sref: Term, addr: Term) -> Result<Term, Exception> {
                     Err(e) => return Ok(io_err(&e)),
                 }
             }
+            slot.bound.store(true, Ordering::Release);
             Ok(ok())
         }
         SockState::Closed => Ok(err_atom("closed")),
@@ -874,6 +946,10 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
     let domain = slot.domain;
     let owner = async_bif::owning_pid_attribution();
     let registry = current_or_standalone_registry();
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .acc_tries += 1;
     // 1. A prior readiness future may have pre-accepted a connection; hand it
     //    back before touching the listener (this is the caller's retry after a
     //    `select` message).
@@ -882,10 +958,22 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
     }
     // 2. Non-blocking accept attempt.
     match try_accept_now(&listener) {
-        AcceptNow::Ready(stream) => Ok(NativeOutcome::Return(ok_tuple(register_accepted(
-            &registry, stream, domain, owner,
-        )))),
-        AcceptNow::Error(e) => Ok(NativeOutcome::Return(io_err(&e))),
+        AcceptNow::Ready(stream) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .acc_success += 1;
+            Ok(NativeOutcome::Return(ok_tuple(register_accepted(
+                &registry, stream, domain, owner,
+            ))))
+        }
+        AcceptNow::Error(e) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .acc_fails += 1;
+            Ok(NativeOutcome::Return(io_err(&e)))
+        }
         AcceptNow::WouldBlock => {
             // 3. Would block: arm a readiness future that performs the real
             //    accept, stashes the accepted socket for the retry, and delivers
@@ -898,6 +986,11 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
             arm_ready(to, async move {
                 match listener.accept().await {
                     Ok((stream, _peer)) => {
+                        slot_c
+                            .counters
+                            .lock()
+                            .expect("socket counters poisoned")
+                            .acc_success += 1;
                         let ref_term = register_accepted(&registry, stream, domain, owner);
                         slot_c
                             .pending_accepts
@@ -912,11 +1005,18 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
                     }
                     // Accept error: surface it as an `abort` so `socket.erl`'s
                     // `accept_deadline` abort clause returns `{error, Reason}`.
-                    Err(e) => Some(socket_async_msg(
-                        lref_c.as_term(),
-                        "abort",
-                        Term::tuple(vec![accref.as_term().clone(), atom(io_reason(&e))]),
-                    )),
+                    Err(e) => {
+                        slot_c
+                            .counters
+                            .lock()
+                            .expect("socket counters poisoned")
+                            .acc_fails += 1;
+                        Some(socket_async_msg(
+                            lref_c.as_term(),
+                            "abort",
+                            Term::tuple(vec![accref.as_term().clone(), atom(io_reason(&e))]),
+                        ))
+                    }
                 }
             });
             Ok(NativeOutcome::Return(atom("select")))
@@ -936,6 +1036,7 @@ fn register_accepted(
     let new_slot = Arc::new(Slot::new(
         domain,
         SockType::Stream,
+        libc::IPPROTO_TCP,
         owner,
         make_stream_state(stream),
     ));
@@ -1142,11 +1243,30 @@ pub fn bif_ps_send_4(
             )]))));
         }
     };
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .write_tries += 1;
+    let counters_slot = Arc::clone(&slot);
     trap_io(async move {
         let mut g = wr.lock().await;
         match g.write_all(&data).await {
-            Ok(()) => ok(),
-            Err(e) => io_err(&e),
+            Ok(()) => {
+                counters_slot
+                    .counters
+                    .lock()
+                    .expect("socket counters poisoned")
+                    .write_success(data.len());
+                ok()
+            }
+            Err(e) => {
+                counters_slot
+                    .counters
+                    .lock()
+                    .expect("socket counters poisoned")
+                    .write_fails += 1;
+                io_err(&e)
+            }
         }
     })
 }
@@ -1193,9 +1313,25 @@ pub fn bif_ps_recv_4(
         ReprView::Int(n) if n >= 0 => n as usize,
         _ => 0,
     };
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .read_tries += 1;
     match try_read_now(&rd, want) {
-        ReadNow::Data(bytes) => Ok(NativeOutcome::Return(ok_tuple(Term::binary(bytes)))),
-        ReadNow::Closed => Ok(NativeOutcome::Return(err_atom("closed"))),
+        ReadNow::Data(bytes) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_success(bytes.len());
+            Ok(NativeOutcome::Return(ok_tuple(Term::binary(bytes))))
+        }
+        ReadNow::Closed => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_fails += 1;
+            Ok(NativeOutcome::Return(err_atom("closed")))
+        }
         ReadNow::WouldBlock(partial) => match select_handle(&recvref) {
             // Async/select mode: arm readiness, return `select` / `{select, Bin}`.
             Some(handle) => {
@@ -1335,10 +1471,29 @@ pub fn bif_ps_sendto_5(
             )]))));
         }
     };
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .write_tries += 1;
+    let counters_slot = Arc::clone(&slot);
     trap_io(async move {
         match udp.send_to(&data, dest).await {
-            Ok(_) => ok(),
-            Err(e) => io_err(&e),
+            Ok(n) => {
+                counters_slot
+                    .counters
+                    .lock()
+                    .expect("socket counters poisoned")
+                    .write_success(n);
+                ok()
+            }
+            Err(e) => {
+                counters_slot
+                    .counters
+                    .lock()
+                    .expect("socket counters poisoned")
+                    .write_fails += 1;
+                io_err(&e)
+            }
         }
     })
 }
@@ -1374,14 +1529,31 @@ pub fn bif_ps_recvfrom_4(
         ReprView::Int(n) if n > 0 => n as usize,
         _ => 65536,
     };
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .read_tries += 1;
+    let counters_slot = Arc::clone(&slot);
     trap_io(async move {
         let mut buf = vec![0u8; want.max(1)];
         match udp.recv_from(&mut buf).await {
             Ok((n, src)) => {
+                counters_slot
+                    .counters
+                    .lock()
+                    .expect("socket counters poisoned")
+                    .read_success(n);
                 buf.truncate(n);
                 ok_tuple(Term::tuple(vec![sockaddr_term(&src), Term::binary(buf)]))
             }
-            Err(e) => io_err(&e),
+            Err(e) => {
+                counters_slot
+                    .counters
+                    .lock()
+                    .expect("socket counters poisoned")
+                    .read_fails += 1;
+                io_err(&e)
+            }
         }
     })
 }
@@ -1508,6 +1680,129 @@ pub fn bif_ps_peername_1(sref: Term) -> Result<Term, Exception> {
         SockState::Closed => Ok(err_atom("closed")),
         _ => Ok(err_atom("enotconn")),
     }
+}
+
+// ---------------------------------------------------------------------------
+// prim_socket:info/1
+// ---------------------------------------------------------------------------
+
+fn atom_list(names: &[&str]) -> Term {
+    names
+        .iter()
+        .rev()
+        .fold(Term::nil(), |tail, name| Term::cons(atom(name), tail))
+}
+
+fn protocol_info_term(protocol: i32) -> Term {
+    match protocol {
+        libc::IPPROTO_IP => atom("ip"),
+        libc::IPPROTO_IPV6 => atom("ipv6"),
+        libc::IPPROTO_TCP => atom("tcp"),
+        libc::IPPROTO_UDP => atom("udp"),
+        other => Term::from(other as i64),
+    }
+}
+
+fn counters_info_term(counters: &SocketCounters) -> Term {
+    let value = |n: u64| Term::from(n as i64);
+    Term::map_from_pairs(vec![
+        (atom("read_byte"), value(counters.read_byte)),
+        (atom("read_fails"), value(counters.read_fails)),
+        (atom("read_pkg"), value(counters.read_pkg)),
+        (atom("read_pkg_max"), value(counters.read_pkg_max)),
+        (atom("read_tries"), value(counters.read_tries)),
+        (atom("read_waits"), value(counters.read_waits)),
+        (atom("write_byte"), value(counters.write_byte)),
+        (atom("write_fails"), value(counters.write_fails)),
+        (atom("write_pkg"), value(counters.write_pkg)),
+        (atom("write_pkg_max"), value(counters.write_pkg_max)),
+        (atom("write_tries"), value(counters.write_tries)),
+        (atom("write_waits"), value(counters.write_waits)),
+        (atom("acc_success"), value(counters.acc_success)),
+        (atom("acc_fails"), value(counters.acc_fails)),
+        (atom("acc_tries"), value(counters.acc_tries)),
+        (atom("acc_waits"), value(counters.acc_waits)),
+    ])
+}
+
+/// `prim_socket:info(SockRef) -> socket_info()`
+///
+/// Return the live socket descriptor metadata exposed by OTP's esock NIF:
+/// identity, controlling process, read/write lifecycle states, operation
+/// counters, and current waiter counts. The native intercept returns the
+/// decoded protocol atom because it bypasses `prim_socket.erl`'s numeric-to-name
+/// post-processing.
+///
+/// OTP: `erts/preloaded/src/prim_socket.erl` `info/1` and
+/// `erts/emulator/nifs/common/prim_socket_nif.c` `esock_socket_info`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "info", arity = 1, cost = 5)]
+pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
+    let Some(slot) = get_slot(&sref) else {
+        return Err(Exception::badarg_no_interner());
+    };
+
+    let (rstates, wstates) = {
+        let state = slot.state.lock().expect("slot lock");
+        let bound = slot.bound.load(Ordering::Acquire);
+        match &*state {
+            SockState::Raw(_) => (
+                if bound {
+                    atom_list(&["bound"])
+                } else {
+                    Term::nil()
+                },
+                Term::nil(),
+            ),
+            SockState::Listener(_) => (atom_list(&["bound", "listening"]), Term::nil()),
+            SockState::Stream(_) => (Term::nil(), atom_list(&["connected"])),
+            SockState::Udp(_) => (atom_list(&["bound"]), Term::nil()),
+            SockState::Connecting => (Term::nil(), atom_list(&["connecting"])),
+            SockState::Closed => (
+                if bound {
+                    atom_list(&["bound", "closing", "closed"])
+                } else {
+                    atom_list(&["closing", "closed"])
+                },
+                atom_list(&["closing", "closed"]),
+            ),
+        }
+    };
+    let owner = slot
+        .owner
+        .clone()
+        .map(Term::pid)
+        .unwrap_or_else(|| atom("undefined"));
+    let counters = slot
+        .counters
+        .lock()
+        .expect("socket counters poisoned")
+        .clone();
+
+    Ok(Term::map_from_pairs(vec![
+        (
+            atom("domain"),
+            atom(match slot.domain {
+                SockDomain::Inet => "inet",
+                SockDomain::Inet6 => "inet6",
+            }),
+        ),
+        (
+            atom("type"),
+            atom(match slot.typ {
+                SockType::Stream => "stream",
+                SockType::Dgram => "dgram",
+            }),
+        ),
+        (atom("protocol"), protocol_info_term(slot.protocol)),
+        (atom("owner"), owner),
+        (atom("rstates"), rstates),
+        (atom("wstates"), wstates),
+        (atom("ctype"), atom("normal")),
+        (atom("counters"), counters_info_term(&counters)),
+        (atom("num_readers"), Term::from(0i64)),
+        (atom("num_writers"), Term::from(0i64)),
+        (atom("num_acceptors"), Term::from(0i64)),
+    ]))
 }
 
 // ---------------------------------------------------------------------------

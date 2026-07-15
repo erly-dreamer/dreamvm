@@ -141,6 +141,64 @@ main(_) ->
     halt(0).
 "#;
 
+/// Observable `socket:info/1` state and counters for the modern socket path.
+/// Volatile pids and host-dependent select-state details are reduced to stable
+/// predicates, while the public map keys, identity, lifecycle, and successful
+/// I/O counters remain exact.
+const INFO_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok, L} = socket:open(inet, stream, tcp),
+    Open = socket:info(L),
+    ok = socket:bind(L, #{family => inet, addr => loopback, port => 0}),
+    Bound = socket:info(L),
+    ok = socket:listen(L),
+    Listening = socket:info(L),
+    {ok, #{port := Port}} = socket:sockname(L),
+    {ok, C} = socket:open(inet, stream, tcp),
+    ok = socket:connect(C, #{family => inet, addr => loopback, port => Port}),
+    {ok, A} = socket:accept(L),
+    ok = socket:send(C, <<1,2,3,4>>),
+    {ok, <<1,2,3,4>>} = socket:recv(A, 4),
+    Client = socket:info(C),
+    Accepted = socket:info(A),
+    Listener = socket:info(L),
+    {ok, U} = socket:open(inet6, dgram, udp),
+    Udp = socket:info(U),
+    Bad = try socket:info({'$socket', make_ref()})
+          catch error:badarg -> badarg;
+                Class:Reason -> {Class, Reason}
+          end,
+    Keys = lists:sort([counters, ctype, domain, num_acceptors, num_readers,
+                       num_writers, owner, protocol, rstates, type, wstates]),
+    CC = maps:get(counters, Client),
+    AC = maps:get(counters, Accepted),
+    LC = maps:get(counters, Listener),
+    Result =
+        {lists:sort(maps:keys(Open)) =:= Keys,
+         {maps:get(domain, Open), maps:get(type, Open),
+          maps:get(protocol, Open), maps:get(owner, Open) =:= self(),
+          maps:get(ctype, Open), maps:get(rstates, Open), maps:get(wstates, Open)},
+         lists:member(bound, maps:get(rstates, Bound)),
+         lists:member(listening, maps:get(rstates, Listening)),
+         lists:member(connected, maps:get(wstates, Client)),
+         {maps:get(write_byte, CC), maps:get(write_pkg, CC),
+          maps:get(write_pkg_max, CC)},
+         {maps:get(read_byte, AC), maps:get(read_pkg, AC),
+          maps:get(read_pkg_max, AC)},
+         maps:get(owner, Accepted) =:= self(),
+         maps:get(acc_success, LC),
+         {maps:get(num_acceptors, Open), maps:get(num_readers, Open),
+          maps:get(num_writers, Open)},
+         {maps:get(domain, Udp), maps:get(type, Udp),
+          maps:get(protocol, Udp), maps:get(owner, Udp) =:= self()},
+         Bad},
+    ok = socket:close(U), ok = socket:close(A),
+    ok = socket:close(C), ok = socket:close(L),
+    io:format("socket_info=~0p~n", [Result]),
+    halt(0).
+"#;
+
 fn write_probe(name: &str, body: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     let nanos = std::time::SystemTime::now()
@@ -288,5 +346,32 @@ fn dream_socket_open_matrix_matches_otp() {
         dream, otp,
         "DREAM socket:open/4 validation diverged from OTP 29.0.1:\n  \
          dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
+/// `socket:info/1` is an observable runtime contract, not just diagnostic
+/// decoration: it identifies the controlling process, lifecycle state, and
+/// successful I/O performed through a socket. DREAM must expose the same
+/// stable map shape and values as the pinned OTP host.
+#[test]
+fn dream_socket_info_tracks_live_state_and_io_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-info", INFO_PROBE);
+    let otp = otp_line(&otp_root, &script, "socket_info=");
+    let dream = dream_line(&script, "socket_info=");
+    let _ = std::fs::remove_file(&script);
+
+    let expected = "socket_info={true,{inet,stream,tcp,true,normal,[],[]},true,true,true,{4,1,4},{4,1,4},true,1,{0,0,0},{inet6,dgram,udp,true},badarg}";
+    assert_eq!(
+        otp.as_deref(),
+        Some(expected),
+        "sanity: OTP 29.0.1 socket:info/1 contract changed"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM socket:info/1 diverged from OTP 29.0.1:\n  dream={dream:?}\n  otp={otp:?}"
     );
 }
