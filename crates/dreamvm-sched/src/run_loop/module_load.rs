@@ -1,27 +1,597 @@
-//! On-demand module loading: `ensure_module_loaded` and `run_on_load_for_module`.
+//! Scheduler-owned module loading and `on_load` execution.
 //!
-//! Moved from `lib.rs` as part of Phase 5 of the `dreamvm-sched` god-object
-//! decomposition. See `docs/design/sched-decomposition.md` Phase 5.
+//! Interpreter module misses use a VM-wide transaction and an ordinary hook
+//! process. `ensure_module_loaded` remains as a synchronous compatibility path
+//! for loader authorities listed in ADR 0034.
 
 use std::sync::Arc;
 
 use dreamvm_interp::InterpError;
 use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_term::{AtomIndex, ReprView};
+use dreamvm_code_server::{CodePath, LoadedFilename, StagedModuleToken};
+use dreamvm_term::{AtomIndex, ReprView, Term};
+use erly_symbols::Pid as ErlPid;
 
 use super::helpers::SchedAtomLowerer;
+use crate::autoload::{
+    AutoloadCompletion, AutoloadPrepared, BeginFlight, FlightId, PreparedModule,
+};
 use crate::{EntryPoint, OnLoadOutcome, RunResult, Scheduler};
 
+pub(super) enum AutoloadRequest {
+    Ready,
+    Parked,
+    Failed(AutoloadFailure),
+}
+
+#[derive(Clone)]
+pub(super) enum AutoloadFailure {
+    Failed(String),
+}
+
+impl From<AutoloadFailure> for AutoloadCompletion {
+    fn from(failure: AutoloadFailure) -> Self {
+        let AutoloadFailure::Failed(detail) = failure;
+        Self::Failed(detail)
+    }
+}
+
+const NATIVE_NIF_MODULES: &[&str] = &["prim_file", "prim_buffer", "prim_tty"];
+
+fn prepare_autoload_module(
+    module: &AtomIndex,
+    path: CodePath,
+    atom_table: Arc<dreamvm_atom_table::AtomTable>,
+    bif_table: Arc<dreamvm_bif_erlang::BifTable>,
+) -> Result<PreparedModule, AutoloadCompletion> {
+    let erl_atom = module.atom();
+    let resolved_path = path.which(erl_atom);
+    let Some(bytes) = path.read_module_bytes(erl_atom) else {
+        return Err(AutoloadCompletion::NoFile);
+    };
+    let repr = dreamvm_loader::parse_beam(&bytes).map_err(|error| {
+        AutoloadCompletion::Failed(format!(
+            "BEAM parse error for module {}: {error}",
+            erl_atom.as_str()
+        ))
+    })?;
+    if repr.name != *erl_atom {
+        return Err(AutoloadCompletion::Failed(format!(
+            "code path resolved {} but the BEAM file defines {}",
+            erl_atom.as_str(),
+            repr.name.as_str()
+        )));
+    }
+    let on_load = dreamvm_code_server::CodeServer::on_load_function(&repr);
+    let candidate = dreamvm_ir::lower(
+        &repr,
+        &SchedAtomLowerer(&atom_table),
+        bif_table.as_ref(),
+    )
+    .map(Arc::new)
+    .map_err(|error| {
+        AutoloadCompletion::Failed(format!(
+            "IR lowering error for module {}: {error}",
+            erl_atom.as_str()
+        ))
+    })?;
+    Ok(PreparedModule {
+        candidate,
+        repr: Arc::new(repr),
+        source: resolved_path.map(LoadedFilename::Path),
+        on_load,
+    })
+}
+
+fn contain_preparation_panic(
+    module: &AtomIndex,
+    work: impl FnOnce() -> Result<PreparedModule, AutoloadCompletion>,
+) -> Result<PreparedModule, AutoloadCompletion> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
+        Err(AutoloadCompletion::Failed(format!(
+            "module preparation panicked for {}",
+            module.atom().as_str()
+        )))
+    })
+}
+
 impl Scheduler {
-    /// On-demand code loading (D1b): resolve `module` on the code path, read +
-    /// parse + lower its `.beam`, and register it in both the cross-module
-    /// dispatch table AND the code-server registry.
+    pub(crate) fn has_active_autoload(&self) -> bool {
+        self.env
+            .autoload
+            .lock()
+            .unwrap()
+            .has_active_flights()
+    }
+
+    /// Join or lead the VM-wide load transaction for one module.
     ///
-    /// This is the scheduler's half of DREAM's `error_handler:
-    /// undefined_function/3` -> `code:ensure_loaded/1` auto-load hook. It is
-    /// invoked when a process's cross-module dispatch returns
-    /// [`InterpError::ModuleNotLoaded`], and is also the engine behind the
-    /// `code:ensure_loaded/1` / `code:load_file/1` BIFs.
+    /// The load flight is shared by all sibling schedulers. The coordinator
+    /// lock is released before every expensive or re-entrant operation.
+    pub(super) fn request_module_autoload(
+        &mut self,
+        module: &AtomIndex,
+        caller: &ErlPid,
+    ) -> AutoloadRequest {
+        if self.env.modules.read().unwrap().contains(module) {
+            return AutoloadRequest::Ready;
+        }
+
+        // A transitional immediate loader may already have installed current
+        // code without publishing scheduler dispatch. Publish that current
+        // generation, never a pending candidate.
+        let erl_atom = module.atom().clone();
+        if self
+            .env
+            .code_server
+            .lock()
+            .unwrap()
+            .lookup_current(&erl_atom)
+            .is_some()
+        {
+            return match self.publish_current_code_server_module(&erl_atom) {
+                Ok(()) => AutoloadRequest::Ready,
+                Err(error) => AutoloadRequest::Failed(AutoloadFailure::Failed(error)),
+            };
+        }
+
+        let flight = match self.env.autoload.lock().unwrap().begin(module, caller) {
+            BeginFlight::Leader(flight) => flight,
+            BeginFlight::Waiting => return AutoloadRequest::Parked,
+            BeginFlight::Deadlock => {
+                return AutoloadRequest::Failed(AutoloadFailure::Failed(format!(
+                    "on_load for {} tried to load its own pending module (deadlock)",
+                    module.atom().as_str()
+                )));
+            }
+        };
+
+        match self.submit_autoload_preparation(module.clone(), flight) {
+            Ok(()) => AutoloadRequest::Parked,
+            Err(failure) => {
+                self.finish_autoload_flight_except(
+                    module,
+                    flight,
+                    failure.clone().into(),
+                    caller,
+                );
+                AutoloadRequest::Failed(failure)
+            }
+        }
+    }
+
+    /// Submit code-path I/O, BEAM parsing, and IR lowering away from the
+    /// scheduler thread. The typed result is consumed by
+    /// [`Self::drain_autoload_preparations`] at a later slot boundary.
+    fn submit_autoload_preparation(
+        &self,
+        module: AtomIndex,
+        flight: FlightId,
+    ) -> Result<(), AutoloadFailure> {
+        let path = self.env.code_path.read().unwrap().clone();
+        let atom_table = Arc::clone(&self.env.atom_table);
+        let bif_table = Arc::clone(&self.env.bifs.bif_table);
+        let tx = self.io.autoload_tx.clone();
+        let notify = Arc::clone(&self.io.sched_inbox_notify);
+        let accounting = Arc::clone(&self.env.vm_registries.blocking_pool);
+        let thread_module = module.clone();
+        let work = move || {
+            let result = contain_preparation_panic(&thread_module, || {
+                accounting.run_tracked(|| {
+                    prepare_autoload_module(&thread_module, path, atom_table, bif_table)
+                })
+            });
+            tx.send(AutoloadPrepared {
+                module: thread_module,
+                flight,
+                result,
+            });
+            notify.notify_one();
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(work);
+            Ok(())
+        } else {
+            std::thread::Builder::new()
+                .name("dreamvm-module-load".to_string())
+                .spawn(work)
+                .map(|_| ())
+                .map_err(|error| {
+                    AutoloadFailure::Failed(format!(
+                        "could not start module preparation for {}: {error}",
+                        module.atom().as_str()
+                    ))
+                })
+        }
+    }
+
+    /// Apply off-thread preparation results under scheduler ownership.
+    pub(super) fn drain_autoload_preparations(&mut self) {
+        for prepared in self.io.autoload_rx.drain() {
+            let current = self
+                .env
+                .autoload
+                .lock()
+                .unwrap()
+                .accepts_preparation(&prepared.module, prepared.flight);
+            if !current {
+                continue;
+            }
+            match prepared.result {
+                Ok(candidate) => {
+                    self.install_prepared_autoload(prepared.module, prepared.flight, candidate)
+                }
+                Err(completion) => {
+                    self.finish_autoload_flight(&prepared.module, prepared.flight, completion)
+                }
+            }
+        }
+    }
+
+    fn install_prepared_autoload(
+        &mut self,
+        module: AtomIndex,
+        flight: FlightId,
+        prepared: PreparedModule,
+    ) {
+        let PreparedModule {
+            candidate,
+            repr,
+            source,
+            on_load,
+        } = prepared;
+        // Reject a candidate that strict native-import policy already makes
+        // unpublishable before its hook can perform side effects. This check
+        // does not update diagnostics; commit revalidates and records because
+        // policy or registrations may change while the hook is running.
+        let import_precheck = self.check_autoload_candidate(&candidate);
+        let mut code_server = self.env.code_server.lock().unwrap();
+        if let Some(current) = code_server.lookup_current(module.atom()) {
+            let completion = match self.validate_autoload_candidate(&current) {
+                Ok(()) => {
+                    let mut modules = self.env.modules.write().unwrap();
+                    modules.register(current);
+                    self.env
+                        .module_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Release);
+                    self.env.code_load_epoch.bump();
+                    AutoloadCompletion::Loaded
+                }
+                Err(error) => AutoloadCompletion::Failed(error),
+            };
+            // Keep the code-server guard through dispatch publication so no
+            // observer can see the generation without its callable module.
+            drop(code_server);
+            self.finish_autoload_flight(&module, flight, completion);
+            return;
+        }
+        if let Err(error) = import_precheck {
+            drop(code_server);
+            self.finish_autoload_flight(
+                &module,
+                flight,
+                AutoloadCompletion::Failed(error),
+            );
+            return;
+        }
+        // A pending transitional candidate without a current generation is an
+        // authority conflict. `stage_module` rejects it and we fail loud rather
+        // than guessing which hook transaction owns publication.
+        let staged = code_server.stage_module(Arc::clone(&candidate), repr, source);
+        drop(code_server);
+        let token = match staged {
+            Ok(token) => token,
+            Err(error) => {
+                self.finish_autoload_flight(
+                    &module,
+                    flight,
+                    AutoloadCompletion::Failed(error.to_string()),
+                );
+                return;
+            }
+        };
+
+        let Some(on_load_fn) = on_load else {
+            let completion = match self.commit_autoload_candidate(token, candidate) {
+                Ok(()) => AutoloadCompletion::Loaded,
+                Err(error) => AutoloadCompletion::Failed(error),
+            };
+            self.finish_autoload_flight(&module, flight, completion);
+            return;
+        };
+
+        if NATIVE_NIF_MODULES.contains(&module.atom().as_str()) {
+            let completion = match self.commit_autoload_candidate(token, candidate) {
+                Ok(()) => AutoloadCompletion::Loaded,
+                Err(error) => AutoloadCompletion::Failed(error),
+            };
+            self.finish_autoload_flight(&module, flight, completion);
+            return;
+        }
+
+        let function = match self.env.atom_table.intern(on_load_fn.as_str()) {
+            Ok(function) => function,
+            Err(_) => {
+                let error = "atom table capacity exceeded while preparing on_load".to_string();
+                let _ = self.env.code_server.lock().unwrap().abort_staged_module(token);
+                self.finish_autoload_flight(
+                    &module,
+                    flight,
+                    AutoloadCompletion::Failed(error),
+                );
+                return;
+            }
+        };
+        let runner = self.spawn_module_arc(
+            Arc::clone(&candidate),
+            EntryPoint {
+                function,
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        );
+        if self.pool.get_task(&runner).is_none() {
+            let _ = self.env.code_server.lock().unwrap().abort_staged_module(token);
+            let error = format!(
+                "on_load function {}:{}/0 is not executable",
+                module.atom().as_str(),
+                on_load_fn.as_str()
+            );
+            self.finish_autoload_flight(
+                &module,
+                flight,
+                AutoloadCompletion::Failed(error),
+            );
+            return;
+        }
+        let installed = self.env.autoload.lock().unwrap().install_hook(
+            &module,
+            flight,
+            runner.clone(),
+            token,
+            candidate,
+        );
+        if let Err((token, _candidate)) = installed {
+            let _ = self.env.code_server.lock().unwrap().abort_staged_module(token);
+            self.terminate_process_immediately(
+                &runner,
+                ExitReason::Abnormal(Term::atom_indexed(
+                    self.env.atom_table.intern("killed").expect("atom table cap"),
+                )),
+            );
+            self.finish_autoload_flight(
+                &module,
+                flight,
+                AutoloadCompletion::Failed(
+                    "autoload flight changed before its on_load hook was installed".to_string(),
+                ),
+            );
+        }
+    }
+
+    fn validate_autoload_candidate(&self, module: &Arc<dreamvm_ir::DreamModule>) -> Result<(), String> {
+        let module_name = module.name.atom().as_str();
+        let missing = self
+            .env
+            .native_imports
+            .validate_module_reload(module_name, |_, function, arity| {
+                if module.metadata.exports.iter().any(|(export, export_arity)| {
+                    export.atom().as_str() == function && *export_arity == arity
+                }) {
+                    dreamvm_nif::imports::ImportTargetStatus::Ok
+                } else {
+                    dreamvm_nif::imports::ImportTargetStatus::MissingExport
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        if !missing.is_empty() {
+            let targets = missing
+                .iter()
+                .map(|registration| {
+                    format!(
+                        "{}:{}/{}",
+                        registration.module, registration.function, registration.arity
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            tracing::warn!(module = module_name, targets, "loaded module breaks native imports");
+        }
+        Ok(())
+    }
+
+    fn check_autoload_candidate(
+        &self,
+        module: &Arc<dreamvm_ir::DreamModule>,
+    ) -> Result<(), String> {
+        self.env
+            .native_imports
+            .check_module_reload(module.name.atom().as_str(), |_, function, arity| {
+                if module.metadata.exports.iter().any(|(export, export_arity)| {
+                    export.atom().as_str() == function && *export_arity == arity
+                }) {
+                    dreamvm_nif::imports::ImportTargetStatus::Ok
+                } else {
+                    dreamvm_nif::imports::ImportTargetStatus::MissingExport
+                }
+            })
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Commit the code-server generation and scheduler dispatch while holding
+    /// the documented `code_server -> modules` publication seam.
+    fn commit_autoload_candidate(
+        &self,
+        token: StagedModuleToken,
+        candidate: Arc<dreamvm_ir::DreamModule>,
+    ) -> Result<(), String> {
+        if let Err(error) = self.validate_autoload_candidate(&candidate) {
+            let _ = self.env.code_server.lock().unwrap().abort_staged_module(token);
+            return Err(error);
+        }
+        let mut code_server = self.env.code_server.lock().unwrap();
+        code_server
+            .commit_staged_module(token)
+            .map_err(|error| error.to_string())?;
+        // `commit_staged_module` performs NIF-interception bookkeeping. Keep
+        // the code-server guard, but acquire the dispatch lock only after that
+        // work returns so interception never runs while both locks are held.
+        let mut modules = self.env.modules.write().unwrap();
+        modules.register(candidate);
+        self.env
+            .module_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.env.code_load_epoch.bump();
+        Ok(())
+    }
+
+    fn publish_current_code_server_module(
+        &self,
+        module: &erly_symbols::Atom,
+    ) -> Result<(), String> {
+        let code_server = self.env.code_server.lock().unwrap();
+        let candidate = code_server
+            .lookup_current(module)
+            .ok_or_else(|| format!("module {} stopped being current", module.as_str()))?;
+        self.validate_autoload_candidate(&candidate)?;
+        let mut modules = self.env.modules.write().unwrap();
+        modules.register(candidate);
+        self.env
+            .module_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.env.code_load_epoch.bump();
+        // Keep the guard until dispatch publication is complete.
+        drop(modules);
+        drop(code_server);
+        Ok(())
+    }
+
+    fn finish_autoload_flight(
+        &mut self,
+        module: &AtomIndex,
+        flight: FlightId,
+        completion: AutoloadCompletion,
+    ) {
+        let waiters = self
+            .env
+            .autoload
+            .lock()
+            .unwrap()
+            .complete(module, flight, completion);
+        for waiter in waiters {
+            self.wake_autoload_waiter(waiter);
+        }
+    }
+
+    fn finish_autoload_flight_except(
+        &mut self,
+        module: &AtomIndex,
+        flight: FlightId,
+        completion: AutoloadCompletion,
+        excluded: &ErlPid,
+    ) {
+        let waiters = self.env.autoload.lock().unwrap().complete_except(
+            module,
+            flight,
+            completion,
+            Some(excluded),
+        );
+        for waiter in waiters {
+            self.wake_autoload_waiter(waiter);
+        }
+    }
+
+    fn wake_autoload_waiter(&mut self, waiter: ErlPid) {
+        let wake = crate::CrossSchedSignal::Wake {
+            target: dreamvm_term::Pid::new(waiter.clone()),
+        };
+        if !self.kernel.table.try_route_cross_sched(wake) {
+            self.kernel.table.pending_wakeups.push(waiter);
+        }
+    }
+
+    pub(super) fn apply_autoload_completion(&mut self, pid: &ErlPid) {
+        let completion = self.env.autoload.lock().unwrap().take_completion(pid);
+        let Some((module, completion)) = completion else {
+            return;
+        };
+        let Some(task) = self.pool.get_task_mut(pid) else {
+            return;
+        };
+        match completion {
+            AutoloadCompletion::Loaded => {
+                dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "ok");
+                task.interp.failed_autoload = None;
+            }
+            AutoloadCompletion::NoFile => {
+                dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "nofile");
+                task.interp.failed_autoload = Some(module);
+            }
+            AutoloadCompletion::Failed(detail) => {
+                dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "error");
+                dreamvm_interp::trace_autoload_error(module.atom().as_str(), &detail);
+                task.interp.failed_autoload = Some(module);
+            }
+        }
+    }
+
+    /// Finalize an ordinary `on_load` process after its terminal scheduler slot.
+    pub(super) fn finish_autoload_hook(&mut self, result: &RunResult) {
+        let (runner, hook_ok, detail) = match result {
+            RunResult::Exited(pid, ExitReason::Normal, value) => {
+                let ok = matches!(value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok");
+                (pid, ok, format!("returned {value:?}"))
+            }
+            RunResult::Exited(pid, reason, _) => (pid, false, format!("exited: {reason:?}")),
+            RunResult::Exception(pid, error) => (pid, false, format!("raised: {error:?}")),
+            _ => return,
+        };
+        let finalization = self
+            .env
+            .autoload
+            .lock()
+            .unwrap()
+            .begin_hook_finalization(runner);
+        let Some(finalization) = finalization else {
+            return;
+        };
+        let completion = if hook_ok {
+            match self.commit_autoload_candidate(finalization.token, finalization.candidate) {
+                Ok(()) => AutoloadCompletion::Loaded,
+                Err(error) => AutoloadCompletion::Failed(error),
+            }
+        } else {
+            let abort = self
+                .env
+                .code_server
+                .lock()
+                .unwrap()
+                .abort_staged_module(finalization.token);
+            match abort {
+                Ok(()) => AutoloadCompletion::Failed(format!("on_load {detail}")),
+                Err(error) => AutoloadCompletion::Failed(format!(
+                    "on_load {detail}; candidate abort failed: {error}"
+                )),
+            }
+        };
+        self.finish_autoload_flight(
+            &finalization.module,
+            finalization.flight,
+            completion,
+        );
+    }
+
+    /// Synchronous compatibility loader for authorities not yet migrated to
+    /// the ADR 0034 transaction.
+    ///
+    /// It resolves `module` on the code path, parses and lowers the `.beam`, and
+    /// registers it in the code server and scheduler dispatch. Interpreter
+    /// [`InterpError::ModuleNotLoaded`] results no longer use this function;
+    /// they join the VM-wide flight above. External-fun decoding, host apply,
+    /// spawn intents, and explicit code operations retain this entry point
+    /// until their typed retry contracts move with them.
     ///
     /// Returns:
     /// - `Ok(true)` -- the module is now loaded (freshly loaded, or it was
@@ -195,12 +765,9 @@ impl Scheduler {
     /// `ok` for the module to become visible; any other return value (including
     /// a crash) rolls back the load.
     ///
-    /// DREAM implements this synchronously: the on_load process runs to
-    /// completion before `ensure_module_loaded` returns, interleaving with other
-    /// runnable processes via the standard scheduler loop. This matches the
-    /// externally-observable contract (the module is not visible until on_load
-    /// finishes) while keeping the implementation straightforward for the
-    /// single-scheduler v0.6 target.
+    /// This is the legacy synchronous runner used by compatibility loaders that
+    /// have not moved to the ADR 0034 transaction. Interpreter module misses do
+    /// not use it: their hook is an ordinary process and their caller parks.
     ///
     /// **Native-NIF short-circuit.** Modules whose entire NIF surface is
     /// provided natively by DREAM's BIF table (e.g. `prim_file`, `prim_buffer`)
@@ -375,5 +942,139 @@ impl Scheduler {
             module_name.as_str(),
             ON_LOAD_SLOT_BUDGET
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autoload::BeginFlight;
+
+    fn caller(id: u32) -> ErlPid {
+        ErlPid::new(
+            erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("test node"),
+            id,
+            0,
+            0,
+        )
+    }
+
+    fn prepared_fixture(scheduler: &Scheduler, name: &str) -> PreparedModule {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+            .expect("parse fixture");
+        let on_load = dreamvm_code_server::CodeServer::on_load_function(&repr);
+        let candidate = dreamvm_ir::lower(
+            &repr,
+            &SchedAtomLowerer(&scheduler.env.atom_table),
+            scheduler.env.bifs.bif_table.as_ref(),
+        )
+        .map(Arc::new)
+        .expect("lower fixture");
+        PreparedModule {
+            candidate,
+            repr: Arc::new(repr),
+            source: None,
+            on_load,
+        }
+    }
+
+    #[test]
+    fn preparation_panic_becomes_a_typed_failure() {
+        let module = AtomIndex::pack(
+            erly_symbols::Atom::from_utf8(b"panicking_loader").expect("test atom"),
+            1,
+            0,
+        );
+        let result = contain_preparation_panic(&module, || panic!("simulated decoder panic"));
+        assert!(matches!(
+            result,
+            Err(AutoloadCompletion::Failed(detail))
+                if detail == "module preparation panicked for panicking_loader"
+        ));
+    }
+
+    #[test]
+    fn preparation_joins_a_generation_committed_while_worker_was_running() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let module = scheduler.env.atom_table.intern("on_load_ok").unwrap();
+        let waiter = caller(1);
+        let flight = match scheduler.env.autoload.lock().unwrap().begin(&module, &waiter) {
+            BeginFlight::Leader(flight) => flight,
+            other => panic!("unexpected flight result: {other:?}"),
+        };
+        let prepared = prepared_fixture(&scheduler, "on_load_ok");
+        let token = scheduler
+            .env
+            .code_server
+            .lock()
+            .unwrap()
+            .stage_module(
+                Arc::clone(&prepared.candidate),
+                Arc::clone(&prepared.repr),
+                None,
+            )
+            .unwrap();
+        scheduler
+            .env
+            .code_server
+            .lock()
+            .unwrap()
+            .commit_staged_module(token)
+            .unwrap();
+
+        scheduler.install_prepared_autoload(module.clone(), flight, prepared);
+
+        assert!(scheduler.env.modules.read().unwrap().contains(&module));
+        assert!(matches!(
+            scheduler
+                .env
+                .autoload
+                .lock()
+                .unwrap()
+                .take_completion(&waiter),
+            Some((_, AutoloadCompletion::Loaded))
+        ));
+    }
+
+    #[test]
+    fn transitional_pending_candidate_is_a_loud_authority_conflict() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let module = scheduler.env.atom_table.intern("on_load_ok").unwrap();
+        let waiter = caller(2);
+        let flight = match scheduler.env.autoload.lock().unwrap().begin(&module, &waiter) {
+            BeginFlight::Leader(flight) => flight,
+            other => panic!("unexpected flight result: {other:?}"),
+        };
+        let prepared = prepared_fixture(&scheduler, "on_load_ok");
+        let _pending_token = scheduler
+            .env
+            .code_server
+            .lock()
+            .unwrap()
+            .stage_module(
+                Arc::clone(&prepared.candidate),
+                Arc::clone(&prepared.repr),
+                None,
+            )
+            .unwrap();
+
+        scheduler.install_prepared_autoload(module, flight, prepared);
+
+        assert!(matches!(
+            scheduler
+                .env
+                .autoload
+                .lock()
+                .unwrap()
+                .take_completion(&waiter),
+            Some((_, AutoloadCompletion::Failed(detail)))
+                if detail.contains("pending") || detail.contains("on_load")
+        ));
     }
 }

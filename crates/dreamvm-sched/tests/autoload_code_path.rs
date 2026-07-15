@@ -1,14 +1,13 @@
-//! D1b on-demand code loading: a process that calls into an UNLOADED module
-//! resolves it on the code path at runtime and runs to completion.
+//! End-to-end coverage for on-demand module loading from the code path.
 //!
 //! This is the decisive end-to-end proof of the auto-load hook (DREAM's
 //! `error_handler:undefined_function/3` -> `code:ensure_loaded/1`): a caller
 //! module is the ONLY module registered with the scheduler; the callee it
 //! reaches is NOT registered and lives only as a `.beam` on the code path.
-//! Before D1b the cross-module dispatch missed and faulted `undef` (and on the
-//! `apply_fun` re-entry path, a synthetic `apply_fun_interp_fault`); after D1b
-//! the module resolves + loads on the miss and the process returns the real
-//! result.
+//! The caller is the only module registered up front. Its callee exists only as
+//! a `.beam` file on the code path, so a successful result proves that the
+//! scheduler parked the caller, loaded the module, and resumed the original
+//! call instruction.
 //!
 //! The matrix covers every cross-module dispatch path so a regression on any
 //! one (the review's B1/B2) is visible to the suite: plain `CallExt`
@@ -127,7 +126,6 @@ fn setup(dir: &Path, caller_name: &str, arg: i64) -> (Scheduler, erly_symbols::P
 enum Outcome {
     Exited(Term),
     Raised,
-    Drained,
 }
 
 /// Drive the scheduler until the entry process exits, raises, or the run queue
@@ -138,7 +136,7 @@ fn drive(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Outcome {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if &pid == entry => return Outcome::Exited(value),
             RunResult::Exception(pid, _) if &pid == entry => return Outcome::Raised,
-            RunResult::Drained => return Outcome::Drained,
+            RunResult::Drained => sched.park_for_io_public(10),
             _ => {}
         }
     }
@@ -152,7 +150,6 @@ fn expect_int(outcome: Outcome, want: i64, what: &str) {
             other => panic!("{what}: expected integer {want}, got {other:?}"),
         },
         Outcome::Raised => panic!("{what}: process RAISED instead of auto-loading + returning"),
-        Outcome::Drained => panic!("{what}: run queue drained with no exit value"),
     }
 }
 
@@ -345,7 +342,6 @@ fn present_module_missing_export_raises_catchable_undef() {
             other => panic!("expected atom `caught`, got {other:?}"),
         },
         Outcome::Raised => panic!("process exited abnormally; undef should be catchable"),
-        Outcome::Drained => panic!("drained with no value"),
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -377,7 +373,6 @@ fn unresolvable_callee_raises_catchable_undef() {
             other => panic!("expected atom `caught`, got {other:?}"),
         },
         Outcome::Raised => panic!("undef should be catchable, not an abnormal exit"),
-        Outcome::Drained => panic!("drained with no value"),
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -436,7 +431,6 @@ fn closure_tail_process_bif_does_not_load_sentinel_as_ip() {
         Outcome::Raised => {
             panic!("process raised -- the sentinel-pop bug would crash via apply_fun_interp_fault")
         }
-        Outcome::Drained => panic!("drained with no exit value"),
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

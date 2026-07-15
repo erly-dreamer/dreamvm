@@ -26,6 +26,7 @@ use dreamvm_term::OffHeapTerm;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 use crate::NoprocReply;
+use crate::autoload::AutoloadPrepared;
 
 /// BEAM-engine I/O state owned by one scheduler.
 ///
@@ -97,6 +98,12 @@ pub struct SchedulerIo {
     /// enqueues onto `sched_inbox_tx` signals this `Notify` so an idle target
     /// scheduler unblocks and drains. At N=1 nothing signals it.
     pub sched_inbox_notify: Arc<tokio::sync::Notify>,
+
+    /// Off-scheduler module preparation results, applied at slot boundaries.
+    pub(crate) autoload_tx: CrossSchedSender<AutoloadPrepared>,
+
+    /// Single-consumer half of [`Self::autoload_tx`].
+    pub(crate) autoload_rx: CrossSchedReceiver<AutoloadPrepared>,
 
     /// Wake signal for an idle scheduler when a socket reader task pushes an
     /// active-mode [`dreamvm_resources::socket_delivery::SocketMessage`].
@@ -328,6 +335,7 @@ impl SchedulerIo {
     ) -> Self {
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new();
         let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
+        let (autoload_tx, autoload_rx) = Channel::<AutoloadPrepared>::new();
         Self {
             port_table: PortTable::with_vm_resources_and_id_generator(
                 io_accounting,
@@ -340,6 +348,8 @@ impl SchedulerIo {
             sched_inbox_tx,
             sched_inbox_rx,
             sched_inbox_notify: Arc::new(tokio::sync::Notify::new()),
+            autoload_tx,
+            autoload_rx,
             socket_delivery_notify: Arc::new(tokio::sync::Notify::new()),
             pending_dist_replies: Vec::new(),
             pending_halt: None,
@@ -379,6 +389,7 @@ impl SchedulerIo {
         unsafe {
             (*addr_of!((*this).sched_inbox_rx)).is_empty()
                 && (*addr_of!((*this).dist_inbox_rx)).is_empty()
+                && (*addr_of!((*this).autoload_rx)).is_empty()
                 && (*addr_of!((*this).apply_result_routes)).is_empty()
                 && (*addr_of!((*this).halt_drain)).is_none()
         }

@@ -4,6 +4,7 @@
 // `ProcessTable`; `Task` carries only interpreter execution state.
 
 pub mod affinity;
+mod autoload;
 mod break_info;
 pub mod controllers;
 pub mod drive_ledger;

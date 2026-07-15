@@ -878,6 +878,17 @@ fn drive_until_exit(
                 return DriveOutcome::HaltRequested(code);
             }
             RunResult::Drained => {
+                // A module-miss caller parks while code-path I/O, parsing, and
+                // lowering run off-thread. The typed completion is applied by
+                // the next `run_one`; an empty run queue during that interval
+                // is pending work, not a wedged boot driver.
+                if scheduler.has_active_autoload() {
+                    if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                        return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                    }
+                    retry_sleep_ms_total += park_idle(1);
+                    continue;
+                }
                 // Give the caller first chance to service out-of-band work such
                 // as an on-demand `net_kernel:start`. This precedes the
                 // cross-scheduler wait so the hook still runs when sibling

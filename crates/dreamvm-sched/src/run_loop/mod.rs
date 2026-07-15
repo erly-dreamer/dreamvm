@@ -30,6 +30,7 @@ use helpers::{
     check_long_msgq, emit_gc_monitor_messages, max_heap_size_do_kill, maybe_emit_exit_trace,
     mfa_term_at_ip, sched_trace_hook,
 };
+use module_load::{AutoloadFailure, AutoloadRequest};
 
 /// Slot budget for an armed `init:stop` halt drain (see
 /// `SchedulerIo::halt_drain`). Quiescence normally arrives within a handful
@@ -675,7 +676,10 @@ impl Scheduler {
         if !self.kernel.rust_hosts_is_empty() || !self.io.apply_result_routes.is_empty() {
             return false;
         }
-        if !self.io.dist_inbox_rx.is_empty() || !self.io.sched_inbox_rx.is_empty() {
+        if !self.io.dist_inbox_rx.is_empty()
+            || !self.io.sched_inbox_rx.is_empty()
+            || !self.io.autoload_rx.is_empty()
+        {
             return false;
         }
         if self.env.vm_registries.os_signal_inbox.has_pending()
@@ -941,6 +945,12 @@ impl Scheduler {
                 // empty -- try_recv costs ~6% of ring's cycles.
                 // Latency for a real dist/host message is bounded to ~64 slots.
                 if !allow_same_process_continuation || self.slot_clock.is_multiple_of(64) {
+                    // Module preparation is off-thread. Apply its typed
+                    // completions before dequeue so staging, hooks,
+                    // publication, and wakeups remain scheduler-owned. The
+                    // empty-channel Acquire load shares this continuation
+                    // throttle with the other feature-specific drains.
+                    self.drain_autoload_preparations();
                     self.drain_dist_inbox();
                     self.drain_host_ops();
                     self.drive_rust_hosts();
@@ -1145,6 +1155,9 @@ impl Scheduler {
                         Some(ProcessStatus::Suspended)
                     ) {
                         continue;
+                    }
+                    if self.pool.get_task(&candidate).is_some() {
+                        self.apply_autoload_completion(&candidate);
                     }
                     if let Some(task) = self.pool.get_task_mut(&candidate) {
                         break (candidate, task);
@@ -3570,56 +3583,65 @@ impl Scheduler {
                     //   error to the trace stream so a
                     //   `DREAM_LOG=dreamvm_interp=trace` run surfaces "load
                     //   failed: UnknownBif erlang:band/2" directly.
-                    if self.env.boot_mode.get() == BootMode::Embedded {
+                    dreamvm_interp::trace_autoload_entry(module.atom().as_str());
+                    if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                        task.interp.ip = resume_ip;
+                    }
+                    let request = if self.env.boot_mode.get() == BootMode::Embedded {
                         // Embedded: skip disk search, arm undef immediately.
-                        dreamvm_interp::trace_autoload_entry(module.atom().as_str());
-                        dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "embedded");
-                        if let Some(task) = self.pool.get_task_mut(&erl_pid) {
-                            task.interp.ip = resume_ip;
-                            task.interp.failed_autoload = Some(module);
-                        }
+                        AutoloadRequest::Failed(AutoloadFailure::Failed("embedded".to_string()))
                     } else {
-                        dreamvm_interp::trace_autoload_entry(module.atom().as_str());
-                        let load = self.ensure_module_loaded(&module);
-                        if let Some(task) = self.pool.get_task_mut(&erl_pid) {
-                            task.interp.ip = resume_ip;
-                            match load {
-                                Ok(true) => {
-                                    // Loaded (or already present): clear any stale hint.
-                                    dreamvm_interp::trace_autoload_exit(
-                                        module.atom().as_str(),
-                                        "ok",
-                                    );
-                                    task.interp.failed_autoload = None;
-                                }
-                                Ok(false) => {
-                                    // NoFile: OTP-compat undef. Silent.
-                                    dreamvm_interp::trace_autoload_exit(
-                                        module.atom().as_str(),
-                                        "nofile",
-                                    );
-                                    task.interp.failed_autoload = Some(module);
-                                }
-                                Err(detail) => {
-                                    // Real load failure: surface for debuggability.
-                                    dreamvm_interp::trace_autoload_exit(
-                                        module.atom().as_str(),
-                                        "error",
-                                    );
-                                    dreamvm_interp::trace_autoload_error(
-                                        module.atom().as_str(),
-                                        &detail,
-                                    );
-                                    task.interp.failed_autoload = Some(module);
+                        self.request_module_autoload(&module, &erl_pid)
+                    };
+                    match request {
+                        AutoloadRequest::Ready => {
+                            dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "ok");
+                            if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                                task.interp.failed_autoload = None;
+                            }
+                            if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+                                proc.status = ProcessStatus::Runnable;
+                            }
+                            self.pool.reenqueue(erl_pid.clone());
+                            RunResult::Yielded(erl_pid)
+                        }
+                        AutoloadRequest::Failed(completion) => {
+                            if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+                                match completion {
+                                    AutoloadFailure::Failed(detail) => {
+                                        if detail == "embedded" {
+                                            dreamvm_interp::trace_autoload_exit(
+                                                module.atom().as_str(),
+                                                "embedded",
+                                            );
+                                        } else {
+                                            dreamvm_interp::trace_autoload_exit(
+                                                module.atom().as_str(),
+                                                "error",
+                                            );
+                                            dreamvm_interp::trace_autoload_error(
+                                                module.atom().as_str(),
+                                                &detail,
+                                            );
+                                        }
+                                        task.interp.failed_autoload = Some(module.clone());
+                                    }
                                 }
                             }
+                            if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+                                proc.status = ProcessStatus::Runnable;
+                            }
+                            self.pool.reenqueue(erl_pid.clone());
+                            RunResult::Yielded(erl_pid)
+                        }
+                        AutoloadRequest::Parked => {
+                            if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+                                proc.status = ProcessStatus::Waiting;
+                            }
+                            self.pool.park(&erl_pid);
+                            RunResult::Waiting(erl_pid)
                         }
                     }
-                    if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
-                        proc.status = ProcessStatus::Runnable;
-                    }
-                    self.pool.reenqueue(erl_pid.clone());
-                    RunResult::Yielded(erl_pid)
                 }
                 Err(InterpError::ApplyFunRequested {
                     closure_entry_ip,
@@ -3745,6 +3767,7 @@ impl Scheduler {
                     );
                 }
             };
+            self.finish_autoload_hook(&slot_result);
             if same_process_continue && let RunResult::Yielded(pid) = &slot_result {
                 continuation_pid = Some(pid.clone());
                 continuation_slots = continuation_slots.saturating_add(1);
@@ -4084,9 +4107,19 @@ impl Scheduler {
             // the select, so a timer is never delayed past its own deadline; this
             // only ADDS a wake source. Inert at N=1 (no outbox installed).
             let multi_sched = self.kernel.table.has_cross_sched_outbox();
+            let has_autoload = self
+                .env
+                .autoload
+                .lock()
+                .unwrap()
+                .has_active_flights();
             let has_sockets = self.env.socket_delivery_registry.registration_count() > 0;
             let has_traps = self.has_pollable_traps();
-            if (!self.io.port_table.is_empty() || multi_sched || has_sockets || has_traps)
+            if (!self.io.port_table.is_empty()
+                || multi_sched
+                || has_sockets
+                || has_traps
+                || has_autoload)
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
                 let port_notify = Arc::clone(self.io.port_table.data_notify());
@@ -4164,6 +4197,12 @@ impl Scheduler {
         // conservative-first-cut wakeup; proactive cross-table poking is the
         // documented latency follow-on).
         let multi_sched = self.kernel.table.has_cross_sched_outbox();
+        let has_autoload = self
+            .env
+            .autoload
+            .lock()
+            .unwrap()
+            .has_active_flights();
         // Active-mode socket delivery wakeup seam: when this scheduler owns any
         // armed socket registration, a reader task may push a `SocketMessage`
         // while we are parked. Wake on `socket_delivery_notify` so the delivery
@@ -4188,7 +4227,8 @@ impl Scheduler {
             || multi_sched
             || has_sockets
             || has_traps
-            || has_host_ingress)
+            || has_host_ingress
+            || has_autoload)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let port_notify = Arc::clone(self.io.port_table.data_notify());

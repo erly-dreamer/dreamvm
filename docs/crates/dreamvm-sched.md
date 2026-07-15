@@ -39,6 +39,8 @@ Accepted decisions that define this contract include:
   receive is process state, not a future borrowing a mailbox.
 - [ADR 0033](../decisions/0033-fiber-tier-unsafe-send-and-park-arms.md): fiber
   polling and destruction stay on the fiber's home thread.
+- [ADR 0034](../decisions/0034-scheduler-owned-code-load-transactions.md):
+  scheduler-triggered module misses use token-bound, VM-wide load flights.
 
 ## Ownership boundaries
 
@@ -50,7 +52,7 @@ thread:
   this scheduler.
 - `SchedulerIo`, including the port table and the receiving halves of
   distribution, host-operation, substrate-query, child-spawn, and
-  cross-scheduler channels.
+  cross-scheduler channels, plus the module-preparation completion channel.
 - Per-scheduler caches, scratch buffers, slot counters, profiling state,
   migration state, and async-BIF caller attribution.
 
@@ -75,6 +77,17 @@ ets_registry -> code_server -> code_path -> modules
 Do not hold one of these locks while calling back into code that may acquire an
 earlier lock. In particular, slot code takes short-lived snapshots of module
 and init state rather than retaining guards through interpretation.
+
+Module-miss loading has a separate VM-wide flight mutex. It is never nested
+with the locks above and is released before code-path I/O, parsing, lowering,
+hook execution, waiting, or publication. A missing module has one active flight
+across all scheduler siblings. File/archive I/O, parsing, and lowering run on a
+blocking worker and return through a typed slot-boundary completion. Callers
+park while that preparation and any ordinary scheduled `on_load` process run.
+Exact `ok` commits; every other terminal result aborts. Publication retains the
+code-server lock through dispatch registration under `code_server -> modules`.
+See ADR 0034 for the loader entry points that still use the transitional
+immediate path and its explicit pending-authority conflict.
 
 Off-scheduler tasks never borrow a `ProcessTable`. They send typed effects or
 queries to its owner. The scheduler applies those effects under its own

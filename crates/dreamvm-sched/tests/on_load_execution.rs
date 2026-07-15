@@ -1,18 +1,29 @@
-//! v0.6 G1: on_load hook actual execution.
+//! End-to-end coverage for module loading with `on_load` hooks.
 //!
-//! Chain S Phase 1: persistent_term is now per-VM, not process-global.
-//! Tests use sched.persistent_term_table() instead of the global diag_get/reset_for_test.
+//! These tests exercise candidate visibility, single-flight caller parking,
+//! hook success and rollback, strict native imports, and native wrappers using
+//! committed BEAM fixtures.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::NativeOutcome;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{ReprView, Term};
+
+dreamvm_nif::inventory::submit! {
+    dreamvm_nif::imports::BeamImportRegistration {
+        module: "on_load_ok",
+        function: "required_by_native_import",
+        arity: 0,
+        inline: false,
+    }
+}
 
 struct TableLowerer<'a>(&'a AtomTable);
 impl AtomLowerer for TableLowerer<'_> {
@@ -38,12 +49,19 @@ fn drive_to_exit(sched: &mut Scheduler, entry_pid: &erly_symbols::Pid) -> Term {
             RunResult::Exception(pid, err) if &pid == entry_pid => {
                 panic!("entry pid raised: {err:?}")
             }
-            RunResult::Drained => panic!("scheduler drained before entry pid exited"),
+            RunResult::Drained => sched.park_for_io_public(10),
             RunResult::NodeTerminated(r) => panic!("node terminated: {r:?}"),
             _ => {}
         }
     }
     panic!("entry pid did not exit within 10_000 slots")
+}
+
+fn fixture_module(sched: &Scheduler, name: &str) -> DreamModule {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+        .expect("parse committed driver fixture");
+    lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new())
+        .expect("lower committed driver fixture")
 }
 
 fn erlc_path() -> Option<PathBuf> {
@@ -140,43 +158,14 @@ fn on_load_fail_rolls_back_module() {
 
 #[test]
 fn auto_load_runs_on_load_before_resuming_caller() {
-    let erlc = match erlc_path() {
-        Some(p) => p,
-        None => {
-            eprintln!("skipped: mise erlc 29.0.1 not found");
-            return;
-        }
-    };
-
     let dir = unique_tmpdir("autoload_on_load");
-
-    let driver_src = r#"-module(on_load_driver).
--export([run/1]).
-run(Mod) -> Mod:answer().
-"#;
-    let driver_erl = dir.join("on_load_driver.erl");
-    std::fs::write(&driver_erl, driver_src).expect("write driver .erl");
-    let status = std::process::Command::new(&erlc)
-        .arg("-o")
-        .arg(&dir)
-        .arg(&driver_erl)
-        .status()
-        .expect("spawn erlc");
-    assert!(status.success(), "erlc failed for on_load_driver");
 
     let on_load_bytes = dreamvm_test_fixtures::fixture_bytes("on_load_ok");
     std::fs::write(dir.join("on_load_ok.beam"), on_load_bytes).expect("write on_load_ok.beam");
 
     let mut sched = sched_with_code_path(&dir);
 
-    let driver_bytes = std::fs::read(dir.join("on_load_driver.beam")).expect("read driver beam");
-    let driver_repr = dreamvm_loader::parse_beam(&driver_bytes).expect("parse driver");
-    let driver_module: DreamModule = lower(
-        &driver_repr,
-        &TableLowerer(sched.atom_table()),
-        &BifTable::new(),
-    )
-    .expect("lower driver");
+    let driver_module = fixture_module(&sched, "on_load_driver");
     sched.register_module(Arc::new(driver_module.clone()));
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
@@ -195,6 +184,13 @@ run(Mod) -> Mod:answer().
         SpawnOpts::default(),
     );
 
+    assert!(
+        matches!(sched.run_one(), RunResult::Waiting(pid) if pid == entry_pid),
+        "the first caller must park while the ordinary on_load process runs"
+    );
+    let module_idx = sched.atom_table().intern("on_load_ok").unwrap();
+    assert!(!sched.module_table().contains_key(&module_idx));
+
     let result = drive_to_exit(&mut sched, &entry_pid);
 
     assert_eq!(
@@ -209,6 +205,233 @@ run(Mod) -> Mod:answer().
         stored.is_some(),
         "on_load side effect must be visible after auto-load"
     );
+}
+
+#[test]
+fn concurrent_auto_load_callers_wait_for_the_same_hook_flight() {
+    let dir = unique_tmpdir("autoload_waiters");
+    std::fs::write(
+        dir.join("on_load_ok.beam"),
+        dreamvm_test_fixtures::fixture_bytes("on_load_ok"),
+    )
+    .expect("write on_load_ok.beam");
+
+    let mut sched = sched_with_code_path(&dir);
+    let driver_module = fixture_module(&sched, "on_load_waiter_driver");
+    sched.register_module(Arc::new(driver_module.clone()));
+    let run = sched.atom_table().intern("run").unwrap();
+    let first = sched.spawn(
+        driver_module.clone(),
+        EntryPoint {
+            function: run.clone(),
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    let second = sched.spawn(
+        driver_module,
+        EntryPoint {
+            function: run,
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+
+    assert!(matches!(sched.run_one(), RunResult::Waiting(pid) if pid == first));
+    assert!(matches!(sched.run_one(), RunResult::Waiting(pid) if pid == second));
+    let name = erly_symbols::Atom::from_utf8(b"on_load_ok").unwrap();
+
+    let mut results = Vec::new();
+    for _ in 0..100 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, value) if pid == first || pid == second => {
+                results.push(value);
+                if results.len() == 2 {
+                    break;
+                }
+            }
+            RunResult::Drained => sched.park_for_io_public(10),
+            _ => {}
+        }
+    }
+    assert_eq!(results, vec![Term::int(42), Term::int(42)]);
+    assert!(sched.code_server().pending_module(&name).is_none());
+    assert!(sched.code_server().is_loaded(&name));
+}
+
+#[test]
+fn sibling_schedulers_share_the_flight_and_wake_both_callers() {
+    let dir = unique_tmpdir("autoload_sibling_waiters");
+    std::fs::write(
+        dir.join("on_load_ok.beam"),
+        dreamvm_test_fixtures::fixture_bytes("on_load_ok"),
+    )
+    .expect("write on_load_ok.beam");
+
+    let mut primary = sched_with_code_path(&dir);
+    let driver_module = fixture_module(&primary, "on_load_waiter_driver");
+    primary.register_module(Arc::new(driver_module.clone()));
+
+    let placement = Arc::new(Mutex::new(HashMap::<erly_symbols::Pid, usize>::new()));
+    let resolver_placement = Arc::clone(&placement);
+    let set = SchedulerSet::build_with_home_of_no_steal(
+        primary,
+        2,
+        Arc::new(move |pid| {
+            *resolver_placement
+                .lock()
+                .expect("placement lock")
+                .get(pid)
+                .unwrap_or(&0)
+        }),
+    );
+    let mut schedulers = set.into_schedulers();
+    let run = schedulers[0].atom_table().intern("run").unwrap();
+    let first = schedulers[0].spawn(
+        driver_module.clone(),
+        EntryPoint {
+            function: run.clone(),
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    placement.lock().unwrap().insert(first.clone(), 0);
+    let second = schedulers[1].spawn(
+        driver_module,
+        EntryPoint {
+            function: run,
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    placement.lock().unwrap().insert(second.clone(), 1);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let mut threads = Vec::new();
+    for (mut scheduler, target) in schedulers.into_iter().zip([first, second]) {
+        let barrier = Arc::clone(&barrier);
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..10_000 {
+                match scheduler.run_one() {
+                    RunResult::Exited(pid, _, value) if pid == target => {
+                        return value == Term::int(42);
+                    }
+                    RunResult::Exception(pid, error) if pid == target => {
+                        panic!("autoload caller raised: {error:?}")
+                    }
+                    RunResult::Drained => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    _ => {}
+                }
+            }
+            panic!("sibling autoload caller did not finish")
+        }));
+    }
+    let results = threads
+        .into_iter()
+        .map(|thread| thread.join().expect("scheduler thread"))
+        .collect::<Vec<_>>();
+    assert_eq!(results, vec![true, true]);
+}
+
+#[test]
+fn auto_load_non_ok_hook_aborts_candidate_and_resumes_caller_with_undef() {
+    let dir = unique_tmpdir("autoload_on_load_fail");
+    std::fs::write(
+        dir.join("on_load_fail.beam"),
+        dreamvm_test_fixtures::fixture_bytes("on_load_fail"),
+    )
+    .expect("write on_load_fail.beam");
+
+    let mut sched = sched_with_code_path(&dir);
+    let driver_module = fixture_module(&sched, "on_load_fail_driver");
+    sched.register_module(Arc::new(driver_module.clone()));
+    let entry_pid = sched.spawn(
+        driver_module,
+        EntryPoint {
+            function: sched.atom_table().intern("run").unwrap(),
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    assert!(
+        matches!(sched.run_one(), RunResult::Waiting(pid) if pid == entry_pid),
+        "the caller parks before the hook result is known"
+    );
+
+    let mut raised = false;
+    for _ in 0..100 {
+        match sched.run_one() {
+            RunResult::Exception(pid, _) if pid == entry_pid => {
+                raised = true;
+                break;
+            }
+            RunResult::Drained => sched.park_for_io_public(10),
+            _ => {}
+        }
+    }
+    assert!(
+        raised,
+        "the aborted load must resume the caller and raise undef"
+    );
+    let name = erly_symbols::Atom::from_utf8(b"on_load_fail").unwrap();
+    let idx = sched.atom_table().intern("on_load_fail").unwrap();
+    assert!(sched.code_server().pending_module(&name).is_none());
+    assert!(!sched.code_server().is_loaded(&name));
+    assert!(!sched.module_table().contains_key(&idx));
+}
+
+#[test]
+fn strict_import_rejection_happens_before_on_load_side_effects() {
+    let dir = unique_tmpdir("autoload_strict_import");
+    std::fs::write(
+        dir.join("on_load_ok.beam"),
+        dreamvm_test_fixtures::fixture_bytes("on_load_ok"),
+    )
+    .expect("write on_load_ok.beam");
+
+    let mut sched = sched_with_code_path(&dir);
+    sched.native_import_state().set_strict_imports(true);
+    let driver_module = fixture_module(&sched, "on_load_waiter_driver");
+    sched.register_module(Arc::new(driver_module.clone()));
+    let entry_pid = sched.spawn(
+        driver_module,
+        EntryPoint {
+            function: sched.atom_table().intern("run").unwrap(),
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+
+    assert!(matches!(sched.run_one(), RunResult::Waiting(pid) if pid == entry_pid));
+    let mut rejected = false;
+    for _ in 0..100 {
+        match sched.run_one() {
+            RunResult::Exception(pid, _) if pid == entry_pid => {
+                rejected = true;
+                break;
+            }
+            RunResult::Drained => sched.park_for_io_public(10),
+            _ => {}
+        }
+    }
+    assert!(
+        rejected,
+        "strict import violation must resume and reject caller"
+    );
+
+    let key = Term::atom(erly_symbols::Atom::from_utf8(b"on_load_ok_key").expect("atom"));
+    assert!(
+        dreamvm_persistent_term::diag_get(&key, sched.persistent_term_table()).is_none(),
+        "a strictly rejected candidate must not run its on_load hook"
+    );
+    let name = erly_symbols::Atom::from_utf8(b"on_load_ok").unwrap();
+    let idx = sched.atom_table().intern("on_load_ok").unwrap();
+    assert!(sched.code_server().pending_module(&name).is_none());
+    assert!(!sched.code_server().is_loaded(&name));
+    assert!(!sched.module_table().contains_key(&idx));
 }
 
 fn native_answer(_args: &[Term]) -> NativeOutcome {

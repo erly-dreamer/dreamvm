@@ -126,7 +126,6 @@ fn setup(dir: &Path, caller_name: &str, mode: BootMode) -> (Scheduler, erly_symb
 enum Outcome {
     Exited(Term),
     Raised,
-    Drained,
 }
 
 fn drive(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Outcome {
@@ -134,7 +133,7 @@ fn drive(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Outcome {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if &pid == entry => return Outcome::Exited(value),
             RunResult::Exception(pid, _) if &pid == entry => return Outcome::Raised,
-            RunResult::Drained => return Outcome::Drained,
+            RunResult::Drained => sched.park_for_io_public(10),
             _ => {}
         }
     }
@@ -213,7 +212,6 @@ fn embedded_missing_module_raises_undef() {
         Outcome::Raised => {
             panic!("process exited abnormally; embedded undef should be catchable via try/catch")
         }
-        Outcome::Drained => panic!("run queue drained with no exit value"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -273,7 +271,6 @@ fn interactive_missing_module_lazy_loads() {
             other => panic!("expected integer 42, got {other:?}"),
         },
         Outcome::Raised => panic!("process raised; callee should have loaded and run"),
-        Outcome::Drained => panic!("run queue drained with no exit value"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);

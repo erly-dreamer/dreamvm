@@ -31,6 +31,7 @@ use dreamvm_resources::inet_async_inbox::InetAsyncInbox;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 
 use crate::module_registry::ModuleRegistry;
+use crate::autoload::AutoloadCoordinator;
 
 // ---------------------------------------------------------------------------
 // AtomicBootMode -- atomic wrapper for BootMode
@@ -309,6 +310,13 @@ pub struct Environment {
     /// `Environment` borrow.
     pub code_path: Arc<RwLock<CodePath>>,
 
+    /// Scheduler-triggered load flights and their parked callers.
+    ///
+    /// This mutex is a rendezvous, not an execution lock: callers must release
+    /// it before code-path I/O, parsing, lowering, hook execution, waits, or
+    /// acquiring `code_server` / `modules`.
+    pub(crate) autoload: Mutex<AutoloadCoordinator>,
+
     /// Per-VM persistent-term store.
     pub persistent_term_table: Arc<PtTable>,
 
@@ -544,6 +552,7 @@ impl Environment {
             code_load_epoch: Arc::new(dreamvm_interp::CodeLoadEpoch::new()),
             code_server: Arc::new(Mutex::new(CodeServer::new())),
             code_path: Arc::new(RwLock::new(CodePath::new())),
+            autoload: Mutex::new(AutoloadCoordinator::new()),
             persistent_term_table: Arc::new(PtTable::new()),
             native_imports: Arc::new(NativeImportState::new(false)),
             vm_registries,

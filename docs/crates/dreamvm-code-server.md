@@ -215,8 +215,9 @@ This registry is metadata and diagnostics. The interpreter owns the actual
   an existing generation is never discarded implicitly.
 - A stale staged-module token cannot commit or abort another candidate, even
   for the same module name.
-- Module lookup, file I/O, BEAM parsing, and IR lowering failures remain
-  distinct `CodeServerError` cases.
+- BEAM parsing and IR lowering failures remain distinct `CodeServerError`
+  cases. The current code-path read API still collapses missing and unreadable
+  modules into `NoFile` as described below.
 - A failed `on_load` never leaves the candidate generation callable.
 - Bundle constructors validate before exposing installable handles. Malformed
   or contradictory embedded content fails closed.
@@ -240,6 +241,10 @@ This registry is metadata and diagnostics. The interpreter owns the actual
 - The synchronous `ensure_loaded` path is suitable for boot and eager control
   operations, not arbitrary blocking I/O in a scheduler BIF body. Use the async
   loader seam for scheduler-sensitive reads.
+- `CodePath::read_module_bytes` returns `Option`, so it cannot distinguish a
+  module that is absent from one whose resolved file could not be read. Replace
+  that with a typed read result before promising separate `nofile` and I/O
+  diagnostics at scheduler or explicit-load boundaries.
 - The registry is not a hostile-code isolation boundary. Separate-process and
   OS sandboxing require a higher-level design, as described by the trust model.
 - Crashdump module sizes are estimates derived from IR instruction counts; the

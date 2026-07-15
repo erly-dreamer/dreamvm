@@ -438,6 +438,9 @@ static NIF_RESOURCE_FIXTURE_BEAM: &[u8] = include_bytes!("../fixtures/nif_resour
 
 static ON_LOAD_OK_BEAM: &[u8] = include_bytes!("../fixtures/on_load_ok.beam");
 static ON_LOAD_FAIL_BEAM: &[u8] = include_bytes!("../fixtures/on_load_fail.beam");
+static ON_LOAD_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/on_load_driver.beam");
+static ON_LOAD_WAITER_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/on_load_waiter_driver.beam");
+static ON_LOAD_FAIL_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/on_load_fail_driver.beam");
 static NATIVE_WRAPPER_CALL_BEAM: &[u8] = include_bytes!("../fixtures/native_wrapper_call.beam");
 
 // ---------------------------------------------------------------------------
@@ -1909,6 +1912,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // on_load execution fixtures.
         "on_load_ok" => ON_LOAD_OK_BEAM,
         "on_load_fail" => ON_LOAD_FAIL_BEAM,
+        "on_load_driver" => ON_LOAD_DRIVER_BEAM,
+        "on_load_waiter_driver" => ON_LOAD_WAITER_DRIVER_BEAM,
+        "on_load_fail_driver" => ON_LOAD_FAIL_DRIVER_BEAM,
         "native_wrapper_call" => NATIVE_WRAPPER_CALL_BEAM,
         // BigInt ETF-literal loader coverage.
         "bin_match" => BIN_MATCH_BEAM,
