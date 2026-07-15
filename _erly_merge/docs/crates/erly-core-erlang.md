@@ -36,11 +36,11 @@ The crate exposes:
 
 This crate does **not** lift abstract-format forms (erly-erl-ast)
 into Core Erlang. The OTP compiler does that via `v3_core.erl`
-(~5000 lines of subtle transformations); porting it earns its own
-release. Callers that want Core Erlang from a `.beam`'s Dbgi
-abstract forms today either drive `compile:forms` over RPC or use
-a captured oracle. See *Out of scope -> Deferred* for the lifter
-discussion.
+(~5000 lines of subtle transformations); porting that pass is a
+separate crate's work (see *Out of scope -> Out of domain*).
+Callers that want Core Erlang from a `.beam`'s Dbgi abstract
+forms today either drive `compile:forms` over RPC or use a
+captured oracle.
 
 This crate is **not** a Core Erlang interpreter, type-checker, or
 optimiser. It surfaces the typed shape; callers reason about it.
@@ -364,43 +364,48 @@ Curated inputs cover (each one a small, hand-written `.erl`):
   `compile:file(_, [to_core, binary])`. Tools that need to parse
   `.core` text files directly (rather than the binary form) are
   unblocked by `compile:file(_, [to_core, binary])` plus our
-  `from_term` until the text parser lands. Engineering reason:
+  `from_term` until the text parser lands. *Engineering reason:*
   porting the scanner, parser, and the matching subtleties of
-  core_pp output is a multi-day effort that warrants its own
-  focused commit and review pass; bundling a half-working text
-  path into v0.1 would muddy the ETF surface's ready bar.
+  core_pp output is a multi-day effort that is its own focused
+  work unit; bundling a half-working text path into v0.1 would
+  muddy the ETF surface's ready bar.
 
-- **Borrowed (zero-copy) text parser.** Deferred along with the
-  text parser itself. Once the owning text parser lands, a
-  borrowed variant is feasible (Core Erlang's grammar is regular
-  enough) but earns its place when a benchmark surfaces a real
-  caller pushing against the allocation cost.
+### Speculative ergonomics (ship when a caller anchors the shape)
 
-- **Pretty-print stability across OTP versions.** `render` matches
-  `core_pp.erl` output for the pinned OTP version. If a future
-  OTP bump changes formatting (ordering of attributes, exact
-  whitespace), the render is no longer textually stable but
-  remains structurally valid. Engineering reason: structural
-  round-trip is the load-bearing invariant; textual stability is
-  a presentation concern that earns work when an LSP-shaped
-  caller needs it.
+Sugar layered on the already-complete ETF surface, or
+presentation concerns on `render` (which is documented as
+best-effort). Per `scope-and-completeness.md`, "no caller yet"
+is a valid reason to wait for speculative ergonomics: the
+functional surface is complete without them.
 
+- **Borrowed (zero-copy) text parser.** Contingent on the
+  deferred text parser landing first. Once an owning parser
+  exists, a borrowed variant is feasible (Core Erlang's grammar
+  is regular enough); the allocation cost it would save is not
+  under pressure from any known caller.
+- **Pretty-print stability across OTP versions.** `render`
+  matches `core_pp.erl` output for the pinned OTP version. If a
+  future OTP bump changes formatting (ordering of attributes,
+  exact whitespace), the render is no longer textually stable
+  but remains structurally valid. Structural round-trip is the
+  invariant that matters; textual stability is a presentation
+  concern with no known caller (an LSP-grade formatter wanting
+  byte-stable diffs would anchor the shape).
 - **Source-format newline preservation.** Core Erlang text
   includes line annotations; v0.1 carries them in the `Anno`
   vec but does not preserve original whitespace through any
-  round-trip. Engineering reason: byte-for-byte round-trip is
-  not earned without a formatter caller.
-
+  round-trip. Byte-for-byte round-trip is a formatter concern;
+  `render` is documented as best-effort and no caller has
+  surfaced a formatter workload.
 - **Byte-exact float rendering.** `render` emits floats via
   Rust's `{:.17e}` (e.g. `1.2345e+02`); `core_pp.erl` uses
   Erlang's `float_to_list/1`, which emits the shortest
   round-trippable decimal (e.g. `123.45`). The two are
   semantically equivalent but visually distinct. Closing the
   gap requires a Ryu / Grisu-style shortest-decimal renderer
-  in Rust; not earned at v0.1, and the scope-doc "best-effort"
-  framing for `render` covers the gap. A caller wanting
-  byte-for-byte parity with `core_pp` would surface the
-  forcing function.
+  in Rust; the scope-doc "best-effort" framing for `render`
+  covers the gap, and a caller wanting byte-for-byte parity
+  with `core_pp` would anchor the shape.
 
 ## Definition of done for v0.1
 
@@ -441,9 +446,11 @@ but are not tuned to defeat attackers.
   highly nested for non-trivial modules).
 - Budget: under 5 milliseconds per `from_term` call on a typical
   module-sized cerl tree (kernel.beam's largest module).
-- Benchmarks: not earned at v0.1. Same posture as the phase-6
-  view crates: measurement comes when a caller surfaces a
-  workload the budget needs to be defended against.
+- Benchmarks: not earned at v0.1. The budget number above is a
+  workload-described target, not a measurement. Same posture as
+  the phase-6 view crates: the budget is defended with a
+  `crates/erly-core-erlang/benches/parse.rs` benchmark when a
+  caller surfaces a hot decode workload.
 
 ## Test strategy
 
@@ -472,9 +479,9 @@ but are not tuned to defeat attackers.
 - **No round-trip property tests at v0.1.** Deferred with the
   text parser; a round-trip requires a parser to round-trip with.
 - **No fuzz target at v0.1.** Input space is bounded by
-  `erly-etf` (already fuzz-tested). Adding a libfuzzer target
-  is earned when a real-world Core Erlang corpus exposes a parser
-  bug.
+  `erly-etf` (already fuzz-tested). A libfuzzer target here is
+  speculative ergonomics until a real-world Core Erlang corpus
+  exposes a parser bug.
 
 ## Runtime stance
 
@@ -488,20 +495,25 @@ No `unsafe`, no panics on user input, no logging.
 1. **`Anno` typed projections.** v0.1 carries annotations as
    `Vec<erly_etf::Term>`. A future helper `Anno::location(&self)
    -> Option<(u32, u32)>` extracts `[Line]` or `[{location, {Line,
-   Col}}]` shapes. Lands when a caller (LSP, error formatter)
-   surfaces the need.
+   Col}}]` shapes. Speculative ergonomics: the raw term vec is
+   the complete surface; a typed projection is sugar whose shape
+   (single line vs `{Line, Col}` vs encoder-flag set) is best
+   anchored by the first caller that walks annotations for a
+   concrete purpose (LSP, error formatter).
 2. **`Cerl` as a sum type vs trait object.** All cerl trees share
    `anno`. A common trait `pub trait Cerlish { fn anno(&self) ->
    &Anno; }` would let callers walk annotations generically.
    v0.1 ships the sum and a `Cerl::anno(&self) -> &Anno` accessor;
-   trait elaboration earns its place when a caller profile
-   shapes up.
+   a trait layer is speculative ergonomics on the complete
+   accessor until a caller profile shows a use case the accessor
+   does not cover.
 3. **Lifter follow-on shape and text-parser landing.** When
    `erly-erl-ast-lift` (or whatever the lifter is named) lands,
    it likely sits at layer 4 (depends on erly-erl-ast and
    erly-core-erlang). The text parser for `.core` files is a
-   separate and independent follow-on; both earn their own focused
-   releases when a caller surfaces the need.
+   separate and independent follow-on. Both are out of domain for
+   this crate (see above); each ships as its own focused crate
+   with its own scope doc when the work is budgeted.
 
 ## Notes on design choices
 
@@ -523,8 +535,9 @@ No `unsafe`, no panics on user input, no logging.
   delicate transformation. v0.1 is useful without it; callers
   with abstract forms either drive `compile:forms` over RPC,
   feed compiled `.beam`s through OTP's compiler-as-a-service,
-  or use captured oracle outputs. The lifter earns its own
-  release with its own scope doc (likely a separate crate per
+  or use captured oracle outputs. The lifter is a separate
+  crate's domain (see *Out of scope -> Out of domain*) with its
+  own scope doc when budgeted (likely a separate crate per
   Open question 3).
 - **`receive` blocks lower to primops in ETF output.** OTP's
   compiler (with `no_copt`) lowers `receive ... after` to a
