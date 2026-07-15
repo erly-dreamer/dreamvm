@@ -34,8 +34,9 @@
 //! starts its own sequence at one.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use dreamvm_host_runtime::{Deadline, ExitReason, Fiber, NativeFiber, Node};
+use dreamvm_host_runtime::{ExitReason, Fiber, NativeFiber, Node};
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
@@ -90,7 +91,7 @@ impl NativeFiber for DocWatcher {
         loop {
             // This receive suspends the coroutine without blocking an OS
             // thread. The deadline provides the periodic sweep above.
-            let Ok(delivery) = fib.recv_for::<WatchCall>(Deadline::ms(SWEEP_MS)) else {
+            let Ok(delivery) = fib.recv_for::<WatchCall>(Duration::from_millis(SWEEP_MS)) else {
                 sweeps += 1;
                 continue;
             };

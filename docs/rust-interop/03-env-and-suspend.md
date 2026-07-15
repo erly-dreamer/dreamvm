@@ -162,7 +162,7 @@ let spec = ProcessSpec::fiber(move |fiber| {
         match fiber.recv::<Command>() {
             Delivery::Info(Command::Check(server, request)) => {
                 let reply = fiber
-                    .call(server, request, Deadline::ms(500))
+                    .call(server, request, Duration::from_millis(500))
                     .map_err(|error| ExitReason::stop(error.to_string()))?;
                 handle(reply);
             }
@@ -220,7 +220,7 @@ valid while the delivery remains alive, including across another fiber wait:
 let delivery = fiber.recv::<Command>();
 
 if let Some(term) = delivery.as_foreign_term() {
-    fiber.sleep(10);
+    fiber.sleep(Duration::from_millis(10));
     inspect(term);
 }
 ```

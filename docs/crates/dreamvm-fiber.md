@@ -75,6 +75,11 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 - generated typed BEAM imports through each import's `_fiber` wrapper;
 - `pg_monitor`, including typed membership updates through `Delivery`.
 
+Finite waits accept `std::time::Duration` directly. `Timeout::infinity()` is
+the explicit unbounded form. The fiber boundary rounds nonzero fractional
+milliseconds up before handing them to the scheduler, so a timeout or sleep
+never fires earlier than the Rust duration requested.
+
 `send` uses the process table's normal routing. Remote pids become distributed
 pid sends, and remote `{Name, Node}` destinations become `REG_SEND` operations.
 `call` uses the same distributed monitor, send, reply-correlation, and

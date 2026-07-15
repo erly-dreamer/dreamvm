@@ -2,7 +2,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use dreamvm_native::prelude::*;
-use dreamvm_native::process::{Child, Deadline, RestartType, SpawnError, SupervisorSpec};
+use dreamvm_native::process::{Child, RestartType, SpawnError, SupervisorSpec};
 
 #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
 #[term(tuple)]
@@ -56,7 +56,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     let (fiber_call_tx, fiber_call_rx) = mpsc::channel();
     let fiber_call = node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
         let result = fiber
-            .call(echo_pid, JobProtocol::Run(41), Deadline::ms(1_000))
+            .call(echo_pid, JobProtocol::Run(41), Duration::from_millis(1_000))
             .expect("native fiber call succeeds");
         fiber_call_tx.send(result).ok();
         Ok(())

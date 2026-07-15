@@ -193,7 +193,6 @@ requires every prelude item to have a tiered named-module owner.
 | `Child` | `dreamvm-host-runtime` |
 | `ChildType` | `dreamvm-host-runtime` |
 | `CompileError` | `dreamvm-host-runtime` |
-| `Deadline` | `dreamvm-fiber` |
 | `DetachedReplyError` | `dreamvm-host-runtime` |
 | `EvalError` | `dreamvm-host-runtime` |
 | `ExitReason` | `dreamvm-host-runtime` |
@@ -246,6 +245,7 @@ requires every prelude item to have a tiered named-module owner.
 | `SupervisorStartError` | `dreamvm-host-runtime` |
 | `SupervisorStrategy` | `dreamvm-host-runtime` |
 | `ThreadCtx` | `dreamvm-host-runtime` |
+| `Timeout` | `dreamvm-fiber` |
 | `TryRecvError` | `dreamvm-host-runtime` |
 | `TypedAction` | `dreamvm-host-runtime` |
 | `TypedCallReply` | `dreamvm-host-runtime` |

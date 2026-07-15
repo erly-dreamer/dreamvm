@@ -54,31 +54,45 @@ use std::time::Duration;
 use crate::channel::{self, Desire, MultiCallCompletion, Resume};
 use crate::future::FiberOutcome;
 
-/// A relative deadline for the deadline-bearing receive verbs
-/// ([`Fiber::recv_for`], [`Fiber::recv_refs`]).
+/// How long a fiber operation may wait.
 ///
-/// `Deadline::ms(n)` waits at most `n` monotonic milliseconds; `Deadline::infinity()`
-/// never times out (the deadline-bearing verb then behaves like the plain
-/// [`recv`](Fiber::recv) / an infinite ref-await).
+/// Pass a [`Duration`] directly for a finite timeout. Use
+/// [`Timeout::infinity`] when the operation should wait without a deadline.
+/// Finite sub-millisecond values round up to the scheduler's next millisecond
+/// so the wait never ends earlier than requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Deadline(Option<u64>);
+pub struct Timeout(Option<Duration>);
 
-impl Deadline {
-    /// Wait at most `millis` monotonic milliseconds for a matching message.
-    pub fn ms(millis: u64) -> Self {
-        Self(Some(millis))
-    }
-
+impl Timeout {
     /// Never time out (`infinity`).
-    pub fn infinity() -> Self {
+    pub const fn infinity() -> Self {
         Self(None)
     }
 
     /// The relative timeout in ms, or `None` for `infinity` -- the shape the
     /// [`Desire`] carries.
     fn as_relative_ms(self) -> Option<u64> {
-        self.0
+        self.0.map(duration_to_relative_ms)
     }
+}
+
+impl From<Duration> for Timeout {
+    fn from(duration: Duration) -> Self {
+        Self(Some(duration))
+    }
+}
+
+/// Lower a Rust duration to the scheduler's relative millisecond clock.
+///
+/// Zero stays zero. Any nonzero fractional millisecond rounds up so the
+/// operation cannot fire before the requested duration, and values beyond the
+/// scheduler representation saturate.
+fn duration_to_relative_ms(duration: Duration) -> u64 {
+    if duration.is_zero() {
+        return 0;
+    }
+    let millis = duration.as_nanos().div_ceil(1_000_000);
+    u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
 /// The deadline of a [`Fiber::recv_for`] / [`Fiber::recv_refs`] elapsed with no
@@ -369,14 +383,17 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Park for at most `deadline` for the next message (the native
+    /// Park for at most `timeout` for the next message (the native
     /// `receive .. after`), classified into a typed [`Delivery`], or
-    /// `Err(RecvTimeout)` if the deadline elapses first. The first `recv_for`
+    /// `Err(RecvTimeout)` if the timeout elapses first. The first `recv_for`
     /// acks init.
-    pub fn recv_for<T: Decode>(&mut self, deadline: Deadline) -> Result<Delivery<T>, RecvTimeout> {
+    pub fn recv_for<T: Decode>(
+        &mut self,
+        timeout: impl Into<Timeout>,
+    ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack_init();
         channel::record_desire(Desire::MailboxAny {
-            deadline_ms: deadline.as_relative_ms(),
+            deadline_ms: timeout.into().as_relative_ms(),
         });
         self.yielder.suspend(());
         match channel::take_resume() {
@@ -389,7 +406,7 @@ impl<'y> Fiber<'y> {
     /// Selective receive by reference equality: park until a message carrying
     /// one of `refs` at a fixed OTP reply position arrives (gen_call reply refs,
     /// monitor refs, or timer refs), removing that message
-    /// only, or `Err(RecvTimeout)` on the deadline. The gather half of a
+    /// only, or `Err(RecvTimeout)` on timeout. The gather half of a
     /// scatter-gather. The first `recv_refs` acks init.
     ///
     /// The scheduler unwraps its internal `{ok, Msg}` result, so the delivered
@@ -397,12 +414,12 @@ impl<'y> Fiber<'y> {
     pub fn recv_refs<T: Decode>(
         &mut self,
         refs: &[Ref],
-        deadline: Deadline,
+        timeout: impl Into<Timeout>,
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack_init();
         channel::record_desire(Desire::MailboxRefs {
             refs: refs.iter().cloned().map(DreamRef::new).collect(),
-            deadline_ms: deadline.as_relative_ms(),
+            deadline_ms: timeout.into().as_relative_ms(),
         });
         self.yielder.suspend(());
         match channel::take_resume() {
@@ -412,11 +429,11 @@ impl<'y> Fiber<'y> {
         }
     }
 
-    /// Park for `ms` monotonic milliseconds. This does not acknowledge
+    /// Park for `duration` on the monotonic clock. This does not acknowledge
     /// init: a body sleeping before its receive loop is not yet "ready" (which
     /// is what makes a finite init-timeout observable).
-    pub fn sleep(&mut self, ms: u64) {
-        channel::record_desire(Desire::SleepMs(ms));
+    pub fn sleep(&mut self, duration: Duration) {
+        channel::record_desire(Desire::SleepMs(duration_to_relative_ms(duration)));
         self.yielder.suspend(());
         match channel::take_resume() {
             Resume::TimerFired => {}
@@ -552,7 +569,7 @@ impl<'y> Fiber<'y> {
         channel::record_desire(Desire::ArmTimer {
             ref_: reference.clone(),
             dest,
-            delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            delay_ms: duration_to_relative_ms(delay),
             msg: encode_owned_to_term(msg),
             wrapped,
         });
@@ -657,7 +674,7 @@ impl<'y> Fiber<'y> {
     /// same selective mailbox machinery as `recv_refs`. A dead or
     /// unmonitorable server is
     /// [`CallError::ServerDown`] (via the monitor `DOWN`), not a hang; the
-    /// deadline arm is [`CallError::Timeout`]. For a remote pid, `noconnection`
+    /// timeout arm is [`CallError::Timeout`]. For a remote pid, `noconnection`
     /// and the remote exit reason are preserved in `ServerDown`. A local
     /// `{name, node}` resolves through the same registry as a bare local name.
     /// Remote registered-name calls use a name-target distribution monitor.
@@ -673,24 +690,25 @@ impl<'y> Fiber<'y> {
         &mut self,
         dest: impl IntoDest,
         req: R,
-        deadline: Deadline,
+        timeout: impl Into<Timeout>,
     ) -> Result<R::Reply, CallError> {
+        let timeout = timeout.into();
         let req = encode_owned_to_term(req);
         let reply = match dest.into_dest() {
             Dest::Global(name) => self.resolved_gen_call_raw(
                 erly_symbols::Atom::known("global"),
                 name.into_off_heap(),
                 req,
-                deadline,
+                timeout,
             )?,
             Dest::Via(module, name) => {
-                self.resolved_gen_call_raw(module, name.into_off_heap(), req, deadline)?
+                self.resolved_gen_call_raw(module, name.into_off_heap(), req, timeout)?
             }
             dest => {
                 let server = self
                     .call_dest_to_term(dest)
                     .map_err(CallError::Unroutable)?;
-                self.gen_call_raw(server, req, deadline)?
+                self.gen_call_raw(server, req, timeout)?
             }
         };
         TermRef::new(&reply)
@@ -703,13 +721,13 @@ impl<'y> Fiber<'y> {
         module: erly_symbols::Atom,
         name: OffHeapTerm,
         req: Term,
-        deadline: Deadline,
+        timeout: Timeout,
     ) -> Result<Term, CallError> {
         channel::record_desire(Desire::ResolveGenCall {
             module,
             name,
             req: OffHeapTerm::detach(&req),
-            deadline_ms: deadline.as_relative_ms(),
+            deadline_ms: timeout.as_relative_ms(),
         });
         self.yielder.suspend(());
         self.gen_call_resume()
@@ -725,12 +743,12 @@ impl<'y> Fiber<'y> {
         &mut self,
         server: Term,
         req: Term,
-        deadline: Deadline,
+        timeout: Timeout,
     ) -> Result<Term, CallError> {
         channel::record_desire(Desire::GenCall {
             server,
             req,
-            deadline_ms: deadline.as_relative_ms(),
+            deadline_ms: timeout.as_relative_ms(),
         });
         self.yielder.suspend(());
         self.gen_call_resume()
@@ -749,7 +767,7 @@ impl<'y> Fiber<'y> {
     }
 
     /// Scatter `req` to every server and gather all replies under one shared
-    /// `deadline`, following the `gen_server:multi_call` shape.
+    /// timeout, following the `gen_server:multi_call` shape.
     ///
     /// Each server gets its own gen_call wire-out ([`call`](Self::call)'s
     /// machinery); the scheduler accumulates replies across polls and
@@ -760,7 +778,7 @@ impl<'y> Fiber<'y> {
         &mut self,
         servers: &[Pid],
         req: R,
-        deadline: Deadline,
+        timeout: impl Into<Timeout>,
     ) -> Vec<MultiCallOutcome<R::Reply>> {
         let servers = servers
             .iter()
@@ -770,7 +788,7 @@ impl<'y> Fiber<'y> {
         channel::record_desire(Desire::MultiCall {
             servers,
             req,
-            deadline_ms: deadline.as_relative_ms(),
+            deadline_ms: timeout.into().as_relative_ms(),
         });
         self.yielder.suspend(());
         match channel::take_resume() {
@@ -932,7 +950,7 @@ impl<'y> Fiber<'y> {
         args: Vec<OffHeapTerm>,
         timeout: Duration,
     ) -> Result<Term, EvalError> {
-        let deadline_ms = timeout.as_millis().try_into().unwrap_or(u64::MAX);
+        let deadline_ms = duration_to_relative_ms(timeout);
         channel::record_desire(Desire::Eval {
             module,
             function,
@@ -975,7 +993,7 @@ impl<'y> Fiber<'y> {
         &mut self,
         scope: erly_symbols::Atom,
         group: impl Encode,
-        deadline: Deadline,
+        timeout: impl Into<Timeout>,
     ) -> Result<(Ref, Vec<Pid>), CallError> {
         self.arm_pg_mask();
         // {subscribe, {group, Group}}
@@ -985,7 +1003,7 @@ impl<'y> Fiber<'y> {
             subscribe,
             Term::tuple2(group_tag, encode_owned_to_term(group)),
         );
-        let reply = self.gen_call_raw(Term::atom(scope), req, deadline)?;
+        let reply = self.gen_call_raw(Term::atom(scope), req, timeout.into())?;
         pg_snapshot(&reply).ok_or(CallError::InvalidReply)
     }
 
@@ -1171,6 +1189,28 @@ mod tests {
     }
 
     #[test]
+    fn duration_lowering_never_shortens_a_finite_wait() {
+        assert_eq!(duration_to_relative_ms(Duration::ZERO), 0);
+        assert_eq!(duration_to_relative_ms(Duration::from_nanos(1)), 1);
+        assert_eq!(duration_to_relative_ms(Duration::from_micros(999)), 1);
+        assert_eq!(duration_to_relative_ms(Duration::from_millis(1)), 1);
+        assert_eq!(
+            duration_to_relative_ms(Duration::from_millis(1) + Duration::from_nanos(1)),
+            2
+        );
+        assert_eq!(
+            duration_to_relative_ms(Duration::new(u64::MAX, 999_999_999)),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn timeout_distinguishes_finite_zero_from_infinity() {
+        assert_eq!(Timeout::from(Duration::ZERO).as_relative_ms(), Some(0));
+        assert_eq!(Timeout::infinity().as_relative_ms(), None);
+    }
+
+    #[test]
     fn eval_rejects_an_invalid_function_name_without_parking() {
         let function = "f".repeat(256);
         let expected = function.clone();
@@ -1236,7 +1276,7 @@ mod tests {
             // A bare atom does not decode as i64 -> the owned Foreign arm.
             let held = fib.recv::<i64>();
             // SUSPEND while still holding `held` on the stack.
-            fib.sleep(1);
+            fib.sleep(Duration::from_millis(1));
             // After the resume, the owned Delivery is still valid.
             match held {
                 Delivery::Foreign(t) => {
@@ -1332,7 +1372,7 @@ mod tests {
     #[test]
     fn recv_for_maps_the_deadline_arm_to_err_recv_timeout() {
         let mut fut = FiberFuture::from_body(build("recv_for", None), |fib| -> FiberOutcome {
-            match fib.recv_for::<i64>(Deadline::ms(50)) {
+            match fib.recv_for::<i64>(Duration::from_millis(50)) {
                 Err(RecvTimeout) => Ok(normal_result_term()),
                 Ok(_) => panic!("expected a timeout"),
             }
@@ -1357,7 +1397,9 @@ mod tests {
         let for_body = watched.clone();
         let mut fut =
             FiberFuture::from_body(build("recv_refs", None), move |fib| -> FiberOutcome {
-                match fib.recv_refs::<i64>(std::slice::from_ref(&for_body), Deadline::ms(500)) {
+                match fib
+                    .recv_refs::<i64>(std::slice::from_ref(&for_body), Duration::from_millis(500))
+                {
                     Ok(Delivery::Info(42)) => Ok(normal_result_term()),
                     _other => panic!("expected Info(42)"),
                 }
@@ -1413,7 +1455,7 @@ mod tests {
                 Some(Box::new(move || flag.store(true, Ordering::SeqCst))),
             ),
             |fib| -> FiberOutcome {
-                fib.sleep(5);
+                fib.sleep(Duration::from_millis(5));
                 Ok(normal_result_term())
             },
         )
@@ -1427,5 +1469,20 @@ mod tests {
         );
         let (p2, _) = poll_once(&mut fut, Resume::TimerFired);
         assert!(matches!(p2, Poll::Ready(Ok(_))));
+    }
+
+    #[test]
+    fn submillisecond_sleep_rounds_up_at_the_fiber_boundary() {
+        let mut future = FiberFuture::from_body(build("sub-ms-sleeper", None), |fiber| {
+            fiber.sleep(Duration::from_nanos(1));
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc");
+
+        let (poll, desire) = poll_once(&mut future, Resume::Start);
+        assert!(matches!(poll, Poll::Pending));
+        assert!(matches!(desire, Some(Desire::SleepMs(1))));
+        let (poll, _) = poll_once(&mut future, Resume::TimerFired);
+        assert!(matches!(poll, Poll::Ready(Ok(_))));
     }
 }

@@ -938,14 +938,14 @@ mod tests {
     #[test]
     fn flatten_use_reports_the_authors_name() {
         let u: syn::ItemUse = syn::parse_quote! {
-            pub use dreamvm_fiber::{Deadline, RecvTimeout as FiberRecvTimeout};
+            pub use dreamvm_fiber::{Timeout, RecvTimeout as FiberRecvTimeout};
         };
         let mut out = Vec::new();
         flatten_use(&u.tree, None, &mut out);
         assert_eq!(
             out,
             vec![
-                ("dreamvm_fiber".to_string(), "Deadline".to_string()),
+                ("dreamvm_fiber".to_string(), "Timeout".to_string()),
                 ("dreamvm_fiber".to_string(), "FiberRecvTimeout".to_string()),
             ]
         );

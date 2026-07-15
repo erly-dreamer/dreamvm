@@ -81,7 +81,7 @@ async fn cancelling_fiber_initialization_reaps_the_child_before_shutdown() {
                     let _ = started_tx.send((pid, resource, owner));
                     // Sleeping does not acknowledge initialization. The spawn
                     // future therefore retains its cleanup lease here.
-                    fiber.sleep(60_000);
+                    fiber.sleep(Duration::from_millis(60_000));
                     Ok(())
                 })
                 .registered(atom("cancelled_fiber_init")),
@@ -134,7 +134,7 @@ async fn cancelling_supervisor_initialization_reaps_the_in_flight_child() {
         let started_tx = started_tx.clone();
         ProcessSpec::fiber(move |fiber| {
             let _ = started_tx.send(fiber.self_pid());
-            fiber.sleep(60_000);
+            fiber.sleep(Duration::from_millis(60_000));
             Ok(())
         })
         .registered(atom("slow_child"))

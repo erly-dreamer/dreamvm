@@ -543,8 +543,8 @@ pub mod process {
     // context's channel-backed timeout also carries `Closed`, while a fiber
     // mailbox does not close.
     pub use dreamvm_fiber::{
-        CallError as FiberCallError, Deadline, EvalError as FiberEvalError, Fiber,
-        MultiCallOutcome as FiberMultiCallOutcome, RecvTimeout as FiberRecvTimeout,
+        CallError as FiberCallError, EvalError as FiberEvalError, Fiber,
+        MultiCallOutcome as FiberMultiCallOutcome, RecvTimeout as FiberRecvTimeout, Timeout,
         UnroutableDest as FiberUnroutableDest,
     };
     pub use erly_symbols::{Atom, AtomError, Mfa, MfaParseError, NodeName, Pid, Port, Ref};

@@ -48,9 +48,9 @@ Fibers can avoid a manual stash when waiting for one of several known reply,
 monitor, or timer references:
 
 ```rust,ignore
-use dreamvm_native::process::Deadline;
+use std::time::Duration;
 
-let delivery = fiber.recv_refs::<Command>(&pending_refs, Deadline::ms(500))?;
+let delivery = fiber.recv_refs::<Command>(&pending_refs, Duration::from_millis(500))?;
 ```
 
 Other mailbox entries remain in place. Prefer `Fiber::call` for one request;

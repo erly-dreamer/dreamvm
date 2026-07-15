@@ -10,8 +10,8 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_fiber::{
-    CallError, DEFAULT_STACK_BYTES, Deadline, EvalError as FiberEvalError, Fiber, FiberBuild,
-    FiberFuture, FiberOutcome, normal_result_term,
+    CallError, DEFAULT_STACK_BYTES, EvalError as FiberEvalError, Fiber, FiberBuild, FiberFuture,
+    FiberOutcome, Timeout, normal_result_term,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::{Delivery, ProcessEffectError, Request, classify};
@@ -297,7 +297,7 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
     // The client fiber: `fib.call` the server, assert the typed reply.
     let server_for_client = server.clone();
     let body = move |fib: &mut Fiber| -> FiberOutcome {
-        match fib.call(server_for_client, Ping { seq: 7 }, Deadline::infinity()) {
+        match fib.call(server_for_client, Ping { seq: 7 }, Timeout::infinity()) {
             Ok(pong) => {
                 assert_eq!(pong, Pong { seq: 7 }, "the typed reply decodes to Pong");
                 Ok(normal_result_term())
@@ -883,7 +883,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
         &mut sched,
         FiberFuture::from_body(build("remote-registered-call"), move |fib| {
             let pong = fib
-                .call(destination, Ping { seq: 7 }, Deadline::infinity())
+                .call(destination, Ping { seq: 7 }, Timeout::infinity())
                 .expect("a remote registered name is a routable call target");
             assert_eq!(pong, Pong { seq: 7 });
             Ok(normal_result_term())
@@ -958,7 +958,7 @@ fn fiber_remote_registered_call_timeout_cancels_both_unflushed_halves() {
         &mut sched,
         FiberFuture::from_body(build("remote-registered-timeout"), move |fib| {
             assert!(matches!(
-                fib.call(destination, Ping { seq: 8 }, Deadline::ms(0)),
+                fib.call(destination, Ping { seq: 8 }, Duration::from_millis(0)),
                 Err(CallError::Timeout)
             ));
             Ok(normal_result_term())
@@ -987,7 +987,7 @@ fn fiber_remote_registered_call_timeout_after_flush_keeps_name_demonitor() {
         &mut sched,
         FiberFuture::from_body(build("remote-registered-timeout-flushed"), move |fib| {
             assert!(matches!(
-                fib.call(destination, Ping { seq: 10 }, Deadline::ms(0)),
+                fib.call(destination, Ping { seq: 10 }, Duration::from_millis(0)),
                 Err(CallError::Timeout)
             ));
             // Stay alive so monitor cleanup can be inspected independently of
@@ -1055,7 +1055,7 @@ fn fiber_remote_registered_call_matches_name_target_down() {
     let fiber_pid = spawn_fiber(
         &mut sched,
         FiberFuture::from_body(build("remote-registered-down"), move |fib| {
-            match fib.call(destination, Ping { seq: 9 }, Deadline::infinity()) {
+            match fib.call(destination, Ping { seq: 9 }, Timeout::infinity()) {
                 Err(CallError::ServerDown(reason)) => assert!(
                     matches!(reason.borrow().raw().view(), ReprView::Atom(atom) if atom.atom().as_str() == "noconnection")
                 ),
@@ -1104,7 +1104,7 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
         &mut sched,
         FiberFuture::from_body(build("remote-call"), move |fib| {
             let pong = fib
-                .call(remote_for_fiber, Ping { seq: 7 }, Deadline::infinity())
+                .call(remote_for_fiber, Ping { seq: 7 }, Timeout::infinity())
                 .expect("a concrete remote pid is a routable call target");
             assert_eq!(pong, Pong { seq: 7 });
             Ok(normal_result_term())
@@ -1166,7 +1166,7 @@ fn fiber_remote_call_timeout_cancels_unflushed_monitor_and_request() {
         &mut sched,
         FiberFuture::from_body(build("remote-timeout"), move |fib| {
             assert!(matches!(
-                fib.call(remote, Ping { seq: 8 }, Deadline::ms(0)),
+                fib.call(remote, Ping { seq: 8 }, Duration::from_millis(0)),
                 Err(CallError::Timeout)
             ));
             Ok(normal_result_term())
@@ -1201,7 +1201,7 @@ fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
         &mut sched,
         FiberFuture::from_body(build("remote-timeout-flushed"), move |fib| {
             assert!(matches!(
-                fib.call(remote, Ping { seq: 11 }, Deadline::ms(0)),
+                fib.call(remote, Ping { seq: 11 }, Duration::from_millis(0)),
                 Err(CallError::Timeout)
             ));
             // Stay alive after cleanup so the test can inspect monitors_out.
@@ -1270,7 +1270,7 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
     let fiber_pid = spawn_fiber(
         &mut sched,
         FiberFuture::from_body(build("remote-down"), move |fib| {
-            match fib.call(remote_for_body, Ping { seq: 9 }, Deadline::infinity()) {
+            match fib.call(remote_for_body, Ping { seq: 9 }, Timeout::infinity()) {
                 Err(CallError::ServerDown(reason)) => assert!(
                     matches!(reason.borrow().raw().view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection")
                 ),
@@ -1321,7 +1321,7 @@ fn fiber_remote_call_surfaces_remote_exit_reason() {
     let fiber_pid = spawn_fiber(
         &mut sched,
         FiberFuture::from_body(build("remote-exit"), move |fib| {
-            match fib.call(remote_for_body, Ping { seq: 12 }, Deadline::infinity()) {
+            match fib.call(remote_for_body, Ping { seq: 12 }, Timeout::infinity()) {
                 Err(CallError::ServerDown(reason)) => assert!(
                     matches!(reason.borrow().raw().view(), ReprView::Atom(a) if a.atom().as_str() == "shutdown")
                 ),
@@ -1367,7 +1367,7 @@ fn dropping_parked_remote_call_removes_unflushed_distribution_work() {
     let fiber_pid = spawn_fiber(
         &mut sched,
         FiberFuture::from_body(build("remote-drop"), move |fib| {
-            let _ = fib.call::<Ping>(remote, Ping { seq: 10 }, Deadline::infinity());
+            let _ = fib.call::<Ping>(remote, Ping { seq: 10 }, Timeout::infinity());
             Ok(normal_result_term())
         })
         .expect("stack alloc"),
@@ -1395,7 +1395,7 @@ fn dropping_parked_remote_call_after_flush_queues_demonitor() {
     let fiber_pid = spawn_fiber(
         &mut sched,
         FiberFuture::from_body(build("remote-drop-flushed"), move |fib| {
-            let _ = fib.call::<Ping>(remote, Ping { seq: 13 }, Deadline::infinity());
+            let _ = fib.call::<Ping>(remote, Ping { seq: 13 }, Timeout::infinity());
             Ok(normal_result_term())
         })
         .expect("stack alloc"),
@@ -1436,7 +1436,7 @@ fn dropping_parked_multi_call_removes_every_local_monitor() {
     let client = spawn_fiber(
         &mut sched,
         FiberFuture::from_body(build("multi-drop-local"), move |fiber| {
-            let _ = fiber.multi_call(&servers, Ping { seq: 7 }, Deadline::infinity());
+            let _ = fiber.multi_call(&servers, Ping { seq: 7 }, Timeout::infinity());
             Ok(normal_result_term())
         })
         .expect("stack alloc"),
@@ -1481,7 +1481,7 @@ fn dropping_parked_remote_multi_call_cancels_unflushed_requests() {
     let client = spawn_fiber(
         &mut sched,
         FiberFuture::from_body(build("multi-drop-remote"), move |fiber| {
-            let _ = fiber.multi_call(&servers, Ping { seq: 7 }, Deadline::infinity());
+            let _ = fiber.multi_call(&servers, Ping { seq: 7 }, Timeout::infinity());
             Ok(normal_result_term())
         })
         .expect("stack alloc"),
@@ -1513,7 +1513,7 @@ fn dropping_flushed_remote_multi_call_queues_every_demonitor() {
     let client = spawn_fiber(
         &mut sched,
         FiberFuture::from_body(build("multi-drop-remote-flushed"), move |fiber| {
-            let _ = fiber.multi_call(&servers, Ping { seq: 7 }, Deadline::infinity());
+            let _ = fiber.multi_call(&servers, Ping { seq: 7 }, Timeout::infinity());
             Ok(normal_result_term())
         })
         .expect("stack alloc"),
@@ -1585,7 +1585,7 @@ fn fiber_multi_call_scatters_and_gathers_typed_replies() {
     let expected_servers = servers.clone();
 
     let body = move |fib: &mut Fiber| -> FiberOutcome {
-        let outcomes = fib.multi_call(&servers, Ping { seq: 7 }, Deadline::infinity());
+        let outcomes = fib.multi_call(&servers, Ping { seq: 7 }, Timeout::infinity());
         let actual: Vec<_> = outcomes
             .into_iter()
             .map(|outcome| {
@@ -1662,7 +1662,7 @@ fn fiber_multi_call_preserves_server_down_reasons_and_decode_errors() {
 
     let body = move |fib: &mut Fiber| -> FiberOutcome {
         let mut outcomes = fib
-            .multi_call(&servers, Ping { seq: 7 }, Deadline::infinity())
+            .multi_call(&servers, Ping { seq: 7 }, Timeout::infinity())
             .into_iter();
 
         let (server, result) = outcomes.next().expect("missing slot").into_parts();
@@ -1751,7 +1751,7 @@ fn fiber_multi_call_reports_timeout_for_each_unanswered_input() {
     let servers = [silent.clone(), silent.clone()];
 
     let body = move |fib: &mut Fiber| -> FiberOutcome {
-        let outcomes = fib.multi_call(&servers, Ping { seq: 7 }, Deadline::ms(0));
+        let outcomes = fib.multi_call(&servers, Ping { seq: 7 }, Duration::from_millis(0));
         assert_eq!(outcomes.len(), 2, "a repeated pid still owns two slots");
         for outcome in outcomes {
             let (server, result) = outcome.into_parts();
@@ -1774,7 +1774,7 @@ fn fiber_multi_call_reports_timeout_for_each_unanswered_input() {
 fn fiber_multi_call_empty_input_completes_immediately() {
     let (mut sched, _sibling_mod) = build_fiber_sched();
     let body = |fib: &mut Fiber| -> FiberOutcome {
-        let outcomes = fib.multi_call::<Ping>(&[], Ping { seq: 7 }, Deadline::infinity());
+        let outcomes = fib.multi_call::<Ping>(&[], Ping { seq: 7 }, Timeout::infinity());
         assert!(outcomes.is_empty());
         Ok(normal_result_term())
     };
@@ -1801,7 +1801,7 @@ fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
             let outcomes = fib.multi_call(
                 std::slice::from_ref(&expected_remote),
                 Ping { seq: 7 },
-                Deadline::infinity(),
+                Timeout::infinity(),
             );
             let (server, result) = outcomes
                 .into_iter()
@@ -1888,7 +1888,7 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
     );
     let body = move |fib: &mut Fiber| -> FiberOutcome {
         let (_sub, members) = fib
-            .pg_monitor(scope_b, group_b, Deadline::infinity())
+            .pg_monitor(scope_b, group_b, Timeout::infinity())
             .expect("pg_monitor returns the snapshot");
         assert_eq!(
             members.len(),

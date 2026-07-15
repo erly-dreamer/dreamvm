@@ -2441,7 +2441,7 @@ impl Default for ProcessKernel {
 
 #[cfg(test)]
 mod tests {
-    use dreamvm_fiber::{CallError, DEFAULT_STACK_BYTES, Deadline, FiberBuild, normal_result_term};
+    use dreamvm_fiber::{CallError, DEFAULT_STACK_BYTES, FiberBuild, Timeout, normal_result_term};
     use dreamvm_messaging::Request;
     use dreamvm_nif::{Decode, Encode};
     use dreamvm_node_substrate::ProcessEffectAck;
@@ -2480,7 +2480,7 @@ mod tests {
                 let outcomes = fiber.multi_call(
                     std::slice::from_ref(&expected),
                     MultiPing(7),
-                    Deadline::infinity(),
+                    Timeout::infinity(),
                 );
                 let (server, result) = outcomes
                     .into_iter()

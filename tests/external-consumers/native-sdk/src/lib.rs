@@ -24,7 +24,7 @@ use sdk::process::{
     NodeDestError, Port, ProcessEffectError,
     ProcessMonitor, RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, ServiceStart,
     Shutdown, SpawnError, SpecError, SupervisorChildStartError, SupervisorOperationError,
-    SupervisorStartError, TryRecvError, WaitError, atom, register_native_typed_gen_server,
+    SupervisorStartError, Timeout, TryRecvError, WaitError, atom, register_native_typed_gen_server,
 };
 use sdk::process::raw::{
     Call, CallReply, CastReply, EtfTerm, GenServer, InfoReply, NativeFiber,
@@ -535,6 +535,11 @@ pub fn eval_mfa_from_fiber(
     let typed = fiber.eval_mfa(target, values, timeout)?;
     let open = fiber.eval_terms_mfa(target, terms, timeout)?;
     Ok((typed, open))
+}
+
+/// Build both public fiber timeout forms without naming the lower fiber crate.
+pub fn fiber_timeout_contract(duration: std::time::Duration) -> (Timeout, Timeout) {
+    (duration.into(), Timeout::infinity())
 }
 
 /// Run an explicitly inline import from a native BIF context.

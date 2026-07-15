@@ -14,7 +14,6 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_fiber::Deadline;
 #[cfg(not(feature = "beam"))]
 use dreamvm_fiber::EvalError as FiberEvalError;
 use dreamvm_host_runtime::{ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnError};
@@ -65,7 +64,7 @@ fn fiber_pending_limit_exits_owner_with_typed_reason() {
     let target = node
         .spawn_process_blocking(ProcessSpec::fiber(|fiber| {
             let _ = fiber.try_recv::<i64>();
-            fiber.sleep(30_000);
+            fiber.sleep(Duration::from_millis(30_000));
             Ok(())
         }))
         .expect("spawn capped fiber");
@@ -249,7 +248,11 @@ fn fiber_name_on_node_send_and_call_use_the_registered_process() {
         fib.send(destination.clone(), AddReq { a: 10, b: 11 })
             .expect("the local {Name, Node} send routes");
         let reply = fib
-            .call(destination, AddReq { a: 20, b: 22 }, Deadline::ms(1_000))
+            .call(
+                destination,
+                AddReq { a: 20, b: 22 },
+                Duration::from_millis(1_000),
+            )
             .expect("the local {Name, Node} call routes");
         let _ = reply_tx.send(reply);
         Ok(())
@@ -313,7 +316,7 @@ fn fiber_global_and_via_destinations_run_beam_resolvers_then_resume() {
             let reply = fiber.call(
                 Dest::Via(atom("fiber_via_registry"), resolver_name(target_pid)),
                 AddReq { a: 20, b: 22 },
-                Deadline::ms(1_000),
+                Duration::from_millis(1_000),
             );
             done_tx.send(reply).expect("report reply");
             Ok(())
@@ -344,7 +347,7 @@ fn sync_recv_for_times_out_when_no_message_arrives() {
 
     let spec = ProcessSpec::fiber(move |fib| {
         // No one sends: the 50ms deadline elapses -> Err(RecvTimeout).
-        match fib.recv_for::<i64>(Deadline::ms(50)) {
+        match fib.recv_for::<i64>(Duration::from_millis(50)) {
             Err(_timeout) => {
                 let _ = tx.send("timeout");
                 Ok(())
@@ -369,7 +372,7 @@ fn sync_recv_for_times_out_when_no_message_arrives() {
 // sleep: the fiber parks on the timer, resumes, and completes (completion acks).
 // ===========================================================================
 #[test]
-fn sync_sleep_parks_then_the_body_completes() {
+fn submillisecond_sync_sleep_parks_then_the_body_completes() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let (tx, rx) = channel::<()>();
@@ -377,7 +380,7 @@ fn sync_sleep_parks_then_the_body_completes() {
     // A sleep does NOT ack init, so spawn_process blocks until the body COMPLETES
     // (after the sleep) -- which is the completion ack.
     let spec = ProcessSpec::fiber(move |fib| {
-        fib.sleep(20);
+        fib.sleep(Duration::from_nanos(1));
         let _ = tx.send(());
         Ok(())
     })
@@ -453,7 +456,7 @@ fn sync_finite_init_timeout_kills_the_pid_and_reports_timeout() {
     // does NOT ack, and it parks (freeing the scheduler thread for the kill), so
     // the finite init timeout fires cleanly.
     let spec = ProcessSpec::fiber(|fib| {
-        fib.sleep(30_000);
+        fib.sleep(Duration::from_millis(30_000));
         Ok(())
     })
     .registered(atom("slow_init"))
@@ -615,7 +618,7 @@ fn fiber_context_unlink_is_idempotent_and_stops_exit_delivery() {
         armed_tx.send(()).expect("report unlink complete");
 
         assert!(
-            fiber.recv_for::<i64>(Deadline::ms(200)).is_err(),
+            fiber.recv_for::<i64>(Duration::from_millis(200)).is_err(),
             "the unlinked exit must not be delivered"
         );
         done_tx.send(()).expect("report quiet mailbox");
@@ -660,7 +663,7 @@ fn fiber_context_owns_scheduler_timers() {
                 .send_after(own, Duration::from_millis(10), 42_u64)
                 .expect("arm firing timer");
             if let Delivery::Info(value) = fiber
-                .recv_for::<u64>(Deadline::ms(1_000))
+                .recv_for::<u64>(Duration::from_millis(1_000))
                 .expect("timer message arrives")
             {
                 seen_tx.send(value).expect("report timer message");
