@@ -183,7 +183,10 @@ Current quality-of-life candidates:
   scheduler-owned work. Persistent-term enumeration is complete: `get/0` and
   `info/0` charge their operation-observed entry count; point operations keep
   the baseline. Process-dictionary source review found no proportional OTP
-  charge, so its current baseline-only contract is intentional.
+  charge, so its current baseline-only contract is intentional. The send family
+  is complete: the operator, `send/2`, `send/3`, and the port intercept pay the
+  one-reduction instruction/call cost plus OTP's four-reduction success charge,
+  while errors and no-connect returns keep only the baseline.
 - **GC boxed-word accounting residual.** `GcStats`, reduction charging, and
   `statistics(garbage_collection)` now use machine words in both collectors;
   arena cons cells count as two words and major forwarding marks retain exact
@@ -200,19 +203,13 @@ Current quality-of-life candidates:
   host tasks. The daemon boots on the scheduler's final thread, and internal
   `AwaitMailbox` specialists can resume one short continuation before bytecode
   continues.
-- **Reusable distribution composition.** `dreamvm-node::EpmdLease` owns the
-  embedded-or-external EPMD choice independently of the CLI, and a live test
-  registers and connects two local nodes through one private lease.
-  `DreamNode::drive_scheduler_once` now owns the ordered scheduler queue drains,
-  peer poll, disconnect requests, backpressure reconciliation, and node-state
-  publication shared by the daemon and on-demand distribution paths.
-  `DistributionRuntime` now owns off-scheduler handshakes and the two-phase
-  listener/peer/EPMD shutdown sequence around the scheduler drain, and
-  implements the cycle-free `SchedulerRuntimeService` hook on the VM's owning
-  thread. `DreamConfig` now carries a private type-erased service factory across
-  owned and borrowed runtime boot. Define node identity configuration and
-  reconnect timing above host-runtime before adding named distributed
-  `DreamConfig` or an in-process local-cluster facade.
+- **Distribution topology policy.** Named `Dream` instances and fixed local
+  clusters already compose through the public SDK with explicit Tokio, EPMD,
+  scheduler, listener, peer, and shutdown ownership. The next layer is dynamic
+  membership and reconnect policy: seeds, backoff, membership changes, rolling
+  replacement, and application-aware migration. Keep those choices above the
+  reusable VM-local distribution runtime instead of baking one deployment
+  topology into it.
 - **Mixed-language assembly completion.** Add remote pinned acquisition for the
   remaining toolchain and complete development workflows. An explicit
   package-cache root now isolates and reuses Hex, rebar3, and Gleam package

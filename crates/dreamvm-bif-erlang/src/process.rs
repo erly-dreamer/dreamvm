@@ -210,9 +210,14 @@ fn fresh_ref() -> ErlRef {
 /// Reduction cost for `erlang:spawn/3`.
 pub const SPAWN_COST: u32 = 5;
 /// Reduction cost for `erlang:send/2`.
-pub const SEND_COST: u32 = 1;
+///
+/// The external-call instruction pays the ordinary one-reduction call cost;
+/// OTP then adds four virtual reductions only after `do_send` succeeds. DREAM
+/// records this as a post-body charge so errors and no-connect returns do not
+/// pay work that OTP skips.
+pub const SEND_COST: u32 = 4;
 /// Reduction cost for `erlang:send/3`.
-pub const SEND3_COST: u32 = 1;
+pub const SEND3_COST: u32 = 4;
 /// Reduction cost for `erlang:self/0`.
 pub const SELF_COST: u32 = 1;
 /// Reduction cost for `erlang:spawn_link/3`.
@@ -820,26 +825,18 @@ fn bif_list_to_pid_proc(
 
 /// `erlang:send/2` -- enqueue `msg` into `to`'s mailbox.
 ///
-/// Returns `msg` (the second argument) per BEAM semantics. If `to` is a dead
-/// or unknown PID, the message is silently dropped. If `to` is a registered
-/// atom name that is not currently registered, the message is silently dropped
-/// (OTP: `erl_message.c::erl_send` -- the internal `send_message` with a
-/// name that has no registered pid returns `SEND_BADARG` for `noconnect` mode
-/// but for direct send drops silently when the name is not found locally and
-/// there is no distribution. At v0.4 single-node, we match the local-drop
-/// behaviour.)
+/// Returns `msg` whether the destination is live or a dead pid. Local pids,
+/// registered names, aliases, and distributed destinations all use the shared
+/// process-table routing path. Port destinations are completed by the
+/// interpreter, which has access to the VM's port table. An unregistered local
+/// atom or a value that is not a valid destination raises `error:badarg`.
 ///
-/// Raises `error:badarg` if `to` is not a Pid, Atom (registered name), or
-/// monitor alias Ref.
-///
-/// OTP source: `erl_message.c` `erl_send` -- on dead PID returns BIF_ARG_2.
-/// Atom target: `bif.c::ebif_bang_2` -> `erl_send` resolves name via
-/// `erts_whereis_name` before delivering.
+/// OTP source: `erts/emulator/beam/bif.c::erl_send` and `do_send`.
 #[bif(
     module = "erlang",
     name = "send",
     arity = 2,
-    cost = 1,
+    cost = 0,
     wants_process = true
 )]
 fn bif_send(
@@ -848,7 +845,9 @@ fn bif_send(
     msg: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    route_send(caller, to, msg, table)
+    let result = route_send(caller, to, msg, table)?;
+    dreamvm_error::extra_reductions::charge_extra_reductions(SEND_COST);
+    Ok(result)
 }
 
 /// `erlang:'!'/2` -- the send operator in callable-function form.
@@ -865,7 +864,7 @@ fn bif_send(
     module = "erlang",
     name = "!",
     arity = 2,
-    cost = 1,
+    cost = 0,
     wants_process = true
 )]
 fn bif_bang(
@@ -874,7 +873,9 @@ fn bif_bang(
     msg: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    route_send(caller, to, msg, table)
+    let result = route_send(caller, to, msg, table)?;
+    dreamvm_error::extra_reductions::charge_extra_reductions(SEND_COST);
+    Ok(result)
 }
 
 /// Pid-home routing for `erlang:send/2,3` (multi-scheduler R1 + R2).
@@ -971,26 +972,18 @@ fn deliver_send(
 
 /// `erlang:send/3` -- send with options list.
 ///
-/// Options parsed: `noconnect` (accepted, no-op at v0.3 -- no distribution),
-/// `nosuspend` (accepted, no-op). Unrecognised options raise `badarg`.
+/// Accepts `noconnect`, `nosuspend`, and `priority`. `noconnect` returns that
+/// atom instead of starting a new distributed connection, while still allowing
+/// a message onto a connection that is already pending. `priority` takes
+/// effect for an active priority alias. Unknown options and improper option
+/// lists raise `badarg`.
 ///
-/// Returns `ok` on success, `noconnect` or `nosuspend` when the corresponding
-/// option was set and the condition applies. At v0.3 (single node, no
-/// distribution) this always returns `ok`.
-///
-/// OTP source: `erts/emulator/beam/bif.c:2687` `send_3` --
-/// calls `erts_send_message_x` in `erl_message.c`.
-/// The `noconnect` option is parsed from `BIF_ARG_3`; at v0.3 there is no
-/// cross-node send so `noconnect` cannot trigger.
-///
-/// Deferred: full noconnect/nosuspend semantics require `dreamvm-distribution`
-/// (v0.3 C1 chunk). The option is parsed correctly so callers that set it do
-/// not get a crash.
+/// OTP source: `erts/emulator/beam/bif.c::send_3` and `do_send`.
 #[bif(
     module = "erlang",
     name = "send",
     arity = 3,
-    cost = 1,
+    cost = 0,
     wants_process = true
 )]
 fn bif_send_3(
@@ -1039,7 +1032,7 @@ fn bif_send_3(
     // it delivers an ordinary message, matching OTP.
     deliver_send(caller, &to, &msg, table, priority)?;
 
-    // At v0.3 (single node, no distribution), always return ok.
+    dreamvm_error::extra_reductions::charge_extra_reductions(SEND3_COST);
     Ok(cached_atom!("ok"))
 }
 

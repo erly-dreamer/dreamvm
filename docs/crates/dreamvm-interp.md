@@ -121,6 +121,12 @@ and native intercepts that delegate to a registry body. It evaluates dynamic
 costs from the live arguments, applies the active policy multiplier, and drains
 body-computed extra reductions before returning the outcome.
 
+The send family has an explicit split cost matching OTP: the Send instruction
+or external call costs one reduction, and a successful `do_send` costs four
+more. Errors and `noconnect` returns do not pay the success-only charge. The
+specialised operator, registered process BIFs, and port intercept all use that
+same contract.
+
 `DispatchStep` is the internal control channel between opcode handlers and the
 loop. Its terminal variants become typed `InterpError` handoffs at the public
 boundary. Do not smuggle scheduler state through sentinel terms or string

@@ -17398,6 +17398,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             msg_term.clone()
         };
 
+        // A CallExt has already paid the ordinary one-reduction call cost.
+        // OTP's send_2/send_3 add four virtual reductions after `do_send`
+        // succeeds (`bif.c`), including the port branch intercepted here.
+        // This path bypasses the registered BIF body, so charge its share
+        // explicitly and keep the total at five reductions.
+        let send_cost = if arity == 3 {
+            dreamvm_bif_erlang::SEND3_COST
+        } else {
+            dreamvm_bif_erlang::SEND_COST
+        };
+        self.process.charge_raw_reductions(send_cost);
         self.dispatch_port_bang_op(port_id, msg_term);
         Some(self.finish_intercept_value(ret_term, is_tail))
     }
@@ -23599,6 +23610,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if let ReprView::Port(p) = to_term.view() {
                 let port_id = p.inner().id();
                 self.dispatch_port_bang_op(port_id, msg_term.clone());
+                self.process
+                    .charge_raw_reductions(dreamvm_bif_erlang::SEND_COST);
                 // Return msg per BEAM `!` semantics.
                 self.process.x_regs[0] = msg_term;
                 self.process.ip += 1;
@@ -23651,6 +23664,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             FastSend::DeadDrop => {}
                             FastSend::Fallback => unreachable!("handled above"),
                         }
+                        self.process
+                            .charge_raw_reductions(dreamvm_bif_erlang::SEND_COST);
                         self.process.x_regs[0] = msg_term;
                         self.process.ip += 1;
                         return Ok(DispatchStep::Continue);
@@ -23733,6 +23748,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
         // Return the message per BEAM send/! semantics.
+        self.process
+            .charge_raw_reductions(dreamvm_bif_erlang::SEND_COST);
         self.process.x_regs[0] = msg_term;
         // `send` is a plain expression-yielding opcode (the result of
         // `Dest ! Msg` is `Msg`); no call frame was pushed.
@@ -38517,6 +38534,122 @@ mod tests {
             ],
             label_offsets,
         )
+    }
+
+    /// Build the equivalent `erlang:send/2` external-call module so reduction
+    /// tests can compare the specialised Send instruction with the registered
+    /// process-BIF route.
+    fn send_bif_module(atom_table: &AtomTable) -> DreamModule {
+        use dreamvm_ir::{ExtFunc, FunctionIr};
+
+        let mod_name = atom_table.intern("send_bif_test").unwrap();
+        let fn_name = atom_table.intern("do_send").unwrap();
+        let erlang = atom_table.intern("erlang").unwrap();
+        let send = atom_table.intern("send").unwrap();
+        let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+        label_offsets.insert(Label(1), 0usize);
+        DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
+                name: fn_name,
+                arity: 0,
+                entry: Label(1),
+            }],
+            vec![
+                Instruction::Label { n: 1 },
+                Instruction::CallExt {
+                    arity: 2,
+                    dest: ExtFunc {
+                        module: erlang,
+                        function: send,
+                        arity: 2,
+                        bif_slot: None,
+                    },
+                },
+                Instruction::Return,
+            ],
+            label_offsets,
+        )
+    }
+
+    /// OTP charges one reduction for the send instruction/call and four more
+    /// after a successful `do_send`. Both DREAM entry points must therefore
+    /// consume the same five reductions for the send itself.
+    ///
+    /// The tiny test module also executes a Label and Return, so the observed
+    /// total is seven. OTP source: `emu/bif_instrs.tab::send` (the initial
+    /// `FCALLS - 1`) and `bif.c::erl_send` (`ERTS_VBUMP_REDS(p, 4)`).
+    #[test]
+    fn send_operator_and_bif_share_otp_success_reduction_cost() {
+        use dreamvm_atom_table::AtomTable as AtTable;
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        fn consumed_by(module: &DreamModule, atom_table: &Arc<AtTable>) -> i32 {
+            let mut process_table = ProcessTable::new(Arc::clone(atom_table));
+            let sender = process_table.spawn(SpawnOpts::default());
+            let target = process_table.spawn(SpawnOpts::default());
+            let bif_table = BifTable::new();
+            let process_bif_table = ProcessBifTable::new();
+            let mut process = Process::new(Pid::new(sender));
+            process.x_regs[0] = Term::pid(Pid::new(target.clone()));
+            process.x_regs[1] = Term::from(7i64);
+            process.ip = 0;
+            let budget = process.fcalls;
+
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, atom_table);
+            let result =
+                run(&mut process, module, &bif_table, Some(&mut ctx)).expect("send must complete");
+            assert_eq!(result, Term::from(7i64));
+            assert_eq!(
+                process_table
+                    .get(&target)
+                    .expect("target remains alive")
+                    .inbox
+                    .message_len(),
+                1
+            );
+            budget - process.fcalls
+        }
+
+        fn failed_cost(module: &DreamModule, atom_table: &Arc<AtTable>) -> i32 {
+            let mut process_table = ProcessTable::new(Arc::clone(atom_table));
+            let sender = process_table.spawn(SpawnOpts::default());
+            let bif_table = BifTable::new();
+            let process_bif_table = ProcessBifTable::new();
+            let mut process = Process::new(Pid::new(sender));
+            process.x_regs[0] = Term::atom_indexed(atom_table.intern("not_registered").unwrap());
+            process.x_regs[1] = Term::from(7i64);
+            process.ip = 0;
+            let budget = process.fcalls;
+
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, atom_table);
+            let error = run(&mut process, module, &bif_table, Some(&mut ctx))
+                .expect_err("an unregistered local name must raise badarg");
+            assert!(matches!(error, InterpError::Exception(_)));
+            budget - process.fcalls
+        }
+
+        let atom_table = Arc::new(AtTable::default());
+        let operator_module = send_only_module(&atom_table);
+        let bif_module = send_bif_module(&atom_table);
+        let operator = consumed_by(&operator_module, &atom_table);
+        let bif = consumed_by(&bif_module, &atom_table);
+        assert_eq!(operator, 7, "Label + Send(5) + Return must cost seven");
+        assert_eq!(bif, 7, "Label + CallExt send(5) + Return must cost seven");
+        assert_eq!(
+            failed_cost(&operator_module, &atom_table),
+            2,
+            "a failed send pays Label + Send but not OTP's success-only body charge"
+        );
+        assert_eq!(
+            failed_cost(&bif_module, &atom_table),
+            2,
+            "a failed BIF send pays Label + CallExt but not OTP's success-only body charge"
+        );
     }
 
     /// `Name ! Msg` to a registered name delivers the message to the registered
