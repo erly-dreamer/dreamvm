@@ -419,7 +419,9 @@ impl SchedulerRuntime {
                     if let Some(service) = service.as_mut() {
                         service.drive(&mut scheduler, &drive_handle);
                     }
-                    if let RunResult::Drained = result {
+                    if matches!(result, RunResult::Drained)
+                        && !scheduler_has_pollable_traps(&scheduler)
+                    {
                         if let Some(tx) = &idle_park_tx {
                             let _ = tx.send(());
                         }
@@ -628,7 +630,7 @@ fn drive_until_terminal(
             if shutdown_run_is_terminal(&recheck, scheduler, wait_for_managed_shutdown) {
                 return true;
             }
-        } else if matches!(result, RunResult::Drained) {
+        } else if matches!(result, RunResult::Drained) && !scheduler_has_pollable_traps(scheduler) {
             // A managed application can be alive but temporarily have no
             // runnable process, for example while its stop callback waits on a
             // receive timeout. Let timers and I/O advance without spinning.
@@ -645,7 +647,10 @@ fn shutdown_run_is_terminal(
 ) -> bool {
     match result {
         RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => true,
-        RunResult::Drained => !wait_for_managed_shutdown || !scheduler.graceful_shutdown_pending(),
+        RunResult::Drained => {
+            !scheduler_has_pollable_traps(scheduler)
+                && (!wait_for_managed_shutdown || !scheduler.graceful_shutdown_pending())
+        }
         _ => false,
     }
 }
@@ -661,10 +666,24 @@ fn shutdown_run_is_terminal(
 
 fn drain_to_quiescence(scheduler: &mut Scheduler) {
     loop {
-        if run_is_terminal(scheduler.run_one()) {
+        let result = scheduler.run_one();
+        if run_is_terminal(result) && !scheduler_has_pollable_traps(scheduler) {
             return;
         }
     }
+}
+
+#[cfg(feature = "beam")]
+fn scheduler_has_pollable_traps(scheduler: &Scheduler) -> bool {
+    scheduler.has_pollable_traps()
+}
+
+#[cfg(not(feature = "beam"))]
+fn scheduler_has_pollable_traps(_scheduler: &Scheduler) -> bool {
+    // The native process kernel reports `Progress` whenever a fiber leaves an
+    // immediate continuation ready for the next pass. It has no separately
+    // published interpreter-trap set to consult after `Drained`.
+    false
 }
 
 #[cfg(feature = "beam")]

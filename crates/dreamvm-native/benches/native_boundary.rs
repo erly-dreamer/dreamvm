@@ -1,9 +1,11 @@
 //! Codec and resident-process costs at DREAM's public Rust boundary.
 //!
-//! This benchmark uses only `dreamvm_native::prelude`. One request protocol is
-//! driven through a typed gen_server and the async, thread, and fiber process
-//! homes. Each service runs in its own single-scheduler VM so an idle service
-//! from one home cannot affect another row.
+//! One request protocol is driven through raw and typed gen_servers and the
+//! async, thread, and fiber process homes. The ordinary SDK surface comes from
+//! `dreamvm_native::prelude`; the raw gen_server row deliberately imports the
+//! specialist ETF callback vocabulary from `dreamvm_native::process`. Each
+//! service runs in its own single-scheduler VM so an idle service from one home
+//! cannot affect another row.
 //!
 //! The control shape is a small tagged tuple. The binary shape carries a
 //! 64 KiB binary as `OwnedTerm`: cloning and mailbox copying share the binary's
@@ -31,6 +33,9 @@ use std::time::{Duration, Instant};
 
 use criterion::{BenchmarkId, Criterion, Throughput};
 use dreamvm_native::prelude::*;
+use dreamvm_native::process::{
+    CallReply, CastReply, EtfTerm, GenCallEnvelope, GenServer, InfoReply,
+};
 use tokio::runtime::Runtime;
 use tokio::task::JoinSet;
 
@@ -138,8 +143,37 @@ impl HandleCall<BoundaryCall> for EchoService {
     }
 }
 
+struct RawEchoService;
+
+impl GenServer for RawEchoService {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        // BoundaryCall and BoundaryReply intentionally have the same wire
+        // shape. Returning the request by value is the least-work raw ETF echo
+        // and leaves the host boundary conversions visible in this row.
+        CallReply::Reply {
+            reply_term: envelope.request,
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Home {
+    RawGenServer,
     TypedGenServer,
     AsyncTask,
     Thread,
@@ -147,7 +181,8 @@ enum Home {
 }
 
 impl Home {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
+        Self::RawGenServer,
         Self::TypedGenServer,
         Self::AsyncTask,
         Self::Thread,
@@ -156,6 +191,7 @@ impl Home {
 
     fn id(self) -> &'static str {
         match self {
+            Self::RawGenServer => "raw_gen_server",
             Self::TypedGenServer => "typed_gen_server",
             Self::AsyncTask => "async_task",
             Self::Thread => "thread",
@@ -179,6 +215,9 @@ fn start_service(runtime: &Runtime, home: Home) -> (Vm, ProcessHandle) {
     let name = atom(home.id());
 
     let handle = match home {
+        Home::RawGenServer => node
+            .spawn_named_gen_server_blocking::<RawEchoService>(name, EtfTerm::Nil)
+            .expect("raw gen_server starts"),
         Home::TypedGenServer => node
             .spawn_named_typed_gen_server_blocking(name, EchoService)
             .expect("typed gen_server starts"),

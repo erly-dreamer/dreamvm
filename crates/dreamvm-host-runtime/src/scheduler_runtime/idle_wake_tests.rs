@@ -5,13 +5,15 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_messaging::Request;
+use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
 
 use super::SchedulerRuntime;
-use crate::{HandleCall, NoMessage, TypedCallReply, TypedGenServer, spawn_typed_gen_server};
+use crate::{
+    HandleCall, NoMessage, ProcessSpec, TypedCallReply, TypedGenServer, spawn_typed_gen_server,
+};
 
 #[cfg(feature = "beam")]
 const NODE: &str = "idle-wake@127.0.0.1";
@@ -113,6 +115,59 @@ fn typed_gen_server_reply_wakes_an_idle_scheduler() {
         .expect("call task completes")
         .expect("typed call succeeds");
     assert_eq!(result, 42);
+
+    drop(vm);
+    drop(runtime);
+}
+
+#[test]
+fn fiber_reply_continuation_does_not_wait_for_the_idle_backstop() {
+    const IDLE_BACKSTOP: Duration = Duration::from_millis(500);
+    const CALL_DEADLINE: Duration = Duration::from_millis(250);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime builds");
+    #[cfg(feature = "beam")]
+    let scheduler = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    #[cfg(not(feature = "beam"))]
+    let scheduler = Scheduler::new();
+    let (park_tx, park_rx) = std::sync::mpsc::channel();
+    let vm = SchedulerRuntime::spawn_inner_with_idle_park(
+        scheduler,
+        runtime.handle().clone(),
+        None,
+        crate::process_tier::DEFAULT_THREAD_CEILING,
+        IDLE_BACKSTOP.as_millis() as u64,
+        Some(park_tx),
+    );
+    park_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("scheduler reaches its initial idle park");
+
+    let service = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::fiber(|fiber| {
+            loop {
+                if let Delivery::Call { from, .. } = fiber.recv::<Ping>() {
+                    fiber.reply(from, 42_i64).expect("fiber reply routes");
+                }
+            }
+        }))
+        .expect("fiber starts");
+    park_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("fiber reaches its receive park");
+
+    let mut call = runtime.spawn(async move { service.call(Ping, Duration::from_secs(1)).await });
+    let reply = runtime
+        .block_on(async { tokio::time::timeout(CALL_DEADLINE, &mut call).await })
+        .expect("the fiber's scheduler-side reply continuation must run before the idle backstop")
+        .expect("call task completes")
+        .expect("fiber call succeeds");
+    assert_eq!(reply, 42);
 
     drop(vm);
     drop(runtime);

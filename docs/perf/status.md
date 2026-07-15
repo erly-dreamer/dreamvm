@@ -85,7 +85,9 @@ throughput measurement.
 ## Rust interop boundary
 
 The latest dedicated native-boundary record is
-[native-boundary-2026-07-13.md](runs/native-boundary-2026-07-13.md). Use
+[native-boundary-2026-07-15.md](runs/native-boundary-2026-07-15.md). It compares
+raw and typed gen_servers on the same protocol and records the fiber idle-wake
+fix. Use
 `just native-boundary-bench` for the maintained smoke measurement. The codec,
 resident service, and cross-runtime comparison rules are described in
 [Performance at the Rust and BEAM boundary](../rust-interop/15-performance.md).

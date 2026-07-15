@@ -106,8 +106,8 @@ single ranking that selects the right home for an application. Use the
 [`process-homes` example](../../examples/process-homes/) to understand their
 behavior, then measure the homes whose scheduling contracts fit the work.
 
-The maintained native-boundary benchmark sends one typed protocol through a
-`TypedGenServer` and the async, thread, and fiber homes:
+The maintained native-boundary benchmark sends one protocol through raw and
+typed gen_servers and the async, thread, and fiber homes:
 
 ```console
 just native-boundary-bench
@@ -124,20 +124,35 @@ creates and joins those caller tasks once, then amortizes that setup across its
 calls. Each service gets a fresh VM so an idle fiber or host task cannot affect
 another row.
 
+The raw gen_server is a deliberately favorable ETF baseline: its callback
+returns the request term by value without decoding it or constructing a new
+reply. Its row still includes the raw host's declared DREAM-to-ETF callback
+boundary and ETF-to-DREAM reply boundary. In particular, ETF's owned binary
+representation copies the bytes while the typed path retains DREAM's shared
+binary backing. Use the raw API when direct ETF access is the requirement, not
+as a shortcut around the typed codec.
+
 Boot, process spawn, smoke calls, and shutdown are outside the timed sections.
 The full rows include the public `ProcessHandle::call` path: codec work,
-mailbox delivery, scheduling, alias routing, and reply decoding. The thread
-handler performs no blocking work; its row is the message-boundary floor, not
-a model of a blocking library. `TypedGenServer` is the callback-shaped service
-comparison rather than a fourth `ProcessSpec` home.
+mailbox delivery, scheduling, alias routing, and reply decoding. This means the
+codec-only and full-service estimates do not isolate `Node` overhead by simple
+subtraction: the full rows use eight concurrent callers and include task setup
+and two scheduler crossings. They do show whether codec work is material beside
+the complete boundary. The thread handler performs no blocking work; its row
+is the message-boundary floor, not a model of a blocking library.
+`TypedGenServer` is the callback-shaped service comparison rather than another
+`ProcessSpec` home.
 
 Criterion builds the optimized bench profile and reports aggregate time and
 throughput. It does not report per-request tail latency, memory use, startup,
 distribution, or an equivalent C BEAM service. Run an application-shaped load
 test for those questions. Do not use debug-build timings or turn these rows
 into universal home rankings. The initial diagnostic and its wake-path
-verification rerun, including the shared-host caveats, are recorded in the
-[performance notebook](../perf/runs/native-boundary-2026-07-13.md).
+verification rerun is recorded in the
+[July 13 note](../perf/runs/native-boundary-2026-07-13.md). The direct typed
+boundary comparison and fiber wake fix are recorded in the
+[July 15 note](../perf/runs/native-boundary-2026-07-15.md). Both are shared-host
+diagnostics rather than release baselines.
 
 `just gate` runs Criterion's one-iteration test mode to verify every row's
 codec shape, service lifecycle, and concurrent call path. It does not use those

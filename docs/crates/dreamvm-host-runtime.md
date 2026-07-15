@@ -230,6 +230,13 @@ replies directly from DREAM terms, preserving alias tags and shared binary
 backing. Typed timeout fields and `HibernateAfter::After` accept `Duration`;
 typed stop, terminate, and resume-failure reasons use `OwnedTerm`.
 
+`SchedulerRuntime` treats a published trap continuation as runnable boundary
+work even when the bytecode run queue is empty. It parks only after
+`Scheduler::has_pollable_traps` is false. This is load-bearing for fibers:
+reply, send, and other scheduler-side effects yield once and republish the
+fiber for an immediate result continuation; waiting for the idle backstop at
+that point adds a fixed delay to every effect.
+
 An unknown typed call stops with `{bad_call, Request}` by default, which gives
 a monitored caller a prompt terminal result. Unknown casts and info messages
 are dropped. Channel-specific foreign callbacks let an intentionally open
