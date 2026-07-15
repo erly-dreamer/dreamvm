@@ -512,7 +512,7 @@ fn map_form_defaults_type_is_worker() {
 }
 
 // ---------------------------------------------------------------------------
-// sup_supervisor_child: shutdown defaults by child type (B1)
+// sup_supervisor_child: shutdown defaults by child type
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -547,7 +547,7 @@ fn worker_child_shutdown_defaults_to_5000() {
 }
 
 // ---------------------------------------------------------------------------
-// gen_server_tuple_state: must return None, not Some (B2)
+// gen_server_tuple_state: must return None, not Some
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -567,7 +567,7 @@ fn gen_server_tuple_state_returns_none() {
 }
 
 // ---------------------------------------------------------------------------
-// sup_mixed_literal_dynamic: Cons-spine sibling extraction (S2)
+// sup_mixed_literal_dynamic: Cons-spine sibling extraction
 // ---------------------------------------------------------------------------
 
 #[test]

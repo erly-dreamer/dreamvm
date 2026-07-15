@@ -213,11 +213,17 @@ matched as a child list).
   domain for this crate; the callgraph points to where to look.
 - **Supervisor flags extraction.** The `{SupFlags, ChildList}` tuple's
   first element is not parsed -- only the second element (the child list)
-  is extracted. Supervisor strategy/intensity/period live in `SupFlags`
-  and are a separate analysis concern. A future `erly-supflags` crate
-  could cover this; the `extract_child_specs` API shape supports it by
-  returning `SupervisorChildSpecs` which can be extended with a
-  `SupFlags` field when warranted.
+  is extracted. `SupFlags` carry `strategy`, `intensity`, `period`, and
+  `auto_shutdown`: supervisor-level restart config, a separate analysis
+  concern from child-spec extraction. The two share an `init/1` return
+  shape but answer different questions (restart topology vs. which
+  children are wired up); this crate's domain is the child list.
+- **`simple_one_for_one` max-children validation.** OTP's
+  `simple_one_for_one` strategy requires exactly one template child spec.
+  Enforcing that invariant is a semantic check on the supervisor restart
+  strategy, not a structural property the extractor reads. Validation of
+  supervisor invariants is a different concern from structural child-spec
+  extraction.
 - **Source spans.** `erly-core-erlang::Anno` optionally carries line
   numbers; the extractor drops them. Consumers needing per-spec location
   reach back to the `Module` directly.
@@ -236,20 +242,20 @@ matched as a child list).
   `erly-childspec` output with `erly-supervisor-blocking` output.
   *Engineering reason:* the harness dep would pull a blocking-client stack
   into a sans-io analysis crate.
-- **Benchmarks.** Extraction is structural selection over a typed tree;
-  the dominant cost is `erly-core-erlang`'s decode, not the extractor
-  walk. *Engineering reason:* no consumer has surfaced a performance
-  concern at this layer; deferred per ADR 0015 pattern.
-- **`simple_one_for_one` max-children detection.** OTP's
-  `simple_one_for_one` requires exactly one template child spec; the
-  extractor does not enforce this because it is a semantic invariant, not
-  a structural one. A future validator crate could check it.
+
+### Known gaps
+
 - **Multi-variable let-binding tracking.** `c_let` nodes with multiple
-  vars (e.g. `let <A, B> = ... in ...`) are common in binary-match
-  patterns but not in typical supervisor `init/1` returns. Multi-var lets
-  are not tracked; the bound vars are left unresolved.
-  *Engineering reason:* has not appeared in any real supervisor fixture;
-  add when a real case surfaces.
+  vars (e.g. `let <A, B> = ... in ...`) appear in binary-match patterns
+  but not in typical supervisor `init/1` returns. The cerl walker tracks
+  only single-var `c_let` bindings (the form `init/1` uses); a multi-var
+  let leaves the bound vars unresolved (`Resolved::Unknown` for the
+  matched field, `Completeness::Partial` for the branch). The fallback is
+  safe (no fabrication, no panic) but the walker is incomplete for the
+  shape. In-domain for a cerl walker with no engineering blocker; the
+  low frequency in supervisor `init/1` is why the single-var path came
+  first. The fix is an `env` extension loop over the var list paired
+  with destructuring the arg shape.
 
 ## Definition of done for v0.1
 
@@ -305,9 +311,10 @@ total over the typed tree.
   let-binding environment is updated in place with push/restore
   semantics, so nested `let` chains do not clone the accumulated
   environment at each level. In practice sub-microsecond per module.
-- Benchmarks: deferred -- the dominant cost is `erly-core-erlang`
-  decode upstream. *Engineering reason:* no consumer has surfaced a
-  performance concern at this layer.
+- Benchmarks: not earned (cold path). Extraction is one-shot per module
+  and structural; the dominant cost is `erly-core-erlang` decode upstream,
+  not the walker. If a workload surfaces where per-module extraction
+  becomes hot, reconsider.
 
 ## Test strategy
 
@@ -334,7 +341,8 @@ total over the typed tree.
   - `sup_seq_body`: supervisor `init/1` with a side-effect expression
     before the return; tests the `c_seq` recursion arm.
   - `gen_server_tuple_state`: gen_server returning `{ok, {state_a, 0}}`
-    (literal 2-tuple state); asserts `None` (the B2 shape-check rejection).
+    (literal 2-tuple state); asserts `None` (the inner-tuple list-shape
+    check rejects the non-list second element).
   Non-supervisor fixtures (`apply_refs`, `arith`, `binary`, `case_expr`,
   `funs`, `map`, `receive_block`, `records`, `try_catch`) assert `None`.
 - **Inline unit tests** (`src/extract.rs`, 17 tests): `Shutdown` type
@@ -371,18 +379,15 @@ total.
 
 ## Open questions
 
-1. **Supervisor flags extraction.** `SupFlags` carry `strategy`,
-   `intensity`, and `period` which are relevant to HCR-safety and
-   cross-module analysis. The current API shape returns only child specs;
-   extending `SupervisorChildSpecs` with a `sup_flags: Resolved<SupFlags>`
-   field is straightforward and earns its place when a consumer needs it.
+1. **Supervisor flags boundary.** `SupFlags` carry `strategy`,
+   `intensity`, `period`, and `auto_shutdown`, relevant to HCR-safety
+   and cross-module analysis. They share the `init/1` return shape with
+   the child list but answer a different question (restart topology vs.
+   which children are wired up). The current cut treats `SupFlags` as out
+   of domain; revisiting the boundary is reasonable if the child-spec
+   audience also wants the restart topology in the same typed value.
 2. **Live supervisor cross-check.** Comparing static child specs against
    `supervisor:which_children/1` output would surface runtime-added
    children. The natural home is a consumer that combines
    `erly-childspec` with `erly-supervisor-blocking`. Not in scope here
    (would require a blocking-client dep at a sans-io layer).
-3. **Multi-variable let tracking.** The extractor handles single-var
-   `c_let` nodes (the common form in supervisor `init/1`). Multi-var lets
-   are left unresolved. If a real supervisor pattern surfaces this, the
-   fix is an `env` extension loop over the var list paired with
-   destructuring the arg shape.
