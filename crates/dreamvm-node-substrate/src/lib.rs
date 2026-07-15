@@ -52,8 +52,8 @@ pub use native_callback::{
     set_current_native_callback_handle,
 };
 pub use query::{
-    BreakInfoKind, ProcessKillEntry, QueryError, QueryHandle, SubstrateQuery, query_break_info,
-    query_kill_process, query_process_killer_list,
+    BreakInfoKind, MemoryQueryAggregation, ProcessKillEntry, QueryError, QueryHandle,
+    SubstrateQuery, query_break_info, query_kill_process, query_process_killer_list,
 };
 
 /// Tag used to forward a distribution node-up event to the native
@@ -366,10 +366,7 @@ impl DreamSubstrateTx {
         }
     }
 
-    /// Process-tier memory aggregates for the receiving scheduler's table.
-    ///
-    /// This is a complete node total in a single-scheduler VM. Sibling-table
-    /// aggregation is not implemented yet.
+    /// Node-wide process-tier memory aggregates.
     pub fn memory(&self) -> dreamvm_bif_traits::MemoryStats {
         match &self.query_tx {
             Some(tx) => query::query_memory(tx),

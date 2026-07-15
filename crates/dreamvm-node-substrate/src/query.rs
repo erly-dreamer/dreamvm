@@ -12,8 +12,79 @@
 //! with the scheduler drain.
 
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
 
 use erly_symbols::{Atom, NodeName, Pid};
+
+/// Shared completion state for one node-wide memory query.
+///
+/// This is public only because it travels in the public [`SubstrateQuery`]
+/// enum. Applications should issue [`SubstrateQuery::Memory`] or use
+/// [`QueryHandle::memory`]; scheduler runtimes create and complete this value.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct MemoryQueryAggregation {
+    state: Mutex<MemoryQueryAggregationState>,
+}
+
+#[derive(Debug)]
+struct MemoryQueryAggregationState {
+    remaining: usize,
+    total: dreamvm_bif_traits::MemoryStats,
+    reply: Option<Sender<dreamvm_bif_traits::MemoryStats>>,
+}
+
+impl MemoryQueryAggregation {
+    /// Start an aggregation that expects one contribution per scheduler.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(scheduler_count: usize, reply: Sender<dreamvm_bif_traits::MemoryStats>) -> Self {
+        debug_assert!(scheduler_count > 0);
+        Self {
+            state: Mutex::new(MemoryQueryAggregationState {
+                remaining: scheduler_count,
+                total: dreamvm_bif_traits::MemoryStats {
+                    process_count: 0,
+                    total_heap_words: 0,
+                    total_message_queue_len: 0,
+                },
+                reply: Some(reply),
+            }),
+        }
+    }
+
+    /// Add one scheduler's process-table totals and reply after the last part.
+    #[doc(hidden)]
+    pub fn contribute(&self, part: dreamvm_bif_traits::MemoryStats) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("memory query aggregation poisoned");
+        if state.reply.is_none() || state.remaining == 0 {
+            return;
+        }
+        state.total.process_count += part.process_count;
+        state.total.total_heap_words += part.total_heap_words;
+        state.total.total_message_queue_len += part.total_message_queue_len;
+        state.remaining -= 1;
+        if state.remaining == 0
+            && let Some(reply) = state.reply.take()
+        {
+            let _ = reply.send(state.total);
+        }
+    }
+
+    /// Abort the aggregate when any scheduler can no longer accept its part.
+    /// Dropping the reply makes the waiting handle report scheduler shutdown.
+    #[doc(hidden)]
+    pub fn fail(&self) {
+        self.state
+            .lock()
+            .expect("memory query aggregation poisoned")
+            .reply
+            .take();
+    }
+}
 
 /// A scheduler-owned introspection read could not be completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -64,10 +135,7 @@ impl QueryHandle {
         reply_rx.recv().map_err(|_| QueryError::SchedulerStopped)
     }
 
-    /// Read process memory totals from the receiving scheduler's table.
-    ///
-    /// Multi-scheduler aggregation is not implemented yet. Until it is, this
-    /// is a complete node total only for a single-scheduler VM.
+    /// Read node-wide process memory totals.
     ///
     /// # Errors
     ///
@@ -240,13 +308,20 @@ pub enum SubstrateQuery {
         reply: Sender<Option<dreamvm_bif_traits::ProcessSummary>>,
     },
 
-    /// Process-tier memory aggregates for the receiving scheduler's table.
-    ///
-    /// This is node-wide at one scheduler. Multi-scheduler runtimes do not yet
-    /// aggregate sibling tables for this query.
+    /// Node-wide process-tier memory aggregates.
     Memory {
         /// The one-shot reply channel the scheduler fills with the aggregates.
         reply: Sender<dreamvm_bif_traits::MemoryStats>,
+    },
+
+    /// One scheduler's contribution to a node-wide [`Self::Memory`] query.
+    ///
+    /// Scheduler routing creates this internal fan-out variant. Host code
+    /// should never construct it directly.
+    #[doc(hidden)]
+    MemoryPart {
+        /// Shared aggregate completed by the last scheduler to contribute.
+        aggregation: Arc<MemoryQueryAggregation>,
     },
 }
 
@@ -268,7 +343,8 @@ impl SubstrateQuery {
             | Self::ProcessKillerList { .. }
             | Self::Registered { .. }
             | Self::Nodes { .. }
-            | Self::Memory { .. } => None,
+            | Self::Memory { .. }
+            | Self::MemoryPart { .. } => None,
         }
     }
 }

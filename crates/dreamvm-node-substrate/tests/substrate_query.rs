@@ -411,3 +411,76 @@ fn shared_name_queries_are_node_wide_without_pid_routing() {
         "every scheduler reads the same node-global name registry"
     );
 }
+
+#[test]
+fn memory_query_aggregates_every_scheduler_table() {
+    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let set = SchedulerSet::build_with_home_of_no_steal(
+        primary,
+        2,
+        Arc::new(|pid| pid.id() as usize % 2),
+    );
+    let mut schedulers = set.into_schedulers();
+
+    schedulers[0]
+        .process_table_mut()
+        .spawn(SpawnOpts::default());
+    schedulers[1]
+        .process_table_mut()
+        .spawn(SpawnOpts::default());
+
+    let first = schedulers[0].process_table().memory_stats();
+    let second = schedulers[1].process_table().memory_stats();
+    let (reply, reply_rx) = channel();
+    schedulers[0]
+        .substrate_query_sender()
+        .send(SubstrateQuery::Memory { reply })
+        .expect("primary query lane remains open");
+
+    // The first pass turns the public query into one local contribution per
+    // scheduler. The following passes compute those parts under each table's
+    // owner; the last part completes the original reply.
+    schedulers[0].run_one();
+    schedulers[0].run_one();
+    schedulers[1].run_one();
+
+    let total = reply_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("the last scheduler contribution completes the query");
+    assert_eq!(
+        total.process_count,
+        first.process_count + second.process_count
+    );
+    assert_eq!(
+        total.total_heap_words,
+        first.total_heap_words + second.total_heap_words
+    );
+    assert_eq!(
+        total.total_message_queue_len,
+        first.total_message_queue_len + second.total_message_queue_len
+    );
+}
+
+#[test]
+fn memory_query_does_not_return_a_partial_total_after_sibling_shutdown() {
+    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 0));
+    let mut schedulers = set.into_schedulers();
+    let stopped = schedulers.pop().expect("second scheduler");
+    drop(stopped);
+
+    let (reply, reply_rx) = channel();
+    schedulers[0]
+        .substrate_query_sender()
+        .send(SubstrateQuery::Memory { reply })
+        .expect("primary query lane remains open");
+    schedulers[0].run_one();
+
+    assert!(
+        matches!(
+            reply_rx.recv_timeout(Duration::from_secs(1)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ),
+        "a stopped sibling must fail the node-wide query, not return the primary table alone"
+    );
+}

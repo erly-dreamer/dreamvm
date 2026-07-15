@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_error::MailboxAwait;
 use dreamvm_fiber::{Desire, FiberFuture, Resume};
+#[cfg(feature = "beam")]
+use dreamvm_node_substrate::MemoryQueryAggregation;
 use dreamvm_node_substrate::{
     EvalHandle, EvalPending, HostMonitorTarget, HostOp, ProcessEffectError, ProcessEffectOutcome,
     ReplyScope, SendDest, SubstrateQuery,
@@ -347,6 +349,38 @@ impl ProcessKernel {
             notify.notify_one();
         }
         None
+    }
+
+    /// Fan a node-wide memory read out to every scheduler.
+    ///
+    /// Each destination computes its own table totals on its scheduler thread.
+    /// The last contribution completes the caller's original one-shot. A
+    /// closed destination aborts the aggregate so the caller observes
+    /// scheduler shutdown instead of a plausible but incomplete total.
+    #[cfg(feature = "beam")]
+    pub(crate) fn fanout_memory_query(&self, query: SubstrateQuery) {
+        let SubstrateQuery::Memory { reply } = query else {
+            unreachable!("memory fan-out requires a Memory query");
+        };
+        let Some(router) = &self.query_router else {
+            let _ = reply.send(self.table.memory_stats());
+            return;
+        };
+        let aggregation = Arc::new(MemoryQueryAggregation::new(router.senders.len(), reply));
+        for (home, sender) in router.senders.iter().enumerate() {
+            if sender
+                .send(SubstrateQuery::MemoryPart {
+                    aggregation: Arc::clone(&aggregation),
+                })
+                .is_err()
+            {
+                aggregation.fail();
+                return;
+            }
+            if let Some(notify) = router.notifies.get(home) {
+                notify.notify_one();
+            }
+        }
     }
 
     /// Clone the scheduler-thread child-spawn sender.
@@ -880,6 +914,9 @@ impl ProcessKernel {
                 }
                 SubstrateQuery::Memory { reply } => {
                     let _ = reply.send(self.table.memory_stats());
+                }
+                SubstrateQuery::MemoryPart { aggregation } => {
+                    aggregation.contribute(self.table.memory_stats());
                 }
                 SubstrateQuery::KillProcess { pid, reply } => {
                     let alive = self.table.is_alive(&pid);

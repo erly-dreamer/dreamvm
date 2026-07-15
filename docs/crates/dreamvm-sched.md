@@ -317,9 +317,10 @@ Host calls into BEAM are submitted as typed operations with one-shot replies.
 The scheduler performs the application under the target process's ownership;
 the caller waits off-thread. Authoritative process queries use the same
 request/reply shape and route to the pid's resident scheduler. Node names use
-the shared registry, while memory and break-menu process listings still need
-multi-scheduler aggregation. A host must not take a lock around the process
-table or invent a second name, pid, or mailbox registry.
+the shared registry, and memory queries gather one contribution from every
+scheduler. Break-menu process and port listings still need the same explicit
+fan-out. A host must not take a lock around the process table or invent a
+second name, pid, or mailbox registry.
 
 Terms queued beyond a process slot must not retain pointers into that
 process's movable heap. Distribution payloads and other cross-boundary terms

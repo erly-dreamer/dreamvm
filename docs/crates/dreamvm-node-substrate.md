@@ -94,11 +94,12 @@ reporting a false miss.
 
 The other variants ask about node state. `Whereis` and `Registered` read the
 shared node name registry, and `Nodes` reads shared connection state, so any
-scheduler can answer them. Memory totals and the process- or port-oriented
-break-menu listings still read only the receiving scheduler's tables. They are
-complete at one scheduler but are not aggregated across siblings yet.
-`QueryHandle` exposes the fallible process-summary and memory subset to off-VM
-SDK consumers; its memory result has the same multi-scheduler limit.
+scheduler can answer them. A memory query fans out to every scheduler, and the
+last process-table contribution completes the node-wide result. If any sibling
+has stopped, the aggregate fails instead of returning a plausible partial
+total. The process- and port-oriented break-menu listings still read only the
+receiving scheduler's tables. `QueryHandle` exposes the fallible
+process-summary and node-wide memory subset to off-VM SDK consumers.
 
 The waiting side must not be the scheduler thread. Production callers use a
 separate host or application thread, leaving the scheduler free to answer.
@@ -200,11 +201,11 @@ lifecycle policy do not belong in the substrate adapter.
 ## Current limitations
 
 - Node-scoped queries that derive their result from a process or port table are
-  not yet aggregated across sibling schedulers. This affects `Memory`, process
-  and port break-info views, and `ProcessKillerList`. Names already use the
-  shared node registry, and `Nodes` reads shared connection state. The remaining
-  variants need explicit aggregation; routing them all to the primary scheduler
-  would still miss sibling state.
+  not all aggregated across sibling schedulers. Process and port break-info
+  views and `ProcessKillerList` still need explicit fan-out; routing them all to
+  the primary scheduler would miss sibling state. Memory queries already
+  aggregate every process table, names use the shared node registry, and
+  `Nodes` reads shared connection state.
 These are implementation limits, not reasons to weaken BEAM-visible behavior.
 
 ## Validation

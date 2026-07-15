@@ -2352,7 +2352,11 @@ impl Scheduler {
                 let _ = reply.send(self.kernel.table.process_summary(&pid));
             }
             SubstrateQuery::Memory { reply } => {
-                let _ = reply.send(self.kernel.table.memory_stats());
+                self.kernel
+                    .fanout_memory_query(SubstrateQuery::Memory { reply });
+            }
+            SubstrateQuery::MemoryPart { aggregation } => {
+                aggregation.contribute(self.kernel.table.memory_stats());
             }
         }
     }
