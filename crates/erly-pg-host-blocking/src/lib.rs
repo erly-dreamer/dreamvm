@@ -1,49 +1,93 @@
-//! Blocking-runtime bridge for `erly-pg-host-core`.
+//! Blocking-runtime drive loop for the substrate-generic `pg` scope host.
 //!
-//! `erly-pg-host-blocking` is a thin convenience layer that wires
-//! [`erly_pg_host_core::PgHost`] into the `erly-node-blocking` drive loop.
-//! It re-exports the core types you need to operate the host and provides a
-//! concrete [`PgHost`] type alias (hiding the mailbox type parameter) plus
-//! two driver helpers: [`handle_mailbox_event`] (the host's per-process
-//! inbound -- protocol terms + member monitor downs) and [`handle_node_event`]
-//! (peer connect/disconnect, which the blocking node delivers in the
-//! `Vec<NodeEvent>` from [`Node::poll`], NOT the mailbox).
+//! Wires [`erly_pg_host_core::PgHost`] onto [`erly_node_blocking::Node`] so a
+//! Rust-side BEAM node can own a `pg` scope: tracking local membership,
+//! broadcasting join/leave deltas to peer scopes, and serving subscriptions.
+//! The membership state machine, peer-broadcast protocol, and subscription
+//! logic live in the core crate; this bridge adds a concrete [`PgHost`] type
+//! alias (hiding the mailbox type parameter) and the driver helpers that feed
+//! the two event channels a blocking `pg` host consumes.
 //!
-//! ## Drive-loop sketch
+//! Bring-your-own-substrate consumers link [`erly_pg_host_core`] directly.
+//!
+//! ## Quick start
+//!
+//! Construct the host over a blocking [`Node`], optionally register it in the
+//! cross-node overlay, then drain both event channels from your poll loop:
+//! peer connect/disconnect from [`Node::poll`], and the host's mailbox for
+//! protocol terms and member monitor downs.
 //!
 //! ```ignore
 //! use std::time::Duration;
 //! use erly_pg_host_blocking::{
-//!     PgHost, PgHostError, handle_mailbox_event, handle_node_event, enable_peer_broadcast,
+//!     PgHost, enable_peer_broadcast, handle_mailbox_event, handle_node_event,
 //! };
 //! use erly_node_blocking::{Node, NodeConfig};
 //! use erly_symbols::Atom;
 //!
-//! fn scope_atom() -> Atom { Atom::from_utf8(b"my_scope").unwrap() }
+//! let mut node = Node::start_no_epmd(NodeConfig::default())?;
+//! let mut host = PgHost::with_substrate(&mut node, Atom::known("my_scope"))?;
 //!
-//! let mut node = Node::start_no_epmd(config)?;
-//! let mut host = PgHost::with_substrate(&mut node, scope_atom())?;
-//!
-//! // Optionally join the cross-node overlay.
+//! // Register in the cross-node overlay using the node's current peers.
 //! enable_peer_broadcast(&mut host, &mut node)?;
 //!
 //! loop {
-//!     // Peer connect/disconnect comes from poll()'s NodeEvent stream.
+//!     // Peer lifecycle arrives on Node::poll's event stream.
 //!     for ev in node.poll(Duration::from_millis(100)) {
 //!         handle_node_event(&mut host, &mut node, ev)?;
 //!     }
-//!     // Protocol terms + member monitor downs come from the host's mailbox.
+//!     // Protocol terms and member monitor downs arrive on the mailbox.
 //!     while let Ok(Some(ev)) = host.mailbox().try_recv() {
 //!         handle_mailbox_event(&mut host, &mut node, ev)?;
 //!     }
 //! }
 //! ```
 //!
-//! See `docs/crates/erly-pg-host-blocking.md` for full scope.
+//! ## Background
 //!
-//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! (ADR 0009): depends on `erly-pg-host-core` (8) and
-//! `erly-node-blocking` (7).
+//! [`erly_pg_host_core`] implements the `pg` scope state machine and explains
+//! the distributed process-groups concept this host serves. This bridge
+//! exists because the drive loop that pumps events into the host has a
+//! runtime shape: blocking here, asynchronous under tokio. Such
+//! runtime-specific glue cannot live in the runtime-neutral core, so the
+//! bridge re-exports the core's public types and supplies the adapter
+//! functions that turn blocking events into the substrate-neutral events the
+//! core consumes.
+//!
+//! A `pg` host reads from two channels. Peer connect/disconnect is a
+//! node-level event the blocking node surfaces in the [`NodeEvent`] stream
+//! returned by [`Node::poll`]; protocol terms and member monitor downs are
+//! per-process inbound delivered to the host's mailbox. The bridge gives
+//! each channel its own driver helper so the consumer drives both from one
+//! poll loop.
+//!
+//! ## Main types
+//!
+//! - [`PgHost`] - the host handle bound to the blocking `Node`'s mailbox
+//!   type. Construct via [`PgHost::with_substrate`].
+//! - [`handle_mailbox_event`] - feeds one drained [`MailboxEvent`] (a
+//!   protocol term or a member monitor down) into the host.
+//! - [`handle_node_event`] - feeds one [`NodeEvent`] (a peer connect or
+//!   disconnect) into the host, routing peer lifecycle into the overlay.
+//! - [`enable_peer_broadcast`] - registers the host in the cross-node overlay
+//!   using the node's current peer set.
+//! - [`PgHostError`], [`GroupDelta`], [`PeerMessage`], [`PeerVersion`],
+//!   [`decode_peer_message`] - re-exported from [`erly_pg_host_core`].
+//!
+//! ## Related crates
+//!
+//! - `erly-pg-host-core` - the substrate-generic `pg` scope host this bridge
+//!   drives.
+//! - `erly-pg-host-tokio` - asynchronous sibling over `erly-node-tokio`.
+//! - `erly-pg` - client-side codec for querying a remote node's `pg` module.
+//! - `erly-node-blocking` - the concrete substrate used here.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. Depends on `erly-node-blocking` for the concrete substrate and
+//! `erly-pg-host-core` for the host logic. The crate is
+//! `forbid(unsafe_code)`. For an asynchronous drive loop, use the `-tokio`
+//! sibling.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -66,16 +110,15 @@ use erly_node_substrate::SubstrateEvent;
 /// Feed one drained [`MailboxEvent`] into the host on a blocking [`Node`].
 ///
 /// The mailbox carries the host's per-process inbound: inbound pg protocol
-/// terms (`MailboxEvent::Message` -- the `discover` / `local_data` / `update`
+/// terms (`MailboxEvent::Message`, the `discover` / `local_data` / `update`
 /// exchange) and member-departure monitor downs (`MailboxEvent::MonitorDown`).
 /// This lifts the concrete [`MailboxEvent`] to a [`SubstrateEvent`] (via the
 /// `From<MailboxEvent>` impl in `erly-node-blocking`) and dispatches it to
 /// [`PgHost::handle_event`].
 ///
-/// **Peer lifecycle does NOT arrive here.** Peer connect/disconnect is a
-/// node-level event the blocking node surfaces in the `Vec<NodeEvent>`
-/// returned by [`Node::poll`], not in any mailbox -- drive those through
-/// [`handle_node_event`].
+/// Peer connect/disconnect does not arrive on the mailbox. The blocking node
+/// surfaces peer lifecycle in the [`NodeEvent`] stream returned by
+/// [`Node::poll`]; drive those events through [`handle_node_event`].
 ///
 /// # Errors
 ///
@@ -94,7 +137,7 @@ pub fn handle_mailbox_event(
 ///
 /// The blocking node delivers peer connect/disconnect as
 /// [`NodeEvent::PeerConnected`] / [`NodeEvent::PeerDisconnected`] in the
-/// `Vec<NodeEvent>` returned by [`Node::poll`] -- the same node-level event
+/// `Vec<NodeEvent>` returned by [`Node::poll`], the same node-level event
 /// stream the tokio node exposes via `take_pending_events`, not the mailbox.
 /// This maps them onto the substrate-neutral peer lifecycle the core drives:
 ///
@@ -145,8 +188,8 @@ pub fn handle_node_event(
 /// to avoid holding the immutable borrow while passing a mutable reference
 /// to the same `Node` value.
 ///
-/// The core needs the initial peer set explicitly (the substrate seam has
-/// no `peers()` method -- that is distribution-layer state). Peers that
+/// The core needs the initial peer set explicitly; the substrate seam has
+/// no `peers()` method, since that is distribution-layer state. Peers that
 /// connect *later* auto-discover via [`handle_node_event`] (the
 /// [`NodeEvent::PeerConnected`] from [`Node::poll`] -> `NodeUp`).
 ///
