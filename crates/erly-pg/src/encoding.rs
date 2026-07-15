@@ -2,9 +2,9 @@
 //!
 //! One entry point per `pg` query:
 //!
-//! - [`encode_which_groups_call`] -- `pg:which_groups(Scope)`
-//! - [`encode_get_members_call`] -- `pg:get_members(Scope, Group)`
-//! - [`encode_get_local_members_call`] -- `pg:get_local_members(Scope, Group)`
+//! - [`encode_which_groups_call`] encodes `pg:which_groups(Scope)`
+//! - [`encode_get_members_call`] encodes `pg:get_members(Scope, Group)`
+//! - [`encode_get_local_members_call`] encodes `pg:get_local_members(Scope, Group)`
 //!
 //! All three always encode the explicit-scope form (`which_groups/1`,
 //! `get_members/2`, `get_local_members/2`). The no-scope shortcut

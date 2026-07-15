@@ -34,7 +34,7 @@ use crate::error::{PgError, describe_term};
 /// `badarg` escape, the rex worker exits, and OTP's `rpc:call/4` wraps
 /// the crash in `{badrpc, {'EXIT', {badarg, _}}}` (`rpc.erl::execute_call/3`
 /// lines 306-323). This decoder calls `is_badrpc` first and surfaces that
-/// envelope as `Err(PgError::BadRpc)` -- it is **not** an empty-list reply.
+/// envelope as `Err(PgError::BadRpc)`; it is **not** an empty-list reply.
 /// Contrast with `get_members/2` (lines 369-375) and
 /// `get_local_members/2` (lines 391-398), which both wrap their
 /// `ets:lookup_element` in `try`/`catch error:badarg -> []` and so

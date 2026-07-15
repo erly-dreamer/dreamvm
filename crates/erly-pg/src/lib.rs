@@ -51,16 +51,16 @@
 //! ## Main entry points
 //!
 //! **Encoding** (build call terms):
-//! - [`encode_which_groups_call`] -- `pg:which_groups(Scope)`.
-//! - [`encode_get_members_call`] -- `pg:get_members(Scope, Group)`.
-//! - [`encode_get_local_members_call`] -- `pg:get_local_members(Scope, Group)`.
+//! - [`encode_which_groups_call`] builds `pg:which_groups(Scope)`.
+//! - [`encode_get_members_call`] builds `pg:get_members(Scope, Group)`.
+//! - [`encode_get_local_members_call`] builds `pg:get_local_members(Scope, Group)`.
 //! - [`default_scope`] returns the atom `pg` (the OTP default scope).
 //!
 //! **Decoding** (parse reply terms):
-//! - [`parse_which_groups_reply`] -- list of group-name terms.
-//! - [`parse_get_members_reply`] -- list of pids for a group.
-//! - [`parse_get_local_members_reply`] -- alias of
-//!   [`parse_get_members_reply`] (same wire shape).
+//! - [`parse_which_groups_reply`] parses the list of group-name terms.
+//! - [`parse_get_members_reply`] parses the list of pids for a group.
+//! - [`parse_get_local_members_reply`] aliases [`parse_get_members_reply`]
+//!   (same wire shape).
 //!
 //! **Errors**: [`PgError`] carries typed failures including `BadRpc`
 //! (the peer's RPC layer returned an error), `UnexpectedReply` (the
