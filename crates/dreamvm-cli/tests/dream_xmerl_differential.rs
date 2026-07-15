@@ -1,72 +1,14 @@
-//! Differential sweep of `xmerl` (XML parsing / XPath / export / SAX) vs
-//! OTP 29.0.1.
+//! Differential coverage for OTP's `xmerl` XML stack.
 //!
-//! `xmerl` is pure OTP stdlib bytecode -- there are no Rust xmerl BIFs. The
-//! scanner (`xmerl_scan`), XPath engine (`xmerl_xpath`), exporters
-//! (`xmerl_xml` / `xmerl_html`), and the SAX parser (`xmerl_sax_parser`) all
-//! run as `.beam` over DREAM's `unicode` / `string` / `lists` / `binary`
-//! machinery. Any divergence in a parse tree, an XPath result, an exported
-//! document, or a SAX event therefore routes into DREAM's loader / interp /
-//! string-BIF layer, never into an xmerl BIF. xmerl backs SOAP, SAML, RSS, and
-//! config parsing, so a missed namespace, a wrong entity expansion, or a wrong
-//! XPath axis result is a real, load-bearing bug.
+//! `xmerl` runs as ordinary OTP bytecode on both VMs, so these cases exercise
+//! DREAM's loader, interpreter, and string, Unicode, list, and binary behavior.
+//! The battery covers document scanning, entities and character references,
+//! namespaces, XPath axes and functions, XML and HTML export, and SAX events.
 //!
-//! ## Surface covered
-//!
-//! Scan / document model (`xmerl_scan:string/2`): the `#xmlElement{}` /
-//! `#xmlText{}` / `#xmlAttribute{}` / `#xmlComment{}` / `#xmlPI{}` tree.
-//! Built-in entities (`&amp; &lt; &gt; &quot; &apos;`), numeric char refs
-//! (decimal `&#65;` + hex `&#x41;` + supplementary), CDATA sections (incl.
-//! adjacency to text), comments, processing instructions, mixed content, the
-//! `space` option (`preserve` / `normalize`), attribute value normalization
-//! (tab / newline -> space), the `#xmlDecl{}`, and a custom-DTD-entity document
-//! (xmerl's default `entities_not_allowed` rejection). Namespaces: default-ns
-//! inheritance through nesting + override + un-declaration, prefixed elements +
-//! attributes, the `nsinfo` / `namespace` / `expanded_name` fields under
-//! `namespace_conformant` true / false, and a real SOAP envelope.
-//!
-//! XPath (`xmerl_xpath:string/2`): `//e`, `/r/c`, `@attr`, `text()`, `node()`,
-//! `*`, `[predicate]` (attribute, numeric, comparison), `[position()]` / `[n]`
-//! / `last()`, the `descendant::` / `following-sibling::` / `preceding-sibling::`
-//! / `ancestor::` axes, and the `count()` / `name()` / `local-name()` /
-//! `string()` / `contains()` / `starts-with()` functions.
-//!
-//! Export (`xmerl:export/2`): round-trip a parsed tree back to XML
-//! (`xmerl_xml`) and HTML (`xmerl_html`), incl. entity re-escaping and
-//! namespace declarations.
-//!
-//! SAX (`xmerl_sax_parser:stream/2`): the `startDocument` / `startElement` /
-//! `characters` / `endElement` / `endDocument` event stream with the
-//! namespace-resolved `{Uri, Local, {Prefix, Qualified}, Attrs}` shape, plus
-//! `comment` / `processingInstruction` events and entity / CDATA expansion in
-//! `characters`.
-//!
-//! ## Findings
-//!
-//! Clean sweep: every probe is byte-identical to OTP 29.0.1 across all four
-//! surfaces. Namespace resolution (default-ns inheritance + override +
-//! un-declaration, prefixed names, the `{Uri, Local}` expanded tuples a SOAP /
-//! SAML router keys on), entity / char-ref expansion (built-in, decimal, hex,
-//! supplementary), CDATA, the XPath axis + predicate + function results, the
-//! export round-trip (XML + HTML), and the SAX event sequence all match. No
-//! DREAM string / unicode / list BIF divergence surfaced.
-//!
-//! One pair of cases is intentionally ill-formed and asserts xmerl's *error*
-//! path: a mismatched end tag (`<a:root>...</root>`) and a custom-DTD-entity
-//! document (rejected `entities_not_allowed` by default). Both VMs raise the
-//! identical `{fatal, _}` -- but xmerl logs the fatal via `error_logger` to the
-//! group leader, and the stdout / group-leader interleaving is not deterministic
-//! across VMs, so the driver catches the exception and prints a reduced
-//! `tag|reason` line rather than relying on log ordering.
-//!
-//! ## Why differential, not golden
-//!
-//! The driver prints one `tag|value` line per probe, where `value` is a
-//! deterministic, node-independent projection of the result (a tree walk that
-//! emits element names + expanded names + nsinfo + attrs + text; an XPath
-//! result reduced to a tagged shape; the exported string; the SAX event list).
-//! OTP runs live as a sanity gate (a baseline shift fails loudly) and DREAM
-//! must emit the identical lines.
+//! Each probe prints a stable `tag|value` projection rather than VM-specific
+//! internal terms. Ill-formed XML cases reduce the caught fatal reason because
+//! `error_logger` output can interleave with the group leader differently even
+//! when the exception itself matches.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -343,16 +285,8 @@ fn write_battery(dir: &Path) -> PathBuf {
     script
 }
 
-/// Every xmerl probe (scan / XPath / export / SAX) produces a byte-identical
-/// projection on DREAM (running the real `xmerl` stdlib `.beam` over DREAM's
-/// string / unicode / list machinery) and OTP 29.0.1. OTP runs live as a sanity
-/// gate; a baseline drift fails loudly rather than silently re-pinning.
-///
-/// This is the regression lock for: namespace resolution (default-ns
-/// inheritance + override + un-declaration, prefixed names, the `{Uri, Local}`
-/// expanded tuples a SOAP / SAML router keys on), entity / char-ref expansion,
-/// CDATA, the XPath axis + predicate + function results, the export round-trip,
-/// and the SAX event sequence.
+/// Runs the xmerl battery on DREAM and the pinned OTP, then compares their
+/// stable result lines.
 #[test]
 fn dream_xmerl_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
@@ -363,23 +297,19 @@ fn dream_xmerl_matches_otp() {
     let dir = scratch.path();
     let script = write_battery(dir);
 
-    // Sanity gate: OTP 29.0.1 must run the whole battery and emit a non-trivial
-    // set of result lines. An empty / short result means the driver broke.
+    // A short oracle result means the driver stopped before the comparison was
+    // meaningful.
     let otp_lines = run_escript(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
         otp_lines.len() >= 75,
-        "sanity: OTP 29.0.1 xmerl battery emitted too few lines ({}); the driver \
-         likely failed before completing -- output:\n{}",
+        "OTP 29.0.1 xmerl battery emitted too few lines ({}):\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );
 
-    // The contract: DREAM matches OTP line-for-line across the whole battery.
     let dream_lines = run_escript(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM xmerl result diverged from OTP 29.0.1 (a divergence routes into \
-         the DREAM loader / interp / string-unicode-list BIF layer, never an \
-         xmerl BIF)"
+        "DREAM xmerl results differ from OTP 29.0.1"
     );
 }

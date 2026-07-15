@@ -1,71 +1,19 @@
-//! Differential sweep of the `qlc` query engine vs OTP 29.0.1.
+//! Differential coverage for OTP's `qlc` query engine.
 //!
-//! `qlc` is parse-transformed: `qlc:q/1,2` expands at compile time via the
-//! `qlc.hrl` parse transform into a `qlc_lc` handle, and the engine
-//! (`qlc.erl`) runs as real OTP stdlib bytecode over list / `ets` / `dets` /
-//! `mnesia` generators. There are no Rust qlc BIFs; any divergence in the
-//! engine therefore routes into DREAM's loader (parse-transformed bytecode),
-//! the ETS / dets / mnesia table generators, or the term / select / match-spec
-//! / list machinery -- never into `qlc.beam`. This test compiles the driver
-//! module with the pinned OTP `erlc` (the qlc parse transform runs once, at
-//! `erlc` time, exactly as a real OTP application ships it) and then runs the
-//! resulting `.beam` end-to-end on both VMs, asserting DREAM's printed result
-//! for each probe is byte-identical to OTP 29.0.1.
+//! The fixture is compiled with the pinned OTP `erlc`, including the
+//! `qlc.hrl` parse transform, then the same `.beam` runs on OTP and DREAM. This
+//! checks DREAM's loader, interpreter, and ETS, DETS, Mnesia, match-spec, and
+//! list behavior without mixing source-compilation performance into the result.
 //!
-//! ## Surface covered
+//! The battery covers list and table generators, filters, nested and merge
+//! joins, sorting, folds, cursors, query plans, `string_to_handle`, cache and
+//! uniqueness options, and disk-spill sorting. Results are reduced to stable
+//! `tag|term` lines: unordered collections are sorted, exceptions are reduced
+//! to reasons, and VM-specific fun, pid, and reference identities are omitted.
 //!
-//! Handles + evaluation: `qlc:q/1,2`, `qlc:e/1,2`, `qlc:eval/1`,
-//! `qlc:append/1,2`. Generators over a plain list, an `ets:table/1,2` handle
-//! (incl. `{traverse, select}` and a `{traverse, {select, MatchSpec}}`), a
-//! `dets:table/1,2` handle (`{traverse, select}`), and `mnesia:table/1`.
-//! Filters with guards (incl. the qlc filter-error-skip semantic: a filter
-//! that raises is treated as `false`). Joins: nested-loop, the lookup-join
-//! rewrite (ETS key constrained to a join variable -> `ets:lookup`), an
-//! explicit `{join, merge}`, three-way, and duplicate-key joins. Options:
-//! `{unique, _}`, `{cache, _}`, `{join, merge}`. `qlc:sort/1,2` (asc / desc /
-//! `{unique, true}` / a custom `{order, Fun}` comparator / the disk-merge-sort
-//! spill path via `{size, 1}` incl. the `{compressed, true}` variant),
-//! `qlc:keysort/2,3` (stability + descending). `qlc:info/2` `{format, string}`
-//! (the optimized plan rendered as Erlang source -- the whole compiled
-//! match-spec reproduced as text).
-//! `qlc:fold/3,4`. Cursors: `qlc:cursor/1,2`, `qlc:next_answers/2` (paging,
-//! exact-boundary empty tail, overshoot, `all_remaining`),
-//! `qlc:delete_cursor/1`, and a cursor driven from a separate process.
-//! `qlc:string_to_handle/1,2,3` (incl. bindings + options). `qlc:info/1,2`
-//! (answer-correctness, the lookup-plan rewrite is reflected in the plan text,
-//! abstract-code shape, exact simple plan text).
-//!
-//! ## Findings
-//!
-//! Clean sweep: every deterministic probe is byte-identical to OTP 29.0.1.
-//! DREAM loads and runs the parse-transformed `qlc.beam` output correctly; the
-//! lookup-join rewrite fires (the `info_has_lookup` probe asserts `"lookup"`
-//! appears in the optimized plan AND the answers are correct); cursor paging
-//! matches at every boundary including cross-process; and the qlc
-//! filter-error-skip semantic (`10 div 0` in a filter skips the element rather
-//! than crashing the query) carries through. A bare `qlc_handle` term renders
-//! an internal `#Fun<>` id and module nanosecond-suffix that are not portable
-//! across VMs, so the handle itself is never printed -- only its structural
-//! shape is asserted.
-//!
-//! One non-correctness divergence was bounded and filed, not fixed here:
-//! `dreamvm escript` *source*-compiling a module with several qlc
-//! join-comprehensions is slow (~6s per join-query through the qlc parse
-//! transform running on DREAM's interpreter, vs milliseconds on C BEAM) -- a
-//! compile-time instance of the documented substrate / dispatch perf cliff,
-//! not a qlc-engine bug. The runtime answers are identical; only the
-//! source-compile latency differs. The fixture therefore compiles with `erlc`
-//! (real-world qlc usage: apps ship compiled `.beam`), which runs the whole
-//! battery in a few seconds. A small `dreamvm escript` source-compile smoke probe
-//! is kept to prove the parse-transform-in-escript path still loads.
-//!
-//! ## Why differential, not golden
-//!
-//! The driver prints one `tag|term` line per probe. OTP runs live as a sanity
-//! gate (a baseline shift fails loudly) and DREAM must emit the identical
-//! lines. Every probe reduces its result to a deterministic, node-independent
-//! shape (lists sorted where generator order is not guaranteed, exceptions
-//! caught to a reason atom, funs / pids / refs never printed).
+//! A smaller escript case separately checks source compilation through DREAM.
+//! Larger qlc parse transforms are still slow under the interpreter; that is a
+//! compilation-performance issue rather than part of this runtime differential.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -491,20 +439,8 @@ fn run_escript(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path)
         .collect()
 }
 
-/// Every qlc operation in the battery produces a byte-identical result on DREAM
-/// (running the real parse-transformed `qlc.beam` output over DREAM's ETS /
-/// dets / mnesia generators + select/match-spec/list machinery) and OTP 29.0.1.
-/// OTP runs live as a sanity gate; a baseline drift fails loudly rather than
-/// silently re-pinning.
-///
-/// This is the regression lock for: DREAM loading parse-transformed qlc
-/// bytecode, join correctness (nested-loop, lookup-join rewrite, merge,
-/// three-way, dup-keys), cursor paging at every boundary including
-/// cross-process, sort/keysort options, fold/3,4, the ets/dets/mnesia table
-/// generators, and the qlc filter-error-skip semantic. The driver is compiled
-/// once with `erlc` (real-world qlc usage) so the differential isolates the
-/// engine, not DREAM's source-compile latency (a separate, documented
-/// substrate perf item -- see the module doc).
+/// Runs the parse-transformed qlc battery on DREAM and the pinned OTP, then
+/// compares their stable result lines.
 #[test]
 fn dream_qlc_engine_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
@@ -517,23 +453,20 @@ fn dream_qlc_engine_matches_otp() {
     otp_compile_driver(&otp_root, dir);
     let runner = write_runner(dir);
 
-    // Sanity gate: OTP 29.0.1 must run the whole battery and emit a non-trivial
-    // set of result lines. An empty / short result means the driver broke.
+    // A short oracle result means the driver stopped before the comparison was
+    // meaningful.
     let otp_lines = run_escript(&otp_bin(&otp_root, "escript"), &[], &runner, &otp_root);
     assert!(
         otp_lines.len() >= 50,
-        "sanity: OTP 29.0.1 qlc battery emitted too few lines ({}); the driver \
-         likely failed before completing -- output:\n{}",
+        "OTP 29.0.1 qlc battery emitted too few lines ({}):\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );
 
-    // The contract: DREAM matches OTP line-for-line across the whole battery.
     let dream_lines = run_escript(&dream_bin(), &["escript"], &runner, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM qlc engine result diverged from OTP 29.0.1 (a divergence routes \
-         into the DREAM loader / ETS / dets / mnesia / interp layer, never qlc.beam)"
+        "DREAM qlc results differ from OTP 29.0.1"
     );
 }
 
