@@ -56,12 +56,17 @@ and pointer-provenance rules.
 ### Snapshot collector
 
 Without `unsafe-arena`, the heap stores top-level `Term` snapshots in vectors.
-This safe implementation supports focused tests and feature-matrix builds. It
-uses structural term equality to retain candidates, so it cannot distinguish
-two separate allocations with the same value. It is not the production
-collector and does not provide exact reachability or accounting for that case.
-Replacing this fallback with an identity-preserving safe model is tracked in
-the project backlog.
+This safe implementation supports focused tests and feature-matrix builds. A
+safe-mode `Term` clone owns independent storage, so the collector treats each
+root occurrence as one allocation claim: one root retains at most one `=:=`
+snapshot candidate. Equal unrooted candidates are collected independently,
+including resource terms, instead of surviving merely because their value
+matches a root.
+
+This is an occurrence-preserving, non-relocating model rather than the
+production runtime collector. It does not expose or infer tagged-pointer
+identity, and it does not replace the arena collector's tracing and root
+rewriting contract.
 
 The slice-taking `gc_minor`, `gc_major`, and `hibernate` methods operate on the
 snapshot model. Runtime code uses the corresponding `*_roots` methods.

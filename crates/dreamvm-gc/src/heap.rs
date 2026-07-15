@@ -17,7 +17,7 @@
 //!
 //! OTP sources: `erts/emulator/beam/erl_gc.c`, `erl_vm.h`, and `erl_init.c`.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use dreamvm_term::Term;
@@ -519,10 +519,10 @@ impl ProcessHeap {
     /// Collect the snapshot young generation and promote surviving values.
     ///
     /// This convenience entry point is for the safe snapshot model and focused
-    /// tests. It treats a candidate as live when it is structurally equal to a
-    /// root, so separate equal allocations cannot be distinguished. Runtime
-    /// integration uses [`gc_minor_roots`](Self::gc_minor_roots), which rewrites
-    /// the arena collector's actual pointers.
+    /// tests. Each root occurrence retains at most one structurally equal
+    /// snapshot entry. Runtime integration uses
+    /// [`gc_minor_roots`](Self::gc_minor_roots), which rewrites the arena
+    /// collector's actual pointers.
     ///
     /// The optional hook runs before each dead term is dropped. Collection
     /// escalates to a major sweep when old space is full or the configured minor
@@ -669,15 +669,16 @@ impl ProcessHeap {
         let mut kept_words = 0usize;
         let mut dropped_words = 0usize;
 
-        // Build a HashSet over root references once (O(R)) so each per-term
-        // liveness check is O(1) average rather than O(R) linear scan.
-        // `Term` implements `Hash` + `Eq` under `=:=` semantics; reference
-        // equality is not used here -- structural equality against the root
-        // set is the correct liveness predicate.
-        let live: HashSet<&Term> = roots.iter().copied().collect();
+        // The snapshot model has value-owned terms rather than arena pointers,
+        // so it represents allocation identity by occurrence: one root claims
+        // one equal candidate. A set is not enough here. It would let one root
+        // retain every separately allocated `=:=` candidate, delaying resource
+        // cleanup and inflating the snapshot heap. The count map keeps average
+        // O(1) lookup while consuming each root occurrence at most once.
+        let mut live = root_occurrences(roots);
 
         for term in drained {
-            if live.contains(&term) {
+            if claim_root_occurrence(&mut live, &term) {
                 kept_words = kept_words.saturating_add(term.heap_word_size() as usize);
                 self.old.push(term);
                 kept += 1;
@@ -717,8 +718,8 @@ impl ProcessHeap {
 
     /// Collect both snapshot generations into one fresh young generation.
     ///
-    /// This has the same structural-equality limitation as
-    /// [`gc_minor`](Self::gc_minor). Dead terms pass through the optional drop
+    /// As with [`gc_minor`](Self::gc_minor), each root occurrence retains at
+    /// most one equal snapshot entry. Dead terms pass through the optional drop
     /// hook. The old generation is discarded and the minor counter resets.
     /// Runtime integration should use [`gc_major_roots`](Self::gc_major_roots).
     pub fn gc_major(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
@@ -840,14 +841,14 @@ impl ProcessHeap {
         let mut old_kept = 0usize;
         let mut old_dropped = 0usize;
 
-        // Build the live-set once (O(R)) before the candidate scan so each
-        // per-term lookup is O(1) average rather than O(R).
-        let live: HashSet<&Term> = roots.iter().copied().collect();
+        // Preserve root multiplicity for the safe snapshot model. See the
+        // minor path: one occurrence claims one equal candidate.
+        let mut live = root_occurrences(roots);
 
         for (i, term) in candidates.into_iter().enumerate() {
             let was_young = i < young_before;
             let words = term.heap_word_size() as usize;
-            if live.contains(&term) {
+            if claim_root_occurrence(&mut live, &term) {
                 new_young.push(term);
                 if was_young {
                     young_kept = young_kept.saturating_add(words);
@@ -975,6 +976,31 @@ impl Default for ProcessHeap {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Count structurally equal root occurrences for the safe snapshot model.
+///
+/// Safe-mode `Term` values own their storage and clone into independent
+/// storage. The snapshot heap cannot use arena addresses, but it can preserve
+/// the same cardinality: each owned root accounts for one live candidate.
+fn root_occurrences<'a>(roots: &[&'a Term]) -> HashMap<&'a Term, usize> {
+    let mut occurrences = HashMap::with_capacity(roots.len());
+    for &root in roots {
+        *occurrences.entry(root).or_insert(0) += 1;
+    }
+    occurrences
+}
+
+/// Consume one root occurrence structurally equal to `candidate`.
+fn claim_root_occurrence(occurrences: &mut HashMap<&Term, usize>, candidate: &Term) -> bool {
+    let Some(count) = occurrences.get_mut(candidate) else {
+        return false;
+    };
+    if *count == 0 {
+        return false;
+    }
+    *count -= 1;
+    true
+}
 
 /// Find the next heap size equal to or greater than `size`.
 ///
@@ -1485,6 +1511,27 @@ mod tests {
     // `old_heap_block_size >= INITIAL_HEAP_SIZE` where OTP reports 0/0. The
     // fullsweep now matches OTP: survivors land in the young generation, the old
     // generation is discarded (`old_len == 0`, `old_limit == 0`).
+    #[test]
+    #[cfg(not(feature = "unsafe-arena"))]
+    fn gc_major_one_root_retains_one_equal_allocation() {
+        let root = Term::tuple1(int(42));
+        let equal_but_separate = Term::tuple1(int(42));
+        assert_eq!(root, equal_but_separate);
+
+        let mut heap = ProcessHeap::new();
+        heap.alloc(root.clone());
+        heap.alloc(equal_but_separate);
+
+        let stats = heap.gc_major(std::slice::from_ref(&root), None);
+
+        assert_eq!(stats.young_kept, 2, "one tuple allocation survives");
+        assert_eq!(
+            stats.young_dropped, 2,
+            "the equal but unrooted tuple is collected"
+        );
+        assert_eq!(heap.young_len(), 1, "one root retains one snapshot entry");
+    }
+
     #[test]
     #[cfg(not(feature = "unsafe-arena"))]
     fn gc_major_discards_old_heap_like_otp() {

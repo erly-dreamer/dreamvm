@@ -244,14 +244,9 @@ Current quality-of-life candidates:
   they accept `{bytes_per_red, N}` and `{bytes_per_iter, N}` today but still run
   to completion under one fixed ten-reduction charge. Preserve their existing
   value and error differentials while making those scheduling controls real.
-- **GC collector-contract gaps.** Close three correctness boundaries before
+- **GC collector-contract gaps.** Close two correctness boundaries before
   treating every feature configuration and size report as interchangeable:
 
-  - The safe snapshot fallback retains candidates by structural `=:=` equality.
-    Separate equal allocations therefore survive together when only one is
-    rooted, delaying resource cleanup and inflating heap/accounting state. Give
-    the fallback allocation identity or narrow it to an explicitly non-runtime
-    test model.
   - Arena limits use OTP's BEAM-word values, while young/old fullness and
     allocation pressure compare them with cons-cell counts. Boxes live outside
     those region limits. Move triggers, growth policy, and process-info sizes to

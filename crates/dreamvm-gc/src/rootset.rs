@@ -85,9 +85,10 @@ impl<'a> Rootset<'a> {
 
     /// Iterate the roots as shared `&Term` references.
     ///
-    /// The structural-`=:=` liveness pass reads roots through this; it never
-    /// needs to mutate, so it borrows the slots immutably. The copying
-    /// collector uses [`slots_mut`][Rootset::slots_mut] instead.
+    /// The snapshot collector reads roots through this and matches each root
+    /// occurrence to at most one `=:=` candidate; it never needs to mutate the
+    /// slots. The copying collector uses [`slots_mut`][Rootset::slots_mut]
+    /// instead.
     pub fn iter(&self) -> impl Iterator<Item = &Term> {
         self.slots.iter().map(|slot| &**slot)
     }

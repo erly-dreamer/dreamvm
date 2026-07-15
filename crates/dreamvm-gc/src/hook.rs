@@ -265,4 +265,46 @@ mod tests {
             "the genuinely-last drop closes the resource (no fd leak)"
         );
     }
+
+    #[test]
+    #[cfg(not(feature = "unsafe-arena"))]
+    fn snapshot_gc_collects_one_of_two_equal_resource_terms() {
+        let (root, closes) = counting_resource();
+        let same_resource =
+            Term::resource(root.as_resource().expect("root is a resource term").clone());
+        assert_eq!(
+            root, same_resource,
+            "two term boxes naming one resource are =:= equal"
+        );
+        assert_eq!(root.boxed_strong_count(), 1);
+        assert_eq!(same_resource.boxed_strong_count(), 1);
+
+        let mut heap = ProcessHeap::new();
+        heap.alloc(root.clone());
+        heap.alloc(same_resource);
+
+        let hook = ForceCloseResourceDropHook;
+        let stats = heap.gc_minor(std::slice::from_ref(&root), Some(&hook));
+
+        assert_eq!(stats.young_kept, 3, "one rooted resource term survives");
+        assert_eq!(
+            stats.young_dropped, 3,
+            "the equal but unrooted term is collectible"
+        );
+        assert_eq!(heap.old_len(), 1, "one root retains one snapshot entry");
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            0,
+            "collecting the stale term does not close the rooted resource"
+        );
+
+        drop(root);
+        let stats = heap.gc_major(&[], Some(&hook));
+        assert_eq!(stats.old_dropped, 3);
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            1,
+            "collecting the final term closes the resource exactly once"
+        );
+    }
 }
