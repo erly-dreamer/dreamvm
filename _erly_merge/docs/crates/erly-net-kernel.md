@@ -248,18 +248,29 @@ cannot fail.
 
 ## Out of scope
 
+### Known gaps (in-domain, not yet implemented)
+
+Tracked in `docs/process/backlog.md` under "BIF codec mutation
+gap." The `Status: ready` claim is in tension with these gaps.
+
+- **Mutation BIFs.** `connect_node/1`, `disconnect/1`,
+  `setopts/2`, `set_net_ticktime/1,2`, `allow/1`. Same module,
+  same RPC codec shape as the shipped query BIFs. The
+  `erly-supervisor` codec ships mutation BIFs in its codec. A
+  tool builder managing a remote peer's distribution settings
+  would expect to call these via the same client. No engineering
+  blocker.
+- **Lifecycle BIFs.** `start/1,2`, `stop/0`. Server lifecycle
+  boot; on a standard OTP node `net_kernel` is already started.
+  Calling these via RPC is unusual but not unreasonable for
+  cluster management tooling. No engineering blocker.
+
 ### Out of domain
 
 - **Blocking drive loop.** `NetKernelClient`, `connect`, `peer`, `close`,
   and the four blocking-only error variants live in
   `erly-net-kernel-blocking`. ADR 0017 split that surface out so the
   sans-io property is preserved by construction.
-- **Mutating / lifecycle operations.** `net_kernel:start/1,2`,
-  `stop/0`, `connect_node/1`, `disconnect/1`, `setopts/2`,
-  `set_net_ticktime/1,2`, `allow/1` (the mutating counterpart to
-  `allowed/0`), `monitor_nodes/1,2` are either lifecycle control or
-  subscription operations. This is a read-only query codec; these belong
-  to a future `erly-net-kernel-control` if a consumer profile surfaces.
 - **Subscription / event stream.** `monitor_nodes/1,2` delivers async
   `nodeup`/`nodedown` messages; a push-event surface requires a
   different abstraction than synchronous RPC. Out of domain for this
@@ -284,10 +295,9 @@ cannot fail.
   fixtures and OTP-source verification would be fabrication. The
   `host`, `protocol`, `family` fields are decodeable, but a partial typed
   struct that silently drops `address` while claiming to model
-  `nodes_info` is misleading. Earns its place when a consumer profile
-  surfaces AND when committed fixtures from real OTP verify the full
-  `#net_address{}` on-wire encoding across multiple protocol backends
-  (inet, inet6, etc.).
+  `nodes_info` is misleading. Deferred until committed fixtures from
+  real OTP verify the full `#net_address{}` on-wire encoding across
+  multiple protocol backends (inet, inet6, etc.).
 
 ## Definition of done for v0.1
 
@@ -390,9 +400,9 @@ the `net_kernel` codec.
 
 1. **`nodes_info/0` decoder.** A tool builder inspecting cluster
    topology would want `nodes_info`. The engineering blocker is the
-   opaque `#net_address{}` record. If a consumer profile surfaces and
-   OTP documents the on-wire encoding of `net_address`, this earns its
-   place; otherwise it stays deferred.
+   opaque `#net_address{}` record. Deferred until OTP documents the
+   on-wire encoding and committed fixtures verify the shape across
+   protocol backends.
 2. **Cluster delegation.** `erly-cluster` does not currently expose
    `net_kernel` verbs; the codec ships ready for that delegation when
    cluster's session surface widens.

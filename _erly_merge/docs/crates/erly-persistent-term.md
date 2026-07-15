@@ -170,17 +170,26 @@ cannot fail.
 
 ## Out of scope
 
+### Known gaps (in-domain, not yet implemented)
+
+Tracked in `docs/process/backlog.md` under "BIF codec mutation
+gap." The `Status: ready` claim is in tension with these gaps.
+
+- **Mutation BIFs.** `put/2`, `erase/1`. Same module, same RPC
+  codec shape as the shipped query BIFs. The `erly-supervisor`
+  codec ships `start_child` / `terminate_child`; `erly-sys`
+  ships `suspend` / `resume`. No engineering blocker.
+
 ### Out of domain
 
 - **Blocking drive loop.** `PersistentTermClient`, `connect`, `peer`, `close`,
   and the four blocking-only error variants live in
   `erly-persistent-term-blocking`. ADR 0017 (broadened by ADR 0029) split
   that surface out so the sans-io property is preserved by construction.
-- **Mutating operations.** `put/2` and `erase/1` are mutating operations.
-  This is a read-only query crate; mutations belong to a future
-  `erly-persistent-term-control` earned by a consumer profile that does not
-  yet exist.
-- **`put_new/2`.** OTP-28.4+ only; mutating. Out of domain on both axes.
+- **`put_new/2`.** OTP-28.4+ only; the peer-OTP floor is 26+.
+  Same OTP-version blocker shape as `erly-supervisor`'s
+  `which_child/2` deferral. Earns its place when the peer floor
+  moves to 28.4+.
 - **Salsa, async, logging.** ADRs 0002 / 0003 / foundation rule. Sans-io
   foundation tier; no runtime, no log calls.
 
@@ -188,15 +197,16 @@ cannot fail.
 
 - **Typed key parsing.** Keys in `get/0` are `term()` (per `key() :: term()`
   line 145); safe typed dispatch (e.g. routing on module-atom keys) requires
-  the consumer to pattern-match the opaque `Term`. A typed key enum is not
-  safe without knowing the consumer's key space. *Engineering reason:* the
+  the caller to pattern-match the opaque `Term`. A typed key enum is not
+  safe without knowing the caller's key space. *Engineering reason:* the
   key space is open; a typed enum would either be incomplete or require a
   catch-all `Other(Term)` variant that defeats the purpose.
 - **`get/1` present-value assertion in realotp tests.** Asserting a round-trip
   of a known key-value pair would require calling the mutating `put/2` BIF,
-  which is out of domain for this crate. *Engineering reason:* the read-only
-  scope prevents setting up the fixture. The absent-key case is tested via
-  `get/1` -> `None` and the present-key case is covered by `get/2` -> value.
+  which is not yet implemented in this codec (see Known gaps above).
+  *Engineering reason:* the test cannot set up the fixture without the
+  mutation BIF. The absent-key case is tested via `get/1` -> `None` and the
+  present-key case is covered by `get/2` -> value.
 
 ## Definition of done for v0.1
 

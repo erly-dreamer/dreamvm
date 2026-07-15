@@ -239,22 +239,31 @@ methods `?`-propagate. The former `RpcEncode` variant is gone:
 
 ## Out of scope
 
+### Known gaps (in-domain, not yet implemented)
+
+Tracked in `docs/process/backlog.md` under "BIF codec mutation
+gap." The `Status: ready` claim is in tension with this gap.
+
+- **`process_flag/2,3`.** Same module, same RPC codec shape as
+  the shipped query BIFs. The `erly-supervisor` codec ships
+  mutation BIFs in its codec. A tool builder using
+  `erly-process-info-blocking` to inspect a process on a remote
+  peer would expect to set process flags via the same client.
+  No engineering blocker.
+
 ### Out of domain
 
 - **Blocking drive loop.** `ProcessInfoClient`, `connect`, `peer`,
   `close`, and the four blocking-only error variants live in
   `erly-process-info-blocking`. ADR 0017 split that surface out
   so the sans-io property is preserved by construction.
-- **Process-flag mutation.** `process_flag/2,3` is a write to
-  process state; this crate is read-only. Mutation belongs in
-  a future `erly-process-control` sibling.
 - **`erlang:get_process_info/1`** (an internal BIF preferred
-  by ERTS for `Sys` internals). Public consumers use
+  by ERTS for `Sys` internals). Public callers use
   `process_info/2`.
 - **`erlang:processes_iterator/0`.** Streaming variant; not
-  needed at v0.1. A future `processes_stream` decoder lands
-  alongside a streaming variant of the live wrapper when a
-  consumer profile needs sharded enumeration.
+  on the public `process_info` surface. A streaming decoder
+  would need a different I/O model than the BIF-call codec
+  wraps.
 - **Salsa, async, logging.** ADRs 0002 / 0003 / foundation
   rule.
 
@@ -263,12 +272,11 @@ methods `?`-propagate. The former `RpcEncode` variant is gone:
 - **`erts_internal:request_system_task`-driven sample.**
   *Engineering reason:* not on the public `process_info`
   surface; reachable from internal-tooling integrations only.
-  Earns its place when a tracing-style consumer surfaces.
 - **Typed `garbage_collection_info`.** v0.1 carries the raw
   proplist `Term`. *Engineering reason:* the OTP shape is
   more volatile across versions than `garbage_collection`'s
-  bounded sub-keys; typing it without a consumer profile that
-  pins the exact fields it cares about would invite churn.
+  bounded sub-keys; a typed shape would need per-OTP-version
+  maintenance.
 - **Typed `magic_ref`.** v0.1 carries `Vec<Term>` (opaque
   NIF-resource binaries). *Engineering reason:* opaque to the
   Erlang side too; typing them requires per-NIF schemas.
