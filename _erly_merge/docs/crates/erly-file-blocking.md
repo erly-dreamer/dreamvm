@@ -137,11 +137,6 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 - **Cookie reading from disk.** Caller's job or `erly-cookie`.
 - **Reconnection / backoff.** Same posture as `erly-erldist-blocking`.
 
-### Deferred (with engineering reason)
-
-- **`+fnu` binary filename mode for `list_dir`.** Blocked on the codec
-  sibling's strategy for detecting the OTP flag; see `erly-file.md`.
-
 ## Definition of done for v0.1
 
 - [x] `FileClient::connect` opens a dist connection and returns a ready
@@ -191,7 +186,8 @@ per tool invocation. N is typically small (tens per cycle).
 5s (`DEFAULT_RPC_TIMEOUT`). No per-query connection overhead after the
 initial handshake.
 
-**Benchmarks.** Deferred-with-trigger per ADR 0015.
+**Benchmarks.** Deferred per ADR 0015 (cold path; codec is not a
+bottleneck for any current caller).
 
 ## Test strategy
 
