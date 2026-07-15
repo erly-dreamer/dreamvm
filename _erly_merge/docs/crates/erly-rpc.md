@@ -704,6 +704,18 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   Salsa belongs in adapter crates; async runtime adoption is
   banned in foundation and protocol crates; logging is the
   adapter's concern.
+- **`erpc:multicall` fan-out.** Multi-node parallel spawn-and-
+  collect is multi-connection orchestration, which lives in
+  `erly-cluster-fanout`. An `erly-cluster-fanout` caller
+  wanting erpc semantics over multiple connections composes
+  `Rpc::erpc_call` per peer rather than reaching for a
+  multicall verb on `Rpc` itself.
+- **Streaming / multi-message reply patterns.** OTP's `rpc`
+  and `erpc` protocols are strictly single-reply per call.
+  Servers that emit multiple `Send`s to the alias for one
+  logical call (progress messages, partial replies) belong
+  to higher-layer protocols built on top of `gen_server`,
+  not to the rpc/erpc wire shapes this crate models.
 
 ### Deferred (with engineering reason)
 
@@ -712,10 +724,10 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   `Rpc::call_batch(&[(M, F, A)])` returning
   `Vec<(PendingId, DistMessage)>` to reduce per-call
   `HashMap::insert` overhead. Engineering reason for deferral:
-  profile-driven; lands when a warm-path workload (e.g. a
-  custom node-scanning client driving many concurrent RPCs)
-  demonstrates the per-call `HashMap` cost is the bottleneck.
-  Speculative optimisation without a benchmark is not warranted.
+  profile-driven; the per-call `HashMap` cost is not
+  demonstrable as a bottleneck without a warm-path workload
+  (e.g. a custom node-scanning client driving many concurrent
+  RPCs) and a benchmark that has not been built.
 - **Oracle reply-match coverage.** The v0.1 oracle pins
   the encode side only (bytes OTP emits when calling into
   rex). Promoting the legacy match path to an oracle scenario
@@ -732,58 +744,24 @@ construction boundary via `TryFrom<&HandshakeIdentity>`.
   adding the reverse direction is a concrete xtask session
   change. The unit tests already cover the alias-mref match
   shape against hand-built inputs; the erpc scenario covers the
-  modern reply path end-to-end. *Trigger:* the probe gains
-  bidirectional session support (needed independently if any
-  future scenario requires reply-side capture), or an OTP
-  release changes the `[alias|Mref]` cons-cell wire encoding
-  and the unit tests miss it.
+  modern reply path end-to-end.
 - **`{badrpc, _}` and `nodes/0` empty-list oracle scenarios.**
   These exercise the reply-parsing path, which is unit-tested
   already. *Engineering reason:* both shapes arrive as ordinary
   `DOP_SEND { to: self_pid, message: ... }` replies and require
   the same reverse-direction probe plumbing as the legacy
-  reply-match entry above. *Trigger:* lands alongside the
-  reply-side oracle extension above.
+  reply-match entry above. Lands alongside the reply-side
+  oracle extension.
 - **Async request shapes (`rpc:async_call`, `rpc:nb_yield`,
-  `rpc:yield`).** These are thin wrappers over `erpc:send_request`
-  / `erpc:receive_response`: the wire shape is identical to
-  `erpc:call`'s SPAWN_REQUEST envelope, the only difference is
-  on the *caller* side -- the caller drives the receive
-  manually. The erly-rpc surface is *already* async by
-  construction (`(PendingId, DistMessage)` / `Status::Pending`);
-  exposing `async_call` as a distinct verb is just a naming
-  alias. Engineering reason for deferral: zero new wire shape,
-  no caller asking, would only earn its place if a downstream
-  tool wants name-level parity with the OTP `rpc` module. Until
-  then `erpc_call` plus `poll` covers the same workflow.
-- **`erpc:multicall` fan-out.** Multi-node parallel spawn-and-
-  collect via erpc's batch entry. Reasonably classified as
-  out-of-domain at this layer (multi-connection orchestration
-  lives in `erly-cluster-fanout`), but worth noting that an
-  `erly-cluster-fanout` caller wanting erpc semantics over
-  multiple connections composes `Rpc::erpc_call` per peer rather
-  than reaching for a multicall verb on `Rpc` itself.
-- **Streaming / multi-message reply patterns (`gen_statem`
-  partial replies, `gen_server`'s `gen_server:reply/2` from a
-  spawned worker).** Some gen_server-style servers emit
-  multiple `Send`s to the alias for one logical call (typically
-  via `gen_server:reply/2` followed by progress messages on the
-  alias). The current `Status::Ready(Term)` shape collapses to
-  the first matching reply and removes the entry, so subsequent
-  matches return `Unknown`. Engineering reason for deferral: the
-  multi-reply pattern is uncommon in OTP-standard libraries and
-  callers building against it can reach for `gen_server_call`
-  with the entry left registered manually. Lands if a real
-  caller surfaces a multi-reply correspondent.
-- **Group-leader inheritance for nested erpc calls.** A nested
-  `erpc:call` inside an `erpc:execute_call/4` worker inherits
-  the worker's group leader, which the caller supplied via the
-  `SpawnRequest.group_leader` field. The erly-rpc shape exposes
-  `ErpcOptions.group_leader` so a caller can specify the
-  inherited GL explicitly; OTP itself does not track inherited
-  GL chains beyond what `set_group_leader` configures per
-  spawn. No additional state needed; the surface is already
-  expressive enough.
+  `rpc:yield`).** These are naming aliases over the same wire
+  shape as `erpc:call`'s SPAWN_REQUEST envelope; the only
+  difference is the caller driving the receive manually. The
+  erly-rpc surface is already async by construction
+  (`(PendingId, DistMessage)` / `Status::Pending`); adding
+  `async_call` as a distinct verb introduces zero new wire
+  shape. Whether to ship the aliases is a name-level parity
+  question with the OTP `rpc` module, not a completeness gap;
+  `erpc_call` plus `poll` covers the same workflow today.
 
 ## Definition of done for v0.1
 
