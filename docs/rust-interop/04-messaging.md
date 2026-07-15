@@ -122,7 +122,7 @@ when possible and recognizes the standard OTP envelopes around it:
 | `Down { mref, pid, reason }` | `{'DOWN', Ref, process, Pid, Reason}` |
 | `Exit { pid, reason }` | `{'EXIT', Pid, Reason}` for a process trapping exits |
 | `Signal`, `NodeUp`, `NodeDown` | subscribed kernel events |
-| `PgJoin`, `PgLeave` | group changes after a fiber calls `pg_monitor` |
+| `PgJoin { subscription, group, pids }`, `PgLeave { .. }` | group changes after a fiber calls `pg_monitor` |
 | `Foreign(term)` | anything else, retained as an owned term |
 
 If the payload inside a call or cast does not decode as `T`, DREAM returns the
@@ -132,14 +132,16 @@ the caller to time out.
 
 `Delivery<T>` owns its data. `Foreign`, `Down`, and `Exit` keep detached term
 storage, so a delivery may be held while a fiber suspends. It can also move to
-another task when `T` is `Send`. `Delivery::borrow()` returns a `TermRef` only
-for `Foreign`; reasons are available from their own owned fields.
+another task when `T` is `Send`. `Delivery::as_foreign_term()` returns a
+`TermRef` only for `Foreign`; reasons are available from their own owned
+fields.
 
 Kernel event variants are only classified after the corresponding source has
 been enabled. Fibers can enable pg membership events with `Fiber::pg_monitor`,
-and every process home can subscribe to node topology with `monitor_nodes`.
-OS-signal subscription is not yet exposed through the application-facing
-process homes.
+whose returned ref matches the `subscription` field on later `PgJoin` and
+`PgLeave` deliveries. Every process home can subscribe to node topology with
+`monitor_nodes`. OS-signal subscription is not yet exposed through the
+application-facing process homes.
 
 ## Reply now or later
 

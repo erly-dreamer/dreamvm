@@ -61,7 +61,7 @@ mod tests;
 pub use delivery::{Delivery, classify, classify_with_kernel, classify_with_kernel_scoped};
 pub use dest::{Dest, DestError, IntoDest};
 pub use env_import::EnvImportHost;
-pub use gen_call::{GenCallError, GenCallRefs, gen_call_send};
+pub use gen_call::{GenCallError, GenCallRef, gen_call_send};
 pub use kernel::{NodeDownReason, NodeInfo, NodeType};
 pub use lifecycle::{ProcessEffectError, ProcessMonitor};
 pub use reply::{ReplyError, ReplyScope, ReplyScopeError, ReplyTo};

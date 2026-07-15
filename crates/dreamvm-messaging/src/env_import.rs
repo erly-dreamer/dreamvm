@@ -21,12 +21,12 @@
 //! [`ImportError::InlineSuspended`], so the Rust caller gets a typed
 //! instruction to remove `inline` rather than an opaque crash. Likewise an
 //! `undef` (the target is not exported -- a stale reload dropped it) surfaces as
-//! [`ImportError::Undef`], matched on the reason's shape naming this
-//! import's own target, never on a rendered string.
+//! [`ImportError::Undef`], matched from the `undef` reason atom and the first
+//! captured stack frame naming this import's target, never from rendered text.
 
 use std::cell::RefCell;
 
-use dreamvm_error::Exception;
+use dreamvm_error::{Class, Exception};
 use dreamvm_nif::imports::{BeamImportRegistration, ImportError, InlineImportHost};
 use dreamvm_nif::{BeamException, OwnedTerm};
 use dreamvm_term::{AtomIndex, FunClosure, FunKind, ReprView, Term};
@@ -94,16 +94,17 @@ fn external_fun(reg: &BeamImportRegistration) -> Term {
 
 /// Map the raised exception onto the import boundary's typed error.
 ///
-/// Both special shapes are recognized from the reason term and only when it
-/// names this import's own target. A callee that itself hit an
-/// `undef` deeper in its call chain is the callee's raised exception, not a
-/// stale import target, which is the same discipline `Node`'s import host
-/// applies.
+/// Inline suspension is recognized from its reason term. An `undef` is typed
+/// only when its first captured stack frame names this import's exact MFA. A
+/// failure deeper in the callee remains the callee's raised exception, matching
+/// the isolated import hosts.
 fn classify(exc: &Exception, reg: &BeamImportRegistration) -> ImportError {
-    if let Some(err) = inline_suspended(&exc.value, reg) {
+    if exc.class == Class::Error
+        && let Some(err) = inline_suspended(&exc.value, reg)
+    {
         return err;
     }
-    if undef_names_target(&exc.value, reg) {
+    if undef_names_target(exc, reg) {
         return ImportError::Undef {
             module: reg.module.to_string(),
             function: reg.function.to_string(),
@@ -137,7 +138,11 @@ fn inline_suspended(reason: &Term, reg: &BeamImportRegistration) -> Option<Impor
     let ReprView::Tuple(mfa) = elems[1].view() else {
         return None;
     };
-    if mfa.len() != 3 || !is_atom(&mfa[0], reg.module) || !is_atom(&mfa[1], reg.function) {
+    if mfa.len() != 3
+        || !is_atom(&mfa[0], reg.module)
+        || !is_atom(&mfa[1], reg.function)
+        || mfa[2].as_int() != Some(i64::from(reg.arity))
+    {
         return None;
     }
     Some(ImportError::InlineSuspended {
@@ -147,22 +152,49 @@ fn inline_suspended(reason: &Term, reg: &BeamImportRegistration) -> Option<Impor
     })
 }
 
-/// `{undef, [{M, F, _, _} | _]}` whose first stacktrace frame names this import's
-/// own target -- i.e. the callee is missing, not something the callee called.
-fn undef_names_target(reason: &Term, reg: &BeamImportRegistration) -> bool {
-    let ReprView::Tuple(elems) = reason.view() else {
-        return false;
-    };
-    if elems.len() != 2 || !is_atom(&elems[0], "undef") {
+/// `error:undef` whose first captured stack frame names this import's own
+/// target, rather than a missing function called deeper in the callee.
+fn undef_names_target(exc: &Exception, reg: &BeamImportRegistration) -> bool {
+    if exc.class != Class::Error || !is_atom(&exc.value, "undef") {
         return false;
     }
-    let ReprView::Cons(head, _tail) = elems[1].view() else {
+    let Some(stacktrace) = exc.captured_stack.as_deref() else {
+        return false;
+    };
+    let ReprView::Cons(head, _) = stacktrace.view() else {
         return false;
     };
     let ReprView::Tuple(frame) = head.view() else {
         return false;
     };
-    frame.len() >= 2 && is_atom(&frame[0], reg.module) && is_atom(&frame[1], reg.function)
+    frame.len() >= 3
+        && is_atom(&frame[0], reg.module)
+        && is_atom(&frame[1], reg.function)
+        && frame_arity_matches(&frame[2], reg.arity)
+}
+
+/// Stacktrace frames carry either the arity or the argument list in position
+/// three. Both forms identify the missing MFA exactly.
+fn frame_arity_matches(term: &Term, expected: u32) -> bool {
+    if term.as_int() == Some(i64::from(expected)) {
+        return true;
+    }
+
+    let mut len = 0_u32;
+    let mut cur = term;
+    loop {
+        match cur.view() {
+            ReprView::Nil => return len == expected,
+            ReprView::Cons(_, tail) => {
+                let Some(next) = len.checked_add(1) else {
+                    return false;
+                };
+                len = next;
+                cur = tail;
+            }
+            _ => return false,
+        }
+    }
 }
 
 fn is_atom(term: &Term, name: &str) -> bool {
@@ -187,6 +219,18 @@ mod tests {
 
     fn atom_term(s: &str) -> Term {
         Term::atom(atom(s))
+    }
+
+    fn undef_with_top_frame(module: &str, function: &str, args_or_arity: Term) -> Exception {
+        let frame = Term::tuple(vec![
+            atom_term(module),
+            atom_term(function),
+            args_or_arity,
+            Term::nil(),
+        ]);
+        let mut exception = Exception::undef_no_interner();
+        exception.captured_stack = Some(Box::new(Term::cons(frame, Term::nil())));
+        exception
     }
 
     /// The applied term is an external `fun M:F/A`, the shape `Env::apply`
@@ -222,21 +266,65 @@ mod tests {
         }
     }
 
-    /// An `undef` naming the target is a stale import, matched on the reason's
-    /// shape.
     #[test]
-    fn an_undef_naming_the_target_becomes_undef() {
-        let frame = Term::tuple(vec![
+    fn inline_suspension_for_another_arity_remains_a_raise() {
+        let mfa = Term::tuple(vec![
+            atom_term("Elixir.Tokenboard.Rules"),
+            atom_term("weight"),
+            Term::int(2),
+        ]);
+        let reason = Term::tuple(vec![atom_term("inline_apply_suspended"), mfa]);
+
+        assert!(matches!(
+            classify(&Exception::error(reason), &WEIGHT),
+            ImportError::Raised(_)
+        ));
+    }
+
+    #[test]
+    fn a_thrown_inline_suspension_tuple_remains_a_raise() {
+        let mfa = Term::tuple(vec![
             atom_term("Elixir.Tokenboard.Rules"),
             atom_term("weight"),
             Term::int(1),
-            Term::nil(),
         ]);
-        let reason = Term::tuple(vec![atom_term("undef"), Term::cons(frame, Term::nil())]);
-        match classify(&Exception::error(reason), &WEIGHT) {
+        let reason = Term::tuple(vec![atom_term("inline_apply_suspended"), mfa]);
+
+        assert!(matches!(
+            classify(&Exception::throw(reason), &WEIGHT),
+            ImportError::Raised(_)
+        ));
+    }
+
+    /// An `undef` whose captured top frame names the target is a stale import.
+    #[test]
+    fn an_undef_naming_the_target_becomes_undef() {
+        let exception = undef_with_top_frame("Elixir.Tokenboard.Rules", "weight", Term::int(1));
+        match classify(&exception, &WEIGHT) {
             ImportError::Undef { function, .. } => assert_eq!(function, "weight"),
             other => panic!("a missing target must be Undef, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_undef_frame_with_arguments_names_the_target_arity() {
+        let args = Term::cons(atom_term("token"), Term::nil());
+        let exception = undef_with_top_frame("Elixir.Tokenboard.Rules", "weight", args);
+
+        assert!(matches!(
+            classify(&exception, &WEIGHT),
+            ImportError::Undef { .. }
+        ));
+    }
+
+    #[test]
+    fn an_undef_for_another_arity_remains_a_raise() {
+        let exception = undef_with_top_frame("Elixir.Tokenboard.Rules", "weight", Term::int(2));
+
+        assert!(matches!(
+            classify(&exception, &WEIGHT),
+            ImportError::Raised(_)
+        ));
     }
 
     /// An `undef` raised by something the callee called is
@@ -244,14 +332,8 @@ mod tests {
     /// would tell an author to fix an import that is perfectly fine.
     #[test]
     fn an_undef_from_deeper_in_the_callee_is_a_crash_not_a_stale_target() {
-        let frame = Term::tuple(vec![
-            atom_term("some_other_module"),
-            atom_term("helper"),
-            Term::int(0),
-            Term::nil(),
-        ]);
-        let reason = Term::tuple(vec![atom_term("undef"), Term::cons(frame, Term::nil())]);
-        match classify(&Exception::error(reason), &WEIGHT) {
+        let exception = undef_with_top_frame("some_other_module", "helper", Term::int(0));
+        match classify(&exception, &WEIGHT) {
             ImportError::Raised(_) => {}
             other => panic!("a deeper undef is the callee's crash, got {other:?}"),
         }

@@ -13,7 +13,7 @@ use erly_symbols::{Atom, Pid};
 ///
 /// The type is cloneable so a multi-call can retain each destination alongside
 /// its result.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dest {
     /// A process id -- resolves to itself.
     Pid(Pid),
@@ -30,9 +30,10 @@ pub enum Dest {
 }
 
 /// Convert a value into a [`Dest`]. Implemented for the unambiguous shapes
-/// (`Pid`, `&Pid`, a registered name `Atom`, `{name, node}` as `(Atom, Atom)`,
-/// and `Dest` itself); `{global, _}` and `{via, _, _}` are constructed
-/// explicitly ([`Dest::Global`] / [`Dest::Via`]) -- there is no tuple-guessing.
+/// (`Pid`, `Atom`, `(Atom, Atom)`, and borrowed versions of those values or a
+/// `Dest`). Construct `{global, _}` and `{via, _, _}` explicitly with
+/// [`Dest::Global`] and [`Dest::Via`]; the conversion does not guess from tuple
+/// contents.
 pub trait IntoDest {
     /// Produce the destination.
     fn into_dest(self) -> Dest;
@@ -42,6 +43,13 @@ impl IntoDest for Dest {
     #[inline]
     fn into_dest(self) -> Dest {
         self
+    }
+}
+
+impl IntoDest for &Dest {
+    #[inline]
+    fn into_dest(self) -> Dest {
+        self.clone()
     }
 }
 
@@ -66,10 +74,24 @@ impl IntoDest for Atom {
     }
 }
 
+impl IntoDest for &Atom {
+    #[inline]
+    fn into_dest(self) -> Dest {
+        Dest::Name(self.clone())
+    }
+}
+
 impl IntoDest for (Atom, Atom) {
     #[inline]
     fn into_dest(self) -> Dest {
         Dest::NameOnNode(self.0, self.1)
+    }
+}
+
+impl IntoDest for (&Atom, &Atom) {
+    #[inline]
+    fn into_dest(self) -> Dest {
+        Dest::NameOnNode(self.0.clone(), self.1.clone())
     }
 }
 

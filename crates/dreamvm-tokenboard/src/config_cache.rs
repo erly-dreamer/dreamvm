@@ -80,16 +80,16 @@ fn config_fetch(
         .map_err(|_| noproc())?;
 
     // Monitor the server and send `{'$gen_call', {self, Mref}, Req}`.
-    let refs = match gen_call_send(env, &server, ConfigCall::Get(key)) {
-        Ok(refs) => refs,
+    let call_ref = match gen_call_send(env, &server, ConfigCall::Get(key)) {
+        Ok(call_ref) => call_ref,
         // The server died between `whereis` and the monitor: nothing to call and
         // no ref to await on -- the same `noproc` OTP raises for the same race.
         Err(GenCallError::NoProc) => return Err(noproc()),
         Err(GenCallError::SendFailed) => return Err(Exception::badarg_no_interner()),
     };
 
-    let monitor = refs.monitor.inner().clone();
-    let await_reply = MailboxAwait::resume(refs.watch(), deadline_ms, resume_config_reply)
+    let monitor = call_ref.reference().inner().clone();
+    let await_reply = MailboxAwait::resume(call_ref.watch(), deadline_ms, resume_config_reply)
         .with_monitor_cleanup(monitor, server, None);
     Ok(NativeOutcome::AwaitMailbox(await_reply))
 }

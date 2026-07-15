@@ -22,7 +22,7 @@ For application examples, see
 - `Dest` and `IntoDest` describe the destination forms available inside a
   native process: pids, registered names, `{name, node}`, `global`, and `via`.
 - `gen_call_send` constructs the in-scheduler client request and returns the
-  references needed to await its reply.
+  monitor ref used to match either its reply or its `DOWN`.
 - `ProcessMonitor` and `ProcessEffectError` provide the common vocabulary for
   links and monitors across fiber, async, and thread process homes.
 
@@ -32,10 +32,11 @@ in higher layers.
 
 ## Wire compatibility
 
-`classify` accepts both `gen_call` sender forms used by OTP:
+`classify` accepts all three `gen:reply_tag()` forms used by OTP:
 
 - `{FromPid, Ref}`, used by the local call path without a timeout; and
-- `{FromPid, [alias | Ref]}`, used by timeout-aware and remote call paths.
+- `{FromPid, [alias | Ref]}`, used by timeout-aware and remote call paths;
+- `{FromPid, [[alias | Ref] | Extra]}`, used by `gen_server:multi_call/4`.
 
 A call whose payload does not decode as `T` becomes
 `Delivery::Foreign(original_term)`. DREAM does not expose a `ReplyTo` for a
@@ -55,9 +56,9 @@ detached `OffHeapTerm` values rather than borrows into a movable process heap.
 A native process can therefore keep a delivery across a cooperative suspension
 or move it to another task when `T` is `Send`.
 
-`Delivery::borrow()` returns a `TermRef` only for `Delivery::Foreign`. Down and
-exit reasons are already exposed as owned fields; decoded variants contain
-`T`.
+`Delivery::as_foreign_term()` returns a `TermRef` only for
+`Delivery::Foreign`. Down and exit reasons are already exposed as owned
+fields; decoded variants contain `T`.
 
 Do not change `Delivery` to borrow from an `Env` or process heap. Doing so
 would make the ordinary receive, match, suspend, and resume flow unsound or
@@ -82,9 +83,11 @@ capability from another VM before routing its canonical pid or alias values.
 ## Kernel events
 
 `classify_with_kernel` recognizes signals, node topology changes, and `pg`
-membership events only when their `KernelMask` bit is enabled. A protocol may
-therefore use a tuple that resembles a kernel event without having it captured
-unless the process subscribed to that event source.
+membership events only when their `KernelMask` bit is enabled. `PgJoin` and
+`PgLeave` retain the subscription ref from the wire, so a process with several
+monitors can route each delta to the right subscription. A protocol may use a
+tuple that resembles a kernel event without having it captured unless the
+process subscribed to that event source.
 
 ## Dependencies
 

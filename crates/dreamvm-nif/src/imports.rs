@@ -303,6 +303,31 @@ fn undef_names_target(exception: &BeamException, reg: &BeamImportRegistration) -
     entry.len() >= 3
         && matches!(entry[0].view(), ReprView::Atom(m) if m.atom().as_str() == reg.module)
         && matches!(entry[1].view(), ReprView::Atom(f) if f.atom().as_str() == reg.function)
+        && frame_arity_matches(&entry[2], reg.arity)
+}
+
+fn frame_arity_matches(term: &Term, expected: u32) -> bool {
+    use dreamvm_term::ReprView;
+
+    if term.as_int() == Some(i64::from(expected)) {
+        return true;
+    }
+
+    let mut len = 0_u32;
+    let mut cur = term;
+    loop {
+        match cur.view() {
+            ReprView::Nil => return len == expected,
+            ReprView::Cons(_, tail) => {
+                let Some(next) = len.checked_add(1) else {
+                    return false;
+                };
+                len = next;
+                cur = tail;
+            }
+            _ => return false,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -571,6 +596,24 @@ mod tests {
         vec![&RULES_POLICY, &RULES_SPEED, &ARITH_ADD]
     }
 
+    fn atom(name: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid test atom"))
+    }
+
+    fn undef_exception(module: &str, function: &str, args_or_arity: Term) -> BeamException {
+        let frame = Term::tuple(vec![
+            atom(module),
+            atom(function),
+            args_or_arity,
+            Term::nil(),
+        ]);
+        BeamException {
+            class: ExceptionClass::Error,
+            reason: OwnedTerm::from_raw(&atom("undef")),
+            stacktrace: OwnedTerm::from_raw(&Term::cons(frame, Term::nil())),
+        }
+    }
+
     // Re-implement the validator loop over an explicit set (the real one walks
     // `inventory`, which cannot be populated deterministically in a unit test).
     fn validate(
@@ -594,6 +637,27 @@ mod tests {
         assert!(!report.should_fail_boot());
         assert!(report.missing.is_empty());
         assert!(report.deferred.is_empty());
+    }
+
+    #[test]
+    fn raised_undef_must_name_the_registered_arity() {
+        assert!(matches!(
+            raised_import_error(undef_exception("arith", "add", Term::int(2)), &ARITH_ADD),
+            ImportError::Undef { .. }
+        ));
+        assert!(matches!(
+            raised_import_error(undef_exception("arith", "add", Term::int(1)), &ARITH_ADD),
+            ImportError::Raised(_)
+        ));
+    }
+
+    #[test]
+    fn raised_undef_accepts_an_argument_list_of_the_registered_arity() {
+        let args = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));
+        assert!(matches!(
+            raised_import_error(undef_exception("arith", "add", args), &ARITH_ADD),
+            ImportError::Undef { .. }
+        ));
     }
 
     #[test]

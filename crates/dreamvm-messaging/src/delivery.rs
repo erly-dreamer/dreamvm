@@ -18,6 +18,7 @@ use crate::reply::{ReplyScope, ReplyTo};
 /// [`classify`] produces the call, cast, info, down, exit, and foreign variants.
 /// [`classify_with_kernel`] can also produce signal, node, and pg variants when
 /// their source is enabled in [`KernelMask`].
+#[derive(Debug)]
 pub enum Delivery<T> {
     /// A `{'$gen_call', {FromPid, Tag}, Msg}` -- a synchronous request. `msg`
     /// is the decoded protocol value; `from` is the typed reply capability.
@@ -70,6 +71,8 @@ pub enum Delivery<T> {
     /// Members joined a monitored pg group (`{Ref, join, Group, Pids}`). Only
     /// produced under [`KernelMask::PG`].
     PgJoin {
+        /// The subscription ref returned by `pg:monitor/2`.
+        subscription: Ref,
         /// The group (any term; owned off-heap).
         group: OffHeapTerm,
         /// The pids that joined.
@@ -78,13 +81,15 @@ pub enum Delivery<T> {
     /// Members left a monitored pg group (`{Ref, leave, Group, Pids}`). Only
     /// produced under [`KernelMask::PG`].
     PgLeave {
+        /// The subscription ref returned by `pg:monitor/2`.
+        subscription: Ref,
         /// The group (any term; owned off-heap).
         group: OffHeapTerm,
         /// The pids that left.
         pids: Vec<Pid>,
     },
-    /// The open world: a term that decoded as none of your protocol, its
-    /// ORIGINAL bytes intact (never partially consumed).
+    /// A term that matched neither an OTP envelope nor your protocol. The
+    /// complete original term is retained.
     Foreign(OffHeapTerm),
 }
 
@@ -94,7 +99,7 @@ impl<T> Delivery<T> {
     /// Other variants return `None`: decoded messages contain `T`, while down
     /// and exit reasons are exposed through their own fields.
     #[inline]
-    pub fn borrow(&self) -> Option<TermRef<'_>> {
+    pub fn as_foreign_term(&self) -> Option<TermRef<'_>> {
         match self {
             Delivery::Foreign(t) => Some(TermRef::new(t.as_term())),
             _ => None,
@@ -107,20 +112,18 @@ impl<T> Delivery<T> {
 /// Recognised envelopes:
 ///
 /// - `{'$gen_call', {FromPid, Tag}, Msg}` becomes
-///   [`Call`](Delivery::Call). `Tag` may be a plain reference or the OTP 24+
-///   `[alias | Ref]` form. If `Msg` does not decode as `T`, the complete
-///   envelope becomes [`Foreign`](Delivery::Foreign) and no reply capability
-///   is extracted.
+///   [`Call`](Delivery::Call). `Tag` may be a plain reference, `[alias | Ref]`,
+///   or the nested alias tag used by `gen_server:multi_call/4`. If `Msg` does
+///   not decode as `T`, the complete envelope becomes
+///   [`Foreign`](Delivery::Foreign) and no reply capability is extracted.
 /// - `{'$gen_cast', Msg}` -> [`Cast`](Delivery::Cast).
 /// - `{'DOWN', Ref, process, Pid, Reason}` -> [`Down`](Delivery::Down).
 /// - `{'EXIT', Pid, Reason}` -> [`Exit`](Delivery::Exit).
 /// - anything else: `Msg` decodes as `T` -> [`Info`](Delivery::Info); a decode
-///   miss -> [`Foreign`](Delivery::Foreign) with the original bytes intact.
+///   miss -> [`Foreign`](Delivery::Foreign) with the complete original term.
 pub fn classify<T: Decode>(msg: OffHeapTerm) -> Delivery<T> {
-    // Decide from a borrow of the term, producing only OWNED values (T, the
-    // ref/pid/reason detaches, the ReplyTo) so the decision holds no borrow of
-    // `msg` -- which lets the `Foreign` arm MOVE `msg` in without a borrow
-    // conflict (the reason `classify` is split this way).
+    // Decide from a borrow, but produce only owned values. That lets the
+    // `Foreign` arm retain `msg` without a borrow conflict.
     match decide::<T>(msg.as_term()) {
         Decision::Call { msg: m, from } => Delivery::Call { msg: m, from },
         Decision::Cast(m) => Delivery::Cast(m),
@@ -150,9 +153,8 @@ pub fn classify<T: Decode>(msg: OffHeapTerm) -> Delivery<T> {
 /// kernel event unless the process subscribed to that source. Calling
 /// `classify(msg)` is equivalent to using an empty mask.
 pub fn classify_with_kernel<T: Decode>(msg: OffHeapTerm, mask: KernelMask) -> Delivery<T> {
-    // Kernel arms are decided from a borrow and carry only OWNED values (Sig,
-    // detached refs/pids/terms), so a miss leaves `msg` untouched to hand to
-    // `classify`, which then MOVEs it into `Foreign` as usual.
+    // Kernel decisions carry only owned values. A miss leaves `msg` untouched
+    // for the ordinary classifier.
     if !mask.is_empty()
         && let Some(kernel) = decide_kernel::<T>(msg.as_term(), mask)
     {
@@ -207,7 +209,7 @@ fn decide_kernel<T>(term: &Term, mask: KernelMask) -> Option<Delivery<T>> {
         };
         let node = elems[1].as_atom()?.atom().clone();
         let info = if elems.len() == 3 {
-            NodeInfo::decode(&elems[2])
+            NodeInfo::decode(&elems[2])?
         } else {
             NodeInfo::default()
         };
@@ -219,7 +221,8 @@ fn decide_kernel<T>(term: &Term, mask: KernelMask) -> Option<Delivery<T>> {
     }
 
     // pg membership: {Ref, join|leave, Group, Pids}.
-    if mask.contains(KernelMask::PG) && elems.len() == 4 && elems[0].as_reference().is_some() {
+    if mask.contains(KernelMask::PG) && elems.len() == 4 {
+        let subscription = elems[0].as_reference()?.inner().clone();
         let join = match tag_name(&elems[1]) {
             Some("join") => true,
             Some("leave") => false,
@@ -228,9 +231,17 @@ fn decide_kernel<T>(term: &Term, mask: KernelMask) -> Option<Delivery<T>> {
         let group = OffHeapTerm::detach(&elems[2]);
         let pids = decode_pid_list(&elems[3])?;
         return Some(if join {
-            Delivery::PgJoin { group, pids }
+            Delivery::PgJoin {
+                subscription,
+                group,
+                pids,
+            }
         } else {
-            Delivery::PgLeave { group, pids }
+            Delivery::PgLeave {
+                subscription,
+                group,
+                pids,
+            }
         });
     }
 
@@ -284,8 +295,8 @@ fn decide<T: Decode>(term: &Term) -> Decision<T> {
             // A well-formed `{FromPid, Tag}` From: decode the inner Msg.
             Some(from) => match T::decode(TermRef::new(&elems[2])) {
                 Ok(m) => Decision::Call { msg: m, from },
-                // Inner decode miss: the WHOLE term is foreign and the ReplyTo
-                // is NOT extracted (BEAM-faithful un-replied call).
+                // Preserve the whole envelope and do not expose a reply
+                // capability when the request protocol does not match.
                 Err(_) => Decision::Foreign,
             },
             // Malformed From tuple: not a call we can answer.

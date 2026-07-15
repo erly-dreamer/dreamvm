@@ -2,7 +2,7 @@
 
 use dreamvm_bif_traits::EnvOps;
 use dreamvm_nif::Encode;
-use dreamvm_term::{Pid, Ref, ReprView, Term};
+use dreamvm_term::{OffHeapTerm, Pid, Ref, ReprView, Term};
 use std::sync::Arc;
 
 /// Opaque identity for the VM that produced a process-home reply capability.
@@ -50,16 +50,20 @@ impl std::fmt::Debug for ReplyScope {
 /// The capability contains an alias-or-pid reply target and its correlation
 /// ref. [`classify`](crate::classify) constructs it from a valid gen_call
 /// envelope.
+#[derive(Debug)]
 pub struct ReplyTo {
     /// The caller pid (element 0 of the `{FromPid, Tag}` From tuple). The reply
-    /// TARGET for the plain-ref form.
+    /// target for the plain-reference form.
     from_pid: Pid,
-    /// The correlation ref: the reply tag (plain form) or the ref inside
-    /// `[alias | Ref]` (alias form), and the reply TARGET for the alias form.
+    /// The correlation ref: the reply tag (plain form) or the alias ref inside
+    /// either alias-tag form, and the reply target for the alias forms.
     reply_ref: Ref,
-    /// Whether the From `Tag` was the OTP-24+ `[alias | Ref]` improper list. It
-    /// selects the reply target (alias ref vs caller pid) and the tag shape
-    /// sent back at element 0 of `{Tag, Reply}`.
+    /// The complete reply tag. Keeping the detached term matters for
+    /// `gen_server:multi_call/4`, whose tag also carries its monitor ref.
+    reply_tag: OffHeapTerm,
+    /// Whether the From `Tag` routes through a process alias. It selects the
+    /// reply target (alias ref vs caller pid); `reply_tag` preserves the exact
+    /// tag sent back at element 0 of `{Tag, Reply}`.
     alias: bool,
     /// The VM whose process-home receive path classified this capability.
     /// `None` is reserved for the immediate in-scheduler [`Self::reply`] path,
@@ -114,8 +118,9 @@ impl std::error::Error for ReplyError {}
 
 impl ReplyTo {
     /// Parse a `{FromPid, Tag}` From tuple into a [`ReplyTo`], or `None` if it
-    /// is not a well-formed From (`gen.erl` `From()` shape). `Tag` is EITHER a
-    /// plain `reference()` OR the OTP-24+ `[alias | Ref]` improper list.
+    /// is not a well-formed From (`gen.erl` `From()` shape). This accepts every
+    /// `gen:reply_tag()` form: a plain reference, `[alias | Ref]`, or an
+    /// improper list whose head is `[alias | Ref]`.
     pub(crate) fn from_wire(from: &Term) -> Option<ReplyTo> {
         let ReprView::Tuple(from_elems) = from.view() else {
             return None;
@@ -128,22 +133,21 @@ impl ReplyTo {
         Some(ReplyTo {
             from_pid,
             reply_ref,
+            reply_tag: OffHeapTerm::detach(&from_elems[1]),
             alias,
             scope: None,
         })
     }
 
     /// Bind a parsed capability to the VM whose process context received it.
-    #[doc(hidden)]
     #[must_use]
-    pub fn bind_scope(mut self, scope: &ReplyScope) -> Self {
+    pub(crate) fn bind_scope(mut self, scope: &ReplyScope) -> Self {
         self.scope = Some(scope.clone());
         self
     }
 
     /// Check that this capability belongs to `scope`.
-    #[doc(hidden)]
-    pub fn check_scope(&self, scope: &ReplyScope) -> Result<(), ReplyScopeError> {
+    pub(crate) fn check_scope(&self, scope: &ReplyScope) -> Result<(), ReplyScopeError> {
         match &self.scope {
             None => Err(ReplyScopeError::Unbound),
             Some(own) if own.same_vm(scope) => Ok(()),
@@ -173,10 +177,7 @@ impl ReplyTo {
         env: &mut E,
         value: impl Encode,
     ) -> Result<(), ReplyError> {
-        if self.scope.is_some() {
-            return Err(ReplyError::ProcessHomeCapability);
-        }
-        let (target, msg) = self.into_reply_message(value);
+        let (target, msg) = self.into_unscoped_reply_message(value)?;
         env.send(&target, msg).map_err(|_| ReplyError::BadTarget)
     }
 
@@ -188,36 +189,39 @@ impl ReplyTo {
         value: impl Encode,
     ) -> Result<(Term, Term), ReplyScopeError> {
         self.check_scope(scope)?;
-        Ok(self.into_reply_message(value))
+        Ok(self.build_reply_message(value))
     }
 
-    /// Build the encoded `(target, {Tag, Reply})` pair used by reply hosts.
+    /// Build a reply from a capability parsed directly from a raw envelope.
     ///
-    /// This is runtime plumbing. Application code should use its process
-    /// context's `reply` method, [`reply`](Self::reply), or `Node::reply` for
-    /// detached work.
+    /// Runtime test plumbing and the in-scheduler fiber fallback use this path
+    /// when no VM scope exists. A capability received through a process home
+    /// must instead go through [`Self::into_reply_message_for`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReplyError::ProcessHomeCapability`] rather than bypassing the
+    /// VM ownership check on a scoped capability.
     #[doc(hidden)]
-    pub fn into_reply_message(self, value: impl Encode) -> (Term, Term) {
-        let reply_term = dreamvm_nif::encode_owned_to_term(value);
-        (
-            self.target_term(),
-            Term::tuple2(self.tag_term(), reply_term),
-        )
-    }
-
-    /// The reply TAG term placed at element 0 of `{Tag, Reply}`: a bare ref
-    /// (plain form) or the `[alias | Ref]` improper list (alias form).
-    fn tag_term(&self) -> Term {
-        let r = Term::reference(self.reply_ref.clone());
-        if self.alias {
-            Term::cons(alias_atom(), r)
-        } else {
-            r
+    pub fn into_unscoped_reply_message(
+        self,
+        value: impl Encode,
+    ) -> Result<(Term, Term), ReplyError> {
+        if self.scope.is_some() {
+            return Err(ReplyError::ProcessHomeCapability);
         }
+        Ok(self.build_reply_message(value))
     }
 
-    /// The reply SEND target: the alias ref (alias form -- routes to the owner
-    /// via the alias registry) or the caller pid (plain form).
+    fn build_reply_message(self, value: impl Encode) -> (Term, Term) {
+        let reply_term = dreamvm_nif::encode_owned_to_term(value);
+        let target = self.target_term();
+        let tag = self.reply_tag.into_term();
+        (target, Term::tuple2(tag, reply_term))
+    }
+
+    /// The send target: the alias ref (routed through the alias registry) or
+    /// the caller pid for the plain form.
     fn target_term(&self) -> Term {
         if self.alias {
             Term::reference(self.reply_ref.clone())
@@ -227,26 +231,28 @@ impl ReplyTo {
     }
 }
 
-/// Parse a gen_call reply `Tag`: a bare `reference()` (plain form -> `false`)
-/// or the `[alias | Ref]` improper list (alias form -> `true`). Returns the
-/// correlation ref and whether it was the alias form.
+/// Parse the three `gen:reply_tag()` forms documented by OTP. Returns the
+/// correlation/alias ref and whether replies route through the alias.
 fn parse_reply_tag(tag: &Term) -> Option<(Ref, bool)> {
     match tag.view() {
         // Plain-ref From (`gen.erl` local-infinity `do_call/4`): `Tag = Mref`.
         ReprView::Ref(r) => Some((r.clone(), false)),
-        // Alias From (`gen.erl` general/timeout `do_call/4`): `Tag = [alias | Mref]`
-        // -- an improper list, atom `alias` at head, the ref at the tail.
-        ReprView::Cons(head, tail) => {
-            let is_alias = head.as_atom().map(|a| a.atom().as_str()) == Some("alias");
-            let r = tail.as_reference()?;
-            is_alias.then(|| (r.clone(), true))
-        }
+        // Alias From (`gen.erl` general/timeout `do_call/4`):
+        // `Tag = [alias | Mref]`.
+        _ if alias_ref(tag).is_some() => Some((alias_ref(tag)?, true)),
+        // `gen_server:multi_call/4`: `Tag = [[alias | Alias] | MonitorRef]`.
+        ReprView::Cons(head, _) => Some((alias_ref(head)?, true)),
         _ => None,
     }
 }
 
-/// The atom `alias` (first-party name -> untabled; bounded by the type).
-#[inline]
-fn alias_atom() -> Term {
-    Term::atom(erly_symbols::Atom::known("alias"))
+fn alias_ref(tag: &Term) -> Option<Ref> {
+    let ReprView::Cons(head, tail) = tag.view() else {
+        return None;
+    };
+    if head.as_atom().map(|a| a.atom().as_str()) == Some("alias") {
+        tail.as_reference().cloned()
+    } else {
+        None
+    }
 }

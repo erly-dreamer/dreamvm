@@ -27,7 +27,7 @@ pub enum NodeType {
 /// (`dreamvm-resources`'s `DistInboxNodeDownCause`); [`Foreign`](Self::Foreign)
 /// keeps an unrecognised reason atom (or a non-atom reason) intact rather than
 /// modelling the whole open world.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeDownReason {
     /// `disconnect` -- an explicit `net_kernel:disconnect/1`.
     Disconnect,
@@ -63,7 +63,7 @@ impl NodeDownReason {
 /// the full-info form so [`connection_id`](Self::connection_id) /
 /// [`node_type`](Self::node_type) are present on nodeup and
 /// [`reason`](Self::reason) additionally on nodedown.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NodeInfo {
     /// The distribution connection id, if reported (`undefined` -> `None`).
     pub connection_id: Option<u64>,
@@ -76,38 +76,46 @@ pub struct NodeInfo {
 impl NodeInfo {
     /// Decode a topology `Info` term -- either the proplist form
     /// (`[{connection_id, Id}, {node_type, Type}, {nodedown_reason, Reason}]`)
-    /// or the OTP-26+ flat-map form. An unknown key is ignored.
-    pub(crate) fn decode(info: &Term) -> NodeInfo {
+    /// or the OTP-26+ flat-map form. An unknown key is ignored. A term that is
+    /// not a map or a proper list of two-tuples is not a topology-info value.
+    pub(crate) fn decode(info: &Term) -> Option<NodeInfo> {
         let mut out = NodeInfo::default();
         match info.view() {
             ReprView::Map(_) | ReprView::HamtMap(_) => {
                 // Flat-map form: walk the key/value pairs.
-                if let Some(pairs) = map_pairs(info) {
-                    for (k, v) in pairs {
-                        out.apply(k, v);
-                    }
+                for (k, v) in map_pairs(info)? {
+                    out.apply(k, v);
                 }
             }
-            _ => {
+            ReprView::Nil | ReprView::Cons(..) => {
                 // Proplist form: walk `[{Key, Value} | Rest]`.
                 let mut cur = info;
-                while let ReprView::Cons(head, tail) = cur.view() {
-                    if let ReprView::Tuple(kv) = head.view()
-                        && kv.len() == 2
-                    {
+                loop {
+                    let ReprView::Cons(head, tail) = cur.view() else {
+                        return matches!(cur.view(), ReprView::Nil).then_some(out);
+                    };
+                    let ReprView::Tuple(kv) = head.view() else {
+                        return None;
+                    };
+                    if kv.len() == 2 {
                         out.apply(&kv[0], &kv[1]);
+                    } else {
+                        return None;
                     }
                     cur = tail;
                 }
             }
+            _ => return None,
         }
-        out
+        Some(out)
     }
 
     /// Fold one `{Key, Value}` info pair into the accumulator.
     fn apply(&mut self, key: &Term, value: &Term) {
         match key.as_atom().map(|a| a.atom().as_str()) {
-            Some("connection_id") => self.connection_id = value.as_int().map(|i| i as u64),
+            Some("connection_id") => {
+                self.connection_id = value.as_int().and_then(|i| u64::try_from(i).ok())
+            }
             Some("node_type") => {
                 self.node_type = match value.as_atom().map(|a| a.atom().as_str()) {
                     Some("visible") => Some(NodeType::Visible),

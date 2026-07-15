@@ -211,14 +211,14 @@ protocol values use the owned `Decode` trait. `Down` and `Exit` reasons carry
 owned `OffHeapTerm` values, and `Delivery::Foreign` retains the original owned
 term.
 
-`Delivery::borrow()` returns `Some(TermRef<'_>)` only for the `Foreign` arm.
+`Delivery::as_foreign_term()` returns `Some(TermRef<'_>)` only for the `Foreign` arm.
 That view borrows the `Delivery`, not the fiber or a process heap, so it remains
 valid while the delivery remains alive, including across another fiber wait:
 
 ```rust
 let delivery = fiber.recv::<Command>();
 
-if let Some(term) = delivery.borrow() {
+if let Some(term) = delivery.as_foreign_term() {
     fiber.sleep(10);
     inspect(term);
 }

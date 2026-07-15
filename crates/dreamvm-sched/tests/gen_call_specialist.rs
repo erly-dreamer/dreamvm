@@ -254,7 +254,9 @@ fn gen_call_over_await_delivers_a_typed_reply_end_to_end() {
 
     // 3) The server answers through the REAL ReplyTo wire: `{Mref, encode(Pong)}`
     //    to the caller (plain form -> the client pid).
-    let (target, reply_msg) = from.into_reply_message(&Pong { seq: 7 });
+    let (target, reply_msg) = from
+        .into_unscoped_reply_message(&Pong { seq: 7 })
+        .expect("the raw test envelope produces an unbound reply");
     assert_eq!(
         target.as_pid().map(|p| p.inner()),
         Some(&client),

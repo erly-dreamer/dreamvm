@@ -448,7 +448,9 @@ impl<'y> Fiber<'y> {
             Some(scope) => to
                 .into_reply_message_for(&scope, value)
                 .map_err(ProcessEffectError::ReplyScope)?,
-            None => to.into_reply_message(value),
+            None => to
+                .into_unscoped_reply_message(value)
+                .expect("a fiber without a VM scope must have an unbound reply capability"),
         };
         self.yield_send(Desire::Send { dest, msg })
     }

@@ -5,28 +5,23 @@ use dreamvm_term::{Pid as TermPid, Ref as TermRef, Term};
 
 use crate::request::Request;
 
-/// The correlation refs returned by [`gen_call_send`].
+/// The correlation ref returned by [`gen_call_send`].
 ///
-/// An in-scheduler caller watches these refs for either `{Ref, Reply}` or a
-/// matching process `DOWN`. Off-VM callers use the runtime's alias-backed call
-/// path instead.
-#[derive(Debug, Clone)]
-pub struct GenCallRefs {
-    /// The reply ref -- matched at element 0 of the `{Ref, Reply}` reply.
-    pub reply: TermRef,
-    /// The monitor ref -- matched at element 1 of `{'DOWN', Ref, ..}`. Equal to
-    /// [`reply`](Self::reply) in the local-infinity form (one ref serves both).
-    pub monitor: TermRef,
-}
+/// OTP's local-infinity call form uses one monitor ref for both `{Ref, Reply}`
+/// and the matching process `DOWN`. Off-VM callers use the runtime's
+/// alias-backed call path instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenCallRef(TermRef);
 
-impl GenCallRefs {
-    /// Return the distinct refs that an awaiting mailbox scan must watch.
+impl GenCallRef {
+    /// The ref carried by either the reply or the process `DOWN`.
+    pub fn reference(&self) -> &TermRef {
+        &self.0
+    }
+
+    /// Return the refs an awaiting mailbox scan must watch.
     pub fn watch(&self) -> Vec<TermRef> {
-        if self.reply == self.monitor {
-            vec![self.reply.clone()]
-        } else {
-            vec![self.reply.clone(), self.monitor.clone()]
-        }
+        vec![self.0.clone()]
     }
 }
 
@@ -40,7 +35,18 @@ pub enum GenCallError {
     SendFailed,
 }
 
-/// Monitor `server`, send an OTP `$gen_call` request, and return the refs the
+impl std::fmt::Display for GenCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoProc => f.write_str("call target is not a monitorable local process"),
+            Self::SendFailed => f.write_str("call request could not be sent"),
+        }
+    }
+}
+
+impl std::error::Error for GenCallError {}
+
+/// Monitor `server`, send an OTP `$gen_call` request, and return the ref the
 /// caller must await.
 ///
 /// This emits OTP's local-infinity plain-reference form
@@ -60,7 +66,7 @@ pub fn gen_call_send<E: EnvOps + ?Sized, R: Request>(
     env: &mut E,
     server: &erly_symbols::Pid,
     req: R,
-) -> Result<GenCallRefs, GenCallError> {
+) -> Result<GenCallRef, GenCallError> {
     // Monitoring the server both mints the correlation ref and gives the caller
     // the DOWN it needs if the server dies mid-call (the OTP local-infinity
     // do_call contract). `None` means the server is not a monitorable local
@@ -77,14 +83,10 @@ pub fn gen_call_send<E: EnvOps + ?Sized, R: Request>(
     env.send(&Term::pid(TermPid::new(server.clone())), envelope)
         .map_err(|_| GenCallError::SendFailed)?;
 
-    let mref = TermRef::new(mref);
-    Ok(GenCallRefs {
-        reply: mref.clone(),
-        monitor: mref,
-    })
+    Ok(GenCallRef(TermRef::new(mref)))
 }
 
-/// The atom `'$gen_call'` (first-party name -> untabled; bounded by the type).
+/// The `'$gen_call'` atom used by OTP's request envelope.
 #[inline]
 fn gen_call_atom() -> Term {
     Term::atom(erly_symbols::Atom::known("$gen_call"))

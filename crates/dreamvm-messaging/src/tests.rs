@@ -150,6 +150,23 @@ fn classify_alias_ref_gen_call_is_a_call() {
 }
 
 #[test]
+fn classify_multi_call_alias_tag_is_a_call() {
+    // `gen_server:multi_call/4` carries both the alias and its monitor ref in
+    // `[[alias | Alias] | MonitorRef]`.
+    let alias = Term::cons(atom_term("alias"), ref_term(7));
+    let tag = Term::cons(alias, ref_term(8));
+    let from = Term::tuple2(pid_term(5), tag);
+    let mut builder = dreamvm_nif::TermBuilder::new();
+    Ping { seq: 99 }.encode(&mut builder);
+    let term = Term::tuple3(atom_term("$gen_call"), from, builder.finish());
+
+    match classify::<Ping>(detach(&term)) {
+        Delivery::Call { msg, .. } => assert_eq!(msg, Ping { seq: 99 }),
+        _ => panic!("multi-call alias tag must classify as Call"),
+    }
+}
+
+#[test]
 fn classify_gen_cast_is_a_cast() {
     let mut b = dreamvm_nif::TermBuilder::new();
     Ping { seq: 1 }.encode(&mut b);
@@ -209,8 +226,8 @@ fn classify_plain_message_that_decodes_is_info() {
 }
 
 #[test]
-fn classify_undecodable_message_is_foreign_with_bytes_intact() {
-    // An atom cannot decode as Ping (a tuple): the open world, bytes intact.
+fn classify_undecodable_message_preserves_the_foreign_term() {
+    // An atom cannot decode as Ping (a tuple): preserve the open-world value.
     let term = atom_term("surprise");
     match classify::<Ping>(detach(&term)) {
         Delivery::Foreign(raw) => {
@@ -224,9 +241,8 @@ fn classify_undecodable_message_is_foreign_with_bytes_intact() {
 
 #[test]
 fn classify_gen_call_with_undecodable_inner_is_foreign_reply_not_extracted() {
-    // A $gen_call whose inner Msg is not a Ping: the WHOLE term is Foreign and
-    // the ReplyTo is NOT extracted (an un-replied foreign call times out
-    // caller-side, BEAM-faithfully).
+    // A $gen_call whose inner Msg is not a Ping stays whole and does not expose
+    // a ReplyTo. The caller follows its ordinary timeout path.
     let from = Term::tuple2(pid_term(5), ref_term(7));
     let term = Term::tuple3(atom_term("$gen_call"), from, atom_term("not_a_ping"));
     assert!(
@@ -236,17 +252,20 @@ fn classify_gen_call_with_undecodable_inner_is_foreign_reply_not_extracted() {
 }
 
 // ---------------------------------------------------------------------------
-// Delivery::borrow
+// Delivery::as_foreign_term
 // ---------------------------------------------------------------------------
 
 #[test]
-fn borrow_is_some_only_for_foreign() {
+fn as_foreign_term_is_some_only_for_foreign() {
     let foreign = classify::<Ping>(detach(&atom_term("x")));
-    assert!(foreign.borrow().is_some(), "Foreign carries a raw backing");
+    assert!(
+        foreign.as_foreign_term().is_some(),
+        "Foreign carries a raw backing"
+    );
 
     let call = classify::<Ping>(detach(&gen_call_term(5, 7, 1, false)));
     assert!(
-        call.borrow().is_none(),
+        call.as_foreign_term().is_none(),
         "a decoded Call carries no raw backing"
     );
 }
@@ -274,7 +293,7 @@ fn reply_plain_form_sends_ref_reply_tuple_to_the_caller_pid() {
     }
     assert_eq!(mock.sends.len(), 1, "exactly one reply send");
     let (to, msg) = &mock.sends[0];
-    // Plain form: send TARGET is the caller pid.
+    // Plain form: send to the caller pid.
     assert_eq!(to.as_pid().map(|p| p.inner()), Some(&erl_pid(5)));
     // Message is `{Ref, Reply}` -- ref at element 0.
     let ReprView::Tuple(elems) = msg.view() else {
@@ -297,7 +316,7 @@ fn reply_alias_form_sends_alias_tagged_tuple_to_the_alias_ref() {
         from.reply(&mut env, &Pong { seq: 2 }).expect("reply sends");
     }
     let (to, msg) = &mock.sends[0];
-    // Alias form: send TARGET is the alias ref itself (routes to the owner).
+    // Alias form: send to the alias ref, which routes to its owner.
     assert!(matches!(to.view(), ReprView::Ref(r) if r.inner() == &erl_ref(7)));
     // Message is `{[alias|Ref], Reply}`.
     let ReprView::Tuple(elems) = msg.view() else {
@@ -308,6 +327,32 @@ fn reply_alias_form_sends_alias_tagged_tuple_to_the_alias_ref() {
     };
     assert!(matches!(head.view(), ReprView::Atom(a) if a.atom().as_str() == "alias"));
     assert!(matches!(tail.view(), ReprView::Ref(r) if r.inner() == &erl_ref(7)));
+}
+
+#[test]
+fn reply_multi_call_form_preserves_the_complete_tag() {
+    let alias_tag = Term::cons(atom_term("alias"), ref_term(7));
+    let original_tag = Term::cons(alias_tag, ref_term(8));
+    let from_term = Term::tuple2(pid_term(5), original_tag.clone());
+    let mut builder = dreamvm_nif::TermBuilder::new();
+    Ping { seq: 1 }.encode(&mut builder);
+    let call = Term::tuple3(atom_term("$gen_call"), from_term, builder.finish());
+    let Delivery::Call { from, .. } = classify::<Ping>(detach(&call)) else {
+        panic!("multi-call alias tag must classify as Call");
+    };
+
+    let mut mock = MockProc::new();
+    let mut ctx = ();
+    {
+        let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
+        from.reply(&mut env, &Pong { seq: 2 }).expect("reply sends");
+    }
+    let (to, msg) = &mock.sends[0];
+    assert!(matches!(to.view(), ReprView::Ref(r) if r.inner() == &erl_ref(7)));
+    let ReprView::Tuple(elems) = msg.view() else {
+        panic!("reply msg is a 2-tuple");
+    };
+    assert_eq!(elems[0], original_tag, "gen:reply/2 returns the whole tag");
 }
 
 #[test]
@@ -330,6 +375,13 @@ fn process_home_reply_scope_rejects_unbound_and_foreign_capabilities() {
             .into_reply_message_for(&own, Pong { seq: 3 })
             .is_ok()
     );
+    assert_eq!(
+        reply_to(false)
+            .bind_scope(&own)
+            .into_unscoped_reply_message(Pong { seq: 3 }),
+        Err(crate::ReplyError::ProcessHomeCapability),
+        "the raw builder must not bypass VM ownership"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -341,14 +393,13 @@ fn gen_call_send_emits_the_plain_ref_envelope_and_returns_the_ref() {
     let mut mock = MockProc::new();
     let mut ctx = ();
     let server = erl_pid(20);
-    let refs = {
+    let call_ref = {
         let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
         gen_call_send(&mut env, &server, Ping { seq: 77 }).expect("call issued")
     };
-    // Local-infinity: reply ref == monitor ref == the minted monitor ref.
-    assert_eq!(refs.reply, refs.monitor);
-    assert_eq!(refs.reply.inner(), &erl_ref(999));
-    assert_eq!(refs.watch().len(), 1, "one deduped watch ref");
+    // Local-infinity: one minted ref identifies both reply and monitor DOWN.
+    assert_eq!(call_ref.reference().inner(), &erl_ref(999));
+    assert_eq!(call_ref.watch(), vec![TermRef::new(erl_ref(999))]);
 
     // The envelope: {'$gen_call', {self, Ref}, {ping, 77}} sent to the server.
     let (to, msg) = &mock.sends[0];
@@ -393,10 +444,16 @@ fn into_dest_covers_the_unambiguous_shapes() {
     assert!(matches!(erl_pid(1).into_dest(), Dest::Pid(_)));
     assert!(matches!((&erl_pid(1)).into_dest(), Dest::Pid(_)));
     assert!(matches!(Atom::known("srv").into_dest(), Dest::Name(_)));
+    let name = Atom::known("borrowed_srv");
+    assert!(matches!((&name).into_dest(), Dest::Name(_)));
+    let existing = Dest::Name(name.clone());
+    assert_eq!((&existing).into_dest(), existing);
     assert!(matches!(
         (Atom::known("srv"), Atom::known("n@h")).into_dest(),
         Dest::NameOnNode(..)
     ));
+    let node = Atom::known("n@h");
+    assert!(matches!((&name, &node).into_dest(), Dest::NameOnNode(..)));
 }
 
 #[test]
@@ -515,6 +572,34 @@ fn nodeup_with_info_decodes_connection_id_and_type() {
 }
 
 #[test]
+fn malformed_node_info_falls_through_to_the_open_world() {
+    for info in [
+        atom_term("not_info"),
+        Term::cons(
+            Term::tuple2(atom_term("node_type"), atom_term("visible")),
+            atom_term("tail"),
+        ),
+        Term::cons(atom_term("not_a_pair"), Term::nil()),
+    ] {
+        let term = Term::tuple(vec![atom_term("nodeup"), atom_term("worker@h"), info]);
+        assert!(matches!(
+            classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES),
+            Delivery::Foreign(_)
+        ));
+    }
+}
+
+#[test]
+fn negative_connection_id_is_not_reinterpreted_as_u64() {
+    let info = proplist(vec![("connection_id", Term::from(-1_i64))]);
+    let term = Term::tuple(vec![atom_term("nodeup"), atom_term("worker@h"), info]);
+    match classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES) {
+        Delivery::NodeUp { info, .. } => assert_eq!(info.connection_id, None),
+        _ => panic!("a structurally valid info list remains a NodeUp"),
+    }
+}
+
+#[test]
 fn bare_nodeup_decodes_to_default_info() {
     let term = Term::tuple2(atom_term("nodeup"), atom_term("worker@h"));
     match classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES) {
@@ -580,7 +665,12 @@ fn pg_join_and_leave_classify_when_armed() {
         pids.clone(),
     ]);
     match classify_with_kernel::<Ping>(detach(&join), KernelMask::PG) {
-        Delivery::PgJoin { group, pids } => {
+        Delivery::PgJoin {
+            subscription,
+            group,
+            pids,
+        } => {
+            assert_eq!(subscription, erl_ref(5));
             assert_eq!(
                 group.as_term().as_atom().unwrap().atom().as_str(),
                 "workers"
@@ -597,7 +687,12 @@ fn pg_join_and_leave_classify_when_armed() {
         Term::cons(pid_term(1), Term::nil()),
     ]);
     match classify_with_kernel::<Ping>(detach(&leave), KernelMask::PG) {
-        Delivery::PgLeave { pids, .. } => assert_eq!(pids.len(), 1),
+        Delivery::PgLeave {
+            subscription, pids, ..
+        } => {
+            assert_eq!(subscription, erl_ref(5));
+            assert_eq!(pids.len(), 1);
+        }
         _ => panic!("expected PgLeave"),
     }
 }

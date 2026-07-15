@@ -329,7 +329,9 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
         }
         _ => panic!("the $gen_call must classify as Delivery::Call"),
     };
-    let (target, reply_msg) = from.into_reply_message(&Pong { seq: 7 });
+    let (target, reply_msg) = from
+        .into_unscoped_reply_message(&Pong { seq: 7 })
+        .expect("the raw test envelope produces an unbound reply");
     assert_eq!(
         target.as_pid().map(|p| p.inner()),
         Some(&client),
@@ -1300,7 +1302,9 @@ fn answer(sched: &mut Scheduler, server: &erly_symbols::Pid, client: &erly_symbo
         }
         _ => panic!("the scattered request must classify as Delivery::Call"),
     };
-    let (_target, reply_msg) = from.into_reply_message(&Pong { seq });
+    let (_target, reply_msg) = from
+        .into_unscoped_reply_message(&Pong { seq })
+        .expect("the raw test envelope produces an unbound reply");
     assert!(
         sched.process_table_mut().deliver_routed(client, reply_msg),
         "the reply must reach the gathering fiber"
