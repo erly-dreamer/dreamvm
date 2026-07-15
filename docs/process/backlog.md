@@ -163,12 +163,6 @@ implementation plan.
 
 Current quality-of-life candidates:
 
-- **FIX-NOW: give logging levels one understandable contract.** Resolved
-  `[logging] level` currently configures the Rust subscriber and DREAM backend,
-  while OTP's primary logger keeps its separately booted default. Define and
-  test whether this setting also seeds `logger:set_primary_config(level, ...)`
-  or is renamed as a host-only setting. Cover BEAM events, `tracing` events,
-  Rust `log` records, dynamic OTP reconfiguration, and multi-VM ownership.
 - **FIX-NOW: preserve invalid `error_logger_format_depth` values.** OTP 29.0.1
   raises a `case_clause` from `error_logger:get_format_depth/0` when the kernel
   environment contains a non-integer. DREAM's config and interpreter paths

@@ -23,9 +23,20 @@ $ DREAM_LOG_LEVEL=debug dreamvm daemon --config dream.toml
 level = "info"
 ```
 
-The OTP levels `emergency`, `alert`, `critical`, `error`, `warning`, `notice`,
-`info`, and `debug` map onto Rust `tracing` levels. The original OTP level is
-retained on the event.
+The eight event levels are `emergency`, `alert`, `critical`, `error`,
+`warning`, `notice`, `info`, and `debug`; thresholds also accept `all` and
+`none`. DREAM applies the resolved startup threshold to OTP's primary logger
+and the VM-local Rust backend. It is also the default host subscriber
+directive. Explicit DREAM sources take precedence in this order:
+`--log-level`, `DREAM_LOG_LEVEL`, `[logging] level`; an existing
+`kernel.logger_level` in `sys.config` is the compatibility fallback, followed
+by `notice`.
+
+The original OTP level remains attached to bridged events. A later
+`logger:set_primary_config/2` call changes that VM's BEAM logger, as it does on
+OTP, but does not rewrite the VM's native Rust threshold or the process-global
+subscriber. An embedding application can configure each VM backend separately
+and remains in control of the one global subscriber.
 
 Use `DREAM_LOG` for per-target filtering. It takes precedence over `RUST_LOG`,
 which lets an embedding application keep its own Rust logging policy:
@@ -34,6 +45,10 @@ which lets an embedding application keep its own Rust logging policy:
 $ DREAM_LOG='dreamvm_sched=debug,dreamvm_distribution::dist_send=trace' \
     dreamvm daemon --config dream.toml
 ```
+
+These directives filter events that reach the host subscriber. They cannot
+restore an OTP or native event already rejected by its VM-local primary
+threshold.
 
 Trace-level runtime targets can emit an event per dispatch or message. Enable
 them for bounded investigations, not steady-state production logging. The

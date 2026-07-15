@@ -387,7 +387,9 @@ and helper descendants are stopped with it.
   Invalid paths, identities, layouts, duplicates, or limits are typed errors,
   not partial installations.
 - CLI, environment, file, and default precedence is defined in
-  `dreamvm-config`; the CLI must not grow a second precedence implementation.
+  `dreamvm-config`. The daemon adds only the OTP compatibility fallback that
+  requires its already-parsed `sys.config`: `kernel.logger_level` sits below
+  DREAM's explicit logging sources and above the built-in default.
 - Compatibility entries preserve executable-basename dispatch. Unix links are
   relative. On other platforms, `link --force` replaces only regular entries
   whose DREAM ownership record still matches their contents. Unowned files are

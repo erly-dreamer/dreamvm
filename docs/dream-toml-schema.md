@@ -14,7 +14,7 @@ That is `sys.config`'s domain. `dream.toml` configures *the VM*;
 
 ## Precedence
 
-Each field resolves highest-wins across four independent rungs:
+Most fields resolve highest-wins across four independent rungs:
 
     CLI flags  >  environment variables  >  dream.toml  >  built-in defaults
 
@@ -24,6 +24,9 @@ precedence source and does not shadow the built-in default. The
 `--epmd-address`.
 
 Source: `crates/dreamvm-config/src/vm_config.rs`, `resolve()`.
+
+The logging level also accepts OTP's `kernel.logger_level` from `sys.config`
+as a compatibility fallback below `dream.toml` and above the built-in default.
 
 ## Top-level keys
 
@@ -76,14 +79,21 @@ Example:
 
 - **Type:** string
 - **Legal values:** `emergency`, `alert`, `critical`, `error`,
-  `warning`, `notice`, `info`, `debug` (OTP logger primary levels)
+  `warning`, `notice`, `info`, `debug`, `all`, `none`
 - **Default:** `"notice"` (matches OTP `logger_server.erl`)
 - **Required:** no
 - **CLI override:** `--log-level`
 - **Env override:** `DREAM_LOG_LEVEL`
 
-The primary log level fed to `dreamvm-logging::configure`. The CLI
-and env rungs override this.
+The VM's initial logging threshold. DREAM applies it to OTP's primary logger
+and the VM-local Rust logging backend. It is also the default directive for
+the host `tracing` subscriber. Precedence is `--log-level`,
+`DREAM_LOG_LEVEL`, this field, `kernel.logger_level` in `sys.config`, then
+`notice`. Invalid values stop startup with a usage error.
+
+`logger:set_primary_config/2` may change OTP's level after boot. That runtime
+change belongs to the individual BEAM logger and does not retune the native
+backend or the process-global Rust subscriber.
 
 ### `[logging] ring_capacity`
 

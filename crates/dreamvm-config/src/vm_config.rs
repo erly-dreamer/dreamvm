@@ -351,12 +351,15 @@ pub struct VmConfig {
     pub native: NativeConfig,
 }
 
-/// Logging knobs. Seeds `dreamvm-logging::configure(capacity, level)` at boot.
+/// Logging knobs resolved from DREAM-native configuration sources.
+///
+/// The CLI composition root also accepts `kernel.logger_level` from
+/// `sys.config` as a lower-precedence compatibility source, then applies the
+/// result to OTP's primary logger and the VM-local Rust backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoggingConfig {
-    /// The primary log level (OTP `logger` primary level). Default `notice`,
-    /// matching `logger_server.erl` and `dreamvm-logging`'s `Threshold`
-    /// default.
+    /// The initial primary threshold. Default `notice`, matching
+    /// `logger_server.erl` and `dreamvm-logging`'s `Threshold` default.
     pub level: String,
     /// The ring-buffer capacity (recent-event history). Default mirrors
     /// `dreamvm-logging::ring::DEFAULT_CAPACITY` (1024).
@@ -369,7 +372,7 @@ pub struct LoggingConfig {
     /// `tracing-subscriber` JSON feature is compiled in unconditionally.
     pub format: String,
     /// File target for the `tracing` subscriber. `None` (the default) routes
-    /// output to stdout. `Some(path)` routes the fmt layer to that file
+    /// output to stderr. `Some(path)` routes the fmt layer to that file
     /// (append-or-create, no ANSI), the same target `DREAM_LOG_FILE` selects.
     ///
     /// Precedence: `DREAM_LOG_FILE` (env rung) > `dream.toml [logging] file`

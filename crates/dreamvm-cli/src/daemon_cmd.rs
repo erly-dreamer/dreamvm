@@ -1944,7 +1944,7 @@ fn resolve_config(
         .as_deref()
         .or_else(|| release_layout.map(|l| l.vm_args.as_path()));
 
-    let file = load_dream_toml(args.config.as_deref())?;
+    let mut file = load_dream_toml(args.config.as_deref())?;
 
     // Validate an explicit `--epmd-address` up front so a typo'd `host:port` is
     // a loud usage error here, not a silent fall-back to the file/default at
@@ -2043,7 +2043,75 @@ fn resolve_config(
         });
     }
 
-    Ok(resolve(&cli, &env, &file, &vm_flags))
+    // `kernel.logger_level` is OTP's conventional startup source. Keep it as
+    // the compatibility fallback when DREAM's CLI, environment, and config
+    // file are all silent. An explicit DREAM setting wins and is written back
+    // into the application environment later, so the BEAM logger and native
+    // backend start from one value.
+    if cli.log_level.is_none() && env.log_level.is_none() && file.logging.level.is_none() {
+        file.logging.level = effective_sys_config_logger_level(args, release_layout)?;
+    }
+
+    let config = resolve(&cli, &env, &file, &vm_flags);
+    validate_logging_level(&config.logging.level)?;
+    Ok(config)
+}
+
+const LOGGING_LEVELS: &str = "emergency|alert|critical|error|warning|notice|info|debug|all|none";
+
+fn validate_logging_level(level: &str) -> Result<(), DaemonError> {
+    if dreamvm_logging::Threshold::from_atom_name(level).is_some() {
+        Ok(())
+    } else {
+        Err(DaemonError::usage(format!(
+            "log level must be one of {LOGGING_LEVELS}, got {level:?}"
+        )))
+    }
+}
+
+/// Return the last effective `kernel.logger_level` from the prepared
+/// `sys.config` sources. Later config files have the same last-wins precedence
+/// used when the application environment is seeded.
+fn effective_sys_config_logger_level(
+    args: &DaemonArgs,
+    release_layout: Option<&crate::release_layout::ReleaseLayout>,
+) -> Result<Option<String>, DaemonError> {
+    use erly_etf::Term as EtfTerm;
+    use erly_symbols::Atom;
+
+    let fallback;
+    let configs = if let Some(configs) = args.loaded_sys_config.as_deref() {
+        configs
+    } else {
+        fallback = load_unprepared_file_sys_configs(args, release_layout)?;
+        &fallback
+    };
+
+    let kernel = Atom::from_utf8(b"kernel").expect("static atom");
+    let logger_level = Atom::from_utf8(b"logger_level").expect("static atom");
+    let mut effective: Option<(String, EtfTerm)> = None;
+    for loaded in configs {
+        if let Some(value) = loaded
+            .config
+            .merged_env()
+            .get(&kernel)
+            .and_then(|env| env.get(&logger_level))
+        {
+            effective = Some((loaded.display.clone(), value.clone()));
+        }
+    }
+
+    match effective {
+        None => Ok(None),
+        Some((_, EtfTerm::Atom(level)))
+            if dreamvm_logging::Threshold::from_atom_name(level.as_str()).is_some() =>
+        {
+            Ok(Some(level.as_str().to_owned()))
+        }
+        Some((display, value)) => Err(DaemonError::usage(format!(
+            "{display}: kernel.logger_level must be one of {LOGGING_LEVELS}, got {value:?}"
+        ))),
+    }
 }
 
 /// Collect all `+`-prefixed VM-capacity flags from the `--vm-args` file and
@@ -2819,7 +2887,19 @@ async fn run_node(
     // `ets:new(ac_tab, ...)` (OTP `application_controller.erl:544`).
     // The release-discovered sys.config (if any) is included as the lowest-
     // precedence source; explicit `--sys-config` flags override it.
-    let env_tuples = collect_daemon_env_tuples(&args, release_layout.as_ref())?;
+    let mut env_tuples = collect_daemon_env_tuples(&args, release_layout.as_ref())?;
+    // The resolved DREAM level overrides the compatibility fallback from
+    // sys.config and becomes the value returned by application:get_env/2.
+    // Keeping this final in the ordered tuple list preserves the environment's
+    // existing last-wins contract.
+    env_tuples.push((
+        "kernel".to_owned(),
+        erly_etf::Term::Atom(erly_symbols::Atom::from_utf8(b"logger_level").expect("static atom")),
+        erly_etf::Term::Atom(
+            erly_symbols::Atom::from_utf8(config.logging.level.as_bytes())
+                .expect("validated log level is a static-sized atom"),
+        ),
+    ));
 
     // D1b: assemble the runtime code search path from the BEAM-faithful
     // precedence (`-pa` > `-pz` > `ERL_LIBS` > `dream.toml [code] paths`) and
@@ -6750,7 +6830,43 @@ fn env_seed_instructions(
             args: vec![ac_tab_atom, object],
         }));
     }
+    if let Some(level) = logger_level_from_env_tuples(env_tuples) {
+        out.push(logger_primary_level_instruction(level));
+    }
     Ok(out)
+}
+
+fn logger_level_from_env_tuples(env_tuples: &[EnvTuple]) -> Option<erly_symbols::Atom> {
+    use erly_etf::Term as EtfTerm;
+
+    let (_, _, value) = env_tuples.iter().rev().find(|(app, key, _)| {
+        app == "kernel" && matches!(key, EtfTerm::Atom(atom) if atom.as_str() == "logger_level")
+    })?;
+    match value {
+        EtfTerm::Atom(level)
+            if dreamvm_logging::Threshold::from_atom_name(level.as_str()).is_some() =>
+        {
+            Some(level.clone())
+        }
+        _ => None,
+    }
+}
+
+fn logger_primary_level_instruction(
+    level: erly_symbols::Atom,
+) -> dreamvm_code_server::BootInstruction {
+    use dreamvm_code_server::{ApplyEntry, BootInstruction};
+    use erly_etf::Term as EtfTerm;
+    use erly_symbols::Atom;
+
+    BootInstruction::Apply(ApplyEntry {
+        module: Atom::from_utf8(b"logger").expect("static atom"),
+        function: Atom::from_utf8(b"set_primary_config").expect("static atom"),
+        args: vec![
+            EtfTerm::Atom(Atom::from_utf8(b"level").expect("static atom")),
+            EtfTerm::Atom(level),
+        ],
+    })
 }
 
 /// Splice `seed` instructions into `script` immediately after the
@@ -7225,6 +7341,9 @@ fn run_start_apps(
     instructions.extend(dreamvm_logging::make_logger_preamble(
         /* include_logger_server = */ !boot_script_ran,
     ));
+    if let Some(level) = logger_level_from_env_tuples(env_tuples) {
+        instructions.push(logger_primary_level_instruction(level));
+    }
 
     // Eagerly start kernel (and any non-distributed app) BEFORE the distributed
     // env + dreamvm_dist_ac so kernel_sup never starts the real OTP dist_ac.
@@ -11521,6 +11640,35 @@ mod tests {
     }
 
     #[test]
+    fn env_seed_applies_logger_level_after_environment_insert() {
+        use dreamvm_code_server::BootInstruction;
+        use erly_symbols::Atom;
+
+        let env_tuples: Vec<EnvTuple> = vec![(
+            "kernel".to_owned(),
+            erly_etf::Term::Atom(Atom::from_utf8(b"logger_level").unwrap()),
+            erly_etf::Term::Atom(Atom::from_utf8(b"warning").unwrap()),
+        )];
+        let seed = env_seed_instructions(&env_tuples).unwrap();
+
+        assert!(matches!(
+            &seed[0],
+            BootInstruction::Apply(e)
+                if e.module.as_str() == "ets" && e.function.as_str() == "insert"
+        ));
+        assert!(matches!(
+            &seed[1],
+            BootInstruction::Apply(e)
+                if e.module.as_str() == "logger"
+                    && e.function.as_str() == "set_primary_config"
+                    && matches!(e.args.as_slice(), [
+                        erly_etf::Term::Atom(key),
+                        erly_etf::Term::Atom(level)
+                    ] if key.as_str() == "level" && level.as_str() == "warning")
+        ));
+    }
+
+    #[test]
     fn splice_env_seed_noop_without_application_controller() {
         use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
         use erly_symbols::Atom;
@@ -13719,6 +13867,35 @@ mod tests {
             Some(8080),
             "expected port=8080 in tuple list"
         );
+    }
+
+    #[test]
+    fn sys_config_logger_level_is_a_last_wins_compatibility_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = dir.path().join("first.config");
+        let second = dir.path().join("second.config");
+        std::fs::write(&first, b"[{kernel, [{logger_level, warning}]}].").unwrap();
+        std::fs::write(&second, b"[{kernel, [{logger_level, debug}]}].").unwrap();
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![first, second];
+        assert_eq!(
+            effective_sys_config_logger_level(&args, None).unwrap(),
+            Some("debug".to_owned())
+        );
+    }
+
+    #[test]
+    fn invalid_sys_config_logger_level_is_a_usage_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("invalid.config");
+        std::fs::write(&config, b"[{kernel, [{logger_level, 42}]}].").unwrap();
+
+        let mut args = bare_daemon_args();
+        args.sys_config = vec![config];
+        let error = effective_sys_config_logger_level(&args, None).unwrap_err();
+        assert!(error.message.contains("kernel.logger_level"));
+        assert!(error.message.contains("got SmallInteger(42)"));
     }
 
     /// Two --sys-config files with overlapping keys: later file appears last

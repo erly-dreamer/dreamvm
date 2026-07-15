@@ -64,6 +64,13 @@ OTP's eight levels map to `tracing` as follows:
 The original value is retained in the `otp.level` field. `TRACE` is available
 for DREAM's native diagnostics but is not produced by an OTP level.
 
+At CLI startup, one resolved threshold initializes OTP's primary logger and
+the current VM's Rust backend; it also supplies the host subscriber's default
+directive. `--log-level` and DREAM configuration override a compatible
+`kernel.logger_level` from `sys.config`. Runtime
+`logger:set_primary_config/2` remains an OTP operation: it changes that VM's
+BEAM logger without mutating the native backend or process-global subscriber.
+
 ### Rust logging
 
 `DreamLogBridge` adapts records from the Rust `log` facade. A context callback
@@ -157,10 +164,8 @@ need `just gate`.
 
 ## Known work
 
-The cross-crate items are tracked in `docs/process/backlog.md`:
+The remaining cross-crate items are tracked in `docs/process/backlog.md`:
 
-- define one clear relationship between `[logging] level`, the Rust subscriber,
-  the VM backend, and OTP's primary logger level;
 - preserve invalid `error_logger_format_depth` values long enough to reproduce
   OTP's error behavior;
 - report the actual triggering scheduler in OTP text crashdumps.

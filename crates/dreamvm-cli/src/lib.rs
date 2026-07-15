@@ -1935,6 +1935,12 @@ fn resolve_vm_config(
         ..CliOverrides::default()
     };
     let cfg = resolve(&cli, &EnvOverrides::from_env(), &file, &VmFlags::default());
+    if dreamvm_logging::Threshold::from_atom_name(&cfg.logging.level).is_none() {
+        return Err(format!(
+            "log level must be one of emergency|alert|critical|error|warning|notice|info|debug|all|none, got {:?}",
+            cfg.logging.level
+        ));
+    }
 
     Ok(cfg)
 }

@@ -1970,6 +1970,53 @@ fn log_level_flag_is_accepted_and_run_succeeds() {
 }
 
 #[test]
+fn daemon_log_level_initializes_otp_and_application_environment() {
+    let sys = support::tempfile(
+        "logger-level",
+        ".config",
+        b"[{kernel, [{logger_level, warning}]}].\n",
+    );
+    let expression = concat!(
+        "P=logger:get_primary_config(),",
+        "io:format(\"LEVEL=~p ENV=~p~n\",",
+        "[maps:get(level,P),application:get_env(kernel,logger_level)]),",
+        "halt(0)."
+    );
+
+    dreamvm_cli()
+        .env_remove("DREAM_LOG_LEVEL")
+        .args([
+            "erl",
+            "--sys-config",
+            sys.to_str().unwrap(),
+            "--",
+            "-noshell",
+            "-eval",
+            expression,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("LEVEL=warning ENV={ok,warning}"));
+
+    dreamvm_cli()
+        .env_remove("DREAM_LOG_LEVEL")
+        .args([
+            "erl",
+            "--sys-config",
+            sys.to_str().unwrap(),
+            "--log-level",
+            "error",
+            "--",
+            "-noshell",
+            "-eval",
+            expression,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("LEVEL=error ENV={ok,error}"));
+}
+
+#[test]
 fn malformed_dream_toml_is_a_usage_error() {
     // An unknown key is a loud parse error (deny_unknown_fields), surfaced as a
     // usage-class exit (2), not a silent ignore.

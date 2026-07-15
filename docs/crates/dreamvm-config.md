@@ -83,8 +83,12 @@ remain supported for OTP-release compatibility and are parsed here too.
   `docs/design/mailbox-oom-resilience.md`.
 - **`[logging]` table -> `LoggingConfig`.** `level`, `ring_capacity`, `format`,
   plus the file target and its rotation:
-  - `level` (OTP primary level, default `notice`): CLI `--log-level` >
-    `DREAM_LOG_LEVEL` > `[logging] level` > default.
+  - `level` (initial OTP and native primary threshold, default `notice`): CLI
+    `--log-level` > `DREAM_LOG_LEVEL` > `[logging] level` > effective
+    `kernel.logger_level` from `sys.config` > default. The CLI composition root
+    validates the eight OTP event levels plus `all` and `none`, writes the
+    resolved value back into the application environment, and applies it to
+    OTP's primary logger during boot.
   - `format` (`text` | `json`, default `text`): `DREAM_LOG_FORMAT` >
     `[logging] format` > default (no CLI rung yet).
   - `ring_capacity` (default 1024): file rung or default (a deployment-tuning
