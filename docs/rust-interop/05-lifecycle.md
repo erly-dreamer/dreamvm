@@ -107,8 +107,9 @@ detached term. Registry resolution also keeps a non-pid `whereis_name/1` result
 in `ResolveError::NotPid.returned`. Match those variants and inspect or decode
 the term; display text is only a human-readable summary.
 
-`Node::multi_call` sends one cloned request to several destinations under one
-shared deadline. It returns one `MultiCallOutcome` per input, in the same order:
+`Node::multi_call` encodes one request and sends the detached term to several
+destinations under one shared deadline. It returns one `MultiCallOutcome` per
+input, in the same order:
 
 ```rust
 for outcome in node.multi_call(&destinations, request, timeout).await {

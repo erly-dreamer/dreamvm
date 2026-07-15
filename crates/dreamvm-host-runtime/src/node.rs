@@ -1519,45 +1519,69 @@ impl Node {
             .resolve_dest(to.into_node_dest(), remaining)
             .await
             .map_err(CallError::Resolve)?;
-        let alias = self.eval.mint_alias();
-        let mut cancellation = self.eval.cancel_on_drop(alias.clone());
-        let envelope =
-            OffHeapTerm::detach(&build_gen_call_envelope(self.eval.caller(), &alias, req));
-        let (sender, rx) = call_completion_channel();
-        match deadline
-            .run(
-                self.eval
-                    .request_call(alias.clone(), sender, dest, envelope),
-            )
+        self.dispatch_call(dest, encode_owned_to_term(req), deadline)
             .await
-        {
-            Some(Ok(())) => {}
-            Some(Err(error)) => {
-                cancellation.disarm();
-                return Err(CallError::Dispatch(error));
-            }
-            None => {
-                cancellation.cancel();
-                return Err(CallError::Timeout);
-            }
-        }
+    }
 
-        match deadline.run(rx).await {
-            Some(Ok(Ok(reply))) => {
-                cancellation.disarm();
-                decode_call_reply::<R::Reply>(reply.as_term())
+    async fn call_encoded<T: Decode>(
+        &self,
+        to: NodeDest,
+        req: Arc<OwnedTerm>,
+        deadline: AsyncDeadline,
+    ) -> Result<T, CallError> {
+        let remaining = deadline.remaining();
+        let dest = self
+            .resolve_dest(to, remaining)
+            .await
+            .map_err(CallError::Resolve)?;
+        self.dispatch_call(dest, req.borrow().raw().clone(), deadline)
+            .await
+    }
+
+    fn dispatch_call<T: Decode>(
+        &self,
+        dest: SendDest,
+        req: Term,
+        deadline: AsyncDeadline,
+    ) -> impl Future<Output = Result<T, CallError>> + Send {
+        let eval = self.eval.clone();
+        let alias = eval.mint_alias();
+        let mut cancellation = eval.cancel_on_drop(alias.clone());
+        let envelope = OffHeapTerm::detach(&build_gen_call_envelope(eval.caller(), &alias, req));
+        let (sender, rx) = call_completion_channel();
+        async move {
+            match deadline
+                .run(eval.request_call(alias.clone(), sender, dest, envelope))
+                .await
+            {
+                Some(Ok(())) => {}
+                Some(Err(error)) => {
+                    cancellation.disarm();
+                    return Err(CallError::Dispatch(error));
+                }
+                None => {
+                    cancellation.cancel();
+                    return Err(CallError::Timeout);
+                }
             }
-            Some(Ok(Err(reason))) => {
-                cancellation.disarm();
-                Err(CallError::ServerDown(OwnedTerm::from_raw(reason.as_term())))
-            }
-            Some(Err(_closed)) => {
-                cancellation.cancel();
-                Err(CallError::Closed)
-            }
-            None => {
-                cancellation.cancel();
-                Err(CallError::Timeout)
+
+            match deadline.run(rx).await {
+                Some(Ok(Ok(reply))) => {
+                    cancellation.disarm();
+                    decode_call_reply::<T>(reply.as_term())
+                }
+                Some(Ok(Err(reason))) => {
+                    cancellation.disarm();
+                    Err(CallError::ServerDown(OwnedTerm::from_raw(reason.as_term())))
+                }
+                Some(Err(_closed)) => {
+                    cancellation.cancel();
+                    Err(CallError::Closed)
+                }
+                None => {
+                    cancellation.cancel();
+                    Err(CallError::Timeout)
+                }
             }
         }
     }
@@ -1586,7 +1610,8 @@ impl Node {
                 .map_err(CallError::Destination)?;
             let alias = self.eval.mint_alias();
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
-            let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req);
+            let envelope =
+                build_gen_call_envelope(self.eval.caller(), &alias, encode_owned_to_term(req));
             let (sender, rx) = blocking_call_completion_channel();
             if let Err(error) =
                 self.eval
@@ -1629,26 +1654,29 @@ impl Node {
     ///
     /// `dests` may be any iterator of values accepted by [`IntoNodeDest`]. This
     /// includes borrowed process handles, names, and `NodeDest` values; callers
-    /// do not need to allocate a `Vec<NodeDest>` first. `req` is cloned once
-    /// per dest, so `R: Clone`.
+    /// do not need to allocate a `Vec<NodeDest>` first. DREAM encodes `req`
+    /// once, then reuses that detached term for every destination. The request
+    /// type therefore does not need to implement [`Clone`].
     ///
     /// # Cancellation
     ///
     /// Dropping the returned future cancels each unfinished call and discards
     /// any later replies.
-    pub async fn multi_call<R: Request + Clone>(
+    pub async fn multi_call<R: Request>(
         &self,
         dests: impl IntoIterator<Item = impl IntoNodeDest>,
         req: R,
         timeout: Duration,
     ) -> Vec<MultiCallOutcome<R::Reply>> {
         let deadline = AsyncDeadline::new(timeout);
+        let req = Arc::new(OwnedTerm::encode_owned(req));
         let calls = dests.into_iter().map(|dest| {
             let dest = dest.into_node_dest();
-            let req = req.clone();
+            let req = Arc::clone(&req);
             async move {
-                let remaining = deadline.remaining();
-                let result = self.call(dest.clone(), req, remaining).await;
+                let result = self
+                    .call_encoded::<R::Reply>(dest.clone(), req, deadline)
+                    .await;
                 MultiCallOutcome::new(dest, result)
             }
         });
@@ -1674,7 +1702,7 @@ impl Node {
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
     /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    pub fn multi_call_blocking<R: Request + Clone>(
+    pub fn multi_call_blocking<R: Request>(
         &self,
         dests: impl IntoIterator<Item = impl IntoNodeDest>,
         req: R,
@@ -1683,7 +1711,7 @@ impl Node {
         crate::blocking::run(|| self.multi_call_blocking_inner(dests, req, timeout))
     }
 
-    fn multi_call_blocking_inner<R: Request + Clone>(
+    fn multi_call_blocking_inner<R: Request>(
         &self,
         dests: impl IntoIterator<Item = impl IntoNodeDest>,
         req: R,
@@ -1692,6 +1720,7 @@ impl Node {
         use tokio::sync::oneshot::error::TryRecvError;
 
         let deadline = BlockingDeadline::new(timeout);
+        let req = OwnedTerm::encode_owned(req);
         let mut outcomes: Vec<MultiCallSlot<R::Reply>> = dests
             .into_iter()
             .map(|destination| MultiCallSlot {
@@ -1717,7 +1746,8 @@ impl Node {
             };
             let alias = self.eval.mint_alias();
             let mut cancellation = self.eval.cancel_on_drop(alias.clone());
-            let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req.clone());
+            let envelope =
+                build_gen_call_envelope(self.eval.caller(), &alias, req.borrow().raw().clone());
             let (sender, rx) = call_completion_channel();
             match self.eval.try_request_call(
                 alias,
@@ -3068,20 +3098,18 @@ fn name_to_send_dest(name: Atom, node: Atom, local_node: &Atom) -> SendDest {
 }
 
 /// Build the OTP 24+ alias-form `'$gen_call'` envelope:
-/// `{'$gen_call', {From, [alias | Ref]}, encode(Req)}`, detached off-heap for the
-/// hop to the scheduler thread. `From` is the synthetic off-VM caller pid; the
-/// `[alias | Ref]` tag carries the reply route (the same `Ref` the caller
-/// registered as a channel alias).
-fn build_gen_call_envelope<R: Request>(caller: &Pid, alias: &Ref, req: R) -> Term {
+/// `{'$gen_call', {From, [alias | Ref]}, Req}`. The caller detaches the complete
+/// envelope once for its hop to the scheduler thread. `From` is the synthetic
+/// off-VM caller pid; the `[alias | Ref]` tag carries the reply route (the same
+/// `Ref` the caller registered as a channel alias).
+fn build_gen_call_envelope(caller: &Pid, alias: &Ref, req: Term) -> Term {
     let gen_call = Term::atom_indexed(AtomIndex::pack(Atom::known("$gen_call"), 0, 0));
     let alias_tag = Term::cons(
         Term::atom_indexed(AtomIndex::pack(Atom::known("alias"), 0, 0)),
         Term::reference(DreamRef::new(alias.clone())),
     );
     let from = Term::tuple(vec![Term::pid(DreamPid::new(caller.clone())), alias_tag]);
-    let req_term = encode_owned_to_term(req);
-    let envelope = Term::tuple(vec![gen_call, from, req_term]);
-    OffHeapTerm::detach(&envelope).into_term()
+    Term::tuple(vec![gen_call, from, req])
 }
 
 /// Decode a `{Tag, Reply}` gen_call reply into `T`.

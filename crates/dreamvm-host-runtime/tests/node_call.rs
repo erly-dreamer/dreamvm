@@ -8,6 +8,7 @@
 #![cfg(feature = "beam")]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -17,7 +18,7 @@ use dreamvm_host_runtime::{
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::Request;
-use dreamvm_nif::{Decode, Encode, OwnedTerm};
+use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, Term};
 use erly_etf::Term as EtfTerm;
@@ -227,6 +228,24 @@ struct SumReq {
     b: i64,
 }
 
+/// The same wire request without `Clone`, with an observable encoder call.
+struct CountedSumReq {
+    a: i64,
+    b: i64,
+    encodes: Arc<AtomicUsize>,
+}
+
+impl Encode for CountedSumReq {
+    fn encode(&self, builder: &mut TermBuilder) {
+        self.encodes.fetch_add(1, Ordering::SeqCst);
+        (atom("sum_req"), self.a, self.b).encode(builder);
+    }
+}
+
+impl Request for CountedSumReq {
+    type Reply = i64;
+}
+
 #[test]
 fn call_blocking_reaches_a_supervised_gen_server_over_the_alias_wire() {
     let rt = runtime();
@@ -319,14 +338,20 @@ async fn multi_call_scatters_and_gathers_partial_results() {
         NodeDest::Name(atom("wrong_reply")),
         NodeDest::via(atom("missing_registry"), atom("key")),
     ];
+    let encodes = Arc::new(AtomicUsize::new(0));
     let outcomes: Vec<MultiCallOutcome<i64>> = node
         .multi_call(
             &dests,
-            SumReq { a: 20, b: 22 },
+            CountedSumReq {
+                a: 20,
+                b: 22,
+                encodes: Arc::clone(&encodes),
+            },
             std::time::Duration::from_millis(250),
         )
         .await;
 
+    assert_eq!(encodes.load(Ordering::SeqCst), 1);
     assert_eq!(outcomes.len(), 4);
     assert!(
         matches!(outcomes[0].destination(), NodeDest::Name(name) if name.as_str() == "nonexistent")
@@ -390,6 +415,7 @@ fn multi_call_blocking_gathers_partial_results_off_the_worker() {
         .expect("spawn wrong-reply server");
     let vm = SchedulerRuntime::spawn(sched);
 
+    let encodes = Arc::new(AtomicUsize::new(0));
     let outcomes: Vec<MultiCallOutcome<i64>> = vm.node().multi_call_blocking(
         vec![
             NodeDest::Name(atom("gone")),
@@ -397,10 +423,15 @@ fn multi_call_blocking_gathers_partial_results_off_the_worker() {
             NodeDest::Name(atom("mwrong_reply")),
             NodeDest::global(atom("global_service")),
         ],
-        SumReq { a: 20, b: 22 },
+        CountedSumReq {
+            a: 20,
+            b: 22,
+            encodes: Arc::clone(&encodes),
+        },
         std::time::Duration::from_millis(250),
     );
 
+    assert_eq!(encodes.load(Ordering::SeqCst), 1);
     assert_eq!(outcomes.len(), 4);
     assert!(matches!(outcomes[0].destination(), NodeDest::Name(name) if name.as_str() == "gone"));
     assert!(matches!(

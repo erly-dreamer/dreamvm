@@ -82,13 +82,13 @@ detached reply. Likewise, `ResolveError::NotPid` retains a registry's
 non-pid `whereis_name/1` result. Display implementations summarize these terms,
 but application code can decode the original `OwnedTerm` without parsing text.
 
-`Node::multi_call` and `multi_call_blocking` return one `MultiCallOutcome` per
-input destination, in input order. Each outcome keeps either the decoded reply
-or the complete `CallError`; partial success never reduces resolution,
-dispatch, timeout, shutdown, invalid-reply, or decoding failures to an
-unexplained destination. One deadline covers the complete fan-out. The
-blocking form cannot run the BEAM resolver, so `global` and `via` outcomes
-contain `CallError::Destination(NodeDestError::NeedsAsyncResolver)`.
+`Node::multi_call` and `multi_call_blocking` encode the request once and return
+one `MultiCallOutcome` per input destination, in input order. Each outcome keeps
+either the decoded reply or the complete `CallError`; partial success never
+reduces resolution, dispatch, timeout, shutdown, invalid-reply, or decoding
+failures to an unexplained destination. One deadline covers the complete
+fan-out. The blocking form cannot run the BEAM resolver, so `global` and `via`
+outcomes contain `CallError::Destination(NodeDestError::NeedsAsyncResolver)`.
 
 `NodeDest::global` and `NodeDest::via` encode arbitrary Rust names into
 `OwnedTerm` once. The matching enum fields remain inspectable through the
