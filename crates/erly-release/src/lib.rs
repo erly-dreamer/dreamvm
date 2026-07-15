@@ -1,13 +1,13 @@
 //! Walk OTP release tarballs, parse `.rel` files, and read or write the
 //! `$ROOT/releases/RELEASES` registry.
 //!
-//! The headline entry takes the raw bytes of a release tarball (a `.tar.gz`
-//! produced by `systools:make_tar/2,3`, by rebar3's release task, or by Mix
-//! release) and returns a typed [`Release`] enumerating the applications it
-//! contains, their per-application BEAM modules, the parsed release resource
-//! (`.rel`) file, and raw byte slices into the tarball for the boot script
-//! (`.script` / `.boot`), the upgrade script (`relup`), and the runtime
-//! config (`sys.config`, `vm.args`).
+//! The [`from_tarball_bytes`] function takes the raw bytes of a release
+//! tarball (a `.tar.gz` produced by `systools:make_tar/2,3`, by rebar3's
+//! release task, or by Mix release) and returns a typed [`Release`]
+//! enumerating the applications it contains, their per-application BEAM
+//! modules, the parsed release resource (`.rel`) file, and raw byte slices
+//! into the tarball for the boot script (`.script` / `.boot`), the upgrade
+//! script (`relup`), and the runtime config (`sys.config`, `vm.args`).
 //!
 //! ## Quick start
 //!
@@ -17,6 +17,7 @@
 //! let src = br#"{release, {"myapp", "1.0"}, {erts, "14.0"},
 //!  [{kernel, "9.0"}, {stdlib, "5.0"}]}."#;
 //! let spec = erly_release::from_rel_source_bytes(src).unwrap();
+//!
 //! assert_eq!(spec.name, "myapp");
 //! assert_eq!(spec.erts_vsn, "14.0");
 //! assert_eq!(spec.applications.len(), 2);
@@ -25,10 +26,14 @@
 //! Walk a full tarball by decompressing first, then handing the
 //! already-decompressed bytes to the walker:
 //!
-//! ```ignore
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let raw_tarball_bytes = std::fs::read("myapp-1.0.tar.gz")?;
 //! let decompressed = erly_release::decompress_if_gzip(&raw_tarball_bytes)?;
 //! let release = erly_release::from_tarball_bytes(&decompressed)?;
 //! // `release` borrows from `decompressed`; keep both alive.
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! ## Background

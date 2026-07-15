@@ -76,9 +76,13 @@ use crate::types::{ApplicationDir, Release};
 ///
 /// # Two-step pattern
 ///
-/// ```ignore
-/// let decompressed = decompress_if_gzip(raw_bytes)?;
-/// let release = from_tarball_bytes(&decompressed)?;
+/// ```no_run
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let raw_bytes = std::fs::read("myapp-1.0.tar.gz")?;
+/// let decompressed = erly_release::decompress_if_gzip(&raw_bytes)?;
+/// let release = erly_release::from_tarball_bytes(&decompressed)?;
+/// # Ok(())
+/// # }
 /// ```
 pub fn decompress_if_gzip(bytes: &[u8]) -> Result<Cow<'_, [u8]>, ReleaseError> {
     if bytes.starts_with(b"\x1f\x8b") {
