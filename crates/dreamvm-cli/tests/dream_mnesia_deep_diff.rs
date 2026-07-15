@@ -86,7 +86,7 @@ use std::process::Command;
 
 mod support;
 
-use support::{TempFile, executable_tempfile};
+use support::{TempDir, TempFile, executable_tempfile, tempdir};
 
 /// The `mise`-pinned OTP install root. `None` when not installed (CI without
 /// `mise install` skips rather than fails).
@@ -406,17 +406,8 @@ fn write_script(stem: &str, body: &str) -> TempFile {
 /// A fresh, empty mnesia working directory unique to (stem, pid, nanos). mnesia
 /// refuses `create_schema/1` over a dir that already holds a schema, so every
 /// VM that calls `create_schema` needs its own empty dir.
-fn fresh_mnesia_dir(stem: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "dream-mnesia-{stem}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("create mnesia dir");
-    dir
+fn fresh_mnesia_dir(stem: &str) -> TempDir {
+    tempdir(&format!("mnesia-{stem}"))
 }
 
 /// Run `bin script mnesia_dir` (prefixing `escript` for the dream subcommand)
@@ -500,9 +491,6 @@ fn dream_mnesia_deep_matches_otp() {
     let (dream_lines, dream_stderr) =
         run_driver(&dream_bin(), &["escript"], &script, &dream_dir, &otp_root);
 
-    let _ = std::fs::remove_dir_all(&otp_dir);
-    let _ = std::fs::remove_dir_all(&dream_dir);
-
     // Truncation-aware: a DREAM run that emits fewer rows than OTP (a
     // mnesia-internal timeout aborting a probe under extreme load, then the
     // strict driver crashing) is reported as truncation + stderr, not a bare
@@ -566,9 +554,6 @@ fn dream_mnesia_disc_persistence_matches_otp() {
     );
     let (dream_lines, dream_stderr) =
         run_driver(&dream_bin(), &["escript"], &phase2, &dream_dir, &otp_root);
-
-    let _ = std::fs::remove_dir_all(&otp_dir);
-    let _ = std::fs::remove_dir_all(&dream_dir);
 
     support::assert_result_lines_match(
         &dream_lines,
