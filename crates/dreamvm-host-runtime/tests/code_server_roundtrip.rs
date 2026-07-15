@@ -15,7 +15,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{SubstrateWiring, SupervisedCodeHost};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
+use dreamvm_process::{RegName, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
@@ -105,13 +105,10 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
         "code_server must bind to the supervisor pid (the driven mailbox)"
     );
 
-    // A caller process that parks on the reply.
+    // A synthetic caller mailbox that receives the reply. This test does not
+    // install a scheduler task for the caller; scheduler wakeup behavior has
+    // its own tests in `dreamvm-sched`.
     let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched
-        .process_table_mut()
-        .get_mut(&caller_pid)
-        .expect("caller spawned")
-        .status = ProcessStatus::Waiting;
 
     // This is the request code_server:call/1 sends after monitoring code_server
     // (code_server.erl:162).
@@ -162,16 +159,6 @@ fn code_call_get_object_code_serves_runnable_beam_bytes() {
     assert_eq!(
         served_bytes, beam_bytes,
         "the host must serve the exact compiled .beam bytes"
-    );
-
-    // And the caller was unparked (Waiting -> Runnable) by the HostOp::Send.
-    assert_eq!(
-        sched
-            .process_table()
-            .get(&caller_pid)
-            .map(|p| p.status.clone()),
-        Some(ProcessStatus::Runnable),
-        "HostOp::Send must unpark the parked code_server:call caller"
     );
 
     // Parse, lower, and register the bytes the host served, then run
@@ -233,11 +220,6 @@ fn gen_call_all_loaded_returns_snapshot_over_reply_gen_call() {
         };
 
     let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched
-        .process_table_mut()
-        .get_mut(&caller_pid)
-        .expect("caller spawned")
-        .status = ProcessStatus::Waiting;
 
     // {'$gen_call', {CallerPid, Mref}, all_loaded} -- the bare-atom request.
     let mref = ErlRef::new(atom(NODE), 0, &[9, 0, 0]).expect("3-word ref");

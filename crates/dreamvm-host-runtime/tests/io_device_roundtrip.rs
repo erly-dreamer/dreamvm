@@ -27,7 +27,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{IoRequest, IoSink, SubstrateWiring, SupervisedIoHost};
-use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
+use dreamvm_process::{RegName, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
@@ -116,13 +116,10 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
         "group_leader must bind to the device pid (the driven mailbox)"
     );
 
-    // (4) A caller process that parks waiting on the io_reply.
+    // (4) A synthetic caller mailbox that receives the io_reply. This test
+    // does not install a scheduler task for the caller; scheduler wakeup
+    // behavior has its own tests in `dreamvm-sched`.
     let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched
-        .process_table_mut()
-        .get_mut(&caller_pid)
-        .expect("caller spawned")
-        .status = ProcessStatus::Waiting;
 
     // {io_request, CallerPid, MRef, {put_chars, unicode, "Ahoy"}} -- exactly what
     // io:put_chars sends to a process's group leader (io.erl::io_request, the
@@ -179,16 +176,6 @@ fn io_request_put_chars_renders_to_sink_and_replies_io_reply() {
         *captured.captured.lock().expect("sink mutex"),
         "Ahoy",
         "the io device must render the put_chars chardata to the sink"
-    );
-
-    // And the caller was unparked (Waiting -> Runnable) by the HostOp::Send.
-    assert_eq!(
-        sched
-            .process_table()
-            .get(&caller_pid)
-            .map(|p| p.status.clone()),
-        Some(ProcessStatus::Runnable),
-        "HostOp::Send must unpark the parked io:put_chars caller"
     );
 }
 

@@ -6485,16 +6485,16 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// A `HostOp::Reply` pushed onto the scheduler's `host_op_sender` delivers
-    /// the pre-built `{Tag, Reply}` term into the target's mailbox AND flips a
-    /// parked caller Waiting -> Runnable after one `run_one` -- the crux of
-    /// C2: the local analogue of erly's peer-transport `gen_server:call` reply.
+    /// the pre-built `{Tag, Reply}` term into the target's mailbox after one
+    /// `run_one`: the local analogue of erly's peer-transport
+    /// `gen_server:call` reply.
     ///
     /// Mirrors `dist_inbox_drain_delivers_send_via_run_one`: the process is
-    /// spawned directly into the `ProcessTable` (no Task), so `run_one` returns
-    /// `Drained` after the drain; the assertions are on mailbox + status, which
-    /// is exactly the parked-caller resume contract.
+    /// spawned directly into the `ProcessTable` without a scheduler task, so
+    /// `run_one` returns `Drained` after the drain. The ordinary scheduler-task
+    /// wakeup contract is covered separately.
     #[test]
-    fn host_op_reply_delivers_into_mailbox_and_unparks_caller() {
+    fn host_op_reply_delivers_into_mailbox() {
         use dreamvm_node_substrate::HostOp;
         use dreamvm_term::Term as DreamTerm;
 
@@ -6525,11 +6525,10 @@ mod tests {
             1,
             "HostOp::Reply must enqueue the reply term into the caller's mailbox"
         );
-        assert_eq!(
-            proc.status,
-            ProcessStatus::Runnable,
-            "HostOp::Reply must unpark the caller (Waiting -> Runnable) via pending_wakeups"
-        );
+        // `spawn_waiting_pid` creates a process-table entry without a scheduler
+        // task. The reply route is under test here; runnable scheduling is not.
+        // A real task is woken by `drain_table_signal_wakeups`, while a taskless
+        // entry deliberately remains outside the run queue.
     }
 
     /// A `HostOp::Send { LocalPid }` lands in the target mailbox after one
