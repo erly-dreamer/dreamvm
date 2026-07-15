@@ -48,7 +48,7 @@ References:
 - Mix deps tree:
   `~/github/elixir-lang/elixir/lib/mix/lib/mix/tasks/deps.tree.ex`,
   `~/github/elixir-lang/elixir/lib/mix/lib/mix/utils.ex`
-  (`print_tree/3`, lines 410-452).
+  (`print_tree/3`, lines 367-424).
 - rebar3 tree:
   `~/github/erlang/rebar3/apps/rebar/src/rebar_prv_deps_tree.erl`
   (`print_children/4`, lines 61-79).
@@ -236,6 +236,19 @@ pub struct ParseError {
   shared `Lockfile` view (`parse_mix_lock` / `parse_rebar_lock`).
   This crate is for what the build *tool* tells us, via
   subprocess.
+- **`mix deps` output (resolved pins).** The `mix deps`
+  command lists resolved versions in a less-structured prose
+  format than `deps.tree`. The same pinned versions live in
+  `mix.lock`, which `erly-project-lock` parses into a typed
+  view. Running `mix deps` as a subprocess to recover pins
+  that the lockfile already holds is redundant with the
+  lockfile crate.
+- **Mix DOT format (`--format=dot`).** Mix can emit the
+  dependency tree as a DOT graph. The plain format already
+  yields the full structured `DepTree`; DOT is a redundant
+  serialization of the same tree with no additional
+  information. Rendering a `DepTree` to DOT (or any other
+  graph format) is the caller's concern.
 - **Calling the build tool to fetch / compile / publish.** This
   crate runs read-only diagnostic subcommands. Triggering builds
   is the caller's job.
@@ -250,41 +263,37 @@ pub struct ParseError {
 - **Hex / Git / SCM resolution.** We surface the source tag the
   build tool emitted; we do not look up package metadata
   ourselves.
+- **Gleam `--invert` and `--package` filter flags.** These
+  filter the tree to "what depends on X" or "subtree rooted at
+  X." Both are computable from the full `DepTree` this crate
+  already returns; a pass-through flag is sugar, not a domain
+  capability the structured output lacks.
 
 ### Deferred (with engineering reason)
 
-- **mix DOT format support.** Mix has `--format=dot`, which is
-  more parser-friendly than the indented text format. v0.1 uses
-  `--format=plain` because `--output=-` (writing DOT to stdout)
-  is Elixir 1.20+, while this crate probes the caller
-  project's Mix toolchain rather than erly's pinned toolchain.
-  Without `--output=-`, Mix writes DOT to a file in the project
-  root and emits prose to stdout, which adds filesystem
-  side-effects we do not want. Switching to DOT becomes worth
-  evaluating when the caller profile no longer needs older Mix
-  toolchains.
-- **`mix deps` output (resolved pins from Mix).** `mix deps`
-  emits resolved versions in a less-structured format than
-  `deps.tree`. For v0.1 we expose Mix's tree (with requirement
-  specs) and leave pinned-version capture to a future pass that
-  may parse `mix.lock` directly. Engineering reason: mix.lock is
-  a focused parser job, not a subprocess-adapter job.
-- **`gleam deps tree --invert <name>` and `--package <name>`.**
-  These are useful flags for "what depends on X" and "tree
-  rooted at X" queries. v0.1 ships the unfiltered tree;
-  filter flags land when a caller surfaces the need.
-- **`rebar3 tree --verbose`.** The verbose flag adds URL+ref
-  for git/hg deps. v0.1 always runs without verbose; verbose
-  output earns its place when a caller requests git-ref
-  capture for non-hex deps. Engineering reason: the non-verbose
-  shape covers the typical hex-only case and the parser
-  surface is simpler.
 - **Concurrent multi-tool probing.** A multi-language workspace
-  (Mix project with a Gleam sub-package) might want to probe
-  both. v0.1 ships the per-tool wrappers; orchestration is the
-  caller's. A future `probe_all` helper that fans out and
-  merges trees lands when the multi-tool combiner question in
-  `erly-project` is resolved.
+  (Mix project with a Gleam sub-package) may want to probe
+  both tools and merge the results. Engineering reason: the
+  merged-tree shape depends on how `erly-project` resolves
+  multi-tool project discovery (open question 1 in that
+  crate's scope doc); the combiner cannot be designed here
+  before the upstream question is answered.
+
+### Known gaps
+
+- **`rebar3 tree --verbose`.** The verbose flag makes rebar3
+  emit git/hg URL and ref for SCM deps (e.g. `(git /url ref)`
+  instead of `(git repo)`). The `SourceTag::Git` and
+  `SourceTag::Hg` variants already carry optional `url` and
+  `ref_` fields, but the non-verbose grammar the v0.1 parser
+  handles never populates them. A supply-chain auditor
+  probing rebar3 projects with git deps would expect the URLs
+  from the tree. The gap has a workaround (read `rebar.lock`
+  via `erly-project-lock`, or `rebar.config`), but the tree
+  output itself is incomplete for SCM deps. Adding verbose
+  support is a grammar extension in `parse_rebar3_source_tag`
+  plus a subprocess-flag option; the cost is moderate, not
+  blocking.
 
 ## Definition of done for v0.1
 
@@ -390,14 +399,14 @@ output.
 
 ## Open questions
 
-1. **Mix lockfile capture.** Mix's `deps.tree` reports
-   requirements not pins; pinned versions live in `mix.lock`.
-   v0.1 surfaces requirements via `VersionSpec::Requirement`.
-   Whether pinned-version capture lands as (a) a separate
-   `erly-mix-lock` format crate, (b) an extension to
-   `erly-project`, or (c) a method on this crate that reads
-   the lockfile after running `deps.tree` is unresolved.
-   Decision waits on the first caller that surfaces the need.
+1. **Mix pinned-version convenience.** Mix's `deps.tree`
+   reports requirements, not pins; pinned versions live in
+   `mix.lock`. `erly-project-lock` parses `mix.lock` and is
+   the canonical source for Mix pins. Whether this crate
+   should grow a convenience helper that merges tree output
+   with lockfile pins in one call is open: it depends on
+   whether callers want the merge done for them or prefer to
+   compose the two crates explicitly.
 2. **Multi-tool combiner.** When a Mix project contains a Gleam
    sub-package or vice versa, how do callers want the
    combined tree? Open in `erly-project` (multi-tool
