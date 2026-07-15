@@ -80,12 +80,13 @@ contributes only the blocking-node type wiring.
 ### Out of domain
 
 Inherits `erly-pg-host-core`'s out-of-domain entries: `which_local_groups`,
-pg2, and task ownership.
+pg2, task ownership, and cross-node registered-name monitoring
+(`monitor_named`).
 
 ### Deferred (with engineering reason)
 
-Inherits `erly-pg-host-core`'s deferred entries: outbound `MonitorP` and the
-live caller<->OTP interop test.
+Inherits `erly-pg-host-core`'s deferred entries: the live caller<->OTP
+interop test and the v0 wire-form oracle differential.
 
 ## Runtime stance
 
