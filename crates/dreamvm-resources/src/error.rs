@@ -27,9 +27,7 @@ pub enum ResourceError {
 
     /// The resource is **poisoned**: a thread panicked while holding the
     /// internal lock, so the wrapped value may be in a torn / half-updated
-    /// state. Access is refused rather than handing back possibly-corrupt data
-    /// (NIF-3 P3: a poisoned resource behaves as a dead resource -- a defined
-    /// error, never undefined behaviour).
+    /// state. Access is refused rather than handing back possibly-corrupt data.
     ///
     /// A poisoned resource is also observably closed (`is_closed()` is `true`),
     /// so callers that only branch on closed-ness need no new arm.

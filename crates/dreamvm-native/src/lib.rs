@@ -5,6 +5,31 @@
 //! introspection APIs. BEAM-capable builds also expose BIF authoring, typed
 //! imports, application configuration, NIF interception, and runtime bundles.
 //!
+//! Start with [`DreamConfig::new`](crate::embed::DreamConfig::new) when the
+//! application needs only native Rust processes:
+//!
+//! ```no_run
+//! use dreamvm_native::prelude::*;
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let dream = Dream::start_blocking(DreamConfig::new())?;
+//!     let node = dream.node().clone();
+//!     // Clone `node` into the threads or tasks that need the VM.
+//!     drop(node);
+//!     dream.stop_blocking();
+//!     Ok(())
+//! }
+//! ```
+//!
+//! [`DreamConfig::new`](crate::embed::DreamConfig::new) starts with an empty
+//! BEAM code path even when the `beam` Cargo feature is enabled. Add a
+//! `RuntimeBundle` or filesystem library directories when the VM should load
+//! Erlang, Elixir, Gleam, or application modules.
+//!
+//! ## A typed service
+//!
+//! Typed requests let Rust callers and BEAM code share the same protocol:
+//!
 //! ```no_run
 //! use dreamvm_native::prelude::*;
 //!
@@ -51,23 +76,23 @@
 //! ```
 //!
 //! [`Request`](crate::messaging::Request) associates the request term with its
-//! reply type. The same protocol works with a Rust
-//! [`Node`](crate::process::Node), a native service, or an Erlang or Elixir
-//! caller.
+//! reply type. A [`Node`](crate::process::Node), a native service, or Erlang and
+//! Elixir code can all use that term protocol.
 //!
 //! ## Features
 //!
-//! The default `beam` feature provides the complete VM and implies
-//! `native-processes`. To use only DREAM's Rust process model:
+//! The default `beam` feature includes BEAM execution and implies
+//! `native-processes`. To compile only DREAM's Rust process model:
 //!
 //! ```toml
 //! # From a sibling DREAM checkout; the crates are not published yet.
 //! dreamvm-native = { path = "../dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
 //! ```
 //!
-//! That build retains pids, mailboxes, links, monitors, supervision, and all
-//! three native process homes. It omits bytecode execution, BIFs, ETS, ports,
-//! distribution, code loading, and runtime bundles.
+//! That build retains pids, mailboxes, links, monitors, supervision, and the
+//! async-task, OS-thread, and scheduler-fiber process homes. It omits bytecode
+//! execution, BIFs, ETS, ports, distribution, code loading, and runtime
+//! bundles.
 //!
 //! ## Choose an API
 //!
@@ -152,8 +177,7 @@ pub mod interception {
 pub mod codec {
     //! Convert Rust values to and from BEAM terms.
     //!
-    //! **Stability: candidate.** The API is usable now but may still change
-    //! before 1.0.
+    //! **Stability: candidate.** The API may still change before 1.0.
     //!
     //! `#[derive(Encode, Decode)]` defines a term shape for a Rust type.
     //! `Vec<u8>` follows the generic list encoding; use [`Bytes`] when the
@@ -295,10 +319,15 @@ pub mod embed {
     //! also configure the VM environment and runtime bundle. [`Dream::node`]
     //! returns its typed [`Node`](crate::process::Node) handle, and
     //! [`Dream::stop`] runs the bounded application drain and reports a
-    //! [`ShutdownOutcome`]. With `beam`, [`DreamConfigNodeExt::named_node`]
+    //! [`ShutdownOutcome`]. With `beam`, `DreamConfigNodeExt::named_node`
     //! attaches one VM-local named distribution service without implicit peer
-    //! connections. [`LocalCluster`] composes several such VMs into an explicit
+    //! connections. `LocalCluster` composes several such VMs into an explicit
     //! in-process full mesh with shared EPMD ownership.
+    //!
+    //! The Cargo feature selects which capabilities can be configured; the
+    //! [`DreamConfig`] selects what each VM actually loads. A fresh config has
+    //! an empty code path and is ready for native Rust processes. Runtime
+    //! bundles and library directories add BEAM code explicitly.
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
@@ -486,8 +515,9 @@ pub mod imports {
     //! body's `&mut dyn `[`EnvOps`](crate::env::EnvOps). Every wrapper returns
     //! `Result<T, `[`ImportError`]`>` because the boundary can fail.
     //!
-    //! Import-target validation remains a runtime boot concern, so its internal
-    //! status type is not part of this facade.
+    //! Import targets are checked when the VM starts. A missing target fails
+    //! boot in strict mode; otherwise the generated wrapper reports
+    //! [`ImportError`] when called.
     pub use dreamvm_messaging::EnvImportHost;
     pub use dreamvm_nif::ImportError;
     pub use dreamvm_nif_derive::native_beam_module as beam_module;
@@ -576,8 +606,7 @@ pub mod introspection {
 /// imports, application configuration, interception, runtime bundles, and
 /// native child registration.
 ///
-/// Runtime plumbing and hidden macro support are intentionally excluded. The
-/// surface inventory check keeps this prelude aligned with the facade modules.
+/// Runtime plumbing and hidden macro support are intentionally excluded.
 pub mod prelude {
     #[cfg(feature = "beam")]
     pub use crate::bif::{

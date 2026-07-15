@@ -13,6 +13,18 @@ Application code should normally depend on this crate alone. Add `dreamvm-test`
 as a development dependency when a test needs a VM facade, inline source
 compilation, committed `.beam` fixtures, or a differential oracle.
 
+The smallest embedded application is deliberately small:
+
+```rust
+use dreamvm_native::prelude::*;
+
+let dream = Dream::start_blocking(DreamConfig::new())?;
+let node = dream.node().clone();
+// Give `node` to the host threads or tasks that need the VM.
+dream.stop_blocking();
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 ## Feature boundary
 
 The crate exposes two additive capability levels:
@@ -26,6 +38,11 @@ The crate exposes two additive capability levels:
 BEAM surface but cannot remove the native process API. Runtime payload choices
 such as minimal, OTP, and Elixir remain assembly configuration rather than
 Cargo features.
+
+The feature set decides what the binary *can* run; `DreamConfig` decides what a
+particular VM loads. `DreamConfig::new()` starts with an empty application
+bundle and no filesystem code path. Add a `RuntimeBundle`, library directories,
+or both when that VM should load BEAM modules.
 
 The native-only normal dependency graph must not contain the VM, interpreter,
 IR, loader, code server, ETS, distribution, ports, or BIF implementation
@@ -61,9 +78,8 @@ tuples, and derived protocol types directly. `Term` remains the raw escape
 hatch; `decode_arg` and `encode_return` support dynamic conversion when a body
 intentionally chooses that lower-level form.
 
-The stability tag on each module is part of the generated surface inventory.
-`candidate` means the shape is expected to remain recognizable, while
-`experimental` means callers should expect pre-1.0 changes.
+Module docs label each group as `candidate` or `experimental`. Both may change
+before 1.0; candidate APIs have a more settled shape.
 
 ## Typed service path
 
@@ -105,7 +121,7 @@ envelopes, or system messages; it still starts through
   `__private` module. A consumer does not need direct dependencies on the
   implementation crates, even when it renames `dreamvm-native`.
 - The prelude contains the public items from every non-internal facade module.
-  `cargo xtask surface-inventory` rejects missing or unclassified exports.
+  The surface-inventory check rejects missing or unclassified exports.
 - A `ProcessHandle` stays attached to the VM that created it. Its canonical pid
   still encodes as an ordinary BEAM pid, but another VM's `Node` rejects the
   handle before delivery.

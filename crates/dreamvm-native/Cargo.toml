@@ -43,7 +43,7 @@ dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = fa
 # Named-node embedding composition. Kept behind `beam` so the native-processes
 # graph remains free of distribution and bytecode runtime dependencies.
 dreamvm-node = { path = "../dreamvm-node", optional = true }
-# The fiber tier's body handle + verbs (v0.8 D3): Fiber / Deadline / RecvTimeout.
+# The scheduler-fiber process body's handle, deadline, and receive timeout.
 dreamvm-fiber = { path = "../dreamvm-fiber" }
 # Link-time metadata for unchanged NIF wrapper packages. The public facade
 # exposes only the declaration macro; lookup and load policy stay in the VM.
@@ -52,7 +52,7 @@ dreamvm-code-server = { path = "../dreamvm-code-server", optional = true }
 erly-genserver-core = { workspace = true }
 # GenCallEnvelope is part of the raw callback signature.
 erly-node-substrate = { workspace = true }
-# The term the C1 callbacks speak (EtfTerm).
+# The term used by raw ETF callbacks.
 erly-etf = { workspace = true }
 # The identity types the host API speaks (Atom / Pid).
 erly-symbols = { workspace = true }
@@ -60,11 +60,8 @@ inventory = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-# The ONE dev-dependency: the out-of-tree embedded-VM facade. The end-to-end
-# smoke test boots a `LiveVm`, spawns the prelude-defined gen_server through the
-# `Node` handle, and calls it -- no raw `Scheduler` / `$gen_call` machinery, so
-# the manual harness deps (atom-table / bif-erlang / process / mailbox / term /
-# tokio) are gone. The "one dependency" promise now holds in the tests too.
+# The companion test facade keeps SDK tests on the same application-facing
+# paths as external consumers.
 dreamvm-test = { path = "../dreamvm-test" }
 criterion = { workspace = true }
 

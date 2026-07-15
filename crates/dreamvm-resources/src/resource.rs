@@ -28,11 +28,6 @@ use dreamvm_term::Pid;
 ///   inner value must tolerate concurrent shared references.
 /// - `'static`: resource handles may outlive the call frame that created
 ///   them; the wrapped type must not borrow from the stack.
-///
-/// This is a marker trait at v0.2. It may gain associated types or methods
-/// in later milestones (e.g. a `close_hint` associated constant that
-/// controls whether the `#[resource]` macro generates an explicit-close BIF
-/// at v0.4+).
 pub trait ResourceState: Send + Sync + 'static {}
 
 // Blanket implementation: any `Send + Sync + 'static` type is a valid
@@ -170,8 +165,8 @@ fn drop_caught<T: Send + 'static>(taken: Option<T>) {
 ///   immediately, before GC collects the last `Term` reference. After
 ///   close, all clones observe `ResourceError::AlreadyClosed`.
 ///
-/// The inner value lives on the system heap (Option B from the gc-strategy
-/// design doc) and is not traced by the VM's process-heap GC. Its `Drop`
+/// The inner value lives on the system heap and is not traced by the VM's
+/// process-heap GC. Its `Drop`
 /// runs when the last `Arc` reference is dropped -- either at explicit-close
 /// time or when the last `ResourceRef` is collected by the GC.
 pub struct Resource<T: ResourceState> {
@@ -217,8 +212,11 @@ impl<T: ResourceState> Resource<T> {
     /// Returns `true` if the resource has been closed.
     ///
     /// A resource is closed when `Resource::close` (or `ResourceRef::close`)
-    /// has been called on any clone. After close, `with_value` returns
-    /// `Err(ResourceError::AlreadyClosed)`.
+    /// has been called on any clone. A poisoned resource is also reported as
+    /// closed because its value can no longer be accessed safely. After an
+    /// explicit close, `with_value` returns
+    /// `Err(ResourceError::AlreadyClosed)`; after poisoning it returns
+    /// `Err(ResourceError::Poisoned)`.
     pub fn is_closed(&self) -> bool {
         self.inner.is_closed()
     }
@@ -257,6 +255,8 @@ impl<T: ResourceState> Resource<T> {
     ///
     /// - `ResourceError::AlreadyClosed`: the resource was closed before or
     ///   during this call.
+    /// - `ResourceError::Poisoned`: another callback panicked while it held the
+    ///   resource lock.
     pub fn with_value<F, R>(&self, f: F) -> Result<R, ResourceError>
     where
         F: FnOnce(&T) -> R,
@@ -277,10 +277,8 @@ impl<T: ResourceState> Resource<T> {
 
     /// Borrow the wrapped value mutably, applying `f` to it.
     ///
-    /// Same contract as `with_value` but provides a `&mut T` borrow.
-    /// Required by consumers that need to mutate the wrapped value (for
-    /// example, `dreamvm-rust-process::RustProcessHost::drive` calls
-    /// `RustProcess::handle_message(&mut self, ...)` through this method).
+    /// This has the same contract as [`Self::with_value`] but provides a
+    /// mutable borrow.
     ///
     /// The lock is held only for the duration of `f`; the same re-entrance
     /// and blocking-I/O warnings from `with_value` apply.
@@ -289,6 +287,8 @@ impl<T: ResourceState> Resource<T> {
     ///
     /// - `ResourceError::AlreadyClosed`: the resource was closed before or
     ///   during this call.
+    /// - `ResourceError::Poisoned`: another callback panicked while it held the
+    ///   resource lock.
     pub fn with_value_mut<F, R>(&self, f: F) -> Result<R, ResourceError>
     where
         F: FnOnce(&mut T) -> R,
@@ -307,9 +307,8 @@ impl<T: ResourceState> Resource<T> {
 
     /// Produce a type-erased `ResourceRef` pointing to the same allocation.
     ///
-    /// `ResourceRef` is the handle stored in `Term::Resource` (added to
-    /// `dreamvm-term`'s `Repr` by `dreamvm-gc` at v0.2). It allows the GC to
-    /// call `is_closed` and `force_close` without knowing `T`.
+    /// `ResourceRef` is the handle stored in a BEAM resource term. It lets the
+    /// collector close the resource without knowing `T`.
     ///
     /// This call increments the `Arc` strong count; `strong_count()` will
     /// reflect the new clone.
@@ -328,18 +327,14 @@ impl<T: ResourceState> Resource<T> {
         self.inner.type_name
     }
 
-    /// Recover a typed `Resource<T>` from a type-erased [`ResourceRef`] (the
-    /// NIF-3 typed-decode path; `enif_get_resource` analog).
+    /// Recover a typed `Resource<T>` from a type-erased [`ResourceRef`].
     ///
-    /// Succeeds only for a `ResourceRef` whose backing allocation is a
-    /// `ResourceInner<T>` for exactly this `T` -- i.e. a resource created
-    /// through `Resource::<T>::new*`. The returned handle shares the same
-    /// allocation (same `strong_count` family), it is not a copy.
+    /// Succeeds only for a ref created from a `Resource<T>` with exactly the
+    /// same `T`. The returned handle shares the allocation; it does not copy
+    /// the value.
     ///
-    /// Custom `ErasedResource` implementors that store their concrete type
-    /// directly (e.g. `CountersResource`) are NOT `Resource<T>`-wrapped, so this
-    /// returns `TypeMismatch` for them; those use
-    /// [`ResourceRef::as_erased_any`] + `downcast_ref` instead.
+    /// A custom type-erased resource that was not wrapped in `Resource<T>`
+    /// returns [`ResourceError::TypeMismatch`].
     ///
     /// # Errors
     ///
@@ -376,13 +371,12 @@ impl<T: OnOwnerDown> Resource<T> {
     /// Create a NIF resource that is both counted (`dreamvm:resource_info`) and
     /// **owner-down tracked**: when the process that created it exits, its
     /// [`OnOwnerDown::on_owner_down`] hook fires during the exit sweep, before
-    /// the GC force-close (NIF-3).
+    /// the GC force-close.
     ///
-    /// Ownership is attributed to the process currently being driven on this
-    /// scheduler slot (`owning_pid_attribution`, the same ambient-pid stamp the
-    /// socket resources use). Called off a scheduler slot (unit tests, HO-BIF
-    /// re-entries) there is no owner to attribute, so owner-down tracking is
-    /// skipped -- the resource is still counted and still GC-collected normally.
+    /// When called from a native function, ownership is assigned to the current
+    /// BEAM process. Without a current process context, the resource remains
+    /// counted and collectable but has no owner-down registration. Use
+    /// [`Self::track_owner`] when the owner is known explicitly.
     pub fn new_owned(value: T) -> Self {
         let res = Self {
             inner: Arc::new(ResourceInner::new_counted(value, T::live_count())),
@@ -408,7 +402,7 @@ impl<T: OnOwnerDown> Resource<T> {
 /// A `ResourceInner<T>` whose `T` opts into owner-down cleanup can be fired by
 /// the (type-erased) owner registry. The hook runs the user's
 /// [`OnOwnerDown::on_owner_down`] once, caught so a panicking hook poisons the
-/// resource rather than unwinding into the scheduler (P3/P7).
+/// resource rather than unwinding into the scheduler.
 impl<T: OnOwnerDown> OwnerDownHook for ResourceInner<T> {
     fn fire_owner_down(&self, owner: &Pid) {
         // Hold the lock across the hook so it is mutually exclusive with

@@ -7,10 +7,8 @@
 //!
 //! 2. `end_to_end` spawns typed, raw, and async services through `Node` and
 //!    calls them with `Node::call_blocking`.
-//!    The embedder's surface is now the persistent-Vm facade
-//!    (`dreamvm_test::LiveVm`, the ONE dev-dependency) + the prelude's `Node`:
-//!    no hand-rolled `Scheduler` bootstrap, no `$gen_call` term construction (the
-//!    v0.8 C3 collapse).
+//!    The test uses `dreamvm_test::LiveVm` plus the prelude's `Node`, without
+//!    reaching into scheduler setup or constructing `$gen_call` envelopes.
 
 #![cfg(feature = "beam")]
 
@@ -106,7 +104,7 @@ mod author_surface {
     type NamesAtom = Atom;
     type NamesPid = Pid;
 
-    // D1/D2: the async + thread process tiers (the bare, non-gen_server homes).
+    // The async-task and OS-thread process homes.
     type NamesProcessSpec<H> = ProcessSpec<H>;
     type NamesAsyncCtx = AsyncCtx;
     type NamesThreadCtx = ThreadCtx;
@@ -115,8 +113,8 @@ mod author_surface {
     type NamesSpawnProcessError = SpawnProcessError;
     fn names_exit_reason_ext<R: ExitReasonExt>() {}
 
-    // D3: the fiber (`sync`) tier -- the body handle + its deadline / timeout
-    // types (the receive verbs are inherent methods on `Fiber`).
+    // The scheduler-fiber process home. Receive operations are inherent methods
+    // on `Fiber`; the supporting deadline and timeout types are in the prelude.
     type NamesFiber<'y> = Fiber<'y>;
     type NamesDeadline = Deadline;
     type NamesFiberRecvTimeout = FiberRecvTimeout;
@@ -134,7 +132,7 @@ mod author_surface {
     type NamesRuntimeArchiveError = RuntimeArchiveError;
     type NamesRuntimeProfile = RuntimeProfile;
 
-    // C6: the typed BEAM-config surface (the imports' config twin).
+    // Typed BEAM application configuration.
     type NamesAppEnvError = AppEnvError;
 
     type NamesResource<T> = Resource<T>;
@@ -162,7 +160,7 @@ mod author_surface {
         );
     }
 
-    // --- introspection: the typed BEAM-side reads (E3). The `Env` verbs
+    // --- introspection: typed BEAM-side reads. The `Env` verbs
     //     (`registered` / `nodes` / `process_summary` / `memory`) are inherent
     //     methods on the already-named `Env`; here we name their typed results
     //     and their public read error. ---
@@ -470,10 +468,8 @@ mod end_to_end {
         assert_eq!(dream_b.stop_blocking(), ShutdownOutcome::Drained);
     }
 
-    // The D1 async tier reached one-dependency-only: a `ProcessSpec::async_task`
-    // process DEFINED with prelude imports (its body answers a `Delivery::Call`
-    // through its context), SPAWNED through `Node::spawn_process`, and CALLED by its
-    // registered name. Mirrors the TypedCounter proof for the bare-tier home.
+    // A prelude-defined async process can answer a typed call through its
+    // context and be addressed by its registered name.
     #[test]
     fn a_prelude_defined_async_tier_process_answers_a_call() {
         let vm = dreamvm_test::LiveVm::new();

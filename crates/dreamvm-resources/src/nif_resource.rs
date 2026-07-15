@@ -1,5 +1,4 @@
-//! NIF resource lifecycle traits and the `dreamvm:resource_info` type registry
-//! (NIF-3).
+//! NIF resource lifecycle traits and the `dreamvm:resource_info` type registry.
 //!
 //! Two traits sit on top of the generic [`Resource<T>`](crate::Resource)
 //! substrate:
@@ -45,7 +44,7 @@ pub trait NifResource: Send + Sync + 'static {
     fn live_count() -> &'static AtomicUsize;
 }
 
-/// Opt-in owner-exit cleanup for a NIF resource (NIF-3).
+/// Opt-in owner-exit cleanup for a NIF resource.
 ///
 /// A resource implementing this is tracked by the per-VM owner-down registry
 /// when created via [`Resource::new_owned`](crate::Resource::new_owned). When
@@ -64,7 +63,7 @@ pub trait NifResource: Send + Sync + 'static {
 ///   drained), then force-close and eventually `Drop` run. Make the effects
 ///   idempotent so "owner-down then GC-close" does not double-fire (aborting an
 ///   already-aborted task, flushing an already-flushed buffer, ...).
-/// - **Panics** are caught (P7): a panicking hook is contained and does not
+/// - **Panics** are caught: a panicking hook is contained and does not
 ///   unwind into the exit sweep; the resource proceeds to normal teardown.
 pub trait OnOwnerDown: NifResource {
     /// Release owner-visible state as `owner` exits. See the trait contract.
