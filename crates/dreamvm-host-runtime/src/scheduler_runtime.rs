@@ -460,13 +460,16 @@ impl SchedulerRuntime {
         &self.node
     }
 
-    /// Fence work accepted by this VM before the call and drive finite runnable
-    /// scheduler work until the run queue drains.
+    /// Consume work accepted on this runtime's ingress lane before the call and
+    /// drive finite runnable scheduler work until the run queue drains.
     ///
     /// This is a runtime boundary barrier, not a VM shutdown: parked processes,
     /// future timers, and long-lived idle native hosts remain alive and do not
-    /// hold it open. Returns `false` only if the scheduler stopped before it
-    /// could acknowledge the fence.
+    /// hold it open. At more than one scheduler, an accepted effect routed to a
+    /// different owner may still be waiting in that owner's inbox when the
+    /// ingress marker is acknowledged; this is not a general read-after-effect
+    /// fence. Returns `false` only if the scheduler stopped before it could
+    /// acknowledge the marker.
     pub fn quiesce(&self) -> bool {
         self.quiesce_state().is_some()
     }

@@ -133,12 +133,14 @@ an unavailable external prerequisite.
 
 ## Current assembly
 
-The release manifest selects the `elixir` runtime profile, compiles and embeds
-the Phoenix application graph, and links the `dreamvm-tokenboard` Rust crate.
-The rollout variant selects the crate's `rule-v1-3` Cargo feature, producing a
-second executable with a different assembly manifest digest and tokenizer
-behavior. The acceptance cluster starts both variants without source-tree code
-paths.
+The release manifest selects the `elixir` runtime profile, embeds the Phoenix
+application graph, and links the `dreamvm-tokenboard` Rust crate. Its producer
+currently uses the pinned host Mix wrapper because DREAM's self-hosted compiler
+path is still too slow for this graph; the smaller producer fixtures exercise
+the default self-hosted path. The rollout variant selects the crate's
+`rule-v1-3` Cargo feature, producing a second executable with a different
+assembly manifest digest and tokenizer behavior. The acceptance cluster starts
+both variants without source-tree code paths.
 
 The separate development manifest leaves the Phoenix graph on the filesystem
 for fast source recompilation. The Phoenix reload scenario starts the framework

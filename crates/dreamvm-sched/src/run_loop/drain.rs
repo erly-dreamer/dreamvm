@@ -2186,12 +2186,13 @@ impl Scheduler {
     /// host thread, there is no deadlock -- the same cross-thread handshake the
     /// `HostOp` effect channel uses, just bidirectional.
     ///
-    /// Called at slot entry from [`Self::run_one`], ordered immediately after
-    /// `drain_host_ops` so a query issued in the same logical turn as a
-    /// preceding effect (e.g. `register` then a liveness gate) reads the table
-    /// state the effect produced. Non-blocking: `try_recv` returns immediately
-    /// on an empty channel, which is every slot until a query host drives it,
-    /// so N=1 behaviour is byte-identical.
+    /// Called at slot entry from [`Self::run_one`], immediately after
+    /// `drain_host_ops`. This provides effect-before-query ordering when both
+    /// operations apply on this scheduler. It does not order a query against
+    /// an earlier effect that the host-op pass routed to another scheduler;
+    /// that requires an applied-effect acknowledgement from the destination.
+    /// Non-blocking: `try_recv` returns immediately on an empty channel, which
+    /// is every slot until a query host drives it.
     ///
     /// # The query -> primitive mapping
     ///

@@ -59,13 +59,14 @@ Owner: mixed-language assembly and code loading in the
 The default self-hosted Mix path has no practical large-Phoenix acceptance
 proof yet. The producer is making progress rather than waiting on child-command
 or Mix orchestration: an isolated `Plug.Debugger` compile completes on DREAM,
-but takes about 25 seconds where the pinned host Elixir completes in about one
-second. A synthetic EEx-backed module also remains superlinear: 25, 50, 100,
-and 200 expressions take roughly 0.4, 1.0, 2.8, and 11.3 seconds.
+but the current measured baseline is 15.85 seconds versus 0.79 seconds on the
+pinned reference runtime. The EEx-200 compiler workload takes 3.982 seconds on
+DREAM. See [the maintained performance status](../perf/status.md#application-compiler-workload)
+for the current numbers rather than treating these snapshots as release claims.
 
-Large-map message copies no longer rebuild every detached HAMT entry; that
-removed one major cost and more than halved the 100-expression result. It did
-not remove the compiler-form throughput cliff. The Tokenboard release fixture
+Borrowing ordinary closures through the wire-fun resolver reduced work in both
+benchmarks, but did not remove the compiler-form throughput cliff. The
+Tokenboard release fixture
 therefore continues to use an explicit pinned host-Mix wrapper so artifact
 assembly and runtime acceptance remain separate from this workload. Do not
 treat that wrapper as proof that the default producer handles the graph. Keep a
