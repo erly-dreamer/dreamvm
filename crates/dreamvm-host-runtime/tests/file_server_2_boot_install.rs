@@ -12,7 +12,7 @@
 //!
 //! 1. [`install_file_server_2`] does the full new -> `spawn_rust_process` ->
 //!    `start` -> `install_rust_host` sequence against a real [`Scheduler`].
-//! 2. A real BEAM caller process is parked (status `Waiting`) on the reply.
+//! 2. A synthetic caller mailbox provides the reply destination.
 //! 3. The `'$gen_call'` envelope is delivered to the resolved `file_server_2`
 //!    name via `ProcessTable::send` (what `gen_server:call` does after
 //!    `whereis`).
@@ -20,7 +20,7 @@
 //!    forwards the envelope to the host, which serves the file from a real
 //!    on-disk sandbox and replies via `HostOp::Reply`.
 //! 5. `run_one` (the adjacent `drain_host_ops`) delivers `{Tag, {ok, Bin}}` into
-//!    the caller's mailbox and unparks it.
+//!    the caller's mailbox.
 //!
 //! No mocks, no manual `host.drive`: the scheduler drives the host, which is the
 //! exact wiring a booted node relies on.
@@ -32,7 +32,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::install_file_server_2;
-use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
+use dreamvm_process::{RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
 use erly_file_host_core::{FileHostConfig, FileRoot};
@@ -95,14 +95,9 @@ fn install_file_server_2_serves_read_file_under_run_one() {
         "install_file_server_2 must register file_server_2 to the supervisor pid"
     );
 
-    // A caller process parked on the reply (what gen_server:call does after
-    // sending the envelope).
+    // A synthetic caller mailbox receives the reply. This test does not install
+    // an interpreter task; runnable wake behavior has scheduler-level coverage.
     let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched
-        .process_table_mut()
-        .get_mut(&caller_pid)
-        .expect("caller spawned")
-        .status = ProcessStatus::Waiting;
 
     let mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("3-word ref");
 
@@ -148,16 +143,6 @@ fn install_file_server_2_serves_read_file_under_run_one() {
         }
         other => panic!("expected {{ok, Binary}}, got {other:?}"),
     }
-
-    // The caller was unparked by the reply (Waiting -> Runnable).
-    assert_eq!(
-        sched
-            .process_table()
-            .get(&caller_pid)
-            .map(|p| p.status.clone()),
-        Some(ProcessStatus::Runnable),
-        "the HostOp::Reply must unpark the parked caller"
-    );
 }
 
 /// Drive `run_one` until the caller's mailbox holds a message, returning it.

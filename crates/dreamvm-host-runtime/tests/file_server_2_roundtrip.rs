@@ -18,7 +18,7 @@
 //! 2. `SupervisedFileHost::start` registers `file_server_2 -> supervisor_pid`
 //!    (a `HostOp::Register`) and launches the tokio drive task. `run_one`
 //!    drains the register so `whereis_name(file_server_2)` resolves.
-//! 3. A "caller" process parks (status `Waiting`); we synthesize the
+//! 3. A synthetic caller mailbox receives the reply; we build the
 //!    `{'$gen_call', {CallerPid, Mref}, {read_file, "hello.txt"}}` envelope and
 //!    `ProcessTable::send` it to the supervisor pid (what `gen_server:call`
 //!    does after `whereis`).
@@ -26,9 +26,7 @@
 //!    `handle_message` forwards the envelope to the drive task.
 //! 5. The drive task decodes the envelope, reads the file, and replies via the
 //!    substrate -> `HostOp::Reply { from: ServerPid, to: CallerPid, ... }`.
-//! 6. `run_one` drains the reply: it lands in the caller's mailbox and flips
-//!    the caller `Waiting -> Runnable` (the parked `receive {Mref, Reply}`
-//!    would now match).
+//! 6. `run_one` drains the reply into the caller's mailbox.
 
 #![cfg(feature = "beam")]
 
@@ -37,7 +35,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{SubstrateWiring, SupervisedFileHost};
-use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
+use dreamvm_process::{RegName, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
@@ -132,13 +130,9 @@ fn local_gen_call_to_file_server_2_round_trips() {
         "file_server_2 must bind to the supervisor pid (the driven mailbox)"
     );
 
-    // (4) A caller process that parks on the reply.
+    // (4) A synthetic caller mailbox receives the reply. This fixture has no
+    // interpreter task; runnable wake behavior has scheduler-level coverage.
     let caller_pid = sched.process_table_mut().spawn(SpawnOpts::default());
-    sched
-        .process_table_mut()
-        .get_mut(&caller_pid)
-        .expect("caller spawned")
-        .status = ProcessStatus::Waiting;
 
     // The gen_server:call tag: a bare monitor Ref (local path).
     let mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("3-word ref");
@@ -201,17 +195,6 @@ fn local_gen_call_to_file_server_2_round_trips() {
         }
         other => panic!("expected {{ok, Binary}}, got {other:?}"),
     }
-
-    // And the caller was unparked (Waiting -> Runnable) by the HostOp::Reply
-    // wakeup -- the parked `receive {Mref, Reply}` would now re-run.
-    assert_eq!(
-        sched
-            .process_table()
-            .get(&caller_pid)
-            .map(|p| p.status.clone()),
-        Some(ProcessStatus::Runnable),
-        "HostOp::Reply must unpark the parked gen_server:call caller"
-    );
 }
 
 /// Poll `run_one` until the caller's mailbox holds a message, returning it.
