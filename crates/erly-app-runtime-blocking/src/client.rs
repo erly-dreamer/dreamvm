@@ -58,7 +58,7 @@ impl<A: Adapter> AppRuntimeClient<A> {
     /// triple: chain several client constructors on a single
     /// connection without re-running EPMD lookup + dist handshake.
     /// Also the entry point tests use to drive the lifecycle through a
-    /// recording `erly_otp_harness::mock::MockAdapter`.
+    /// mock adapter.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self(BlockingClient::with_adapter(adapter, rpc, peer_info))
     }
