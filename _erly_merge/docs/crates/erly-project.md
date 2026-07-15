@@ -29,13 +29,13 @@ subprocess-driven: we read the build configuration files
 (`mix.exs`, `rebar.config`, `gleam.toml`) and do a minimal
 heuristic scan to extract the project's name, umbrella structure,
 and dep declarations. We do **not** invoke `mix`, `rebar3`, or
-`gleam` from this crate. The "probe-tool" pattern (run the build
-tool, capture its output) is a deferred follow-on; v0.1 ships
-heuristic detection because (a) the heuristics are simple and
-predictable, (b) they work on machines without the build tool
-installed (a frequent state on read-only analysis runs and CI),
-and (c) the heuristic discovery captures everything a tool builder
-typically needs without subprocess complexity.
+`gleam` from this crate. The subprocess-driven dependency-tree
+probe lives in `erly-project-probe` (which has shipped); this
+crate ships heuristic detection because (a) the heuristics are
+simple and predictable, (b) they work on machines without the
+build tool installed (a frequent state on read-only analysis
+runs and CI), and (c) the heuristic discovery captures everything
+a tool builder typically needs without subprocess complexity.
 
 The crate is **not** a build system. It does not compile, fetch
 dependencies, or execute build steps. It surfaces shape; callers
@@ -43,10 +43,10 @@ do the work.
 
 References:
 
-- `https://hexdocs.pm/elixir/Mix.html` — Mix conventions.
-- `https://rebar3.org/docs/` — rebar3 conventions.
-- `https://gleam.run/writing-gleam/` — Gleam project structure.
-- Prior-art Rust/BEAM analyser project loader —
+- `https://hexdocs.pm/elixir/Mix.html`: Mix conventions.
+- `https://rebar3.org/docs/`: rebar3 conventions.
+- `https://gleam.run/writing-gleam/`: Gleam project structure.
+- Prior-art Rust/BEAM analyser project loader:
   prior-art reference for the heuristic detection pipeline
   (port without the salsa pieces).
 
@@ -128,7 +128,7 @@ pub struct Dep {
     /// unknown).
     pub source: DepSource,
     /// Resolved location on disk if the dep has been fetched/
-    /// built. Always `None` here -- this crate reports declared
+    /// built. Always `None` here: this crate reports declared
     /// shape, not resolved shape. The field is retained so a
     /// caller that resolves can populate it on the same `Dep`
     /// type rather than introducing a parallel one.
@@ -209,14 +209,15 @@ pub enum ProjectError {
   belong in a separate JS-ecosystem tool, not in the BEAM-focused
   erly surface.
 
-- **Subprocess invocation of `mix`, `rebar3`, or `gleam`.** v0.1
-  ships heuristic detection. A future "probe-tool" adapter (a
-  separate crate, e.g. `erly-project-probe`) shells out for the
-  cases heuristics cannot handle (custom config evaluation in
-  `mix.exs`, complex rebar config plugins). Out-of-domain for
-  this crate because the probe-tool flavour involves I/O of a
-  different shape (subprocess, environment variables) and
-  belongs in a focused adapter.
+- **Subprocess invocation of `mix`, `rebar3`, or `gleam`.** This
+  crate ships heuristic detection only. `erly-project-probe` has
+  shipped for subprocess-driven dependency-tree capture (`mix
+  deps.tree`, `rebar3 tree`, `gleam deps tree`); full config
+  evaluation (evaluating `mix.exs` / `rebar.config` via the build
+  tool) is not yet handled by any crate. Out-of-domain for this
+  crate because the subprocess flavour involves I/O of a different
+  shape (subprocess, environment variables) and belongs in a
+  focused adapter.
 - **Building / fetching deps.** Read-only enumeration; we do not
   invoke the build tool. Tool builders that want to ensure a
   project is built drive that themselves.
@@ -243,8 +244,8 @@ declaration shapes per ecosystem:
   entry:
   - Version requirement: `{:phoenix, "~> 1.7"}` ->
     `Registry` + `requirement`.
-  - Requirement with options: `{:plug_cowboy, "~> 2.5", only: :prod}`
-    -- option keys (`only:`, `runtime:`, `optional:`, `override:`,
+  - Requirement with options: `{:plug_cowboy, "~> 2.5", only: :prod}`.
+    Option keys (`only:`, `runtime:`, `optional:`, `override:`,
     ...) are ignored; the requirement is read.
   - Path: `{:my_lib, path: "../my_lib"}` -> `Path`.
   - GitHub shorthand: `{:dep, github: "owner/repo"}` -> `Git` with
@@ -287,14 +288,15 @@ declaration shapes per ecosystem:
   `mix.exs` `deps/0` and the root `rebar.config` `{deps, ...}`.
   Per-app deps declared in `apps/<app>/mix.exs` /
   `apps/<app>/rebar.config` are not merged into the project's
-  `deps` vec. Engineering reason: both Mix and rebar3 merge
+  `deps` vec.   Engineering reason: both Mix and rebar3 merge
   per-app deps with root deps at build time under non-obvious
   precedence (per-app overrides, profile interactions), and
-  modelling that merge statically -- which app a merged dep
-  belongs to, how a root/app version conflict resolves -- is its
-  own design pass. The root deps are the common single-config
-  case; the per-app split lands when a caller needs per-app dep
-  attribution.
+  modelling that merge statically (which app a merged dep
+  belongs to, how a root/app version conflict resolves) is
+  its own design pass. The root deps are the common
+  single-config case; the per-app merge has no committed
+  fixtures and the merge semantics vary across build-tool
+  versions.
 - **Dynamically-constructed deps lists and inline `project/0`
   deps.** The Mix scan parses the literal list returned by a
   `def deps` / `defp deps` function. A list built with
@@ -315,8 +317,11 @@ declaration shapes per ecosystem:
   pattern in the `def project` block. If a project's `mix.exs`
   computes its app name dynamically (e.g. via a function call),
   we fall back to the directory name. Engineering reason:
-  full evaluation requires shelling out to `elixir` (the
-  probe-tool path), which lives in a separate adapter crate.
+  full evaluation requires shelling out to `elixir`, which
+  involves subprocess I/O of a different shape from heuristic
+  file reading. `erly-project-probe` has shipped for
+  dependency-tree capture but does not yet evaluate `mix.exs`
+  config.
 - **Full rebar.config Erlang term parsing (macros / includes).**
   Dependency extraction parses the `{deps, [...]}` term with a
   small in-crate Erlang-term tokenizer (literal terms only);
@@ -324,18 +329,21 @@ declaration shapes per ecosystem:
   Neither evaluates rebar.config as a full Erlang program: macro
   expansion (`?MACRO`), `{include_lib, "..."}` includes, and
   computed terms are not resolved. Engineering reason: full
-  evaluation requires the Erlang preprocessor / term evaluator
-  (the probe-tool path, `erly-project-probe`), and the literal
-  forms cover the common single-file `rebar.config`. A
+  evaluation requires the Erlang preprocessor / term evaluator,
+  which involves subprocess I/O of a different shape from
+  heuristic file reading. The literal forms cover the common
+  single-file `rebar.config`. A
   `erly-erl-term`-driven full parse earns its place when a
   real-world project's deps are macro-expanded or include-driven;
   add it then.
 - **Per-environment Mix/rebar3 build profile selection.** v0.1
   always reports the default profile (`dev` for Mix, `default`
-  for rebar3). Custom-profile selection lands when a caller
-  surfaces the need. Engineering reason: the default covers the
-  typical analysis case; custom profiles are deployment-shape
-  concerns.
+  for rebar3). Engineering reason: custom-profile dep sets are
+  declared in separate config files (`config/config.exs`,
+  `config/dev.exs`, `config/prod.exs` for Mix; `{profiles, [...]}`
+  for rebar3) with non-trivial merge semantics that mirror the
+  per-app deps deferral. The default profile covers the typical
+  analysis case.
 - **`apps_path` / `project_app_dirs` extraction.** v0.1
   conventionally checks for an `apps/` directory and treats it
   as an umbrella / multi-app marker. Custom paths declared in
@@ -404,14 +412,14 @@ declaration shapes per ecosystem:
   `Hg` / `Path` / `Unknown`).
 - Real-fixture corpus: at minimum 5 committed project trees
   under `crates/erly-project/tests/fixtures/`:
-  - `mix_single/` — single-app Mix project (with a `deps/0`
+  - `mix_single/`: single-app Mix project (with a `deps/0`
     function exercising every Mix dep shape).
-  - `mix_umbrella/` — umbrella Mix project with two apps.
-  - `rebar3_single/` — single-app rebar3 project (with a
+  - `mix_umbrella/`: umbrella Mix project with two apps.
+  - `rebar3_single/`: single-app rebar3 project (with a
     `{deps, ...}` term exercising every rebar3 dep shape).
-  - `rebar3_multi/` — multi-app rebar3 project (with root-level
+  - `rebar3_multi/`: multi-app rebar3 project (with root-level
     deps).
-  - `gleam_minimal/` — minimal Gleam project (with `gleam.toml`
+  - `gleam_minimal/`: minimal Gleam project (with `gleam.toml`
     declaring version / path / git deps plus a dev-dependency).
   Each fixture is a small, hand-built directory tree with
   realistic config files. Build files exercise the detection
@@ -441,9 +449,7 @@ genuine I/O failure).
 - Budget: under 50 milliseconds per `detect` call on a typical
   project tree. Dominated by directory listing and file reads;
   the heuristic scans themselves are linear in file size.
-- Benchmarks: not earned at v0.1. Same posture as the phase-7.5
-  view crates: measurement comes when a caller surfaces a
-  workload the budget needs to be defended against.
+- Benchmarks: deferred-with-trigger per ADR 0015.
 
 ## Test strategy
 
@@ -468,8 +474,9 @@ genuine I/O failure).
   OTP wire format or upstream oracle-backed decoder to inherit
   from. The "reference implementation" is the build tool's own
   behaviour; for the heuristic paths covered here, real fixtures
-  pin the behaviour. The subprocess-driven path is covered by
-  `erly-project-probe`, which carries its own ADR-0008 oracle.
+  pin the behaviour. Subprocess-driven dependency-tree capture
+  lives in `erly-project-probe`, which carries its own
+  ADR-0008 oracle.
 - **No fuzz target.** Input space is well-bounded by the build
   config file shapes. Fuzzing the heuristic scanner earns its
   place when a real-world project trips it.
@@ -495,10 +502,13 @@ input.
    umbrella structure by directory presence; custom paths via
    `apps_path:` config keys land when a real project trips the
    default.
-3. **Probe-tool adapter shape.** When the probe-tool follow-on
-   lands, it likely sits in a separate `erly-project-probe`
-   adapter crate that shells out to `mix` / `rebar3` / `gleam`
-   for the cases heuristics cannot cover.
+3. **Probe-tool for config evaluation.** `erly-project-probe`
+   has shipped for dependency-tree capture. Full config
+   evaluation (running `mix` / `rebar3` to evaluate `mix.exs`
+   / `rebar.config` with macros and includes) is not yet
+   handled by any crate; the shape of that adapter (separate
+   crate vs. extension of `erly-project-probe`) is an open
+   design question.
 ## Notes on design choices
 
 - **Heuristics over probe-tool at v0.1.** The roadmap mentions
