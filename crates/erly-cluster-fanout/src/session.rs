@@ -16,7 +16,7 @@ use erly_cluster::system::{StatisticsKey, StatisticsValue, SystemInfoKey, System
 /// Each fleet verb carries its own per-RPC `timeout`; this constant is a
 /// safety ceiling so the pool's dispatcher does not wait indefinitely for a
 /// peer whose closure silently hangs. Set well above any realistic fleet verb
-/// timeout (including the 60s realotp timeout for stress runs).
+/// timeout.
 const POOL_FAN_OUT_CEILING: Duration = Duration::from_secs(600);
 
 /// Ergonomics layer for fleet-wide cluster queries.
@@ -26,10 +26,9 @@ const POOL_FAN_OUT_CEILING: Duration = Duration::from_secs(600);
 /// failure isolation means a misbehaving peer lands in [`FleetResult::failures`]
 /// while the rest continue.
 ///
-/// Rpc state is owned by the per-peer worker threads (as of the ADR 0030
-/// thread-per-peer rebuild); no per-peer Rpc cache is maintained here.
-/// The worker creates a fresh `Rpc` on each (re)connect and resets it on
-/// reconnect automatically.
+/// RPC state is owned by the pool's per-peer worker threads; this session
+/// holds no per-peer cache. The worker creates a fresh `Rpc` on each
+/// (re)connect and resets it on reconnect automatically.
 ///
 /// `FleetSession<'a, A>: !Sync` because it borrows the pool mutably. A
 /// consumer wanting concurrent surveys wraps the pool itself with
@@ -44,8 +43,8 @@ where
 {
     /// Create a new `FleetSession`.
     ///
-    /// Rpc identity is managed by the pool's per-peer worker threads
-    /// (ADR 0030 thread-per-peer model); no additional arguments are needed.
+    /// RPC identity is managed by the pool's per-peer worker threads; no
+    /// additional arguments are needed.
     pub fn new(pool: &'a mut Pool<A>) -> Self {
         FleetSession { pool }
     }
@@ -63,7 +62,7 @@ where
     /// `erly_cluster::Session` verbs (e.g. `Session::system_info_one(key, timeout)`).
     /// The pool-level safety ceiling is internal (`POOL_FAN_OUT_CEILING`).
     ///
-    /// The closure receives `&mut Session<'_, A>` -- a transient session
+    /// The closure receives `&mut Session<'_, A>`, a transient session
     /// wrapping the worker-thread Rpc and adapter for one call. Rpc state
     /// (pending IDs, etc.) persists across calls on the worker thread.
     ///
@@ -145,7 +144,7 @@ where
         self.fan_out(move |s| s.nodes(timeout))
     }
 
-    /// Call `erlang:nodes(connected)` on every peer -- visible AND hidden.
+    /// Call `erlang:nodes(connected)` on every peer: visible and hidden.
     pub fn nodes_connected_view(&mut self, timeout: Duration) -> FleetResult<Vec<NodeName>> {
         self.fan_out(move |s| s.nodes_connected(timeout))
     }

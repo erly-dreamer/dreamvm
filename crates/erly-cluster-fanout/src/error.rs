@@ -43,10 +43,10 @@ pub enum FleetError {
     /// The RPC state machine detected a disconnect mid-call (`Status::Unknown`
     /// on a pending id that should still be in flight).
     ///
-    /// `reason` mirrors `SessionError::NodeDown`'s payload: the OTP-
-    /// `nodedown_reason`-faithful coarse cause captured from the
-    /// `DistEvent::Closed` event that purged the pending entry, or
-    /// `None` if no `Closed` was observed in the same poll batch.
+    /// `reason` mirrors `SessionError::NodeDown`'s payload: the coarse cause
+    /// captured from the `DistEvent::Closed` event that purged the pending
+    /// entry (an OTP `nodedown_reason`), or `None` if no `Closed` was
+    /// observed in the same poll batch.
     NodeDown {
         /// Captured dist-layer close reason, if any.
         reason: Option<NodeDownReason>,
@@ -57,9 +57,9 @@ pub enum FleetError {
     /// This is pool-level churn, distinct from [`FleetError::NodeDown`] (a
     /// dist-layer disconnect detected *during* an in-flight RPC, which may
     /// carry a `NodeDownReason`). A consumer chasing `PeerGone` by tuning
-    /// per-peer timeouts is chasing the wrong signal -- the peer was already
+    /// per-peer timeouts is chasing the wrong signal: the peer was already
     /// gone before the call was sent. Mirrors
-    /// [`erly_dist_pool_blocking::FanOutError::PeerGone`].
+    /// `erly_dist_pool_blocking::FanOutError::PeerGone`.
     PeerGone {
         /// The peer that had left the pool before dispatch.
         node: erly_symbols::NodeName,

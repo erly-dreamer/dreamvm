@@ -59,9 +59,9 @@ impl PartitionView {
     ///
     /// Typically the map is gathered by fanning `erlang:nodes(connected)` across the
     /// fleet via [`FleetSession::partition_view`](crate::FleetSession::partition_view),
-    /// but any source of per-observer membership views is valid -- e.g. a
-    /// tool building a snapshot from cached telemetry, or a diagnostic
-    /// exercising the consensus computation against constructed input.
+    /// but any source of per-observer membership views is valid: a tool
+    /// building a snapshot from cached telemetry, or a diagnostic exercising
+    /// the consensus computation against constructed input.
     ///
     /// The input map is preserved verbatim in `views_by_node`. For the
     /// derived sets, each observer's view is normalised by inserting the
