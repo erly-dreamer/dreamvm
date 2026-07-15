@@ -1,58 +1,30 @@
-//! OTP-path boot-script executor (ADR 0011, v0.5 Phase 2 + Phase 3
-//! architectural follow-up).
+//! Execute OTP boot scripts on the DREAM scheduler.
 //!
-//! Drives a parsed `.boot` instruction stream through the DREAM-shipped
-//! `dreamvm_boot_driver` BEAM process -- the analogue of OTP
-//! `init.erl::do_boot/2`. Each directive runs *inline* on the long-lived
-//! driver process with `trap_exit = true`, matching OTP semantics:
+//! [`BootExecutor`] drives a parsed [`.boot`](BootScript) instruction stream
+//! through the embedded `dreamvm_boot_driver` BEAM process. The driver plays
+//! the role of OTP's `init.erl::do_boot/2`: it keeps one process identity and
+//! enables `trap_exit` while it executes the script.
 //!
-//! - **`self()`** is stable across the whole script (every apply observes
-//!   the same driver pid where OTP would observe `init`'s pid).
-//! - **`trap_exit`** is on for the duration of boot, so a linked-process
-//!   abnormal exit during a directive becomes a `{'EXIT', ...}` message the
-//!   driver can absorb rather than a death cascade through the executor.
-//!
-//! The driver implements the directive vocabulary:
+//! The supported directives follow `init.erl::eval_script`:
 //!
 //! - `primLoad(mods)` -> `code:ensure_loaded/1` per module (intercepts into
 //!   [`Scheduler::ensure_module_loaded`], reading + parsing + lowering the
 //!   `.beam` off the runtime code path per ADR 0010).
-//! - `kernelProcess(name, mfa)` -> `apply` the start MFA inline, extract the
-//!   returned `{ok, Pid}` / `{ok, Pid, _}` / bare pid (OTP
-//!   `init.erl::start_in_kernel/5`), then `register(name, Pid)`.
+//! - `kernelProcess(name, mfa)` -> apply the start MFA and accept `{ok, Pid}`,
+//!   `{ok, Pid, _}`, a bare pid, or `ignore`, as
+//!   `init.erl::start_in_kernel/5` does. The started MFA owns registration.
 //! - `apply(mfa)` -> `apply` inline; the return value is discarded per OTP's
 //!   `init.erl::eval_script` semantics.
 //!
-//! Once the `apply` directives have started `init`, the real OTP
-//! `application_controller`, and the kernel/stdlib supervision tree, every
+//! Once the script has started OTP's `application_controller` and the
+//! kernel/stdlib supervision tree, every
 //! subsequent `application:start/1` is an ordinary interpreted call. DREAM
-//! hosts the BEAM; it does not reimplement the controller (ADR 0011).
-//!
-//! ## Why a BEAM driver rather than a Rust walker
-//!
-//! The previous executor walked the script in Rust and spawned a fresh
-//! process per `apply`/`kernelProcess` directive. That model diverged from
-//! OTP in two observable ways: `self()` was different per directive, and
-//! `trap_exit` was `false` in the apply'd MFA. The empirical Phase 3 loop
-//! was on track to surface both as real failures (the moment an apply
-//! linked to anything during boot). The driver here closes both at the
-//! substrate level rather than per-iteration -- the directive vocabulary
-//! is encoded as `dreamvm_boot_driver.erl` and `BootExecutor::run` simply
-//! constructs a script Term, spawns the driver, and drives it to terminal
-//! state.
+//! hosts those modules rather than reimplementing their controller behavior
+//! (ADR 0012).
 //!
 //! Typed [`BootExecError`] variants are extracted from the driver's exit
-//! reason: the driver `exit({boot_failed, Reason})` with a well-defined
-//! `Reason` shape. BEAM reasons remain detached, inspectable terms. Driver
-//! crashes and wedges use separate diagnostic variants because they do not
-//! carry a BEAM exception term.
-//!
-//! ## Runtime path
-//!
-//! This is the canonical boot-script executor when the scheduler's `beam`
-//! capability is enabled. It runs OTP's `init` and `application_controller`
-//! modules through the embedded BEAM interpreter. There is no alternate
-//! boot-script executor or runtime controller selector on `main` (ADR 0012).
+//! reason. Recognized BEAM failures retain detached, inspectable terms;
+//! interpreter failures and liveness bounds use diagnostic variants.
 
 use std::sync::Arc;
 
@@ -68,20 +40,12 @@ use crate::{EntryPoint, InterpError, RunResult, Scheduler};
 /// A caller-supplied idle hook invoked by `drive_until_exit` each time the
 /// run queue drains while the boot driver is still alive.
 ///
-/// The hook is handed the live `&mut Scheduler` and returns `true` when it made
-/// progress that may unblock a parked process (so the driver naps briefly and
-/// re-drives `run_one` rather than treating the drain as a wedge), or `false`
-/// when it had nothing to do (so the existing trap/port/timer wedge handling
-/// runs unchanged).
+/// The hook receives the live scheduler and returns `true` after making
+/// progress that may unblock a parked process. The executor then drives another
+/// slot instead of treating the drained queue as a wedge.
 ///
-/// The only consumer is the non-daemon `dreamvm erl` boot path, which supplies a
-/// hook that brings DREAM's own distribution up on-demand when a boot-eval
-/// expression calls `net_kernel:start/1,2` (the hook drains the
-/// `net_kernel:start` request queue, binds the listener, and serves a dist
-/// step). The hook lives entirely in `dreamvm-cli`; this crate knows nothing of
-/// distribution or tokio -- it only calls the closure on drain. In-process boots
-/// (daemon boot directives, tests) pass no hook, so the drain arm stays
-/// byte-identical there.
+/// The CLI uses this seam to service on-demand distribution startup without
+/// adding distribution or async-runtime dependencies to the scheduler.
 pub type BootIdleHook<'a> = dyn FnMut(&mut Scheduler) -> bool + 'a;
 
 // ---------------------------------------------------------------------------
@@ -106,7 +70,7 @@ pub enum BootExecError {
     PrimLoad {
         /// The module name whose preload failed.
         module: String,
-        /// The exact reason returned by `code:ensure_loaded/1`.
+        /// The detached reason returned by `code:ensure_loaded/1`.
         reason: OwnedTerm,
     },
 
@@ -125,7 +89,7 @@ pub enum BootExecError {
         function: String,
         /// Argument count of the kernel-process MFA.
         arity: usize,
-        /// The exact caught exception or bad-return reason.
+        /// The detached exception or bad-return reason.
         reason: OwnedTerm,
     },
 
@@ -141,13 +105,11 @@ pub enum BootExecError {
         function: String,
         /// Argument count of the failed apply directive.
         arity: usize,
-        /// The exact `{Class, Reason, Stacktrace}` caught by the boot driver.
+        /// The detached `{Class, Reason, Stacktrace}` caught by the boot driver.
         reason: OwnedTerm,
     },
 
-    /// `apply` did not reach a terminal state within the slot budget. A bound
-    /// to prevent a wedged boot from hanging the daemon under a regression;
-    /// real kernel apply directives finish in well under the budget.
+    /// `apply` did not reach a terminal state within the slot budget.
     #[error("boot script: apply {module}:{function}/{arity} exceeded slot budget ({budget})")]
     ApplyWedged {
         /// The module of the over-budget apply directive.
@@ -194,7 +156,7 @@ pub enum BootExecError {
     /// envelope used by a recognized directive failure.
     #[error("boot script: driver exited abnormally: {}", reason.borrow().raw())]
     DriverFailed {
-        /// The exact unexpected exit reason.
+        /// The detached unexpected exit reason.
         reason: OwnedTerm,
     },
 
@@ -214,8 +176,8 @@ pub enum BootExecError {
     },
 
     /// `erlang:halt/0,1,2` (or `init:stop/0,1`) was called during the boot
-    /// script, arming the scheduler's halt-drain. This is NOT a failure --
-    /// it is the normal exit path for scripts like
+    /// script, arming the scheduler's halt drain. This is a normal exit path
+    /// for scripts such as
     /// `erl -noshell -eval 'halt().'` or `erl -noshell -s init stop`. The
     /// code is the raw OTP exit code (0 for `halt()/init:stop(0)`, other
     /// values for explicit `halt(N)` calls).
@@ -236,8 +198,8 @@ pub enum BootExecError {
     ///
     /// Callers that run a boot script on behalf of a full node (like
     /// `run_erl_shim_flags`) must reproduce that observable: exit code 1 and the
-    /// `Kernel pid terminated (application_controller) (Reason)` line -- NOT a
-    /// generic boot-load error. The reason remains inspectable; `Display`
+    /// `Kernel pid terminated (application_controller) (Reason)` line rather
+    /// than a generic boot-load error. The reason remains inspectable; `Display`
     /// renders it in OTP term notation for the launcher diagnostic.
     #[error(
         "Kernel pid terminated (application_controller) ({})",
@@ -251,31 +213,25 @@ pub enum BootExecError {
 // ---------------------------------------------------------------------------
 
 /// Default cap on `run_one` slots an individual `apply` directive may consume
-/// before the executor surfaces [`BootExecError::ApplyWedged`]. Real kernel
-/// apply directives finish in well under this; the cap is a wedge-detector
-/// for regressions, not an expected-traffic bound.
+/// before the executor surfaces [`BootExecError::ApplyWedged`]. This is a
+/// liveness bound, not an expected amount of application work.
 pub const DEFAULT_APPLY_SLOT_BUDGET: usize = 1_000_000;
 
 /// Default cap on the live process-table count during a boot script. A
-/// healthy kernel + Elixir + logger boot reaches ~30-40 processes; a
-/// spawn-restart loop reaches the thousands within seconds. Tripping
-/// this surfaces [`BootExecError::SpawnLoopSuspected`] before the
-/// host runs out of memory. The cap is well above the expected-traffic
-/// ceiling so legitimate boots are not flagged; a regression that breaks
-/// this bound is genuinely pathological.
+/// typical kernel + Elixir + logger boot reaches roughly 30-40 processes.
+/// Tripping this limit surfaces [`BootExecError::SpawnLoopSuspected`] before a
+/// restart loop consumes unbounded host memory.
 pub const DEFAULT_SPAWN_LOOP_CAP: usize = 1000;
 
 const BOOT_DRIVER_MODULE: &str = "dreamvm_boot_driver";
 const BOOT_DRIVER_FUNCTION: &str = "run";
 
 /// Live `.boot`-script executor. Holds a mutable borrow of a [`Scheduler`]
-/// for the duration of a single [`BootExecutor::run`] call; not stored
-/// long-term. Single-threaded by construction (the scheduler is).
+/// for one [`BootExecutor::run`] call.
 pub struct BootExecutor<'a> {
     scheduler: &'a mut Scheduler,
     /// Total slot budget the driver process is allowed to consume across the
-    /// whole script. Real boot drivers finish well under this; the cap is a
-    /// wedge-detector for regressions, not an expected-traffic bound.
+    /// whole script. This is a liveness bound, not a work quota.
     apply_slot_budget: usize,
     /// The release (or OTP install) root directory used to expand `$ROOT`
     /// (and other `$Var`) variable references in `{path, [Dir]}` boot
@@ -365,17 +321,16 @@ impl<'a> BootExecutor<'a> {
         self
     }
 
-    /// Run `script` end-to-end on the embedded `dreamvm_boot_driver` BEAM
-    /// process. Each directive (`primLoad` / `kernelProcess` / `apply`) is
-    /// executed inline on the driver -- the OTP-faithful equivalent of
-    /// `init.erl::do_boot/2` walking the script with `trap_exit = true`.
+    /// Run `script` on the embedded `dreamvm_boot_driver` BEAM process.
     ///
-    /// Returns:
-    /// - `Ok(())` -- the driver reached the end of the script and exited
-    ///   normally.
-    /// - `Err(BootExecError::*)` -- the driver exited with
-    ///   `{boot_failed, Reason}` (typed back to the matching variant) or the
-    ///   slot budget was exceeded.
+    /// Each `primLoad`, `kernelProcess`, and `apply` directive executes inline
+    /// under the driver's stable process identity with `trap_exit = true`, as
+    /// in `init.erl::do_boot/2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BootExecError`] when the script is invalid, a directive fails,
+    /// the driver fails, or a liveness bound is reached.
     pub fn run(self, script: &BootScript) -> Result<(), BootExecError> {
         let Self {
             scheduler,
@@ -385,21 +340,12 @@ impl<'a> BootExecutor<'a> {
             idle_hook,
         } = self;
 
-        // Seed `erl_prim_loader`'s loader config before the boot script runs.
-        // The C emulator starts the `erl_prim_loader` server before `init`
-        // walks the boot script; its `start_efile/1` does
-        // `set_loader_config({efile, undefined})`
-        // (`persistent_term:put(erl_prim_loader, {efile, undefined})`). DREAM
-        // does not run that server, so the persistent_term key is absent unless
-        // seeded. The interactive `code_server:init/3` boot path then does
-        // `create_namedb -> insert_dir -> absname -> erl_prim_loader:get_cwd/0
-        // -> get_loader_config/0`, and `get_loader_config/0` is
-        // `persistent_term:get(erl_prim_loader)`, which raises `badarg` on a
-        // missing key -- crashing kernel boot. Seeding here, at the single
-        // chokepoint every boot path (daemon AND in-process) flows through,
-        // closes the gap. (The daemon also seeds this earlier for the
-        // relative-`-pa` code-path-assembly window; a redundant put is a no-op
-        // overwrite with the identical value.)
+        // OTP starts `erl_prim_loader` before `init` walks the boot script, and
+        // `start_efile/1` stores `{efile, undefined}` in `persistent_term`.
+        // DREAM does not run that server, so seed the value before
+        // `code_server:init/3` can call `erl_prim_loader:get_cwd/0`. Repeating
+        // the put is harmless for callers that seeded it while assembling the
+        // code path.
         //
         // OTP reference: `erts/preloaded/src/erl_prim_loader.erl`
         // (`start_efile/1` -> `set_loader_config({efile, undefined})`;
@@ -416,12 +362,9 @@ impl<'a> BootExecutor<'a> {
         // not run `erl_prim_loader`, so the equivalent is to add the
         // (variable-expanded) dirs to the scheduler's `CodePath` directly.
         //
-        // Ordering is script order: path directives in an OTP release boot
-        // script appear BEFORE the `primLoad` / `apply` items that depend on
-        // them. Applying them upfront (in one pass here) is correct: they
-        // are all consumed before the script proper runs, and no `primLoad`
-        // or `apply` directive intervenes to change the path mid-run in any
-        // real boot script.
+        // Release boot scripts place their path directives before the loads
+        // that use them, so one ordered pass produces the same path visible to
+        // the driver.
         //
         // OTP source: `init.erl:1323-1332` (`eval_script` `{path,...}` arm),
         // `init.erl:1417-1418` (`make_path/4`), `init.erl:1420-1444`
@@ -438,10 +381,8 @@ impl<'a> BootExecutor<'a> {
         let script_term =
             build_script_term(scheduler, script).map_err(BootExecError::ArgConversion)?;
 
-        // Look up the embedded driver module. It is registered by
-        // Scheduler::new from `dreamvm_application::BOOT_DRIVER_BEAM`; an
-        // absent entry would be a wiring fault and is surfaced as a typed
-        // error rather than a panic so the caller can render it cleanly.
+        // `Scheduler::new` registers the embedded driver. Keep a missing module
+        // as a typed wiring failure so embedders can report the boot stage.
         let driver_module = {
             let driver_idx = scheduler
                 .atom_table()
@@ -506,12 +447,9 @@ impl<'a> BootExecutor<'a> {
             driver_proc.initial_call = Some((erlang_idx, apply_idx, 2));
         }
 
-        // K-A: pin the boot driver to the driving (primary) scheduler. This loop
-        // (`drive_until_exit`) tracks the driver target's terminal state on THIS
-        // scheduler; if steal-on-idle re-homed it onto a sibling at `+S N`, the
-        // drive loop could no longer observe its exit and would spuriously declare a
-        // wedge. Pinning keeps the coordinator local while its spawned compute
-        // children are freely stolen across siblings (the parallel-compute win).
+        // Keep the boot driver on the scheduler whose drive loop observes its
+        // terminal state. Spawned compute children may still migrate to sibling
+        // schedulers.
         // `migration_pinned` carries the pin without the `is_system_process/1`
         // observability so the driver stays a plain process to BEAM code. Inert at
         // N=1 (no migration path).
@@ -530,21 +468,13 @@ impl<'a> BootExecutor<'a> {
         // (`erts/preloaded/src/init.erl::do_boot/3` runs the `-run`/`-s` entries
         // last; `user`/`user_drv` is a kernel-supervised child started earlier).
         //
-        // The self-GL is not merely cosmetic: the boot driver runs every
-        // `apply` directive inline (stable `self()`), so a directive that
-        // `io:format`s from a *spawned child* hands that child the driver's pid
-        // as its inherited GL. The child's io_request then targets a pid that
-        // is not an io server and never replies -- the child parks, the run
-        // queue drains, and `drive_until_exit` reports the wedge. (This is the
-        // B-CT-GL Common-Test blocker and the old B-RUN-DRAIN symptom.)
+        // The driver runs every `apply` inline. A child spawned by an apply
+        // inherits the driver's group leader, so leaving it self-led would send
+        // child I/O requests to a process that is not an I/O server.
         //
-        // Mirror OTP: when `user` is already registered (the daemon brings the
-        // kernel io tree up via `register_kernel_io_processes` *before*
-        // dispatching `-run`/`-s`), adopt it as the boot driver's GL. When it
-        // is not yet registered -- notably the `dreamvm_user_io:ensure_kernel_io`
-        // bring-up boot itself, which is what *establishes* `user` -- leave the
-        // GL unset so the self-fallback (-> stdout fast path) holds. The fallback
-        // stays the defensive default for genuinely GL-less processes.
+        // When `user` already exists, use it as the boot driver's group leader.
+        // The kernel-I/O bring-up script itself runs before `user` exists, so
+        // that path keeps the normal self fallback.
         //
         // OTP source: `erts/emulator/beam/bif.c::group_leader_0` reads
         // `BIF_P->group_leader`; `erts/preloaded/src/init.erl` (boot order:
@@ -723,14 +653,12 @@ fn build_script_term(scheduler: &Scheduler, script: &BootScript) -> Result<Term,
     //             false -> ok  %% code_server loads dynamically on first use
     //         end, ...
     //
-    // In interactive mode (the OTP default, and what `escript`/`erlc`/the
-    // Elixir launchers boot with) the post-marker `primLoad`s are SKIPPED and
+    // In interactive mode (the OTP default, and what `escript`, `erlc`, and
+    // Elixir launchers use) post-marker `primLoad` directives are skipped and
     // loaded lazily by the `ModuleNotLoaded` auto-load hook on first call.
-    // Eager-loading them was the cause of DREAM's boot-resident set carrying
-    // ~92 more stdlib modules than C BEAM (`timer`, `dets`, `inet_tcp`, `pg`,
-    // ...), which broke `code:is_loaded/1`, `erlang:function_exported/3`, and
-    // `code:all_loaded/0` for any not-yet-used module. In embedded mode the
-    // flag stays true, so every `primLoad` force-loads exactly as before.
+    // This preserves OTP's observable lazy-loading behavior for
+    // `code:is_loaded/1`, `erlang:function_exported/3`, and
+    // `code:all_loaded/0`. Embedded mode keeps eager loading enabled.
     let embedded = scheduler.env.boot_mode.get() == dreamvm_config::BootMode::Embedded;
     let mut prim_load = true;
 
@@ -741,8 +669,7 @@ fn build_script_term(scheduler: &Scheduler, script: &BootScript) -> Result<Term,
                     let list = proper_list(modules.iter().map(&intern_owned).collect());
                     items.push(tuple(vec![intern("prim_load"), list]));
                 }
-                // else: deferred to the on-demand code-server load path,
-                // exactly as `init.erl` does in interactive mode.
+                // Interactive mode defers this module to the on-demand loader.
             }
             BootInstruction::KernelLoadCompleted => {
                 // Flip to embedded-only loading for the remainder of the script.
@@ -849,11 +776,9 @@ enum DriveOutcome {
 }
 
 /// Park the boot-eval driver thread for up to `wait_ms`, returning early the
-/// moment its socket-delivery unpark waker fires (a `gen_tcp`/`ssl` trap
-/// resolved). Returns the actual milliseconds elapsed (clamped to `1..=wait_ms`)
-/// so the idle-wedge budgets measure real idle time: a stream woken promptly on
-/// every delivery barely spends its budget, while a genuinely stuck trap that
-/// never wakes still accrues the full interval and trips the wedge on schedule.
+/// moment its socket-delivery waker fires. Returns elapsed milliseconds,
+/// clamped to `1..=wait_ms`, so liveness budgets charge the time actually spent
+/// idle.
 ///
 /// This is the `block_on`-free analogue of the `park_for_io` notify-select the
 /// main scheduler loop uses (`drive_until_exit` runs inside
@@ -867,23 +792,16 @@ fn park_idle(wait_ms: u64) -> u64 {
 
 /// Drive the scheduler until `target` reaches a terminal state. Other
 /// runnable processes interleave; `target` may park on a `receive` and only
-/// progress when another process sends it a message (a normal kernel boot
-/// pattern). The slot budget bounds the wait so a regression that wedges
-/// fails loudly rather than hanging.
+/// progress when another process sends it a message. The slot budget keeps a
+/// wedged boot finite.
 fn drive_until_exit(
     scheduler: &mut Scheduler,
     target: &ErlPid,
     budget: usize,
     mut idle_hook: Option<&mut BootIdleHook<'_>>,
 ) -> DriveOutcome {
-    // Separate wall-clock budget for time spent sleeping on Drained retries
-    // (TrapWaiting trap-resume / receive-after timer pump). Without this cap,
-    // the slot budget interacts pathologically with the sleep paths: 1_000_000
-    // slots * 1 ms = ~16 minutes worst-case for a stalled trap, or
-    // 1_000_000 * 60 s = ~277 hours for a pinned receive-after. Healthy boots
-    // never approach this; a stalled regression should fail loud in seconds.
-    //
-    // Surfaced by docs/process/fresh-eyes-v4-findings.md F11.
+    // Bound wall-clock time spent retrying a drained queue. The slot budget
+    // alone does not bound sleeping traps and receive-after timers.
     const RETRY_SLEEP_BUDGET_MS: u64 = 30_000;
     // Poll interval the deadline-sleep is capped to while a socket delivery is
     // registered, so an in-flight `{tcp,..}`/`{ssl,..}` payload is re-checked
@@ -891,49 +809,27 @@ fn drive_until_exit(
     // Matches the `park_for_io(10)` idle-poll idiom used by the main scheduler
     // loop in `Scheduler::run`/`run_entry`.
     const SOCKET_POLL_INTERVAL_MS: u64 = 10;
-    // K-A multi-scheduler wait: the wall-clock budget the boot driver waits for
-    // sibling schedulers (steal-on-idle) to deliver a cross-scheduler result back
-    // to a parked target before declaring a wedge. Generous (a heavy parallel
-    // compute legitimately takes a while; the healthy path exits the moment the
-    // target's `receive` is satisfied), but bounded so a genuine all-thread stall
-    // still fails loudly rather than hanging. The park wakes early on a delivery,
-    // so a fast compute does not pay the full interval.
+    // Cross-scheduler work has a separate wall-clock budget because a sibling
+    // may legitimately compute while this scheduler's target is parked. The
+    // park wakes as soon as a result arrives.
     const MSCHEDULER_WAIT_BUDGET_MS: u64 = 600_000;
     const MSCHEDULER_POLL_INTERVAL_MS: u64 = 10;
     let mut mscheduler_wait_ms_total: u64 = 0;
     let mut retry_sleep_ms_total: u64 = 0;
 
-    // Socket-trap wakeup seam (task #32): the idle branches below blind-poll on
-    // `Drained` because this driver runs inside `runtime.block_on(run_node(..))`
-    // and so cannot `park_for_io`/`block_on` again (nested-runtime panic) the way
-    // `Scheduler::run`/`run_entry` do. Without a wakeup a `gen_tcp`/`ssl` trap
-    // resumed only on the NEXT poll tick -- a ~10ms per-op tax that compounds a
-    // sustained one-directional stream into a multi-second stall (the "52nd
-    // packet" deadlock). `trap_io` fires the socket-delivery registry's fan-out
-    // waker the instant an I/O future resolves; register an `unpark` of THIS
-    // driver thread there so the `park_idle` naps below wake immediately on a
-    // trap completion instead of sleeping their full interval. `Thread::unpark`
-    // is safe to fire after this thread finishes (a no-op), and the registry
-    // holds the closure type-erased (`Fn()`), so no tokio name crosses the layer.
-    // The poll interval stays as the backstop for the non-socket idle cases
-    // (cross-scheduler compute, timers, ports), which do not fire this waker.
+    // This drive loop may already run inside an async runtime, so it cannot use
+    // the scheduler's `block_on`-based I/O park. Register an `unpark` callback
+    // with the socket-delivery registry instead. Other idle sources use the
+    // polling intervals below as their backstop.
     scheduler
         .socket_delivery_registry()
         .register_waker(std::sync::Arc::new({
             let driver = std::thread::current();
             move || driver.unpark()
         }));
-    // Spawn-rate watchdog: sample the live process count every 64 slots and
-    // bail out if it crossed DEFAULT_SPAWN_LOOP_CAP. The check is cheap
-    // (one `len()` call) and runs infrequently enough that healthy boots
-    // pay essentially nothing. Documents and protects against the iter-49
-    // spawn-restart class: a BIF returning the wrong type trips a guard in
-    // a supervised child's init body, the parent restarts the child via
-    // `{'DOWN', ...}`, and the new child fails the same way -- 10k+
-    // pids/sec, 25+ GiB consumed before the regular `apply_slot_budget`
-    // bound notices anything is wrong. Tripping this surface fails fast
-    // with a typed diagnostic naming the count, the cap, and the backlog
-    // entry that describes the bug class.
+    // Sample the live process count every 64 slots. A supervised restart loop
+    // can create processes much faster than the slot budget expires, so process
+    // growth needs its own bound.
     const WATCHDOG_INTERVAL: usize = 64;
     let cap = DEFAULT_SPAWN_LOOP_CAP;
     for slot in 0..budget {
@@ -982,23 +878,10 @@ fn drive_until_exit(
                 return DriveOutcome::HaltRequested(code);
             }
             RunResult::Drained => {
-                // On-demand `net_kernel:start` bring-up. The idle hook is
-                // supplied only by the non-daemon `dreamvm erl` boot path; it
-                // drains the `net_kernel:start` request queue, brings DREAM's
-                // own distribution up, and serves one dist step. A
-                // `net_kernel:start` issued from the boot-eval expression itself
-                // traps the boot driver -- without this the driver parks
-                // `TrapWaiting`, the run queue drains, and the boot hangs to the
-                // retry budget (the bug this fixes). When the hook reports
-                // progress (it brought distribution up or served a step), nap
-                // briefly so the next `run_one`'s `resume_completed_traps`
-                // re-polls the now-resolvable trap and the parked driver wakes,
-                // then loop -- the same bounded-retry idiom the trap/port/timer
-                // branches below use. This MUST precede the cross-scheduler
-                // branch so an on-demand start issued at `+S N` (outbox
-                // installed) is still serviced rather than parked. Inert when no
-                // hook is installed (in-process boots, tests): `idle_hook` is
-                // `None`, so the arm below is byte-identical there.
+                // Give the caller first chance to service out-of-band work such
+                // as an on-demand `net_kernel:start`. This precedes the
+                // cross-scheduler wait so the hook still runs when sibling
+                // schedulers are present.
                 if let Some(hook) = idle_hook.as_deref_mut()
                     && hook(scheduler)
                 {
@@ -1008,39 +891,20 @@ fn drive_until_exit(
                     retry_sleep_ms_total += park_idle(1);
                     continue;
                 }
-                // K-A multi-scheduler retry (must precede the trap/port/timer
-                // branches below): at `+S N` (N>1, `has_cross_sched_outbox`) the
-                // sibling scheduler threads run RUNNABLE processes this driver loop
-                // hands them via steal-on-idle, so the PRIMARY's run queue can
-                // legitimately drain while the boot driver's target is parked in a
-                // `receive` awaiting a result a sibling is still computing. A drained
-                // primary queue is then NOT a wedge -- a sibling is making progress
-                // and will route a message back onto this scheduler's inbox. Park on
-                // cross-scheduler IO (the park wakes on the inbox notify the sibling
-                // pokes after a cross-sched route, and on timers/socket delivery, the
-                // same idle park the main scheduler loop uses) and retry within a
-                // GENEROUS wall-clock budget. This takes precedence over the
-                // single-scheduler trap/port/timer branches so a far-future kernel
-                // timer does not spin the 30 s `retry_sleep` budget to a spurious
-                // wedge while siblings are still computing -- the K-A parallel-compute
-                // hang. A genuine all-thread stall still fails loudly at the budget.
+                // A sibling scheduler may still be computing while this run
+                // queue is empty and the target waits for its result. Wait on
+                // the cross-scheduler path before considering local traps,
+                // ports, or timers; otherwise a far-future local timer could
+                // exhaust the shorter retry budget while sibling work continues.
                 if scheduler.process_table().has_cross_sched_outbox()
                     && scheduler.process_table().get(target).is_some()
                 {
                     if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
                         return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                     }
-                    // `park_idle` (NOT `park_for_io_public`): this driver runs on the
-                    // daemon's boot-pump thread, ITSELF inside
-                    // `runtime.block_on(run_node(..))`, so `park_for_io_public` would
-                    // nest a `tokio::Handle::block_on` (runtime-within-runtime panic).
-                    // `park_idle` is the block_on-free equivalent: it wakes early on
-                    // the socket-delivery unpark (task #32 -- a `gen_tcp`/`ssl` trap
-                    // that completed on this drained-primary target, the case this
-                    // cross-scheduler branch also swallows), and the poll interval is
-                    // the backstop for the genuine cross-scheduler case (a sibling
-                    // routing a result back pokes this scheduler's inbox, drained by
-                    // the next `run_one` at slot entry -- observed within one interval).
+                    // `park_idle` avoids nesting an async runtime. Socket
+                    // delivery can wake it early; the poll interval covers a
+                    // sibling routing a result into this scheduler's inbox.
                     mscheduler_wait_ms_total += park_idle(MSCHEDULER_POLL_INTERVAL_MS);
                     continue;
                 }
@@ -1072,26 +936,17 @@ fn drive_until_exit(
                     retry_sleep_ms_total += park_idle(1);
                     continue;
                 }
-                // Port-output liveness: when the run queue drains while a
+                // When the run queue drains while a
                 // `{spawn, Cmd}` / `{spawn_executable, Path}` port is open, the
                 // owner is typically parked in a `receive` waiting for the port's
                 // `{data, _}` / `eof` / `{exit_status, _}` messages. Those are
                 // produced on a tokio reader thread and pushed into the port
                 // table asynchronously; `run_one` drains them into the owner's
                 // mailbox (`deliver_async_io_messages`) at the top of its next
-                // call, but only once we loop back. Without this retry the boot
-                // executor declares the run wedged (or, when a `receive...after`
-                // timetrap is also pending, spins the timer branch until the slot
-                // budget exhausts) before the reader thread ever delivers -- the
-                // exact deadlock `os:cmd/1` and `rebar_utils:sh/2` (`open_port` +
-                // blocking receive) hit on the `-s`/`-eval`/`-run` boot path, and
-                // the same shape `common_test`'s `test_server` timetrap port
-                // takes. Mirror the trap-waiting retry: a parked owner + an open
-                // port means an in-flight delivery, so sleep briefly and re-drain
-                // rather than surfacing a spurious wedge. The main scheduler loop
-                // (`Scheduler::run`) already gets this for free via its
-                // `data_notify`-driven idle park (mod.rs ~2804); the inline boot
-                // driver did not.
+                // call, but only after the loop runs again. Treat an open port as
+                // possible in-flight work and retry within the idle budget. This
+                // covers the blocking port receives used by `os:cmd/1`,
+                // `rebar_utils:sh/2`, and Common Test's `test_server`.
                 if !scheduler.port_table_mut().is_empty() {
                     if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
                         return DriveOutcome::Wedged(scheduler.render_process_snapshot());
@@ -1099,13 +954,9 @@ fn drive_until_exit(
                     retry_sleep_ms_total += park_idle(1);
                     continue;
                 }
-                // A4 (boot-executor mirror): if a `receive ... after T` timer is
-                // pending (e.g. a probe's post-detach `after 500 -> ok` path),
+                // If a `receive ... after T` timer is pending,
                 // sleep until the nearest deadline and loop so `run_one`'s
                 // `expire_timers` fires the timer and wakes the parked process.
-                // Without this, `Drained` is returned immediately and the boot
-                // executor reports a spurious "run queue drained while boot driver
-                // still alive" wedge even though the probe is on the correct path.
                 //
                 // This mirrors `Scheduler::run()` and `run_entry()` which both call
                 // `park_until_next_timer()` on `Drained` before surfacing the
@@ -1138,31 +989,15 @@ fn drive_until_exit(
                     }
                     continue;
                 }
-                // Wakeup-loss recovery (the boot-pump enforcement of the
-                // documented process-status invariant: "a message arriving for a
-                // `Waiting` process re-enqueues it" -- `process.rs` `Waiting`
-                // doc). If the run queue drained while a process is parked
-                // `Waiting` with a NON-EMPTY mailbox, a message was delivered but
-                // the producing slot's wakeup did not flip it `Runnable` -- a
-                // deliver-vs-receive-cursor race the main scheduler loop would
-                // also have to survive, but which a single-threaded boot pump
-                // turns into a hard wedge because nothing else will re-poke it.
-                //
-                // This surfaced when a real `code_server` gen_server boots (its
-                // `init/3` now completes since `erl_prim_loader:get_cwd/0` is
-                // served): a `{code_call, From, {dir,{lib_dir,App}}}` lands in its
-                // mailbox, but it stays `Waiting` and the boot wedges. `code_server`'s
-                // `loop/1` matches `{code_call,_,_}` first (non-selective), so
-                // re-enqueuing it lets it consume the pending message and reply.
+                // Enforce the process-status invariant that a waiting process
+                // with a pending mailbox message is runnable. This can occur at
+                // the receive-cursor boundary when delivery and parking cross.
                 //
                 // Push every such process onto `pending_wakeups`; the next
-                // `run_one`'s `drain_table_signal_wakeups` flips it `Waiting ->
-                // Runnable` and enqueues it (the Category-B producer contract).
-                // Bounded by the retry-sleep budget so a genuinely stuck boot
-                // (a process `Waiting` on a message that will never arrive) still
-                // fails loudly rather than spinning. Only fires when there is at
-                // least one such process, so a true wedge (no actionable mailbox)
-                // falls straight through to the snapshot below.
+                // `run_one`'s `drain_table_signal_wakeups` flips it from
+                // `Waiting` to `Runnable`. Charge the retry budget so a process
+                // that repeatedly parks without consuming its message cannot
+                // spin forever.
                 let stuck_waiters: Vec<ErlPid> = scheduler
                     .process_table()
                     .iter_pids()
@@ -1183,7 +1018,7 @@ fn drive_until_exit(
                     }
                     // No sleep needed -- the wakeup is local and immediate; the
                     // next `run_one` drains `pending_wakeups` at slot entry. Spend
-                    // a small slice of the retry budget so a wakeup that does NOT
+                    // a small slice of the retry budget so a wakeup that does not
                     // make progress (the process re-parks `Waiting` with the same
                     // unconsumed message) cannot spin forever.
                     retry_sleep_ms_total += 1;
@@ -1347,10 +1182,8 @@ mod tests {
         }
     }
 
-    /// Register the headless `user` io server (`dreamvm_user_io` is a preloaded
-    /// `Scheduler::new` fixture) by running its `ensure_kernel_io/0` bring-up
-    /// through the boot executor -- exactly what the daemon does before it
-    /// dispatches `-run`/`-s`. After this, `whereis(user)` is a live pid.
+    /// Register the embedded `user` I/O server before dispatching `-run` or
+    /// `-s`. After this, `whereis(user)` resolves to a live pid.
     fn bring_up_user_io(sched: &mut Scheduler) -> ErlPid {
         BootExecutor::new(sched)
             .run(&apply_script("dreamvm_user_io", "ensure_kernel_io"))
@@ -1362,25 +1195,12 @@ mod tests {
         }
     }
 
-    /// B-CT-GL regression: the `-run`/`-s` boot-MFA process must run under the
-    /// `user` io server as its group leader, not under its own pid (the parentless
-    /// `Scheduler::spawn` self-fallback).
+    /// A `-run` or `-s` boot process uses the `user` I/O server as its group
+    /// leader, matching OTP.
     ///
-    /// The self-GL bug is not cosmetic: the boot driver runs every `apply`
-    /// directive inline (stable `self()`), so a directive that spawns a child
-    /// which calls `io:format` hands that child the driver's pid as its inherited
-    /// GL. The child's io_request then targets a pid that is not an io server and
-    /// never replies -- the child parks, the run queue drains, and the executor
-    /// reports a wedge. This is the dominant Common-Test blocker (B-CT-GL) and the
-    /// old B-RUN-DRAIN symptom.
-    ///
-    /// With the fix the boot driver adopts `whereis(user)` as its GL, the child
-    /// inherits it, the io_request reaches the live `user` server and is answered,
-    /// and the boot returns normally -- matching C BEAM's `erl -run mod go`.
-    ///
-    /// Real boot, no mocks: a real `user` io server (`dreamvm_user_io`) is brought
-    /// up first, then a real `erlc`-compiled `.beam` is driven through the real
-    /// `BootExecutor` / `Scheduler` path.
+    /// The driver executes each `apply` inline, so spawned children inherit its
+    /// group leader. This test has a child call `io:format/1` and waits for its
+    /// reply; a self-led driver would strand the I/O request and wedge the boot.
     #[test]
     fn boot_process_child_io_format_does_not_wedge_under_user_gl() {
         let Some(erlc) = erlc_path() else {
@@ -1389,11 +1209,8 @@ mod tests {
         };
         let dir = unique_tmpdir("gl-child-io");
 
-        // go/0 spawns a child that calls io:format, then blocks until the child
-        // signals completion. The child's io:format inherits go/0's GL; if that
-        // GL is the boot driver's own pid (the bug), the io_request never gets a
-        // reply and the whole tree wedges. A monitor + receive makes go/0 wait
-        // for the child rather than racing ahead to a normal return.
+        // The monitor and receive keep the parent alive until the child's I/O
+        // request completes.
         compile(
             &erlc,
             &dir,
@@ -1413,25 +1230,18 @@ mod tests {
 
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
         let user_pid = bring_up_user_io(&mut sched);
-        // Real io_lib must be loadable so the child's io:format actually renders
-        // and the `user` server replies `ok` -- otherwise io_lib:format is undef,
-        // the server answers `{error, request}`, and io:format raises (the
-        // honest OTP behaviour for a failed format). Seeding stdlib keeps this
-        // test exercising a genuine io round-trip rather than masking an undef.
+        // Load `io_lib` from stdlib so the test covers a successful I/O
+        // round-trip rather than an `undef` failure.
         seed_otp_stdlib_code_path(&sched);
 
         let module = load_beam(&mut sched, &dir, "gltest_child_io");
         sched.register_module(Arc::new(module));
 
-        // Drive the boot. Without the fix this surfaces a wedge (the child's
-        // io_request is stranded on the non-io-server boot driver pid); with the
-        // fix the child reaches the live `user` server and the boot returns Ok.
         BootExecutor::new(&mut sched)
             .with_apply_slot_budget(2_000_000)
             .run(&apply_script("gltest_child_io", "go"))
             .expect(
-                "boot-process child io:format must reach the user io server and return \
-                 (B-CT-GL: boot driver GL must be `user`, not self)",
+                "boot-process child io:format must reach the user I/O server and return",
             );
 
         // The user io server must still be alive (the child's io_request was
@@ -1445,28 +1255,16 @@ mod tests {
     }
 
     /// `io:format("~s", [Chardata])` with a codepoint > 255 must raise
-    /// `error:badarg` (the latin1 bound), matching OTP 29.0.1. OTP's `~s`
-    /// control gates list integers on `0 =< C =< 255`; DREAM previously
-    /// accepted any valid codepoint and returned `ok`.
+    /// `error:badarg` at the Latin-1 bound, matching the pinned OTP. OTP's `~s`
+    /// control accepts list integers only in `0..=255`.
     ///
     /// This exercises the io_server round-trip path (the `user` group leader):
     /// the GL applies `io_lib:format/2`, which raises on the over-255 `~s`
     /// argument; its catch arm replies `{io_reply, Ref, {error, request}}`,
     /// which `io.erl::o_request/2` maps to `error:badarg` via `conv_reason/1`.
-    /// The reverted attempt folded that raise into the shared discard-reply
-    /// future and wedged the normal `ok` completion path; the rework raises
-    /// ONLY for a genuine `{error, _}` reply on the format path.
-    ///
-    /// Failing-first: before the `IoReplyORequest` fix, `io:format("~s~n",
-    /// [[916]])` returned `ok`, so `expect_badarg` hit `exit(no_badarg_raised)`
-    /// and the boot failed. With the fix the raise is caught and the boot
-    /// returns Ok.
-    ///
-    /// Real boot, no mocks: same harness as the wedge test -- a real
-    /// `dreamvm_user_io` server, a real erlc-compiled `.beam`, the real
-    /// `BootExecutor` / `Scheduler` path. The boot-MFA process runs under the
-    /// `user` GL (see `boot_process_group_leader_is_user`), so its `io:format`
-    /// takes the io_server round-trip rather than a direct-to-stdout fast path.
+    /// The boot process runs under the `user` group leader, so the assertion
+    /// covers the I/O-server request and reply path rather than the direct
+    /// stdout fallback.
     #[test]
     fn boot_io_format_tilde_s_codepoint_over_255_raises_badarg_under_user_gl() {
         let Some(erlc) = erlc_path() else {
@@ -1475,10 +1273,8 @@ mod tests {
         };
         let dir = unique_tmpdir("tilde-s-latin1");
 
-        // go/0 asserts both `~s` over-255 cases raise error:badarg; a returned
-        // `ok` (the pre-fix bug) becomes `exit(no_badarg_raised)`, failing the
-        // boot. `~ts` is the unicode form and is intentionally NOT exercised
-        // here (it accepts codepoints > 255 -- a separate, unchanged path).
+        // `~ts` is the Unicode form and intentionally accepts codepoints above
+        // 255; this test covers only the Latin-1 `~s` control.
         compile(
             &erlc,
             &dir,
@@ -1486,7 +1282,7 @@ mod tests {
             "-module(tilde_s_latin1).\n\
              -export([go/0]).\n\
              go() ->\n\
-                 %% A plain format MUST succeed (proves io_lib is loaded, so a\n\
+                 %% A plain format proves io_lib is loaded, so a\n\
                  %% ~s raise below is the genuine latin1 bound, not an undef).\n\
                  ok = io:format(\"plain ~p line~n\", [ok]),\n\
                  %% A latin1 ~s codepoint (<= 255) is fine.\n\
@@ -1505,11 +1301,8 @@ mod tests {
 
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
         let _user_pid = bring_up_user_io(&mut sched);
-        // Real io_lib must load so the raise comes from the genuine `~s`
-        // latin1-bound enforcement (erly io_lib_format), NOT from an undef
-        // io_lib (which would also surface as badarg and make the test prove
-        // nothing). A plain io:format must succeed here; only the over-255 `~s`
-        // argument may raise.
+        // Loading `io_lib` ensures `badarg` comes from the `~s` bound rather
+        // than an unavailable formatter.
         seed_otp_stdlib_code_path(&sched);
 
         let module = load_beam(&mut sched, &dir, "tilde_s_latin1");
@@ -1527,15 +1320,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// B-CT-GL, direct GL-identity proof: `group_leader()` observed by the
-    /// boot-MFA process must equal `whereis(user)`, matching OTP's `-run`/`-s`
-    /// boot process (whose GL is `whereis(user)`, inherited from `init`).
+    /// The boot process observes `whereis(user)` as its group leader, matching
+    /// OTP's `-run` and `-s` processes.
     ///
-    /// go/0 reads its own `group_leader()` and `whereis(user)`; if they differ it
-    /// `exit({gl_mismatch, GL, User})`, turning the BEAM-level invariant into a
-    /// boot failure the executor surfaces. Under the bug GL is go/0's own (the
-    /// driver's) pid, so the match fails; under the fix they are equal and the
-    /// boot returns Ok.
+    /// The fixture exits with `{gl_mismatch, GL, User}` if the identities differ,
+    /// turning the BEAM invariant into an executor failure.
     #[test]
     fn boot_process_group_leader_is_user() {
         let Some(erlc) = erlc_path() else {
@@ -1567,7 +1356,7 @@ mod tests {
 
         BootExecutor::new(&mut sched)
             .run(&apply_script("gltest_gl_user", "go"))
-            .expect("boot-process group_leader() must equal whereis(user) (B-CT-GL)");
+            .expect("boot-process group_leader() must equal whereis(user)");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1672,22 +1461,12 @@ mod tests {
         lower(&repr, &L(sched.atom_table()), &BifTable::new()).expect("lower .beam")
     }
 
-    /// Regression test for the boot-executor async-delivery race (Audit round
-    /// 2): when no process is `TrapWaiting` but a socket delivery is in flight,
-    /// the `Drained` deadline-sleep must NOT sleep all the way to a far-off
-    /// `receive ... after` deadline -- the in-flight `{tcp, ...}` payload would
-    /// be stranded until that timer fired. The fix caps the nap to
-    /// `SOCKET_POLL_INTERVAL_MS` whenever `registration_count() > 0`, so the
-    /// next `run_one` re-drains the socket registry promptly.
+    /// An in-flight socket delivery wakes a target before its far-future
+    /// `receive ... after` deadline.
     ///
-    /// The test drives the real `drive_until_exit` production path with a real
-    /// `.beam` target parked in `receive {tcp, _, D} -> {ok, D} after 60000`.
-    /// The socket data is pushed from a background thread *after* the target has
-    /// had time to park (so the buggy deadline-sleep block is actually
-    /// exercised, not short-circuited by data already buffered on first slot).
-    /// Without the fix the target waits ~30s (the retry-sleep budget) and
-    /// surfaces `Wedged`; with the fix it returns the payload in well under a
-    /// second.
+    /// The background thread sends only after the target has parked, ensuring
+    /// `drive_until_exit` must recheck the socket registry instead of sleeping
+    /// until the 60-second timer.
     #[test]
     fn socket_delivery_not_stranded_behind_far_receive_after_deadline() {
         let Some(erlc) = erlc_path() else {
@@ -1696,9 +1475,7 @@ mod tests {
         };
         let dir = unique_tmpdir("socket-race");
 
-        // The target parks in a long `receive ... after`. A `{tcp, _, D}`
-        // delivery must wake it; the 60s `after` is the far-off deadline the
-        // buggy sleep would otherwise wait on.
+        // The 60-second timeout makes a premature deadline sleep observable.
         compile(
             &erlc,
             &dir,
@@ -1760,7 +1537,7 @@ mod tests {
             },
             DriveOutcome::Wedged(snapshot) => panic!(
                 "socket delivery stranded behind the far `receive ... after` deadline \
-                 (the race regressed): drive wedged with snapshot:\n{snapshot}"
+                 and the drive wedged with snapshot:\n{snapshot}"
             ),
             DriveOutcome::Abnormal(_)
             | DriveOutcome::Crashed(_)
@@ -1772,10 +1549,8 @@ mod tests {
             }
         }
 
-        // The whole drive must complete promptly -- the 10 ms poll cap means
-        // delivery latency is bounded by one poll interval plus the 50 ms feeder
-        // delay, never the 60s `after`. A generous 5s ceiling still fails loud
-        // if the buggy full-deadline sleep regresses.
+        // The 10 ms poll cap plus the 50 ms feeder delay should remain well
+        // below this generous ceiling.
         assert!(
             elapsed < Duration::from_secs(5),
             "socket payload was stranded behind the far `receive ... after` deadline: \
@@ -1786,27 +1561,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Wakeup-loss recovery regression: a process parked `Waiting` in a plain
-    /// `receive` with a message ALREADY in its mailbox -- but no `pending_wakeup`
-    /// and no socket/port/timer/trap in flight -- must NOT wedge the boot. The
-    /// boot pump re-enqueues it (the documented "a message arriving for a
-    /// `Waiting` process re-enqueues it" invariant) so it consumes the message
-    /// and returns.
+    /// A `Waiting` process with a pending mailbox message is re-enqueued before
+    /// the boot executor declares a wedge.
     ///
-    /// This is the exact shape that regressed `beam_lib_epp_lint_diff` once a
-    /// real `code_server` gen_server boots (its `init/3` completes since
-    /// `erl_prim_loader:get_cwd/0` is served): a `{code_call, _, _}` lands in
-    /// code_server's mailbox while it is parked `Waiting`, but the producing
-    /// slot's wakeup did not flip it `Runnable`, so the single-threaded boot
-    /// pump drained and surfaced a spurious `Wedged`. The recovery branch in
-    /// `drive_until_exit` re-wakes any `Waiting`-with-mailbox process before
-    /// declaring a wedge.
-    ///
-    /// The lost wakeup is reproduced deterministically: the target is driven to
-    /// its `receive` park, then a message is pushed straight into its mailbox
-    /// (`push_with_token`, the no-wake delivery primitive `ProcessTable::send`
-    /// uses) WITHOUT enqueuing a wakeup -- the precise post-race state. Before
-    /// the fix this `Wedged`; after it the target returns `{ok, woke}`.
+    /// The test constructs the receive-cursor race deterministically with
+    /// `push_with_token`: it delivers a message without enqueueing the paired
+    /// wakeup, then checks that the boot pump restores the scheduler invariant.
     #[test]
     fn waiting_with_pending_message_recovers_instead_of_wedging() {
         let Some(erlc) = erlc_path() else {
@@ -1815,9 +1575,7 @@ mod tests {
         };
         let dir = unique_tmpdir("wakeup-loss");
 
-        // A plain `receive Msg -> {ok, Msg}` -- no `after`, no socket, no port,
-        // no trap. The only way this target ever runs again after parking is a
-        // mailbox wakeup, so a lost wakeup is a hard wedge without the fix.
+        // No other timer or I/O source can wake this receive.
         compile(
             &erlc,
             &dir,
@@ -1861,12 +1619,8 @@ mod tests {
         }
         assert!(parked, "target must park Waiting on its receive");
 
-        // Reproduce the lost wakeup: deliver a message straight into the
-        // mailbox with NO wakeup enqueued and the status left `Waiting` -- the
-        // exact post-race state the regression produced. `push_with_token` is
-        // the same no-wake delivery primitive `ProcessTable::send` uses; the
-        // scheduler normally pairs it with a `pending_wakeups` push, which we
-        // deliberately omit here.
+        // Deliver directly into the mailbox and deliberately omit the wakeup
+        // normally paired with this primitive.
         let woke = Term::atom(erly_symbols::Atom::from_utf8(b"woke").expect("atom"));
         {
             let proc = sched
@@ -1899,8 +1653,8 @@ mod tests {
                 other => panic!("expected {{ok, woke}}, got {other:?}"),
             },
             DriveOutcome::Wedged(snapshot) => panic!(
-                "a Waiting process with a pending mailbox message wedged the boot \
-                 (wakeup-loss recovery regressed):\n{snapshot}"
+                "a Waiting process with a pending mailbox message wedged the boot:\n\
+                 {snapshot}"
             ),
             DriveOutcome::Abnormal(_)
             | DriveOutcome::Crashed(_)
@@ -1915,28 +1669,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Park-not-spin regression for **B-CT-TSSPIN**: when the only outstanding
-    /// work is a pending `receive ... after T` timer (the `test_server`
-    /// timetrap shape), the boot driver must PARK on the timer deadline -- it
-    /// must not busy-spin the `Drained`-retry loop, burning one slot per
-    /// iteration until the budget is gone.
+    /// When only a `receive ... after T` timer remains, the boot driver parks on
+    /// the deadline instead of consuming one slot per retry.
     ///
     /// Slot consumption is the discriminator, not wall time: a park and a spin
-    /// both finish at ~T wall, so elapsed time alone cannot tell them apart. A
-    /// parking driver costs only a handful of slots regardless of T -- boot to
-    /// the `receive`, ONE slot to sleep the full span to the deadline, one to
-    /// fire the timer and return. A spin burns one slot per loop iteration: the
-    /// interp-level `WaitTimeout` regression that kept the process Runnable
-    /// (the original B-CT-TSSPIN cause) exhausts the budget in microseconds, and
-    /// a timer branch reduced to a short-sleep poll would need ~T/poll slots to
-    /// reach the deadline. So we hand `drive_until_exit` a SMALL slot budget
-    /// that a park clears with room to spare but any spin exhausts long before
-    /// the 400 ms timer fires, and assert a normal return rather than
-    /// `BudgetExceeded` (spun) or `Wedged` (timer branch gone).
-    ///
-    /// Real boot, no mocks: a real `erlc`-compiled `.beam` parks in a no-clause
-    /// `receive after 400 -> ok end` and is driven through the real
-    /// `drive_until_exit` production path.
+    /// both finish near T. The small slot budget therefore distinguishes one
+    /// deadline park from a short-sleep or busy-poll loop.
     #[test]
     fn boot_driver_parks_on_pending_timer_does_not_spin() {
         let Some(erlc) = erlc_path() else {
@@ -1945,10 +1683,7 @@ mod tests {
         };
         let dir = unique_tmpdir("timer-park");
 
-        // The only outstanding work after this parks is the `after 400` timer:
-        // no mailbox clause, no socket, no port, no trap. A no-clause
-        // `receive ... after T` is exactly the test_server timetrap shape whose
-        // `WaitTimeout`-not-`LoopRec` resume once spun.
+        // The timer is the only source that can make this process runnable.
         compile(
             &erlc,
             &dir,
@@ -1973,12 +1708,8 @@ mod tests {
             SpawnOpts::default(),
         );
 
-        // A park reaches the `receive` and sleeps the whole span to the deadline
-        // in a single slot, so the whole drive costs only a handful of slots. A
-        // spin burns one slot per loop iteration: a 1 ms-poll regression would
-        // need ~400 slots to reach the 400 ms deadline, and a busy (zero-sleep)
-        // spin exhausts this in microseconds. 256 sits comfortably above the
-        // park cost and far below any spin's.
+        // 256 slots leave ample room for the normal drive but not for polling a
+        // 400 ms timer at one slot per millisecond.
         const PARK_BUDGET: usize = 256;
 
         let start = Instant::now();
@@ -1994,9 +1725,8 @@ mod tests {
                 );
             }
             DriveOutcome::BudgetExceeded => panic!(
-                "boot driver SPUN on the pending timer: it exhausted the \
-                 {PARK_BUDGET}-slot budget instead of parking on the deadline \
-                 (B-CT-TSSPIN regressed)"
+                "boot driver exhausted the {PARK_BUDGET}-slot budget instead of \
+                 parking on the pending timer"
             ),
             DriveOutcome::Wedged(snapshot) => panic!(
                 "boot driver wedged on the pending timer instead of parking on \
@@ -2026,25 +1756,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Port-output liveness regression: a process driven through the boot
-    /// executor that opens a `{spawn, Cmd}` port and blocks in a `receive` for
-    /// the port's `{data, _}` / `{exit_status, _}` messages must be woken when
-    /// the tokio reader thread delivers them -- it must NOT wedge.
+    /// A process waiting for `{data, _}` and `{exit_status, _}` from a spawned
+    /// port wakes when the reader thread delivers those messages.
     ///
-    /// This is the exact shape `os:cmd/1` and `rebar_utils:sh/2` take on the
-    /// `-s`/`-eval`/`-run` boot path, and the shape `common_test`'s
-    /// `test_server` port watchdog takes. Before the fix, when the run queue
-    /// drained with the owner parked on the port `receive` (no `TrapWaiting`,
-    /// no `receive...after` timer, no in-flight socket), `drive_until_exit`
-    /// declared the run `Wedged` -- the port reader thread never got a slot to
-    /// deliver into. The fix adds a port-aware retry: an open port + a drained
-    /// queue means an in-flight delivery, so sleep briefly and re-drain.
-    ///
-    /// Real boot, no mocks: a real `erlc`-compiled `.beam` opens a real
-    /// `{spawn, "echo dreamvm_port_live"}` port and is driven through the real
-    /// `BootExecutor` under a real tokio runtime (the port reader runs on a
-    /// tokio blocking thread). C BEAM delivers `{exit_status, 0}`; DREAM must
-    /// too, returning the normal `ok` rather than wedging.
+    /// This covers the blocking port-receive shape used by `os:cmd/1`,
+    /// `rebar_utils:sh/2`, and Common Test's `test_server`.
     #[test]
     fn boot_process_blocking_on_spawn_port_is_woken_not_wedged() {
         let Some(erlc) = erlc_path() else {
@@ -2065,11 +1781,7 @@ mod tests {
 
         let dir = unique_tmpdir("spawn-port-live");
 
-        // go/0 opens a spawn port and blocks in a selective receive for the
-        // port's data + exit_status. Without the port-drain retry the queue
-        // drains while go/0 is parked here and the executor reports a wedge.
-        // The `after 10000 -> exit(port_wedged)` makes a stranded receive a
-        // loud failure rather than a hang.
+        // The timeout turns a stranded port receive into a bounded failure.
         compile(
             &erlc,
             &dir,
@@ -2103,14 +1815,13 @@ mod tests {
             Err(BootExecError::DriverWedged { snapshot }) => {
                 panic!(
                     "spawn-port owner wedged: the run queue drained while the owner was \
-                     parked on the port receive and the reader thread never delivered \
-                     (the port-drain retry regressed):\n{snapshot}"
+                     parked on the port receive and the reader thread never delivered:\n\
+                     {snapshot}"
                 );
             }
             Err(BootExecError::ApplyWedged { .. }) => {
                 panic!(
-                    "spawn-port owner spun the slot budget: the parked owner was never woken \
-                     by a port delivery (the port-drain retry regressed)"
+                    "spawn-port owner exhausted the slot budget while waiting for port delivery"
                 );
             }
             Err(e) => panic!("spawn-port boot must return ok, got {e}"),
@@ -2123,19 +1834,11 @@ mod tests {
     // {path, [Dir]} directive: code-path application
     // -----------------------------------------------------------------------
 
-    /// A `{path, [Dir]}` boot directive must add `Dir` to the scheduler's code
-    /// path so that modules living there are resolvable.
+    /// A `{path, [Dir]}` directive makes modules in `Dir` loadable by later
+    /// script instructions.
     ///
-    /// Root cause: `build_script_term` previously treated `BootInstruction::Path`
-    /// as informational (a no-op). An embedded mix release's `start.boot`
-    /// contains ~10 `{path, Dirs}` directives that ARE the Elixir/release app
-    /// ebin dirs; without executing them, every `primLoad` and `apply` for a
-    /// release module fails with `undef` (the module is never on the code path).
-    ///
-    /// Contract: a script containing only `{path, [Dir]}` followed by
-    /// `{apply, {Mod, fun, []}}` where `Mod.beam` lives in `Dir` must boot
-    /// successfully. Without the fix it fails (`Mod:fun/0 undef`); with the fix
-    /// the dir is on the code path and the apply succeeds.
+    /// Release boot scripts use these directives for application `ebin`
+    /// directories, so the test leaves the fixture off the initial code path.
     #[test]
     fn boot_path_directive_adds_dir_to_code_path_so_apply_can_load_module() {
         let Some(erlc) = erlc_path() else {
@@ -2144,7 +1847,7 @@ mod tests {
         };
 
         // Compile a trivial module into a dedicated "ebin" dir so the path
-        // directive is the ONLY way it gets onto the code path.
+        // directive is the only way it reaches the code path.
         let root = unique_tmpdir("path-directive");
         let ebin = root.join("myapp").join("ebin");
         std::fs::create_dir_all(&ebin).expect("mkdir ebin");
@@ -2173,11 +1876,11 @@ mod tests {
         };
 
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
-        // No -pa / pre-seeded code path: the ebin dir is NOT on the path yet.
+        // No `-pa` or pre-seeded code path: the ebin dir is absent initially.
         assert!(
             sched.code_path().is_empty()
                 || !sched.code_path().get_path().iter().any(|p| p == &ebin),
-            "ebin must NOT be on the code path before the boot script runs"
+            "ebin must not be on the code path before the boot script runs"
         );
 
         // Run without root_dir. The ebin entry has no $VAR so it is applied directly.
@@ -2192,7 +1895,6 @@ mod tests {
              got: {result:?}"
         );
 
-        // Postcondition: the ebin dir is now on the code path.
         assert!(
             sched.code_path().get_path().iter().any(|p| p == &ebin),
             "ebin must be on the code path after the boot script ran the {{path,...}} directive"
@@ -2289,7 +1991,7 @@ mod tests {
             result.is_err(),
             "apply of a module whose dir was skipped due to missing $ROOT must fail"
         );
-        // The code path must NOT contain the un-expanded literal "$ROOT/..." string.
+        // Never add the unresolved literal `$ROOT/...` path.
         let cp = sched.code_path();
         assert!(
             !cp.get_path()

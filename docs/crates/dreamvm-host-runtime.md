@@ -173,7 +173,7 @@ Application startup follows the same rule. `BootError` distinguishes missing
 or invalid `kernel.app` metadata, invalid application atoms, and live executor
 failures. `BootError::ApplicationBoot` retains `BootExecError` as its source;
 BEAM failures inside `primLoad`, `kernelProcess`, `apply`, and node termination
-retain their exact `OwnedTerm` reason. Driver crashes, wedges, and watchdog
+retain their detached `OwnedTerm` reason. Driver crashes, wedges, and watchdog
 limits remain separate diagnostic variants.
 
 These settings belong to one `Vm`; they are not process-global. Filesystem

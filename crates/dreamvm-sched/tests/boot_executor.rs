@@ -1,18 +1,9 @@
-//! v0.5 Phase 2 (ADR 0011): end-to-end proof of the OTP-path `.boot`-script
-//! executor. A synthetic `.boot` script primLoads a real `.beam` module
-//! compiled by the `mise`-pinned OTP `erlc`, then `apply`s a function in it;
-//! the executor drives the scheduler synchronously and the apply'd MFA runs
-//! to normal exit.
+//! Boot-script executor integration tests.
 //!
-//! This proves the seam: `BootExecutor` (in `dreamvm-sched`) implementing
-//! `BootContext` (from `dreamvm-code-server`) drives `Scheduler::ensure_module_loaded`
-//! / `Scheduler::spawn` / `Scheduler::run_one` -- the same machinery the
-//! Phase 3-5 empirical loop will exercise against a real OTP `start.boot`.
-//!
-//! Skipped (not failed) when `erlc` is not on disk; the `acceptance` cfg or
-//! a `mise install` cures it locally and CI ensures it.
-
-// ADR 0012: the interpreted OTP application-controller path is canonical.
+//! The tests compile small Erlang modules with the `mise.toml`-pinned OTP and
+//! drive them through `BootExecutor`, module loading, process spawning, and
+//! scheduler execution. Tests that need `erlc` skip when the pinned toolchain
+//! is unavailable; the acceptance environment requires it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,8 +19,7 @@ use dreamvm_sched::{BootExecError, BootExecutor, Scheduler};
 use erly_symbols::Atom;
 
 /// Preload `otp/lists` into the scheduler's module table. Required by tests
-/// that exercise `lists:foldl/3` etc. now that the native HO intercepts are
-/// gone -- the call dispatches against the user-module body in lists.beam.
+/// that exercise `lists:foldl/3`; the call dispatches through `lists.beam`.
 fn preload_otp_lists(sched: &mut Scheduler) {
     use dreamvm_ir::{AtomLowerer, DreamModule, lower};
     struct L<'a>(&'a dreamvm_atom_table::AtomTable);
@@ -45,8 +35,7 @@ fn preload_otp_lists(sched: &mut Scheduler) {
     sched.register_module(std::sync::Arc::new(module));
 }
 
-/// Locate the `mise`-pinned OTP `erlc` (mise.toml: erlang 28.3). Returns
-/// `None` when not installed -- the calling test skips cleanly.
+/// Locate `erlc` in the OTP installation selected by `dreamvm-test`.
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
     erlc.is_file().then_some(erlc)
@@ -68,7 +57,7 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!(
-        "dreamvm-phase2-{tag}-{}-{:?}",
+        "dreamvm-boot-executor-{tag}-{}-{:?}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -88,16 +77,15 @@ fn atom(s: &str) -> Atom {
 /// exercised by `dreamvm-code-server::boot`'s own parse tests.
 fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
     BootScript {
-        name: "phase2_test".into(),
+        name: "boot_executor_test".into(),
         version: "1.0".into(),
         instructions,
     }
 }
 
-/// Phase 2 end-to-end: primLoad a real `.beam` module, then `apply` a function
-/// in it. The apply'd MFA runs to normal exit; the executor returns Ok.
+/// `primLoad` makes a module callable before a later `apply` runs it.
 #[test]
-fn phase2_executor_drives_prim_load_and_apply_end_to_end() {
+fn executor_drives_prim_load_and_apply_end_to_end() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
@@ -115,11 +103,8 @@ fn phase2_executor_drives_prim_load_and_apply_end_to_end() {
     sched.code_path_mut().add_pathz(dir.clone());
     // Embedded mode keeps the post-`kernel_load_completed` `primLoad` eager
     // (mirroring `init.erl::eval_script`'s `prim_load = (Mode == embedded)`).
-    // This pins the executor's force-load path: in embedded mode autoload is
-    // OFF, so the module MUST be made callable by the `primLoad` itself, not
-    // by an on-demand load triggered by the subsequent `apply`. (Interactive
-    // mode's lazy-load-after-skip is covered by
-    // `phase2_executor_cross_module_closure_after_autoload`.)
+    // Embedded mode disables post-marker autoload, so `primLoad` itself must
+    // make the module callable. The autoload test covers interactive mode.
     sched.set_boot_mode(BootMode::Embedded);
 
     let script = make_script(vec![
@@ -135,7 +120,7 @@ fn phase2_executor_drives_prim_load_and_apply_end_to_end() {
 
     BootExecutor::new(&mut sched)
         .run(&script)
-        .expect("phase2: prim_load + apply must succeed end-to-end");
+        .expect("prim_load must make the later apply callable");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -144,7 +129,7 @@ fn phase2_executor_drives_prim_load_and_apply_end_to_end() {
 /// (NoFile). The boot stops at the failing instruction; subsequent directives
 /// do not run.
 #[test]
-fn phase2_executor_surfaces_primload_nofile_loudly() {
+fn executor_surfaces_primload_nofile() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
 
     let script = make_script(vec![BootInstruction::PrimLoad(vec![atom(
@@ -172,7 +157,7 @@ fn phase2_executor_surfaces_primload_nofile_loudly() {
 /// An `apply` whose MFA crashes (raises) surfaces a typed `ApplyFailed`. The
 /// boot stops at the failing instruction.
 #[test]
-fn phase2_executor_surfaces_apply_crash() {
+fn executor_preserves_apply_exception() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
@@ -226,28 +211,11 @@ fn phase2_executor_surfaces_apply_crash() {
 /// entered dispatch must still resolve when invoked via a higher-order
 /// BIF (`lists:foldl/3`).
 ///
-/// Iter 30's surface: `apply_fun_inner` synced `process.module_table` from
-/// `ctx.module_table` only on first dispatch entry. A module autoloaded
-/// mid-boot landed in `Scheduler::module_table` (so the next slot's
-/// `ctx.module_table` had it) but never propagated to the running
-/// process's stale snapshot. `apply_fun` then raised badfun for closures
-/// whose module was already loaded by the scheduler. The fix made the
-/// refresh fire every dispatch entry.
-///
-/// The test exercises the path end-to-end:
-/// - `iter30_holder` is loaded only on the code path (not pre-registered).
-/// - `iter30_driver:go/0` calls `iter30_holder:make_adder/1` (which
-///   triggers autoload of iter30_holder), getting back a closure whose
-///   `module = iter30_holder`.
-/// - Then it folds that closure with `lists:foldl/3` -- a HO BIF -- which
-///   re-enters dispatch via `apply_fun`. apply_fun resolves
-///   closure.module against `process.module_table`; the stale-snapshot
-///   bug would badfun here.
-///
-/// Without the iter 30 fix, this test raises `error:{badfun, _}` inside
-/// the apply; with it, the fold completes and returns the expected sum.
+/// Only the caller is preloaded. Its first cross-module call autoloads the
+/// closure's defining module, then `lists:foldl/3` re-enters dispatch through
+/// `apply_fun`. The running process must see the refreshed module table.
 #[test]
-fn phase2_executor_cross_module_closure_after_autoload() {
+fn executor_resolves_cross_module_closure_after_autoload() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
@@ -255,29 +223,28 @@ fn phase2_executor_cross_module_closure_after_autoload() {
     let dir = unique_tmpdir("xmod-closure-autoload");
 
     // The holder module: `make_adder(N)` returns a closure of arity 2 that
-    // captures `N` in its env (env_len = 1, the same shape as the iter-30
-    // surface in erl_features:init_features/0's fun-5).
+    // captures `N` in its environment.
     compile(
         &erlc,
         &dir,
-        "iter30_holder",
-        "-module(iter30_holder).\n\
+        "autoload_holder",
+        "-module(autoload_holder).\n\
          -export([make_adder/1]).\n\
          make_adder(N) -> fun(X, Acc) -> X + Acc + N end.\n",
     );
 
-    // The driver module: calls iter30_holder (forcing autoload), then folds
+    // The driver module calls autoload_holder (forcing autoload), then folds
     // with the returned closure. lists:foldl/3 is a HoBifEntry -- it
     // re-enters dispatch via apply_fun, which must resolve the closure's
     // defining module against process.module_table.
     compile(
         &erlc,
         &dir,
-        "iter30_driver",
-        "-module(iter30_driver).\n\
+        "autoload_driver",
+        "-module(autoload_driver).\n\
          -export([go/0]).\n\
          go() ->\n\
-             F = iter30_holder:make_adder(10),\n\
+             F = autoload_holder:make_adder(10),\n\
              %% 0 + (1+10) + (2+10) + (3+10) = 36.\n\
              Result = lists:foldl(F, 0, [1, 2, 3]),\n\
              {ok, Result}.\n",
@@ -285,18 +252,15 @@ fn phase2_executor_cross_module_closure_after_autoload() {
 
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.clone());
-    // iter30_driver uses lists:foldl/3. The native HO intercept was
-    // dropped at v0.5; preload otp/lists so the call resolves against
-    // the user-module body rather than autoload-failing in this test's
-    // tmpdir code path (which only has the iter30 fixtures).
+    // Preload lists.beam so the higher-order call resolves outside this
+    // fixture-only code path.
     preload_otp_lists(&mut sched);
 
-    // PrimLoad only iter30_driver -- iter30_holder must autoload on first
-    // cross-module call inside go/0. That's the staleness trigger.
+    // Only the driver is preloaded; the holder must autoload on first use.
     let script = make_script(vec![
-        BootInstruction::PrimLoad(vec![atom("iter30_driver")]),
+        BootInstruction::PrimLoad(vec![atom("autoload_driver")]),
         BootInstruction::Apply(dreamvm_code_server::ApplyEntry {
-            module: atom("iter30_driver"),
+            module: atom("autoload_driver"),
             function: atom("go"),
             args: vec![],
         }),
@@ -305,32 +269,19 @@ fn phase2_executor_cross_module_closure_after_autoload() {
     let outcome = BootExecutor::new(&mut sched).run(&script);
     assert!(
         outcome.is_ok(),
-        "cross-module closure after autoload must dispatch cleanly; got {outcome:?} \
-         -- iter 30's bug regressed (process.module_table stale snapshot)"
+        "cross-module closure after autoload must see the refreshed process module table; \
+         got {outcome:?}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An `apply` whose MFA RETURNS `{error, Reason}` (does not raise) must be
-/// DISCARDED -- the boot succeeds -- matching OTP `init.erl::eval_script`, which
-/// runs `apply(M,F,A)` for an `{apply,...}` directive and throws the return
-/// value away (init.erl:1352-1354). It never inspects the result for
-/// `{error,_}`.
-///
-/// An earlier DREAM boot driver special-cased an `{error,_}` apply return as a
-/// fatal `{boot_failed, {apply, _, _, _, {returned_error, R}}}` (a debugging
-/// aid). That diverged from OTP and broke embedded Elixir release boot: an
-/// EMBEDDED release's boot tail is a sequence of
-/// `{apply,{application,start_boot,[App,permanent]}}` directives, and one of
-/// those legitimately returns `{error,{already_started,App}}` (e.g. `compiler`,
-/// pulled in earlier as a dependency). OTP ignores it and boots on; DREAM crashed
-/// the boot. This test nets the OTP-faithful behaviour so the `returned_error`
-/// special case cannot creep back. (A genuine permanent-app start failure still
-/// takes the node down -- via the application_master EXIT propagating to
-/// `application_controller`, not via the boot-script apply return value.)
+/// An `apply` return value is discarded, including `{error, Reason}`, as in
+/// OTP's `init.erl::eval_script` (the `{apply, ...}` arm). Application startup
+/// failure reaches the node through `application_controller`, not by inspecting
+/// this return value.
 #[test]
-fn phase2_executor_discards_apply_returning_error_tuple() {
+fn executor_discards_apply_returning_error_tuple() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
@@ -358,7 +309,6 @@ fn phase2_executor_discards_apply_returning_error_tuple() {
         }),
     ]);
 
-    // OTP discards the return value -> the boot completes Ok.
     BootExecutor::new(&mut sched).run(&script).expect(
         "an apply returning {error, _} must be discarded (OTP init:eval_script \
          semantics), not surfaced as a boot failure",
@@ -373,7 +323,7 @@ fn phase2_executor_discards_apply_returning_error_tuple() {
 /// non-resolving entry MFAs synchronously, so the spawned pid is dead before
 /// the first `run_one`; the executor must detect that at spawn time.)
 #[test]
-fn phase2_executor_apply_undef_surfaces_dead_on_arrival() {
+fn executor_surfaces_undef_from_apply_entry() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
@@ -422,13 +372,9 @@ fn phase2_executor_apply_undef_surfaces_dead_on_arrival() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Once a `kernelProcess` fails fatally, subsequent script instructions
-/// (including `apply`) are no-ops -- the first fatal wins. The trait surface
-/// for `kernel_process` returns `()`, so without the fatal-guard in every
-/// handler, a failed kernelProcess would silently allow the next directive to
-/// proceed. The executor must stop.
+/// A failed `kernelProcess` stops the script before later instructions run.
 #[test]
-fn phase2_executor_kernel_process_failure_stops_subsequent_instructions() {
+fn kernel_process_failure_stops_subsequent_instructions() {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     // No code path; the kernelProcess module is not on disk -> ModuleNotFound.
 
@@ -439,9 +385,8 @@ fn phase2_executor_kernel_process_failure_stops_subsequent_instructions() {
             function: atom("loop"),
             args: vec![],
         }),
-        // A second instruction that, absent the guard, would try to spawn a
-        // pid for a registered name we have not declared. The fatal-guard
-        // means this is a no-op.
+        // This instruction distinguishes the first failure from continued
+        // script execution.
         BootInstruction::Apply(dreamvm_code_server::ApplyEntry {
             module: atom("nonexistent_apply_module"),
             function: atom("go"),
@@ -454,11 +399,9 @@ fn phase2_executor_kernel_process_failure_stops_subsequent_instructions() {
         BootExecError::KernelProcess { server, .. } => {
             assert_eq!(server, "kp_will_fail");
         }
-        // If the guard is missing, the apply runs and we'd see ApplyFailed instead.
-        other => panic!(
-            "expected BootExecError::KernelProcess from the FIRST failure, got {other:?} \
-             (a subsequent instruction is running -- the fatal-guard regressed)"
-        ),
+        other => {
+            panic!("expected BootExecError::KernelProcess from the first failure, got {other:?}")
+        }
     }
 }
 
@@ -466,8 +409,8 @@ fn phase2_executor_kernel_process_failure_stops_subsequent_instructions() {
 /// is `{ok, Pid}` / `{ok, Pid, _Info}` / `Pid` -- the same shape OTP's
 /// `init.erl::start_in_kernel/5` checks. Registration is the started MFA's
 /// own responsibility (gen_server's `{local, Name}` start arg, or an explicit
-/// `register/2` inside the start MFA itself); the boot driver does NOT
-/// double-register, matching OTP.
+/// `register/2` inside the start MFA itself); the boot driver does not
+/// double-register.
 ///
 /// The `start_link`-shaped MFA used here spawns a long-lived child, registers
 /// the child under the server name itself (OTP's `gen_server:start_link(
@@ -475,7 +418,7 @@ fn phase2_executor_kernel_process_failure_stops_subsequent_instructions() {
 /// `{ok, ChildPid}`. The boot driver returning normally + the registered
 /// name resolving to a live pid is the observable success shape.
 #[test]
-fn phase2_executor_registers_kernel_processes() {
+fn kernel_process_accepts_a_self_registered_child() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
@@ -510,13 +453,11 @@ fn phase2_executor_registers_kernel_processes() {
 
     BootExecutor::new(&mut sched)
         .run(&script)
-        .expect("phase2: kernelProcess apply must succeed");
+        .expect("kernelProcess start MFA must succeed");
 
     // The start MFA self-registered the child under `kp_under_test`; that
-    // mirrors a real gen_server `{local, Name}` registration. The
-    // boot driver no longer double-registers (OTP-faithful), so the test
-    // asserts the *MFA's* registration is observable rather than the
-    // driver's.
+    // mirrors a gen_server `{local, Name}` registration. The boot driver only
+    // validates the return value.
     let server_idx = sched
         .atom_table()
         .intern("kp_under_test")
