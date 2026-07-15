@@ -65,10 +65,10 @@ other compact VM representation, but it does not define a competing identity.
 Equality, ordering, hashing, display, and wire conversion ultimately preserve
 the canonical value.
 
-`AtomIndex` carries both the canonical atom and a VM table slot. Its packed
-fields are an implementation aid, not an equality key. A table index that does
-not fit the packed representation is an invariant violation and is rejected at
-construction instead of being truncated.
+`AtomIndex` carries both the canonical atom and its process-wide registry
+index. Its packed fields are an implementation aid, not an equality key. An
+index that does not fit the packed representation is an invariant violation
+and is rejected at construction instead of being truncated.
 
 `Pid`, `Port`, and `Ref` are transparent wrappers over their `erly-symbols`
 counterparts, with private fields and explicit conversions. This creates two

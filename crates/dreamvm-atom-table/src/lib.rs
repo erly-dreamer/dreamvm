@@ -40,17 +40,45 @@ use erly_symbols::Atom;
 const SHARD_COUNT: usize = 16;
 const SHARD_MASK: u64 = (SHARD_COUNT as u64) - 1;
 
-/// Default atom cap -- matches OTP's `+t` default.
-const DEFAULT_CAP: u32 = 1_048_576;
+/// OTP's default maximum atom count.
+pub const DEFAULT_CAPACITY: u32 = 1_048_576;
+
 /// Number of distinct indices representable by the 24-bit atom field.
-const INDEX_CAPACITY: u32 = 1 << 24;
+pub const MAX_CAPACITY: u32 = 1 << 24;
 
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
 
+/// An invalid [`AtomTable`] configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomTableConfigError {
+    /// The requested capacity does not fit the immediate atom representation.
+    CapacityTooLarge {
+        /// Capacity supplied by the caller.
+        requested: u32,
+        /// Largest supported capacity.
+        max: u32,
+    },
+}
+
+impl std::fmt::Display for AtomTableConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CapacityTooLarge { requested, max } => {
+                write!(
+                    f,
+                    "atom table capacity {requested} exceeds the maximum of {max}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for AtomTableConfigError {}
+
 /// Errors that can arise during atom-table operations.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AtomTableError {
     /// The table is at its cap; the new atom cannot be created.
     ///
@@ -164,18 +192,31 @@ impl AtomTable {
     ///
     /// Use `AtomTable::default()` for the OTP-default cap (1,048,576).
     ///
-    /// # Contract
+    /// A zero capacity creates a closed table that accepts no new names.
     ///
-    /// A zero cap creates a read-only empty table. Values above the 24-bit
-    /// representation capacity are clamped to that capacity.
-    pub fn new(cap: u32) -> Self {
-        let cap = cap.min(INDEX_CAPACITY);
-        let shards: Box<[Shard]> = (0..SHARD_COUNT).map(|_| Shard::new()).collect();
-        Self {
-            shards,
-            cap,
-            total_count: AtomicU32::new(0),
+    /// # Panics
+    ///
+    /// Panics when `capacity` exceeds [`MAX_CAPACITY`]. Use
+    /// [`try_new`](Self::try_new) when the value comes from user configuration.
+    pub fn new(capacity: u32) -> Self {
+        Self::try_new(capacity).expect("atom table capacity fits the 24-bit representation")
+    }
+
+    /// Fallibly constructs an atom table with the requested capacity.
+    pub fn try_new(capacity: u32) -> Result<Self, AtomTableConfigError> {
+        if capacity > MAX_CAPACITY {
+            return Err(AtomTableConfigError::CapacityTooLarge {
+                requested: capacity,
+                max: MAX_CAPACITY,
+            });
         }
+
+        let shards: Box<[Shard]> = (0..SHARD_COUNT).map(|_| Shard::new()).collect();
+        Ok(Self {
+            shards,
+            cap: capacity,
+            total_count: AtomicU32::new(0),
+        })
     }
 
     /// Returns the canonical `AtomIndex` for `name`, interning if absent.
@@ -394,6 +435,11 @@ impl AtomTable {
         self.len() == 0
     }
 
+    /// Returns the maximum number of distinct atoms this VM can admit.
+    pub fn capacity(&self) -> u32 {
+        self.cap
+    }
+
     fn admitted_name_at(&self, name: &str, index: u32, generation: u16) -> Option<Arc<str>> {
         let state = self.shards[shard_id_for(name)].read();
         let (stored_name, stored_index) = state.by_name.get_key_value(name)?;
@@ -404,7 +450,7 @@ impl AtomTable {
 
 impl Default for AtomTable {
     fn default() -> Self {
-        Self::new(DEFAULT_CAP)
+        Self::new(DEFAULT_CAPACITY)
     }
 }
 
@@ -469,6 +515,7 @@ mod tests {
         let immediate = atom_registry::try_intern("vm_owned_dynamic_atom").unwrap();
 
         assert_eq!(local.atom(), immediate.atom());
+        assert_eq!(local.as_packed(), immediate.as_packed());
         assert!(matches!(
             dreamvm_term::Term::atom_indexed(local).view(),
             dreamvm_term::ReprView::Atom(atom)
@@ -546,6 +593,7 @@ mod tests {
         let second = AtomTable::default();
         let index = first.intern("first_vm_only").unwrap();
 
+        assert!(second.by_index(index.clone()).is_none());
         assert!(second.by_raw_index(index.index()).is_none());
     }
 
@@ -565,6 +613,28 @@ mod tests {
             matches!(result, Err(AtomTableError::CapExceeded { cap: 3 })),
             "expected CapExceeded(3), got {result:?}"
         );
+    }
+
+    #[test]
+    fn zero_capacity_is_a_valid_closed_table() {
+        let table = AtomTable::new(0);
+
+        assert_eq!(table.capacity(), 0);
+        assert_eq!(
+            table.intern("closed_table_atom"),
+            Err(AtomTableError::CapExceeded { cap: 0 })
+        );
+    }
+
+    #[test]
+    fn invalid_capacity_is_not_silently_clamped() {
+        assert!(matches!(
+            AtomTable::try_new(MAX_CAPACITY + 1),
+            Err(AtomTableConfigError::CapacityTooLarge {
+                requested,
+                max: MAX_CAPACITY,
+            }) if requested == MAX_CAPACITY + 1
+        ));
     }
 
     #[test]
@@ -607,6 +677,28 @@ mod tests {
 
         assert_eq!(table.len(), 1);
         assert!(indices.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
+    fn concurrent_distinct_interns_do_not_exceed_the_limit() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let table = Arc::new(AtomTable::new(8));
+        let handles: Vec<_> = (0..64)
+            .map(|number| {
+                let table = Arc::clone(&table);
+                thread::spawn(move || table.intern(&format!("limited_atom_{number}")))
+            })
+            .collect();
+        let admitted = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("intern thread must not panic"))
+            .filter(Result::is_ok)
+            .count();
+
+        assert_eq!(admitted, 8);
+        assert_eq!(table.len(), 8);
     }
 
     #[test]

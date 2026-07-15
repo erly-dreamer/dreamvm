@@ -9,15 +9,14 @@
 //! Stored in a `u64`:
 //!
 //! ```text
-//! bits [23:0]  -- 24-bit atom table index (assigned at intern time)
-//! bits [39:24] -- 16-bit generation field (zero for append-only atoms)
+//! bits [23:0]  -- 24-bit process-wide atom registry index
+//! bits [39:24] -- 16-bit reserved generation field (currently zero)
 //! bits [63:40] -- 24-bit reserved field; currently zero
 //! ```
 //!
-//! Both the process-wide immediate-atom registry and per-VM atom tables
-//! construct these values. Equality is defined on the wrapped atom, not the
-//! packed fields, so equal canonical names remain equal across table
-//! instances.
+//! The process-wide immediate-atom registry assigns the packed index. VM atom
+//! tables use the same value while maintaining separate admission sets and
+//! limits. Equality is defined on the wrapped atom, not the packed fields.
 
 use erly_symbols::Atom;
 
@@ -33,9 +32,8 @@ const RESERVED_MASK: u64 = (1u64 << 24) - 1;
 
 /// Packed in-VM atom identity.
 ///
-/// Wraps `erly_symbols::Atom` for in-VM packing; carries a 24-bit
-/// table index and a 16-bit generation counter assigned by
-/// `dreamvm-atom-table` at intern time.
+/// Wraps `erly_symbols::Atom` for in-VM packing; carries a 24-bit process
+/// registry index and a reserved 16-bit generation field.
 ///
 /// Identity semantics delegate to the canonical `Atom` value: two
 /// `AtomIndex` values are equal iff their wrapped atoms are equal,
@@ -59,8 +57,7 @@ pub struct AtomIndex {
 }
 
 impl AtomIndex {
-    /// Construct an `AtomIndex` from a canonical atom, a 24-bit table
-    /// index, and a 16-bit generation counter.
+    /// Construct an `AtomIndex` from a canonical atom and packed fields.
     ///
     /// Atom registries call this at intern time.
     ///
@@ -86,7 +83,7 @@ impl AtomIndex {
         &self.atom
     }
 
-    /// The 24-bit atom table index from the packed representation.
+    /// The 24-bit process-wide atom registry index.
     ///
     /// This is the in-VM dispatch index, not the canonical identity.
     /// Do not use this for equality; use `AtomIndex`'s `PartialEq` impl.
@@ -94,7 +91,7 @@ impl AtomIndex {
         (self.packed & INDEX_MASK) as u32
     }
 
-    /// The 16-bit generation field from the packed representation.
+    /// The reserved 16-bit generation field.
     ///
     /// DREAM's append-only atom registries set this to zero. It remains part
     /// of the packed shape but is not part of canonical identity.

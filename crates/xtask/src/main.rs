@@ -2100,7 +2100,7 @@ fn cmd_check_gleam_interop() -> Result<(), String> {
 /// upward dependencies). See ADR 0001.
 ///
 /// Layer 4: foundation -- term layout and loader (consume only erly).
-/// Layer 5: subsystems that build on `dreamvm-term` (atom GC, exceptions).
+/// Layer 5: subsystems that build on `dreamvm-term` (atom admission, exceptions).
 /// Layer 6: IR, processes, GC, and BIF implementations.
 /// Layer 7: interpreter, scheduler, VM facade, ETS, code server, and ports.
 /// Layer 8: host and protocol adapters.

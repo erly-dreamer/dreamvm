@@ -64,8 +64,8 @@ Per `docs/stewardship/scope-and-completeness.md` + `docs/design/02-roadmap.md`
   capabilities the pinned OTP 29 ALSO lacks (DREAM matching `notsup` = parity,
   e.g. a NIF-absent optional build mode); (b) external-dependency-blocked work
   (Rust `alloc_error_hook` #51245 stabilization); (c) genuinely non-OTP-parity
-  behaviour (multi-tenant primitives, single-tenant adversarial-bytecode
-  hardening, atom-GC -- OTP does not do these either); (d) DORMANT perf levers
+  behaviour (multi-tenant primitives and single-tenant adversarial-bytecode
+  hardening -- OTP does not provide these either); (d) DORMANT perf levers
   that are "could-be-faster," not "broken" (JIT y_stack, IR instruction-count,
   X-register scale, CATree ETS, lock-free atom read-path, TLS session resumption,
   acceptor-pool single-mutex, `unsafe-*` gates, streaming/mmap `.beam` load, DT-6
@@ -942,6 +942,7 @@ is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
   large-suite soak. The ordinary single-node runner, runtime suite compilation,
   callbacks, configuration, skips, logs, and exit status are already covered.
 - **[Compat-tree]** VM flag wiring from `vm.args`: `+Bd`/`+Bi`/`+Bc` (break mode), `+K`, `+M*` -- accepted + logged, explicitly not wired (break mode needs a SIGINT handler install at daemon startup, observable only via a live pty; do not destabilise the v0.5 handler).
+- **[CLI/atoms]** Reject invalid `+t` atom limits with an actionable startup error. `run_node` currently clamps to `[256, 16_777_215]`; OTP rejects values below `MIN_ATOM_TABLE_SIZE` (8192) or above its representable maximum, and DREAM's 24-bit registry can represent 16,777,216 entries. Route the parsed value through `AtomTable::try_new` rather than silently changing operator configuration.
 - **[Observability]** `prim_tty:wcswidth/1` arg-shape (NIF-surface sweep residual): OTP's C NIF takes a binary of 4-byte-LE wchar_t; DREAM takes a codepoint-integer list. Off all boot paths (internal uses go through wcwidth); fixing it would break DREAM's own callers -- coordinate if ever wired.
 - **[OOM]** `std::alloc::set_alloc_error_hook` (`oom-hook` infra in place) -- stabilise when Rust `alloc_error_hook` (#51245) ships stable.
 - **[Crate-org]** `dreamvm-oracle-format` leaf split -- split the `dreamvm-test` committed-TOML oracle parser/assert core (`load_oracle`/`parse_term_notation`/`assert_matches_oracle`/`CallResult`) into a tiny leaf crate so out-of-tree consumers don't drag the full fixture set. Promote when the first out-of-tree consumer exists. `docs/crates/dreamvm-test.md`.
@@ -952,7 +953,8 @@ is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
 - **[Perf]** X-register file scale -- DE-TRIGGERED on memory (per-proc RSS ~4.0 kB, ~1.7x C BEAM, below the 32 kB floor; `docs/perf/status.md`). Heavier levers stay AVAILABLE (scheduler-shared X-reg array save/restored at park/resume, OTP's `x_reg_array`; narrow-`Term` NaN-boxing) but the trigger is now the spawn-TIME axis (ring), not memory.
 - **[Perf/ETS]** CATree ETS backend (trigger: concurrent ETS contention under multi-scheduler); `decentralized_counters` for ETS (trigger: counter contention).
 - **[Perf/atom]** Lock-free atom-table read path (hazard-pointer). Trigger: atom-intern throughput in profiles.
-- **[Test tooling/atom]** Add an OTP-backed `gen-atom-table-oracle` refresh command so an OTP bump can regenerate the committed `ord0` oracle without following the manual Erlang snippet in the fixture header.
+- **[Atom/accounting]** Route VM-created fixed atoms through VM admission. `Term::atom` and fixed-name helpers can intern directly into the process registry, bypassing the VM-local `AtomTable`; those names are absent from `system_info(atom_count)` and do not consume its configured `+t` limit even though they occupy immediate atom indices. The fix needs an explicit VM atom handle at higher-layer construction sites without adding a process-global current-VM fallback to `dreamvm-term`.
+- **[Atom/multi-VM]** Bound process-registry growth for hosts that repeatedly create short-lived VMs with disjoint atom sets. Canonical immediate indices are intentionally process-wide and append-only, so dropping a VM releases its admission table but not its names. Before advertising indefinite ephemeral-VM churn, define a host admission/envelope policy and observable aggregate usage; index recycling would invalidate immediate terms and is not the answer.
 - **[Perf/TLS]** TLS session resumption -- correctness-acceptable; trigger: high-connection-rate deployment.
 - **[Perf/sched]** Acceptor-pool single-mutex scale-out (Phase 6.2 fixed the deadlock). Trigger: load characterisation. Per-pool GC variation -- trigger: pool-policy diversity in scheduler design.
 - **[Perf/unsafe]** `unsafe-gc` arena, `unsafe-threaded-dispatch`, `unsafe-mailbox-linked-list` -- ADR 0009: feature-gated, default off, criterion evidence >=20% on a realistic workload.
@@ -964,7 +966,6 @@ is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
 - **[Design-debt]** Per-surface key parity (process_info/statistics/port_info/system_info) re-verifies on every OTP bump (`bif-gap-sweep` catches new MFAs but not new keys). Checklist `docs/process/otp-bump-procedure.md`. Trigger: OTP bump.
 - **[Multi-tenant]** Multi-tenant primitives (per-tenant atom partitioning, ETS quotas, reduction budgets, sandbox, audit log) -- CONTINGENT (trigger: a multi-tenant deployment target; re-pulled from external sources then). Design is single-tenant-FIRST.
 - **[Network]** `gen_sctp:*` -- CONTINGENT parity-match: the mise-pinned OTP 29 itself returns `{error,eprotonosupport}` for `gen_sctp:open()` (no SCTP in the build/kernel), so DREAM matching `notsup` IS parity, not a surprise. Ensure DREAM returns the SAME error shape (`{error,eprotonosupport}`). Becomes a fix-now parity item only if the reference OTP ever ships SCTP.
-- **[Atom]** Atom GC -- CONTINGENT (trigger: long-running adversarial input; default `+t 1048576` is real + breachable).
 - **[Resilience]** Adversarial bytecode hardening (single-tenant resilience) -- CONTINGENT (trigger: production loading bytecode from non-trusted sources). Multi-tenant isolation is out; basic resilience against a misbehaving `.beam` is not (`resilience.md`).
 - **[GUI]** wxErlang GUI bindings -- CONTINGENT on a product consumer and a deliberate wx binding/runtime integration design. They are not implemented today. This is a missing frontend capability, not a VM constraint; Rust applications may compose a separate GUI without wxErlang.
 

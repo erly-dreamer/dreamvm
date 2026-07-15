@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Per-VM atom admission table with process-wide packed identities"
+description = "Per-VM atom admission with process-wide packed identities"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
@@ -13,8 +13,6 @@ rustc-hash = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
-serde = { workspace = true }
-toml = { workspace = true }
 criterion = { workspace = true }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }

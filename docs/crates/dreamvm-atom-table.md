@@ -25,8 +25,11 @@ The useful entry points are:
 
 - `AtomTable::default()` creates a table with OTP's default one-million-atom
   limit.
-- `AtomTable::new(cap)` sets a per-VM limit. A zero cap accepts no new names;
-  values above the 24-bit representation capacity are clamped.
+- `AtomTable::new(capacity)` sets a known-valid per-VM limit and panics when it
+  exceeds the 24-bit representation capacity. A zero capacity accepts no new
+  names.
+- `AtomTable::try_new(capacity)` reports invalid user-supplied configuration
+  instead of silently changing it.
 - `intern(name)` returns the existing identity or admits a new UTF-8 name.
 - `intern_latin1(bytes)` decodes an ETF Latin-1 atom to the same canonical
   UTF-8 identity used by `intern`.
@@ -40,8 +43,9 @@ The useful entry points are:
   `list_to_ref/1` and `list_to_port/1`, but only when that atom belongs to this
   VM.
 - `ord0` exposes OTP's first-four-byte collation key for an admitted identity.
-- `len` and `is_empty` report admission count. During a concurrent insertion,
-  `len` may briefly include a capacity slot that has not been published yet.
+- `len`, `is_empty`, and `capacity` report admission state. During a concurrent
+  insertion, `len` may briefly include a capacity slot that has not been
+  published yet.
 
 Atom names are limited to 255 Unicode codepoints, matching
 `MAX_ATOM_CHARACTERS`. The table returns typed errors for an overlong name, a
@@ -79,12 +83,19 @@ The crate is sans-I/O and has no async runtime dependency.
 
 ## Validation
 
-The test suite covers concurrent duplicate admission, exact caps, UTF-8 and
-Latin-1 canonicalization, overlong names, cross-VM identity stability, and
-rejection of raw identities not admitted by a VM. A committed OTP oracle pins
-`ord0` values and boundary behavior. `tests/factorial_atoms.rs` exercises the
-table with atoms extracted from a real `.beam` fixture. Criterion benchmarks in
-`benches/intern.rs` cover existing-name, new-name, and read-only lookup paths.
+The test suite covers concurrent duplicate and distinct-name admission, exact
+caps, invalid configuration, UTF-8 and Latin-1 canonicalization, overlong
+names, cross-VM identity stability, and rejection of identities not admitted
+by a VM. `tests/factorial_atoms.rs` exercises the table with atoms extracted
+from a real `.beam` fixture. The process registry owns detailed tests for the
+OTP-defined `ord0` formula; this crate checks that its admitted lookup delegates
+to that result.
+
+Criterion benchmarks in `benches/intern.rs` cover existing-name, new-name, and
+read-only lookup paths. On the reference development host, existing-name
+operations should remain under 250 ns per name and new-name admission under
+2 us per name. Investigate regressions over 10% before changing the lookup or
+locking strategy.
 
 ## Performance work
 

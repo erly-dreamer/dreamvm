@@ -1226,8 +1226,6 @@ dependencies = [
  "erly-symbols",
  "proptest",
  "rustc-hash",
- "serde",
- "toml 0.8.23",
 ]
 
 [[package]]

@@ -747,11 +747,9 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP source: `erl_bif_info.c::system_info_1` `am_atom_count`.
         "atom_count" => Some(Term::from(ctx.atom_table.len() as i64)),
 
-        // `atom_limit` -- maximum atoms. DREAM's AtomTable is growable
-        // (backed by sharded DashMaps); report the same 1 048 576 default
-        // OTP uses (`atom_table_size` in `erl_init.c`).
+        // `atom_limit` -- configured maximum atoms for this VM.
         // OTP source: `erl_bif_info.c::system_info_1` `am_atom_limit`.
-        "atom_limit" => Some(Term::from(1_048_576_i64)),
+        "atom_limit" => Some(Term::from(ctx.atom_table.capacity() as i64)),
 
         // `ets_count` -- number of live ETS tables.
         // OTP source: `erl_bif_info.c::system_info_1` `am_ets_count`.
@@ -1710,6 +1708,19 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         super::system_info_value(key, &ctx)
+    }
+
+    #[test]
+    fn atom_limit_reports_this_vms_configured_capacity() {
+        let atom_table = Arc::new(dreamvm_atom_table::AtomTable::new(12_345));
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let process_bif_table = ProcessBifTable::new();
+        let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+
+        assert_eq!(
+            super::system_info_value("atom_limit", &ctx),
+            Some(Term::from(12_345_i64))
+        );
     }
 
     #[test]
