@@ -78,26 +78,18 @@ const CASES: &[(&str, &str)] = &[
 ];
 
 struct Fixture {
-    dir: PathBuf,
+    dir: tempfile::TempDir,
     beam: PathBuf,
     otp_root: PathBuf,
 }
 
 fn compile_fixture(otp_root: &Path) -> Fixture {
-    let dir = std::env::temp_dir().join(format!(
-        "dream-run-stdlib-ebin-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    let src = dir.join("stdlib_ebin_probe.erl");
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let src = dir.path().join("stdlib_ebin_probe.erl");
     std::fs::write(&src, FIXTURE_SRC).expect("write fixture source");
 
     let erlc = Command::new(otp_bin(otp_root, "erlc"))
-        .current_dir(&dir)
+        .current_dir(dir.path())
         .arg("stdlib_ebin_probe.erl")
         .output()
         .expect("spawn erlc");
@@ -106,7 +98,7 @@ fn compile_fixture(otp_root: &Path) -> Fixture {
         "erlc failed: {}",
         String::from_utf8_lossy(&erlc.stderr)
     );
-    let beam = dir.join("stdlib_ebin_probe.beam");
+    let beam = dir.path().join("stdlib_ebin_probe.beam");
     assert!(beam.exists(), "erlc produced no .beam");
     Fixture {
         dir,
@@ -124,7 +116,7 @@ fn otp_oracle(fx: &Fixture, mfa: &str, arg: &str) -> String {
     };
     let eval = format!("io:format(\"~p~n\",[{call}])");
     let out = Command::new(otp_bin(&fx.otp_root, "erl"))
-        .current_dir(&fx.dir)
+        .current_dir(fx.dir.path())
         .args(["-noshell", "-pa", ".", "-eval", &eval, "-s", "init", "stop"])
         .output()
         .expect("spawn erl oracle");
@@ -142,7 +134,7 @@ fn dream_run(fx: &Fixture, mfa: &str, arg: &str, extra: &[&str]) -> String {
         cli_args.push(arg.to_string());
     }
     let out = Command::new(dream_bin())
-        .current_dir(&fx.dir)
+        .current_dir(fx.dir.path())
         .args(&cli_args)
         .env("RUST_LOG", "off")
         .output()
@@ -175,8 +167,6 @@ fn dream_run_resolves_stdlib_without_pa() {
             "case {mfa}({arg}): `dreamvm run` produced no stdout (undef?)"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&fx.dir);
 }
 
 /// An explicit `--pa <stdlib>/ebin` still works and still matches OTP: the
@@ -211,6 +201,4 @@ fn dream_run_explicit_pa_stdlib_still_matches_otp() {
         "explicit --pa {pa}: `dreamvm run` diverged from OTP 29.0.1\n\
          DREAM:\n{dream}\n--- OTP:\n{otp}"
     );
-
-    let _ = std::fs::remove_dir_all(&fx.dir);
 }
