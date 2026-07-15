@@ -20,10 +20,10 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-use support::{dream_bin, otp_root, tool_bin};
+use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
 
 /// One escript that drives four active-mode HTTP exchanges and prints the
 /// collected `Parsed` terms (socket handle stripped) for each. Exercises: a
@@ -72,25 +72,8 @@ recv_n(A, N, Acc) ->
     end.
 "#;
 
-fn write_probe(name: &str, body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-{name}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, body).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat probe").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod probe");
-    }
-    p
+fn write_probe(name: &str, body: &str) -> TempFile {
+    executable_tempfile(name, ".escript", body)
 }
 
 /// Extract every `Label=Result` line, in order, as `(label, result)` pairs.
@@ -135,7 +118,6 @@ fn active_http_delivery_matches_otp() {
     };
     let script = write_probe("http-active-diff", PROBE_HTTP_ACTIVE);
     let (otp_stdout, dream_stdout) = run_both(&otp_root, &script);
-    let _ = std::fs::remove_file(&script);
 
     let otp = result_lines(&otp_stdout);
     let dream = result_lines(&dream_stdout);

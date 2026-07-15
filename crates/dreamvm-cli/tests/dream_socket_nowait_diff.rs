@@ -26,6 +26,10 @@
 //! matches fail, producing a `{caught, ...}` line that differs from OTP's
 //! `<<"nowait-hi">>`.
 
+mod support;
+
+use support::{TempFile, executable_tempfile};
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -98,22 +102,8 @@ main(_) ->
     halt(0).
 "#;
 
-fn write_probe(name: &str, body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!("{name}-{}-{nanos}.escript", std::process::id()));
-    std::fs::write(&p, body).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat probe").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod probe");
-    }
-    p
+fn write_probe(name: &str, body: &str) -> TempFile {
+    executable_tempfile(name, ".escript", body)
 }
 
 fn line_starting<'a>(stdout: &'a str, prefix: &str) -> Option<&'a str> {
@@ -152,7 +142,6 @@ fn dream_socket_nowait_select_roundtrip_matches_otp() {
     let script = write_probe("dream-socket-nowait", NOWAIT_PROBE);
     let otp = otp_line(&otp_root, &script, "nowait_roundtrip=");
     let dream = dream_line(&script, "nowait_roundtrip=");
-    let _ = std::fs::remove_file(&script);
 
     assert_eq!(
         otp.as_deref(),

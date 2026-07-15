@@ -27,6 +27,10 @@
 //! `{recbuf, N}` is honored (half 1), the receiver's window closes so the sender
 //! backpressures through the trap.
 
+mod support;
+
+use support::{TempFile, executable_tempfile, tempfile};
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -48,7 +52,7 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-fn mint_self_signed(dir: &Path) -> (PathBuf, PathBuf) {
+fn mint_self_signed() -> (TempFile, TempFile) {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
     let mut params = CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
     params
@@ -58,11 +62,10 @@ fn mint_self_signed(dir: &Path) -> (PathBuf, PathBuf) {
         .subject_alt_names
         .push(SanType::IpAddress("127.0.0.1".parse().expect("valid ip")));
     let cert = params.self_signed(&key).expect("self-sign");
-    let cert_path = dir.join("ssl_bufopts.cert.pem");
-    let key_path = dir.join("ssl_bufopts.key.pem");
-    std::fs::write(&cert_path, cert.pem()).expect("write cert pem");
-    std::fs::write(&key_path, key.serialize_pem()).expect("write key pem");
-    (cert_path, key_path)
+    (
+        tempfile("ssl-bufopts-cert", ".cert.pem", cert.pem()),
+        tempfile("ssl-bufopts-key", ".key.pem", key.serialize_pem()),
+    )
 }
 
 /// The listener opens with `{recbuf, 8192}, {sndbuf, 8192}`; the client connects
@@ -102,25 +105,8 @@ p(Label, Sock, Opt) ->
     io:format("~s=~p~n", [Label, R]).
 "#;
 
-fn write_probe(name: &str, body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-{name}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, body).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat probe").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod probe");
-    }
-    p
+fn write_probe(name: &str, body: &str) -> TempFile {
+    executable_tempfile(name, ".escript", body)
 }
 
 fn result_line<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
@@ -159,11 +145,9 @@ fn ssl_recbuf_sndbuf_honored_like_otp() {
         eprintln!("skip: ssl_recbuf_sndbuf_honored_like_otp requires mise OTP 29.0.1");
         return;
     };
-    let dir = std::env::temp_dir();
-    let (cert, key) = mint_self_signed(&dir);
+    let (cert, key) = mint_self_signed();
     let script = write_probe("ssl-bufopts", BUFOPTS_PROBE);
     let (otp_stdout, dream_stdout) = run_both(&otp_root, &script, &cert, &key);
-    let _ = std::fs::remove_file(&script);
 
     for label in [
         "connect_recbuf",
@@ -241,11 +225,9 @@ fn ssl_send_backpressure_keeps_scheduler_live_like_otp() {
         eprintln!("skip: ssl_send_backpressure_* requires mise OTP 29.0.1");
         return;
     };
-    let dir = std::env::temp_dir();
-    let (cert, key) = mint_self_signed(&dir);
+    let (cert, key) = mint_self_signed();
     let script = write_probe("ssl-send-liveness", SEND_LIVENESS_PROBE);
     let (otp_stdout, dream_stdout) = run_both(&otp_root, &script, &cert, &key);
-    let _ = std::fs::remove_file(&script);
 
     let otp_line = result_line(&otp_stdout, "ssl_send_liveness")
         .unwrap_or_else(|| panic!("OTP did not emit ssl_send_liveness:\n{otp_stdout}"));

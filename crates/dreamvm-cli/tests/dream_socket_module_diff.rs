@@ -22,6 +22,10 @@
 //! the `gen_tcp {inet_backend, socket}` round-trip (DREAM's `gen_tcp` BIFs shadow
 //! the module wholesale, so the backend option is a no-op).
 
+mod support;
+
+use support::{TempFile, executable_tempfile};
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -313,22 +317,8 @@ main(_) ->
     halt(0).
 "#;
 
-fn write_probe(name: &str, body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!("{name}-{}-{nanos}.escript", std::process::id()));
-    std::fs::write(&p, body).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat probe").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod probe");
-    }
-    p
+fn write_probe(name: &str, body: &str) -> TempFile {
+    executable_tempfile(name, ".escript", body)
 }
 
 fn line_starting<'a>(stdout: &'a str, prefix: &str) -> Option<&'a str> {
@@ -366,7 +356,6 @@ fn dream_socket_module_tcp_roundtrip_matches_otp() {
     let script = write_probe("dream-socket-tcp", TCP_PROBE);
     let otp = otp_line(&otp_root, &script, "tcp_roundtrip=");
     let dream = dream_line(&script, "tcp_roundtrip=");
-    let _ = std::fs::remove_file(&script);
 
     assert_eq!(
         otp.as_deref(),
@@ -391,7 +380,6 @@ fn dream_socket_module_udp_roundtrip_matches_otp() {
     let script = write_probe("dream-socket-udp", UDP_PROBE);
     let otp = otp_line(&otp_root, &script, "udp_roundtrip=");
     let dream = dream_line(&script, "udp_roundtrip=");
-    let _ = std::fs::remove_file(&script);
 
     assert_eq!(
         otp.as_deref(),
@@ -418,7 +406,6 @@ fn dream_gen_tcp_inet_backend_socket_roundtrip_matches_otp() {
     let script = write_probe("dream-socket-backend", BACKEND_PROBE);
     let otp = otp_line(&otp_root, &script, "backend_roundtrip=");
     let dream = dream_line(&script, "backend_roundtrip=");
-    let _ = std::fs::remove_file(&script);
 
     assert_eq!(
         otp.as_deref(),
@@ -445,7 +432,6 @@ fn dream_socket_open_matrix_matches_otp() {
     let script = write_probe("dream-socket-open-matrix", OPEN_MATRIX_PROBE);
     let otp = otp_line(&otp_root, &script, "open_matrix=");
     let dream = dream_line(&script, "open_matrix=");
-    let _ = std::fs::remove_file(&script);
 
     let otp_line = otp.as_deref().expect("OTP must print open matrix");
     assert!(
@@ -476,7 +462,6 @@ fn dream_socket_info_tracks_live_state_and_io_like_otp() {
     let script = write_probe("dream-socket-info", INFO_PROBE);
     let otp = otp_line(&otp_root, &script, "socket_info=");
     let dream = dream_line(&script, "socket_info=");
-    let _ = std::fs::remove_file(&script);
 
     let expected = "socket_info={true,{inet,stream,tcp,true,normal,[],[]},true,true,true,{4,1,4},{4,1,4},true,1,{0,0,0},{inet6,dgram,udp,true},badarg}";
     assert_eq!(
@@ -503,7 +488,6 @@ fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
     let otp = otp_line(&otp_root, &script, "socket_global_info=");
     let dream = dream_line(&script, "socket_global_info=");
     let dream_load_result = dream_line(&script, "socket_global_load_result=");
-    let _ = std::fs::remove_file(&script);
 
     let expected = "socket_global_info={{[counters,debug,eei,io_backend,iov_max,iow,load_nif_result,socket_debug,use_registry],[counters,debug,eei,io_backend,iov_max,iow,socket_debug,use_registry],[num_cnt_bits,num_dinet,num_dinet6,num_dlocal,num_pip,num_psctp,num_ptcp,num_pudp,num_sockets,num_tdgrams,num_tseqpkgs,num_tstreams],true,1024,true,true,{[name,sctp],true,undefined}},[64,0,0,0,0,0,0,0,0,0,0,0],[64,1,0,1,0,0,1,0,0,1,0,0],[64,4,1,3,0,0,3,1,0,3,1,0],[64,4,1,3,0,0,3,1,0,3,1,0],[64,3,1,2,0,0,2,1,0,2,1,0],[64,0,0,0,0,0,0,0,0,0,0,0]}";
     assert_eq!(
@@ -535,7 +519,6 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     let otp = otp_line(&otp_root, &script, "supports_common=");
     let dream = dream_line(&script, "supports_common=");
     let dream_contract = dream_line(&script, "dream_contract=");
-    let _ = std::fs::remove_file(&script);
 
     let common = otp.as_deref().expect("OTP must print capability contract");
     assert!(

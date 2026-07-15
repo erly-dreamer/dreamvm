@@ -2,10 +2,10 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-use support::{dream_bin, otp_root, tool_bin};
+use support::{TempFile, dream_bin, otp_root, tempfile, tool_bin};
 
 const PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
@@ -50,18 +50,8 @@ main(_) ->
     halt(0).
 "#;
 
-fn write_probe() -> PathBuf {
-    let mut path = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    path.push(format!(
-        "dream-inet-udp-getstat-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&path, PROBE).expect("write UDP getstat probe");
-    path
+fn write_probe() -> TempFile {
+    tempfile("inet-udp-getstat", ".escript", PROBE)
 }
 
 fn run(command: &Path, args: &[&std::ffi::OsStr]) -> String {
@@ -98,7 +88,6 @@ fn udp_getstat_matches_otp() {
         dream_bin().as_path(),
         &[std::ffi::OsStr::new("escript"), script.as_os_str()],
     );
-    let _ = std::fs::remove_file(&script);
 
     let expected = [
         "sender={true,{0,0,0,0,0,5,1,5,5,0}}",

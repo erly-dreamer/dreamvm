@@ -31,10 +31,10 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-use support::{dream_bin, otp_root, tool_bin};
+use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
 
 /// The socket-option driver. Each probe prints one `<tag>|<term>` line via
 /// `p/2`. All sockets are loopback + ephemeral; every op closes its sockets so
@@ -118,25 +118,8 @@ p(Tag, F) ->
 "#;
 
 /// Write the driver to a temp `.escript` and `chmod +x` it.
-fn write_driver() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-inet-sockopts-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, DRIVER).expect("write driver escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat driver").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod driver");
-    }
-    p
+fn write_driver() -> TempFile {
+    executable_tempfile("inet-sockopts", ".escript", DRIVER)
 }
 
 /// Run the driver under `bin` (prefixing `escript` for the dream subcommand) and
@@ -184,7 +167,6 @@ fn dream_inet_socket_opts_match_otp() {
     );
 
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
-    let _ = std::fs::remove_file(&script);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM inet socket-option reads diverged from OTP 29.0.1 \

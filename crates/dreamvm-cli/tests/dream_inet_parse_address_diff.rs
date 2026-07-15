@@ -49,10 +49,9 @@
 
 mod support;
 
-use std::path::PathBuf;
 use std::process::Command;
 
-use support::{dream_bin, otp_root, tool_bin};
+use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
 
 /// The probe: every `Label=...` line is a deterministic parse / format /
 /// classify result that must match byte-for-byte between DREAM and OTP.
@@ -156,25 +155,8 @@ fe(L, A) -> o(L, inet:format_error(A)).
 o(L, V) -> io:format("~s=~p~n", [L, V]).
 "#;
 
-fn write_probe() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-inet-parse-address-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, PROBE).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat probe").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod probe");
-    }
-    p
+fn write_probe() -> TempFile {
+    executable_tempfile("inet-parse-address", ".escript", PROBE)
 }
 
 /// Keep only the `Label=...` result lines, dropping each VM's incidental
@@ -219,8 +201,6 @@ fn dream_inet_parse_address_matches_otp() {
         .output()
         .expect("spawn dreamvm escript");
     let dream_lines = result_lines(&dream_out.stdout);
-
-    let _ = std::fs::remove_file(&script);
 
     // Baseline sanity: pin the two fixed bugs and a representative slice of the
     // canonical IPv6 ntoa zero-compression so a silent OTP-baseline change is

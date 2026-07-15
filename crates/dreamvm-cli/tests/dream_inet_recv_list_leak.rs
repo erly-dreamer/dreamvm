@@ -28,10 +28,10 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-use support::dream_bin;
+use support::{TempFile, dream_bin, executable_tempfile};
 
 /// The recv-loop escript. `Mode` (`list` | `binary`) sets the accepted socket's
 /// `{mode, _}`; a feeder hoses `Rounds` payloads of `PayloadKiB` KiB under
@@ -151,25 +151,8 @@ digits(_, Acc) -> list_to_integer(lists:reverse(Acc)).
     .to_string()
 }
 
-fn write_escript(body: &str, tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-recvleak-{tag}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, body).expect("write escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat escript").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod escript");
-    }
-    p
+fn write_escript(body: &str, tag: &str) -> TempFile {
+    executable_tempfile(&format!("recvleak-{tag}"), ".escript", body)
 }
 
 /// `(warmup_kb, mid_kb, end_kb)` for one `dreamvm escript` recv-loop run. Wrapped
@@ -229,7 +212,6 @@ fn dream_recv_list_mode_does_not_leak_across_rounds() {
     let (l_warm, l_mid, l_end) = run_recv_loop(&script, "list", ROUNDS, PAYLOAD_KIB);
     // Binary-mode control: the flat yardstick for the run doc.
     let (b_warm, b_mid, b_end) = run_recv_loop(&script, "binary", ROUNDS, PAYLOAD_KIB);
-    let _ = std::fs::remove_file(&script);
 
     let list_growth = l_end.saturating_sub(l_mid);
     let bin_growth = b_end.saturating_sub(b_mid);
@@ -265,7 +247,6 @@ fn dream_active_list_mode_does_not_leak_across_rounds() {
 
     let (l_warm, l_mid, l_end) = run_recv_loop(&script, "list", ROUNDS, PAYLOAD_KIB);
     let (b_warm, b_mid, b_end) = run_recv_loop(&script, "binary", ROUNDS, PAYLOAD_KIB);
-    let _ = std::fs::remove_file(&script);
 
     let list_growth = l_end.saturating_sub(l_mid);
     let bin_growth = b_end.saturating_sub(b_mid);

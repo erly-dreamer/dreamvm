@@ -40,6 +40,10 @@
 //!
 //! Skips when the mise-pinned OTP is not installed (CI without `mise install`).
 
+mod support;
+
+use support::{TempFile, executable_tempfile};
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -76,25 +80,8 @@ p(Label, F) ->
     io:format("~s=~p~n", [Label, R]).
 "#;
 
-fn write_probe() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-net-adm-names-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, PROBE).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat probe").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod probe");
-    }
-    p
+fn write_probe() -> TempFile {
+    executable_tempfile("net-adm-names", ".escript", PROBE)
 }
 
 /// Extract the `Label=Result` line for `label`, or `None` if absent.
@@ -129,8 +116,6 @@ fn dream_net_adm_names_does_not_crash_inet_gethost_native() {
         .output()
         .expect("spawn dreamvm escript");
     let dream_stdout = String::from_utf8_lossy(&dream_out.stdout);
-
-    let _ = std::fs::remove_file(&script);
 
     // --- gethostbyname/3: deterministic, byte-compared against OTP ---
     for label in ["ghbn3_litip", "ghbn3_badfam"] {

@@ -40,6 +40,10 @@
 //!
 //! Skips when the mise-pinned OTP is not installed (CI without `mise install`).
 
+mod support;
+
+use support::{TempFile, executable_tempfile};
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -95,25 +99,8 @@ main(_) ->
     halt(0).
 "#;
 
-fn write_probe(name: &str, body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-{name}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, body).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat probe").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod probe");
-    }
-    p
+fn write_probe(name: &str, body: &str) -> TempFile {
+    executable_tempfile(name, ".escript", body)
 }
 
 /// Extract the `Label=Result` line for `label`, or `None` if absent.
@@ -158,7 +145,6 @@ fn pg_demonitor_flush_matches_otp() {
     };
     let script = write_probe("pg-demonitor-flush", PROBE);
     let (otp_stdout, dream_stdout) = run_both(&otp_root, &script);
-    let _ = std::fs::remove_file(&script);
 
     let labels = [
         "ref_is_reference",

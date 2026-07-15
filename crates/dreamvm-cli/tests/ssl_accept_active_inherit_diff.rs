@@ -20,6 +20,10 @@
 //! receives via active-mode messages. A 3 s guard turns a regression's hang into
 //! a deterministic `{ok, 0}`.
 
+mod support;
+
+use support::{TempFile, executable_tempfile, tempfile};
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -43,10 +47,10 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-/// A self-signed `localhost` / `127.0.0.1` leaf cert + key written to PEM files
-/// in `dir`, returned as `(cert_path, key_path)`. The client connects
+/// A self-signed `localhost` / `127.0.0.1` leaf cert + key in temporary PEM
+/// files. The client connects
 /// `{verify, verify_none}`, so a self-signed leaf is enough.
-fn mint_self_signed(dir: &Path) -> (PathBuf, PathBuf) {
+fn mint_self_signed() -> (TempFile, TempFile) {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
     let mut params = CertificateParams::new(vec!["localhost".to_owned()]).expect("params");
     params.distinguished_name.push(
@@ -58,11 +62,10 @@ fn mint_self_signed(dir: &Path) -> (PathBuf, PathBuf) {
         .push(SanType::IpAddress("127.0.0.1".parse().expect("valid ip")));
     let cert = params.self_signed(&key).expect("self-sign");
 
-    let cert_path = dir.join("ssl_accept_active.cert.pem");
-    let key_path = dir.join("ssl_accept_active.key.pem");
-    std::fs::write(&cert_path, cert.pem()).expect("write cert pem");
-    std::fs::write(&key_path, key.serialize_pem()).expect("write key pem");
-    (cert_path, key_path)
+    (
+        tempfile("ssl-accept-active-cert", ".cert.pem", cert.pem()),
+        tempfile("ssl-accept-active-key", ".key.pem", key.serialize_pem()),
+    )
 }
 
 /// An escript whose server opens a listener with the given `active_clause`
@@ -141,25 +144,8 @@ fn recv_on_active_probe() -> String {
         .to_string()
 }
 
-fn write_probe(name: &str, body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-{name}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, body).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat probe").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod probe");
-    }
-    p
+fn write_probe(name: &str, body: &str) -> TempFile {
+    executable_tempfile(name, ".escript", body)
 }
 
 fn result_line<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
@@ -202,14 +188,12 @@ fn ssl_accept_explicit_active_delivers_like_otp() {
         eprintln!("skip: ssl_accept_explicit_active_* requires mise OTP 29.0.1");
         return;
     };
-    let dir = std::env::temp_dir();
-    let (cert, key) = mint_self_signed(&dir);
+    let (cert, key) = mint_self_signed();
     let script = write_probe(
         "ssl-accept-active-explicit",
         &accept_active_probe(", {active, true}"),
     );
     let (otp_stdout, dream_stdout) = run_both(&otp_root, &script, &cert, &key);
-    let _ = std::fs::remove_file(&script);
 
     let otp_line = result_line(&otp_stdout, "ssl_accept_active")
         .unwrap_or_else(|| panic!("OTP did not emit ssl_accept_active:\n{otp_stdout}"));
@@ -240,11 +224,9 @@ fn ssl_accept_default_active_delivers_like_otp() {
         eprintln!("skip: ssl_accept_default_active_* requires mise OTP 29.0.1");
         return;
     };
-    let dir = std::env::temp_dir();
-    let (cert, key) = mint_self_signed(&dir);
+    let (cert, key) = mint_self_signed();
     let script = write_probe("ssl-accept-active-default", &accept_active_probe(""));
     let (otp_stdout, dream_stdout) = run_both(&otp_root, &script, &cert, &key);
-    let _ = std::fs::remove_file(&script);
 
     let otp_line = result_line(&otp_stdout, "ssl_accept_active")
         .unwrap_or_else(|| panic!("OTP did not emit ssl_accept_active:\n{otp_stdout}"));
@@ -274,11 +256,9 @@ fn ssl_recv_on_active_socket_matches_otp() {
         eprintln!("skip: ssl_recv_on_active_* requires mise OTP 29.0.1");
         return;
     };
-    let dir = std::env::temp_dir();
-    let (cert, key) = mint_self_signed(&dir);
+    let (cert, key) = mint_self_signed();
     let script = write_probe("ssl-recv-on-active", &recv_on_active_probe());
     let (otp_stdout, dream_stdout) = run_both(&otp_root, &script, &cert, &key);
-    let _ = std::fs::remove_file(&script);
 
     let otp_line = result_line(&otp_stdout, "ssl_recv_on_active")
         .unwrap_or_else(|| panic!("OTP did not emit ssl_recv_on_active:\n{otp_stdout}"));

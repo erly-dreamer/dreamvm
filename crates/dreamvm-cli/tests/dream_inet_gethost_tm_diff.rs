@@ -33,10 +33,9 @@
 
 mod support;
 
-use std::path::PathBuf;
 use std::process::Command;
 
-use support::{dream_bin, otp_root, tool_bin};
+use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
 
 /// The probe script: each `_tm` entry point on a literal IP / loopback, plus
 /// the headline `ssh:connect` to a literal IP under the DEFAULT `[native]`
@@ -62,25 +61,8 @@ p(Label, F) ->
     io:format("~s=~p~n", [Label, R]).
 "#;
 
-fn write_probe() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-inet-gethost-tm-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, PROBE).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat probe").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod probe");
-    }
-    p
+fn write_probe() -> TempFile {
+    executable_tempfile("inet-gethost-tm", ".escript", PROBE)
 }
 
 /// Keep only the `Label=...` result lines, dropping each VM's incidental
@@ -125,8 +107,6 @@ fn dream_inet_gethost_tm_matches_otp() {
         .output()
         .expect("spawn dreamvm escript");
     let dream_lines = result_lines(&dream_out.stdout);
-
-    let _ = std::fs::remove_file(&script);
 
     // Sanity: OTP resolves all four `_tm` entry points and reaches TCP for the
     // literal-IP ssh:connect (econnrefused, nothing listening on port 1).

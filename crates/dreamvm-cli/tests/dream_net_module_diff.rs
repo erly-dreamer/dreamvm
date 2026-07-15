@@ -38,6 +38,10 @@
 //! probe runs each result through a `norm/1` that canonicalises map key order
 //! (recursively) before printing. A real key/value/order divergence still fails.
 
+mod support;
+
+use support::{TempFile, executable_tempfile};
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -101,22 +105,8 @@ norm(X) ->
     X.
 "#;
 
-fn write_probe(name: &str, body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!("{name}-{}-{nanos}.escript", std::process::id()));
-    std::fs::write(&p, body).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat probe").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod probe");
-    }
-    p
+fn write_probe(name: &str, body: &str) -> TempFile {
+    executable_tempfile(name, ".escript", body)
 }
 
 /// Collect every `Tag=...` line into a (tag -> value) map, keyed on the tag
@@ -157,7 +147,6 @@ fn dream_net_module_matches_otp() {
     let script = write_probe("dream-net-module", NET_PROBE);
     let otp = otp_lines(&otp_root, &script);
     let dream = dream_lines(&script);
-    let _ = std::fs::remove_file(&script);
 
     // The tags the probe emits, in order.
     let tags = [

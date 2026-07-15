@@ -8,7 +8,8 @@ mod support;
 use std::path::Path;
 
 use support::{
-    assert_result_lines_match, normalize_escript_module_names, tempdir, toolchains_path,
+    assert_result_lines_match, executable_tempfile, normalize_escript_module_names, tempdir,
+    tempfile, toolchains_path,
 };
 
 fn lines(values: &[&str]) -> Vec<String> {
@@ -74,4 +75,42 @@ fn temporary_directories_are_removed_on_drop() {
     };
 
     assert!(!path.exists(), "temporary directory survived owner drop");
+}
+
+#[test]
+fn temporary_files_preserve_suffix_and_are_removed_on_drop() {
+    let path = {
+        let file = tempfile("support-file", ".escript", b"main(_) -> ok.\n");
+        assert_eq!(
+            file.extension().and_then(|value| value.to_str()),
+            Some("escript")
+        );
+        assert_eq!(
+            std::fs::read(&file).expect("read tempfile"),
+            b"main(_) -> ok.\n"
+        );
+        file.to_path_buf()
+    };
+
+    assert!(!path.exists(), "temporary file survived owner drop");
+}
+
+#[cfg(unix)]
+#[test]
+fn temporary_executables_are_launchable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let file = executable_tempfile("support-executable", ".sh", b"#!/bin/sh\nexit 0\n");
+    let mode = std::fs::metadata(&file)
+        .expect("stat temporary executable")
+        .permissions()
+        .mode();
+    assert_ne!(mode & 0o111, 0, "temporary executable has no execute bit");
+    assert!(
+        std::process::Command::new(&file)
+            .status()
+            .expect("launch temporary executable")
+            .success(),
+        "temporary executable failed"
+    );
 }

@@ -36,10 +36,10 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-use support::{dream_bin, otp_root, tool_bin};
+use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
 
 /// Probe for residual 1: a self-contained loopback round-trip exercising the
 /// `gen_tcp:connect` default `{active, true}` delivery (no epmd needed).
@@ -148,25 +148,8 @@ p(Label, F) ->
     io:format("~s=~p~n", [Label, R]).
 "#;
 
-fn write_probe(name: &str, body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-{name}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, body).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat probe").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod probe");
-    }
-    p
+fn write_probe(name: &str, body: &str) -> TempFile {
+    executable_tempfile(name, ".escript", body)
 }
 
 /// Extract the `Label=Result` line for `label`, or `None` if absent.
@@ -206,7 +189,6 @@ fn connect_default_active_delivers_like_otp() {
     };
     let script = write_probe("inet-connect-active", PROBE_ACTIVE);
     let (otp_stdout, dream_stdout) = run_both(&otp_root, &script);
-    let _ = std::fs::remove_file(&script);
 
     let otp_line = result_line(&otp_stdout, "connect_active")
         .unwrap_or_else(|| panic!("OTP did not emit connect_active:\n{otp_stdout}"));
@@ -241,7 +223,6 @@ fn accept_default_active_delivers_like_otp() {
     };
     let script = write_probe("inet-accept-active", PROBE_ACCEPT_ACTIVE);
     let (otp_stdout, dream_stdout) = run_both(&otp_root, &script);
-    let _ = std::fs::remove_file(&script);
 
     let otp_line = result_line(&otp_stdout, "accept_active")
         .unwrap_or_else(|| panic!("OTP did not emit accept_active:\n{otp_stdout}"));
@@ -274,7 +255,6 @@ fn recv_on_active_socket_matches_otp() {
     };
     let script = write_probe("inet-recv-active", PROBE_RECV_ON_ACTIVE);
     let (otp_stdout, dream_stdout) = run_both(&otp_root, &script);
-    let _ = std::fs::remove_file(&script);
 
     let otp_line = result_line(&otp_stdout, "recv_on_active")
         .unwrap_or_else(|| panic!("OTP did not emit recv_on_active:\n{otp_stdout}"));
@@ -306,7 +286,6 @@ fn boot_udp_probe_sets_otp_correct_domain() {
     };
     let script = write_probe("inet-boot-probe", PROBE_BOOT);
     let (otp_stdout, dream_stdout) = run_both(&otp_root, &script);
-    let _ = std::fs::remove_file(&script);
 
     for label in ["udpopen_ok", "domain"] {
         let otp_line = result_line(&otp_stdout, label)

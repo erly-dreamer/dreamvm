@@ -180,6 +180,60 @@ pub fn tempdir(label: &str) -> TempDir {
     TempDir(directory)
 }
 
+/// A temporary test file removed when its owner leaves scope.
+#[derive(Debug)]
+pub struct TempFile(tempfile::TempPath);
+
+impl std::ops::Deref for TempFile {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref()
+    }
+}
+
+impl AsRef<Path> for TempFile {
+    fn as_ref(&self) -> &Path {
+        self.0.as_ref()
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempFile {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+/// Create a labelled temporary file with the requested filename suffix.
+pub fn tempfile(label: &str, suffix: &str, contents: impl AsRef<[u8]>) -> TempFile {
+    use std::io::Write;
+
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!("dream-{label}-"))
+        .suffix(suffix)
+        .tempfile()
+        .expect("create tempfile");
+    file.write_all(contents.as_ref()).expect("write tempfile");
+    file.flush().expect("flush tempfile");
+    TempFile(file.into_temp_path())
+}
+
+/// Create a labelled temporary file which can be launched directly on Unix.
+pub fn executable_tempfile(label: &str, suffix: &str, contents: impl AsRef<[u8]>) -> TempFile {
+    let file = tempfile(label, suffix, contents);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut permissions = std::fs::metadata(&file)
+            .expect("stat temporary executable")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&file, permissions).expect("chmod temporary executable");
+    }
+    file
+}
+
 /// Run `escript <script> <args...>` under the given OTP root, returning
 /// combined stdout+stderr (escript's warnings and a script's own output both
 /// matter to a differential assertion, so callers get both streams joined).
