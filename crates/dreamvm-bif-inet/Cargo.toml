@@ -23,6 +23,7 @@ socket2 = { workspace = true }
 # this (socket2 and rustix only expose typed options). The unsafe code is
 # isolated to the audited modules documented below (ADR 0021 necessary FFI).
 libc = "0.2"
+nix = { version = "0.31", features = ["feature"] }
 
 [dev-dependencies]
 tokio = { workspace = true }

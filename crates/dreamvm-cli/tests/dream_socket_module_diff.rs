@@ -199,6 +199,68 @@ main(_) ->
     halt(0).
 "#;
 
+/// Global host metadata and live descriptor counters from `socket:info/0`.
+/// Backend names and toggle values describe the implementation, so the probe
+/// checks their public types while comparing the host IOV limit and every
+/// descriptor counter exactly across the full socket lifecycle.
+const GLOBAL_INFO_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    CounterKeys = [num_cnt_bits, num_sockets,
+                   num_tdgrams, num_tstreams, num_tseqpkgs,
+                   num_dlocal, num_dinet, num_dinet6,
+                   num_pip, num_ptcp, num_pudp, num_psctp],
+    Counters = fun() ->
+        C = maps:get(counters, socket:info()),
+        [maps:get(K, C) || K <- CounterKeys]
+    end,
+    SI0 = socket:info(),
+    PI0 = prim_socket:info(),
+    BoolKeys = [debug, socket_debug, eei, use_registry, iow],
+    Backend = maps:get(io_backend, SI0),
+    LoadResult = maps:get(load_nif_result, SI0),
+    ValidLoadResult =
+        case LoadResult of
+            undefined -> true;
+            ok -> true;
+            {error, _} -> true;
+            _ -> false
+        end,
+    Host =
+        {lists:sort(maps:keys(SI0)),
+         lists:sort(maps:keys(PI0)),
+         lists:sort(maps:keys(maps:get(counters, SI0))),
+         ValidLoadResult,
+         maps:get(iov_max, SI0),
+         maps:get(iov_max, SI0) =:= maps:get(iov_max, PI0),
+         lists:all(fun(K) -> is_boolean(maps:get(K, SI0)) end, BoolKeys),
+         {lists:sort(maps:keys(Backend)),
+          is_atom(maps:get(name, Backend)),
+          maps:get(sctp, Backend)}},
+    Zero = Counters(),
+    {ok, L} = socket:open(inet, stream, tcp),
+    Open = Counters(),
+    ok = socket:bind(L, #{family => inet, addr => loopback, port => 0}),
+    ok = socket:listen(L),
+    {ok, #{port := Port}} = socket:sockname(L),
+    {ok, C} = socket:open(inet, stream, tcp),
+    ok = socket:connect(C, #{family => inet, addr => loopback, port => Port}),
+    {ok, A} = socket:accept(L),
+    {ok, U} = socket:open(inet6, dgram, udp),
+    Live = Counters(),
+    ok = socket:send(C, <<1,2,3,4>>),
+    {ok, <<1,2,3,4>>} = socket:recv(A, 4),
+    AfterIo = Counters(),
+    ok = socket:close(A),
+    ClosedOne = Counters(),
+    ok = socket:close(C), ok = socket:close(L), ok = socket:close(U),
+    ClosedAll = Counters(),
+    io:format("socket_global_info=~0p~n",
+              [{Host, Zero, Open, Live, AfterIo, ClosedOne, ClosedAll}]),
+    io:format("socket_global_load_result=~0p~n", [LoadResult]),
+    halt(0).
+"#;
+
 /// Public capability queries. The `common` line contains the stable part that
 /// must match OTP exactly; `dream_contract` describes DREAM's deliberately
 /// smaller positive set so capability discovery never promises an unhosted
@@ -425,6 +487,38 @@ fn dream_socket_info_tracks_live_state_and_io_like_otp() {
     assert_eq!(
         dream, otp,
         "DREAM socket:info/1 diverged from OTP 29.0.1:\n  dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
+/// Global socket information is the per-VM view of the modern socket host.
+/// It must expose OTP's public map shape and count live descriptors without
+/// retaining closed handles or changing counts merely because I/O occurred.
+#[test]
+fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-global-info", GLOBAL_INFO_PROBE);
+    let otp = otp_line(&otp_root, &script, "socket_global_info=");
+    let dream = dream_line(&script, "socket_global_info=");
+    let dream_load_result = dream_line(&script, "socket_global_load_result=");
+    let _ = std::fs::remove_file(&script);
+
+    let expected = "socket_global_info={{[counters,debug,eei,io_backend,iov_max,iow,load_nif_result,socket_debug,use_registry],[counters,debug,eei,io_backend,iov_max,iow,socket_debug,use_registry],[num_cnt_bits,num_dinet,num_dinet6,num_dlocal,num_pip,num_psctp,num_ptcp,num_pudp,num_sockets,num_tdgrams,num_tseqpkgs,num_tstreams],true,1024,true,true,{[name,sctp],true,undefined}},[64,0,0,0,0,0,0,0,0,0,0,0],[64,1,0,1,0,0,1,0,0,1,0,0],[64,4,1,3,0,0,3,1,0,3,1,0],[64,4,1,3,0,0,3,1,0,3,1,0],[64,3,1,2,0,0,2,1,0,2,1,0],[64,0,0,0,0,0,0,0,0,0,0,0]}";
+    assert_eq!(
+        otp.as_deref(),
+        Some(expected),
+        "sanity: OTP 29.0.1 socket:info/0 contract changed"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM socket:info/0 diverged from OTP 29.0.1:\n  dream={dream:?}\n  otp={otp:?}"
+    );
+    assert_eq!(
+        dream_load_result.as_deref(),
+        Some("socket_global_load_result={error,{load,not_supported}}"),
+        "DREAM must report that its native prim_socket host does not load OTP's NIF"
     );
 }
 

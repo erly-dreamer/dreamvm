@@ -188,6 +188,10 @@ fn socket_module_functions_are_not_registered_intercept_is_prim_socket() {
         "prim_socket:recv/4 must be registered"
     );
     assert!(
+        t.lookup("prim_socket", "info", 0).is_some(),
+        "prim_socket:info/0 must be registered"
+    );
+    assert!(
         t.lookup("prim_socket", "info", 1).is_some(),
         "prim_socket:info/1 must be registered"
     );

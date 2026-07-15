@@ -41,8 +41,8 @@
 //! Non-waiting ops (`open`, `bind`, `listen`, `close`, `setopt`, `getopt`,
 //! `sockname`, `peername`, `info`, and capability queries) stay synchronous.
 //!
-//! This is a partial host. Global `socket:info`, registry-backed monitor and
-//! enumeration behavior, closed-handle metadata, most socket options,
+//! This is a partial host. Registry-backed monitor and enumeration behavior,
+//! closed-handle metadata, most socket options,
 //! message-vector and ancillary I/O, local/raw/SCTP sockets, and several
 //! cancellation paths still differ from standard OTP. The crate scope document
 //! tracks the precise boundary.
@@ -384,6 +384,18 @@ pub struct PrimSocketRegistry {
     slots: Mutex<HashMap<RefKey, Arc<Slot>>>,
 }
 
+#[derive(Default)]
+struct GlobalSocketCounters {
+    num_sockets: u64,
+    num_tdgrams: u64,
+    num_tstreams: u64,
+    num_dinet: u64,
+    num_dinet6: u64,
+    num_pip: u64,
+    num_ptcp: u64,
+    num_pudp: u64,
+}
+
 impl PrimSocketRegistry {
     /// Create an empty registry for one VM.
     #[must_use]
@@ -413,6 +425,31 @@ impl PrimSocketRegistry {
             .lock()
             .expect("prim_socket registry poisoned")
             .remove(key)
+    }
+
+    fn global_counters(&self) -> GlobalSocketCounters {
+        let slots = self.slots.lock().expect("prim_socket registry poisoned");
+        let mut counters = GlobalSocketCounters {
+            num_sockets: slots.len() as u64,
+            ..GlobalSocketCounters::default()
+        };
+        for slot in slots.values() {
+            match slot.typ {
+                SockType::Stream => counters.num_tstreams += 1,
+                SockType::Dgram => counters.num_tdgrams += 1,
+            }
+            match slot.domain {
+                SockDomain::Inet => counters.num_dinet += 1,
+                SockDomain::Inet6 => counters.num_dinet6 += 1,
+            }
+            match slot.protocol {
+                libc::IPPROTO_IP => counters.num_pip += 1,
+                libc::IPPROTO_TCP => counters.num_ptcp += 1,
+                libc::IPPROTO_UDP => counters.num_pudp += 1,
+                _ => {}
+            }
+        }
+        counters
     }
 
     /// Close every socket initially owned or accepted by `owner`.
@@ -1806,8 +1843,65 @@ pub fn bif_ps_is_supported_2(key: Term, capability_term: Term) -> Result<Term, E
 }
 
 // ---------------------------------------------------------------------------
-// prim_socket:info/1
+// prim_socket:info/0,1
 // ---------------------------------------------------------------------------
+
+fn global_counters_info_term(counters: &GlobalSocketCounters) -> Term {
+    let value = |n: u64| Term::from(n as i64);
+    Term::map_from_pairs(vec![
+        (atom("num_cnt_bits"), Term::from(64i64)),
+        (atom("num_sockets"), value(counters.num_sockets)),
+        (atom("num_tdgrams"), value(counters.num_tdgrams)),
+        (atom("num_tstreams"), value(counters.num_tstreams)),
+        (atom("num_tseqpkgs"), Term::from(0i64)),
+        (atom("num_dlocal"), Term::from(0i64)),
+        (atom("num_dinet"), value(counters.num_dinet)),
+        (atom("num_dinet6"), value(counters.num_dinet6)),
+        (atom("num_pip"), value(counters.num_pip)),
+        (atom("num_ptcp"), value(counters.num_ptcp)),
+        (atom("num_pudp"), value(counters.num_pudp)),
+        (atom("num_psctp"), Term::from(0i64)),
+    ])
+}
+
+fn host_iov_max() -> i64 {
+    nix::unistd::sysconf(nix::unistd::SysconfVar::IOV_MAX)
+        .ok()
+        .flatten()
+        .filter(|limit| *limit >= 0)
+        .unwrap_or(0)
+}
+
+/// `prim_socket:info() -> info()`
+///
+/// Report OTP's global host-information shape and a consistent snapshot of
+/// the current VM's live modern sockets. DREAM does not participate in OTP's
+/// `socket_registry`, expose extended-error payloads, or use separate I/O
+/// worker threads, so those implementation toggles are truthfully `false`.
+/// The I/O backend name identifies the Tokio reactor used by this host.
+///
+/// OTP: `erts/preloaded/src/prim_socket.erl` `info/0` and
+/// `erts/emulator/nifs/common/prim_socket_nif.c` `esock_global_info`.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "info", arity = 0, cost = 5)]
+pub fn bif_ps_info_0() -> Result<Term, Exception> {
+    let counters = current_or_standalone_registry().global_counters();
+    Ok(Term::map_from_pairs(vec![
+        (atom("debug"), atom("false")),
+        (atom("socket_debug"), atom("false")),
+        (atom("eei"), atom("false")),
+        (atom("use_registry"), atom("false")),
+        (atom("iow"), atom("false")),
+        (atom("counters"), global_counters_info_term(&counters)),
+        (atom("iov_max"), Term::from(host_iov_max())),
+        (
+            atom("io_backend"),
+            Term::map_from_pairs(vec![
+                (atom("name"), atom("tokio")),
+                (atom("sctp"), atom("undefined")),
+            ]),
+        ),
+    ]))
+}
 
 fn atom_list(names: &[&str]) -> Term {
     names
@@ -2183,6 +2277,8 @@ mod tests {
         .expect("VM A open");
         let socket_a = opened_ref(&open_a);
         assert!(get_slot(&socket_a).is_some());
+        assert_eq!(vm_a.global_counters().num_sockets, 1);
+        assert_eq!(vm_b.global_counters().num_sockets, 0);
 
         set_current_prim_socket_registry(Arc::clone(&vm_b));
         assert!(get_slot(&socket_a).is_none());
@@ -2203,6 +2299,8 @@ mod tests {
         )
         .expect("VM B open");
         let socket_b = opened_ref(&open_b);
+        assert_eq!(vm_a.global_counters().num_sockets, 1);
+        assert_eq!(vm_b.global_counters().num_sockets, 1);
         assert_ne!(
             ref_key(&socket_a),
             ref_key(&socket_b),
@@ -2213,6 +2311,8 @@ mod tests {
         assert!(get_slot(&socket_a).is_some());
         assert!(get_slot(&socket_b).is_none());
         assert_eq!(vm_a.close_owned_by(&owner), 1);
+        assert_eq!(vm_a.global_counters().num_sockets, 0);
+        assert_eq!(vm_b.global_counters().num_sockets, 1);
 
         set_current_prim_socket_registry(Arc::clone(&vm_b));
         assert!(get_slot(&socket_a).is_none());
