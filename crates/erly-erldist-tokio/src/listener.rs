@@ -76,10 +76,10 @@ impl DistListener {
     /// incarnation. [`bind`] adopts this value into the listener's
     /// [`HandshakeIdentity`], so every accepted connection advertises it and the
     /// resulting [`DistConnection::local_creation`] reflects it. This accessor
-    /// exposes the same value for a consumer that mints local pids/ports/refs
-    /// and must stamp them with the node's creation (the creation field a
-    /// local pid carries into `NEW_PID_EXT` (the `internal_pid_creation` field
-    /// external term encoder).
+    /// exposes the same value for a consumer that mints local pids, ports, or
+    /// refs and must stamp them with the node's creation: the value the external
+    /// term encoder writes into the `internal_pid_creation` field of `NEW_PID_EXT`
+    /// when encoding a local pid.
     ///
     /// # OTP citation
     ///

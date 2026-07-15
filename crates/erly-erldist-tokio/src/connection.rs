@@ -28,11 +28,11 @@ use crate::transport::{AsyncDistState, flush_write_buf, try_flush_write_buf};
 /// A fully-established async Erlang distribution connection.
 ///
 /// Owns the `tokio::net::TcpStream` and delegates all post-handshake protocol
-/// logic to the shared `AsyncDistState` which wraps the `erly-erldist`
-/// sans-io `Connection` state machine.
+/// logic to an internal state wrapper around the `erly-erldist` sans-io
+/// `Connection` state machine.
 ///
 /// `DistConnection` is `Send`: all fields are `Send`. It does **not** implement
-/// `Sync` because `AsyncDistState` contains `VecDeque` and other non-`Sync`
+/// `Sync` because the internal state holds a `VecDeque` and other non-`Sync`
 /// fields; wrap with `tokio::sync::Mutex` for multi-task sharing.
 ///
 /// Cancellation safety: `poll().await` is NOT cancellation-safe in the
