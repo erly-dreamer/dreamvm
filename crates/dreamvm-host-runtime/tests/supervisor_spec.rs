@@ -12,8 +12,8 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    AutoShutdown, Child, ChildType, Modules, ProcessSpec, RestartType, SchedulerRuntime, Shutdown,
-    SpawnError, SpecError, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
+    AutoShutdown, Child, ProcessSpec, RestartType, SchedulerRuntime, Shutdown, SpawnError,
+    SpecError, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
     SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
 };
 use dreamvm_messaging::Request;
@@ -438,59 +438,10 @@ fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
     drop(vm);
 }
 
-// Child and tree settings preserve OTP values.
+// Tree settings preserve OTP values.
 
 #[test]
-fn child_and_tree_knobs_map_to_otp_values() {
-    // Defaults: OTP ?default_child_spec + ?default_flags.
-    // A gen_server child defaults to a worker with 5000ms shutdown.
-    let default_worker = Child::gen_server::<Worker>(atom("w"), EtfTerm::Nil);
-    let s = default_worker.spec();
-    assert_eq!(s.id, atom("w"));
-    assert_eq!(s.restart_type, RestartType::Permanent);
-    assert_eq!(s.shutdown, Shutdown::Timeout(5000));
-    assert_eq!(s.child_type, ChildType::Worker);
-    assert_eq!(s.modules, Modules::Dynamic);
-    assert!(!s.significant);
-
-    // A nested supervisor child defaults to a supervisor with infinity shutdown.
-    let default_sup = Child::supervisor(atom("s"), SupervisorSpec::new());
-    let s = default_sup.spec();
-    assert_eq!(s.child_type, ChildType::Supervisor);
-    assert_eq!(s.shutdown, Shutdown::Infinity);
-
-    // Overrides flow through to the lowered ChildSpec.
-    let tuned = Child::gen_server::<Worker>(atom("w"), EtfTerm::Nil)
-        .id(atom("custom_id"))
-        .restart(RestartType::Transient)
-        .shutdown(Shutdown::BrutalKill)
-        .modules(Modules::List(vec![atom("m")]))
-        .significant(true);
-    let s = tuned.spec();
-    assert_eq!(s.id, atom("custom_id"));
-    assert_eq!(s.restart_type, RestartType::Transient);
-    assert_eq!(s.shutdown, Shutdown::BrutalKill);
-    assert_eq!(s.modules, Modules::List(vec![atom("m")]));
-    assert!(s.significant);
-
-    // Every restart type / shutdown discipline round-trips.
-    for rt_knob in [
-        RestartType::Permanent,
-        RestartType::Transient,
-        RestartType::Temporary,
-    ] {
-        let c = Child::gen_server::<Worker>(atom("w"), EtfTerm::Nil).restart(rt_knob);
-        assert_eq!(c.spec().restart_type, rt_knob);
-    }
-    for sd in [
-        Shutdown::BrutalKill,
-        Shutdown::Timeout(1234),
-        Shutdown::Infinity,
-    ] {
-        let c = Child::gen_server::<Worker>(atom("w"), EtfTerm::Nil).shutdown(sd);
-        assert_eq!(c.spec().shutdown, sd);
-    }
-
+fn tree_knobs_map_to_otp_values() {
     // Tree-level defaults: one_for_one, intensity 1-in-5, and auto_shutdown
     // never (OTP ?default_flags).
     let default_tree = SupervisorSpec::new();

@@ -9,3 +9,9 @@ error[E0599]: no function or associated item named `start` found for struct `Sup
   |
 5 |     let _ = SupervisorSpec::start;
   |                             ^^^^^ function or associated item not found in `SupervisorSpec`
+
+error[E0599]: no method named `spec` found for reference `&dreamvm_host_runtime::Child` in the current scope
+ --> tests/ui/supervisor_spec/runtime_plumbing.rs:9:19
+  |
+9 |     let _ = child.spec();
+  |                   ^^^^ private field, not a method

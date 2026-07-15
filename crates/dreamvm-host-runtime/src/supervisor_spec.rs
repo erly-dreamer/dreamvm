@@ -373,12 +373,6 @@ impl Child {
         self
     }
 
-    /// The OTP child-spec metadata this child lowers to (for inspection /
-    /// testing).
-    pub fn spec(&self) -> &ChildSpec {
-        &self.spec
-    }
-
     fn lower_dynamic(
         self,
         runtime: &Handle,
@@ -618,5 +612,88 @@ fn default_child_spec(id: Atom, child_type: ChildType) -> ChildSpec {
         child_type,
         modules: Modules::Dynamic,
         significant: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
+    use erly_node_substrate::GenCallEnvelope;
+
+    use super::*;
+
+    struct Worker;
+
+    impl GenServer for Worker {
+        type State = ();
+
+        fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+            Ok(())
+        }
+
+        fn handle_call(state: Self::State, _call: GenCallEnvelope) -> CallReply<Self::State> {
+            CallReply::StopNoReply {
+                reason: EtfTerm::Atom(Atom::known("normal")),
+                state,
+            }
+        }
+
+        fn handle_cast(state: Self::State, _message: EtfTerm) -> CastReply<Self::State> {
+            CastReply::Continue { state }
+        }
+
+        fn handle_info(state: Self::State, _message: EtfTerm) -> InfoReply<Self::State> {
+            InfoReply::Continue { state }
+        }
+    }
+
+    #[test]
+    fn child_builders_preserve_otp_defaults_and_overrides() {
+        let default_worker = Child::gen_server::<Worker>(Atom::known("worker"), EtfTerm::Nil);
+        assert_eq!(default_worker.spec.id, Atom::known("worker"));
+        assert_eq!(default_worker.spec.restart_type, RestartType::Permanent);
+        assert_eq!(default_worker.spec.shutdown, Shutdown::Timeout(5000));
+        assert_eq!(default_worker.spec.child_type, ChildType::Worker);
+        assert_eq!(default_worker.spec.modules, Modules::Dynamic);
+        assert!(!default_worker.spec.significant);
+
+        let default_supervisor =
+            Child::supervisor(Atom::known("supervisor"), SupervisorSpec::new());
+        assert_eq!(default_supervisor.spec.child_type, ChildType::Supervisor);
+        assert_eq!(default_supervisor.spec.shutdown, Shutdown::Infinity);
+
+        let tuned = Child::gen_server::<Worker>(Atom::known("worker"), EtfTerm::Nil)
+            .id(Atom::known("custom_id"))
+            .restart(RestartType::Transient)
+            .shutdown(Shutdown::BrutalKill)
+            .modules(Modules::List(vec![Atom::known("module")]))
+            .significant(true);
+        assert_eq!(tuned.spec.id, Atom::known("custom_id"));
+        assert_eq!(tuned.spec.restart_type, RestartType::Transient);
+        assert_eq!(tuned.spec.shutdown, Shutdown::BrutalKill);
+        assert_eq!(
+            tuned.spec.modules,
+            Modules::List(vec![Atom::known("module")])
+        );
+        assert!(tuned.spec.significant);
+
+        for restart_type in [
+            RestartType::Permanent,
+            RestartType::Transient,
+            RestartType::Temporary,
+        ] {
+            let child = Child::gen_server::<Worker>(Atom::known("worker"), EtfTerm::Nil)
+                .restart(restart_type);
+            assert_eq!(child.spec.restart_type, restart_type);
+        }
+        for shutdown in [
+            Shutdown::BrutalKill,
+            Shutdown::Timeout(1234),
+            Shutdown::Infinity,
+        ] {
+            let child =
+                Child::gen_server::<Worker>(Atom::known("worker"), EtfTerm::Nil).shutdown(shutdown);
+            assert_eq!(child.spec.shutdown, shutdown);
+        }
     }
 }
