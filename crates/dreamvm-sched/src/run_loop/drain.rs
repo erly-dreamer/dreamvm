@@ -15,7 +15,7 @@ use dreamvm_node_substrate::{
     ProcessEffectOutcome, SendDest, SpawnReplyResponse, SubstrateQuery,
 };
 use dreamvm_port::PortMessage;
-use dreamvm_process::signal_queue::{MonitorObject, Signal};
+use dreamvm_process::signal_queue::{MonitorObject, Signal, SystemTaskKind};
 use dreamvm_process::{
     ExitReason, FiberCallTarget, FiberDeliver, FiberPark, MailboxAwaitResolution, MailboxAwaitState,
     MonitorRef, MsgToken, PendingDistDemonitor, PendingDistLink, PendingDistMonitor,
@@ -1227,6 +1227,57 @@ impl Scheduler {
                         new_leader: group_leader,
                     });
                     self.kernel.table.pending_wakeups.push(key);
+                }
+            }
+
+            CrossSchedSignal::SystemTask {
+                target,
+                requester,
+                request_id,
+                task,
+            } => {
+                let key = target.inner().clone();
+                let kind = match task {
+                    dreamvm_resources::CrossSchedSystemTask::GarbageCollect { major } => {
+                        SystemTaskKind::GarbageCollect {
+                            mode: if major {
+                                dreamvm_process::GcRequest::Major
+                            } else {
+                                dreamvm_process::GcRequest::Minor
+                            },
+                        }
+                    }
+                    dreamvm_resources::CrossSchedSystemTask::CheckProcessCode { module } => {
+                        SystemTaskKind::CheckProcessCode { module }
+                    }
+                };
+                if let Some(proc) = self.kernel.table.get_mut(&key) {
+                    proc.push_signal(Signal::SystemTask {
+                        request_id: request_id.into_term(),
+                        requester,
+                        kind,
+                    });
+                    self.kernel.table.pending_wakeups.push(key);
+                } else {
+                    let tag = match kind {
+                        SystemTaskKind::GarbageCollect { .. } => "garbage_collect",
+                        SystemTaskKind::CheckProcessCode { .. } => "check_process_code",
+                    };
+                    let reply = Term::tuple(vec![
+                        Term::atom(
+                            erly_symbols::Atom::from_utf8(tag.as_bytes()).expect("static atom"),
+                        ),
+                        request_id.into_term(),
+                        Term::atom(
+                            erly_symbols::Atom::from_utf8(b"false").expect("static atom"),
+                        ),
+                    ]);
+                    let _ = self.kernel.table.deliver_send(
+                        &key,
+                        &Term::pid(requester),
+                        &reply,
+                        true,
+                    );
                 }
             }
 

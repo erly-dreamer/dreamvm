@@ -269,9 +269,8 @@ impl StagedExitReason {
 
 #[derive(Debug)]
 enum StagedSystemTaskKind {
-    GarbageCollect,
-    CheckProcessCode,
-    Other(dreamvm_term::OffHeapTerm),
+    GarbageCollect { mode: crate::GcRequest },
+    CheckProcessCode { module: dreamvm_term::AtomIndex },
 }
 
 /// A signal whose term payloads use detached transfer representations.
@@ -370,10 +369,11 @@ impl StagedSignal {
                 request_id: dreamvm_term::OffHeapTerm::detach(&request_id),
                 requester,
                 kind: match kind {
-                    SystemTaskKind::GarbageCollect => StagedSystemTaskKind::GarbageCollect,
-                    SystemTaskKind::CheckProcessCode => StagedSystemTaskKind::CheckProcessCode,
-                    SystemTaskKind::Other(term) => {
-                        StagedSystemTaskKind::Other(dreamvm_term::OffHeapTerm::detach(&term))
+                    SystemTaskKind::GarbageCollect { mode } => {
+                        StagedSystemTaskKind::GarbageCollect { mode }
+                    }
+                    SystemTaskKind::CheckProcessCode { module } => {
+                        StagedSystemTaskKind::CheckProcessCode { module }
                     }
                 },
             },
@@ -416,6 +416,26 @@ impl StagedSignal {
             ref_id,
             object,
             reason,
+        })
+    }
+
+    pub(crate) fn system_task_detached(
+        request_id: dreamvm_term::OffHeapTerm,
+        requester: dreamvm_term::Pid,
+        kind: SystemTaskKind,
+    ) -> Self {
+        let kind = match kind {
+            SystemTaskKind::GarbageCollect { mode } => {
+                StagedSystemTaskKind::GarbageCollect { mode }
+            }
+            SystemTaskKind::CheckProcessCode { module } => {
+                StagedSystemTaskKind::CheckProcessCode { module }
+            }
+        };
+        Self(StagedSignalKind::SystemTask {
+            request_id,
+            requester,
+            kind,
         })
     }
 
@@ -462,9 +482,12 @@ impl StagedSignal {
                 request_id: request_id.into_term(),
                 requester,
                 kind: match kind {
-                    StagedSystemTaskKind::GarbageCollect => SystemTaskKind::GarbageCollect,
-                    StagedSystemTaskKind::CheckProcessCode => SystemTaskKind::CheckProcessCode,
-                    StagedSystemTaskKind::Other(term) => SystemTaskKind::Other(term.into_term()),
+                    StagedSystemTaskKind::GarbageCollect { mode } => {
+                        SystemTaskKind::GarbageCollect { mode }
+                    }
+                    StagedSystemTaskKind::CheckProcessCode { module } => {
+                        SystemTaskKind::CheckProcessCode { module }
+                    }
                 },
             },
             StagedSignalKind::AliasMsg {

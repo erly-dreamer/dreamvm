@@ -45,7 +45,7 @@ struct RunningGcSnapshot {
     mailbox_roots_len: usize,
     heap_before_gc: usize,
     young_limit: usize,
-    gc_requested: bool,
+    gc_request: Option<dreamvm_process::GcRequest>,
     trace_flags: u32,
     tracer: Option<ErlPid>,
 }
@@ -56,7 +56,7 @@ impl Default for RunningGcSnapshot {
             mailbox_roots_len: 0,
             heap_before_gc: 0,
             young_limit: usize::MAX,
-            gc_requested: false,
+            gc_request: None,
             trace_flags: 0,
             tracer: None,
         }
@@ -2395,7 +2395,7 @@ impl Scheduler {
                         mailbox_roots_len: p.inbox.message_len(),
                         heap_before_gc: p.heap.young_len(),
                         young_limit: p.heap.young_limit(),
-                        gc_requested: p.flags.gc_requested,
+                        gc_request: p.flags.gc_request,
                         trace_flags: p.flags.trace_flags,
                         tracer: p.flags.tracer.clone(),
                     })
@@ -2445,7 +2445,7 @@ impl Scheduler {
                 // young_len + roots.len() is the post-push occupancy; comparing it
                 // to young_limit mirrors `ProcessHeap::young_full()` evaluated after
                 // the root push.
-                let will_gc = gc_snapshot.gc_requested
+                let will_gc = gc_snapshot.gc_request.is_some()
                     || gc_snapshot.heap_before_gc + roots_len >= gc_snapshot.young_limit;
                 if will_gc && let Some(tracer_pid) = &gc_tracer {
                     use dreamvm_bif_erlang::trace::emit_gc_event;
@@ -2490,6 +2490,7 @@ impl Scheduler {
                 let mut gc_elapsed = std::time::Duration::ZERO;
                 let mut gc_heap_young: usize = 0;
                 let mut gc_heap_old: usize = 0;
+                let mut completed_system_gcs = Vec::new();
 
                 // Borrow the interpreter task (`self.pool`) and the process
                 // (`self.kernel.table`) at the same time. They are disjoint `Scheduler`
@@ -2511,7 +2512,7 @@ impl Scheduler {
                 if let (Some(proc), Some(task)) = (proc_opt, interp_task) {
                     // Drain an explicit GC request from `erlang:garbage_collect/{0,1}`.
                     //
-                    // `ProcessFlags::gc_requested` is set by those BIFs. It causes the
+                    // The process GC request is armed by those BIFs. It causes the
                     // GC to run even when `young_len() == 0` (the normal guard below
                     // would skip an empty young generation). Cleared here before the
                     // collection so a subsequent `garbage_collect/0` in the same slot
@@ -2524,8 +2525,7 @@ impl Scheduler {
                     // after the BIF returns.
                     //
                     // OTP source: `bif.c` `garbage_collect_0`.
-                    let explicit_gc = proc.flags.gc_requested;
-                    proc.flags.gc_requested = false;
+                    let explicit_gc = proc.take_gc_request();
 
                     // Run GC if the young generation has any content OR an explicit GC
                     // was requested.  `gc_minor` escalates automatically to `gc_major`
@@ -2590,7 +2590,7 @@ impl Scheduler {
                         // compute workloads (fib, mutual) where no heap
                         // allocation happens, this skips the rootset entirely.
                         #[cfg(feature = "unsafe-arena")]
-                        if !proc_heap.young_full() && !explicit_gc {
+                        if !proc_heap.young_full() && explicit_gc.is_none() {
                             break 'gc_scope false;
                         }
                         let mut roots = dreamvm_gc::Rootset::with_capacity(roots_len);
@@ -2675,7 +2675,7 @@ impl Scheduler {
 
                         // `young_full()` is measured AFTER the root push (the post-
                         // push occupancy the `will_gc` prediction above mirrors).
-                        let should_gc = proc_heap.young_full() || explicit_gc;
+                        let should_gc = proc_heap.young_full() || explicit_gc.is_some();
                         if should_gc {
                             // Capture the pre-collection high-water occupancy for the
                             // max_heap_size check below (C4 flip; see `gc_peak_cell`).
@@ -2699,7 +2699,11 @@ impl Scheduler {
                                 }
                                 Restore
                             };
-                            let stats = proc_heap.gc_minor_roots(&mut roots, Some(&hook));
+                            let stats = if matches!(explicit_gc, Some(dreamvm_process::GcRequest::Major)) {
+                                proc_heap.gc_major_roots(&mut roots, Some(&hook))
+                            } else {
+                                proc_heap.gc_minor_roots(&mut roots, Some(&hook))
+                            };
                             // Fold this pass into the node-wide aggregate read by
                             // `erlang:statistics(garbage_collection)` -> `{NumGcs,
                             // WordsReclaimed, 0}`. `gc_minor_roots` may escalate to a
@@ -2931,6 +2935,31 @@ impl Scheduler {
                     // Must happen inside this `proc` borrow before the borrow ends.
                     gc_heap_young = proc.heap.young_len();
                     gc_heap_old = proc.heap.old_len();
+                    if did_gc_cell.get() {
+                        completed_system_gcs = proc.drain_pending_system_gc();
+                    }
+                }
+
+                // A successful system-GC notification is causally after the
+                // collection and its accounting update. `deliver_send` handles
+                // both resident and sibling-owned requesters.
+                for request in completed_system_gcs {
+                    let reply = Term::tuple(vec![
+                        Term::atom(
+                            erly_symbols::Atom::from_utf8(b"garbage_collect")
+                                .expect("static atom"),
+                        ),
+                        request.request_id.into_term(),
+                        Term::atom(
+                            erly_symbols::Atom::from_utf8(b"true").expect("static atom"),
+                        ),
+                    ]);
+                    let _ = self.kernel.table.deliver_send(
+                        &erl_pid,
+                        &Term::pid(request.requester),
+                        &reply,
+                        true,
+                    );
                 }
 
                 // system_monitor GC hooks (sm-1: large_heap, sm-2: long_gc).

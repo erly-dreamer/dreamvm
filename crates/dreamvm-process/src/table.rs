@@ -90,6 +90,7 @@ fn is_cross_sched_delivery(signal: &CrossSchedSignal) -> bool {
             | CrossSchedSignal::Demonitor { .. }
             | CrossSchedSignal::MonitorDown { .. }
             | CrossSchedSignal::GroupLeader { .. }
+            | CrossSchedSignal::SystemTask { .. }
     )
 }
 use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
@@ -105,7 +106,7 @@ use crate::process::{
     ProcessPriority, ProcessStatus, SeqTraceToken, SpawnDefaultsStore, SpawnIntent, SpawnOpts,
     TrapFuture, process_status_atom_name,
 };
-use crate::signal_queue::Signal;
+use crate::signal_queue::{Signal, SystemTaskKind};
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
 
 /// Boot-sentinel node atom every locally-minted ref carries until the
@@ -1356,7 +1357,7 @@ pub struct ProcessTable {
     /// self-GC BIF (`erlang:garbage_collect/0`, `garbage_collect/1` on self,
     /// or `erts_internal:garbage_collect/1`) during this slot.
     ///
-    /// The BIF also sets the target's per-process `gc_requested` flag (which
+    /// The BIF also arms the target's per-process GC request (which
     /// the slot-boundary GC trigger consumes). This scalar exists so the
     /// interpreter's dispatch loop can detect the request *cheaply* (a single
     /// bool read, no per-pid `HashMap` lookup) immediately after the BIF
@@ -1373,9 +1374,14 @@ pub struct ProcessTable {
     /// Drained by `dreamvm-interp` via [`ProcessTable::take_pending_self_gc`]
     /// after each instruction; the interp then returns `InterpError::Yielded`.
     /// Only the *self* case sets this -- a `garbage_collect/1` on a remote pid
-    /// sets that pid's `gc_requested` flag instead and collects when that
+    /// arms that pid's GC request instead and collects when that
     /// process next runs (its own slot boundary, its own intact roots).
     pub pending_self_gc: bool,
+
+    /// One-shot yield requested by a system-task signal drained inside the
+    /// running slot. The target must reach its scheduler-owned serve boundary
+    /// before executing further BEAM code.
+    pub pending_self_system_task: bool,
 
     /// One-shot: the running process just queued a self-targeted exit signal
     /// (`exit(self(), Reason)`) and must drain its own signal queue before the
@@ -1765,6 +1771,7 @@ impl ProcessTable {
             pending_work: PendingWorkIndex::default(),
             dist_port_suspends: HashMap::new(),
             pending_self_gc: false,
+            pending_self_system_task: false,
             pending_self_signal_drain: false,
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
@@ -1853,6 +1860,7 @@ impl ProcessTable {
             pending_work: PendingWorkIndex::default(),
             dist_port_suspends: HashMap::new(),
             pending_self_gc: false,
+            pending_self_system_task: false,
             pending_self_signal_drain: false,
             pending_dist_sends: Vec::new(),
             pending_dist_monitors: Vec::new(),
@@ -2002,6 +2010,11 @@ impl ProcessTable {
     /// live frame intact (see [`ProcessTable::pending_self_gc`]).
     pub fn take_pending_self_gc(&mut self) -> bool {
         std::mem::replace(&mut self.pending_self_gc, false)
+    }
+
+    /// Consume the system-task immediate-yield request.
+    pub fn take_pending_self_system_task(&mut self) -> bool {
+        std::mem::replace(&mut self.pending_self_system_task, false)
     }
 
     /// Consume the one-shot "drain my own signal queue now" request armed by
@@ -3487,6 +3500,30 @@ impl ProcessTable {
                 producer.stage_signal(Signal::SetGroupLeader {
                     new_leader: group_leader,
                 })
+            }
+            CrossSchedSignal::SystemTask {
+                requester,
+                request_id,
+                task,
+                ..
+            } => {
+                let kind = match task {
+                    dreamvm_resources::CrossSchedSystemTask::GarbageCollect { major } => {
+                        SystemTaskKind::GarbageCollect {
+                            mode: if major {
+                                crate::GcRequest::Major
+                            } else {
+                                crate::GcRequest::Minor
+                            },
+                        }
+                    }
+                    dreamvm_resources::CrossSchedSystemTask::CheckProcessCode { module } => {
+                        SystemTaskKind::CheckProcessCode { module }
+                    }
+                };
+                producer.stage_detached_signal(StagedSignal::system_task_detached(
+                    request_id, requester, kind,
+                ));
             }
             // is_cross_sched_delivery gates this arm to the delivery variants only.
             other => unreachable!("non-delivery signal staged into a producer: {other:?}"),
@@ -5755,6 +5792,12 @@ impl ProcessTable {
     /// sequence walks the link set and monitor table in order.
     pub fn exit_process(&mut self, pid: &ErlPid, reason: ExitReason) {
         self.queue_fiber_apply_cancel(pid);
+        // Fold sibling-staged delivery before capturing unfinished system
+        // tasks. If the target exits before executing one, OTP notifies the
+        // requester with `false` rather than dropping the request.
+        if self.inbox_directory.is_some() {
+            self.ingest(pid);
+        }
         // A fiber can be dropped while its remote gen_call is parked but before
         // the daemon drains the monitor/request queues. Cancel those unsent
         // halves together. Once the queues have drained, DreamNode's ordinary
@@ -5790,6 +5833,7 @@ impl ProcessTable {
             exit_pid_term,
             is_normal,
             exit_seq_token,
+            failed_system_tasks,
         ) = {
             let proc = match self.processes.get_mut(pid) {
                 Some(p) => p,
@@ -5863,6 +5907,41 @@ impl ProcessTable {
                 .map_or(Vec::new(), |r| r.suspenders.keys().cloned().collect());
             let exit_pid_term = proc.pid.clone();
             let is_normal = reason.is_normal();
+            let mut failed_system_tasks: Vec<(Pid, Term, &'static str)> = proc
+                .inbox
+                .signal_iter()
+                .filter_map(|signal| match signal {
+                    Signal::SystemTask {
+                        requester,
+                        request_id,
+                        kind,
+                    } => Some((
+                        requester.clone(),
+                        request_id.clone(),
+                        match kind {
+                            SystemTaskKind::GarbageCollect { .. } => "garbage_collect",
+                            SystemTaskKind::CheckProcessCode { .. } => "check_process_code",
+                        },
+                    )),
+                    _ => None,
+                })
+                .collect();
+            failed_system_tasks.extend(proc.drain_pending_system_gc().into_iter().map(|request| {
+                (
+                    request.requester,
+                    request.request_id.into_term(),
+                    "garbage_collect",
+                )
+            }));
+            failed_system_tasks.extend(proc.drain_pending_system_code_checks().into_iter().map(
+                |request| {
+                    (
+                        request.requester,
+                        request.request_id.into_term(),
+                        "check_process_code",
+                    )
+                },
+            ));
             (
                 links,
                 monitors_in,
@@ -5872,8 +5951,18 @@ impl ProcessTable {
                 exit_pid_term,
                 is_normal,
                 exit_seq_token,
+                failed_system_tasks,
             )
         };
+
+        for (requester, request_id, tag) in failed_system_tasks {
+            let reply = Term::tuple(vec![
+                Term::atom(erly_symbols::Atom::from_utf8(tag.as_bytes()).expect("static atom")),
+                request_id,
+                Term::atom(erly_symbols::Atom::from_utf8(b"false").expect("static atom")),
+            ]);
+            let _ = self.deliver_send(pid, &Term::pid(requester), &reply, true);
+        }
 
         // The selected process is gone, so no later DEMONITOR_P should target
         // it through the scheduler-side ref binding. The connection table owns
@@ -9694,6 +9783,34 @@ mod tests {
         assert_eq!(t.unregister_port(&port), Some(name.clone()));
         assert_eq!(t.whereis_name(&name), None);
         assert_eq!(t.name_of_port(&port), None);
+    }
+
+    #[test]
+    fn exiting_target_fails_unfinished_system_task() {
+        let mut t = table();
+        let requester = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        t.get_mut(&target).unwrap().push_signal(Signal::SystemTask {
+            request_id: Term::int(91),
+            requester: Pid::new(requester.clone()),
+            kind: SystemTaskKind::GarbageCollect {
+                mode: crate::GcRequest::Major,
+            },
+        });
+
+        t.exit_process(&target, ExitReason::Normal);
+
+        let messages = t.get(&requester).unwrap().inbox.peek_all();
+        assert_eq!(messages.len(), 1);
+        let ReprView::Tuple(reply) = messages[0].view() else {
+            panic!("system-task failure must be a tuple");
+        };
+        assert_eq!(reply.len(), 3);
+        assert!(
+            matches!(reply[0].view(), ReprView::Atom(a) if a.atom().as_str() == "garbage_collect")
+        );
+        assert_eq!(reply[1], Term::int(91));
+        assert!(matches!(reply[2].view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
     }
 
     #[test]

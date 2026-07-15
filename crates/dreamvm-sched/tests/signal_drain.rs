@@ -30,7 +30,7 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
-use dreamvm_process::{ExitReason, ProcessStatus, Signal, SpawnOpts, SystemTaskKind};
+use dreamvm_process::{ExitReason, GcRequest, ProcessStatus, Signal, SpawnOpts, SystemTaskKind};
 use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
 use erly_symbols::Atom;
@@ -505,8 +505,7 @@ fn signal_drain_at_reduction_boundary_normal_exit_is_noop() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 5 (task #116): Signal::SystemTask drain delivers {RequestId, ok} to
-// the requester's mailbox.
+// System GC runs before its success notification.
 //
 // Scenario:
 //   1. Spawn a "requester" process running `receive _ -> ok end` (parks when
@@ -516,13 +515,12 @@ fn signal_drain_at_reduction_boundary_normal_exit_is_noop() {
 //   4. Inject a `Signal::SystemTask { request_id: 42, requester: requester_pid,
 //      kind: GarbageCollect }` into the target's signal queue.
 //   5. Wake the target via `wake_for_signal`.
-//   6. Run the target one more slot: LoopRec drains the SystemTask signal,
-//      delivers {42, ok} to the requester's mailbox, and wakes the requester.
-//   7. Run the requester: it matches the {42, ok} message and exits normally.
+//   6. Run the target one more slot: LoopRec drains the signal and yields.
+//   7. The scheduler collects the target, records the collection, and only
+//      then delivers `{garbage_collect, 42, true}`.
 //
 // OTP source: `erts_proc_sig_handle_rpc_call` in `erl_proc_sig_queue.c`
 // delivers a reply to the requester after performing the requested task.
-// DREAM stubs the task body to `ok` at v0.6; the reply delivery path is real.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -578,6 +576,7 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
     // Inject a SystemTask signal into the target's queue.
     // RequestId = the integer 42 (easy to verify in the reply).
     let request_id = Term::int(42);
+    let collections_before = sched.vm_registries().gc_accounting.totals().0;
     let requester_term_pid = Pid::new(requester_pid.clone());
     sched
         .process_table_mut()
@@ -586,7 +585,9 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
         .push_signal(Signal::SystemTask {
             request_id: request_id.clone(),
             requester: requester_term_pid,
-            kind: SystemTaskKind::GarbageCollect,
+            kind: SystemTaskKind::GarbageCollect {
+                mode: GcRequest::Major,
+            },
         });
 
     // Wake the target so it picks up the signal at its next LoopRec.
@@ -598,8 +599,14 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
     // The target stays Waiting (no message for it); that is fine.
     sched.run_one();
 
-    // The requester must now have {42, ok} in its mailbox (delivered by the
-    // signal drain on the target's LoopRec iteration).
+    let collections_after = sched.vm_registries().gc_accounting.totals().0;
+    assert_eq!(
+        collections_after,
+        collections_before + 1,
+        "the target must be collected before success is observable"
+    );
+
+    // The requester must now have the OTP-shaped success notification.
     let requester_proc = sched
         .process_table()
         .get(&requester_pid)
@@ -608,25 +615,29 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
     let msg_count = requester_proc.inbox.message_len();
     assert_eq!(
         msg_count, 1,
-        "requester must have exactly one pending message ({{42, ok}}), got {msg_count}"
+        "requester must have exactly one pending GC result, got {msg_count}"
     );
 
-    // Verify the shape of the reply: must be {42, ok}.
+    // Verify `{garbage_collect, 42, true}`.
     let all_msgs = requester_proc.inbox.peek_all();
     let reply = all_msgs.into_iter().next().unwrap();
     if let ReprView::Tuple(elems) = reply.view() {
-        assert_eq!(elems.len(), 2, "reply tuple must have 2 elements");
+        assert_eq!(elems.len(), 3, "reply tuple must have 3 elements");
+        assert!(
+            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "garbage_collect"),
+            "reply[0] must be the operation tag"
+        );
         assert_eq!(
-            elems[0],
+            elems[1],
             Term::int(42),
-            "reply[0] must be the RequestId (42)"
+            "reply[1] must be the RequestId (42)"
         );
         assert!(
-            matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-            "reply[1] must be the atom `ok`"
+            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
+            "reply[2] must be true"
         );
     } else {
-        panic!("reply must be a 2-tuple {{RequestId, ok}}, got {reply:?}");
+        panic!("reply must be a GC result tuple, got {reply:?}");
     }
 
     // Now wake the requester (it has a message) and run it to completion.
@@ -643,29 +654,92 @@ fn system_task_signal_drain_delivers_reply_to_requester() {
     }
     assert!(
         requester_exited,
-        "requester must exit after receiving the {{RequestId, ok}} reply"
+        "requester must exit after receiving the GC result"
     );
 }
 
+#[test]
+fn check_process_code_system_task_uses_target_owned_scan_and_tagged_reply() {
+    let mut sched = make_scheduler();
+    let (module, func_idx) = receive_any_module(sched.atom_table());
+    let requester_pid = sched.spawn(
+        module.clone(),
+        EntryPoint {
+            function: func_idx.clone(),
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let target_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: func_idx,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    sched.run_one();
+    sched.run_one();
+
+    let checked_module = sched
+        .atom_table()
+        .intern("module_without_old_generation")
+        .unwrap();
+    sched
+        .process_table_mut()
+        .get_mut(&target_pid)
+        .unwrap()
+        .push_signal(Signal::SystemTask {
+            request_id: Term::int(77),
+            requester: Pid::new(requester_pid.clone()),
+            kind: SystemTaskKind::CheckProcessCode {
+                module: checked_module,
+            },
+        });
+    sched.wake_for_signal(target_pid.clone());
+
+    // First slot drains and yields; second owns the live frame scan and reply.
+    sched.run_one();
+    assert_eq!(
+        sched
+            .process_table()
+            .get(&requester_pid)
+            .unwrap()
+            .inbox
+            .message_len(),
+        0,
+        "a code-check result must not be acknowledged at signal drain"
+    );
+    sched.run_one();
+
+    let messages = sched
+        .process_table()
+        .get(&requester_pid)
+        .unwrap()
+        .inbox
+        .peek_all();
+    assert_eq!(messages.len(), 1);
+    let ReprView::Tuple(reply) = messages[0].view() else {
+        panic!("code-check reply must be a tuple");
+    };
+    assert_eq!(reply.len(), 3);
+    assert!(
+        matches!(reply[0].view(), ReprView::Atom(a) if a.atom().as_str() == "check_process_code")
+    );
+    assert_eq!(reply[1], Term::int(77));
+    assert!(matches!(reply[2].view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
+}
+
 // ---------------------------------------------------------------------------
-// Test 6 (task #116): System task to a dead target is a no-op.
+// A completed system task drops its reply when the requester has died.
 //
-// Validates the dead-pid path: injecting a SystemTask signal onto a process
-// that is no longer in the table (simulating what would happen if the target
-// died between BIF call and signal delivery) does not crash and leaves the
-// requester mailbox empty.
-//
-// This test directly injects a SystemTask into the requester's OWN signal
-// queue with a dead target pid as the `requester` field (which is ignored by
-// the drain since it's the one receiving the task).  A simpler proxy: spawn
-// a target, let it exit, then push a task targeted at the dead pid -- but
-// since ProcessTable::get_mut returns None for a dead target, the BIF body
-// itself is a no-op.  We verify this by checking the requester mailbox stays
-// empty after running.
+// The target must still perform the work, but delivering its result to a pid
+// that is no longer live is an ordinary dropped send. The dead-target contract
+// is covered separately at the request-system-task BIF boundary.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn system_task_dead_target_produces_no_reply() {
+fn system_task_reply_to_dead_requester_is_dropped() {
     let mut sched = make_scheduler();
 
     // Spawn a requester that waits for a message.
@@ -682,10 +756,8 @@ fn system_task_dead_target_produces_no_reply() {
     // Park the requester.
     sched.run_one();
 
-    // Manually push a SystemTask onto the requester's own queue where the
-    // *requester* field points to a dead pid that no longer exists.  When
-    // drained, `ctx.table.get_mut(&requester_erl)` returns None and the
-    // delivery is silently skipped -- no message lands anywhere.
+    // Manually push a SystemTask onto the target's queue with a requester pid
+    // that no longer exists.
     let dead_node: Atom = "nonode@nohost".parse().expect("valid node atom");
     let dead_erl = erly_symbols::Pid::new(dead_node, 9999, 0, 0);
     let dead_requester = Pid::new(dead_erl);
@@ -697,15 +769,16 @@ fn system_task_dead_target_produces_no_reply() {
         .push_signal(Signal::SystemTask {
             request_id: Term::int(99),
             requester: dead_requester,
-            kind: SystemTaskKind::GarbageCollect,
+            kind: SystemTaskKind::GarbageCollect {
+                mode: GcRequest::Major,
+            },
         });
 
     // Wake the requester so it drains the signal at LoopRec.
     sched.wake_for_signal(requester_pid.clone());
 
-    // Run the requester: it drains the SystemTask and tries to deliver the
-    // reply to the dead requester -- delivery is silently skipped.  The
-    // requester itself has no message, so it parks again.
+    // Run the target. It drains the request, collects, and drops the reply when
+    // delivery finds that the requester is gone. The target then parks again.
     sched.run_one();
 
     // The requester's mailbox must remain empty (no self-delivery).

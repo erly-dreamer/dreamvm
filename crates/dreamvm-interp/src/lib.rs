@@ -11867,6 +11867,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// dead code, so the hot loop is identical to the plain interpreter's.
     fn run_slot<const JIT: bool>(mut self) -> Result<Term, InterpError> {
         let pending_introspect = self.has_pending_introspect();
+        let pending_system_code_checks = self.has_pending_system_code_checks();
         let pending_purge_scan = self.has_pending_purge_scan();
 
         #[cfg(feature = "unsafe-jit")]
@@ -11887,6 +11888,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // next slot.
         if pending_introspect {
             self.serve_pending_introspect();
+        }
+        if pending_system_code_checks {
+            self.serve_pending_system_code_checks();
         }
 
         // Finish a parked `code:purge` / `soft_purge` live-frame scan whose
@@ -11915,11 +11919,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // and drained on the immediate yield. The only way it could survive a
         // slot boundary is a non-preemptible nested context that armed it and
         // then ended the slot before the outer preemptible loop drained it; in
-        // that case the per-process `gc_requested` flag already drove the GC, so
+        // that case the per-process GC request already drove the GC, so
         // the leftover one-shot is spurious. Clearing it here keeps it from
         // firing a no-op yield on the next process to run.
         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
             ctx.table.pending_self_gc = false;
+            ctx.table.pending_self_system_task = false;
             // Same defensive reset for the self-exit signal-drain one-shot: it
             // is armed by `exit/2` on a self target during this slot and
             // drained on the next instruction, so it must never survive a slot
@@ -12265,7 +12270,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // context (e.g. a fun invoked inside a higher-order BIF that
                     // must run to completion within the slot) must not surrender
                     // the slot mid-flight. The `pending_self_gc` flag and the
-                    // per-process `gc_requested` flag are both left set, so the
+                    // per-process GC request are both left set, so the
                     // collection still runs at the eventual slot boundary -- just
                     // without the immediate-yield guarantee, which that rare path
                     // does not need (its frame is not torn down by a tail
@@ -12277,6 +12282,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .is_some_and(|ctx| ctx.table.take_pending_self_gc());
                     if self_gc {
                         // Boundary: flush so `resume_ip` is the post-GC-call ip.
+                        self.process.ip = ip;
+                        self.process.fcalls = fcalls;
+                        self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                        return Err(InterpError::Yielded { resume_ip: ip });
+                    }
+                    let system_task = self.preemptible
+                        && self
+                            .proc_ctx
+                            .as_deref_mut()
+                            .is_some_and(|ctx| ctx.table.take_pending_self_system_task());
+                    if system_task {
                         self.process.ip = ip;
                         self.process.fcalls = fcalls;
                         self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
@@ -15338,6 +15354,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ctx.table
             .get(self_erl)
             .is_some_and(|p| !p.pending_introspect_is_empty())
+    }
+
+    fn has_pending_system_code_checks(&self) -> bool {
+        let Some(ctx) = self.proc_ctx.as_deref() else {
+            return false;
+        };
+        ctx.table
+            .get(self.process.pid.inner())
+            .is_some_and(|p| p.has_pending_system_code_checks())
     }
 
     fn has_pending_purge_scan(&self) -> bool {
@@ -19085,6 +19110,48 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // (`erl_process.c::execute_sys_tasks`). Do the same after the immutable
         // snapshots above have gone out of scope.
         process.charge_raw_reductions(scan_reductions);
+    }
+
+    /// Serve `request_system_task` code checks against this target's live
+    /// execution state. This uses the same old-generation resolver and frame
+    /// scanner as `erlang:check_process_code/{2,3}` and code purge.
+    fn serve_pending_system_code_checks(&mut self) {
+        let self_erl = self.process.pid.inner().clone();
+        let code_server = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.code_server.clone());
+        let Self {
+            process,
+            cur_module,
+            proc_ctx,
+            ..
+        } = self;
+        let Some(ctx) = proc_ctx.as_deref_mut() else {
+            return;
+        };
+        let requests = match ctx.table.get_mut(&self_erl) {
+            Some(proc) => proc.drain_pending_system_code_checks(),
+            None => return,
+        };
+        let mut reductions = 0u32;
+        for request in requests {
+            let module = Term::atom_indexed(request.module);
+            let (result, cost) =
+                Self::serve_check_process_code(process, cur_module, &module, code_server.as_ref());
+            reductions = reductions.saturating_add(cost);
+            let reply = Term::tuple(vec![
+                Term::atom(
+                    erly_symbols::Atom::from_utf8(b"check_process_code").expect("static atom"),
+                ),
+                request.request_id.into_term(),
+                result,
+            ]);
+            let _ = ctx
+                .table
+                .deliver_send(&self_erl, &Term::pid(request.requester), &reply, true);
+        }
+        process.charge_raw_reductions(reductions);
     }
 
     /// Serve a `check_process_code` live-frame request against THIS process's
@@ -27967,43 +28034,32 @@ fn drain_signals(
                 requester,
                 kind,
             } => {
-                // v0.6 stub: deliver {RequestId, ok} to the requester without
-                // performing the real task.  Real action wiring is a follow-up.
-                //
-                // OTP: `erts_proc_sig_handle_rpc_call` in `erl_proc_sig_queue.c`
-                // executes the task body and then sends the reply.  DREAM stubs
-                // the body to `ok` for all task kinds at v0.6; once GC and
-                // check_process_code are fully wired the match below can be
-                // extended.
-                //
-                // The `SystemTaskKind` is matched only to suppress an unused-
-                // variable warning; the stub result is `ok` regardless of kind.
-                let _kind_tag = match &kind {
-                    SystemTaskKind::GarbageCollect => "garbage_collect",
-                    SystemTaskKind::CheckProcessCode => "check_process_code",
-                    SystemTaskKind::Other(_) => "other",
-                };
-
-                // Build the reply tuple `{RequestId, ok}` and push it into
-                // the requester's mailbox.  Use the `cached_atom` macro pattern
-                // for the `ok` atom via AtomTable to stay consistent with the
-                // rest of the signal drain.
-                let ok_atom_idx = ctx
-                    .atom_table
-                    .intern("ok")
-                    .expect("atom table cap exceeded");
-                let ok_term = Term::atom_indexed(ok_atom_idx);
-                let reply = Term::tuple(vec![request_id, ok_term]);
-
-                let requester_erl = requester.inner().clone();
-                if let Some(req_proc) = ctx.table.get_mut(&requester_erl) {
-                    req_proc.push_with_token(reply, None);
-                    // Wake a parked requester so it can receive the reply.
-                    if req_proc.status == dreamvm_process::ProcessStatus::Waiting {
-                        req_proc.status = dreamvm_process::ProcessStatus::Runnable;
-                        ctx.signal_wakeups.push(requester_erl);
+                let detached_id = dreamvm_term::OffHeapTerm::detach(&request_id);
+                if let Some(proc) = ctx.current_process_mut_or(caller_erl_pid) {
+                    match kind {
+                        SystemTaskKind::GarbageCollect { mode } => {
+                            proc.request_gc(mode);
+                            proc.push_pending_system_gc(dreamvm_process::PendingSystemGc {
+                                requester,
+                                request_id: detached_id,
+                            });
+                        }
+                        SystemTaskKind::CheckProcessCode { module } => {
+                            proc.push_pending_system_code_check(
+                                dreamvm_process::PendingSystemCodeCheck {
+                                    requester,
+                                    request_id: detached_id,
+                                    module,
+                                },
+                            );
+                        }
                     }
                 }
+                // If the drain occurred inside an instruction rather than at an
+                // existing yield boundary, stop after that instruction. GC then
+                // runs in the scheduler with the complete root set; code checks
+                // run at the next slot's target-owned serve point.
+                ctx.table.pending_self_system_task = true;
                 DrainOutcome::Discard
             }
         };

@@ -7488,7 +7488,7 @@ pub const GARBAGE_COLLECT1_COST: u32 = 1;
 
 /// `erlang:garbage_collect/0` -- request a GC on the calling process.
 ///
-/// Sets `ProcessFlags::gc_requested` on the caller's process entry so the
+/// Arms a major collection on the caller's process entry so the
 /// scheduler forces a heap collection at the next slot boundary (even if the
 /// young generation is otherwise below threshold), and arms the table-level
 /// `pending_self_gc` one-shot so the interpreter yields the slot IMMEDIATELY
@@ -7515,7 +7515,7 @@ pub const GARBAGE_COLLECT1_COST: u32 = 1;
 )]
 fn bif_garbage_collect_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term, Exception> {
     if let Some(proc) = table.get_mut(caller.inner()) {
-        proc.flags.gc_requested = true;
+        proc.request_gc(dreamvm_process::GcRequest::Major);
     }
     // Arm the immediate-yield one-shot: the caller is the running process, so
     // the GC must collect with its current frame as roots.
@@ -7531,7 +7531,7 @@ fn bif_garbage_collect_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term,
 ///
 /// Returns `true` for a live pid, `false` for a dead one.
 ///
-/// Sets `ProcessFlags::gc_requested` on the target process entry so the
+/// Arms a major collection on the target process entry so the
 /// scheduler forces a heap collection at the next slot boundary. For the
 /// calling process, the GC will run at the end of the current slot (and the
 /// caller yields immediately so the GC sees its live frame); for a different
@@ -7543,7 +7543,7 @@ fn bif_garbage_collect_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term,
 /// process via `erts_proc_sig_queue` when the target differs. DREAM mirrors
 /// both: the self case arms `pending_self_gc` (immediate yield, synchronous
 /// collection with intact roots); the remote case sets only the target's
-/// `gc_requested` flag, collected when that process next runs.
+/// GC request, collected when that process next runs.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `garbage_collect_1`.
 #[bif(
@@ -7563,7 +7563,7 @@ fn bif_garbage_collect_1(
         _ => return Err(Exception::badarg_no_interner()),
     };
     if let Some(proc) = table.get_mut(&target_erl) {
-        proc.flags.gc_requested = true;
+        proc.request_gc(dreamvm_process::GcRequest::Major);
         // Only the self case collects synchronously with the caller's live
         // frame; a remote target collects on its own next slot (intact roots
         // are its own), so the immediate-yield one-shot is self-only.
@@ -7587,13 +7587,9 @@ fn bif_garbage_collect_1(
 /// and from `erlang.erl:garbage_collect/2` for the synchronous self-GC path.
 ///
 /// `Mode` must be the atom `major` or `minor`; other values raise `badarg`.
-/// Both modes set `gc_requested` on the caller's process entry so the
-/// scheduler forces a heap collection at the next slot boundary. The `major`
-/// vs `minor` hint is advisory in DREAM: the scheduler's `gc_minor` escalates
-/// automatically to a full sweep when `minor_gc_count >= max_minor_gcs` or
-/// old-gen is full -- so setting `gc_requested` is sufficient for both modes.
-/// This mirrors OTP's single-phase `erts_garbage_collect_nobump` path that
-/// also handles escalation internally.
+/// The scheduler honours `major` as a full sweep and `minor` as a young-
+/// generation request (which may still escalate under the collector's normal
+/// policy).
 ///
 /// Returns `true` in all cases (per OTP spec).
 ///
@@ -7614,15 +7610,16 @@ fn bif_erts_internal_garbage_collect_1(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     // Validate mode: only `major` and `minor` are recognised.
-    match mode.view() {
+    let request = match mode.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
-            "major" | "minor" => {}
+            "major" => dreamvm_process::GcRequest::Major,
+            "minor" => dreamvm_process::GcRequest::Minor,
             _ => return Err(Exception::badarg_no_interner()),
         },
         _ => return Err(Exception::badarg_no_interner()),
-    }
+    };
     if let Some(proc) = table.get_mut(caller.inner()) {
-        proc.flags.gc_requested = true;
+        proc.request_gc(request);
     }
     // This BIF always targets the caller (it is the body `erlang:garbage_collect/0`
     // and `garbage_collect/2`'s synchronous self-GC path expand to), so arm the
@@ -8913,15 +8910,14 @@ fn deliver_immediate_down_term(
 }
 
 // ---------------------------------------------------------------------------
-// erts_internal:request_system_task/3,4  (task #116)
+// erts_internal:request_system_task/3,4
 // ---------------------------------------------------------------------------
 //
 // `erts_internal:request_system_task(Pid, Prio, Request)` -> `ok`
 // `erts_internal:request_system_task(RequesterPid, Pid, Prio, Request)` -> `ok`
 //
-// Generic cross-process system-task mechanism. The target process enqueues a
-// `Signal::SystemTask`; on drain, the target performs the requested action
-// (stubbed for v0.6) and replies `{RequestId, ok}` to the requester.
+// The target executes a validated request against its own state. A reply is
+// emitted only after the work completes.
 //
 // OTP source:
 //   `erts/preloaded/src/erts_internal.erl` `request_system_task/{3,4}`;
@@ -8929,27 +8925,16 @@ fn deliver_immediate_down_term(
 //
 // BEAM semantics:
 //   - If the target pid is alive, enqueue the signal and return `ok`.
-//   - If the target pid is dead (not in the table), return `ok` with no signal
-//     (the OTP contract: a system task to a dead process is silently ignored).
-//   - The priority argument is accepted but not used at v0.6 (DREAM is
-//     single-scheduler; all system tasks are FIFO in the normal signal queue).
-//   - `Request` is a tuple: `{garbage_collect, RequestId}` or
-//     `{check_process_code, RequestId, Mod, Opts}`. Unknown shapes enqueue
-//     a `SystemTaskKind::Other(request)` which stubs to `ok`.
+//   - A dead target produces `{Tag, RequestId, false}` and the BIF returns `ok`.
+//   - Priority is validated. DREAM's process-signal queue currently preserves
+//     arrival order rather than maintaining OTP's separate system-task queues.
+//   - Unknown request tags and malformed payloads raise `badarg`.
 
 /// Reduction cost for `erts_internal:request_system_task/3,4`.
 pub const REQUEST_SYSTEM_TASK_COST: u32 = 2;
 
 /// Parse a `Request` tuple into a `SystemTaskKind` and extract the `RequestId`.
 ///
-/// OTP shapes:
-///   - `{garbage_collect, RequestId}` -> `(GarbageCollect, RequestId)`
-///   - `{check_process_code, RequestId, Mod, Opts}` -> `(CheckProcessCode, RequestId)`
-///   - `{Tag, RequestId, ...}` (anything else) -> `(Other(request), RequestId)`
-///   - Non-tuple -> `badarg`
-///
-/// Returns `Err(Exception)` only when the term is not a tuple at all or when
-/// the first element is not an atom (caller then raises `badarg`).
 fn parse_system_task_request(
     request: &Term,
 ) -> Result<(dreamvm_process::SystemTaskKind, Term), Exception> {
@@ -8958,22 +8943,119 @@ fn parse_system_task_request(
     let ReprView::Tuple(elems) = request.view() else {
         return Err(Exception::badarg_no_interner());
     };
-    if elems.is_empty() {
+    if elems.len() != 3 {
         return Err(Exception::badarg_no_interner());
     }
     // First element must be an atom tag.
     let ReprView::Atom(tag) = elems[0].view() else {
         return Err(Exception::badarg_no_interner());
     };
-    // Second element is always the RequestId (by OTP convention).
-    let request_id = elems.get(1).cloned().unwrap_or_else(Term::nil);
+    let request_id = elems[1].clone();
 
     let kind = match tag.atom().as_str() {
-        "garbage_collect" => SystemTaskKind::GarbageCollect,
-        "check_process_code" => SystemTaskKind::CheckProcessCode,
-        _ => SystemTaskKind::Other(request.clone()),
+        "garbage_collect" => {
+            let ReprView::Atom(mode) = elems[2].view() else {
+                return Err(Exception::badarg_no_interner());
+            };
+            let mode = match mode.atom().as_str() {
+                "minor" => dreamvm_process::GcRequest::Minor,
+                "major" => dreamvm_process::GcRequest::Major,
+                _ => return Err(Exception::badarg_no_interner()),
+            };
+            SystemTaskKind::GarbageCollect { mode }
+        }
+        "check_process_code" => {
+            let ReprView::Atom(module) = elems[2].view() else {
+                return Err(Exception::badarg_no_interner());
+            };
+            SystemTaskKind::CheckProcessCode {
+                module: module.clone(),
+            }
+        }
+        _ => return Err(Exception::badarg_no_interner()),
     };
     Ok((kind, request_id))
+}
+
+fn validate_system_task_priority(priority: &Term) -> Result<(), Exception> {
+    match priority.view() {
+        ReprView::Atom(priority)
+            if matches!(
+                priority.atom().as_str(),
+                "max" | "high" | "normal" | "low" | "inherit"
+            ) =>
+        {
+            Ok(())
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+fn system_task_reply(
+    kind: &dreamvm_process::SystemTaskKind,
+    request_id: Term,
+    result: Term,
+) -> Term {
+    let tag = match kind {
+        dreamvm_process::SystemTaskKind::GarbageCollect { .. } => cached_atom!("garbage_collect"),
+        dreamvm_process::SystemTaskKind::CheckProcessCode { .. } => {
+            cached_atom!("check_process_code")
+        }
+    };
+    Term::tuple(vec![tag, request_id, result])
+}
+
+/// Queue a system task on a live local target, including sibling schedulers.
+/// Returns `false` only when the target is no longer live.
+fn queue_system_task(
+    target: &ErlPid,
+    requester: Pid,
+    request_id: Term,
+    kind: dreamvm_process::SystemTaskKind,
+    table: &mut ProcessTable,
+) -> bool {
+    let transport_kind = match &kind {
+        dreamvm_process::SystemTaskKind::GarbageCollect { mode } => {
+            dreamvm_resources::CrossSchedSystemTask::GarbageCollect {
+                major: matches!(mode, dreamvm_process::GcRequest::Major),
+            }
+        }
+        dreamvm_process::SystemTaskKind::CheckProcessCode { module } => {
+            dreamvm_resources::CrossSchedSystemTask::CheckProcessCode {
+                module: module.clone(),
+            }
+        }
+    };
+    let routed = dreamvm_resources::CrossSchedSignal::SystemTask {
+        target: Pid::new(target.clone()),
+        requester: requester.clone(),
+        request_id: dreamvm_term::OffHeapTerm::detach(&request_id),
+        task: transport_kind,
+    };
+    if table.route_delivery_via_directory(routed.clone()) || table.try_route_cross_sched(routed) {
+        return true;
+    }
+    let Some(proc) = table.get_mut(target) else {
+        return false;
+    };
+    proc.push_signal(dreamvm_process::Signal::SystemTask {
+        request_id,
+        requester,
+        kind,
+    });
+    table.pending_wakeups.push(target.clone());
+    true
+}
+
+fn notify_failed_system_task(
+    sender: &Pid,
+    requester: &Pid,
+    kind: &dreamvm_process::SystemTaskKind,
+    request_id: Term,
+    table: &mut ProcessTable,
+) {
+    let reply = system_task_reply(kind, request_id, cached_atom!("false"));
+    let _ = table.deliver_send(sender.inner(), &Term::pid(requester.clone()), &reply, true);
 }
 
 /// `erts_internal:request_system_task(Pid, Prio, Request)` -> `ok`.
@@ -8992,11 +9074,12 @@ fn parse_system_task_request(
 fn bif_erts_internal_request_system_task_3(
     caller: &Pid,
     pid_term: Term,
-    _prio: Term,
+    prio: Term,
     request: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let (kind, request_id) = parse_system_task_request(&request)?;
+    validate_system_task_priority(&prio)?;
 
     // Target must be a Pid term. Non-pid -> badarg.
     let ReprView::Pid(target_pid_term) = pid_term.view() else {
@@ -9004,18 +9087,14 @@ fn bif_erts_internal_request_system_task_3(
     };
     let target = target_pid_term.inner().clone();
 
-    // Dead target: return ok immediately (OTP no-op semantics).
-    if let Some(proc) = table.get_mut(&target) {
-        proc.inbox.push_signal(dreamvm_process::Signal::SystemTask {
-            request_id,
-            requester: caller.clone(),
-            kind,
-        });
-        // Wake a Waiting target so it drains the signal at its next slot.
-        if proc.status == ProcessStatus::Waiting {
-            proc.status = ProcessStatus::Runnable;
-            table.pending_wakeups.push(target);
-        }
+    if !queue_system_task(
+        &target,
+        caller.clone(),
+        request_id.clone(),
+        kind.clone(),
+        table,
+    ) {
+        notify_failed_system_task(caller, caller, &kind, request_id, table);
     }
 
     Ok(Term::atom(
@@ -9025,8 +9104,8 @@ fn bif_erts_internal_request_system_task_3(
 
 /// `erts_internal:request_system_task(RequesterPid, Pid, Prio, Request)` -> `ok`.
 ///
-/// 4-argument form: allows specifying a separate requester pid (the process that
-/// will receive the reply `{RequestId, ok}`).
+/// 4-argument form: allows specifying a separate requester pid for the tagged
+/// result tuple.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl` line 308-319.
 #[bif(
@@ -9037,14 +9116,15 @@ fn bif_erts_internal_request_system_task_3(
     wants_process = true
 )]
 fn bif_erts_internal_request_system_task_4(
-    _caller: &Pid,
+    caller: &Pid,
     requester_term: Term,
     pid_term: Term,
-    _prio: Term,
+    prio: Term,
     request: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let (kind, request_id) = parse_system_task_request(&request)?;
+    validate_system_task_priority(&prio)?;
 
     // Requester must be a Pid.
     let ReprView::Pid(req_pid_term) = requester_term.view() else {
@@ -9058,18 +9138,14 @@ fn bif_erts_internal_request_system_task_4(
     };
     let target = target_pid_term.inner().clone();
 
-    // Dead target: return ok immediately (OTP no-op semantics).
-    if let Some(proc) = table.get_mut(&target) {
-        proc.inbox.push_signal(dreamvm_process::Signal::SystemTask {
-            request_id,
-            requester,
-            kind,
-        });
-        // Wake a Waiting target so it drains the signal at its next slot.
-        if proc.status == ProcessStatus::Waiting {
-            proc.status = ProcessStatus::Runnable;
-            table.pending_wakeups.push(target);
-        }
+    if !queue_system_task(
+        &target,
+        requester.clone(),
+        request_id.clone(),
+        kind.clone(),
+        table,
+    ) {
+        notify_failed_system_task(caller, &requester, &kind, request_id, table);
     }
 
     Ok(Term::atom(
@@ -16308,9 +16384,9 @@ mod tests {
     // erts_internal:garbage_collect/1
     // -----------------------------------------------------------------------
 
-    /// `erts_internal:garbage_collect(major)` sets gc_requested on the caller.
+    /// `erts_internal:garbage_collect(major)` requests a full sweep.
     #[test]
-    fn erts_internal_gc_1_major_sets_gc_requested() {
+    fn erts_internal_gc_1_major_requests_full_sweep() {
         let mut pt = make_table();
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
@@ -16319,14 +16395,15 @@ mod tests {
         let result = bif_erts_internal_garbage_collect_1_inner(&caller, mode, &mut pt).unwrap();
         assert_eq!(result, cached_atom!("true"), "gc/1 must return true");
         assert!(
-            pt.get(&caller_erl).unwrap().flags.gc_requested,
-            "major mode must set gc_requested"
+            pt.get(&caller_erl).unwrap().flags.gc_request
+                == Some(dreamvm_process::GcRequest::Major),
+            "major mode must request a major collection"
         );
     }
 
-    /// `erts_internal:garbage_collect(minor)` also sets gc_requested.
+    /// `erts_internal:garbage_collect(minor)` requests a minor collection.
     #[test]
-    fn erts_internal_gc_1_minor_sets_gc_requested() {
+    fn erts_internal_gc_1_minor_requests_young_collection() {
         let mut pt = make_table();
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
@@ -16335,8 +16412,9 @@ mod tests {
         let result = bif_erts_internal_garbage_collect_1_inner(&caller, mode, &mut pt).unwrap();
         assert_eq!(result, cached_atom!("true"), "gc/1 must return true");
         assert!(
-            pt.get(&caller_erl).unwrap().flags.gc_requested,
-            "minor mode must set gc_requested"
+            pt.get(&caller_erl).unwrap().flags.gc_request
+                == Some(dreamvm_process::GcRequest::Minor),
+            "minor mode must request a minor collection"
         );
     }
 
@@ -16513,15 +16591,16 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // erts_internal:request_system_task/3,4  (task #116)
+    // erts_internal:request_system_task/3,4
     // -----------------------------------------------------------------------
 
-    /// Helper: build a `{garbage_collect, RequestId}` request tuple where
+    /// Helper: build a `{garbage_collect, RequestId, major}` request tuple where
     /// `RequestId` is a small integer for easy assertion.
     fn make_gc_request(req_id: i64) -> Term {
         Term::tuple(vec![
             Term::atom(erly_symbols::Atom::from_utf8(b"garbage_collect").unwrap()),
             Term::int(req_id),
+            Term::atom(erly_symbols::Atom::from_utf8(b"major").unwrap()),
         ])
     }
 
@@ -16568,10 +16647,9 @@ mod tests {
         );
     }
 
-    /// `request_system_task/3` on a dead (unknown) Pid returns `ok` without
-    /// enqueueing anything (OTP no-op semantics for dead targets).
+    /// A dead target returns `ok` and notifies the requester with `false`.
     #[test]
-    fn request_system_task_3_dead_target_returns_ok_noop() {
+    fn request_system_task_3_dead_target_returns_ok_and_false_reply() {
         let mut pt = make_table();
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl);
@@ -16598,6 +16676,51 @@ mod tests {
         assert!(
             matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "request_system_task/3 on a dead pid must return ok, got {result:?}"
+        );
+        let messages = pt.get(caller.inner()).unwrap().inbox.peek_all();
+        assert_eq!(messages.len(), 1);
+        let ReprView::Tuple(reply) = messages[0].view() else {
+            panic!("system-task failure reply must be a tuple");
+        };
+        assert_eq!(reply.len(), 3);
+        assert!(
+            matches!(reply[0].view(), ReprView::Atom(a) if a.atom().as_str() == "garbage_collect")
+        );
+        assert_eq!(reply[1], Term::int(1));
+        assert!(matches!(reply[2].view(), ReprView::Atom(a) if a.atom().as_str() == "false"));
+    }
+
+    #[test]
+    fn request_system_task_rejects_unknown_task_and_priority() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let target = Term::pid(Pid::new(target_erl));
+        let unknown = Term::tuple(vec![
+            Term::atom(erly_symbols::Atom::from_utf8(b"invented_task").unwrap()),
+            Term::int(1),
+            cached_atom!("major"),
+        ]);
+        assert!(
+            bif_erts_internal_request_system_task_3_inner(
+                &caller,
+                target.clone(),
+                normal_prio(),
+                unknown,
+                &mut pt,
+            )
+            .is_err()
+        );
+        assert!(
+            bif_erts_internal_request_system_task_3_inner(
+                &caller,
+                target,
+                cached_atom!("urgent"),
+                make_gc_request(2),
+                &mut pt,
+            )
+            .is_err()
         );
     }
 

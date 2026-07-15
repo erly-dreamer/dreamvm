@@ -59,37 +59,28 @@ impl MonitorObject {
 // SystemTaskKind
 // ---------------------------------------------------------------------------
 
-/// The kind of system task carried by `Signal::SystemTask`.
+/// The kind of system task carried by [`Signal::SystemTask`].
 ///
-/// Maps to the OTP request tuple shapes recognised by
-/// `erts_internal:request_system_task/3,4` and dispatched by the C BEAM's
-/// `handle_rpc_request` function in `erl_proc_sig_queue.c`.
-///
-/// The current interpreter handler acknowledges these requests without
-/// performing the requested work. Callers must not treat the variants as proof
-/// that system-task behavior is complete.
+/// The payload is fully validated before the signal is queued. Keeping only
+/// executable variants here prevents an unknown request from reaching the
+/// target and being mistaken for completed work.
 ///
 /// OTP source: `erts/emulator/beam/erl_process.c::erts_proc_sig_send_rpc_request`;
 /// request tuple shapes from `erts/preloaded/src/erts_internal.erl`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemTaskKind {
-    /// `{garbage_collect, RequestId}` -- force a GC on the target process.
-    ///
-    /// OTP: `erts/preloaded/src/erts_internal.erl:304` (`garbage_collect/1`).
-    GarbageCollect,
+    /// `{garbage_collect, RequestId, Type}` -- collect the target process.
+    GarbageCollect {
+        /// Whether OTP requested a minor collection hint or a full sweep.
+        mode: crate::GcRequest,
+    },
 
-    /// `{check_process_code, RequestId, Module, Opts}` -- check whether the
+    /// `{check_process_code, RequestId, Module}` -- check whether the
     /// target process has stack frames in the old-code version of `Module`.
-    ///
-    /// OTP: `erts/emulator/beam/erl_bif_code.c::request_system_task_3` routes this
-    /// through the system-task mechanism. DREAM has no old-code tracking so the
-    /// stub returns `false`.
-    CheckProcessCode,
-
-    /// Any other system task not yet specifically handled.
-    ///
-    /// Carries the raw request tuple so it can be surfaced in logs or traces.
-    Other(dreamvm_term::Term),
+    CheckProcessCode {
+        /// The module whose old generation the target is scanned against.
+        module: dreamvm_term::AtomIndex,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -282,20 +273,15 @@ pub enum Signal {
     /// A cross-process system task request from `erts_internal:request_system_task/3,4`.
     ///
     /// OTP uses this mechanism for GC, code-purge checks, and similar VM-level
-    /// tasks that must run inside the target process's slot. The signal is
-    /// enqueued into the target's signal queue; when drained, the handler
-    /// performs the requested action (or a stub) and delivers the reply tuple
-    /// `{RequestId, ok}` to the requester's mailbox.
-    ///
-    /// The current handler replies successfully without performing the task.
-    /// This is a known compatibility gap.
+    /// tasks that must run against the target's own state. The reply is sent
+    /// only after the requested work has completed.
     ///
     /// OTP source: `erts/emulator/beam/erl_process.c::erts_proc_sig_send_rpc_request`;
     /// `erts/preloaded/src/erts_internal.erl` `request_system_task/3,4`.
     SystemTask {
         /// The request identifier (an opaque term, usually a `Ref`).
         request_id: Term,
-        /// The PID that should receive the reply `{RequestId, ok}`.
+        /// The PID that receives the tagged result tuple.
         requester: Pid,
         /// The kind of system task being requested.
         kind: SystemTaskKind,
@@ -383,13 +369,8 @@ impl Signal {
                 }
             }
             Signal::Down { reason, .. } => detach(reason),
-            Signal::SystemTask {
-                request_id, kind, ..
-            } => {
+            Signal::SystemTask { request_id, .. } => {
                 detach(request_id);
-                if let SystemTaskKind::Other(term) = kind {
-                    detach(term);
-                }
             }
             Signal::AliasMsg { msg, token, .. } => {
                 detach(msg);
@@ -785,7 +766,9 @@ mod tests {
             Signal::SystemTask {
                 request_id: Term::int(1),
                 requester: pid.clone(),
-                kind: SystemTaskKind::GarbageCollect,
+                kind: SystemTaskKind::GarbageCollect {
+                    mode: crate::GcRequest::Major,
+                },
             },
         ];
         for sig in &signals {

@@ -239,6 +239,19 @@ pub enum CrossSchedSignal {
         /// The new group-leader pid.
         group_leader: Pid,
     },
+    /// A validated process system task delivered to a sibling-owned target.
+    /// The owning scheduler stages it into the target's process-signal stream;
+    /// the target replies only after executing the task.
+    SystemTask {
+        /// Process that must execute the task.
+        target: Pid,
+        /// Process that receives the tagged result tuple.
+        requester: Pid,
+        /// Opaque request correlation value.
+        request_id: OffHeapTerm,
+        /// Validated operation payload.
+        task: CrossSchedSystemTask,
+    },
     /// A wakeup hint for `target` (ADR 0022 decoupled delivery): "new entries may
     /// have been staged into `target`'s `Inbox` -- ingest and schedule it."
     ///
@@ -768,6 +781,7 @@ impl CrossSchedSignal {
             | CrossSchedSignal::MonitorDown { target, .. }
             | CrossSchedSignal::Exit { target, .. }
             | CrossSchedSignal::GroupLeader { target, .. }
+            | CrossSchedSignal::SystemTask { target, .. }
             | CrossSchedSignal::Wake { target, .. }
             | CrossSchedSignal::IntrospectRequest { target, .. }
             | CrossSchedSignal::IntrospectReply { target, .. }
@@ -784,6 +798,21 @@ impl CrossSchedSignal {
             CrossSchedSignal::Migrate(payload) => payload.0.target_pid(),
         }
     }
+}
+
+/// Layer-neutral payload for a cross-scheduler process system task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossSchedSystemTask {
+    /// Explicit process collection; `major` forces a full sweep.
+    GarbageCollect {
+        /// `true` forces a full sweep; `false` requests a minor collection.
+        major: bool,
+    },
+    /// Scan the target for direct references to a module's old generation.
+    CheckProcessCode {
+        /// Module whose old generation the target is scanned against.
+        module: dreamvm_term::AtomIndex,
+    },
 }
 
 // ---------------------------------------------------------------------------

@@ -512,6 +512,51 @@ pub struct PendingIntrospect {
     pub reply: dreamvm_resources::cross_sched::IntrospectReply,
 }
 
+/// Strength requested for an explicit process collection.
+///
+/// Multiple requests can arrive before the scheduler reaches the collection
+/// boundary. A major request dominates a minor hint so no caller is told its
+/// full sweep completed after only a young-generation pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcRequest {
+    /// Collect the young generation; the collector may still escalate.
+    Minor,
+    /// Collect both generations.
+    Major,
+}
+
+impl GcRequest {
+    /// Merge two pending requests, preserving the stronger requirement.
+    pub fn merge(self, other: Self) -> Self {
+        if matches!(self, Self::Major) || matches!(other, Self::Major) {
+            Self::Major
+        } else {
+            Self::Minor
+        }
+    }
+}
+
+/// Reply metadata held between a system-GC signal drain and the scheduler's
+/// actual collection boundary.
+#[derive(Debug)]
+pub struct PendingSystemGc {
+    /// Process that receives `{garbage_collect, RequestId, Result}`.
+    pub requester: Pid,
+    /// Opaque caller-provided correlation value, detached from process heaps.
+    pub request_id: dreamvm_term::OffHeapTerm,
+}
+
+/// A system-task code check waiting for the target's live interpreter state.
+#[derive(Debug)]
+pub struct PendingSystemCodeCheck {
+    /// Process that receives `{check_process_code, RequestId, Result}`.
+    pub requester: Pid,
+    /// Opaque caller-provided correlation value, detached from process heaps.
+    pub request_id: dreamvm_term::OffHeapTerm,
+    /// Module whose old generation is being checked.
+    pub module: AtomIndex,
+}
+
 /// The in-flight fan-out state of a `soft_purge` / `purge` orchestration
 /// (observability O4d, ADR 0016 / `docs/design/observability-o4-introspection.md`).
 ///
@@ -1111,7 +1156,7 @@ pub struct ProcessFlags {
     /// `bif.c::process_flag_2` `am_message_queue_data` arm.
     pub message_queue_data_off_heap: bool,
 
-    /// `erlang:garbage_collect/0,1` -- explicit GC request.
+    /// `erlang:garbage_collect/0,1` and system-task explicit GC request.
     ///
     /// Set by `bif_garbage_collect_0` (self) or `bif_garbage_collect_1`
     /// (remote pid) to signal the scheduler that a GC should run at the
@@ -1131,7 +1176,7 @@ pub struct ProcessFlags {
     /// OTP: `bif.c` `garbage_collect_0` calls `erts_garbage_collect_nobump`
     /// in-place (synchronous). DREAM defers to the slot boundary because the
     /// BIF layer does not own the register set needed to form the root set.
-    pub gc_requested: bool,
+    pub gc_request: Option<GcRequest>,
 
     /// `process_flag(save_calls, N)` -- enable recent-call ring buffer.
     ///
@@ -1665,7 +1710,7 @@ impl Default for ProcessFlags {
             // production spawn path explicitly overwrites this field from `SpawnDefaults`.
             min_bin_vheap_size: dreamvm_gc::BIN_VH_MIN_SIZE,
             message_queue_data_off_heap: false,
-            gc_requested: false,
+            gc_request: None,
             save_calls_depth: None,
             system_process: false,
             seq_trace_token: None,
@@ -2523,6 +2568,12 @@ pub struct ProcessRareState {
     /// Kept cold so migration and spawn do not carry an empty `Vec` per process.
     pub pending_introspect: Vec<PendingIntrospect>,
 
+    /// System-GC replies waiting for the scheduler to finish the collection.
+    pub pending_system_gc: Vec<PendingSystemGc>,
+
+    /// System-task code checks waiting for this process's interpreter slot.
+    pub pending_system_code_checks: Vec<PendingSystemCodeCheck>,
+
     /// The park state a suspended FIBER (v0.8 D3) is waiting on across trap
     /// polls, or `None`. `Some` only on a fiber process (`flags.is_fiber`),
     /// which is a rare subset -- so it lives in the cold cluster and does not
@@ -3250,6 +3301,49 @@ impl Process {
     pub fn drain_pending_introspect(&mut self) -> Vec<PendingIntrospect> {
         self.rare_opt_mut()
             .map_or_else(Vec::new, |r| r.pending_introspect.drain(..).collect())
+    }
+
+    /// Arm an explicit collection. A major request dominates queued minor ones.
+    pub fn request_gc(&mut self, request: GcRequest) {
+        self.flags.gc_request = Some(
+            self.flags
+                .gc_request
+                .map_or(request, |pending| pending.merge(request)),
+        );
+    }
+
+    /// Consume the collection request at the scheduler-owned GC boundary.
+    pub fn take_gc_request(&mut self) -> Option<GcRequest> {
+        self.flags.gc_request.take()
+    }
+
+    /// Queue the reply that becomes successful only after a real collection.
+    pub fn push_pending_system_gc(&mut self, request: PendingSystemGc) {
+        self.rare_mut().pending_system_gc.push(request);
+    }
+
+    /// Drain system-GC replies after the collection completes.
+    pub fn drain_pending_system_gc(&mut self) -> Vec<PendingSystemGc> {
+        self.rare_opt_mut()
+            .map_or_else(Vec::new, |r| r.pending_system_gc.drain(..).collect())
+    }
+
+    /// Queue a code check to be served with this target's interpreter state.
+    pub fn push_pending_system_code_check(&mut self, request: PendingSystemCodeCheck) {
+        self.rare_mut().pending_system_code_checks.push(request);
+    }
+
+    /// Whether the process has code checks waiting for its interpreter slot.
+    pub fn has_pending_system_code_checks(&self) -> bool {
+        self.rare_opt()
+            .is_some_and(|r| !r.pending_system_code_checks.is_empty())
+    }
+
+    /// Drain code checks at the target-owned interpreter serve point.
+    pub fn drain_pending_system_code_checks(&mut self) -> Vec<PendingSystemCodeCheck> {
+        self.rare_opt_mut().map_or_else(Vec::new, |r| {
+            r.pending_system_code_checks.drain(..).collect()
+        })
     }
 
     /// Total suspend count across all suspenders.

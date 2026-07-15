@@ -163,6 +163,17 @@ implementation plan.
 
 Current quality-of-life candidates:
 
+- **FIX-NOW: system tasks sent to task-less process records.** A live process
+  table entry without a scheduler `Task` -- currently the
+  `application_controller` placeholder and Rust-side processes -- never enters
+  the interpreter signal drain. A `request_system_task/3` request queued on
+  such a target can therefore remain unanswered. Add an owner-scheduler serve
+  path that preserves the unified inbox's signal ordering. Garbage collection
+  must collect the process-owned roots and update its accounting before a
+  `true` reply; `check_process_code` returns `false` because a task-less target
+  has no BEAM frames. If the target exits first, both operations reply `false`.
+  Cover the behavior with a scheduler regression using a live process-table
+  entry that has no task.
 - **Language-launcher parity.** The namespaced and multi-call help surfaces
   track the pinned OTP and Elixir option inventories without requiring host
   language binaries. Known high-level launcher gaps fail explicitly instead

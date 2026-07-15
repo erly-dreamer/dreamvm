@@ -251,10 +251,11 @@ Without `unsafe-arena`, the crate forbids unsafe Rust.
 
 ## Known limitations
 
-- System-task signals are typed and routed, but their interpreter handler does
-  not yet perform the requested garbage collection or code check. It currently
-  returns a successful reply. Treat this as missing BEAM behavior, not a
-  completed implementation.
+- System-task request priority is validated, but DREAM does not yet maintain
+  OTP's separate per-priority system-task queues. Requests retain arrival order
+  in the target's signal stream. Garbage-collection replies are emitted only
+  after the scheduler completes and accounts for the collection;
+  `check_process_code` reuses the target-owned old-generation frame scanner.
 - `async_dist` and `sensitive` process flags are stored and reported but do not
   yet apply their OTP runtime behavior.
 - `min_heap_size` sets initial capacity and is reported through process flags,

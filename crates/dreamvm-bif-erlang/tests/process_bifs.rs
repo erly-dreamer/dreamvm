@@ -342,7 +342,7 @@ fn garbage_collect_1_raises_badarg_for_non_pid() {
 }
 
 #[test]
-fn garbage_collect_0_sets_gc_requested_flag() {
+fn garbage_collect_0_arms_gc_request() {
     // Verify the flag is set on the caller after garbage_collect/0 runs.
     // This is the load-bearing new behaviour added in the bg-3 task: the
     // no-op stub returned true without touching any process state.
@@ -352,8 +352,8 @@ fn garbage_collect_0_sets_gc_requested_flag() {
 
     // Flag should start clear.
     assert!(
-        !pt.get(caller.inner()).unwrap().flags.gc_requested,
-        "gc_requested should be false before garbage_collect/0"
+        pt.get(caller.inner()).unwrap().flags.gc_request.is_none(),
+        "GC request should be clear before garbage_collect/0"
     );
 
     dispatch(
@@ -369,13 +369,13 @@ fn garbage_collect_0_sets_gc_requested_flag() {
 
     // Flag should be armed after the BIF returns.
     assert!(
-        pt.get(caller.inner()).unwrap().flags.gc_requested,
-        "gc_requested should be true after garbage_collect/0"
+        pt.get(caller.inner()).unwrap().flags.gc_request.is_some(),
+        "garbage_collect/0 should arm a GC request"
     );
 }
 
 #[test]
-fn garbage_collect_1_sets_gc_requested_on_target() {
+fn garbage_collect_1_arms_gc_request_on_target() {
     // Verify the flag is set on the target pid, not the caller.
     let table = ProcessBifTable::new();
     let mut pt = make_table();
@@ -383,8 +383,8 @@ fn garbage_collect_1_sets_gc_requested_on_target() {
     let target = spawn_in(&mut pt);
 
     assert!(
-        !pt.get(target.inner()).unwrap().flags.gc_requested,
-        "target gc_requested should be false before gc/1"
+        pt.get(target.inner()).unwrap().flags.gc_request.is_none(),
+        "target GC request should be clear before gc/1"
     );
 
     let pid_term = Term::pid(target.clone());
@@ -400,13 +400,13 @@ fn garbage_collect_1_sets_gc_requested_on_target() {
     .expect("garbage_collect/1 must not raise");
 
     assert!(
-        pt.get(target.inner()).unwrap().flags.gc_requested,
-        "target gc_requested should be true after gc/1"
+        pt.get(target.inner()).unwrap().flags.gc_request.is_some(),
+        "gc/1 should arm the target's GC request"
     );
     // Caller's flag must remain clear (we did not request GC on ourselves).
     assert!(
-        !pt.get(caller.inner()).unwrap().flags.gc_requested,
-        "caller gc_requested must remain false after gc/1 on target"
+        pt.get(caller.inner()).unwrap().flags.gc_request.is_none(),
+        "caller's GC request must remain clear after gc/1 on target"
     );
 }
 
