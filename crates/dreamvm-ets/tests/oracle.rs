@@ -174,6 +174,110 @@ fn oracle_insert_overwrites_same_key_in_set() {
 }
 
 #[test]
+fn oracle_insert_new_duplicate_batch_uses_table_collision_rules() {
+    let expected = [
+        (TableType::Set, vec![tuple(vec![atom_term("k"), int(2)])]),
+        (
+            TableType::OrderedSet,
+            vec![tuple(vec![atom_term("k"), int(2)])],
+        ),
+        (
+            TableType::Bag,
+            vec![
+                tuple(vec![atom_term("k"), int(1)]),
+                tuple(vec![atom_term("k"), int(2)]),
+            ],
+        ),
+        (
+            TableType::DuplicateBag,
+            vec![
+                tuple(vec![atom_term("k"), int(1)]),
+                tuple(vec![atom_term("k"), int(2)]),
+                tuple(vec![atom_term("k"), int(2)]),
+            ],
+        ),
+    ];
+
+    for (table_type, expected_objects) in expected {
+        for read_concurrency in [false, true] {
+            let mut registry = EtsRegistry::new();
+            let owner = make_pid(1);
+            let id = registry
+                .new_table(
+                    atom_term("insert_new_duplicates"),
+                    TableOptions {
+                        table_type,
+                        read_concurrency,
+                        ..TableOptions::default()
+                    },
+                    owner.clone(),
+                )
+                .unwrap();
+            let tid = id.to_term();
+            let batch = list(vec![
+                tuple(vec![atom_term("k"), int(1)]),
+                tuple(vec![atom_term("k"), int(2)]),
+                tuple(vec![atom_term("k"), int(2)]),
+            ]);
+
+            assert!(
+                registry.insert_new(&tid, &owner, batch).unwrap(),
+                "{table_type:?}, read_concurrency={read_concurrency}: duplicate keys within a \
+                 fresh batch are not a conflict"
+            );
+            assert_eq!(
+                term_to_list_vec(&registry.lookup(&tid, &owner, atom_term("k")).unwrap()),
+                expected_objects,
+                "{table_type:?}, read_concurrency={read_concurrency}: normal table collision \
+                 rules apply within the batch"
+            );
+        }
+    }
+}
+
+#[test]
+fn oracle_insert_invalid_batch_inserts_nothing() {
+    for table_type in [
+        TableType::Set,
+        TableType::OrderedSet,
+        TableType::Bag,
+        TableType::DuplicateBag,
+    ] {
+        for read_concurrency in [false, true] {
+            let mut registry = EtsRegistry::new();
+            let owner = make_pid(1);
+            let id = registry
+                .new_table(
+                    atom_term("insert_invalid_batch"),
+                    TableOptions {
+                        table_type,
+                        read_concurrency,
+                        ..TableOptions::default()
+                    },
+                    owner.clone(),
+                )
+                .unwrap();
+            let tid = id.to_term();
+            let batch = list(vec![
+                tuple(vec![atom_term("k"), int(1)]),
+                atom_term("not_a_tuple"),
+            ]);
+
+            assert!(
+                registry.insert(&tid, &owner, batch).is_err(),
+                "{table_type:?}, read_concurrency={read_concurrency}: malformed batch must fail"
+            );
+            assert_eq!(
+                registry.lookup(&tid, &owner, atom_term("k")).unwrap(),
+                nil(),
+                "{table_type:?}, read_concurrency={read_concurrency}: no object may be inserted \
+                 before a malformed batch fails"
+            );
+        }
+    }
+}
+
+#[test]
 fn oracle_lookup_missing_key_returns_empty_list() {
     // OTP: [] = ets:lookup(T, no_such_key).
     let mut reg = EtsRegistry::new();

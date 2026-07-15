@@ -1,48 +1,12 @@
-//! Concurrent-stress tests for `dreamvm-ets`.
+//! Concurrent correctness tests for `dreamvm-ets`.
 //!
-//! # Concurrency model (v0.4)
-//!
-//! DREAM is single-scheduler at v0.4.  That means there is no OS-thread
-//! parallelism inside the scheduler loop; "concurrent" in the BEAM sense
-//! means *interleaved* reductions across process mailboxes, not parallel
-//! CPU threads.
-//!
-//! `EtsRegistry` itself is not protected at the registry level (creation and
-//! deletion require `&mut self`).  However, once a table is created, all BIF
-//! operations (`insert`, `lookup`, `member`, `update_counter`, etc.) take
-//! only `&self`, and the per-table `RwLock` around `TableBackend` is the
-//! actual concurrency guard.  `EtsRegistry` therefore IS `Send + Sync` for
-//! the read/write surface.
-//!
-//! These tests exercise the per-table `RwLock` under genuine OS-thread
-//! parallelism by:
-//!   1. Creating the table on the main thread (`&mut self`).
-//!   2. Wrapping the registry in `Arc` and sharing it across N threads.
-//!   3. Each thread hammers the table via the `&self` BIF methods.
-//!
-//! This is a stricter test than what v0.4 single-scheduler actually requires
-//! (which is interleaving, not parallelism), but it exercises the same
-//! `RwLock` paths and can surface data races or lock-order bugs that the
-//! scheduler would expose when the v0.5 concurrent scheduler lands.
-//!
-//! # What a true v0.5 test would need
-//!
-//! With v0.5 multi-scheduler:
-//!   - `EtsRegistry` would itself need an outer `RwLock` (or sharding) to
-//!     make `new_table`/`delete_table` thread-safe.
-//!   - The `read_concurrency` sharding now EXISTS: `{read_concurrency, true}`
-//!     selects a sharded backend for every table type (wave-1 sharded the
-//!     `set`/`bag` hash backend; wave-2 added the `ordered_set` ShardedBTree
-//!     backend, hash-routed `RwLock<BTreeMap>` shards with a numeric-tie-safe
-//!     route hash). `write_concurrency` (the CATree) remains inert.
-//!   - Counter updates would need to use `AtomicI64` for the common small-
-//!     integer case to avoid write-lock contention on update_counter hotpaths.
-//!   - The current tests serve as a regression baseline; `stress_ordered_set_
-//!     read_concurrency_multi_reader` (wave-2) extends the suite with the
-//!     cross-shard ordered invariants (ascending first/next walk, the
-//!     `1`/`1.0` numeric-tie aliasing under hash routing).
+//! Table creation and deletion require exclusive registry access. Once a table
+//! exists, data operations take `&self`, so these tests share an `EtsRegistry`
+//! through `Arc` and drive the same storage locks used by scheduler threads.
+//! They cover the single-lock and `read_concurrency` sharded backends, including
+//! cross-shard ordering, atomic batches, and contended counter updates.
 
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 
 use dreamvm_ets::{EtsRegistry, TableOptions, TableType};
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
@@ -68,6 +32,142 @@ fn int(n: i64) -> Term {
 
 fn tuple2(a: Term, b: Term) -> Term {
     Term::tuple(vec![a, b])
+}
+
+#[test]
+fn concurrent_insert_new_has_exactly_one_winner_for_every_backend() {
+    const WRITERS: u32 = 12;
+    const BATCH_LEN: i64 = 256;
+
+    for table_type in [
+        TableType::Set,
+        TableType::OrderedSet,
+        TableType::Bag,
+        TableType::DuplicateBag,
+    ] {
+        for read_concurrency in [false, true] {
+            let owner = make_pid(0);
+            let mut registry = EtsRegistry::new();
+            let id = registry
+                .new_table(
+                    atom_term("insert_new_race"),
+                    TableOptions {
+                        table_type,
+                        access: dreamvm_ets::AccessMode::Public,
+                        read_concurrency,
+                        ..TableOptions::default()
+                    },
+                    owner.clone(),
+                )
+                .unwrap();
+            let tid = id.to_term();
+            let registry = Arc::new(registry);
+            let start = Arc::new(Barrier::new(WRITERS as usize));
+
+            let handles: Vec<_> = (0..WRITERS)
+                .map(|writer| {
+                    let registry = Arc::clone(&registry);
+                    let start = Arc::clone(&start);
+                    let tid = OffHeapTerm::detach(&tid);
+                    std::thread::spawn(move || {
+                        let batch = dreamvm_ets::vec_to_list(
+                            (0..BATCH_LEN)
+                                .map(|key| tuple2(int(key), int(writer as i64)))
+                                .collect(),
+                        );
+                        start.wait();
+                        registry
+                            .insert_new(&tid, &make_pid(writer + 1), batch)
+                            .unwrap()
+                    })
+                })
+                .collect();
+
+            let winners = handles
+                .into_iter()
+                .map(|handle| handle.join().expect("insert_new writer panicked"))
+                .filter(|inserted| *inserted)
+                .count();
+            assert_eq!(
+                winners, 1,
+                "{table_type:?}, read_concurrency={read_concurrency}: \
+                 one atomic insert_new batch must win"
+            );
+        }
+    }
+}
+
+#[test]
+fn concurrent_insert_batches_never_leave_a_torn_set() {
+    const WRITERS: u32 = 12;
+    const BATCH_LEN: i64 = 256;
+
+    for table_type in [TableType::Set, TableType::OrderedSet] {
+        for read_concurrency in [false, true] {
+            let owner = make_pid(0);
+            let mut registry = EtsRegistry::new();
+            let id = registry
+                .new_table(
+                    atom_term("insert_batch_race"),
+                    TableOptions {
+                        table_type,
+                        access: dreamvm_ets::AccessMode::Public,
+                        read_concurrency,
+                        ..TableOptions::default()
+                    },
+                    owner.clone(),
+                )
+                .unwrap();
+            let tid = id.to_term();
+            let registry = Arc::new(registry);
+            let start = Arc::new(Barrier::new(WRITERS as usize));
+
+            let handles: Vec<_> = (0..WRITERS)
+                .map(|writer| {
+                    let registry = Arc::clone(&registry);
+                    let start = Arc::clone(&start);
+                    let tid = OffHeapTerm::detach(&tid);
+                    std::thread::spawn(move || {
+                        let mut keys: Vec<_> = (0..BATCH_LEN).collect();
+                        if writer % 2 != 0 {
+                            keys.reverse();
+                        }
+                        let batch = dreamvm_ets::vec_to_list(
+                            keys.into_iter()
+                                .map(|key| tuple2(int(key), int(writer as i64)))
+                                .collect(),
+                        );
+                        start.wait();
+                        registry.insert(&tid, &make_pid(writer + 1), batch).unwrap();
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                handle.join().expect("insert writer panicked");
+            }
+
+            let rows = dreamvm_ets::term_to_list(&registry.tab2list(&tid, &owner).unwrap())
+                .expect("tab2list returns a proper list");
+            assert_eq!(rows.len(), BATCH_LEN as usize);
+            let writers: std::collections::HashSet<i64> = rows
+                .iter()
+                .map(|row| match row.view() {
+                    ReprView::Tuple(elements) => match elements[1].view() {
+                        ReprView::Int(writer) => writer,
+                        other => panic!("insert batch writer value is not an integer: {other:?}"),
+                    },
+                    other => panic!("insert batch stored a non-tuple: {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                writers.len(),
+                1,
+                "{table_type:?}, read_concurrency={read_concurrency}: the final set must come \
+                 entirely from one atomic batch, got writers {writers:?}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

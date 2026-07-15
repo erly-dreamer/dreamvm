@@ -701,11 +701,7 @@ impl EtsRegistry {
             term_to_list(&objects).ok_or(EtsError::BadArg)?
         };
 
-        let t = &*arc;
-        for obj in objs {
-            t.insert_one(obj)?;
-        }
-        Ok(())
+        t.insert_batch(objs)
     }
 
     // -----------------------------------------------------------------------
@@ -731,29 +727,7 @@ impl EtsRegistry {
             term_to_list(&objects).ok_or(EtsError::BadArg)?
         };
 
-        let t = &*arc;
-        // Pre-scan: reject only if any key already exists in the table.
-        //
-        // NOTE: the membership checks and inserts currently take separate
-        // backend locks. That leaves an atomicity gap when concurrent writers
-        // target the same key; see the fix-now ETS entry in process/backlog.md.
-        //
-        // OTP does NOT reject in-batch duplicate keys: `ets_insert_new_2_list_
-        // has_member` (erl_db.c) only calls `db_member` against the table for
-        // each key, never against the rest of the batch. So `insert_new` over a
-        // batch with internally-duplicated keys returns `true` and inserts them
-        // with the table's own collision semantics (set/ordered_set last-wins,
-        // bag/duplicate_bag per-object). Verified against OTP 29.0.1.
-        for obj in &objs {
-            let key = t.extract_key(obj)?.clone();
-            if t.member(&key) {
-                return Ok(false);
-            }
-        }
-        for obj in objs {
-            t.insert_one(obj)?;
-        }
-        Ok(true)
+        t.insert_new(objs)
     }
 
     // -----------------------------------------------------------------------

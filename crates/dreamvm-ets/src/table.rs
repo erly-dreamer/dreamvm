@@ -937,6 +937,60 @@ impl TableBackend {
     }
 }
 
+struct PreparedInsert {
+    key: Term,
+    stored: Stored,
+}
+
+fn insert_hash_object(map: &mut ShardMap, table_type: TableType, prepared: PreparedInsert) -> u64 {
+    let PreparedInsert { key, stored } = prepared;
+    let owned_key = OffHeapTerm::detach(&key);
+    match table_type {
+        TableType::Set => {
+            let existed = map.contains_key(&key);
+            map.insert(owned_key, vec![stored]);
+            u64::from(!existed)
+        }
+        TableType::Bag => {
+            let entry = map.entry(owned_key).or_default();
+            if entry.contains(&stored) {
+                0
+            } else {
+                entry.push(stored);
+                1
+            }
+        }
+        TableType::DuplicateBag => {
+            map.entry(owned_key).or_default().push(stored);
+            1
+        }
+        TableType::OrderedSet => unreachable!("BTreeMap backend"),
+    }
+}
+
+fn insert_btree_object(
+    map: &mut BTreeMap<OrderedKey, Vec<Stored>>,
+    prepared: PreparedInsert,
+) -> u64 {
+    let PreparedInsert { key, stored } = prepared;
+    let key = OrderedKey::detach(&key);
+    let existed = map.remove(&key).is_some();
+    map.insert(key, vec![stored]);
+    u64::from(!existed)
+}
+
+fn submitted_shards(indices: impl Iterator<Item = usize>, shard_count: usize) -> Vec<usize> {
+    let mut submitted = vec![false; shard_count];
+    for index in indices {
+        submitted[index] = true;
+    }
+    submitted
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, used)| used.then_some(index))
+        .collect()
+}
+
 /// A read-locked view of every `BTreeMap` in an ordered backend (one map for
 /// [`TableBackend::BTree`], every shard for [`TableBackend::ShardedBTree`]).
 /// Passed to the closure of [`TableBackend::with_all_btree_read`] so ordered
@@ -1356,6 +1410,19 @@ impl Table {
     // insert
     // -----------------------------------------------------------------------
 
+    fn prepare_insert(&self, object: Term) -> Result<PreparedInsert, EtsError> {
+        let stored = Stored::detach(&object);
+        let key = self.extract_key(stored.as_term())?.clone();
+        Ok(PreparedInsert { key, stored })
+    }
+
+    fn prepare_inserts(&self, objects: Vec<Term>) -> Result<Vec<PreparedInsert>, EtsError> {
+        objects
+            .into_iter()
+            .map(|object| self.prepare_insert(object))
+            .collect()
+    }
+
     /// Insert one object into the table.
     ///
     /// For `set`/`ordered_set`: replaces any existing entry with the same key.
@@ -1378,43 +1445,19 @@ impl Table {
         // (and asserts the invariant under the diagnostic). The `Stored` type is
         // the only thing the backend `Vec` accepts, so the off-heap detach cannot
         // be skipped.
-        let stored = Stored::detach(&obj);
-        let key = self.extract_key(stored.as_term())?.clone();
+        let prepared = self.prepare_insert(obj)?;
         let ttype = self.options.table_type;
         if self.storage.is_hash() {
             // Hash + ShardedHash share the per-HashMap mutation logic; the
             // backend helper routes to the single map or the key's shard and
-            // takes the matching WRITE lock. `key` is MOVED into the closure
-            // (map.insert/entry consume it), so the shard lookup borrows a clone
-            // (Term is Arc-backed, so this is a refcount bump).
-            let key_for_shard = key.clone();
-            let owned_key = OffHeapTerm::detach(&key);
-            let delta = self
-                .storage
-                .with_keyed_hash_write(&key_for_shard, |map| match ttype {
-                    TableType::Set => {
-                        let existed = map.contains_key(&key);
-                        map.insert(owned_key, vec![stored]);
-                        if existed { 0 } else { 1 }
-                    }
-                    TableType::Bag => {
-                        let entry = map.entry(owned_key).or_default();
-                        // Dedup: do not insert if identical object already present.
-                        if entry.contains(&stored) {
-                            0
-                        } else {
-                            entry.push(stored);
-                            1
-                        }
-                    }
-                    TableType::DuplicateBag => {
-                        map.entry(owned_key).or_default().push(stored);
-                        1
-                    }
-                    TableType::OrderedSet => unreachable!("BTreeMap backend"),
-                });
-            self.record_inserted(delta as u64);
-            Ok(delta)
+            // takes the matching write lock. The prepared object moves into the
+            // closure, so routing borrows a cheap clone of its Arc-backed key.
+            let key_for_shard = prepared.key.clone();
+            let delta = self.storage.with_keyed_hash_write(&key_for_shard, |map| {
+                insert_hash_object(map, ttype, prepared)
+            });
+            self.record_inserted(delta);
+            Ok(delta as i64)
         } else {
             // ordered_set semantics: unique key under ETS comparison.
             // `OrderedKey` collapses numerically equal keys (`1`/`1.0`).
@@ -1425,15 +1468,168 @@ impl Table {
             //
             // ShardedBTree routes by `route_hash(key)`; `route_key` is a cheap
             // Arc-bump clone used for routing while `key` moves into the closure.
-            let route_key = key.clone();
-            let delta = self.storage.with_keyed_btree_write(&route_key, |map| {
-                let okey = OrderedKey::detach(&key);
-                let existed = map.remove(&okey).is_some();
-                map.insert(okey, vec![stored]);
-                if existed { 0 } else { 1 }
-            });
-            self.record_inserted(delta as u64);
-            Ok(delta)
+            let route_key = prepared.key.clone();
+            let delta = self
+                .storage
+                .with_keyed_btree_write(&route_key, |map| insert_btree_object(map, prepared));
+            self.record_inserted(delta);
+            Ok(delta as i64)
+        }
+    }
+
+    /// Validate and insert a batch in one backend write transaction.
+    pub(crate) fn insert_batch(&self, mut objects: Vec<Term>) -> Result<(), EtsError> {
+        if objects.len() == 1 {
+            self.insert_one(objects.pop().unwrap())?;
+            return Ok(());
+        }
+        let prepared = self.prepare_inserts(objects)?;
+        self.commit_inserts(prepared, false);
+        Ok(())
+    }
+
+    /// Insert a batch only when every submitted key is absent at the start of
+    /// one backend write transaction.
+    ///
+    /// Keys repeated within `objects` are deliberately checked only against
+    /// the table's pre-transaction state. The subsequent writes use the table
+    /// type's normal collision rules.
+    pub(crate) fn insert_new(&self, mut objects: Vec<Term>) -> Result<bool, EtsError> {
+        if objects.len() == 1 {
+            return self.insert_new_one(objects.pop().unwrap());
+        }
+        let prepared = self.prepare_inserts(objects)?;
+        Ok(self.commit_inserts(prepared, true))
+    }
+
+    fn insert_new_one(&self, object: Term) -> Result<bool, EtsError> {
+        let prepared = self.prepare_insert(object)?;
+        let route_key = prepared.key.clone();
+        let table_type = self.options.table_type;
+        let inserted = if self.storage.is_hash() {
+            self.storage.with_keyed_hash_write(&route_key, |map| {
+                if map.contains_key(&prepared.key) {
+                    false
+                } else {
+                    let added = insert_hash_object(map, table_type, prepared);
+                    self.record_inserted(added);
+                    true
+                }
+            })
+        } else {
+            self.storage.with_keyed_btree_write(&route_key, |map| {
+                if map.contains_key(&OrderedKey::detach(&prepared.key)) {
+                    false
+                } else {
+                    let added = insert_btree_object(map, prepared);
+                    self.record_inserted(added);
+                    true
+                }
+            })
+        };
+        Ok(inserted)
+    }
+
+    /// Commit prepared objects while holding every backend lock the batch
+    /// touches. Sharded backends acquire those locks in index order, so two
+    /// overlapping batches cannot interleave or create a lock-order cycle.
+    ///
+    /// When `require_absent` is true, all keys are checked against the locked
+    /// pre-transaction state before any object is inserted. Duplicate keys in
+    /// the submitted batch therefore use normal table collision rules rather
+    /// than rejecting one another.
+    fn commit_inserts(&self, prepared: Vec<PreparedInsert>, require_absent: bool) -> bool {
+        if prepared.is_empty() {
+            return true;
+        }
+        let table_type = self.options.table_type;
+        match &self.storage {
+            TableBackend::Hash(lock) => {
+                let mut map = lock.write().unwrap();
+                if require_absent && prepared.iter().any(|object| map.contains_key(&object.key)) {
+                    false
+                } else {
+                    let added = prepared
+                        .into_iter()
+                        .map(|object| insert_hash_object(&mut map, table_type, object))
+                        .sum();
+                    self.record_inserted(added);
+                    true
+                }
+            }
+            TableBackend::ShardedHash(shards) => {
+                let shard_indices = submitted_shards(
+                    prepared.iter().map(|object| shards.idx(&object.key)),
+                    shards.shards.len(),
+                );
+                let mut maps: Vec<std::sync::RwLockWriteGuard<'_, ShardMap>> = shard_indices
+                    .iter()
+                    .map(|index| shards.shards[*index].write().unwrap())
+                    .collect();
+                if require_absent
+                    && prepared.iter().any(|object| {
+                        let shard = shards.idx(&object.key);
+                        let position = shard_indices.binary_search(&shard).unwrap();
+                        maps[position].contains_key(&object.key)
+                    })
+                {
+                    false
+                } else {
+                    let mut added = 0;
+                    for object in prepared {
+                        let shard = shards.idx(&object.key);
+                        let position = shard_indices.binary_search(&shard).unwrap();
+                        added += insert_hash_object(&mut maps[position], table_type, object);
+                    }
+                    self.record_inserted(added);
+                    true
+                }
+            }
+            TableBackend::BTree(lock) => {
+                let mut map = lock.write().unwrap();
+                if require_absent
+                    && prepared
+                        .iter()
+                        .any(|object| map.contains_key(&OrderedKey::detach(&object.key)))
+                {
+                    false
+                } else {
+                    let added = prepared
+                        .into_iter()
+                        .map(|object| insert_btree_object(&mut map, object))
+                        .sum();
+                    self.record_inserted(added);
+                    true
+                }
+            }
+            TableBackend::ShardedBTree(shards) => {
+                let shard_indices = submitted_shards(
+                    prepared.iter().map(|object| shards.idx(&object.key)),
+                    shards.shards.len(),
+                );
+                let mut maps: Vec<std::sync::RwLockWriteGuard<'_, BTreeShardMap>> = shard_indices
+                    .iter()
+                    .map(|index| shards.shards[*index].write().unwrap())
+                    .collect();
+                if require_absent
+                    && prepared.iter().any(|object| {
+                        let shard = shards.idx(&object.key);
+                        let position = shard_indices.binary_search(&shard).unwrap();
+                        maps[position].contains_key(&OrderedKey::detach(&object.key))
+                    })
+                {
+                    false
+                } else {
+                    let mut added = 0;
+                    for object in prepared {
+                        let shard = shards.idx(&object.key);
+                        let position = shard_indices.binary_search(&shard).unwrap();
+                        added += insert_btree_object(&mut maps[position], object);
+                    }
+                    self.record_inserted(added);
+                    true
+                }
+            }
         }
     }
 

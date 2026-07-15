@@ -93,6 +93,12 @@ from snapshots, and reported by `ets:info`, but they do not currently select a
 different storage or counter implementation. The durable backlog records the
 benchmark trigger for adding those implementations.
 
+Multi-key `insert` and `insert_new` operations hold one backend write
+transaction across the whole batch. `insert_new` performs its membership check
+under the same locks before writing. A sharded table acquires every shard
+touched by the batch in index order; ordinary keyed operations still touch
+only their routed shard.
+
 Selection continuations and higher-order folds operate over an up-front
 snapshot. This gives the Rust interpreter a resumable value without holding a
 table lock while BEAM code runs. OTP permits concurrent traversal to observe a

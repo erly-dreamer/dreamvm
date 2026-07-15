@@ -122,6 +122,35 @@ expected_value = "[{1,new}]"
 otp_expr = "(fun() -> T=ets:new(t,[set,public]), ets:insert(T,{1,old}), ets:insert(T,{1,'new'}), ets:lookup(T,1) end)()"
 
 [[entries]]
+name = "insert_new_duplicate_batch_uses_table_collision_rules"
+bif = "insert_new"
+description = "duplicate keys within a fresh batch succeed and use each table type's collision rules"
+otp_verification = """
+lists:map(
+  fun(Type) ->
+    T = ets:new(t, [Type]),
+    Result = ets:insert_new(T, [{k,1},{k,2},{k,2}]),
+    {Type, Result, ets:lookup(T, k)}
+  end,
+  [set, ordered_set, bag, duplicate_bag]
+).
+"""
+expected_value = "[{set,true,[{k,2}]},{ordered_set,true,[{k,2}]},{bag,true,[{k,1},{k,2}]},{duplicate_bag,true,[{k,1},{k,2},{k,2}]}]"
+otp_expr = "(fun() -> lists:map(fun(Type) -> T=ets:new(t,[Type]), R=ets:insert_new(T,[{k,1},{k,2},{k,2}]), {Type,R,ets:lookup(T,k)} end,[set,ordered_set,bag,duplicate_bag]) end)()"
+
+[[entries]]
+name = "insert_invalid_batch_inserts_nothing"
+bif = "insert"
+description = "a malformed object rejects the complete insert batch without storing earlier objects"
+otp_verification = """
+T = ets:new(t, [set]),
+badarg = try ets:insert(T, [{k,1}, not_a_tuple]) catch error:badarg -> badarg end,
+[] = ets:lookup(T, k).
+"""
+expected_value = "{badarg,[]}"
+otp_expr = "(fun() -> T=ets:new(t,[set]), R=try ets:insert(T,[{k,1},not_a_tuple]) catch error:badarg -> badarg end, {R,ets:lookup(T,k)} end)()"
+
+[[entries]]
 name = "lookup_missing_key_returns_empty_list"
 bif = "lookup_missing"
 description = "lookup of a non-existent key returns []"
