@@ -1,50 +1,53 @@
-//! Tokio-runtime bridge for `erly-supervisor-host-core`.
+//! Async drive loop for the substrate-generic supervisor host.
 //!
-//! `erly-supervisor-host-tokio` is a thin convenience layer that wires
-//! [`erly_supervisor_host_core::SupervisorHost`] onto `erly-node-tokio`'s
-//! [`Node`]. It re-exports the core types you need to
-//! operate the host and adds:
+//! Wires [`erly_supervisor_host_core::SupervisorHost`] onto
+//! [`erly_node_tokio::Node`] so a Rust-side BEAM node can run an OTP
+//! supervisor tree under tokio. The supervisor state machine, restart
+//! strategies, and child tracking live in the core crate; this bridge adds:
 //!
-//! - A user-facing [`ChildSpec`] that bundles the metadata-only core spec
-//!   with an async `start_fn` closure (`Arc<dyn Fn(&Node) -> BoxFuture<...>>`).
+//! - A user-facing [`ChildSpec`] that pairs the metadata-only core spec with
+//!   an async `start_fn` closure (`Arc<dyn Fn(&Node) -> BoxFuture<...>>`).
 //! - A [`SupervisorHost`] wrapper that stores the user closures alongside the
 //!   core state machine and drains the core's pending-start queue by awaiting
 //!   the right closure for each restart.
-//! - The concrete async drive helpers
-//!   ([`handle_mailbox_event`](SupervisorHost::handle_mailbox_event) /
-//!   [`terminate_child`](SupervisorHost::terminate_child) /
+//! - Async shutdown ergonomics
+//!   ([`handle_mailbox_event`](SupervisorHost::handle_mailbox_event),
+//!   [`terminate_child`](SupervisorHost::terminate_child),
 //!   [`drive_pending`](SupervisorHost::drive_pending)) that own the
-//!   `AsyncMailbox::recv` await + the shutdown deadline clock.
+//!   `AsyncMailbox::recv` await and the shutdown deadline clock.
 //!
-//! ## Killed-vs-Exit intercept (by-design.md)
+//! Bring-your-own-substrate consumers link
+//! [`erly_supervisor_host_core`] directly.
 //!
-//! [`handle_mailbox_event`](SupervisorHost::handle_mailbox_event) intercepts
-//! [`MailboxEvent::Killed`] **before** the `From<MailboxEvent>` conversion
-//! (which maps `Killed -> Exit` and would tell the supervisor "a linked
-//! process died" when in fact its own mailbox is gone). On `Killed` the
-//! supervisor surrenders and returns; the consumer tears down.
+//! ## Quick start
 //!
-//! ## Drive-loop sketch
+//! Construct the host over a tokio [`Node`], register children with
+//! [`SupervisorHost::start_child`], then drain mailbox and peer-lifecycle
+//! events from your async loop.
 //!
-//! Use `Node::pending_events_notified` (arm before drain) so `select!` wakes
-//! on either a mailbox event or a peer lifecycle `NodeEvent`. Feed peer
-//! connect/disconnect through [`handle_node_event`].
-//!
-//! ```ignore
-//! use erly_supervisor_host_tokio::{SupervisorHost, RestartStrategy, ChildSpec,
-//!     ChildType, Shutdown, RestartType, Modules, handle_node_event};
+//! ```no_run
 //! use std::sync::Arc;
+//! use erly_node_tokio::{MailboxOptions, MailboxOverflowPolicy, Node, NodeConfig};
+//! use erly_supervisor_host_tokio::{
+//!     handle_node_event, ChildSpec, ChildType, Modules, RestartStrategy,
+//!     RestartType, Shutdown, StartOutcome, SupervisorHost,
+//! };
+//! use erly_symbols::Atom;
 //!
-//! let node = Node::new(config)?;
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let node = Node::new(NodeConfig::default())?;
 //! let mut sup = SupervisorHost::with_node(
-//!     &node, RestartStrategy::OneForOne, 5, 5,
+//!     &node, RestartStrategy::OneForOne, 5, 60,
 //! ).await?;
 //!
 //! sup.start_child(&node, ChildSpec {
-//!     id: atom("worker"),
+//!     id: Atom::known("worker"),
 //!     start_fn: Arc::new(|node| Box::pin(async move {
-//!         let (pid, _mb) = node.spawn_local(opts).await;
-//!         Ok(pid)
+//!         let (pid, _mb) = node.spawn_local(MailboxOptions {
+//!             policy: MailboxOverflowPolicy::Unbounded,
+//!             trap_exit: false,
+//!         }).await;
+//!         Ok(StartOutcome::Started(pid))
 //!     })),
 //!     restart_type: RestartType::Permanent,
 //!     shutdown: Shutdown::Timeout(5_000),
@@ -54,32 +57,69 @@
 //! }).await?;
 //!
 //! loop {
-//!     // Arm BEFORE drain so a push between arm and drain wakes us next.
-//!     let notified = node.pending_events_notified();
-//!
-//!     // Drain peer lifecycle events.
+//!     // Drain peer connect/disconnect events first.
 //!     for ev in node.take_pending_events().await {
 //!         handle_node_event(&mut sup, &node, ev).await?;
 //!     }
-//!
-//!     // select! wakes on a mailbox event or a new NodeEvent.
-//!     tokio::select! {
-//!         result = sup.mailbox().recv() => match result {
-//!             Ok(ev) => sup.handle_mailbox_event(ev, &node).await?,
-//!             Err(_closed) => break,
-//!         },
-//!         _ = notified => {} // new NodeEvent ready; loop back to drain
+//!     // Await one mailbox event; break when the supervisor's mailbox is gone.
+//!     match sup.mailbox().recv().await {
+//!         Ok(ev) => sup.handle_mailbox_event(ev, &node).await?,
+//!         Err(_closed) => break,
 //!     }
-//!
 //!     if sup.has_pending_retries() {
 //!         sup.drive_retries(&node).await?;
 //!     }
 //! }
+//! # Ok(())
+//! # }
 //! ```
 //!
-//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Same-layer DAG
-//! (ADR 0009): depends on `erly-supervisor-host-core` (8) and
-//! `erly-node-tokio` (7).
+//! Arm [`Node::pending_events_notified`] in a `tokio::select!` alongside the
+//! mailbox `recv` if you want peer-lifecycle events to wake the loop without
+//! waiting for a mailbox event.
+//!
+//! ## Background
+//!
+//! An OTP supervisor is a process that starts, monitors, and restarts child
+//! processes according to a restart strategy; [`erly_supervisor_host_core`]
+//! implements that state machine and explains the concept. This bridge exists
+//! because the closure that starts each child has a runtime-shaped signature
+//! (asynchronous here, synchronous under the blocking sibling), so it cannot
+//! live in the runtime-neutral core. The bridge stores those closures, drains
+//! the core's pending-start queue by awaiting the right closure, and for the
+//! tokio `Node` pumps shutdown to completion so a caller does not have to.
+//!
+//! ## Main types
+//!
+//! - [`SupervisorHost`] - the host handle. Construct via
+//!   [`with_node`](SupervisorHost::with_node) for the named strategies, or
+//!   [`with_node_dynamic`](SupervisorHost::with_node_dynamic) for
+//!   `SimpleOneForOne`.
+//! - [`ChildSpec`] - child specification plus async start closure.
+//! - [`handle_node_event`] - feeds peer lifecycle from
+//!   [`Node::take_pending_events`] into the host.
+//! - [`SupervisorHost::terminate_child`],
+//!   [`SupervisorHost::handle_mailbox_event`], and
+//!   [`SupervisorHost::drive_pending`] run termination to completion
+//!   asynchronously.
+//!
+//! ## Related crates
+//!
+//! - `erly-supervisor-host-core` - the substrate-generic supervisor state
+//!   machine this bridge drives.
+//! - `erly-supervisor-host-blocking` - synchronous sibling over
+//!   `erly-node-blocking`.
+//! - `erly-supervisor` - client-side codec for querying a remote node's
+//!   supervisor.
+//! - `erly-node-tokio` - the concrete substrate used here.
+//!
+//! ## Runtime stance
+//!
+//! Tokio. Depends on `erly-node-tokio` for the concrete substrate and
+//! `erly-supervisor-host-core` for the state machine. The crate is
+//! `forbid(unsafe_code)`. The public async surface is cancellation-safe:
+//! dropping a future leaves the host state consistent. For a synchronous
+//! drive loop, use the `-blocking` sibling.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -214,14 +254,13 @@ impl SupervisorHost {
     /// with a trap-exit mailbox via [`Node::substrate`].
     ///
     /// Use this for `OneForOne` / `OneForAll` / `RestForOne` strategies. For
-    /// `SimpleOneForOne`, use [`Self::with_node_dynamic`] instead -- that
+    /// `SimpleOneForOne`, use [`Self::with_node_dynamic`] instead: that
     /// strategy needs a shared spec set at construction.
     ///
     /// Returns [`SupervisorHostError::SimpleOneForOneRequiresDynamic`] if
-    /// `strategy` is `SimpleOneForOne` (every dynamic child shares one
-    /// `#child{}` record per OTP `supervisor.erl:2249-2272`; storing per-call
-    /// specs would let dynamic child A's restart silently use child B's
-    /// closure).
+    /// `strategy` is `SimpleOneForOne`: every dynamic child shares one
+    /// child spec, so storing per-call specs would let one child's restart
+    /// silently use another's closure.
     pub async fn with_node(
         node: &Node,
         strategy: RestartStrategy,
@@ -248,10 +287,10 @@ impl SupervisorHost {
     /// Create a new `SimpleOneForOne` `SupervisorHost`, stashing the shared
     /// child spec used for every dynamic child.
     ///
-    /// OTP `simple_one_for_one` (`supervisor.erl:2249-2272`) keeps a single
-    /// shared `#child{}` record set at supervisor init; each dynamic child
-    /// instance is spawned from that one spec. On restart, OTP re-uses the
-    /// same spec for the failed child. This constructor mirrors that:
+    /// OTP `simple_one_for_one` keeps a single shared child spec set at
+    /// supervisor init; each dynamic child instance is spawned from that one
+    /// spec. On restart, OTP reuses the same spec for the failed child. This
+    /// constructor mirrors that:
     /// `shared_spec` is the one-and-only child template, and every
     /// [`Self::start_dynamic_child`] call spawns a new instance via the
     /// shared `start_fn`. For per-instance differentiation, encode it via
@@ -405,12 +444,12 @@ impl SupervisorHost {
     /// this supervisor was constructed via [`Self::with_node`] (not
     /// `with_node_dynamic`), because no shared spec is stored.
     ///
-    /// Returns `Ok(Some(pid))` on success, `Ok(None)` when the start function
-    /// returned [`StartOutcome::Ignored`] (OTP's dynamic `{ok, undefined}` --
-    /// in the `simple_one_for_one` case the child is NOT tracked;
-    /// `supervisor.erl:1079-1080` returns `{ok, undefined}` and discards the
-    /// entry). Returns an error if the start function failed or the supervisor
-    /// was constructed without a shared spec.
+    /// Returns `Ok(Some(pid))` on success, or `Ok(None)` when the start
+    /// function returned [`StartOutcome::Ignored`]: in the
+    /// `simple_one_for_one` case the child is not tracked (OTP replies
+    /// `{ok, undefined}` and discards the entry). Returns an error if the
+    /// start function failed or the supervisor was constructed without a
+    /// shared spec.
     pub async fn start_dynamic_child(
         &mut self,
         node: &Node,
@@ -476,16 +515,15 @@ impl SupervisorHost {
 
     /// Process a single concrete mailbox event.
     ///
-    /// **Killed intercept (by-design.md):** if the event is
-    /// [`MailboxEvent::Killed`], the supervisor's own mailbox is gone --
-    /// the supervisor cannot continue. The Killed event is **not** forwarded
-    /// to the core (which would map it to a substrate `Exit` and falsely
-    /// trigger restart logic on the now-dead supervisor). Instead we surface
-    /// [`SupervisorHostError::SupervisorTerminated`] so the consumer's `?`
-    /// propagates the death; first we drain any in-flight termination so the
+    /// If the event is [`MailboxEvent::Killed`], the supervisor's own mailbox
+    /// is gone and it cannot continue. The Killed event is not forwarded to
+    /// the core, which would map it to a substrate `Exit` and falsely trigger
+    /// restart logic on the now-dead supervisor. Instead this returns
+    /// [`SupervisorHostError::SupervisorTerminated`] so the caller's `?`
+    /// propagates the death; any in-flight termination is drained first so the
     /// state machine does not leak a dangling `PendingTermination`. The
-    /// surviving child pids stay in [`Self::which_children`] for the
-    /// consumer to terminate before dropping the host.
+    /// surviving child pids stay in [`Self::which_children`] for the caller to
+    /// terminate before dropping the host.
     pub async fn handle_mailbox_event(
         &mut self,
         event: MailboxEvent,
@@ -552,7 +590,7 @@ impl SupervisorHost {
     /// dead and its entry removed.
     ///
     /// This drains the supervisor's own mailbox internally until the
-    /// termination completes -- the user's outer loop must NOT race the
+    /// termination completes. The caller's outer loop must not race the
     /// mailbox concurrently with this call, or DOWNs may be eaten by the
     /// outer loop.
     pub async fn terminate_child(
@@ -660,7 +698,7 @@ impl SupervisorHost {
     /// Without this, the `starters` map grows monotonically with the
     /// lifetime count of removed `Temporary` children (each exit leaves a
     /// stale entry). The id is gone from core so the entry is never looked
-    /// up again -- not a correctness bug, but a real memory leak in
+    /// up again; it is not a correctness bug, but a real memory leak in
     /// long-running supervisors with many transient temps. Called after
     /// every `drain_pending_starts` (which itself runs at the end of every
     /// op that may have removed children). O(N) per call; N is the live
