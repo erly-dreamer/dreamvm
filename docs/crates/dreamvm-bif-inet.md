@@ -131,11 +131,6 @@ claims that the behavior is permanently out of scope.
   entry points are intercepted so ordinary `gen_tcp`, `gen_udp`, and `inet`
   use works, but user code that directly tests `is_port(Socket)` observes a
   different value.
-- Closed-handle classification currently uses the resource allocation's generic
-  closed bit. A foreign NIF resource whose implementation also closes that bit
-  can therefore be mistaken for a once-live inet socket by closed-handle query
-  paths such as `inet:monitor/1`; the marker needs an inet-specific provenance
-  check.
 - `prim_inet:open/3,4` returns `{error, eafnosupport}`. Standard OTP can create
   an inet driver socket through these functions. DREAM's native high-level
   socket operations bypass the stub, but direct and unshadowed lower-level use

@@ -186,12 +186,15 @@ fn current_or_standalone_tcp_registry() -> Arc<TcpRegistry> {
 // a socket", so the affected BIFs fell through to `badarg`. To distinguish "was
 // a socket, now closed" from "never a socket", the close paths flip the resource
 // allocation's own closed flag via [`mark_closed`] (`ResourceRef::close`), and
-// the query BIFs consult [`is_closed_handle`] (`ResourceRef::is_closed`).
+// the query BIFs consult [`is_closed_handle`]. That check requires both the
+// closed bit and a successful typed downcast to one of this crate's classic
+// socket states; a closed foreign NIF resource is not an inet handle.
 //
-// This rides on the resource framework's per-allocation closed bit rather than a
-// global key set: there is no pointer-reuse hazard (the bit lives in the term's
-// own `Arc`, kept alive while the term is reachable) and no unbounded growth /
-// leak (the allocation frees when the GC collects the last term reference).
+// This rides on the resource framework's per-allocation closed bit and erased
+// allocation type rather than a global key set: there is no pointer-reuse
+// hazard (both facts live in the term's own `Arc`, kept alive while the term is
+// reachable) and no unbounded history (the allocation frees when the GC
+// collects the last term reference).
 //
 // OTP source: `erts/preloaded/src/prim_inet.erl` `ctl_cmd/3`
 // (`catch error:_ -> {error,einval}`); `lib/kernel/src/gen_tcp.erl` `send/2`,
@@ -207,14 +210,19 @@ pub(crate) fn mark_closed(rref: &dreamvm_term::ResourceRef) {
     rref.close();
 }
 
-/// Whether a resource ref refers to a socket / listener that DREAM created and
-/// has since closed (a stale-but-once-valid handle).
+/// Whether a resource ref is a classic inet socket allocation that has closed.
+///
+/// The generic resource closed bit is necessary but not sufficient: every NIF
+/// resource uses it. Recovering one of the three concrete classic-socket
+/// wrappers proves inet provenance without retaining a separate tombstone map.
 fn is_closed_handle(rref: &dreamvm_term::ResourceRef) -> bool {
     rref.is_closed()
+        && (Resource::<SocketState>::from_resource_ref(rref).is_ok()
+            || Resource::<ListenerState>::from_resource_ref(rref).is_ok()
+            || Resource::<crate::udp::UdpSocketState>::from_resource_ref(rref).is_ok())
 }
 
-/// `pub(crate)` view of [`is_closed_handle`] for `udp.rs` (the closed-flag check
-/// is shared across the TCP and UDP data paths).
+/// `pub(crate)` view of [`is_closed_handle`] for `udp.rs`.
 pub(crate) fn is_closed_handle_pub(rref: &dreamvm_term::ResourceRef) -> bool {
     is_closed_handle(rref)
 }
@@ -10163,6 +10171,34 @@ mod tests {
         Term::resource(state.as_resource_ref())
     }
 
+    /// A closed resource allocation whose concrete type has no relationship to
+    /// inet. This exercises provenance independently of the generic closed bit.
+    fn make_closed_foreign_resource_term() -> Term {
+        let resource = Resource::new(());
+        let rref = resource.as_resource_ref();
+        rref.close();
+        Term::resource(rref)
+    }
+
+    fn assert_inet_info_state(socket: Term, expected: &str) {
+        let info = bif_inet_info_1_inner(socket).expect("known inet handle must return info");
+        let ReprView::Map(entries) = info.view() else {
+            panic!("inet:info/1 must return a map, got {info:?}");
+        };
+        let states_key = atom_term("states");
+        let states = entries
+            .iter()
+            .find(|(key, _)| key == &states_key)
+            .map(|(_, value)| value)
+            .expect("inet info map has states");
+        assert!(
+            matches!(states.view(), ReprView::Cons(head, tail)
+                if matches!(head.view(), ReprView::Atom(a) if a.atom().as_str() == expected)
+                    && matches!(tail.view(), ReprView::Nil)),
+            "expected states => [{expected}], got {states:?}"
+        );
+    }
+
     /// Assert `t` is the 2-tuple `{error, Reason}` and return the reason atom.
     fn error_reason_atom(t: &Term) -> String {
         match t.view() {
@@ -10300,6 +10336,41 @@ mod tests {
             bif_sockname_1_inner(foreign).is_err(),
             "sockname on a foreign resource must raise"
         );
+    }
+
+    /// A foreign NIF resource remains foreign after it closes. The generic
+    /// resource tombstone must not turn it into a stale inet socket.
+    #[test]
+    fn closed_foreign_resource_is_not_classified_as_inet() {
+        let foreign = make_closed_foreign_resource_term();
+        assert!(bif_inet_monitor_1_inner(foreign.clone()).is_err());
+        assert!(bif_inet_info_1_inner(foreign.clone()).is_err());
+        assert!(bif_send_2_inner(foreign.clone(), binary(b"x")).is_err());
+        assert!(bif_sockname_1_inner(foreign).is_err());
+    }
+
+    /// Closed TCP connections, listeners, and UDP sockets retain their inet
+    /// provenance after their live registry entries are removed.
+    #[test]
+    fn genuine_closed_classic_handles_retain_inet_provenance() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (server, client, listener) = connected_pair();
+        let udp = rref_term(
+            &crate::udp::bif_udp_open_1_inner(int(0)).expect("gen_udp:open/1 must succeed"),
+        );
+
+        for socket in [&client, &listener, &udp] {
+            bif_inet_close_1_inner(socket.clone()).expect("inet:close/1 must succeed");
+            assert!(
+                matches!(bif_inet_monitor_1_inner(socket.clone()), Ok(term)
+                    if matches!(term.view(), ReprView::Ref(_))),
+                "closed genuine inet handle must remain monitorable: {socket:?}"
+            );
+            assert_inet_info_state(socket.clone(), "closed");
+        }
+
+        let _ = bif_close_1_inner(server);
     }
 
     // -----------------------------------------------------------------------
