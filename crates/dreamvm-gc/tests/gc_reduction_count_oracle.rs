@@ -45,6 +45,8 @@
 //! reds)` after `garbage_collect`). These tests verify the cost formula is
 //! applied correctly.
 
+#![cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
+
 use dreamvm_gc::{GcStats, ProcessHeap};
 use dreamvm_term::Term;
 
@@ -57,10 +59,10 @@ fn two_word_terms(words: usize) -> Vec<Term> {
 
 fn minor_stats(live_words: usize) -> GcStats {
     let mut heap = ProcessHeap::new();
-    let roots = two_word_terms(live_words);
 
     #[cfg(not(feature = "unsafe-arena"))]
     {
+        let roots = two_word_terms(live_words);
         for term in &roots {
             heap.alloc(term.clone());
         }
@@ -69,19 +71,25 @@ fn minor_stats(live_words: usize) -> GcStats {
 
     #[cfg(feature = "unsafe-arena")]
     {
-        let mut roots = roots;
+        // Construct after context-in: these are process-heap boxes. A value
+        // built before the arena is installed is a literal/off-heap allocation
+        // and correctly does not consume this process's generation budget.
+        let arena = unsafe { heap.install_arena() };
+        let mut roots = two_word_terms(live_words);
         let mut rootset = dreamvm_gc::Rootset::with_capacity(roots.len());
         rootset.extend(roots.iter_mut());
-        heap.gc_minor_roots(&mut rootset, None)
+        let stats = heap.gc_minor_roots(&mut rootset, None);
+        drop(arena);
+        stats
     }
 }
 
 fn major_stats(live_words: usize) -> GcStats {
     let mut heap = ProcessHeap::new();
-    let roots = two_word_terms(live_words);
 
     #[cfg(not(feature = "unsafe-arena"))]
     {
+        let roots = two_word_terms(live_words);
         for term in &roots {
             heap.alloc(term.clone());
         }
@@ -90,10 +98,13 @@ fn major_stats(live_words: usize) -> GcStats {
 
     #[cfg(feature = "unsafe-arena")]
     {
-        let mut roots = roots;
+        let arena = unsafe { heap.install_arena() };
+        let mut roots = two_word_terms(live_words);
         let mut rootset = dreamvm_gc::Rootset::with_capacity(roots.len());
         rootset.extend(roots.iter_mut());
-        heap.gc_major_roots(&mut rootset, None)
+        let stats = heap.gc_major_roots(&mut rootset, None);
+        drop(arena);
+        stats
     }
 }
 

@@ -49,6 +49,21 @@ and pre-evaluating them must not change error precedence, segment evaluation
 order, or `system_limit` behavior. This is not a mechanical `with_capacity`
 change.
 
+## Box allocation accounting in arena GC
+
+Physical-word heap accounting keeps a two-`usize` generation record for every
+process-local boxed allocation: 16 bytes per record on the supported 64-bit
+targets, before spare `Vec` capacity. Box-bearing collections also retain a
+temporary address vector and build a hash set while reconciling live boxes with
+their allocation generations. The pure-cons allocation path does neither.
+
+Measure this bookkeeping on a maintained box-heavy workload before changing
+the ownership design. Record allocation counts, peak memory, and collection
+instructions separately; the existing correctness and full-gate coverage does
+not establish that the overhead is immaterial. A useful experiment should
+compare current generation-accurate accounting with an instrumented baseline,
+not remove provenance or recursively guess reachable sizes.
+
 ## Closure sharing across repeated sends
 
 `FunClosure` is immutable, but its environment contains owned terms that take

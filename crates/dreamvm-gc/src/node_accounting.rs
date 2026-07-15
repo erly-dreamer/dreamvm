@@ -64,8 +64,6 @@ mod tests {
             young_dropped: young,
             old_kept: 0,
             old_dropped: old,
-            unattributed_kept: 0,
-            unattributed_dropped: 0,
             elapsed: Duration::ZERO,
         }
     }

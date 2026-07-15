@@ -4152,7 +4152,14 @@ mod tests {
                 function: loop_fn,
                 args: vec![],
             },
-            SpawnOpts::default(),
+            // Keep this reduction-boundary test independent of the allocation-
+            // pressure boundary. `os:timestamp/0` allocates a tuple each
+            // iteration; the normal 233-word heap now (correctly) yields for GC
+            // before consuming a 4000-reduction slot.
+            SpawnOpts {
+                min_heap_size: Some(100_000),
+                ..SpawnOpts::default()
+            },
         );
 
         // One slot: the loop burns the budget and yields at the reduction

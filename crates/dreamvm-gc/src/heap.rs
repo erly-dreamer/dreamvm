@@ -18,6 +18,8 @@
 //! OTP sources: `erts/emulator/beam/erl_gc.c`, `erl_vm.h`, and `erl_init.c`.
 
 use std::collections::HashMap;
+#[cfg(feature = "unsafe-arena")]
+use std::collections::HashSet;
 use std::time::Instant;
 
 use dreamvm_term::Term;
@@ -35,8 +37,7 @@ use dreamvm_term::arena_kernel::Region;
 /// Initial young-generation collection threshold.
 ///
 /// Matches BEAM's `H_DEFAULT_SIZE = 233` from `erl_vm.h`. The value is in BEAM
-/// words. The arena collector currently compares it with cons-cell occupancy,
-/// which is tracked as a known accounting gap in the project backlog.
+/// words. Both collectors compare it with physical BEAM-word occupancy.
 pub const INITIAL_HEAP_SIZE: usize = 233;
 
 /// Minimum binary virtual heap size for a fresh process.
@@ -464,11 +465,12 @@ impl ProcessHeap {
     ///
     /// The scheduler consults this to decide when to trigger a minor GC.
     pub fn young_full(&self) -> bool {
-        // The arena collector counts cells in its young region. The snapshot
-        // collector counts values in its young vector.
+        // The arena collector counts physical BEAM words in its young region.
+        // The snapshot collector counts stored values for its compatibility
+        // model; collection statistics still report those values' word sizes.
         #[cfg(feature = "unsafe-arena")]
         {
-            self.regions.young.len() >= self.young_limit
+            self.regions.young.word_len() >= self.young_limit
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
@@ -492,7 +494,7 @@ impl ProcessHeap {
         }
         #[cfg(feature = "unsafe-arena")]
         {
-            self.regions.old.len() >= self.old_limit
+            self.regions.old.word_len() >= self.old_limit
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
@@ -500,13 +502,14 @@ impl ProcessHeap {
         }
     }
 
-    /// Current number of live terms in the young generation.
+    /// Current young-generation occupancy.
+    ///
+    /// The arena collector returns physical BEAM heap words. The safe snapshot
+    /// model returns stored top-level values because it has no physical region.
     pub fn young_len(&self) -> usize {
-        // Arena occupancy is the live cons-cell count; snapshot occupancy is the
-        // number of stored values.
         #[cfg(feature = "unsafe-arena")]
         {
-            self.regions.young.len()
+            self.regions.young.word_len()
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
@@ -514,11 +517,11 @@ impl ProcessHeap {
         }
     }
 
-    /// Current number of live terms in the old generation.
+    /// Current old-generation occupancy; see [`young_len`](Self::young_len).
     pub fn old_len(&self) -> usize {
         #[cfg(feature = "unsafe-arena")]
         {
-            self.regions.old.len()
+            self.regions.old.word_len()
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
@@ -544,7 +547,7 @@ impl ProcessHeap {
         self.max_minor_gcs
     }
 
-    /// The current young-generation capacity limit in term slots.
+    /// The current young-generation capacity limit in BEAM heap words.
     ///
     /// Closest analogue to OTP's `HEAP_SIZE(rp)` = `rp->hend - rp->heap`:
     /// the allocated capacity of the young heap. Exposed for
@@ -553,7 +556,7 @@ impl ProcessHeap {
         self.young_limit
     }
 
-    /// The current old-generation capacity limit in term slots.
+    /// The current old-generation capacity limit in BEAM heap words.
     ///
     /// Together with `young_limit`, gives `total_heap_size` for
     /// `process_info(Pid, total_heap_size)`.
@@ -627,8 +630,8 @@ impl ProcessHeap {
         }
 
         let regions = self.regions.as_mut();
-        let young_before = regions.young.len();
-        let old_before = regions.old.len();
+        let young_before = regions.young.word_len();
+        let old_before = regions.old.word_len();
 
         // Young from-space -> old to-space. Only the young region's cells are
         // from-space; cells already in old stay put (scanned in place for
@@ -654,13 +657,27 @@ impl ProcessHeap {
 
         // Dead young cells' boxed heads reach the drop hook strictly after
         // the scan). Then discard from-space wholesale.
-        let boxed_dropped = crate::collector::reclaim_dead(&regions.young, hook);
-        let old_after = regions.old.len();
+        crate::collector::reclaim_dead(&regions.young, hook);
+        let mut live_boxes: HashSet<usize> = scan_words.live_box_addrs.into_iter().collect();
+        let boxed = regions
+            .young
+            .relocate_live_boxes_to(&mut live_boxes, &mut regions.old);
+        let old_after = regions.old.word_len();
         let survivors = old_after.saturating_sub(old_before);
-        let young_kept = scan_words.forwarded_words[0];
-        let young_dropped = young_before.saturating_mul(2).saturating_sub(young_kept);
-        debug_assert_eq!(young_kept, survivors.saturating_mul(2));
+        let young_kept = scan_words.forwarded_words[0].saturating_add(boxed.kept);
+        let young_dropped = young_before.saturating_sub(young_kept);
+        debug_assert_eq!(young_kept, survivors);
         debug_assert_eq!(scan_words.forwarded_words[1], 0);
+        debug_assert_eq!(
+            young_dropped,
+            boxed.dropped.saturating_add(
+                regions
+                    .young
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_sub(scan_words.forwarded_words[0])
+            )
+        );
 
         // Reset the young region to a fresh, empty value (bulk-discard
         // from-space). The installed arena points at the move-stable field in
@@ -688,8 +705,6 @@ impl ProcessHeap {
             young_dropped,
             old_kept: 0,
             old_dropped: 0,
-            unattributed_kept: scan_words.boxed_words,
-            unattributed_dropped: boxed_dropped,
             elapsed: start.elapsed(),
         }
     }
@@ -754,8 +769,6 @@ impl ProcessHeap {
             young_dropped: dropped_words,
             old_kept: 0,
             old_dropped: 0,
-            unattributed_kept: 0,
-            unattributed_dropped: 0,
             elapsed: start.elapsed(),
         }
     }
@@ -810,8 +823,8 @@ impl ProcessHeap {
         use dreamvm_term::arena_kernel::Region;
 
         let regions = self.regions.as_mut();
-        let young_before = regions.young.len();
-        let old_before = regions.old.len();
+        let young_before = regions.young.word_len();
+        let old_before = regions.old.word_len();
 
         // Everything reachable moves into a fresh old region; BOTH young and old
         // are from-space, so all live cons are relocated (off-heap `Box`-RAII
@@ -828,7 +841,7 @@ impl ProcessHeap {
         // Forwarding marks remain in each source region until reclamation, so
         // they retain exact source-generation provenance even though all
         // survivors now share one to-space region.
-        let [young_kept, old_kept] = scan_words.forwarded_words;
+        let [young_cons_kept, old_cons_kept] = scan_words.forwarded_words;
 
         // Optionally assert no root closure points into either freed
         // from-space (young or the pre-swap old) after the major scan.
@@ -836,10 +849,22 @@ impl ProcessHeap {
         crate::collector::verify_no_dangling_young(roots.iter(), &regions.old);
 
         // Dead cells in both from-spaces fire the drop hook after the scan.
-        let boxed_dropped = crate::collector::reclaim_dead(&regions.young, hook)
-            .saturating_add(crate::collector::reclaim_dead(&regions.old, hook));
-        let young_dropped = young_before.saturating_mul(2).saturating_sub(young_kept);
-        let old_dropped = old_before.saturating_mul(2).saturating_sub(old_kept);
+        crate::collector::reclaim_dead(&regions.young, hook);
+        crate::collector::reclaim_dead(&regions.old, hook);
+        let mut live_boxes: HashSet<usize> = scan_words.live_box_addrs.into_iter().collect();
+        // Young is the newer allocation generation. Claim its records first so
+        // an allocator-reused address cannot resurrect an older dead record in
+        // old space.
+        let young_boxes = regions
+            .young
+            .relocate_live_boxes_to(&mut live_boxes, &mut to_space);
+        let old_boxes = regions
+            .old
+            .relocate_live_boxes_to(&mut live_boxes, &mut to_space);
+        let young_kept = young_cons_kept.saturating_add(young_boxes.kept);
+        let old_kept = old_cons_kept.saturating_add(old_boxes.kept);
+        let young_dropped = young_before.saturating_sub(young_kept);
+        let old_dropped = old_before.saturating_sub(old_kept);
 
         // DISCARD the old heap, OTP `major_collection` (erl_gc.c:1819): the
         // compacted survivors become the new YOUNG region and the old region is
@@ -855,7 +880,7 @@ impl ProcessHeap {
         // Old heap freed (`OLD_HEAP == NULL`): `old_heap_block_size == 0`. Size the
         // young (new) heap to the survivors -- shared with the snapshot major path.
         self.old_limit = 0;
-        self.young_limit = adjust_after_fullsweep(self.young_limit, self.regions.young.len());
+        self.young_limit = adjust_after_fullsweep(self.young_limit, self.regions.young.word_len());
         self.minor_gc_count = 0;
 
         GcStats {
@@ -863,8 +888,6 @@ impl ProcessHeap {
             young_dropped,
             old_kept,
             old_dropped,
-            unattributed_kept: scan_words.boxed_words,
-            unattributed_dropped: boxed_dropped,
             elapsed: std::time::Duration::ZERO,
         }
     }
@@ -937,8 +960,6 @@ impl ProcessHeap {
             young_dropped,
             old_kept,
             old_dropped,
-            unattributed_kept: 0,
-            unattributed_dropped: 0,
             elapsed: std::time::Duration::ZERO,
         }
     }
@@ -1592,7 +1613,7 @@ mod tests {
         heap.alloc(int(1));
         heap.alloc(int(2));
         heap.gc_minor(&[int(1), int(2)], None);
-        assert_eq!(heap.old_len(), 2, "precondition: survivors tenured to old");
+        assert_eq!(heap.old_len(), 2, "two snapshot values tenured to old");
 
         // Add young garbage, then a major keeping only term 1.
         heap.alloc(int(3));
@@ -1637,7 +1658,7 @@ mod tests {
             roots.push(&mut b);
             heap.gc_minor_roots(&mut roots, None);
         }
-        assert_eq!(heap.old_len(), 2, "precondition: survivors tenured to old");
+        assert_eq!(heap.old_len(), 4, "two two-word cons cells tenured to old");
 
         // Young garbage, then a major keeping only `a`.
         let _garbage = Term::cons(int(3), Term::nil());
@@ -1659,7 +1680,7 @@ mod tests {
         );
         assert_eq!(
             heap.young_len(),
-            1,
+            2,
             "the survivor becomes the young region, OTP's single post-sweep heap"
         );
 
@@ -1712,18 +1733,26 @@ mod tests {
 
     #[test]
     #[cfg(feature = "unsafe-arena")]
-    fn arena_stats_count_cons_and_representable_boxed_words() {
+    fn arena_stats_match_otp_for_mixed_cons_and_boxed_words() {
         let mut heap = ProcessHeap::new();
         let arena = install_for_test(&mut heap);
 
-        let mut live = Term::cons(
-            Term::tuple(vec![int(1), int(2)]),
-            Term::cons(Term::binary(vec![1, 2, 3]), Term::nil()),
-        );
-        let dead = Term::cons(
-            Term::tuple(vec![int(3), int(4)]),
-            Term::cons(Term::binary(vec![4, 5, 6]), Term::nil()),
-        );
+        let graph = |bytes| {
+            Term::cons(
+                Term::tuple(vec![int(1), Term::tuple(vec![int(1), int(2)])]),
+                Term::cons(Term::tuple(vec![int(2), Term::binary(bytes)]), Term::nil()),
+            )
+        };
+        let mut live = graph(vec![1, 2, 3]);
+        let dead = graph(vec![4, 5, 6]);
+
+        // Pinned OTP 29 oracle (runtime-built binary, not a module literal):
+        // `B=list_to_binary([1,2,3]),
+        //  erts_debug:flat_size([{1,{1,2}},{2,B}]).` -> 16.
+        // Each DREAM graph has the same shape: two cons cells (4 words), three
+        // two-element tuples (9), and one small heap binary (3). Both graphs are
+        // still young at this point.
+        assert_eq!(heap.young_len(), 32);
 
         let stats = {
             let mut roots = Rootset::with_capacity(1);
@@ -1731,18 +1760,52 @@ mod tests {
             heap.gc_major_roots(&mut roots, None)
         };
 
-        // Two cons cells (4 words), a two-element tuple (3), and a
-        // three-byte heap binary (3).
-        assert_eq!(stats.young_kept, 4);
-        assert_eq!(stats.young_dropped, 4);
-        assert_eq!(stats.unattributed_kept, 6);
-        assert_eq!(stats.unattributed_dropped, 6);
-        assert_eq!(stats.total_kept(), 10);
-        assert_eq!(stats.total_dropped(), 10);
+        assert_eq!(stats.young_kept, 16);
+        assert_eq!(stats.young_dropped, 16);
+        assert_eq!(stats.total_kept(), 16);
+        assert_eq!(stats.total_dropped(), 16);
 
         drop(arena);
         std::mem::forget(live);
         std::mem::forget(dead);
+    }
+
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn arena_major_stats_preserve_box_allocation_generation() {
+        let mut heap = ProcessHeap::new();
+        let arena = install_for_test(&mut heap);
+
+        let mut old_live = Term::tuple(vec![int(1), int(2)]);
+        let old_dead = Term::binary(vec![1, 2, 3]);
+        {
+            let mut old_dead_root = old_dead.clone();
+            let mut roots = Rootset::with_capacity(2);
+            roots.push(&mut old_live);
+            roots.push(&mut old_dead_root);
+            let stats = heap.gc_minor_roots(&mut roots, None);
+            assert_eq!(stats.young_kept, 6);
+        }
+
+        let mut young_live = Term::tuple(vec![int(3), int(4)]);
+        let young_dead = Term::binary(vec![4, 5, 6]);
+        let stats = {
+            let mut roots = Rootset::with_capacity(2);
+            roots.push(&mut old_live);
+            roots.push(&mut young_live);
+            heap.gc_major_roots(&mut roots, None)
+        };
+
+        assert_eq!(stats.old_kept, 3, "the old tuple survived");
+        assert_eq!(stats.old_dropped, 3, "the old heap binary died");
+        assert_eq!(stats.young_kept, 3, "the young tuple survived");
+        assert_eq!(stats.young_dropped, 3, "the young heap binary died");
+
+        drop(arena);
+        std::mem::forget(old_live);
+        std::mem::forget(old_dead);
+        std::mem::forget(young_live);
+        std::mem::forget(young_dead);
     }
 
     #[test]
@@ -2667,15 +2730,16 @@ mod tests {
 
         // The survivors landed in old; both limits snapped to fit the need in
         // one shot, not a single 233 -> 376 step.
-        assert_eq!(heap.old_len(), LIVE as usize, "whole spine promoted to old");
+        let live_words = LIVE as usize * 2;
+        assert_eq!(heap.old_len(), live_words, "whole spine promoted to old");
         assert!(
-            heap.old_limit() > LIVE as usize,
-            "old_limit ({}) must fit the {LIVE}-cell live set",
+            heap.old_limit() > live_words,
+            "old_limit ({}) must fit the {live_words}-word live set",
             heap.old_limit()
         );
         assert!(
-            heap.young_limit() > LIVE as usize,
-            "young_limit ({}) must snap to the {LIVE}-cell need, not step once",
+            heap.young_limit() > live_words,
+            "young_limit ({}) must snap to the {live_words}-word need, not step once",
             heap.young_limit()
         );
 
@@ -2690,12 +2754,10 @@ mod tests {
             young_dropped: 1,
             old_kept: 2,
             old_dropped: 4,
-            unattributed_kept: 5,
-            unattributed_dropped: 6,
             elapsed: std::time::Duration::ZERO,
         };
-        assert_eq!(stats.total_kept(), 10);
-        assert_eq!(stats.total_dropped(), 11);
+        assert_eq!(stats.total_kept(), 5);
+        assert_eq!(stats.total_dropped(), 5);
     }
 
     // ------------------------------------------------------------------

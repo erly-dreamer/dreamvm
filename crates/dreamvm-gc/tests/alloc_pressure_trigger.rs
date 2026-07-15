@@ -11,7 +11,7 @@
 //! thousands of cons cells, ~17x the 233-word young default).
 //!
 //! The K3 trigger arms a per-slot soft cap at `young_limit` and trips a
-//! thread-local pressure flag once in-slot cons allocation reaches it; the
+//! thread-local pressure flag once in-slot physical-word allocation reaches it; the
 //! interpreter's reduction-boundary check polls the flag and forces an early
 //! yield, so the scheduler's slot-boundary GC fires immediately and bounds the
 //! young gen mid-slot.
@@ -82,14 +82,16 @@ fn alloc_past_the_cap_trips_pressure_then_gc_bounds_it() {
     }
 
     let tripped_at = tripped_at.expect("pressure must trip once in-slot cons reaches the cap");
+    let expected_cells = CAP.div_ceil(2);
     assert!(
-        tripped_at >= CAP,
-        "pressure must not trip BEFORE the cap (tripped at {tripped_at} cells, cap {CAP})"
+        tripped_at >= expected_cells,
+        "pressure must not trip before {CAP} words ({expected_cells} cons cells); \
+         tripped at {tripped_at} cells"
     );
     assert!(
-        tripped_at <= CAP + 2,
-        "pressure must trip at-or-just-past the cap, not far beyond \
-         (tripped at {tripped_at} cells, cap {CAP})"
+        tripped_at <= expected_cells + 1,
+        "pressure must trip at-or-just-past the {CAP}-word cap, not far beyond \
+         (tripped at {tripped_at} cells)"
     );
 
     // The young region grew past the cap mid-slot (this is the unbounded growth
@@ -132,6 +134,28 @@ fn alloc_past_the_cap_trips_pressure_then_gc_bounds_it() {
         CAP * 2,
         "every consed element must survive the bounding collection"
     );
+    drop(arena);
+    clear_alloc_pressure_cap();
+}
+
+/// Box allocations consume the same BEAM-word budget as cons cells. A pair of
+/// two-element tuples is six physical words and must trip a six-word cap even
+/// though no cons cell was allocated.
+#[cfg(feature = "unsafe-arena")]
+#[test]
+#[allow(unsafe_code)]
+fn boxed_words_participate_in_allocation_pressure() {
+    use dreamvm_gc::ProcessHeap;
+    use dreamvm_term::Term;
+
+    let mut heap = ProcessHeap::with_capacity(6);
+    let arena = unsafe { heap.install_arena() };
+    let _first = Term::tuple(vec![Term::from(1), Term::from(2)]);
+    assert!(!young_alloc_pressure());
+    let _second = Term::tuple(vec![Term::from(3), Term::from(4)]);
+    assert!(young_alloc_pressure());
+    assert_eq!(heap.young_len(), 6);
+
     drop(arena);
     clear_alloc_pressure_cap();
 }

@@ -152,24 +152,23 @@ thread_local! {
     #[cfg(feature = "unsafe-arena")]
     static CURRENT_ARENA_OWNER: RefCell<Option<Weak<()>>> = const { RefCell::new(None) };
 
-    /// Allocation-pressure soft cap on the running process's young cons
-    /// `Region`, in cells (K3 alloc-pressure trigger). The scheduler publishes
+    /// Allocation-pressure soft cap on the running process's young
+    /// `Region`, in BEAM heap words (K3 alloc-pressure trigger). The scheduler publishes
     /// the running process's `young_limit` here at context-IN
-    /// (`set_young_alloc_cap`); the arena `cons_alloc` path bumps
-    /// [`YOUNG_ALLOC_COUNT`] on every in-slot cons and trips [`ALLOC_PRESSURE`]
+    /// (`set_young_alloc_cap`); process-local cons and box allocation bump
+    /// [`YOUNG_ALLOC_COUNT`] by their physical word sizes and trip [`ALLOC_PRESSURE`]
     /// when the count reaches this cap. `0` means "no cap installed" (outside a
     /// process slot, or the snapshot collector where cons does not bump the
     /// arena) and disables the trip entirely.
     static YOUNG_ALLOC_CAP: Cell<usize> = const { Cell::new(0) };
 
-    /// Cons cells bumped into the current process's young `Region` since the
-    /// cap was last (re)installed. An O(1) running counter so the per-cons
-    /// pressure test never re-walks the region's slabs. Reset to zero on
-    /// context-IN and after every collection (`set_young_alloc_cap`), so it
-    /// tracks the CURRENT young region's occupancy, not a lifetime total.
+    /// BEAM heap words allocated in the current process's young `Region`. An
+    /// O(1) running counter so the allocation-pressure test never re-walks the
+    /// region's slabs. Context-in and post-GC rearming seed it from the current
+    /// region occupancy, so full-sweep survivors remain part of the budget.
     static YOUNG_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
 
-    /// Set once the young region's cell count reaches [`YOUNG_ALLOC_CAP`]
+    /// Set once the young region's word count reaches [`YOUNG_ALLOC_CAP`]
     /// mid-slot (K3 alloc-pressure). The interpreter's dispatch loop polls
     /// [`young_alloc_pressure`] at its reduction-boundary check and forces an
     /// early yield when it is set, so the scheduler's slot-boundary GC fires
@@ -204,21 +203,34 @@ impl Default for ArenaOwner {
     }
 }
 
-/// Publish the running process's young-generation soft cap (in cons cells) for
-/// the mid-slot allocation-pressure trigger, resetting the per-slot bump count
-/// and clearing any stale pressure flag (K3 alloc-pressure).
+/// Publish the running process's young-generation soft cap in BEAM words for
+/// the mid-slot allocation-pressure trigger. The counter is seeded from the
+/// installed region's current occupancy and stale pressure is cleared unless
+/// that occupancy already reaches the cap.
 ///
 /// Arena context-in installs this from `ProcessHeap::young_limit()`, and the
-/// scheduler re-arms it after a collection. With the cap installed, the arena
-/// `cons_alloc` path counts in-slot cons allocations and trips
+/// scheduler re-arms it after a collection. With the cap installed, process
+/// cons and box allocation count physical words and trip
 /// [`young_alloc_pressure`] once the count reaches the cap. Passing `0`
 /// disables the trip (no process slot, or the snapshot collector where cons
 /// does not bump the arena).
 #[inline]
 pub fn set_young_alloc_cap(cap: usize) {
+    #[cfg(feature = "unsafe-arena")]
+    let arena = current_arena_ptr();
+    #[cfg(feature = "unsafe-arena")]
+    let occupied = if cap == 0 || arena.is_null() || arena == copy_into_sentinel() {
+        0
+    } else {
+        // SAFETY: a real CURRENT_ARENA pointer is the live Region installed by
+        // `enter_current_arena`; this read is on the owning scheduler thread.
+        crate::arena_kernel::region_word_len_via_ptr(arena)
+    };
+    #[cfg(not(feature = "unsafe-arena"))]
+    let occupied = 0;
     YOUNG_ALLOC_CAP.with(|c| c.set(cap));
-    YOUNG_ALLOC_COUNT.with(|c| c.set(0));
-    ALLOC_PRESSURE.with(|c| c.set(false));
+    YOUNG_ALLOC_COUNT.with(|c| c.set(occupied));
+    ALLOC_PRESSURE.with(|c| c.set(cap != 0 && occupied >= cap));
 }
 
 /// Clear the young-generation soft cap and pressure flag (context-OUT).
@@ -259,32 +271,51 @@ impl YoungAllocState {
     }
 }
 
-/// Account one in-slot arena cons allocation against the young soft cap,
+/// Account one in-slot arena allocation against the young soft cap,
 /// tripping [`ALLOC_PRESSURE`] when the running count reaches the cap (K3
-/// alloc-pressure). Called from `cons_alloc`'s arena branch on every in-slot
-/// cons. O(1): a single counter increment and compare, no region walk.
+/// alloc-pressure). `words` is the allocation's shallow physical footprint:
+/// two for a cons, or the box's own size without recursively referenced terms.
+/// O(1): a single counter increment and compare, no region walk.
 ///
 /// A no-op when no cap is installed (cap `0`): outside a process slot, and
 /// under the snapshot collector where cons does not bump the arena.
 ///
-/// Gated to the arena cons path (`unsafe-arena`, no `safe-cons-box`): that is
-/// its only caller, and the snapshot/box builds never bump the arena so they
-/// never account against the cap.
+/// Gated to the arena path (`unsafe-arena`, no `safe-cons-box`); the snapshot
+/// build never advances this counter.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 #[inline]
-pub(crate) fn account_young_alloc() {
+pub(crate) fn account_young_alloc(words: usize) {
     let cap = YOUNG_ALLOC_CAP.with(Cell::get);
     if cap == 0 {
         return;
     }
     let count = YOUNG_ALLOC_COUNT.with(|c| {
-        let n = c.get() + 1;
+        let n = c.get().saturating_add(words);
         c.set(n);
         n
     });
     if count >= cap {
         ALLOC_PRESSURE.with(|c| c.set(true));
     }
+}
+
+/// Record one process-local boxed allocation in the installed young region.
+///
+/// The region ledger is accounting metadata, not an owner of the Rc payload.
+/// It stores the allocation address plus its shallow BEAM-word footprint so a
+/// collection can retain or discard the record using the traced live-address
+/// set. Nested allocations register separately and are therefore counted once.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+#[inline]
+pub(crate) fn account_young_box_alloc(addr: usize, words: usize) {
+    let arena = current_arena_ptr();
+    if arena.is_null() || arena == copy_into_sentinel() {
+        return;
+    }
+    // SAFETY: the real current arena is a live, exclusively scheduler-owned
+    // Region. `boxed_alloc` runs on that same thread while its guard is active.
+    crate::arena_kernel::region_register_box(arena, addr, words);
+    account_young_alloc(words);
 }
 
 /// Whether the running process has crossed its young-generation soft cap
@@ -375,10 +406,13 @@ pub unsafe fn enter_current_arena(
     young_alloc_cap: usize,
 ) -> CurrentArenaGuard {
     let prev_alloc = YoungAllocState::capture();
-    set_young_alloc_cap(young_alloc_cap);
     let prev = CURRENT_ARENA.with(|c| c.replace(arena));
     let prev_owner =
         CURRENT_ARENA_OWNER.with(|current| current.borrow_mut().replace(Arc::downgrade(&owner.0)));
+    // Install the pointer before seeding the cap so the initial counter reads
+    // the region's existing physical occupancy (not merely allocations since
+    // context-in or since the preceding full sweep).
+    set_young_alloc_cap(young_alloc_cap);
     CurrentArenaGuard {
         prev,
         prev_owner,

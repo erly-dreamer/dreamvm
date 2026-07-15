@@ -1794,8 +1794,8 @@ pub enum ProcessPriority {
 /// child directly in its corresponding run-queue lane.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOpts {
-    /// Override the initial heap capacity. Defaults to `INITIAL_HEAP_SIZE`
-    /// (233 term slots, BEAM default).
+    /// Override the initial heap capacity in BEAM words. Defaults to
+    /// `INITIAL_HEAP_SIZE` (233 words, BEAM default).
     pub min_heap_size: Option<usize>,
 
     /// Initial priority. Stored in `ProcessFlags` and used to place the child

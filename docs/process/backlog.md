@@ -238,22 +238,6 @@ Current quality-of-life candidates:
   they accept `{bytes_per_red, N}` and `{bytes_per_iter, N}` today but still run
   to completion under one fixed ten-reduction charge. Preserve their existing
   value and error differentials while making those scheduling controls real.
-- **GC collector-contract gap.** Close the remaining sizing boundary before
-  treating every feature configuration and size report as interchangeable:
-
-  - Arena limits use OTP's BEAM-word values, while young/old fullness and
-    allocation pressure compare them with cons-cell counts. Boxes live outside
-    those region limits. Move triggers, growth policy, and process-info sizes to
-    one physical-word unit and cover mixed cons/boxed graphs against OTP.
-- **GC boxed-word accounting residual.** `GcStats`, reduction charging, and
-  `statistics(garbage_collection)` now use machine words in both collectors;
-  arena cons cells count as two words and major forwarding marks retain exact
-  young/old provenance. Arena boxes have no generation-region identity and are
-  reported separately. A directly held box is counted when its final outer
-  reference is reclaimed, but nested boxes released only by a parent box's
-  destructor are not visible to the pass. Close that residual only with an
-  allocation/ownership design that can count the physical box once without
-  guessing through shared references.
 - **Runtime boundary follow-ups.** Keep the maintainer detail in
   `docs/rust-interop/known-issues.md`. Process-home lifecycle, node monitoring,
   timers, calls, replies, and fiber eval now stay behind scheduler-owned

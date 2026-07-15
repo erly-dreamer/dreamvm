@@ -2462,7 +2462,7 @@ impl Scheduler {
                 // it can be charged to `proc.reductions` once that borrow
                 // releases.
                 let gc_reds_cell = std::cell::Cell::new(0usize);
-                // C4 flip: the PEAK heap occupancy (young + old cons cells) just
+                // C4 flip: the PEAK heap occupancy (young + old physical words) just
                 // BEFORE the slot's collection. `max_heap_size` is checked against
                 // this peak, not the post-GC occupancy: a real copying collector
                 // reclaims dead intermediates (e.g. an unused `_Big = build_list(N)`)
@@ -2658,7 +2658,7 @@ impl Scheduler {
                         // deep-clone snapshot push is DELETED -- the per-process
                         // young `Region` IS the young gen (`cons_alloc` bumped it all
                         // slot), and the GC's Cheney scan rewrites the rootset slots
-                        // directly. `young_full()` reads the region's cell count.
+                        // directly. `young_full()` reads the region's physical-word count.
                         #[cfg(not(feature = "unsafe-arena"))]
                         for slot in roots.iter() {
                             proc_heap.alloc(slot.clone());

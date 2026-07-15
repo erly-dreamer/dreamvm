@@ -53,13 +53,6 @@ pub fn gc_cost(live_words: usize, resize_words: usize) -> usize {
 ///   from the root set and were freed (their `Drop` impl runs).
 ///   `ResourceRef` terms among these trigger the registered drop hook
 ///   before their `Term` is dropped.
-/// - `unattributed_kept` / `unattributed_dropped`: machine words represented by
-///   arena boxed payloads. Those allocations live outside the young and old
-///   regions, so the collector does not invent generation provenance. Snapshot
-///   collection attributes the complete flat term size to its source generation
-///   and leaves these fields at zero. Arena reclamation cannot observe a nested
-///   box released only by its parent box's destructor, so `unattributed_dropped`
-///   remains a lower bound in that case.
 /// - `elapsed`: wall-clock time for the entire collection pass,
 ///   including root-set scanning, copying, and drop-hook invocations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,10 +67,6 @@ pub struct GcStats {
     /// Old-generation machine words freed during a major collection
     /// (zero for minor collections).
     pub old_dropped: usize,
-    /// Machine words counted without source-generation provenance.
-    pub unattributed_kept: usize,
-    /// Reclaimed machine words counted without source-generation provenance.
-    pub unattributed_dropped: usize,
     /// Wall-clock time for the entire GC pass.
     pub elapsed: Duration,
 }
@@ -85,16 +74,12 @@ pub struct GcStats {
 impl GcStats {
     /// Total machine words that survived the collection.
     pub fn total_kept(&self) -> usize {
-        self.young_kept
-            .saturating_add(self.old_kept)
-            .saturating_add(self.unattributed_kept)
+        self.young_kept.saturating_add(self.old_kept)
     }
 
     /// Total machine words that were freed.
     pub fn total_dropped(&self) -> usize {
-        self.young_dropped
-            .saturating_add(self.old_dropped)
-            .saturating_add(self.unattributed_dropped)
+        self.young_dropped.saturating_add(self.old_dropped)
     }
 
     /// Reduction cost to charge the process for this collection.
@@ -107,8 +92,9 @@ impl GcStats {
     /// `garbage_collect`).
     ///
     /// `live_words` is [`total_kept`](Self::total_kept). The arena collector
-    /// counts every moved cons as two words and distinct reachable boxed
-    /// payloads reached by the trace by their shallow BEAM footprint.
+    /// counts every moved cons as two words. Process-owned boxes carry their
+    /// allocation generation in the region ledger and contribute their shallow
+    /// BEAM footprint; nested allocations are separate ledger entries.
     /// `resize_words` is 0: DREAM's collector reclaims into a fresh region
     /// rather than performing OTP's separate
     /// `grow_new_heap`/`adjust_after_fullsweep` resize-move, so there is no
@@ -118,8 +104,7 @@ impl GcStats {
     /// most `size_after/100` and never changes the dominant `size_after/10`
     /// component (e.g. `gc_cost(50, 50) == gc_cost(50, 0) == 5`).
     ///
-    /// Both collectors therefore charge the same physical unit. See the crate
-    /// scope document for the remaining representation-level counting limits.
+    /// Both collectors therefore charge the same physical unit.
     pub fn reduction_cost(&self) -> usize {
         gc_cost(self.total_kept(), 0)
     }
@@ -164,8 +149,6 @@ mod tests {
             young_dropped: usize::MAX,
             old_kept: 1,
             old_dropped: 1,
-            unattributed_kept: 1,
-            unattributed_dropped: 1,
             elapsed: Duration::ZERO,
         };
 

@@ -117,6 +117,14 @@ const BOXED_ATOMIC_FLAG: u64 = 1 << 48;
 /// Pointer bits of a boxed word, excluding both the tag and the atomic flag.
 const BOXED_PTR_MASK: u64 = PTR_MASK & !BOXED_ATOMIC_FLAG;
 
+/// Address of the boxed allocation named by `w`, with both DREAM tag bits
+/// stripped. Kept here so callers do not duplicate the atomic-box flag mask.
+#[inline]
+#[cfg(feature = "unsafe-arena")]
+pub(crate) fn boxed_addr(w: u64) -> usize {
+    (w & BOXED_PTR_MASK) as usize
+}
+
 thread_local! {
     /// When true, `boxed_alloc` produces ATOMIC (`Arc`, `BOXED_ATOMIC_FLAG`) boxes.
     /// Set by [`with_shared_boxes`] around every construction of a shared-cross-thread
@@ -486,7 +494,17 @@ pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
             0,
             "boxed pointer must be 8-aligned and not use bit 48 (arc-A atomic flag)"
         );
-        addr | TAG_BOXED
+        let word = addr | TAG_BOXED;
+        // The process region owns allocation provenance even though the Rc
+        // payload itself is separately allocated. Record only this box's
+        // shallow BEAM footprint: nested boxes and cons cells register their
+        // own allocations, so recursive sizes would double count them.
+        let term = std::mem::ManuallyDrop::new(Term::from_raw_word(word));
+        crate::arena::account_young_box_alloc(
+            boxed_addr(word),
+            term.shallow_heap_word_size() as usize,
+        );
+        word
     }
 }
 
@@ -565,7 +583,7 @@ pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
         // and trip the pressure flag at the cap, so a process that allocates a
         // large list within one slot forces an early yield -> slot-boundary GC
         // (the DREAM analogue of C BEAM's `test_heap`/`HAlloc` GC-on-overflow).
-        crate::arena::account_young_alloc();
+        crate::arena::account_young_alloc(2);
         cp.retag_word()
     }
 }

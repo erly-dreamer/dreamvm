@@ -21,6 +21,7 @@
 
 use crate::tagged::{Boxed, ConsCell, TAG_BOXED, TAG_CONS, TAG_MASK};
 use crate::term::Term;
+use std::collections::HashSet;
 
 /// `0b111` -- the GC's internal "this cell has been moved" forwarding mark, one
 /// of the reserved primary tags (`tagged.rs` reserves `0b011`/`0b100`/`0b101`/
@@ -656,6 +657,13 @@ pub struct Region {
     /// mutation and a single `+= 1` keeps this exact. Invariant:
     /// `total_len == slabs.iter().map(Slab::len).sum()`.
     total_len: usize,
+    /// Process-local boxed allocations made while this region was young.
+    /// Records carry accounting provenance only; Rc/Arc remains the payload
+    /// owner. Duplicate addresses are permitted because an allocation may die
+    /// and the allocator may reuse its address before the next collection.
+    boxed_allocations: Vec<BoxAllocation>,
+    /// Sum of `words` across `boxed_allocations`, maintained incrementally.
+    boxed_words: usize,
     /// Whether any cell in this region has ever been bumped with a BOXED
     /// (`0b000`-tagged) head or tail word. A boxed word is the only word whose
     /// reclamation needs real work (`reclaim_dead` fires the resource drop hook
@@ -668,6 +676,22 @@ pub struct Region {
     saw_boxed: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BoxAllocation {
+    addr: usize,
+    words: usize,
+}
+
+/// Physical boxed words retained and discarded while relocating a region's
+/// allocation ledger.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
+pub struct BoxWordTally {
+    /// Shallow boxed words whose allocations remain reachable.
+    pub kept: usize,
+    /// Shallow boxed words whose allocations are unreachable.
+    pub dropped: usize,
+}
+
 impl Region {
     /// A fresh, empty region with the default slab granularity.
     pub fn new() -> Region {
@@ -675,6 +699,8 @@ impl Region {
             slabs: Vec::new(),
             slab_cells: REGION_SLAB_CELLS,
             total_len: 0,
+            boxed_allocations: Vec::new(),
+            boxed_words: 0,
             saw_boxed: false,
         }
     }
@@ -687,6 +713,8 @@ impl Region {
             slabs: Vec::new(),
             slab_cells,
             total_len: 0,
+            boxed_allocations: Vec::new(),
+            boxed_words: 0,
             saw_boxed: false,
         }
     }
@@ -702,6 +730,58 @@ impl Region {
         self.total_len
     }
 
+    /// Physical process-heap occupancy in BEAM words.
+    ///
+    /// Every cons cell occupies two words. Boxed allocations contribute their
+    /// shallow footprint; referenced children have their own cons cells or box
+    /// records, so this sum does not count a nested allocation twice.
+    #[inline]
+    pub fn word_len(&self) -> usize {
+        self.total_len
+            .saturating_mul(2)
+            .saturating_add(self.boxed_words)
+    }
+
+    /// Register a separately allocated process-local box in this generation.
+    #[inline]
+    pub fn register_box(&mut self, addr: usize, words: usize) {
+        self.boxed_allocations.push(BoxAllocation { addr, words });
+        self.boxed_words = self.boxed_words.saturating_add(words);
+    }
+
+    /// Move this region's live box records to `to`, returning exact source-word
+    /// accounting. `live` contains the distinct box addresses found by the
+    /// trace and is consumed as records claim them.
+    ///
+    /// Records are examined newest-first so an allocator-reused address names
+    /// its latest still-live allocation; older records at that address are
+    /// garbage from before the reuse. The retained records are restored to
+    /// allocation order before appending to the destination generation.
+    pub fn relocate_live_boxes_to(
+        &mut self,
+        live: &mut HashSet<usize>,
+        to: &mut Region,
+    ) -> BoxWordTally {
+        let before = self.boxed_words;
+        let mut kept = Vec::new();
+        for allocation in self.boxed_allocations.drain(..).rev() {
+            if live.remove(&allocation.addr) {
+                kept.push(allocation);
+            }
+        }
+        kept.reverse();
+        let kept_words = kept.iter().fold(0usize, |sum, allocation| {
+            sum.saturating_add(allocation.words)
+        });
+        self.boxed_words = 0;
+        to.boxed_words = to.boxed_words.saturating_add(kept_words);
+        to.boxed_allocations.extend(kept);
+        BoxWordTally {
+            kept: kept_words,
+            dropped: before.saturating_sub(kept_words),
+        }
+    }
+
     /// Whether any cell in this region was ever bumped with a BOXED head or tail
     /// word. When `false`, no cell owns a boxed payload, so `reclaim_dead` has
     /// nothing to free or hook and can skip its entire dead-cell walk -- the
@@ -713,9 +793,9 @@ impl Region {
         self.saw_boxed
     }
 
-    /// Whether the region has handed out no cells.
+    /// Whether the region has handed out no cons or boxed allocations.
     pub fn is_empty(&self) -> bool {
-        self.slabs.iter().all(Slab::is_empty)
+        self.total_len == 0 && self.boxed_allocations.is_empty()
     }
 
     /// Whether `addr` is the base of a cons cell this region owns (any slab's
@@ -938,6 +1018,38 @@ pub unsafe fn region_bump(arena: *mut (), head_word: u64, tail_word: u64) -> Con
     region.bump(head_word, tail_word)
 }
 
+/// Register a process-local box in the Region behind the installed arena.
+///
+/// The pointer comes from the guarded current-arena seam; misuse is an internal
+/// scheduler invariant violation, the same contract as [`region_bump`].
+#[inline]
+pub fn region_register_box(arena: *mut (), addr: usize, words: usize) {
+    debug_assert!(
+        !arena.is_null(),
+        "region_register_box on a null arena pointer"
+    );
+    let region: &mut Region = unsafe { &mut *(arena as *mut Region) };
+    region.register_box(addr, words);
+}
+
+/// Read physical occupancy through an installed, type-erased Region pointer.
+///
+/// The pointer comes from the guarded current-arena seam; misuse is an internal
+/// scheduler invariant violation, the same contract as [`region_bump`].
+#[inline]
+pub fn region_word_len_via_ptr(ptr: *mut ()) -> usize {
+    debug_assert!(!ptr.is_null(), "region_word_len_via_ptr on null");
+    let region: &Region = unsafe { &*(ptr as *const Region) };
+    region.word_len()
+}
+
+/// Address component of a live boxed word, excluding DREAM's tag and atomic
+/// refcount flag.
+#[inline]
+pub fn boxed_word_addr(word: u64) -> usize {
+    crate::tagged::boxed_addr(word)
+}
+
 /// Recover a `&Region` from the type-erased `*mut ()` the scheduler arena seam
 /// installs (`ProcessHeap::young_region_ptr` -> `enter_current_arena`), and report
 /// whether it has handed out no cells.
@@ -1100,6 +1212,52 @@ mod tests {
         }
         assert!(region.cell_at(7).is_none(), "past the bump extent is None");
         region.bulk_reclaim();
+    }
+
+    #[test]
+    fn region_word_len_counts_cons_and_shallow_boxes_once() {
+        let mut from = Region::new();
+        from.bump(
+            Term::int(1).into_raw_forget(),
+            Term::nil().into_raw_forget(),
+        );
+        from.register_box(0x1000, 3);
+        from.register_box(0x2000, 5);
+        assert_eq!(from.len(), 1, "one cons cell in the scan extent");
+        assert_eq!(from.word_len(), 10, "2 cons words + 3 + 5 box words");
+
+        let mut live = HashSet::from([0x2000]);
+        let mut to = Region::new();
+        let tally = from.relocate_live_boxes_to(&mut live, &mut to);
+        assert_eq!(
+            tally,
+            BoxWordTally {
+                kept: 5,
+                dropped: 3
+            }
+        );
+        assert_eq!(from.word_len(), 2, "source retains only its cons extent");
+        assert_eq!(to.word_len(), 5, "live box keeps its shallow size");
+    }
+
+    #[test]
+    fn newest_record_claims_an_allocator_reused_box_address() {
+        let mut from = Region::new();
+        from.register_box(0x1000, 3);
+        from.register_box(0x1000, 7);
+        let mut live = HashSet::from([0x1000]);
+        let mut to = Region::new();
+
+        let tally = from.relocate_live_boxes_to(&mut live, &mut to);
+
+        assert_eq!(
+            tally,
+            BoxWordTally {
+                kept: 7,
+                dropped: 3
+            }
+        );
+        assert_eq!(to.word_len(), 7);
     }
 
     #[test]

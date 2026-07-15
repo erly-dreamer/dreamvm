@@ -89,10 +89,10 @@ The size policy follows the pinned 64-bit OTP reference:
 - a new or fully swept heap has no old-generation allocation.
 
 Limits are logical collection thresholds rather than Rust allocation
-capacities. The arena implementation currently compares word-valued limits to
-cons-cell occupancy and counts separately allocated boxes outside those region
-limits. Aligning triggers and reported sizes on one physical-word unit is
-tracked in the backlog.
+capacities. The arena uses BEAM heap words throughout: two words per cons cell
+plus each process-owned box's shallow footprint. Nested allocations register
+separately, so a parent box does not count its children twice. Off-heap and
+literal boxes do not consume a process generation's budget.
 
 The scheduler installs a process's young region on context-in, arms allocation
 pressure, and clears both on context-out. Crossing the pressure cap requests an
@@ -142,17 +142,24 @@ alive. Explicit close remains the preferred path for scarce resources.
 
 ## Statistics
 
-`GcStats` reports kept and reclaimed machine words per pass. Arena cons cells
-count as two words. Boxes are reported as unattributed because they are separate
-allocations without young/old region provenance. A directly owned dead box is
-counted when its final outer reference is reclaimed; nested boxes released only
-by a parent destructor are not visible to that pass.
+`GcStats` reports kept and reclaimed machine words per pass, attributed to the
+generation that allocated them. Arena cons cells count as two words. A region
+ledger follows process-owned boxes across minor and major collections by
+allocation identity and shallow size. This makes nested boxes visible without
+recursively counting their children a second time.
+
+On the supported 64-bit targets, each live ledger record stores two `usize`
+values (16 bytes), before spare `Vec` capacity. A collection that reaches boxes
+also retains their addresses in a temporary `Vec` and builds a `HashSet` to
+reconcile those addresses with allocation generations. Pure-cons allocation
+does not append ledger records, and an empty reconciliation set does not
+allocate. This bookkeeping has correctness coverage but no isolated performance
+measurement yet; the box-heavy cost remains a measurement lead rather than a
+claim of negligible overhead.
 
 `gc_cost` implements OTP's floor, proportional formula, and `INT_MAX` ceiling.
 `GcAccounting` aggregates completed collections and reclaimed words for
-`erlang:statistics(garbage_collection)`. The counters use OTP's public word unit,
-but the representation differences above prevent byte-for-byte equality for all
-term graphs.
+`erlang:statistics(garbage_collection)`.
 
 ## Diagnostics
 

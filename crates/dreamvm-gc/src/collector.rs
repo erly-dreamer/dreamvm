@@ -47,7 +47,7 @@ use std::collections::HashSet;
 
 use dreamvm_term::Term;
 use dreamvm_term::arena_kernel::{
-    ConsPtr, ConsWord, Region, classify_word, from_word, rewrite_slot, slot_word,
+    ConsPtr, ConsWord, Region, boxed_word_addr, classify_word, from_word, rewrite_slot, slot_word,
     visit_boxed_interior_slots,
 };
 
@@ -186,10 +186,11 @@ struct Scan<F> {
     /// work-stack that bounds the intergenerational scan by the heap, not the
     /// Rust call stack.
     pending_old_cons: Vec<ConsPtr>,
-    /// BEAM heap words represented by distinct boxed payloads reached during
-    /// this scan. Boxes live outside the generation regions, so the heap layer
-    /// reports these separately from young/old cons words.
-    boxed_words: usize,
+    /// Distinct boxed allocation addresses reached by the trace. The heap
+    /// policy reconciles these with each generation's allocation ledger after
+    /// the scan, preserving source provenance without recursively counting a
+    /// box's children.
+    live_box_addrs: Vec<usize>,
     /// Moved cons words by source-region index. Forwarding already deduplicates
     /// shared cells, so the first move can record provenance without a second
     /// pass over from-space.
@@ -266,15 +267,9 @@ fn evacuate_word<F: Fn(usize) -> Option<usize>>(
             // first sight enqueues it for the iterative interior walk. O(distinct
             // boxed payloads), paid only for compound terms, never on the cons
             // hot path (sieve/ring elements are immediate ints: zero boxes).
-            let box_addr = (boxed_word & !0b111) as usize;
+            let box_addr = boxed_word_addr(boxed_word);
             if scan.visited.insert(box_addr) {
-                // `boxed_word` is borrowed from its real root/cell owner. Wrap
-                // it only long enough to inspect its shallow BEAM footprint;
-                // `ManuallyDrop` leaves ownership with that root/cell.
-                let term = std::mem::ManuallyDrop::new(unsafe { from_word(boxed_word) });
-                scan.boxed_words = scan
-                    .boxed_words
-                    .saturating_add(term.shallow_heap_word_size() as usize);
+                scan.live_box_addrs.push(box_addr);
                 scan.pending_boxes.push(boxed_word);
             }
             // The box itself is not moved -- its word is unchanged.
@@ -352,8 +347,8 @@ fn cheney_collect<'a>(
 
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct CheneyWordTally {
-    pub(crate) boxed_words: usize,
     pub(crate) forwarded_words: [usize; 2],
+    pub(crate) live_box_addrs: Vec<usize>,
 }
 
 /// Generational Cheney scan: relocate only cons cells the `from` predicate marks
@@ -426,7 +421,9 @@ fn cheney_collect_with_start<'a, F: Fn(usize) -> bool>(
     scan_start: usize,
 ) -> usize {
     let from = move |addr| from(addr).then_some(0);
-    cheney_collect_with_origins(roots, from, to_space, scan_start).boxed_words
+    cheney_collect_with_origins(roots, from, to_space, scan_start)
+        .live_box_addrs
+        .len()
 }
 
 fn cheney_collect_with_origins<'a, F: Fn(usize) -> Option<usize>>(
@@ -450,7 +447,7 @@ fn cheney_collect_with_origins<'a, F: Fn(usize) -> Option<usize>>(
         visited,
         pending_boxes,
         pending_old_cons,
-        boxed_words: 0,
+        live_box_addrs: Vec::new(),
         forwarded_words: [0; 2],
         from,
     };
@@ -527,7 +524,7 @@ fn cheney_collect_with_origins<'a, F: Fn(usize) -> Option<usize>>(
         mut visited,
         mut pending_boxes,
         mut pending_old_cons,
-        boxed_words,
+        live_box_addrs,
         forwarded_words,
         ..
     } = scan;
@@ -541,8 +538,8 @@ fn cheney_collect_with_origins<'a, F: Fn(usize) -> Option<usize>>(
         s.pending_old_cons = pending_old_cons;
     });
     CheneyWordTally {
-        boxed_words,
         forwarded_words,
+        live_box_addrs,
     }
 }
 
@@ -559,7 +556,7 @@ fn cheney_collect_with_origins<'a, F: Fn(usize) -> Option<usize>>(
 /// to-space and are skipped. An unforwarded cell retains its original words;
 /// boxed words are reconstructed and dropped once, while cons and immediate
 /// words require no destructor work.
-pub(crate) fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) -> usize {
+pub(crate) fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) {
     // A boxed word is the only thing a dead cell owns that this walk must free;
     // cons and immediate words need no destructor work. If no cell in this region was ever
     // bumped with a boxed head/tail (`saw_boxed`), no dead cell owns a boxed
@@ -570,9 +567,8 @@ pub(crate) fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHo
     // if any boxed word entered the region -- live OR dead -- we fall through to
     // the full walk, so a boxed payload is never leaked.
     if !from_space.saw_boxed() {
-        return 0;
+        return;
     }
-    let mut reclaimed_boxed_words = 0usize;
     // Walk cells slab-by-slab. Repeated indexed lookup starts at the first slab
     // and would make a large region quadratic in its slab count.
     for cell in from_space.cells() {
@@ -596,20 +592,15 @@ pub(crate) fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHo
                 // immediate word (small int, nil, ...) never does. Gate the hook's
                 // virtual dispatch on the tag so pure-list workloads pay no
                 // per-word hook cost. Resource terms are always boxed.
-                if matches!(classify_word(w), ConsWord::Boxed(_)) {
-                    if t.boxed_strong_count() == 1 {
-                        reclaimed_boxed_words = reclaimed_boxed_words
-                            .saturating_add(t.shallow_heap_word_size() as usize);
-                    }
-                    if let Some(h) = hook {
-                        h.on_term_dropped(&t);
-                    }
+                if matches!(classify_word(w), ConsWord::Boxed(_))
+                    && let Some(h) = hook
+                {
+                    h.on_term_dropped(&t);
                 }
                 drop(t);
             }
         }
     }
-    reclaimed_boxed_words
 }
 
 /// Scan every cell in old space for an interior
@@ -1296,7 +1287,7 @@ mod tests {
         let mut root_a = root_of(a.retag_word());
         let mut root_b = root_of(b.retag_word());
 
-        let boxed_words = cheney_collect([&mut root_a, &mut root_b], &mut to);
+        let boxed_allocations = cheney_collect([&mut root_a, &mut root_b], &mut to);
 
         // Both lists are intact: A = [1, 9, 8], B = [2, 9, 8].
         assert_eq!(collect_ints(slot_word(&root_a)), vec![1, 9, 8]);
@@ -1304,7 +1295,7 @@ mod tests {
 
         // Copy-once: A's head + B's head + S's two cells = 4, NOT 6.
         assert_eq!(to.len(), 4, "shared sub-spine S must be copied ONCE");
-        assert_eq!(boxed_words, 0, "the integer list has no boxed words");
+        assert_eq!(boxed_allocations, 0, "the integer list has no boxes");
 
         // The two roots' tails address the IDENTICAL to-space cell.
         let term_a = root_of(slot_word(&root_a));
@@ -1705,7 +1696,7 @@ mod tests {
         let mut root_a = root_of(a.retag_word());
         let mut root_b = root_of(b.retag_word());
 
-        let boxed_words = cheney_collect([&mut root_a, &mut root_b], &mut to);
+        let boxed_allocations = cheney_collect([&mut root_a, &mut root_b], &mut to);
 
         // Cells in to-space: A's cell + B's cell + the shared [5,6] = 4 (NOT 5).
         // The shared tuple's interior list is copied ONCE despite two arrivals.
@@ -1714,7 +1705,7 @@ mod tests {
             4,
             "shared box's interior list copied once (SE-9), not per sharer"
         );
-        assert_eq!(boxed_words, 3, "the shared two-element tuple counts once");
+        assert_eq!(boxed_allocations, 1, "the shared tuple is visited once");
 
         // Both lists' heads are the SAME tuple box word (the box was not moved).
         let term_a = root_of(slot_word(&root_a));
