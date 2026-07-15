@@ -112,7 +112,7 @@ issued. Drop closes the dist connection via `DistConnection`'s `Drop`.
 - **Async / tokio.** Out of scope for this crate; the tokio
   sibling `erly-port-info-tokio` is queued (no scope doc yet)
   per ADR 0028 / ADR 0029. The blocking `Adapter` trait covers
-  this crate; the `AsyncAdapter` sibling (ADR 0030) backs the
+  this crate; the `AsyncAdapter` sibling (ADR 0028) backs the
   tokio variant.
 - **Salsa.** ADR 0003.
 - **Multi-node fan-out.** One `PortInfoClient` per peer. Use
