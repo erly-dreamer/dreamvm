@@ -633,8 +633,9 @@ impl NodeDest {
 ///
 /// Multi-call returns one outcome per input destination, in the same order.
 /// Keeping the [`CallError`] beside its destination lets callers distinguish
-/// an absent server from resolution, dispatch, shutdown, reply-shape, and
-/// decoding failures.
+/// timeout, resolution, dispatch, shutdown, reply-shape, and decoding
+/// failures. An absent or crashed server currently appears as a timeout; see
+/// [`Node::call`] for that liveness contract.
 #[derive(Debug)]
 pub struct MultiCallOutcome<T> {
     destination: NodeDest,

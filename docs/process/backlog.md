@@ -221,6 +221,15 @@ Current quality-of-life candidates:
   the aggregates once and account that one walk. For each remaining family,
   distinguish a baseline-only OTP operation from one that reports work or
   yields; do not substitute the cost of a registered fallback stub.
+- **Monitored off-VM calls.** `Node::call` currently registers a reply alias and
+  sends the request without monitoring the resolved process. A missing server
+  or one that exits during the call therefore waits for the deadline and
+  returns `CallError::Timeout`; process-home calls and OTP `gen:call` receive a
+  monitor `DOWN` with the BEAM reason. Extend the host-call operation so the
+  scheduler applies the monitor before delivery, completes the alias with a
+  typed exit error, and removes both monitor and alias on reply, timeout,
+  cancellation, or shutdown. Cover local absence, mid-call exit, a reply/exit
+  race, remote `noconnection`, and late replies after cancellation.
 - **Native effect/read ordering fence.** `HostOp` effects and
   `SubstrateQuery` reads deliberately use separate scheduler lanes. The
   existing `QuiescenceFence` only proves that its receiving scheduler consumed
