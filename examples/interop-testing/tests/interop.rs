@@ -10,10 +10,6 @@ const CHECKOUT_GUARD: &str = include_str!("../beam/checkout_guard.erl");
 const FACTORIAL_BEAM: &[u8] =
     include_bytes!("../../../crates/dreamvm-test-fixtures/fixtures/factorial.beam");
 
-fn atom(name: &str) -> Atom {
-    Atom::known(name)
-}
-
 #[test]
 fn erlang_module_calls_the_real_rust_service() -> Result<(), Box<dyn std::error::Error>> {
     // with_otp supplies the compiler and gen_server modules from an installed

@@ -29,10 +29,6 @@ struct RunReport {
     shutdown: ShutdownOutcome,
 }
 
-fn atom(name: &str) -> Atom {
-    Atom::known(name)
-}
-
 fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     // The native-processes build starts with no OTP bundle or filesystem code
     // path. DREAM owns the Tokio runtime used by the async worker below.

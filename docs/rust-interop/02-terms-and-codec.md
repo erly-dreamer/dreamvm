@@ -127,7 +127,7 @@ narrowing conversion, including infinity for values outside the `f32` range.
 Use `f64` when that is not acceptable.
 
 A bare `Option<T>` uses the `nil` atom. An optional field in a derived map is
-different: `None` means that the key is absent. `Some(Atom::known("nil"))` and
+different: `None` means that the key is absent. `Some(atom("nil"))` and
 `None` have the same bare wire shape, so avoid that combination when the
 difference matters.
 
@@ -333,8 +333,9 @@ growing the VM atom table.
 Decoding an arbitrary `Atom` clones the identity already present in the term;
 it does not create an atom from a string or binary.
 
-For construction, use `Atom::known("tag")` when the name is fixed in the
-program. A host task creates a runtime-selected name with
+For construction, use `atom("tag")` from the prelude when the name is fixed in
+the program. The function accepts only static names and returns the canonical
+`Atom` identity. A host task creates a runtime-selected name with
 `Node::intern_atom`; a `#[bif]` body uses `EnvOps::intern_atom`. Both dynamic
 paths apply the owning VM's atom limit.
 

@@ -49,7 +49,7 @@ async fn run() -> Result<RunReport, Error> {
         DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()),
     )
     .await?;
-    let name = Atom::known("multiplier");
+    let name = atom("multiplier");
     let multiplier = dream
         .node()
         .spawn_typed_gen_server(name, Multiplier)

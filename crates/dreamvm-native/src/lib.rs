@@ -63,7 +63,7 @@
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let dream = Dream::start_blocking(DreamConfig::new())?;
-//!     let name = Atom::known("calculator");
+//!     let name = atom("calculator");
 //!     let calculator = dream.node().spawn_typed_gen_server_blocking(name, Calculator)?;
 //!     assert_eq!(
 //!         calculator.call_blocking(
@@ -163,8 +163,18 @@ pub mod __private {
     }
 }
 
-#[cfg(feature = "beam")]
-pub use dreamvm_code_server::register_nif_interception;
+mod fixed_atom {
+    /// Construct an atom whose name is fixed in the program.
+    ///
+    /// The static lifetime keeps runtime-selected names on the VM-scoped
+    /// [`Node::intern_atom`](crate::process::Node::intern_atom) path, where the
+    /// owning VM can enforce its atom quota. As with
+    /// [`Atom::known`](erly_symbols::Atom::known), a name longer than OTP's
+    /// 255-character limit is a programmer error and panics.
+    pub fn atom(name: &'static str) -> erly_symbols::Atom {
+        erly_symbols::Atom::known(name)
+    }
+}
 
 #[cfg(feature = "beam")]
 pub mod interception {
@@ -173,7 +183,7 @@ pub mod interception {
     //! **Stability: experimental.** Declare package metadata with
     //! [`register_nif_interception`]. The native functions themselves use the
     //! ordinary DREAM registration surface.
-    pub use crate::register_nif_interception;
+    pub use dreamvm_code_server::register_nif_interception;
 }
 
 pub mod codec {
@@ -222,8 +232,8 @@ pub mod messaging {
     //! [`NodeDest`](crate::process::NodeDest) values instead.
     pub use dreamvm_messaging::traits::Request;
     pub use dreamvm_messaging::{
-        Delivery, Dest, DestError, IntoDest, OffHeapTerm, ProcessEffectError, ProcessMonitor,
-        ReplyError, ReplyScopeError, ReplyTo, classify,
+        Delivery, Dest, DestError, IntoDest, OffHeapTerm, ReplyError, ReplyScopeError, ReplyTo,
+        classify,
     };
     pub use dreamvm_nif_derive::NativeRequest as Request;
 }
@@ -247,8 +257,9 @@ pub mod bif {
     //!
     //! **Stability: experimental.** [`macro@bif`] generates registration,
     //! reduction accounting, panic isolation, and the runtime dispatch shim.
-    //! Add [`register_nif_interception`](crate::register_nif_interception) when
-    //! keeping an unchanged NIF wrapper module.
+    //! Add
+    //! [`register_nif_interception`](crate::interception::register_nif_interception)
+    //! when keeping an unchanged NIF wrapper module.
     //!
     //! A regular BIF names ordinary codec types in its signature. Owned
     //! arguments implement [`Decode`](crate::codec::Decode), borrowed `&str`
@@ -265,11 +276,14 @@ pub mod bif {
     //! monitor, or timers. Long blocking work uses `schedule = "dirty_cpu"` or
     //! `"dirty_io"`; dirty arguments must be owned and the function takes a
     //! trailing [`CancelToken`].
+    //! [`EnvOps`] is also available from its canonical context module,
+    //! [`env`](crate::env); the alias here keeps a complete BIF definition in
+    //! one import.
     //!
     //! ```
     //! use dreamvm_native::bif::{CancelToken, Term, bif};
     //! use dreamvm_native::codec::Bytes;
-    //! use dreamvm_native::process::Atom;
+    //! use dreamvm_native::process::atom;
     //!
     //! #[bif(module = "Elixir.MyApp.Native", name = "increment", arity = 1, cost = 1)]
     //! fn increment(value: u64) -> u64 {
@@ -285,7 +299,7 @@ pub mod bif {
     //! )]
     //! fn byte_count(bytes: Bytes, cancel: CancelToken) -> Term {
     //!     if cancel.is_cancelled() {
-    //!         Term::atom(Atom::known("cancelled"))
+    //!         Term::atom(atom("cancelled"))
     //!     } else {
     //!         Term::int(bytes.as_slice().len() as i64)
     //!     }
@@ -382,7 +396,10 @@ pub mod process {
     //! all three also provide `reply`, local-pid link and monitor effects, and
     //! scheduler-owned one-shot timers. A `ReplyTo` moved into detached work
     //! can instead be answered with [`Node::reply`], which verifies that the
-    //! capability came from the same VM.
+    //! capability came from the same VM. [`ProcessMonitor`] is the typed handle
+    //! for lifecycle monitors, and [`ProcessEffectError`] reports effects that
+    //! could not be applied. Both live here with the contexts that produce
+    //! them; [`messaging`](crate::messaging) owns mailbox protocol shapes.
     //!
     //! Process bodies return `Result<(), `[`ExitReason`]`>`; the result becomes
     //! the process exit reason. [`ExitReasonExt`] supplies `shutdown` and `stop`
@@ -467,13 +484,15 @@ pub mod process {
     //! either a fresh service value or a BEAM error term.
     //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], [`Ref`], and [`Mfa`] are the
-    //! identity types the host API speaks. [`AtomError`] and [`MfaParseError`]
-    //! report fallible dynamic construction.
+    //! identity types the host API speaks. Use [`atom`] for a name fixed in the
+    //! program and [`Node::intern_atom`] for a name selected at runtime.
+    //! [`AtomError`] and [`MfaParseError`] report fallible dynamic construction.
     //!
     //! Implement [`GenServer`] when the callback must inspect raw ETF terms,
     //! gen-call envelopes, or system messages. It uses the same
     //! [`Node::spawn_gen_server`] entry point; scheduler-level spawn functions
     //! are runtime implementation details and are not part of this SDK.
+    pub use crate::fixed_atom::atom;
     pub use dreamvm_host_runtime::AtomTableError;
     pub use dreamvm_host_runtime::HibernateAfter;
     #[cfg(feature = "beam")]
@@ -542,7 +561,7 @@ pub mod config {
     //! ```
     //! use dreamvm_native::bif::{EnvOps, Exception, Term, bif};
     //! use dreamvm_native::config::{AppEnvError, app_env};
-    //! use dreamvm_native::process::Atom;
+    //! use dreamvm_native::process::atom;
     //!
     //! #[app_env("my_app")]
     //! mod config {
@@ -559,9 +578,9 @@ pub mod config {
     //! )]
     //! fn pool_size(env: &mut dyn EnvOps) -> Result<u64, Exception> {
     //!     config::pool_size(env).map_err(|error| match error {
-    //!         AppEnvError::Undefined { .. } => Exception::error(Term::atom(Atom::known("undefined"))),
-    //!         AppEnvError::Decode { .. } => Exception::error(Term::atom(Atom::known("bad_config"))),
-    //!         AppEnvError::Lookup { .. } => Exception::error(Term::atom(Atom::known("config_unavailable"))),
+    //!         AppEnvError::Undefined { .. } => Exception::error(Term::atom(atom("undefined"))),
+    //!         AppEnvError::Decode { .. } => Exception::error(Term::atom(atom("bad_config"))),
+    //!         AppEnvError::Lookup { .. } => Exception::error(Term::atom(atom("config_unavailable"))),
     //!     })
     //! }
     //! ```
@@ -617,6 +636,6 @@ pub mod prelude {
     pub use crate::messaging::{Delivery, Request};
     pub use crate::process::{
         Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, Pid, ProcessHandle,
-        ProcessSpec, TypedAction, TypedCallReply, TypedGenServer, calls,
+        ProcessSpec, TypedAction, TypedCallReply, TypedGenServer, atom, calls,
     };
 }

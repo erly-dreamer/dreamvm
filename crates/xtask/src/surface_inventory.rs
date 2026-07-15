@@ -442,7 +442,10 @@ fn scan_sdk_surface(root: &Path) -> Result<SdkSurface, String> {
         })?;
         let exported: Vec<RustItem> = mod_reexports(m)
             .into_iter()
-            .map(|(origin, name)| RustItem { name, origin })
+            .map(|(origin, name)| RustItem {
+                name,
+                origin: sdk_origin(origin),
+            })
             .collect();
         // A trait and its derive macro intentionally share one author-facing
         // name. The inventory counts names, not Rust namespaces; retain the
@@ -497,6 +500,14 @@ fn deduplicate_sdk_items(exported: Vec<RustItem>) -> Vec<RustItem> {
             .or_insert(item);
     }
     by_name.into_values().collect()
+}
+
+fn sdk_origin(origin: String) -> String {
+    if origin == "crate" {
+        "dreamvm_native".to_owned()
+    } else {
+        origin
+    }
 }
 
 fn is_doc_hidden(attrs: &[syn::Attribute]) -> bool {
@@ -932,5 +943,11 @@ mod tests {
                 ("dreamvm_bif_traits".to_string(), "NoSuspend".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn sdk_scan_names_facade_owned_items() {
+        assert_eq!(sdk_origin("crate".to_owned()), "dreamvm_native");
+        assert_eq!(sdk_origin("erly_symbols".to_owned()), "erly_symbols");
     }
 }

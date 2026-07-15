@@ -49,10 +49,8 @@ struct Add {
     right: i64,
 }
 
-fn atom(name: &str) -> Atom {
-    Atom::known(name)
-}
-
+// `atom` accepts names fixed in the program. Use `Node::intern_atom` when a
+// name comes from runtime input.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dream = Dream::start_blocking(DreamConfig::new())?;
     let node = dream.node();

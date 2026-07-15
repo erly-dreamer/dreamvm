@@ -13,8 +13,9 @@ use sdk::messaging::{DestError, ReplyError, ReplyTo};
 use sdk::process::{
     AtomError, CallError, CompileError, EtfTerm, EvalDispatchError, EvalError, Fiber,
     FiberCallError, FiberEvalError, FiberRecvTimeout, FiberUnroutableDest, IntoNodeDest, Mfa,
-    MfaParseError, NativeFiber, NodeDest, Port, RecvTimeout, Ref, ResolveError, SendError,
-    SpawnError, SpawnProcessError, register_native_fiber, register_native_typed_gen_server,
+    MfaParseError, NativeFiber, NodeDest, Port, ProcessEffectError, ProcessMonitor, RecvTimeout, Ref,
+    ResolveError, SendError, SpawnError, SpawnProcessError, atom, register_native_fiber,
+    register_native_typed_gen_server,
 };
 use sdk::resources::{
     NifResource, Resource, ResourceError, ResourceRef, ResourceState, resource,
@@ -30,6 +31,14 @@ register_nif_interception! {
         max: "1.0.0",
         provenance: "native-sdk consumer fixture 1.0.0",
     },
+}
+
+/// Fixed names and lifecycle effect types have one named process-module home.
+pub fn process_facade_contract(
+    error: ProcessEffectError,
+    monitor: ProcessMonitor,
+) -> (Atom, ProcessEffectError, ProcessMonitor) {
+    (atom("native_sdk_consumer"), error, monitor)
 }
 
 #[bif(

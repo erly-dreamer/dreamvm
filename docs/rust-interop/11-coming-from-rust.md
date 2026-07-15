@@ -72,7 +72,7 @@ The host starts the VM and service:
 ```rust
 let dream = Dream::start_blocking(DreamConfig::new())?;
 let counter = dream.node().spawn_typed_gen_server_blocking(
-    Atom::known("counter"),
+    atom("counter"),
     Counter { value: 0 },
 )?;
 
@@ -83,6 +83,13 @@ let count = counter.call_blocking(
 assert_eq!(count.value, 42);
 assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
 ```
+
+Use `atom("counter")` for fixed names written in the program. It accepts a
+`&'static str`; for a name supplied at runtime, use
+`dream.node().intern_atom(name)`. That method applies this VM's atom quota and
+returns `AtomTableError` when the name cannot be admitted. Inside a `#[bif]`
+body, use `env.intern_atom(name)`; capacity failures become the BEAM
+`system_limit` exception.
 
 The [complete source](../../examples/native-counter/src/main.rs) adds a second
 request and an automated test.

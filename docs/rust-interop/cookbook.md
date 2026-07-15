@@ -127,8 +127,8 @@ fresh process body because the body closure is consumed when it starts:
 ```rust,ignore
 use dreamvm_native::process::{Child, RestartType, SupervisorSpec};
 
-let worker = Child::process(Atom::known("worker"), || {
-    ProcessSpec::async_task(Atom::known("worker"), |mut ctx| async move {
+let worker = Child::process(atom("worker"), || {
+    ProcessSpec::async_task(atom("worker"), |mut ctx| async move {
         while let Some(delivery) = ctx.recv::<Command>().await {
             handle(delivery, &ctx)?;
         }
@@ -141,7 +141,7 @@ let worker = Child::process(Atom::known("worker"), || {
 let supervisor = node
     .spawn_supervisor(
         SupervisorSpec::new()
-            .named(Atom::known("worker_supervisor"))
+            .named(atom("worker_supervisor"))
             .intensity(3, 60)
             .child(worker),
     )
@@ -165,7 +165,7 @@ links, thread admission, and all three homes in a Rust-only runtime.
 supervisor's process handle and also owns the named-child controls:
 
 ```rust,ignore
-let worker_id = Atom::known("report_worker");
+let worker_id = atom("report_worker");
 let worker = supervisor
     .start_child(Child::process(worker_id.clone(), || report_worker()))
     .await?;

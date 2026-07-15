@@ -65,7 +65,7 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     // default `beam` feature when an application also needs BEAM modules.
     let dream = Dream::start_blocking(DreamConfig::new())?;
     let node = dream.node();
-    let name = Atom::known("counter");
+    let name = atom("counter");
 
     // The handle keeps off-VM routing attached to this DREAM instance. Its
     // `pid()` remains the canonical pid encoded into process protocols.

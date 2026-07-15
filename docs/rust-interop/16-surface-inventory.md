@@ -43,17 +43,17 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (154 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (153 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 24 common-path items.
+`use dreamvm_native::prelude::*` names 25 common-path items.
 The named modules below remain the complete facade. The inventory check
 requires every prelude item to have a tiered named-module owner.
 
-### Curated prelude (24 items)
+### Curated prelude (25 items)
 
 - `Atom`
 - `Bytes`
@@ -78,13 +78,14 @@ requires every prelude item to have a tiered named-module owner.
 - `TypedAction`
 - `TypedCallReply`
 - `TypedGenServer`
+- `atom`
 - `calls`
 
 ### `dreamvm_native::interception` -- tier `experimental` (1 items)
 
 | Item | Owning subsystem |
 | --- | --- |
-| `register_nif_interception` | `crate` |
+| `register_nif_interception` | `dreamvm-code-server` |
 
 ### `dreamvm_native::codec` -- tier `candidate` (14 items)
 
@@ -105,7 +106,7 @@ requires every prelude item to have a tiered named-module owner.
 | `TermBuilder` | `dreamvm-nif` |
 | `TermRef` | `dreamvm-nif` |
 
-### `dreamvm_native::messaging` -- tier `experimental` (12 items)
+### `dreamvm_native::messaging` -- tier `experimental` (10 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -114,8 +115,6 @@ requires every prelude item to have a tiered named-module owner.
 | `DestError` | `dreamvm-messaging` |
 | `IntoDest` | `dreamvm-messaging` |
 | `OffHeapTerm` | `dreamvm-messaging` |
-| `ProcessEffectError` | `dreamvm-messaging` |
-| `ProcessMonitor` | `dreamvm-messaging` |
 | `ReplyError` | `dreamvm-messaging` |
 | `ReplyScopeError` | `dreamvm-messaging` |
 | `ReplyTo` | `dreamvm-messaging` |
@@ -173,7 +172,7 @@ requires every prelude item to have a tiered named-module owner.
 | `RuntimeProfile` | `dreamvm-host-runtime` |
 | `ShutdownOutcome` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process` -- tier `experimental` (75 items)
+### `dreamvm_native::process` -- tier `experimental` (76 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -249,6 +248,7 @@ requires every prelude item to have a tiered named-module owner.
 | `TypedDeferredReply` | `dreamvm-host-runtime` |
 | `TypedGenServer` | `dreamvm-host-runtime` |
 | `TypedHibernate` | `dreamvm-host-runtime` |
+| `atom` | `dreamvm-native` |
 | `calls` | `dreamvm-host-runtime` |
 | `register_native_fiber` | `dreamvm-host-runtime` |
 | `register_native_typed_gen_server` | `dreamvm-host-runtime` |

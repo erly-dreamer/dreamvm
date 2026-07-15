@@ -2,7 +2,7 @@
 
 use dreamvm_native::bif::{EnvOps, Exception, Term, bif};
 use dreamvm_native::config::{AppEnvError, app_env};
-use dreamvm_native::process::Atom;
+use dreamvm_native::process::atom;
 use dreamvm_native::resources::{Resource, resource};
 
 #[app_env("native_extension_demo")]
@@ -24,7 +24,7 @@ fn app_env_exception(error: AppEnvError) -> Exception {
         AppEnvError::Decode { .. } => "invalid_increment_scale",
         AppEnvError::Lookup { .. } => "application_environment_unavailable",
     };
-    Exception::error(Term::atom(Atom::known(reason)))
+    Exception::error(Term::atom(atom(reason)))
 }
 
 /// Create a counter resource. The returned term can be retained by BEAM code

@@ -30,10 +30,6 @@ struct RunReport {
     shutdown: ShutdownOutcome,
 }
 
-fn atom(name: &str) -> Atom {
-    Atom::known(name)
-}
-
 fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     // Thread processes are deliberately scarce. A blocking integration should
     // meet a visible admission limit instead of quietly creating more threads.
