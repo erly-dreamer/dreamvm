@@ -9,7 +9,9 @@
 use std::future::Future;
 use std::time::Duration;
 
+use dreamvm_process::OffVmRemoteCallTarget;
 use dreamvm_sched::{RunResult, Scheduler};
+use dreamvm_term::{Pid as DreamPid, Term};
 
 use crate::{DreamNode, NodeCoordError};
 
@@ -46,8 +48,10 @@ impl DreamNode {
         // A spawn reply must install its link/monitor state before a same-batch
         // child exit is propagated.
         flush_pending_dist_links(self, scheduler).await;
+        flush_pending_off_vm_remote_calls(self, scheduler).await;
         flush_pending_dist_monitors(self, scheduler).await;
         flush_pending_dist_sends(self, scheduler).await;
+        flush_pending_off_vm_remote_demonitors(self, scheduler).await;
         flush_pending_dist_demonitors(self, scheduler).await;
         flush_pending_dist_exits(self, scheduler).await;
         flush_pending_dist_spawn_requests(self, scheduler).await;
@@ -161,6 +165,88 @@ async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler: &mut Sched
             // (a dropped receiver -- the trapped BIF gave up -- is ignored); the
             // native net_kernel host's callback replies the `'$gen_call'`.
             reply(connected);
+        }
+    }
+}
+
+/// Establish and send each off-VM remote call as one ordered operation.
+async fn flush_pending_off_vm_remote_calls(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler
+        .process_table_mut()
+        .take_pending_off_vm_remote_calls();
+    for call in pending {
+        if !scheduler.process_table().has_channel_alias(&call.ref_) {
+            continue;
+        }
+
+        let target_node = call.target.node_name().to_owned();
+        let monitor = node
+            .send_channel_monitor_p(&call.wire_watcher, &call.target, call.ref_.clone())
+            .await;
+        if !matches!(monitor, Ok(true)) {
+            if monitor.is_err() {
+                let inbox = scheduler.dist_inbox_sender();
+                node.fail_uncertain_connection(&target_node, &inbox);
+            }
+            scheduler
+                .process_table_mut()
+                .complete_channel_alias_server_down(
+                    &call.ref_,
+                    Term::atom(erly_symbols::Atom::known("noconnection")),
+                );
+            continue;
+        }
+
+        scheduler
+            .process_table_mut()
+            .establish_off_vm_remote_call(&call);
+        let from = DreamPid::new(call.wire_watcher.clone());
+        let sent = match &call.target {
+            OffVmRemoteCallTarget::Pid(pid) => {
+                node.send(pid, &call.envelope, Some(&from), None).await
+            }
+            OffVmRemoteCallTarget::Name { node: peer, name } => {
+                node.send_reg(peer.as_str(), name.as_str(), &call.envelope, &from)
+                    .await
+            }
+        };
+        if sent.is_ok() {
+            continue;
+        }
+
+        let rollback = node
+            .rollback_channel_monitor_p(&target_node, &call.ref_)
+            .await;
+        scheduler
+            .process_table_mut()
+            .forget_established_off_vm_remote_call(&call.ref_);
+        scheduler
+            .process_table_mut()
+            .complete_channel_alias_server_down(
+                &call.ref_,
+                Term::atom(erly_symbols::Atom::known("noconnection")),
+            );
+        if !matches!(rollback, Ok(true)) {
+            let inbox = scheduler.dist_inbox_sender();
+            node.fail_uncertain_connection(&target_node, &inbox);
+        }
+    }
+}
+
+/// Retire connection monitors after a reply or local cancellation consumes
+/// the corresponding off-VM alias.
+async fn flush_pending_off_vm_remote_demonitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler
+        .process_table_mut()
+        .take_pending_off_vm_remote_demonitors();
+    for entry in pending {
+        if !matches!(
+            node.rollback_channel_monitor_p(&entry.target_node, &entry.ref_)
+                .await,
+            Ok(true)
+        ) {
+            let inbox = scheduler.dist_inbox_sender();
+            node.fail_uncertain_connection(&entry.target_node, &inbox);
         }
     }
 }

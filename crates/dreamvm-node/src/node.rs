@@ -19,14 +19,18 @@ use dreamvm_sched::NativeCallbackHandle;
 
 use crate::epmd_dispatch::{self, AddressResolution, ListenPort, StartLinkOutcome};
 use dreamvm_distribution::{
-    DEFAULT_DIST_BUF_BUSY_LIMIT, DistError, DistListenerHandle, DistTlsConfig, LocalNodeIdentity,
-    NodeDownCause, PeerConnection,
+    DEFAULT_DIST_BUF_BUSY_LIMIT, DistError, DistListenerHandle, DistLocalMonitorEntry,
+    DistLocalMonitorRecipient, DistTlsConfig, LocalNodeIdentity, NodeDownCause, PeerConnection,
 };
 use dreamvm_host_runtime::{PgHostHandle, PgOutboundEvents};
 use dreamvm_process::signal_queue::Signal;
-use dreamvm_process::{ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable};
-use dreamvm_resources::{DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject};
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term};
+use dreamvm_process::{
+    ExitReason, MonitorNodesOpts, NodeTypeOpt, OffVmRemoteCallTarget, ProcessTable,
+};
+use dreamvm_resources::{
+    DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject, DistMonitorRecipient,
+};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term};
 use erly_erldist_tokio::MonitorTarget;
 use erly_symbols::{NodeName, Pid as ErlPid, Ref as ErlRef};
 use futures_util::future::join_all;
@@ -147,8 +151,31 @@ struct PendingRestartFanout {
     node: String,
     /// `(local_pid, remote_pid)` pairs from the old connection's `dist_links`.
     link_pairs: Vec<(ErlPid, ErlPid)>,
-    /// `(watcher, ref_, target)` triples from the old connection's `local_monitors`.
-    local_monitors: Vec<(ErlPid, ErlRef, MonitorTarget)>,
+    /// Exact local-origin monitors from the old physical connection.
+    local_monitors: Vec<DistLocalMonitorEntry>,
+}
+
+fn local_monitor_events(
+    entries: Vec<DistLocalMonitorEntry>,
+) -> Vec<(DistMonitorRecipient, DreamRef, DistMonitorObject)> {
+    entries
+        .into_iter()
+        .map(|entry| {
+            let recipient = match entry.recipient {
+                DistLocalMonitorRecipient::Process(pid) => {
+                    DistMonitorRecipient::Process(DreamPid::new(pid))
+                }
+                DistLocalMonitorRecipient::ChannelAlias { .. } => {
+                    DistMonitorRecipient::ChannelAlias
+                }
+            };
+            let target = match entry.wire_target {
+                MonitorTarget::Pid(pid) => DistMonitorObject::Pid(DreamPid::new(pid)),
+                MonitorTarget::Name(name) => DistMonitorObject::Name(name.as_str().to_owned()),
+            };
+            (recipient, DreamRef::new(entry.ref_), target)
+        })
+        .collect()
 }
 
 /// Monotonic counter for `connection_id` tracking.
@@ -1809,8 +1836,7 @@ impl DreamNode {
         true
     }
 
-    /// Record the last-seen creation for a peer; queue stale-pid cleanup if the
-    /// creation changed (peer restarted).
+    /// Record the last-seen creation and queue cleanup for a replaced connection.
     ///
     /// Called from [`fold_peer`](Self::fold_peer) before the pool entry is
     /// replaced.  Factored out so unit tests can exercise the creation-tracking
@@ -1820,12 +1846,11 @@ impl DreamNode {
     ///
     /// 1. If no prior creation is recorded for `node`, just record `new_creation`
     ///    (first connection; no stale data).
-    /// 2. If the recorded creation equals `new_creation`, nothing to do (same
-    ///    incarnation -- a transient disconnect that reconnected without restart).
-    /// 3. If the recorded creation differs from `new_creation`, the peer restarted.
-    ///    Extract any stale link/monitor data from the existing pool entry and enqueue
-    ///    a [`PendingRestartFanout`] so [`poll_all`](Self::poll_all) delivers the
-    ///    `noconnection` EXIT / DOWN signals to affected local processes.
+    /// 2. If a physical connection is being replaced, extract all link and
+    ///    monitor state from that old connection and enqueue a
+    ///    [`PendingRestartFanout`]. A same-creation replacement still tears down
+    ///    the old connection's monitor set; carrying it into the new socket
+    ///    would strand calls forever.
     ///
     /// The `peer_creations` map is always updated to `new_creation` at the end.
     ///
@@ -1835,27 +1860,16 @@ impl DreamNode {
     /// `erts/emulator/beam/dist.c::erts_do_net_exits` for stale-pid cleanup on
     /// connection loss.
     fn check_peer_restart(&mut self, node: &str, new_creation: u32) {
-        let prev_creation = self.peer_creations.get(node).copied();
-
-        if let Some(prev) = prev_creation
-            && prev != new_creation
-        {
-            // Peer restarted with a new creation.  Extract stale link/monitor
-            // data from the OLD pool entry (if any) before it is replaced.
-            // A pool entry may not exist when the creation map was populated
-            // by a prior connection that was later removed via nodedown_fanout;
-            // in that case there is nothing to clean up.
-            if let Some(old_peer) = self.pool.get(node) {
-                let link_pairs = old_peer.conn.dist_links.links_on_nodedown();
-                let local_monitors = old_peer.conn.local_monitors.downs_on_nodedown();
-                if !link_pairs.is_empty() || !local_monitors.is_empty() {
-                    self.pending_restart_fanouts
-                        .push_back(PendingRestartFanout {
-                            node: node.to_owned(),
-                            link_pairs,
-                            local_monitors,
-                        });
-                }
+        if let Some(old_peer) = self.pool.get(node) {
+            let link_pairs = old_peer.conn.dist_links.links_on_nodedown();
+            let local_monitors = old_peer.conn.local_monitors.entries_on_nodedown();
+            if !link_pairs.is_empty() || !local_monitors.is_empty() {
+                self.pending_restart_fanouts
+                    .push_back(PendingRestartFanout {
+                        node: node.to_owned(),
+                        link_pairs,
+                        local_monitors,
+                    });
             }
         }
         // Record (or update) the last-seen creation for this peer.
@@ -2193,6 +2207,68 @@ impl DreamNode {
         } else {
             Ok(false)
         }
+    }
+
+    /// Establish the connection-owned monitor for one off-VM remote call.
+    pub async fn send_channel_monitor_p(
+        &mut self,
+        wire_watcher: &ErlPid,
+        target: &OffVmRemoteCallTarget,
+        ref_: ErlRef,
+    ) -> Result<bool, NodeCoordError> {
+        let target_node = target.node_name();
+        let local_id = self.local_identity();
+        let Some(peer) = self.pool.get_mut(target_node) else {
+            return Ok(false);
+        };
+        match target {
+            OffVmRemoteCallTarget::Pid(pid) => {
+                peer.conn
+                    .send_channel_monitor_p(wire_watcher, pid, ref_, local_id.as_ref())
+                    .await
+            }
+            OffVmRemoteCallTarget::Name { node, name } => {
+                let placeholder = ErlPid::new(node.clone(), 0, 0, 0);
+                peer.conn
+                    .send_channel_monitor_p_named(
+                        wire_watcher,
+                        &placeholder,
+                        ref_,
+                        Some(name),
+                        local_id.as_ref(),
+                    )
+                    .await
+            }
+        }
+        .map_err(NodeCoordError::Transport)?;
+        Ok(true)
+    }
+
+    /// Roll back an established off-VM call monitor by its shared ref.
+    pub async fn rollback_channel_monitor_p(
+        &mut self,
+        target_node: &str,
+        ref_: &ErlRef,
+    ) -> Result<bool, NodeCoordError> {
+        let Some(peer) = self.pool.get_mut(target_node) else {
+            return Ok(false);
+        };
+        peer.conn
+            .rollback_channel_monitor_p(ref_)
+            .await
+            .map_err(NodeCoordError::Transport)
+    }
+
+    /// Tear down a peer whose monitor rollback could not be written.
+    pub(crate) fn fail_uncertain_connection(&mut self, peer_node: &str, inbox: &DistInboxSender) {
+        if !self.pool.contains_key(peer_node) {
+            return;
+        }
+        self.nodedown_fanout(peer_node, NodeDownCause::ConnectionClosed, inbox);
+        if let Some(host) = &self.pg_host {
+            let _ = host.peer_disconnected(peer_node);
+        }
+        self.pool.remove(peer_node);
     }
 
     /// Bind a reserved inbound registered-name monitor to the process selected
@@ -3326,25 +3402,7 @@ impl DreamNode {
                     .into_iter()
                     .map(|(local, remote)| (DreamPid::new(local), DreamPid::new(remote)))
                     .collect(),
-                local_monitors: fanout
-                    .local_monitors
-                    .into_iter()
-                    .map(|(watcher, ref_, target)| {
-                        use dreamvm_term::Ref as DreamRef;
-                        (
-                            DreamPid::new(watcher),
-                            DreamRef::new(ref_),
-                            match target {
-                                MonitorTarget::Pid(pid) => {
-                                    DistMonitorObject::Pid(DreamPid::new(pid))
-                                }
-                                MonitorTarget::Name(name) => {
-                                    DistMonitorObject::Name(name.as_str().to_owned())
-                                }
-                            },
-                        )
-                    })
-                    .collect(),
+                local_monitors: local_monitor_events(fanout.local_monitors),
             });
         }
 
@@ -3590,7 +3648,7 @@ impl DreamNode {
         let (link_pairs, local_monitors) = match self.pool.get(node) {
             Some(peer) => (
                 peer.conn.dist_links.links_on_nodedown(),
-                peer.conn.local_monitors.downs_on_nodedown(),
+                peer.conn.local_monitors.entries_on_nodedown(),
             ),
             None => (Vec::new(), Vec::new()),
         };
@@ -3636,22 +3694,7 @@ impl DreamNode {
                 .into_iter()
                 .map(|(local, remote)| (DreamPid::new(local), DreamPid::new(remote)))
                 .collect(),
-            local_monitors: local_monitors
-                .into_iter()
-                .map(|(watcher, ref_, target)| {
-                    use dreamvm_term::Ref as DreamRef;
-                    (
-                        DreamPid::new(watcher),
-                        DreamRef::new(ref_),
-                        match target {
-                            MonitorTarget::Pid(pid) => DistMonitorObject::Pid(DreamPid::new(pid)),
-                            MonitorTarget::Name(name) => {
-                                DistMonitorObject::Name(name.as_str().to_owned())
-                            }
-                        },
-                    )
-                })
-                .collect(),
+            local_monitors: local_monitor_events(local_monitors),
         });
     }
 
@@ -3752,7 +3795,7 @@ mod tests {
 
     use super::{
         DreamNode, PeerDirection, PendingRestartFanout, RECONNECT_BACKOFF_BASE,
-        RECONNECT_BACKOFF_CAP, ReconnectBackoff,
+        RECONNECT_BACKOFF_CAP, ReconnectBackoff, local_monitor_events,
     };
     use crate::error::NodeCoordError;
 
@@ -4700,7 +4743,7 @@ mod tests {
         //
         // Since `pool` is private we exercise the leg at the component
         // boundary: verify that `nodedown_fanout` correctly reads
-        // `local_monitors.downs_on_nodedown()` and pushes the DOWN.  The
+        // `local_monitors.entries_on_nodedown()` and pushes the DOWN.  The
         // `nodedown_fanout` test below does this via a peer not-in-pool path
         // (empty pool) and the subscriber path.  The integration test that
         // exercises the full leg 4 round-trip against a real peer is in the
@@ -4966,7 +5009,7 @@ mod tests {
             .push_back(PendingRestartFanout {
                 node: "peer@host".to_owned(),
                 link_pairs: link_table.links_on_nodedown(),
-                local_monitors: monitor_table.downs_on_nodedown(),
+                local_monitors: monitor_table.entries_on_nodedown(),
             });
 
         // poll_all Phase-0 drains pending_restart_fanouts and pushes NodeDown.
@@ -4992,28 +5035,7 @@ mod tests {
                         .into_iter()
                         .map(|(l, r)| (DreamPid::new(l), DreamPid::new(r)))
                         .collect(),
-                    local_monitors: fanout
-                        .local_monitors
-                        .into_iter()
-                        .map(|(w, r, t)| {
-                            (
-                                DreamPid::new(w),
-                                dreamvm_term::Ref::new(r),
-                                match t {
-                                    erly_erldist_tokio::MonitorTarget::Pid(pid) => {
-                                        dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(
-                                            pid,
-                                        ))
-                                    }
-                                    erly_erldist_tokio::MonitorTarget::Name(name) => {
-                                        dreamvm_resources::DistMonitorObject::Name(
-                                            name.as_str().to_owned(),
-                                        )
-                                    }
-                                },
-                            )
-                        })
-                        .collect(),
+                    local_monitors: local_monitor_events(fanout.local_monitors),
                 });
             }
 

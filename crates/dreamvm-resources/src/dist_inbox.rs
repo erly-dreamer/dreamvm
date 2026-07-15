@@ -833,6 +833,8 @@ impl DistInboxReceiver {
 ///
 /// Targeted events currently enter the first shard. [`DistEvent::NodeDown`]
 /// fans out to every shard so each scheduler can clean up its affected state.
+/// Channel-alias monitor completions are node-wide rather than process-owned,
+/// so only the first shard receives those entries.
 pub struct DistInboxRouter {
     shards: Vec<DistInboxSender>,
 }
@@ -854,17 +856,34 @@ impl DistInboxRouter {
     ///
     /// Targeted events currently go to `shards[0]`.
     /// [`DistEvent::NodeDown`] is an exception: it is cloned and pushed
-    /// to every shard so all schedulers process the nodedown fan-out.
+    /// to every shard so all schedulers process the process-owned fan-out.
+    /// Off-VM channel recipients stay on shard 0, where host operations and
+    /// other channel-alias events are applied.
     pub fn route(&self, event: DistEvent) {
-        if let DistEvent::NodeDown { .. } = &event {
-            // NodeDown must be processed by every scheduler.
-            for (i, shard) in self.shards.iter().enumerate() {
-                if i + 1 < self.shards.len() {
-                    shard.push(event.clone());
-                } else {
-                    shard.push(event);
-                    return;
-                }
+        if let DistEvent::NodeDown {
+            node,
+            cause,
+            is_hidden,
+            link_pairs,
+            local_monitors,
+        } = &event
+        {
+            let process_only = DistEvent::NodeDown {
+                node: node.clone(),
+                cause: *cause,
+                is_hidden: *is_hidden,
+                link_pairs: link_pairs.clone(),
+                local_monitors: local_monitors
+                    .iter()
+                    .filter(|(recipient, _, _)| {
+                        matches!(recipient, DistMonitorRecipient::Process(_))
+                    })
+                    .cloned()
+                    .collect(),
+            };
+            self.shards[0].push(event);
+            for shard in self.shards.iter().skip(1) {
+                shard.push(process_only.clone());
             }
         } else {
             self.shards[0].push(event);
@@ -988,6 +1007,48 @@ mod tests {
         });
         assert_eq!(rx1.drain().len(), 1, "shard 0 must receive NodeDown");
         assert_eq!(rx2.drain().len(), 1, "shard 1 must receive NodeDown");
+    }
+
+    #[test]
+    fn router_keeps_channel_nodedown_completion_on_shard_zero() {
+        let (tx1, rx1) = DistInbox::new();
+        let (tx2, rx2) = DistInbox::new();
+        let router = DistInboxRouter::new(vec![tx1, tx2]);
+        let node = erly_symbols::Atom::from_utf8(b"other@host").expect("atom");
+        let ref_ = Ref::new(erly_symbols::Ref::new(node, 0, &[1]).expect("ref"));
+        router.route(DistEvent::NodeDown {
+            node: "other@host".to_string(),
+            cause: DistInboxNodeDownCause::ConnectionClosed,
+            is_hidden: false,
+            link_pairs: vec![],
+            local_monitors: vec![
+                (
+                    DistMonitorRecipient::ChannelAlias,
+                    ref_.clone(),
+                    DistMonitorObject::Name("server".to_string()),
+                ),
+                (
+                    DistMonitorRecipient::Process(pid(7)),
+                    ref_,
+                    DistMonitorObject::Name("server".to_string()),
+                ),
+            ],
+        });
+
+        let primary = rx1.drain();
+        let [DistEvent::NodeDown { local_monitors, .. }] = primary.as_slice() else {
+            panic!("shard 0 must receive one NodeDown")
+        };
+        assert_eq!(local_monitors.len(), 2);
+        let sibling = rx2.drain();
+        let [DistEvent::NodeDown { local_monitors, .. }] = sibling.as_slice() else {
+            panic!("shard 1 must receive one NodeDown")
+        };
+        assert_eq!(local_monitors.len(), 1);
+        assert!(matches!(
+            local_monitors[0].0,
+            DistMonitorRecipient::Process(_)
+        ));
     }
 
     /// Flooding past the soft cap keeps the depth metric honest: the high-water

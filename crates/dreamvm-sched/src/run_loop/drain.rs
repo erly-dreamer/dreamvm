@@ -18,11 +18,14 @@ use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::{MonitorObject, Signal, SystemTaskKind};
 use dreamvm_process::{
     ExitReason, FiberCallTarget, FiberDeliver, FiberPark, MailboxAwaitResolution, MailboxAwaitState,
-    MonitorRef, MsgToken, PendingDistDemonitor, PendingDistLink, PendingDistMonitor,
-    PendingDistSpawnReply, PendingDistUnlink, ProcessStatus, RegName, SeqTraceToken, SpawnOpts,
+    MonitorRef, MsgToken, OffVmRemoteCallTarget, PendingDistDemonitor, PendingDistLink,
+    PendingDistMonitor, PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteCall,
+    ProcessStatus, RegName, SeqTraceToken, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
-use dreamvm_resources::{DistEvent, DistMonitorObject, socket_delivery};
+use dreamvm_resources::{
+    DistEvent, DistMonitorObject, DistMonitorRecipient, socket_delivery,
+};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
@@ -2825,7 +2828,7 @@ impl Scheduler {
                 from,
                 dest,
                 envelope,
-            } => self.apply_host_call(alias, from, dest, envelope.into_term()),
+            } => self.apply_host_call(alias, from, dest, envelope),
             HostOp::QuiescenceFence { ack } => self.kernel.defer_quiescence_ack(ack),
         }
     }
@@ -2838,7 +2841,13 @@ impl Scheduler {
     /// `reply_gen_call` local-alias route), then delivers the `'$gen_call'`
     /// envelope to the resolved server through the ordinary send path. A `None`
     /// deposit-pop means the caller cancelled before the drain saw this op.
-    fn apply_host_call(&mut self, alias: ErlRef, from: ErlPid, dest: SendDest, envelope: Term) {
+    fn apply_host_call(
+        &mut self,
+        alias: ErlRef,
+        from: ErlPid,
+        dest: SendDest,
+        envelope: dreamvm_term::OffHeapTerm,
+    ) {
         let sender = self.kernel.take_pending_eval(&alias);
         let Some(sender) = sender else {
             return;
@@ -2859,16 +2868,40 @@ impl Scheduler {
                     RegName::Pid(pid) => Some(pid),
                     RegName::Port(_) => None,
                 }),
-            SendDest::RemotePid(_)
-            | SendDest::RemoteName { .. }
-            | SendDest::AliasRef { .. }
-            | SendDest::LocalAliasRef { .. } => {
-                // Remote monitored completion is connection-owned and needs a
-                // distribution hook; preserve the existing remote call route
-                // until that hook is available rather than claiming a local
-                // monitor covers peer disconnects.
+            SendDest::RemotePid(pid) => {
+                self.kernel
+                    .table
+                    .insert_channel_alias(alias.clone(), sender);
+                self.kernel
+                    .table
+                    .queue_off_vm_remote_call(PendingOffVmRemoteCall {
+                        ref_: alias,
+                        wire_watcher: from,
+                        target: OffVmRemoteCallTarget::Pid(pid.clone()),
+                        envelope,
+                    });
+                return;
+            }
+            SendDest::RemoteName { node, name } => {
+                self.kernel
+                    .table
+                    .insert_channel_alias(alias.clone(), sender);
+                self.kernel
+                    .table
+                    .queue_off_vm_remote_call(PendingOffVmRemoteCall {
+                        ref_: alias,
+                        wire_watcher: from,
+                        target: OffVmRemoteCallTarget::Name {
+                            node: node.clone(),
+                            name: name.clone(),
+                        },
+                        envelope,
+                    });
+                return;
+            }
+            SendDest::AliasRef { .. } | SendDest::LocalAliasRef { .. } => {
                 self.kernel.table.insert_channel_alias(alias, sender);
-                self.apply_host_send(from, dest, envelope);
+                self.apply_host_send(from, dest, envelope.into_term());
                 return;
             }
         };
@@ -2882,7 +2915,9 @@ impl Scheduler {
             target.clone(),
             sender,
         ) {
-            Ok(()) => self.apply_host_send(from, SendDest::LocalPid(target), envelope),
+            Ok(()) => {
+                self.apply_host_send(from, SendDest::LocalPid(target), envelope.into_term())
+            }
             Err(sender) => {
                 sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
             }
@@ -4050,18 +4085,25 @@ impl Scheduler {
                 }
 
                 DistEvent::MonitorPExit {
-                    to,
+                    recipient,
                     ref_,
                     from,
                     reason,
                 } => {
-                    // Already stripped at collect time; unwrap wrapper only.
-                    let key = to.clone().into_inner();
                     let ref_ = self
                         .kernel
                         .table
                         .localize_ref_for_lookup(ref_.inner())
                         .into_owned();
+                    let reason = reason.into_term();
+                    let DistMonitorRecipient::Process(to) = recipient else {
+                        self.kernel
+                            .table
+                            .complete_channel_alias_server_down(&ref_, reason);
+                        continue;
+                    };
+                    // Already stripped at collect time; unwrap wrapper only.
+                    let key = to.into_inner();
                     if let Some(proc) = self.kernel.table.get_mut(&key) {
                         let object = match from {
                             DistMonitorObject::Pid(pid) => MonitorObject::Pid(pid),
@@ -4079,7 +4121,7 @@ impl Scheduler {
                         let signal = Signal::Down {
                             ref_id: ref_,
                             object,
-                            reason: reason.into_term(),
+                            reason,
                         };
                         proc.push_signal(signal);
                         self.kernel.table.pending_wakeups.push(key);

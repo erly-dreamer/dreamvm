@@ -224,6 +224,14 @@ impl AliasRegistry {
         }
     }
 
+    /// Whether `alias` is currently a live off-VM channel route.
+    pub fn contains_channel(&self, alias: &ErlRef) -> bool {
+        matches!(
+            self.alias_to_target.get(alias),
+            Some(AliasTarget::Channel(_))
+        )
+    }
+
     /// Remove a single alias (`erlang:unalias/1` or demonitor-with-flush).
     /// Returns the owner pid it was bound to for a process alias, if present. The
     /// priority-alias flag is cleared with it (a deactivated alias is neither

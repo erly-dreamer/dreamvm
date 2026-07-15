@@ -284,13 +284,13 @@ pub struct PeerConnection {
     ///
     /// Used by [`PeerConnection::route_events`] and
     /// [`PeerConnection::route_events_to_inbox`] to call
-    /// [`collect_dist_events`] with the live creation needed for stale-pid
+    /// [`collect_dist_events_for_recipient`] with the live creation needed for stale-pid
     /// detection.
     /// `0` means the local node has not yet registered with EPMD (client-only
     /// mode before the first connect, or a non-distributed VM); in that case
     /// `normalize_inbound_pid` falls back to accepting all non-zero creations.
     pub local_creation: u32,
-    /// The local node's name atom, used by [`collect_dist_events`] to identify
+    /// The local node's name atom, used by [`collect_dist_events_for_recipient`] to identify
     /// this-node pids/refs/ports nested in an inbound message payload and strip
     /// their wire creation back to the canonical `0` (the inbound inverse of the
     /// outbound `LocalNodeIdentity::resolve`). Node identity -- not creation
@@ -534,7 +534,7 @@ impl PeerConnection {
     ///
     /// The *second* phase: records connection-level link/monitor state, routes
     /// each `DistEvent::Message` by first collecting into a [`DreamDistEvent`]
-    /// via [`collect_dist_events`] (no `ProcessTable` touch), then applying via
+    /// via [`collect_dist_events_for_recipient`] (no `ProcessTable` touch), then applying via
     /// [`apply_events_to_table`], flushing any reply (e.g. `UNLINK_ID_ACK`)
     /// back over this connection, and reporting a close
     /// ([`DistEvent::Closed`]/[`DistEvent::BadFrame`]) as a [`NodeDownCause`] in

@@ -6,7 +6,7 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, MonitorNodesOpts, MonitorObject, ProcessTable};
-use dreamvm_resources::DistMonitorObject;
+use dreamvm_resources::{DistMonitorObject, DistMonitorRecipient};
 use dreamvm_term::{AtomIndex, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
@@ -698,11 +698,7 @@ pub(super) fn apply_nodedown_to_table(
     cause: dreamvm_resources::DistInboxNodeDownCause,
     is_hidden: bool,
     link_pairs: Vec<(dreamvm_term::Pid, dreamvm_term::Pid)>,
-    local_monitors: Vec<(
-        dreamvm_term::Pid,
-        dreamvm_term::Ref,
-        DistMonitorObject,
-    )>,
+    local_monitors: Vec<(DistMonitorRecipient, dreamvm_term::Ref, DistMonitorObject)>,
     table: &mut ProcessTable,
     atom_table: &AtomTable,
 ) {
@@ -737,7 +733,11 @@ pub(super) fn apply_nodedown_to_table(
     }
 
     // 2. Local-origin monitors -> Signal::Down { reason: noconnection }
-    for (watcher, ref_, remote_target) in local_monitors {
+    for (recipient, ref_, remote_target) in local_monitors {
+        let DistMonitorRecipient::Process(watcher) = recipient else {
+            table.complete_channel_alias_server_down(ref_.inner(), reason_atom.clone());
+            continue;
+        };
         let key = watcher.into_inner();
         let object = match remote_target {
             DistMonitorObject::Pid(pid) => MonitorObject::Pid(pid),
@@ -813,6 +813,18 @@ pub(super) fn apply_nodedown_to_table(
             proc.push_signal(signal);
             table.pending_wakeups.push(key);
         }
+    }
+
+    // 2.6. Calls that had not yet reached monitor establishment belong to the
+    // dropped connection attempt too. Never let them cross an incarnation
+    // boundary and attach to a replacement peer with the same node name.
+    let (stale_calls, keep): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut table.pending_off_vm_remote_calls)
+            .into_iter()
+            .partition(|call| call.target.node_name() == node);
+    table.pending_off_vm_remote_calls = keep;
+    for call in stale_calls {
+        table.complete_channel_alias_server_down(&call.ref_, reason_atom.clone());
     }
 
     // 3. monitor_nodes subscribers -> {nodedown, Node[, Info]}

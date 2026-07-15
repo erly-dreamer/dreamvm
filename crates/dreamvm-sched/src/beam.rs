@@ -5403,7 +5403,9 @@ mod tests {
         let reason = Term::atom_indexed(sched.env.atom_table().intern("normal").unwrap());
 
         sched.apply_dist_events(vec![DistEvent::MonitorPExit {
-            to: DreamPid::new(watcher_pid.clone()),
+            recipient: dreamvm_resources::DistMonitorRecipient::Process(DreamPid::new(
+                watcher_pid.clone(),
+            )),
             ref_: DreamRef::new(ref_),
             from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(watched)),
             reason: off(reason),
@@ -5439,7 +5441,7 @@ mod tests {
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::MonitorPExit {
-            to: DreamPid::new(dead),
+            recipient: dreamvm_resources::DistMonitorRecipient::Process(DreamPid::new(dead)),
             ref_: DreamRef::new(ref_),
             from: dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(watched)),
             reason: off(reason),
@@ -5449,6 +5451,104 @@ mod tests {
             sched.process_table_mut().take_pending_wakeups().is_empty(),
             "MonitorPExit to dead pid must not record a wakeup"
         );
+    }
+
+    #[test]
+    fn apply_monitor_p_exit_channel_completes_exact_server_reason() {
+        use std::sync::{Arc, Mutex};
+
+        use dreamvm_process::CompletionSender;
+        use dreamvm_term::Ref as DreamRef;
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let ref_ = make_erl_ref_sched(89);
+        let watched = make_erl_pid_remote("remote@host");
+        let reason = Term::atom_indexed(sched.env.atom_table().intern("noproc").unwrap());
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let outcomes_w = Arc::clone(&outcomes);
+        sched.process_table_mut().insert_channel_alias(
+            ref_.clone(),
+            CompletionSender::new_monitored(move |outcome| {
+                outcomes_w.lock().expect("outcome lock").push(outcome)
+            }),
+        );
+
+        sched.apply_dist_events(vec![DistEvent::MonitorPExit {
+            recipient: dreamvm_resources::DistMonitorRecipient::ChannelAlias,
+            ref_: DreamRef::new(ref_.clone()),
+            from: dreamvm_resources::DistMonitorObject::Pid(dreamvm_term::Pid::new(watched)),
+            reason: off(reason.clone()),
+        }]);
+
+        assert_eq!(
+            *outcomes.lock().expect("outcome lock"),
+            vec![Err(off(reason))]
+        );
+        assert!(!sched.process_table().has_channel_alias(&ref_));
+        assert!(
+            sched
+                .process_table_mut()
+                .take_pending_off_vm_remote_demonitors()
+                .is_empty(),
+            "a terminal monitor exit must not send a redundant demonitor"
+        );
+    }
+
+    #[test]
+    fn nodedown_finishes_unestablished_remote_call_before_reconnect() {
+        use std::sync::{Arc, Mutex};
+
+        use dreamvm_process::{
+            CompletionSender, OffVmRemoteCallTarget, PendingOffVmRemoteCall,
+        };
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        let ref_ = make_erl_ref_sched(90);
+        let local = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("atom");
+        let peer = "remote@host"
+            .parse::<erly_symbols::Atom>()
+            .expect("atom");
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let outcomes_w = Arc::clone(&outcomes);
+        sched.process_table_mut().insert_channel_alias(
+            ref_.clone(),
+            CompletionSender::new_monitored(move |outcome| {
+                outcomes_w.lock().expect("outcome lock").push(outcome)
+            }),
+        );
+        sched
+            .process_table_mut()
+            .queue_off_vm_remote_call(PendingOffVmRemoteCall {
+                ref_: ref_.clone(),
+                wire_watcher: ErlPid::new(local, 0, 90, 0),
+                target: OffVmRemoteCallTarget::Pid(ErlPid::new(peer, 9, 0, 0)),
+                envelope: off(Term::from(90i64)),
+            });
+
+        sched.apply_dist_events(vec![DistEvent::NodeDown {
+            node: "remote@host".to_string(),
+            cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+            is_hidden: false,
+            link_pairs: vec![],
+            local_monitors: vec![],
+        }]);
+
+        let noconnection = Term::atom_indexed(
+            sched
+                .env
+                .atom_table()
+                .intern("noconnection")
+                .expect("atom"),
+        );
+        assert_eq!(
+            *outcomes.lock().expect("outcome lock"),
+            vec![Err(off(noconnection))]
+        );
+        assert!(sched.process_table().pending_off_vm_remote_calls.is_empty());
     }
 
     /// A cross-scheduler `Monitor` whose target is already DEAD delivers an
@@ -6481,7 +6581,7 @@ mod tests {
             cause: DistInboxNodeDownCause::ConnectionClosed,
             link_pairs: vec![(DreamPid::new(linker.clone()), DreamPid::new(remote.clone()))],
             local_monitors: vec![(
-                DreamPid::new(watcher.clone()),
+                dreamvm_resources::DistMonitorRecipient::Process(DreamPid::new(watcher.clone())),
                 DreamRef::new(monitor_ref.clone()),
                 dreamvm_resources::DistMonitorObject::Pid(DreamPid::new(remote.clone())),
             )],

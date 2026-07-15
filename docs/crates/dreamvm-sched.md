@@ -347,6 +347,15 @@ state once. ETS and port break views still need an ownership-aware node-wide
 strategy. A host must not take a lock around the process table or invent a
 second name, pid, or mailbox registry.
 
+Remote direct calls retain the same monitored-call contract. The scheduler
+queues one detached record containing the exact pid or registered-name target,
+the request, and the shared monitor/alias reference. The node driver then
+establishes `DOP_MONITOR_P` before sending the request. Remote `DOWN`, node
+loss, reply, and cancellation converge on the one-shot alias, including the
+window before the driver has established the monitor. Channel-wide node-down
+completions stay on scheduler shard 0; process-owned cleanup still fans out to
+every resident scheduler.
+
 Terms queued beyond a process slot must not retain pointers into that
 process's movable heap. Distribution payloads and other cross-boundary terms
 must be detached or included in the producer's GC root set until ownership is

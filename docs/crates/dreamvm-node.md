@@ -236,6 +236,7 @@ When a peer disappears, node-down handling queues:
 - `noconnection` or `net_tick_timeout` exits for local processes linked to
   remote pids;
 - matching `DOWN` signals for local-origin monitors; and
+- exact server-down completions for off-VM monitored calls; and
 - node-down messages for `monitor_nodes` subscribers.
 
 When a local process exits, `exit_local_process` performs local process-table
@@ -243,10 +244,12 @@ cleanup and sends reverse exit and monitor signals to remote peers.
 `flush_local_link_exit` is the narrower form used when the scheduler already
 performed local cleanup.
 
-Peer creations are tracked across reconnects. A changed creation denotes a new
-node incarnation, so stale links and monitors from the old connection are
-retired even when the pool entry is replaced without an observable absent
-state.
+Peer creations are tracked across reconnects, but cleanup follows physical
+connection ownership rather than creation alone. Replacing a pooled connection
+retires its links and monitors even when the new handshake reports the same
+creation; otherwise an off-VM call could remain attached to a socket that no
+longer exists. A changed creation additionally identifies a new node
+incarnation.
 
 ## Identity and wire compatibility
 

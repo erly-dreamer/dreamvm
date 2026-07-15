@@ -73,6 +73,14 @@ The table also owns a `TimerWheel` for its resident processes. A migration
 moves the `Process` and its live receive timer together; leaving the timer on
 the old scheduler would make a legal receive timeout disappear.
 
+Off-VM calls to remote BEAM servers use one reference as both the reply alias
+and the distribution monitor reference. The table keeps the request as one
+pending record until the node driver establishes the monitor and sends the
+request in that order. Reply or cancellation before establishment simply
+removes the pending record. After establishment it queues connection-owned
+demonitor cleanup. A terminal monitor exit or node-down consumes the reply
+alias without sending a redundant demonitor.
+
 Exit cleanup is two-sided. Removing a process must also release its registered
 name and aliases, remove its live-set and inbox-directory entries, unlink its
 peers, notify its monitors, and cancel or invalidate pending timer state.
