@@ -1,57 +1,85 @@
-//! erpc spawn-request host, generic over the
-//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam (ADR 0034).
+//! Answer inbound `erpc:call` requests from a blocking (thread-pool) Rust node.
 //!
-//! An [`ErpcHost`] reacts to inbound `SubstrateEvent::SpawnRequest` events with
-//! MFA `erpc:execute_call/4`, dispatches them to a consumer-supplied callback on
-//! a crossbeam thread pool, and replies via the OTP erpc wire protocol:
+//! [`ErpcHost`] reacts to inbound spawn-request events whose MFA is
+//! `erpc:execute_call/4`, dispatches the consumer's callback on a crossbeam
+//! thread pool, and replies over the OTP erpc wire protocol: a local pid is
+//! allocated and reported as `Accepted`, then the call result is delivered as
+//! `exit(pid, {Ref, return, ReturnValue})` for the caller's `erpc:call` to
+//! unwrap.
 //!
-//! 1. `SpawnResponse::Accepted { pid }` -- a local pid allocated for the spawned
-//!    process, sent via `NodeSubstrate::reply_spawn_request`.
-//! 2. `exit(pid, {Ref, return, ReturnValue})` -- the monitor-down delivery that
-//!    the OTP caller's `erpc:call` unwraps as the return value.
+//! ## Quick start
 //!
-//! The same host logic serves `erly-node-blocking`, `erly-node-tokio`, and a
-//! bring-your-own cooperative scheduler (DREAM): there is no installed
-//! spawn-handler; every inbound request surfaces as an event the host answers in
-//! the consumer's own event loop.
+//! ```ignore
+//! use erly_erpc_host_blocking::ErpcHost;
+//! use erly_etf::Term;
+//! use erly_symbols::Atom;
+//! use erly_node_blocking::{Node, NodeConfig};
+//! use std::time::Duration;
 //!
-//! # Wire protocol
+//! let mut node = Node::start_no_epmd(NodeConfig::default())?;
 //!
-//! OTP's `erpc:call/4` uses the dist `SPAWN_REQUEST` / `SPAWN_REPLY` pair
-//! (requires `DFLAG_SPAWN`, introduced in OTP 23). The spawned process exits
-//! with a structured term that carries the call result:
+//! // Each inbound erpc:call runs this closure on a worker thread; its `Term`
+//! // return value becomes the caller's erpc:call result.
+//! let mut host = ErpcHost::build(|call| {
+//!     let _ = (call.module, call.function, call.args);
+//!     Term::Atom(Atom::known("ok"))
+//! }, 4);
 //!
-//! | Outcome         | Exit reason tuple                         |
-//! |-----------------|-------------------------------------------|
-//! | Normal return   | `{Ref, return, ReturnValue}`              |
-//! | throw           | `{Ref, throw, Reason}`                    |
-//! | exit            | `{Ref, exit, Reason}`                     |
-//! | error           | `{Ref, error, Reason, StackTrace}`        |
+//! loop {
+//!     let events = node.poll(Duration::from_millis(100));
+//!     host.handle_node_events(&events, &mut node)?;
+//!     host.drain_results(&mut node)?;
+//! }
+//! ```
 //!
-//! `ErpcHost` produces only the `return` and `error` shapes. The consumer's
-//! handler returns a `Term` on success; panics are translated to
-//! `{Ref, error, erpc_panic, []}`.
+//! ## Background
 //!
-//! # Scope reduction
+//! OTP's `erpc:call/4` (introduced in OTP 23 as the stricter successor to the
+//! older `rpc` module) spawns a process on the peer node via the dist
+//! `SPAWN_REQUEST` / `SPAWN_REPLY` pair and reads the return value out of the
+//! spawned process's exit reason. A Rust-side node that wants to *answer*
+//! `erpc:call` must allocate a pid for each request, run the user's code, and
+//! deliver the result as a monitor-down exit signal.
 //!
-//! Shipped in the initial release:
-//! - Basic spawn-and-reply path via the `SubstrateEvent::SpawnRequest` event.
-//! - Thread pool via crossbeam channels.
+//! If you are coming from Rust: in Erlang, a remote function call is not an
+//! HTTP-style request/response. The caller spawns a process on the peer node,
+//! monitors it, and reads the return value from the process's exit reason.
+//! This host implements the peer (server) side of that exchange.
 //!
-//! Deferred (see `docs/crates/erly-erpc-host-blocking.md` Out-of-scope):
-//! - Alias-reply pattern (OTP 24+ `{alias, MRef}` tag).
-//! - Reply-mode flags (`no_reply`, `error_only`).
-//! - `noconnection` handling.
-//! - `spawn_request_abandon` (OTP 26+).
+//! The host dispatches each accepted call to a worker thread from a bounded
+//! crossbeam pool; the consumer's handler is an ordinary `Fn(ErpcCall) -> Term`
+//! closure, with no async runtime required. The substrate-facing methods are
+//! generic over [`erly_node_substrate::NodeSubstrate`], so a custom substrate
+//! can drive the same host; [`ErpcHost::handle_node_events`] is the ready-made
+//! bridge for `erly-node-blocking`'s `Node`.
 //!
-//! # OTP version compatibility
+//! ## Main entry points
 //!
-//! Requires OTP 23+ (erpc + `DFLAG_SPAWN`). Peer-OTP range pinned in
-//! `docs/crates/erly-erpc-host-blocking.md`.
+//! - [`ErpcHost`] - the host handle. Construct via [`ErpcHost::build`].
+//! - [`ErpcHost::handle_node_events`] - feed drained `NodeEvent`s from the
+//!   blocking `Node` into the host.
+//! - [`ErpcHost::drain_results`] - deliver completed call results as exit
+//!   signals via the substrate.
+//! - [`ErpcCall`] - the decoded inbound request handed to your handler.
+//! - [`ErpcHostError`] - typed errors from substrate operations.
 //!
-//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Generic over
-//! `erly-node-substrate` (layer 6); depends on `erly-node-blocking` (layer 7)
-//! for the concrete `handle_node_events` bridge.
+//! ## Related crates
+//!
+//! - `erly-erpc-host-tokio` - the async sibling, which dispatches handlers via
+//!   `tokio::spawn` instead of a thread pool.
+//! - `erly-node-blocking` - the blocking node whose events this host binds to.
+//! - `erly-node-substrate` - the runtime abstraction the host logic is generic
+//!   over.
+//!
+//! ## Runtime stance
+//!
+//! Blocking. Handler closures run on a fixed-size crossbeam worker thread pool
+//! (set at construction); panics in a handler are caught and reported as
+//! `{Ref, error, erpc_panic, [{M, F, A, []}]}`. The host-facing methods
+//! (`handle_event`, `handle_node_events`, `drain_results`) are synchronous.
+//!
+//! Requires OTP 23+ on the peer (`erpc` and the `DFLAG_SPAWN` capability).
+//! The host emits only the `return` and `error` exit-reason shapes.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

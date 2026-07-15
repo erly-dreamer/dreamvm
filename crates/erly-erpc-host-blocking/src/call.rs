@@ -1,44 +1,28 @@
-//! [`ErpcCall`]: decoded inbound `erpc:call` request.
+//! The decoded inbound `erpc:call` request handed to a host handler.
 
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid, Ref};
 
 /// A decoded inbound `erpc:call` request.
 ///
-/// The erpc protocol spawns `erpc:execute_call(Ref, M, F, A)` on the target
-/// node. The spawned process exits with `{Ref, return, Result}` on success,
-/// which arrives at the caller as a `'DOWN'` monitor message carrying the exit
-/// reason. `ErpcHost` builds this exit term; the consumer supplies the return
-/// value via the handler function.
+/// Produced by the host from a `SpawnRequest` whose MFA is
+/// `erpc:execute_call/4`. The argument list `[Ref, Module, Function, Args]`
+/// is unpacked into typed fields; your handler receives the ready-made value
+/// and returns a [`Term`] that becomes the caller's `erpc:call` result.
 ///
-/// # Wire protocol
-///
-/// OTP callers issue a `SPAWN_REQUEST` with MFA `erpc:execute_call/4` and
-/// args `[Res, M, F, ArgList]` where:
-///
-/// - `Res` -- erpc correlation reference (distinct from the spawn request's
-///   own `Ref`; the spawn `Ref` is the monitor ref the caller's `'DOWN'`
-///   carries, but the `Res` ref is embedded in the exit-reason tuple).
-/// - `M` -- module atom.
-/// - `F` -- function atom.
-/// - `ArgList` -- argument list term; the spawned process calls `apply(M, F, ArgList)`.
-///
-/// Reference: `erpc.erl:305-306` (spawn_request call site);
-/// `erpc.erl:1260-1278` (execute_call/4 body).
+/// This type is shared with `erly-erpc-host-tokio`; only the host machinery
+/// that produces and consumes it differs between runtimes.
 #[derive(Debug, Clone)]
 pub struct ErpcCall {
-    /// erpc correlation reference embedded in the exit-reason tuple.
-    ///
-    /// The `ErpcHost` uses this to build `{Ref, return, ReturnValue}` as the
-    /// exit reason. Do not confuse this with the spawn request's own `Ref`.
+    /// The erpc correlation reference. Echoed in the exit-reason tuple so the
+    /// caller can match the reply to its request.
     pub ref_: Ref,
-    /// Module to call.
+    /// The module the caller asked to invoke.
     pub module: Atom,
-    /// Function to call.
+    /// The function the caller asked to invoke.
     pub function: Atom,
-    /// Argument list term. Typically `Term::Nil` (zero args) or
-    /// `Term::List { .. }`. The consumer destructures this as needed.
+    /// The argument list the caller supplied, as an opaque term.
     pub args: Term,
-    /// The requesting process's pid.
+    /// The pid of the requesting (remote) process.
     pub from: Pid,
 }

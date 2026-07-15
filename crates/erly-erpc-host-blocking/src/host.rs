@@ -1,5 +1,6 @@
-//! [`ErpcHost`]: handles inbound `erpc:call` spawn requests, generic over the
-//! [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam (ADR 0034).
+//! The [`ErpcHost`] handle: answers inbound `erpc:call` spawn requests by
+//! dispatching consumer closures on a crossbeam thread pool and replying
+//! through the [`NodeSubstrate`](erly_node_substrate::NodeSubstrate) seam.
 
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -31,56 +32,38 @@ struct WorkItem {
 // ErpcHost
 // ---------------------------------------------------------------------------
 
-/// Handles inbound `erpc:call` requests, generic over the substrate.
+/// Answers inbound `erpc:call` requests, generic over the substrate.
 ///
 /// `ErpcHost` reacts to [`SubstrateEvent::SpawnRequest`] events whose MFA is
-/// `erpc:execute_call/4`, dispatches the call to a consumer-supplied callback on
-/// a crossbeam thread pool, and replies via the OTP erpc wire protocol:
+/// `erpc:execute_call/4`, dispatches the consumer's closure on a crossbeam
+/// worker thread, and replies via the OTP erpc wire protocol:
 ///
-/// 1. `SpawnResponse::Accepted { pid }` -- a local pid allocated for the spawned
-///    process, sent via [`NodeSubstrate::reply_spawn_request`].
-/// 2. `exit(pid, {Ref, return, ReturnValue})` -- the monitor-down delivery that
-///    the OTP caller's `erpc:call` unwraps as the return value.
+/// 1. `SpawnResponse::Accepted { pid }` -- a local pid allocated for the
+///    spawned process, sent via [`NodeSubstrate::reply_spawn_request`].
+/// 2. `exit(pid, {Ref, return, ReturnValue})` -- the monitor-down delivery
+///    that the OTP caller's `erpc:call` unwraps as the return value.
 ///
 /// For a panicking handler the result is
 /// `{Ref, error, erpc_panic, [{M, F, A, []}]}`.
 ///
-/// The same host logic serves `erly-node-blocking`, `erly-node-tokio`, and a
-/// bring-your-own cooperative scheduler (DREAM): the generic
-/// [`handle_event`](Self::handle_event) / [`drain_results`](Self::drain_results)
-/// run over any substrate; the concrete blocking
-/// [`handle_node_events`](Self::handle_node_events) convenience bridges a
-/// `NodeEvent::SpawnRequest` into a `SubstrateEvent::SpawnRequest`.
-///
 /// # Event-driven, no installed handler
 ///
 /// Every inbound `SPAWN_REQUEST` surfaces to the host as a
-/// `SubstrateEvent::SpawnRequest`; there is no synchronous spawn-handler
-/// callback. The host decides accept / refuse / dispatch in the consumer's
-/// event loop and replies by request ref (ADR 0034 follow-on). A non-erpc MFA
-/// (or malformed args) is refused immediately; an accepted call is dispatched to
-/// the pool and answered `Accepted` only once the work is queued.
+/// [`SubstrateEvent::SpawnRequest`]; there is no synchronous spawn-handler
+/// callback to install. The host decides accept or refuse inside the
+/// consumer's event loop and replies by request ref.
 ///
-/// # Drive loop integration
+/// # Drive loop
 ///
-/// ```ignore
-/// let mut host = ErpcHost::build(|call| {
-///     // consumer-supplied handler
-///     Term::Atom(Atom::known("ok"))
-/// }, 4);
-///
-/// loop {
-///     let events = node.poll(timeout);
-///     host.handle_node_events(&events, &mut node)?;
-///     host.drain_results(&mut node)?;
-/// }
-/// ```
+/// See the crate-root quick start for a complete blocking drive loop. The
+/// short shape: poll the [`Node`](erly_node_blocking::Node) for events, feed
+/// them in with [`handle_node_events`](Self::handle_node_events), then flush
+/// completed results with [`drain_results`](Self::drain_results) on every
+/// iteration.
 ///
 /// # OTP version compatibility
 ///
-/// `erpc:call` requires OTP 23+. The spawn-request path requires `DFLAG_SPAWN`
-/// negotiated during the dist handshake. See
-/// `docs/crates/erly-erpc-host-blocking.md`.
+/// `erpc:call` requires OTP 23+ (the `DFLAG_SPAWN` capability).
 pub struct ErpcHost {
     results_rx: Receiver<(Pid, Term)>,
     work_tx: Sender<WorkItem>,
@@ -89,7 +72,7 @@ pub struct ErpcHost {
 }
 
 impl ErpcHost {
-    /// Build an `ErpcHost` with a worker thread pool.
+    /// Build an [`ErpcHost`] with a worker thread pool.
     ///
     /// # Parameters
     ///
@@ -98,11 +81,10 @@ impl ErpcHost {
     ///   erpc error reply.
     /// - `worker_threads`: thread pool size (clamped to at least 1).
     ///
-    /// Unlike the pre-seam design, this returns just the host -- there is no
-    /// `SpawnHandler` to install in `NodeConfig`. The host is driven entirely by
-    /// `SubstrateEvent::SpawnRequest` events: feed them via
-    /// [`handle_event`](Self::handle_event) (generic) or
-    /// [`handle_node_events`](Self::handle_node_events) (concrete `Node`).
+    /// The host is driven entirely by [`SubstrateEvent::SpawnRequest`] events:
+    /// feed them via [`handle_event`](Self::handle_event) (generic) or
+    /// [`handle_node_events`](Self::handle_node_events) (concrete
+    /// [`Node`](erly_node_blocking::Node) bridge).
     pub fn build<F>(handler_fn: F, worker_threads: usize) -> Self
     where
         F: Fn(ErpcCall) -> Term + Send + Sync + 'static,
@@ -172,7 +154,7 @@ impl ErpcHost {
     /// `{spawn_reply, ReqId, error, Reason}` rather than monitoring a process
     /// that never emits a DOWN) and [`ErpcEvent::PoolShutdown`] is surfaced. All
     /// other event variants are ignored. The substrate-neutral entry point a
-    /// foreign driver (DREAM) calls.
+    /// foreign driver calls.
     pub fn handle_event<S: NodeSubstrate>(
         &mut self,
         substrate: &mut S,
