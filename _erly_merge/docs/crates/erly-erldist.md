@@ -140,8 +140,9 @@ public surface and the OTP-source-cited subset each item maps to.
 - SPAWN reply-side oracle scenarios (`spawn_reply_success`,
   `spawn_reply_error`): would require the probe to fabricate
   SPAWN_REPLY frames in response to OTP's SPAWN_REQUEST.
-  Request-side scenarios shipped in Wave 1; reply-side adds
-  when a caller demands typed reply-decode coverage.
+  Request-side scenarios shipped in Wave 1; reply-side probe
+  fabrication is deferred alongside the EXIT_TT / EXIT2_TT
+  scenarios (Open question 9) for the same engineering reason.
 
 ## Scope
 
@@ -1201,8 +1202,7 @@ crate does.
   plus state machines, `Send + Sync + 'static`. Adapter
   crates (`erly-erldist-blocking`, `erly-erldist-tokio`)
   own those choices; each adapter is a focused crate with
-  clear shape and purpose, shipping when its scope doc is
-  nailed down rather than on caller demand.
+  clear shape and purpose, not a surface this crate grows.
 - **DoS hardening.** Per the stewardship trust model, protocol
   crates trust authenticated peers (cookie-based) for the
   protocol's claims about identity and framing. We bound
@@ -1348,8 +1348,8 @@ crate does.
   call-site allocation cost matters (see Open questions,
   item 4).
 - **Benchmarks.** Deferred for v0.1. The oracle pins correctness;
-  benchmarks land when a caller surfaces a workload they need
-  to defend against. A Criterion target at
+  benchmarks are deferred per ADR 0015 until a caller surfaces a
+  workload the budget needs to defend against. A Criterion target at
   `crates/erly-erldist/benches/dist_throughput.rs` lands
   then with three input sizes: a single small `Send`, a
   thousand small `Send`s in a tight loop (warm-path
@@ -1552,24 +1552,25 @@ rather than kept for history.
    preserving `into_connection_with_remainder` path depending
    on whether its read buffer can straddle the handshake
    boundary.
-3. **`DistMessage` vs raw control tuple** (deferred;
-   escape-hatch shape design). v0.1 surfaces a typed enum;
-   callers cannot send arbitrary control-tuple shapes
-   through the connection. A
-   `Connection::send_raw(tuple: Term, payload: Option<Term>)`
-   escape hatch lands when a caller needs to speak
-   unsupported ops without us blessing every one in
-   `DistMessage`.
-4. **`Vec<DistEvent>` vs iterator return** (deferred;
-   profile-driven). The current surface is `Vec<DistEvent>`
-   per `feed_bytes` call, matching `erly-epmd`'s
+3. **`DistMessage` vs raw control tuple** (speculative
+   ergonomics). v0.1 surfaces a typed enum; callers cannot
+   send arbitrary control-tuple shapes through the connection.
+   A `Connection::send_raw(tuple: Term, payload: Option<Term>)`
+   escape hatch is sugar for power users who need to speak
+   unsupported ops without waiting for a `DistMessage` variant.
+   The typed surface is complete for every op in `enum dop`
+   that v0.1 supports; the escape hatch is costume until a
+   caller shows a concrete need to emit an op outside that set.
+4. **`Vec<DistEvent>` vs iterator return** (speculative
+   ergonomics; profile-driven). The current surface is
+   `Vec<DistEvent>` per `feed_bytes` call, matching `erly-epmd`'s
    `Vec`-returning ergonomics. For the warm post-handshake
    path, an `Iterator<Item = DistEvent>` shape avoids
    per-call allocation. The `erly-erldist-blocking` adapter
    keeps the `Vec` shape for v0.1 (its `DistConnection::poll`
    returns `Vec<DistEvent>`); resolved at the adapter layer
-   for now. Trigger: the warm-path Criterion benchmark shows
-   the allocation cost matters.
+   for now. Revisit if the warm-path Criterion benchmark
+   shows the allocation cost matters on a real workload.
 5. **Oracle scope: cross-version peers** (deferred; probe
    extension and CI bandwidth). The probe runs one OTP
    version (whatever `mise.toml` pins). Running against the
@@ -1577,14 +1578,16 @@ rather than kept for history.
    version-specific regressions. Trigger: CI bandwidth and
    the xtask multi-version probe work.
 6. **`Connection` keep-alive semantics on the state-machine
-   side** (deferred; timer-wheel design). The current release
-   owns no clock; the adapter's timer wheel emits
-   `send_tick()` and watches its own deadlines. A future
+   side** (speculative ergonomics; timer-wheel design). The
+   current release owns no clock; the adapter's timer wheel
+   emits `send_tick()` and watches its own deadlines. A future
    refinement could surface `DistEvent::TickDeadline` driven
    by the state machine's own logical-time input, similar to
-   how `quinn` handles timers. Trigger: an adapter author
-   finds the current split awkward; the timer-wheel layer is
-   the right place until then.
+   how `quinn` handles timers. This is sugar on the sans-io
+   posture (ADR 0002); the adapter-owned timer wheel is the
+   right layer unless an adapter author finds the current
+   split forces duplication that a state-machine timer
+   signal would eliminate.
 7. **Atom cache + fragments interaction** (resolved). The
    fragment reassembler parses the atom-cache header from the
    `'E'` frame as soon as that frame arrives, then buffers only
@@ -1623,7 +1626,7 @@ rather than kept for history.
    (the SPAWN_REPLY scenarios are deferred for the same
    reason). The audit-checklist entry in
    `docs/upstream-footguns.md` plus the inline comments in
-   `connection.rs` are the current mitigation. Trigger: a
+   `connection.rs` are the current mitigation. Revisit when a
    caller needs reply-direction `_TT` decode against
    bytes-from-OTP; lands alongside the SPAWN reply-side
    probe fabrication when that work happens.
@@ -1708,7 +1711,7 @@ rather than kept for history.
 
 ## Notes on design choices
 
-Four load-bearing decisions, surfaced because the
+Four design decisions, surfaced because the
 alternatives are tempting:
 
 - **State-machine struct, not free-function pairs.** v0.1
@@ -1749,7 +1752,7 @@ alternatives are tempting:
   invariant that the local identity is asserted (we know
   our creation; the peer's `name` is parsed and validated
   via `NodeName::parse`, and `creation` is read verbatim
-  from the wire). The distinction is load-bearing for the
+  from the wire). The distinction is essential for the
   peer-identity-source contract.
 
 ## Notes on shape
