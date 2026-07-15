@@ -2118,6 +2118,28 @@ fn daemon_check_resolves_config_prints_banner_and_exits_0() {
 }
 
 #[test]
+fn daemon_check_rejects_an_atom_limit_below_the_otp_minimum() {
+    dreamvm_cli()
+        .args(["daemon", "--check", "--", "+t", "8191"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "bad atom table size 8191; expected 8192..=16777216",
+        ));
+}
+
+#[test]
+fn daemon_check_rejects_an_atom_limit_above_dreams_representation() {
+    dreamvm_cli()
+        .args(["daemon", "--check", "--", "+t", "16777217"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "bad atom table size 16777217; expected 8192..=16777216",
+        ));
+}
+
+#[test]
 fn daemon_check_reads_dream_toml_node_into_banner() {
     // The dream.toml `node` (file rung) reaches the banner when no higher rung
     // overrides it -- proving the daemon drives the full B2 resolve path.

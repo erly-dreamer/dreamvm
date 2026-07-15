@@ -53,6 +53,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Args;
+use dreamvm_atom_table::{AtomTable, MAX_CAPACITY as MAX_ATOM_TABLE_CAPACITY};
 use dreamvm_bif_erlang as _;
 use dreamvm_config::{
     CliOverrides, CookieMode, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, EnvTuple,
@@ -82,6 +83,9 @@ use crate::{EXIT_EXCEPTION, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
 /// It is a ceiling, not a reservation: tokio spawns blocking threads on demand
 /// and reaps them after an idle timeout, so an idle node holds none of these.
 const BLOCKING_POOL_SIZE: usize = 512;
+
+/// Smallest atom-table capacity accepted by OTP's `+t` runtime flag.
+const MIN_ATOM_TABLE_CAPACITY: u32 = 8_192;
 
 /// True when this process is an interactive-shell boot (`dreamvm erl` /
 /// `daemon --shell`). Set once at the top of [`run_inner`], before any
@@ -1306,6 +1310,15 @@ fn run_inner(
     }
     validate_beam_environment_assignments(&args.beam_env_set)?;
 
+    // Validate pre-boot capacity flags before `--check` can return success.
+    // Keep the constructed table and hand that exact instance to the
+    // scheduler so validation and launch cannot drift apart.
+    let pre_effective_vm_args: Option<&Path> = args
+        .vm_args
+        .as_deref()
+        .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
+    let atom_table = configured_atom_table(extract_atom_table_size(&args, pre_effective_vm_args))?;
+
     // 2b. Install the tracing subscriber with the resolved output format.
     //     `DREAM_LOG_FORMAT=json` / `dream.toml [logging] format = "json"` select
     //     the JSON layer. Any other value (or absent) uses the default text layer.
@@ -1490,10 +1503,6 @@ fn run_inner(
     // in `configure_vm_flags` once the scheduler is live.
     // Effective vm.args for pre-runtime flag extraction (same precedence rule
     // as the runtime path: CLI --vm-args wins; fall back to release layout).
-    let pre_effective_vm_args: Option<&Path> = args
-        .vm_args
-        .as_deref()
-        .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
     let async_threads = extract_async_threads(&args, pre_effective_vm_args);
     let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
     rt_builder.enable_all();
@@ -1539,6 +1548,7 @@ fn run_inner(
         release_layout,
         panic_backend_slot,
         bundle,
+        atom_table,
     )
 }
 
@@ -1556,6 +1566,7 @@ fn run_node_on_scheduler_thread(
     release_layout: Option<crate::release_layout::ReleaseLayout>,
     panic_backend_slot: Arc<std::sync::OnceLock<Arc<dreamvm_logging::Backend>>>,
     bundle: dreamvm_code_server::RuntimeBundle,
+    atom_table: AtomTable,
 ) -> Result<u8, DaemonError> {
     let run_thread = std::thread::Builder::new()
         .name("dreamvm-scheduler".into())
@@ -1567,6 +1578,7 @@ fn run_node_on_scheduler_thread(
                 release_layout,
                 panic_backend_slot,
                 bundle,
+                atom_table,
             ));
 
             // Fatal-boot teardown. A boot-apply failure (e.g. `dreamvm elixir`
@@ -2762,6 +2774,7 @@ async fn run_node(
     release_layout: Option<crate::release_layout::ReleaseLayout>,
     panic_backend_slot: Arc<std::sync::OnceLock<Arc<dreamvm_logging::Backend>>>,
     bundle: dreamvm_code_server::RuntimeBundle,
+    atom_table: AtomTable,
 ) -> Result<u8, DaemonError> {
     // Effective vm.args path: CLI `--vm-args` wins; fall back to the
     // release-discovered vm.args (when a layout was found). This is the same
@@ -2826,24 +2839,10 @@ async fn run_node(
     // Daemon canonical table: the scheduler takes ownership and wraps it in Arc
     // internally. All subsystems (DreamNode, ProcessTable, etc.) receive a clone
     // of that Arc via `scheduler.arc_atom_table()` -- they share this one table.
-    let atom_table = match extract_atom_table_size(&args, effective_vm_args) {
-        Some(cap) => {
-            // OTP cap range: 1 .. 2^24-1 (AtomTable::new enforces the ceiling).
-            // Enforce a sane lower bound of 256 so a typo like `+t 1` does not
-            // cripple the boot sequence (OTP enforces MIN_ATOM_TABLE_SIZE = 1024).
-            let clamped = cap.clamp(256, (1 << 24) - 1);
-            if clamped != cap {
-                tracing::warn!(
-                    requested = cap,
-                    applied = clamped,
-                    "+t value clamped to the [256, 16777215] range"
-                );
-            }
-            tracing::info!(atom_table_size = clamped, "+t: atom table cap set");
-            dreamvm_atom_table::AtomTable::new(clamped)
-        }
-        None => dreamvm_atom_table::AtomTable::default(),
-    };
+    tracing::info!(
+        atom_table_size = atom_table.capacity(),
+        "+t: atom table cap set"
+    );
     let environment = build_beam_environment(args.beam_env, &args.beam_env_set)?;
     // Both environment modes expose this executable's compatibility commands.
     // Empty mode uses a private directory containing only those commands;
@@ -6429,13 +6428,13 @@ fn extract_async_threads(args: &DaemonArgs, effective_vm_args: Option<&Path>) ->
 /// Extract the `+t N` atom-table size from the daemon args before the scheduler
 /// is constructed.
 ///
-/// `+t` must be parsed pre-boot so `AtomTable::new(cap)` can receive the
+/// `+t` must be parsed pre-boot so [`configured_atom_table`] can receive the
 /// operator-supplied cap. OTP's `erl_init.c::process_runtime_flags` sets
 /// `atom_table_size` before `erts_atom_table_init` is called; DREAM mirrors this
 /// by extracting `+t` before `Scheduler::with_node`.
 ///
 /// Returns `None` when `+t` is absent (use `AtomTable::default()`).
-fn extract_atom_table_size(args: &DaemonArgs, effective_vm_args: Option<&Path>) -> Option<u32> {
+fn extract_atom_table_size(args: &DaemonArgs, effective_vm_args: Option<&Path>) -> Option<u64> {
     use dreamvm_config::parse_vm_flags;
 
     let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
@@ -6453,9 +6452,31 @@ fn extract_atom_table_size(args: &DaemonArgs, effective_vm_args: Option<&Path>) 
         flags: collected_flags,
     };
     let (vm_flags, _) = parse_vm_flags(&synthetic);
-    vm_flags
-        .atom_table_size
-        .map(|n| n.min(u32::MAX as u64) as u32)
+    vm_flags.atom_table_size
+}
+
+/// Builds the VM atom table from an operator-supplied `+t` value.
+///
+/// OTP rejects values below `MIN_ATOM_TABLE_SIZE` instead of silently changing
+/// them. DREAM follows that startup contract and additionally rejects values
+/// which do not fit its 24-bit immediate atom representation.
+fn configured_atom_table(requested: Option<u64>) -> Result<AtomTable, DaemonError> {
+    let Some(requested) = requested else {
+        return Ok(AtomTable::default());
+    };
+
+    let capacity = u32::try_from(requested).map_err(|_| invalid_atom_table_size(requested))?;
+    if capacity < MIN_ATOM_TABLE_CAPACITY {
+        return Err(invalid_atom_table_size(requested));
+    }
+
+    AtomTable::try_new(capacity).map_err(|_| invalid_atom_table_size(requested))
+}
+
+fn invalid_atom_table_size(requested: u64) -> DaemonError {
+    DaemonError::usage(format!(
+        "bad atom table size {requested}; expected {MIN_ATOM_TABLE_CAPACITY}..={MAX_ATOM_TABLE_CAPACITY}"
+    ))
 }
 
 /// Parse `+`-prefixed VM-capacity flags from the `--vm-args` file and inline
@@ -11232,6 +11253,7 @@ mod tests {
                 None,
                 panic_backend_slot,
                 bundle,
+                AtomTable::default(),
             )
             .unwrap_or_else(|error| panic!("{front} node boot failed: {}", error.message));
 
@@ -14632,6 +14654,38 @@ mod tests {
             Some(4_194_304),
             "+t 4194304 in vm.args must be extracted"
         );
+    }
+
+    #[test]
+    fn configured_atom_table_accepts_the_supported_boundaries() {
+        let minimum = configured_atom_table(Some(MIN_ATOM_TABLE_CAPACITY.into()))
+            .expect("OTP's minimum +t value must be accepted");
+        assert_eq!(minimum.capacity(), MIN_ATOM_TABLE_CAPACITY);
+
+        let maximum = configured_atom_table(Some(MAX_ATOM_TABLE_CAPACITY.into()))
+            .expect("DREAM's maximum +t value must be accepted");
+        assert_eq!(maximum.capacity(), MAX_ATOM_TABLE_CAPACITY);
+    }
+
+    #[test]
+    fn configured_atom_table_rejects_values_instead_of_clamping_them() {
+        for requested in [
+            u64::from(MIN_ATOM_TABLE_CAPACITY - 1),
+            u64::from(MAX_ATOM_TABLE_CAPACITY) + 1,
+            u64::MAX,
+        ] {
+            let error = match configured_atom_table(Some(requested)) {
+                Ok(_) => panic!("an unsupported +t value must fail startup"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code, EXIT_USAGE);
+            assert_eq!(
+                error.message,
+                format!(
+                    "bad atom table size {requested}; expected {MIN_ATOM_TABLE_CAPACITY}..={MAX_ATOM_TABLE_CAPACITY}"
+                )
+            );
+        }
     }
 
     // -- extract_sync_nodes_config + wait_sync_nodes (#co-3) -----------------
