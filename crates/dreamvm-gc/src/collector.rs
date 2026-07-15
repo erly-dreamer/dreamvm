@@ -624,9 +624,11 @@ pub(crate) fn scan_region_for_foreign(old: &Region, self_id: u64) -> Option<(u64
         // SAFETY: a live old-region cell within the bump extent.
         let (h, t) = unsafe { (cell.head_word(), cell.tail_word()) };
         for w in [h, t] {
-            let term = Term::from_raw_word_for_scan(w);
+            // SAFETY: the word was copied from a live initialized region cell.
+            // The cell retains ownership, so this temporary view must not run
+            // `Term::drop`.
+            let term = std::mem::ManuallyDrop::new(unsafe { from_word(w) });
             let hit = term.first_foreign_cons(self_id);
-            std::mem::forget(term);
             if hit.is_some() {
                 return hit;
             }

@@ -547,15 +547,6 @@ impl Term {
         Term(tagged::boxed_alloc(b), PhantomData)
     }
 
-    /// Wrap a raw word for a non-owning leak-diagnostic scan.
-    ///
-    /// The caller must `mem::forget` the result so its `Drop` does not free a
-    /// payload owned elsewhere.
-    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
-    pub fn from_raw_word_for_scan(w: u64) -> Term {
-        Term(w, PhantomData)
-    }
-
     /// Leak diagnostic: `true`
     /// when this term's transitive cons+boxed closure reaches a cell holding the
     /// `Slab::drop` poison sentinel -- i.e. a dangling pointer into a reclaimed-
