@@ -221,6 +221,28 @@ Current quality-of-life candidates:
   the aggregates once and account that one walk. For each remaining family,
   distinguish a baseline-only OTP operation from one that reports work or
   yields; do not substitute the cost of a registered fallback stub.
+- **Native effect/read ordering fence.** `HostOp` effects and
+  `SubstrateQuery` reads deliberately use separate scheduler lanes. The
+  existing `QuiescenceFence` only proves that its receiving scheduler consumed
+  the preceding ingress pass. At multiple schedulers, an earlier send,
+  monitor, exit, or timer operation may have been routed into a destination
+  inbox while a pid query reaches that destination's query lane first. Do not
+  expose the current marker as read-after-effect synchronization. The smallest
+  viable general shape is an applied-effect fence: assign monotonic sequence
+  numbers per ingress source, track completion of each accepted effect, and
+  carry that completion through host-op and cross-scheduler routing. A local
+  effect completes when its query-visible state changes; a routed effect
+  completes only when the destination applies it, not when the source enqueues
+  it. A fence registers at the source's current sequence and acknowledges from
+  the shared completion tracker after every earlier effect completes. The host
+  thread may then issue an ordinary query; no scheduler waits synchronously.
+  Migration must carry or resolve completions already in flight, and scheduler
+  shutdown must fail pending fences instead of stranding waiters. Keep the
+  trusted effect lane and bounded application ingress at their current bounds.
+  Race coverage must force (a) an effect arriving just after the local host-op
+  pass, (b) a sibling-routed effect overtaken by the direct query lane, (c)
+  migration between routing and application, and (d) a node-wide aggregate
+  with one delayed sibling.
 - **Trap continuations for bulk BIFs.** Several OTP-trapping operations now
   charge proportional reductions in DREAM, but the Rust body still completes
   in one scheduler turn before that reduction debt takes effect. This keeps

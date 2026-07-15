@@ -68,7 +68,7 @@ The `HostOp` surface covers:
 - native timers;
 - BEAM applies requested by a native device or callback;
 - off-VM eval and direct `gen_call` requests; and
-- ordered quiescence fences.
+- ordered ingress-pass fences used by runtime quiescence.
 
 Effects carry canonical `erly-symbols` identities and detached DREAM terms.
 Send, reply, and exit effects retain the native process's real pid as their
@@ -160,13 +160,16 @@ available to native BIF code and is cleared at the end of the slot.
   a partially converted request.
 - A reply sender is deposited before its eval or callback op becomes visible.
   Failed dispatch reclaims the sender.
-- Host effects retain their channel order. Effects and queries use separate
-  channels, so they do not provide a cross-lane total order. This matters at
-  the drain boundary: an effect queued after the host-effect pass can be
-  overtaken by a query in the same scheduler turn. At multiple schedulers, an
-  effect routed through the cross-scheduler inbox can likewise be observed
-  after a query routed directly to the resident scheduler's query lane. A
-  caller must not use a query as an effect fence.
+- Host effects retain their source-channel order through the scheduler that
+  receives them. Effects and queries use separate channels, so they do not
+  provide a cross-lane total order. This matters at the drain boundary: an
+  effect queued after the host-effect pass can be overtaken by a query in the
+  same scheduler turn. At multiple schedulers, consuming an effect may only
+  route it to a destination-owned inbox; a query routed directly to that
+  scheduler's query lane can answer before the inbox is applied. A
+  `QuiescenceFence` acknowledges completion of the receiving scheduler's
+  host-op pass, not destination application. Callers must not use either a
+  query or that acknowledgement as a read-after-effect fence.
 - Every production effect sender wakes an idle scheduler after successful
   enqueue.
 - The initial standard-library query sender has no wake handle. An idle
@@ -200,6 +203,10 @@ lifecycle policy do not belong in the substrate adapter.
 
 ## Current limitations
 
+- There is no public read-after-effect operation. Providing one requires an
+  ordering token that follows routed effects through destination application;
+  source-side channel order and `QuiescenceFence` are not enough at multiple
+  schedulers. The v0.8 backlog records the required contract and race coverage.
 - `BreakInfoKind::DbTables` and `PortInfo` still render on the receiving
   scheduler and need an ownership-aware node-wide strategy. Process info,
   process-killer, system-info process totals, and memory already gather one

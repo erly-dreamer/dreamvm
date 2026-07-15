@@ -84,7 +84,12 @@ impl HostOpSender {
     }
 }
 
-/// Scheduler acknowledgement for an ordered external-ingress fence.
+/// Scheduler acknowledgement for an ordered external-ingress pass fence.
+///
+/// The acknowledgement means the receiving scheduler consumed the marker and
+/// finished that host-op pass. It does not mean work routed to another
+/// scheduler has been applied there, so this is not a cross-scheduler
+/// read-after-effect fence.
 ///
 /// Equality is identity equality: cloned handles name the same one-shot fence.
 pub struct QuiescenceAck(std::sync::Arc<(std::sync::Mutex<QuiescenceState>, std::sync::Condvar)>);
@@ -785,7 +790,10 @@ pub enum HostOp {
 
     /// Ordered marker on the external-ingress lane. The scheduler defers the
     /// acknowledgement until the whole host-op pass has drained, so every op
-    /// accepted before this marker is applied before the waiter proceeds.
+    /// ahead of this marker has been consumed before the waiter proceeds.
+    ///
+    /// Consuming an op may route work to another scheduler. That destination
+    /// can still be waiting to apply it when this marker is acknowledged.
     QuiescenceFence {
         /// One-shot acknowledgement shared with the runtime boundary waiter.
         ack: QuiescenceAck,
