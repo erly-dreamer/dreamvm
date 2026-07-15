@@ -17527,6 +17527,88 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// OTP: `erlang.erl` line 7986 (`open_port`), 11949/12008 (`port_command`),
     /// 12065 (`port_connect`), 12109 (`port_close`), 12261/12315 (`port_info`);
     /// `erts/preloaded/src/erts_internal.erl` lines 183-277 (NIF stubs).
+    fn dispatch_port_command(
+        module_name: &str,
+        args: &[Term],
+        port_table: &mut dreamvm_port::PortTable,
+    ) -> Result<dreamvm_error::NativeOutcome, dreamvm_error::Exception> {
+        #[derive(Default)]
+        struct Flags {
+            force: bool,
+            nosuspend: bool,
+        }
+
+        let atom = |name: &str| {
+            Term::atom(
+                erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static port-command atom"),
+            )
+        };
+        let raw_result = |reason: &str| {
+            if module_name == "erts_internal" {
+                Ok(dreamvm_error::NativeOutcome::Return(atom(reason)))
+            } else {
+                Err(if reason == "badarg" || reason == "badopt" {
+                    dreamvm_error::Exception::badarg_no_interner()
+                } else {
+                    dreamvm_error::Exception::error(atom(reason))
+                })
+            }
+        };
+
+        let mut flags = Flags::default();
+        if let Some(options) = args.get(2) {
+            let mut cursor = options.clone();
+            loop {
+                match cursor.into_repr_owned() {
+                    ReprOwned::Nil => break,
+                    ReprOwned::Cons(head, tail) => {
+                        match head.view() {
+                            ReprView::Atom(option) if option.atom().as_str() == "force" => {
+                                flags.force = true;
+                            }
+                            ReprView::Atom(option) if option.atom().as_str() == "nosuspend" => {
+                                flags.nosuspend = true;
+                            }
+                            _ => return raw_result("badopt"),
+                        }
+                        cursor = tail;
+                    }
+                    _ => return raw_result("badopt"),
+                }
+            }
+        }
+
+        let port_id = match args.first().map(Term::view) {
+            Some(ReprView::Port(port)) => port.inner().id(),
+            _ => return raw_result("badarg"),
+        };
+        let is_open = port_table.port_erl_ids().any(|port| port.id() == port_id);
+        if !is_open {
+            return raw_result("badarg");
+        }
+
+        // DREAM's current ports do not expose OTP's soft-busy driver flag, so
+        // `force` is unsupported. OTP performs this check before validating
+        // the iodata payload.
+        if flags.force {
+            return raw_result("notsup");
+        }
+
+        // OTP tests the busy flag before it inspects the payload. With
+        // `nosuspend`, a busy port rejects this command without enqueueing it.
+        if flags.nosuspend && port_table.get(port_id).is_some_and(|port| port.is_busy()) {
+            return Ok(dreamvm_error::NativeOutcome::Return(atom("false")));
+        }
+
+        match dreamvm_port::ops::port_command(args[0].clone(), args[1].clone(), port_table) {
+            Ok(outcome) => Ok(outcome),
+            Err(_) if module_name == "erts_internal" => {
+                Ok(dreamvm_error::NativeOutcome::Return(atom("badarg")))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn try_intercept_port(
         &mut self,
         module_name: &str,
@@ -17555,12 +17637,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !is_port_bif {
             return None;
         }
-        let ctx = self.proc_ctx.as_mut()?;
-        let port_table = ctx.port_table.as_mut()?;
-
-        let args: Vec<Term> = (0..arity as usize)
+        let mut args: Vec<Term> = (0..arity as usize)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
+
+        // Port BIFs accept a registered port name anywhere they accept a port
+        // identifier. Resolve the name before borrowing the port table; the
+        // process registry owns the name-to-port association.
+        if let Some(first) = args.first_mut()
+            && let ReprView::Atom(name) = first.view()
+            && let Some(dreamvm_process::RegName::Port(port)) =
+                self.proc_ctx.as_ref()?.table.whereis_name(name)
+        {
+            *first = Term::port(DreamPort::new(port));
+        }
+
+        let ctx = self.proc_ctx.as_mut()?;
+        let port_table = ctx.port_table.as_mut()?;
 
         // Retrieve the tokio handle from the current scheduler context.
         // The scheduler runs inside a tokio runtime, so Handle::current() is
@@ -17612,51 +17705,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // port_command/2 -- erlang: direct form (arity 2 with implicit []).
                 //
                 // OTP: `erlang.erl:11949` -> `erts_internal:port_command(Port, Data, [])`.
-                ("port_command", 2) => {
-                    dreamvm_port::ops::port_command(args[0].clone(), args[1].clone(), port_table)
-                }
+                ("port_command", 2) => Self::dispatch_port_command(module_name, &args, port_table),
                 // port_command/3 -- erts_internal: form with explicit Flags list.
                 //
                 // OTP: `erts_internal.erl:186` (NIF stub); flags are `force` and
-                // `nosuspend`. DREAM ignores the flags (the underlying `port_command`
-                // does a synchronous or trapped write; `nosuspend` semantics require
-                // back-pressure plumbing that DREAM does not have). The flags arg is
-                // accepted and silently ignored, matching the "best-effort" contract
-                // that `nosuspend` implies.
+                // `nosuspend`. Unknown and improper options return the raw
+                // `badopt` sentinel on the erts_internal surface; erlang's
+                // public wrapper turns that into badarg. DREAM has no
+                // soft-busy driver, so `force` reports notsup. `nosuspend`
+                // returns false when the configured busy watermark is active.
                 //
-                // OTP source: `erts/preloaded/src/erts_internal.erl:186`;
-                // `erts/preloaded/src/erlang.erl:12008`.
-                ("port_command", 3) => {
-                    // args[2] is the flags list; validate it is a list but ignore content.
-                    let flags = &args[2];
-                    let _flags_valid = {
-                        let mut cur = flags.clone();
-                        let mut ok = true;
-                        loop {
-                            match cur.into_repr_owned() {
-                                ReprOwned::Nil => break,
-                                ReprOwned::Cons(cell_h, cell_t) => {
-                                    let (_head, tail) = (cell_h, cell_t);
-                                    cur = tail;
-                                }
-                                _ => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        ok
-                    };
-                    if !_flags_valid {
-                        Err(dreamvm_error::Exception::badarg_no_interner())
-                    } else {
-                        dreamvm_port::ops::port_command(
-                            args[0].clone(),
-                            args[1].clone(),
-                            port_table,
-                        )
-                    }
-                }
+                // OTP: `erl_bif_port.c::erts_internal_port_command_3`.
+                ("port_command", 3) => Self::dispatch_port_command(module_name, &args, port_table),
                 // port_close/1 -- both erlang: and erts_internal: forms.
                 //
                 // OTP: `erlang.erl:12109` -> `erts_internal:port_close/1` (NIF).

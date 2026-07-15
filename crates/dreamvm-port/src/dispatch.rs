@@ -1,31 +1,15 @@
-//! BIF registry and runtime dispatch table for `dreamvm-port`.
+//! Port BIF inventory.
 //!
 //! The port BIFs (`open_port/2`, `port_command/2`, `port_close/1`,
-//! `port_info/1-2`) are stateful: they mutate the [`PortTable`] and require
-//! a `tokio::runtime::Handle`.  These are not available through the standard
-//! `BifFn = fn(&[Term]) -> Result<Term, Exception>` signature used by the
-//! `#[bif]` macro and the other BIF crates.
+//! `port_connect/2`, and `port_info/1-2`) mutate a VM-owned
+//! [`PortTable`](crate::PortTable) and
+//! may need the current Tokio runtime. The interpreter therefore routes them
+//! through its scheduler-aware port intercept rather than the context-free
+//! [`BifFn`] signature.
 //!
-//! At v0.3 the port BIFs are therefore NOT registered in the MFA-keyed BIF
-//! dispatch table used by `dreamvm-interp`'s `ApplyBif` instruction.  Instead,
-//! the scheduler calls them directly via helper methods on the context that
-//! owns both the `PortTable` and the tokio handle.
-//!
-//! This module exports the [`BIF_REGISTRY`] static and [`BifTable`] struct
-//! for registry introspection (e.g. documentation, tooling, and the Z1
-//! oracle coverage pass).  The actual dispatch path at v0.3 is out-of-band.
-//!
-//! ## Deferral note
-//!
-//! Wiring port BIFs through `#[bif]` requires extending the macro to accept
-//! context-carrying wrappers (similar to `#[bif(wants_process = true)]` from
-//! E1).  This extension defers to v0.4 when the port workload surfaces a
-//! concrete integration consumer.  The scope doc open question records this.
-//!
-//! ## BIF registry shape
-//!
-//! Mirrors `dreamvm-persistent-term::dispatch` exactly: same [`BifEntry`]
-//! struct, same [`BifFn`] type alias, same [`BifTable`] API.
+//! This module keeps those MFAs discoverable to inventory, documentation, and
+//! resolver tooling. The function pointers are defensive stubs; live scheduled
+//! calls reach the implementations in [`crate::ops`].
 
 use std::collections::HashMap;
 
@@ -39,9 +23,9 @@ use erly_symbols::Atom;
 
 /// The BIF function pointer type.
 ///
-/// Port BIFs are not dispatchable through this signature at v0.3 (they require
-/// mutable `PortTable` + tokio handle).  The type alias is retained for
-/// registry consistency with other BIF crates.
+/// Port BIFs cannot use this signature because it carries neither a mutable
+/// [`PortTable`](crate::PortTable) nor a Tokio handle. The alias keeps the
+/// inventory compatible with the workspace's aggregate BIF resolver.
 pub use dreamvm_error::BifFn;
 
 // ---------------------------------------------------------------------------
@@ -56,18 +40,17 @@ pub struct BifEntry {
     pub function: &'static str,
     /// The function arity.
     pub arity: u32,
-    /// Reduction cost charged to the calling process.
+    /// Legacy inventory cost. Live port dispatch accounts reductions at the
+    /// interpreter intercept and does not consult this field.
     pub cost: u32,
     /// BIF body stub.
     ///
-    /// Port BIFs cannot be invoked through this pointer at v0.3; calling it
-    /// always returns `error:badarg`.  The real dispatch is out-of-band via
-    /// `PortTable` method calls from the scheduler.
+    /// Defensive stub. Scheduled calls use the interpreter's port intercept.
     pub func: BifFn,
 }
 
 // ---------------------------------------------------------------------------
-// Stub bodies (v0.3 placeholder; real dispatch is out-of-band)
+// Defensive stub bodies; real dispatch carries scheduler context.
 // ---------------------------------------------------------------------------
 
 fn stub_badarg(_args: &[Term]) -> dreamvm_error::NativeOutcome {
@@ -78,18 +61,10 @@ fn stub_badarg(_args: &[Term]) -> dreamvm_error::NativeOutcome {
 // BIF_REGISTRY
 // ---------------------------------------------------------------------------
 
-/// The v0.6-IN `erlang:` port BIF registry.
+/// The `erlang` port BIF inventory.
 ///
-/// 6 BIFs: `open_port/2`, `port_command/2`, `port_close/1`, `port_connect/2`,
-/// `port_info/1`, `port_info/2`.  At v0.3 the `func` pointers are stubs; real
-/// dispatch is out-of-band (see module doc).
-///
-/// Cost rationale:
-/// - `open_port/2`: `cost = 5` -- OS fork/exec.
-/// - `port_command/2`: `cost = 2` -- async stdin write (trap-resume).
-/// - `port_close/1`: `cost = 2` -- descriptor close + async child cleanup.
-/// - `port_connect/2`: `cost = 1` -- owner-field update.
-/// - `port_info/1-2`: `cost = 1` -- O(1) table lookup.
+/// These six entries make the surface visible to the aggregate resolver. Their
+/// function pointers are stubs; the interpreter intercept owns live dispatch.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {
         module: "erlang",

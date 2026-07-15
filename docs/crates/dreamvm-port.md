@@ -165,7 +165,14 @@ See `docs/crates/dreamvm-bif-erlang.md` ("BEAM environment") for the env model
 and the process-environment boundary. The crate depends on
 `dreamvm-resources` (layer 5, downward) for `EnvStore`. Fd ports wrap existing
 descriptors and create no child, so they do not carry an environment handle.
-- `port_command/2`: async stdin write via `trap_io` / `BifReturn::Trap`.
+- `port_command/2,3`: async stdin write via `trap_io` /
+  `BifReturn::Trap`. Both a port term and its registered atom name resolve to
+  the same live port. The option form accepts only `force` and `nosuspend`:
+  unknown or improper options become public `badarg`, `force` reports `notsup`
+  because DREAM's current drivers do not advertise OTP's soft-busy flag, and
+  `nosuspend` returns `false` rather than parking when the port is already
+  busy. The raw `erts_internal` entry retains OTP's `badopt`, `badarg`, and
+  `notsup` sentinel atoms for the Erlang wrapper.
 - `port_close/1`: close the port and propagate the `normal` port-exit over the
   open-time owner<->port link. A trapping owner receives `{'EXIT', Port, normal}`
   (built by `ops::port_exit_message`); a non-trapping owner is unaffected (OTP

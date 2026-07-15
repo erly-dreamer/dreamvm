@@ -3,34 +3,40 @@
 //! port and asserting DREAM produces byte-identical escript stdout to OTP's own
 //! `escript`.
 //!
-//! Four contracts pinned here, all reproduced on a fresh worktree binary:
+//! The contracts pinned here are all reproduced on a fresh worktree binary:
 //!
-//! 1. **`port_close/1` is silent.** The `erlang:port_close/1` BIF
-//!    (`erts_internal:port_close/1`) does NOT deliver `{Port, closed}` to the
-//!    owner. OTP reaches `terminate_port` with the bang-op flag clear -- the
-//!    `ERTS_PORT_SFLG_SEND_CLOSED`-guarded `deliver_result(..., am_closed)` is
-//!    skipped (`erts_internal_port_close_1` calls `erts_port_exit(BIF_P, 0, ..)`
-//!    in `erl_bif_port.c`). The `{Port, closed}` ack belongs solely to the
-//!    bang-op `Port ! {Owner, close}` form. DREAM previously sent `{Port,
-//!    closed}` from the BIF path too -- this test pins the silent close.
+//! - **`port_close/1` is silent.** The `erlang:port_close/1` BIF
+//!   (`erts_internal:port_close/1`) does NOT deliver `{Port, closed}` to the
+//!   owner. OTP reaches `terminate_port` with the bang-op flag clear -- the
+//!   `ERTS_PORT_SFLG_SEND_CLOSED`-guarded `deliver_result(..., am_closed)` is
+//!   skipped (`erts_internal_port_close_1` calls `erts_port_exit(BIF_P, 0, ..)`
+//!   in `erl_bif_port.c`). The `{Port, closed}` ack belongs solely to the
+//!   bang-op `Port ! {Owner, close}` form. DREAM previously sent `{Port,
+//!   closed}` from the BIF path too -- this test pins the silent close.
 //!
-//! 2. **`port_info(Port, registered_name)` returns a bare `[]`.** When a port
-//!    has no registered name OTP returns the bare `NIL` (`[]`), NOT
-//!    `{registered_name, []}` -- the same quirk as `process_info`. Only a
-//!    registered port returns `{registered_name, Name}`. OTP:
-//!    `erl_bif_info.c::erts_bld_port_info` `am_registered_name`.
+//! - **`port_info(Port, registered_name)` returns a bare `[]`.** When a port
+//!   has no registered name OTP returns the bare `NIL` (`[]`), NOT
+//!   `{registered_name, []}` -- the same quirk as `process_info`. Only a
+//!   registered port returns `{registered_name, Name}`. OTP:
+//!   `erl_bif_info.c::erts_bld_port_info` `am_registered_name`.
 //!
-//! 3. **Port-death link-exit propagation.** `open_port/2` links the port to its
-//!    opener (`erl_bif_port.c` lines 92-100). A trapping owner therefore
-//!    receives `{'EXIT', Port, Reason}` when the port terminates. This is a
-//!    regression guard: the close fix above touches the same port-exit area,
-//!    and the link-exit signal must keep flowing (DREAM already matches OTP).
+//! - **Port-death link-exit propagation.** `open_port/2` links the port to its
+//!   opener (`erl_bif_port.c` lines 92-100). A trapping owner therefore
+//!   receives `{'EXIT', Port, Reason}` when the port terminates. This is a
+//!   regression guard: the close fix above touches the same port-exit area,
+//!   and the link-exit signal must keep flowing (DREAM already matches OTP).
 //!
-//! 4. **Pipe EOF is not process exit.** Unless `exit_status` was requested, the
-//!    Unix spawn driver reports EOF as soon as the data pipe closes. A child may
-//!    close stdout and stderr and keep running. With `exit_status`, OTP waits for
-//!    the child so it can report the status before EOF. OTP:
-//!    `sys_drivers.c::port_inp_failure` (`dd->alive == 1`).
+//! - **Pipe EOF is not process exit.** Unless `exit_status` was requested, the
+//!   Unix spawn driver reports EOF as soon as the data pipe closes. A child may
+//!   close stdout and stderr and keep running. With `exit_status`, OTP waits for
+//!   the child so it can report the status before EOF. OTP:
+//!   `sys_drivers.c::port_inp_failure` (`dd->alive == 1`).
+//!
+//! - **Port command options and names are real.** Port BIFs accept a
+//!   registered port name. `port_command/3` rejects unknown options, reports
+//!   `notsup` for `force` when the driver has no soft-busy support, and accepts
+//!   `nosuspend`. The raw `erts_internal` call returns its sentinel atoms;
+//!   the public wrapper turns them into exceptions.
 //!
 //! Why differential, not golden: the message shapes + exit_status are the port
 //! contract; we assert DREAM emits the *same* bytes as OTP-29 on the same
@@ -186,6 +192,39 @@ fn port_info_registered_name_is_bare_nil_like_otp() {
          \x20\x20\x20\x20io:format(\"regname=~p~n\", [erlang:port_info(P, registered_name)]),\n\
          \x20\x20\x20\x20port_close(P),\n\
          \x20\x20\x20\x20halt(0).\n",
+    );
+}
+
+/// Registered port names work across the public and raw command surfaces, and
+/// option errors keep OTP's public-versus-internal result contract.
+#[test]
+fn port_command_options_and_registered_names_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: port_command_options_and_registered_names_match_otp requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "command_options",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20P = open_port({spawn_executable, \"/bin/cat\"}, [binary, use_stdio]),\n\
+         \x20\x20\x20\x20true = register(named_cat_port, P),\n\
+         \x20\x20\x20\x20Public = [port_command(named_cat_port, <<\"a\">>, []),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20capture(fun() -> port_command(named_cat_port, <<\"x\">>, [bogus]) end),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20capture(fun() -> port_command(named_cat_port, <<\"x\">>, [nosuspend | bogus]) end),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20capture(fun() -> port_command(named_cat_port, <<\"x\">>, [force]) end),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20port_command(named_cat_port, <<\"b\">>, [nosuspend])],\n\
+         \x20\x20\x20\x20Raw = [erts_internal:port_command(named_cat_port, <<\"x\">>, [bogus]),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_command(named_cat_port, <<\"x\">>, [nosuspend | bogus]),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_command(named_cat_port, <<\"x\">>, [force])],\n\
+         \x20\x20\x20\x20io:format(\"public=~p raw=~p~n\", [Public, Raw]),\n\
+         \x20\x20\x20\x20true = port_close(named_cat_port),\n\
+         \x20\x20\x20\x20halt(0).\n\
+         capture(Fun) -> try Fun() catch error:Reason -> Reason end.\n",
     );
 }
 
