@@ -39,6 +39,8 @@
 //! contents -- never a node-local ref/pid). OTP runs live as a sanity gate; a
 //! baseline shift fails loudly rather than silently re-pinning.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -60,22 +62,9 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-/// A unique temp path component for this test process, so concurrent OTP/DREAM
-/// runs and repeat runs never collide.
-fn uniq(label: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "dream-dets-integ-{label}-{}-{nanos}",
-        std::process::id()
-    ))
-}
-
-/// Write `body` to a temp `.escript`, `chmod +x`, return the path.
-fn write_escript(label: &str, body: &str) -> PathBuf {
-    let p = uniq(label).with_extension("escript");
+/// Write `body` to an executable `.escript` in a test-owned workspace.
+fn write_escript(work: &Path, label: &str, body: &str) -> PathBuf {
+    let p = work.join(label).with_extension("escript");
     std::fs::write(&p, body).expect("write driver escript");
     #[cfg(unix)]
     {
@@ -239,11 +228,12 @@ fn dream_dets_file_format_round_trips_with_otp() {
         eprintln!("skip: requires mise OTP 29.0.1");
         return;
     };
-    let writer = write_escript("writer", WRITER);
-    let reader = write_escript("reader", READER);
+    let work = support::tempdir("dets-format");
+    let writer = write_escript(&work, "writer", WRITER);
+    let reader = write_escript(&work, "reader", READER);
 
-    let dream_file = uniq("dream-written").with_extension("dets");
-    let otp_file = uniq("otp-written").with_extension("dets");
+    let dream_file = work.join("dream-written.dets");
+    let otp_file = work.join("otp-written.dets");
     let df = dream_file.to_string_lossy().into_owned();
     let of = otp_file.to_string_lossy().into_owned();
 
@@ -271,11 +261,6 @@ fn dream_dets_file_format_round_trips_with_otp() {
     let otp_reads_dream = run(&otp_escript(&otp_root), &[], &reader, &[&df], &otp_root);
     let dream_reads_otp = run(&dream_bin(), &["escript"], &reader, &[&of], &otp_root);
 
-    let _ = std::fs::remove_file(&writer);
-    let _ = std::fs::remove_file(&reader);
-    let _ = std::fs::remove_file(&dream_file);
-    let _ = std::fs::remove_file(&otp_file);
-
     assert!(
         otp_reads_dream.len() >= 8,
         "sanity: OTP reading the DREAM file emitted too few lines: {otp_reads_dream:?}"
@@ -297,8 +282,9 @@ fn dream_dets_dirty_recovery_matches_otp() {
         eprintln!("skip: requires mise OTP 29.0.1");
         return;
     };
-    let crash = write_escript("crash", CRASH_WRITER);
-    let reopen = write_escript("reopen", REOPEN);
+    let work = support::tempdir("dets-dirty-recovery");
+    let crash = write_escript(&work, "crash", CRASH_WRITER);
+    let reopen = write_escript(&work, "reopen", REOPEN);
 
     // For each producer VM, write a dirty file, then have BOTH VMs reopen a
     // private copy (open repairs in place) under default + false.
@@ -306,7 +292,7 @@ fn dream_dets_dirty_recovery_matches_otp() {
         (dream_bin(), &["escript"][..], "dream"),
         (otp_escript(&otp_root), &[][..], "otp"),
     ] {
-        let dirty = uniq(&format!("dirty-{producer_tag}")).with_extension("dets");
+        let dirty = work.join(format!("dirty-{producer_tag}.dets"));
         let dpath = dirty.to_string_lossy().into_owned();
         let _ = run(&producer_bin, producer_prefix, &crash, &[&dpath], &otp_root);
         assert!(
@@ -316,9 +302,8 @@ fn dream_dets_dirty_recovery_matches_otp() {
 
         for mode in ["default", "false"] {
             // Each reopener gets a fresh copy of the same dirty bytes.
-            let otp_copy = uniq(&format!("dirty-{producer_tag}-{mode}-otp")).with_extension("dets");
-            let dream_copy =
-                uniq(&format!("dirty-{producer_tag}-{mode}-dream")).with_extension("dets");
+            let otp_copy = work.join(format!("dirty-{producer_tag}-{mode}-otp.dets"));
+            let dream_copy = work.join(format!("dirty-{producer_tag}-{mode}-dream.dets"));
             std::fs::copy(&dirty, &otp_copy).expect("copy dirty for otp");
             std::fs::copy(&dirty, &dream_copy).expect("copy dirty for dream");
             let op = otp_copy.to_string_lossy().into_owned();
@@ -333,20 +318,13 @@ fn dream_dets_dirty_recovery_matches_otp() {
             );
             let dream_out = run(&dream_bin(), &["escript"], &reopen, &[&dp, mode], &otp_root);
 
-            let _ = std::fs::remove_file(&otp_copy);
-            let _ = std::fs::remove_file(&dream_copy);
-
             assert_eq!(
                 dream_out, otp_out,
                 "dirty-file reopen diverged (producer={producer_tag} repair={mode}): \
                  DREAM={dream_out:?} OTP={otp_out:?}"
             );
         }
-        let _ = std::fs::remove_file(&dirty);
     }
-
-    let _ = std::fs::remove_file(&crash);
-    let _ = std::fs::remove_file(&reopen);
 }
 
 /// A cleanly-closed file truncated mid-body drives the heavy repair scan
@@ -358,11 +336,12 @@ fn dream_dets_truncation_repair_matches_otp() {
         eprintln!("skip: requires mise OTP 29.0.1");
         return;
     };
-    let clean = write_escript("clean", CLEAN_WRITER);
-    let reopen = write_escript("reopen-trunc", REOPEN);
+    let work = support::tempdir("dets-truncation-repair");
+    let clean = write_escript(&work, "clean", CLEAN_WRITER);
+    let reopen = write_escript(&work, "reopen-trunc", REOPEN);
 
     // Build the clean file once (with OTP, the reference) and truncate to 70%.
-    let base = uniq("clean-base").with_extension("dets");
+    let base = work.join("clean-base.dets");
     let bp = base.to_string_lossy().into_owned();
     let cw = run(&otp_escript(&otp_root), &[], &clean, &[&bp], &otp_root);
     assert_eq!(cw, vec!["ok|true"], "clean writer failed: {cw:?}");
@@ -370,8 +349,8 @@ fn dream_dets_truncation_repair_matches_otp() {
     let trunc = full * 70 / 100;
 
     for mode in ["default", "force"] {
-        let otp_copy = uniq(&format!("trunc-{mode}-otp")).with_extension("dets");
-        let dream_copy = uniq(&format!("trunc-{mode}-dream")).with_extension("dets");
+        let otp_copy = work.join(format!("trunc-{mode}-otp.dets"));
+        let dream_copy = work.join(format!("trunc-{mode}-dream.dets"));
         std::fs::copy(&base, &otp_copy).expect("copy for otp");
         std::fs::copy(&base, &dream_copy).expect("copy for dream");
         // Truncate both copies to the same length.
@@ -394,18 +373,11 @@ fn dream_dets_truncation_repair_matches_otp() {
         );
         let dream_out = run(&dream_bin(), &["escript"], &reopen, &[&dp, mode], &otp_root);
 
-        let _ = std::fs::remove_file(&otp_copy);
-        let _ = std::fs::remove_file(&dream_copy);
-
         assert_eq!(
             dream_out, otp_out,
             "truncation repair-scan diverged (repair={mode}): DREAM={dream_out:?} OTP={otp_out:?}"
         );
     }
-
-    let _ = std::fs::remove_file(&clean);
-    let _ = std::fs::remove_file(&reopen);
-    let _ = std::fs::remove_file(&base);
 }
 
 /// `first/next` slot-walk order, full-scan `match_object('_')` order, and the
@@ -417,10 +389,11 @@ fn dream_dets_traversal_order_matches_otp() {
         eprintln!("skip: requires mise OTP 29.0.1");
         return;
     };
-    let order = write_escript("order", ORDER);
+    let work = support::tempdir("dets-traversal-order");
+    let order = write_escript(&work, "order", ORDER);
 
-    let otp_dir = uniq("order-otp");
-    let dream_dir = uniq("order-dream");
+    let otp_dir = work.join("order-otp");
+    let dream_dir = work.join("order-dream");
     std::fs::create_dir_all(&otp_dir).expect("mk otp dir");
     std::fs::create_dir_all(&dream_dir).expect("mk dream dir");
     let od = otp_dir.to_string_lossy().into_owned();
@@ -428,10 +401,6 @@ fn dream_dets_traversal_order_matches_otp() {
 
     let otp_out = run(&otp_escript(&otp_root), &[], &order, &[&od], &otp_root);
     let dream_out = run(&dream_bin(), &["escript"], &order, &[&dd], &otp_root);
-
-    let _ = std::fs::remove_file(&order);
-    let _ = std::fs::remove_dir_all(&otp_dir);
-    let _ = std::fs::remove_dir_all(&dream_dir);
 
     assert!(
         otp_out.len() >= 5,

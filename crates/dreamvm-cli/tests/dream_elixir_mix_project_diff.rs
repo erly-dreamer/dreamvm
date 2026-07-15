@@ -135,8 +135,7 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
         return;
     };
 
-    let scratch = std::env::temp_dir().join(format!("dream_otp_zoo_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = support::tempdir("otp-zoo");
 
     // --- oracle: pinned Elixir + OTP via bin/elixir + bin/mix ---
     let oracle_dir = scratch.join("oracle");
@@ -209,8 +208,6 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
         oracle_result.contains("passed") && oracle_result.contains("tests"),
         "unexpected oracle summary shape: {oracle_result}"
     );
-
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// `mix` must keep `eex/ebin` on the code path so `EEx.Engine` resolves.
@@ -242,8 +239,7 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
 
     // `proto_cons` is a dependency-free mix project; copying it gives both sides a
     // hermetic `mix.exs` to run `mix run` against without a hex cache.
-    let scratch = std::env::temp_dir().join(format!("dream_eex_path_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = support::tempdir("eex-path");
     let fixture = fixture_root_named("proto_cons");
 
     // The probe asserts `EEx.Engine` resolves (it is in eex/ebin, NOT in Mix's
@@ -307,8 +303,6 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
          EEx.Engine resolves (mix release depends on it). Got:\n{}",
         dream.stdout
     );
-
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// Build a `PATH` value with `prefixes` (in order) ahead of the inherited one.
@@ -404,8 +398,7 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
         return;
     };
 
-    let scratch = std::env::temp_dir().join(format!("{scratch_prefix}_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = support::tempdir(scratch_prefix);
     let fixture = fixture_root_named(fixture_name);
 
     // --- oracle: pinned Elixir + OTP ---
@@ -498,6 +491,4 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
         oracle_result.contains("passed") && !oracle_result.contains("failure"),
         "unexpected oracle summary shape: {oracle_result}"
     );
-
-    let _ = std::fs::remove_dir_all(&scratch);
 }

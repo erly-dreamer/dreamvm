@@ -278,8 +278,8 @@ fn mix_release_embedded_boots_on_dream() {
         return;
     };
 
-    let work = tempdir();
-    let rel = build_release(work.path(), &otp_root, &elixir_root);
+    let work = support::tempdir("mix-release-embedded-boot");
+    let rel = build_release(&work, &otp_root, &elixir_root);
     let lib = rel.root.join("lib");
 
     let otp_output = boot_on_otp(&rel, &otp_root, &lib);
@@ -339,8 +339,8 @@ fn mix_release_runtime_config_uses_a_writable_copy() {
         return;
     };
 
-    let work = tempdir();
-    let rel = build_release(work.path(), &otp_root, &elixir_root);
+    let work = support::tempdir("mix-release-config-provider-path");
+    let rel = build_release(&work, &otp_root, &elixir_root);
     let source = rel.vsn_dir.join("sys.config");
     // Mix's launcher makes its copy decision from this generated header. A
     // true value normally accompanies `reboot_system_after_config`, whose
@@ -359,7 +359,7 @@ fn mix_release_runtime_config_uses_a_writable_copy() {
         String::from_utf8_lossy(&source_before)
     );
 
-    let runtime_tmp = work.path().join("runtime-tmp");
+    let runtime_tmp = work.join("runtime-tmp");
     std::fs::create_dir(&runtime_tmp).expect("create writable RELEASE_TMP");
     let _read_only = ReadOnlyTree::new(rel.root.clone());
 
@@ -436,32 +436,4 @@ fn set_tree_read_only(path: &Path, read_only: bool) {
     };
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         .expect("change release tree permissions");
-}
-
-/// A unique temp dir that is cleaned on drop. Avoids a `tempfile` dep -- this
-/// crate's other heavy integration tests use the same hand-rolled shape.
-struct TempDir(PathBuf);
-impl TempDir {
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-fn tempdir() -> TempDir {
-    let base = std::env::temp_dir();
-    let unique = format!(
-        "dream_mix_release_boot_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let dir = base.join(unique);
-    std::fs::create_dir_all(&dir).expect("create tempdir");
-    TempDir(dir)
 }

@@ -158,9 +158,7 @@ fn dream_exunit_assertion_failures_match_oracle() {
         return;
     };
 
-    let scratch = std::env::temp_dir().join(format!("dream_exunit_assert_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).expect("create scratch");
+    let scratch = support::tempdir("exunit-assertions");
     let script = scratch.join("assert_diff_test.exs");
     std::fs::write(&script, FAILING_SCRIPT).expect("write script");
 
@@ -219,8 +217,6 @@ fn dream_exunit_assertion_failures_match_oracle() {
         dream.stdout,
         oracle.stdout
     );
-
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 const DOCTEST_MODULE: &str = r#"defmodule DoctestMod do
@@ -258,10 +254,7 @@ fn dream_elixirc_doctest_matches_oracle() {
         return;
     };
 
-    let scratch =
-        std::env::temp_dir().join(format!("dream_elixirc_doctest_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).expect("create scratch");
+    let scratch = support::tempdir("elixirc-doctest");
     let module_src = scratch.join("doctest_mod.ex");
     let runner = scratch.join("doctest_mod_test.exs");
     std::fs::write(&module_src, DOCTEST_MODULE).expect("write module");
@@ -377,6 +370,4 @@ fn dream_elixirc_doctest_matches_oracle() {
         dream.stdout,
         oracle.stdout
     );
-
-    let _ = std::fs::remove_dir_all(&scratch);
 }

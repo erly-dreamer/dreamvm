@@ -194,8 +194,7 @@ fn dream_protocol_consolidation_matches_otp() {
         return;
     };
 
-    let scratch = std::env::temp_dir().join(format!("dream_proto_cons_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = support::tempdir("protocol-consolidation");
 
     let probe_rel = "proto_cons_probe.exs";
     let elixir_bin = elixir_root.join("bin");
@@ -274,6 +273,4 @@ fn dream_protocol_consolidation_matches_otp() {
         "oracle did not consolidate the project-local protocol; probe:\n{}",
         oracle_lines
     );
-
-    let _ = std::fs::remove_dir_all(&scratch);
 }

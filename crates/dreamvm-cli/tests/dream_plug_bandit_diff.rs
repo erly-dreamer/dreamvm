@@ -166,8 +166,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
         return;
     };
 
-    let scratch = std::env::temp_dir().join(format!("dream_plug_bandit_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = support::tempdir("plug-bandit");
 
     let elixir_bin = elixir_root.join("bin");
 
@@ -289,6 +288,4 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
         "oracle battery missing chunked/keepalive probes:\n{}",
         oracle.stdout
     );
-
-    let _ = std::fs::remove_dir_all(&scratch);
 }

@@ -3,6 +3,8 @@
 //! These tests drive the real binary and verify exit codes and stdout/stderr.
 //! All tests use the committed `.beam` fixtures from `dreamvm-test-fixtures`.
 
+mod support;
+
 use assert_cmd::Command;
 use predicates::prelude::*;
 
@@ -375,13 +377,7 @@ fn run_arith_add_exits_0_and_prints_7() {
 /// run path opened it).
 #[test]
 fn run_path_installs_tracing_subscriber_and_routes_to_dream_log_file() {
-    let dir = std::env::temp_dir().join(format!(
-        "dream-run-trace-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mk temp dir");
+    let dir = support::tempdir("run-trace");
     let log = dir.join("vm.log");
 
     dreamvm_cli()
@@ -406,7 +402,6 @@ fn run_path_installs_tracing_subscriber_and_routes_to_dream_log_file() {
         !contents.is_empty(),
         "run-path tracing events must reach the file; got empty file"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -1867,17 +1862,8 @@ end
 /// Copy a committed fixture's bytes into a fresh temp dir as `<module>.beam`
 /// and return the dir. This is a genuine on-disk `ebin`-style directory the
 /// code path can search; the fixture bytes are real, loadable bytecode.
-fn ebin_dir_with(module: &str, fixture: &str) -> std::path::PathBuf {
-    let mut dir = std::env::temp_dir();
-    dir.push(format!(
-        "dreamvm-cli-pa-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+fn ebin_dir_with(module: &str, fixture: &str) -> support::TempDir {
+    let dir = support::tempdir("cli-pa");
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture);
     std::fs::write(dir.join(format!("{module}.beam")), bytes).unwrap();
     dir
@@ -1900,7 +1886,6 @@ fn run_resolves_module_from_pa_dir() {
         .assert()
         .success()
         .stdout(predicate::str::contains("2432902008176640000"));
-    let _ = std::fs::remove_dir_all(&ebin);
 }
 
 #[test]
@@ -1930,7 +1915,6 @@ fn run_explicit_file_still_works_with_pa_present() {
         .assert()
         .success()
         .stdout(predicate::str::contains("120"));
-    let _ = std::fs::remove_dir_all(&ebin);
 }
 
 // ---------------------------------------------------------------------------
@@ -1942,18 +1926,8 @@ fn run_explicit_file_still_works_with_pa_present() {
 // ---------------------------------------------------------------------------
 
 /// Write `contents` to a fresh temp `dream.toml` and return its path.
-fn dream_toml_file(contents: &str) -> std::path::PathBuf {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "dreamvm-cli-cfg-{}-{:?}.toml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::write(&path, contents).unwrap();
-    path
+fn dream_toml_file(contents: &str) -> support::TempFile {
+    support::tempfile("cli-config", ".toml", contents.as_bytes())
 }
 
 #[test]
@@ -1975,8 +1949,6 @@ fn dream_toml_code_paths_resolve_a_bare_module() {
         .assert()
         .success()
         .stdout(predicate::str::contains("120"));
-    let _ = std::fs::remove_file(&toml);
-    let _ = std::fs::remove_dir_all(&ebin);
 }
 
 #[test]
@@ -2014,7 +1986,6 @@ fn malformed_dream_toml_is_a_usage_error() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("dream.toml parse error"));
-    let _ = std::fs::remove_file(&toml);
 }
 
 // ---------------------------------------------------------------------------
@@ -2024,7 +1995,7 @@ fn malformed_dream_toml_is_a_usage_error() {
 /// Write a real CBOR crashdump (via the shared `dreamvm-logging` writer) to a
 /// fresh temp file and return its path. Using the production writer keeps the
 /// CLI test honest end-to-end: it reads exactly what the VM would write.
-fn write_temp_crashdump() -> std::path::PathBuf {
+fn write_temp_crashdump() -> support::TempFile {
     use dreamvm_logging::crashdump::{CrashDump, ProcessInfo, write_crashdump};
     let mut dump = CrashDump::new(
         "Received SIGUSR1",
@@ -2042,15 +2013,7 @@ fn write_temp_crashdump() -> std::path::PathBuf {
         message_queue_len: Some(3),
     }];
 
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "dreamvm-cli-crashdump-{}-{:?}.cbor",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = support::tempfile("cli-crashdump", ".cbor", b"");
     let f = std::fs::File::create(&path).expect("create temp crashdump");
     write_crashdump(&dump, f).expect("write crashdump");
     path
@@ -2067,21 +2030,17 @@ fn crashdump_reads_real_cbor_and_prints_json() {
         .stdout(predicate::str::contains("DREAMVM_CRASHDUMP"))
         .stdout(predicate::str::contains("Received SIGUSR1"))
         .stdout(predicate::str::contains("acceptance_counter"));
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn crashdump_on_non_crashdump_file_is_a_bad_dump_error() {
     // A file that is not a DREAM crashdump (plain text) exits 3, not a panic.
-    let mut path = std::env::temp_dir();
-    path.push(format!("dreamvm-cli-notdump-{}.bin", std::process::id()));
-    std::fs::write(&path, b"this is not cbor").expect("write");
+    let path = support::tempfile("cli-notdump", ".bin", b"this is not cbor");
     dreamvm_cli()
         .args(["crashdump", path.to_str().unwrap()])
         .assert()
         .code(3)
         .stderr(predicate::str::contains("could not be decoded"));
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -2121,7 +2080,6 @@ fn daemon_check_reads_dream_toml_node_into_banner() {
         .assert()
         .success()
         .stdout(predicate::str::contains("dream_fromfile@127.0.0.1"));
-    let _ = std::fs::remove_file(&toml);
 }
 
 #[test]
@@ -2354,7 +2312,6 @@ fn daemon_check_malformed_dream_toml_is_a_usage_error() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("dream.toml parse error"));
-    let _ = std::fs::remove_file(&toml);
 }
 
 #[test]
@@ -2363,9 +2320,7 @@ fn daemon_check_seeds_sys_config_without_error() {
     // not started, but seeding still happens (it precedes the run/idle split).
     // A valid sys.config must resolve + seed cleanly (exit 0); a malformed one
     // is a loud usage error.
-    let mut sys = std::env::temp_dir();
-    sys.push(format!("dreamvm-cli-sys-{}.config", std::process::id()));
-    std::fs::write(&sys, b"[{myapp, [{port, 8080}]}].").unwrap();
+    let sys = support::tempfile("cli-sys", ".config", b"[{myapp, [{port, 8080}]}].");
     // Note: seeding runs in the node-boot path, which --check skips. To exercise
     // the seeders we do a real (signal-driven) boot below; here we only assert
     // the flag is accepted and config resolves.
@@ -2380,7 +2335,6 @@ fn daemon_check_seeds_sys_config_without_error() {
         ])
         .assert()
         .success();
-    let _ = std::fs::remove_file(&sys);
 }
 
 #[test]
@@ -2392,12 +2346,8 @@ fn daemon_check_accepts_multiple_sys_config_flags() {
     // OTP ref: erlexec.c accumulates -config flags in config_scripts[] and
     // passes each as a separate -config init arg (erts/etc/common/erlexec.c
     // line ~673).
-    let dir = std::env::temp_dir();
-    let id = std::process::id();
-    let first = dir.join(format!("dreamvm-cli-multi-a-{id}.config"));
-    let second = dir.join(format!("dreamvm-cli-multi-b-{id}.config"));
-    std::fs::write(&first, b"[{myapp, [{port, 1234}]}].").unwrap();
-    std::fs::write(&second, b"[{myapp, [{debug, true}]}].").unwrap();
+    let first = support::tempfile("cli-multi-a", ".config", b"[{myapp, [{port, 1234}]}].");
+    let second = support::tempfile("cli-multi-b", ".config", b"[{myapp, [{debug, true}]}].");
 
     dreamvm_cli()
         .args([
@@ -2412,9 +2362,6 @@ fn daemon_check_accepts_multiple_sys_config_flags() {
         ])
         .assert()
         .success();
-
-    let _ = std::fs::remove_file(&first);
-    let _ = std::fs::remove_file(&second);
 }
 
 // ---------------------------------------------------------------------------
@@ -2485,25 +2432,15 @@ fn phoenix_build_lib_dir() -> Option<std::path::PathBuf> {
 
 /// Write a `dream.toml` to a temp file and return its path. The `[code] paths`
 /// entry lists all OTP, Elixir, and Phoenix ebin directories so the daemon can
-/// load them on demand. The caller is responsible for deleting the file.
-fn write_phase60_toml(ebins: &[std::path::PathBuf]) -> std::path::PathBuf {
+/// load them on demand.
+fn write_phase60_toml(ebins: &[std::path::PathBuf]) -> support::TempFile {
     let paths_toml = ebins
         .iter()
         .map(|p| format!("{:?}", p.to_str().unwrap()))
         .collect::<Vec<_>>()
         .join(", ");
     let contents = format!("[code]\npaths = [{paths_toml}]\n");
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "dreamvm-cli-phase60-{}-{:?}.toml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::write(&path, contents).unwrap();
-    path
+    support::tempfile("cli-phase60", ".toml", contents.as_bytes())
 }
 
 /// Phase 6.0: daemon with `--start dream_acceptance` boots the Phoenix app tree
@@ -2624,7 +2561,6 @@ fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
             let _ = stderr_drain.join();
             let stdout = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
             let stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
-            let _ = std::fs::remove_file(&toml_path);
             panic!(
                 "daemon exited before readiness banner; boot failed with {s:?}.\n\
                  stdout:\n{stdout}\nstderr:\n{stderr}"
@@ -2637,11 +2573,11 @@ fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
         }
         if Instant::now() > boot_deadline {
             let _ = child.kill();
+            let _ = child.wait();
             let _ = stdout_drain.join();
             let _ = stderr_drain.join();
             let stdout = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
             let stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
-            let _ = std::fs::remove_file(&toml_path);
             panic!(
                 "daemon did not log {ready_marker:?} within 90s.\n\
                  stdout:\n{stdout}\nstderr:\n{stderr}"
@@ -2664,7 +2600,7 @@ fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            let _ = std::fs::remove_file(&toml_path);
+            let _ = child.wait();
             panic!("daemon did not exit within 5s of SIGTERM");
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -2676,8 +2612,6 @@ fn daemon_start_flag_boots_acceptance_app_and_exits_cleanly() {
     let _ = stderr_drain.join();
     let stdout = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
     let stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
-    let _ = std::fs::remove_file(&toml_path);
-
     assert!(
         status.success(),
         "daemon must exit 0 after SIGTERM, got {status:?}.\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -4109,7 +4043,6 @@ fn daemon_check_accepts_security_cookie_mode_auto_mint() {
         .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
         .assert()
         .success();
-    let _ = std::fs::remove_file(&toml);
 }
 
 #[test]
@@ -4119,7 +4052,6 @@ fn daemon_check_accepts_security_cookie_mode_warn_if_missing() {
         .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
         .assert()
         .success();
-    let _ = std::fs::remove_file(&toml);
 }
 
 #[test]
@@ -4129,7 +4061,6 @@ fn daemon_check_accepts_security_cookie_mode_fail_if_missing() {
         .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
         .assert()
         .success();
-    let _ = std::fs::remove_file(&toml);
 }
 
 #[test]
@@ -4141,7 +4072,6 @@ fn daemon_check_rejects_unknown_cookie_mode() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("cookie_mode"));
-    let _ = std::fs::remove_file(&toml);
 }
 
 // ---------------------------------------------------------------------------
@@ -4267,15 +4197,8 @@ fn daemon_check_explicit_sys_config_beats_release_default() {
     make_release_tree(tmp.path(), "15.2", "1.0.0");
 
     // Write a separate sys.config; the operator explicitly supplies it.
-    let explicit_cfg = {
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "dreamvm-release-test-{}.config",
-            std::process::id()
-        ));
-        std::fs::write(&p, b"[{otherapp, [{key, value}]}].").unwrap();
-        p
-    };
+    let explicit_cfg =
+        support::tempfile("release-test", ".config", b"[{otherapp, [{key, value}]}].");
 
     dreamvm_cli()
         .args([
@@ -4290,8 +4213,6 @@ fn daemon_check_explicit_sys_config_beats_release_default() {
         // With an explicit --sys-config the release default is skipped; the
         // daemon must start cleanly (the explicit config is valid).
         .success();
-
-    let _ = std::fs::remove_file(&explicit_cfg);
 }
 
 /// Missing `releases/start_erl.data` -> graceful fall-through (no crash).
@@ -4388,16 +4309,11 @@ fn daemon_sync_nodes_optional_unreachable_boots_cleanly() {
 
     // Write a sys.config with sync_nodes_optional = ['opt@nohost'] and a
     // 400 ms timeout so the test completes quickly.
-    let mut sys_cfg = std::env::temp_dir();
-    sys_cfg.push(format!(
-        "dreamvm-cli-sync-opt-{}.config",
-        std::process::id()
-    ));
-    std::fs::write(
-        &sys_cfg,
+    let sys_cfg = support::tempfile(
+        "cli-sync-opt",
+        ".config",
         b"[{kernel, [{sync_nodes_optional, ['opt@nohost']}, {sync_nodes_timeout, 400}]}].",
-    )
-    .expect("write sys.config");
+    );
 
     let node_name = format!("dream_syncopt{}@127.0.0.1", std::process::id());
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
@@ -4437,7 +4353,6 @@ fn daemon_sync_nodes_optional_unreachable_boots_cleanly() {
                 .unwrap()
                 .read_to_string(&mut stderr)
                 .unwrap();
-            let _ = std::fs::remove_file(&sys_cfg);
             panic!(
                 "daemon exited before SIGTERM (optional sync_nodes must not abort boot). \
                  status={status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -4477,8 +4392,6 @@ fn daemon_sync_nodes_optional_unreachable_boots_cleanly() {
         .unwrap()
         .read_to_string(&mut stdout)
         .unwrap();
-    let _ = std::fs::remove_file(&sys_cfg);
-
     // Accept both a clean exit (0) and a signal-killed exit. The key assertion
     // is that the daemon DID boot past the sync_nodes phase (optional failure
     // must not abort boot) -- evidenced by the sync_nodes lines in stdout.
@@ -4515,16 +4428,11 @@ fn daemon_sync_nodes_mandatory_timeout_aborts_boot() {
 
     // Write a sys.config with sync_nodes_mandatory = ['mand@nohost'] and a
     // 300 ms timeout so the test completes quickly.
-    let mut sys_cfg = std::env::temp_dir();
-    sys_cfg.push(format!(
-        "dreamvm-cli-sync-mand-{}.config",
-        std::process::id()
-    ));
-    std::fs::write(
-        &sys_cfg,
+    let sys_cfg = support::tempfile(
+        "cli-sync-mand",
+        ".config",
         b"[{kernel, [{sync_nodes_mandatory, ['mand@nohost']}, {sync_nodes_timeout, 300}]}].",
-    )
-    .expect("write sys.config");
+    );
 
     let node_name = format!("dream_syncmand{}@127.0.0.1", std::process::id());
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
@@ -4553,7 +4461,6 @@ fn daemon_sync_nodes_mandatory_timeout_aborts_boot() {
         if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(&sys_cfg);
             panic!("daemon did not exit within 12 s after mandatory sync_nodes timeout");
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -4566,8 +4473,6 @@ fn daemon_sync_nodes_mandatory_timeout_aborts_boot() {
         .unwrap()
         .read_to_string(&mut stderr)
         .unwrap();
-    let _ = std::fs::remove_file(&sys_cfg);
-
     assert!(
         !status.success(),
         "daemon must exit non-zero when mandatory sync_nodes peers are missing, \

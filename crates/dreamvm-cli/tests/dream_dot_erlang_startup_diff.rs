@@ -18,6 +18,8 @@
 //! `-eval` expression: global, survives across the erlangrc-eval process and the
 //! shim process, and identical on OTP and DREAM.
 
+mod support;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -40,16 +42,8 @@ fn dream_bin() -> PathBuf {
 
 /// Create an isolated `$HOME` containing a `.erlang` that records, in a
 /// `persistent_term` key, that it ran.
-fn make_home(tag: &str) -> PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let home = std::env::temp_dir().join(format!(
-        "dream-dot-erlang-{tag}-{}-{stamp}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&home).expect("mkdir isolated HOME");
+fn make_home(tag: &str) -> support::TempDir {
+    let home = support::tempdir(&format!("dot-erlang-{tag}"));
     std::fs::write(
         home.join(".erlang"),
         "persistent_term:put({dream_dot_erlang, ran}, true).\n",
@@ -96,8 +90,6 @@ fn dot_erlang_default_boot_matches_otp() {
 
     let otp_out = run_node(&otp_erl(&otp_root), &[], &[], &home, &otp_root);
     let dream_out = run_node(&dream_bin(), &["erl"], &[], &home, &otp_root);
-    let _ = std::fs::remove_dir_all(&home);
-
     assert_eq!(
         otp_out.trim(),
         "dot_erlang_ran=true",
@@ -122,8 +114,6 @@ fn no_dot_erlang_boot_skips_startup_file_matches_otp() {
     let extra = ["-boot", "no_dot_erlang"];
     let otp_out = run_node(&otp_erl(&otp_root), &[], &extra, &home, &otp_root);
     let dream_out = run_node(&dream_bin(), &["erl"], &extra, &home, &otp_root);
-    let _ = std::fs::remove_dir_all(&home);
-
     assert_eq!(
         otp_out.trim(),
         "dot_erlang_ran=false",
@@ -208,8 +198,6 @@ fn dot_erlang_interactive_repl_matches_otp() {
 
     let otp_out = run_interactive(&otp_erl(&otp_root), &[], &home, &otp_root);
     let dream_out = run_interactive(&dream_bin(), &["erl"], &home, &otp_root);
-    let _ = std::fs::remove_dir_all(&home);
-
     assert_eq!(
         otp_out.as_deref(),
         Some("true"),
@@ -234,21 +222,11 @@ fn interactive_repl_without_dot_erlang_does_not_hang() {
         return;
     };
     // An isolated HOME with NO `.erlang`.
-    let home = std::env::temp_dir().join(format!(
-        "dream-dot-erlang-nofile-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&home).expect("mkdir isolated HOME");
+    let home = support::tempdir("dot-erlang-nofile");
 
     // The probe reads the (never-set) key, so the marker must be `false` -- and
     // crucially, the REPL must reach the first eval at all (no hang).
     let dream_out = run_interactive(&dream_bin(), &["erl"], &home, &otp_root);
-    let _ = std::fs::remove_dir_all(&home);
-
     assert_eq!(
         dream_out.as_deref(),
         Some("false"),
@@ -273,25 +251,18 @@ fn interactive_repl_without_dot_erlang_does_not_hang() {
 
 /// Symlink the DREAM binary as `erl` in a fresh dir so the basename launcher
 /// (`is_otp_shim_invocation` -> `run_as_erl`) fires, and return the symlink path.
-fn make_erl_symlink() -> (tempfile::TempDir, PathBuf) {
+fn make_erl_symlink() -> (support::TempDir, PathBuf) {
     use std::os::unix::fs::symlink;
-    let dir = tempfile::tempdir().expect("tempdir for erl symlink");
-    let link = dir.path().join("erl");
+    let dir = support::tempdir("erl-symlink");
+    let link = dir.join("erl");
     symlink(dream_bin(), &link).expect("symlink erl -> dreamvm");
     (dir, link)
 }
 
 /// Isolated `$HOME` whose `.erlang` adds an `ebin` dir to the code path and
 /// records a `persistent_term` flag. Returns `(home, ebin_abs_path_string)`.
-fn make_home_with_pathz(tag: &str) -> (PathBuf, String) {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let home = std::env::temp_dir().join(format!(
-        "dream-erlrc-symlink-{tag}-{}-{stamp}",
-        std::process::id()
-    ));
+fn make_home_with_pathz(tag: &str) -> (support::TempDir, String) {
+    let home = support::tempdir(&format!("erlrc-symlink-{tag}"));
     let ebin = home.join("erlrc_ebin");
     std::fs::create_dir_all(&ebin).expect("mkdir isolated HOME + ebin");
     let ebin_str = ebin.to_str().expect("utf8 ebin path").to_string();
@@ -361,8 +332,6 @@ fn erl_symlink_interactive_repl_runs_dot_erlang_matches_otp() {
     let otp_out = drive(&otp_erl(&otp_root));
     let (_symdir, erl_link) = make_erl_symlink();
     let dream_out = drive(&erl_link);
-    let _ = std::fs::remove_dir_all(&home);
-
     assert_eq!(
         otp_out.as_deref(),
         Some("{true,true}"),
@@ -405,8 +374,6 @@ fn erl_symlink_noshell_runs_dot_erlang_matches_otp() {
     let otp_out = run(&otp_erl(&otp_root));
     let (_symdir, erl_link) = make_erl_symlink();
     let dream_out = run(&erl_link);
-    let _ = std::fs::remove_dir_all(&home);
-
     assert_eq!(
         otp_out, "{true,true}",
         "OTP baseline: `erl -noshell -eval` must still run $HOME/.erlang \
@@ -456,8 +423,6 @@ fn erl_symlink_explicit_no_dot_erlang_skips_startup_file_matches_otp() {
     let otp_out = run(&otp_erl(&otp_root));
     let (_symdir, erl_link) = make_erl_symlink();
     let dream_out = run(&erl_link);
-    let _ = std::fs::remove_dir_all(&home);
-
     assert_eq!(
         otp_out, "{false,false}",
         "OTP baseline: explicit `-boot no_dot_erlang` must skip $HOME/.erlang \
@@ -479,14 +444,7 @@ fn erl_symlink_interactive_without_dot_erlang_does_not_hang() {
         return;
     };
     // Isolated HOME with NO `.erlang`, but a real ebin dir for the probe string.
-    let home = std::env::temp_dir().join(format!(
-        "dream-erlrc-symlink-nofile-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let home = support::tempdir("erlrc-symlink-nofile");
     let ebin = home.join("erlrc_ebin");
     std::fs::create_dir_all(&ebin).expect("mkdir isolated HOME + ebin");
     let ebin_str = ebin.to_str().expect("utf8 ebin path").to_string();
@@ -510,8 +468,6 @@ fn erl_symlink_interactive_without_dot_erlang_does_not_hang() {
         .expect("write probe");
     let out = child.wait_with_output().expect("await interactive erl");
     let dream_out = erlrc_marker(&String::from_utf8_lossy(&out.stdout));
-    let _ = std::fs::remove_dir_all(&home);
-
     assert_eq!(
         dream_out.as_deref(),
         Some("{false,false}"),
