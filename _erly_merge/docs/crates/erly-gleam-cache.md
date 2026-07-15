@@ -513,24 +513,34 @@ fixtures regenerate against the new version.
   this crate; the crate carries the raw bool faithfully and
   leaves the canonical-form decision to the caller.
 
-### Deferred (with engineering reason)
+### Speculative ergonomics (ship when a caller anchors the shape)
 
-- **Constants graph.** `ValueVariant::ModuleConstant::literal`
+These are sugar layered on an already-complete typed surface,
+not domain-completeness gaps. Per `scope-and-completeness.md`,
+"no caller yet" is a valid reason to wait for speculative
+ergonomics: the functional surface is complete without them.
+
+- **Constants-graph visitor.** `ValueVariant::ModuleConstant::literal`
   carries the full `Constant` AST including nested record /
-  list / bit-array literals. v0.1 surfaces the value shape as
-  declared. A caller that wants "all constants in the cache,
-  flattened" needs a visitor; v0.1 ships the recursive shape
-  and lets the caller walk it. Engineering reason: visitor
-  patterns are cheap to add when the caller profile sharpens.
-- **Variant `inferred_variant` cross-validation.** The
+  list / bit-array literals. v0.1 surfaces the recursive
+  shape as declared; a caller that wants "all constants in the
+  cache, flattened" walks the tree today. A pre-built visitor
+  (`iter_constants(&ModuleInterface) -> impl Iterator<Item = ...>`)
+  is convenience layered on the complete surface. Its exact
+  shape (depth-first vs breadth-first, what to yield for the
+  `Constant::Var.constructor` sub-tree) is unanchored until a
+  caller surfaces a concrete analysis workload.
+- **`inferred_variant` resolver.** The
   `Type::App.inferred_variant` field carries an
-  `InferredVariant::Inferred(u16)` index that is meaningful
-  only when cross-referenced against the type's
+  `InferredVariant::Inferred(u16)` index meaningful only when
+  cross-referenced against the type's
   `TypesVariantConstructors`. v0.1 surfaces the index as
   declared; a `resolve_variant(&ModuleInterface, &Type) ->
-  Option<&TypeValueConstructor>` helper lands when a caller
-  needs the resolved variant. Engineering reason: the index
-  alone is a complete v0.1 surface; the helper is sugar.
+  Option<&TypeValueConstructor>` helper would index into the
+  constructors map. The index alone is a complete surface; the
+  helper is sugar whose argument shape (borrow `ModuleInterface`
+  vs a pre-indexed lookup table) wants a real caller before
+  picking.
 
 ## Definition of done for v0.1
 
@@ -693,7 +703,7 @@ Three load-bearing decisions:
   possible but tied to the reader's lifetime, which is awkward
   to expose. v0.1 builds an owned tree.
 - **`BTreeMap` over `HashMap` for the keyed fields.** Order
-  matters for diffing and rendering; `BTreeMap` keeps insertion
-  order deterministic across rebuilds. The cost (log-N lookup)
-  is in the noise for the cache sizes a real Gleam project
-  produces.
+  matters for diffing and rendering; `BTreeMap` iterates in
+  sorted-key order, giving deterministic iteration across
+  rebuilds. The cost (log-N lookup) is in the noise for the
+  cache sizes a real Gleam project produces.
