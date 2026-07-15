@@ -22,7 +22,7 @@ connection-driving wrapper:
 - `AppRuntimeClient::with_adapter(adapter, rpc, peer_info)` --
   ADR-0024 constructor for sharing an existing adapter across
   multiple BIF families or wiring a non-default transport (TLS,
-  bespoke). Bypasses `connect` when the consumer already holds
+  bespoke). Bypasses `connect` when the caller already holds
   an authenticated adapter + Rpc; useful for multi-family
   wrappers that chain several client constructors on a single
   connection. Also the entry point tests use to drive the
@@ -34,7 +34,7 @@ connection-driving wrapper:
   layer 7, this crate is layer 5); `Node::start_app_runtime_blocking`
   borrows a real local pid from the Node's `ProcessRegistry`,
   wires this client to the Node-owned adapter, and returns
-  `(AppRuntimeClient, Pid)` so the consumer can `recv` on the
+  `(AppRuntimeClient, Pid)` so the caller can `recv` on the
   mailbox. See *Identity sources* below.
 - Seven typed methods covering the six-BIF family plus the
   timeout-aware arity-1 form (`which_applications`,
@@ -49,7 +49,7 @@ connection-driving wrapper:
   `DecodeKey`) and blocking-only failures (`Connect`, `Adapter`,
   `RpcTimeout`, `NodeDown`, `ZeroCreation`). These come from
   the `erly-rpc-blocking::BlockingError` trait surface shared with
-  the other phase-9.5 `-blocking` wrappers.
+  the other live-node `-blocking` wrappers.
 
 This crate is the blocking client half of the `erly-app-runtime`
 capability triplet (ADR 0029). The sans-io codec is `erly-app-runtime`;
@@ -59,7 +59,7 @@ the same wire shape and method names.
 Per ADR 0017, the sans-io codec is `erly-app-runtime`. Tool
 builders that want only the encoders / decoders without the I/O
 stack compose against that crate directly. The cluster-toolkit
-`erly-cluster::app` is the canonical sans-io consumer.
+`erly-cluster::app` is the canonical sans-io caller.
 
 Reference: `lib/kernel/src/application.erl`.
 
@@ -81,14 +81,14 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   peer, serves only as the originator-slot value the wire
   format demands, and inherits the `block_call` Gleader
   divergence (see `docs/by-design.md`). Mode-A initiator-only
-  consumers with no `erly-node-blocking` use this path. This is the
+  callers with no `erly-node-blocking` use this path. This is the
   only constructor shipping today.
 
 - **Node-bound** (`Node::start_app_runtime_blocking`, **shipped**;
-  hosted on `erly-node-blocking` per ADR 0025). When a consumer is
+  hosted on `erly-node-blocking` per ADR 0025). When a caller is
   running a `erly_node_blocking::Node`, the Node-bound constructor
   borrows a real local pid from the Node's `ProcessRegistry`,
-  binds this client to it, and returns the pid to the consumer
+  binds this client to it, and returns the pid to the caller
   so they can `recv` on the mailbox. Reply routing lands in a
   real mailbox;
   `group_leader: self_pid` becomes meaningful (IO arrives as
@@ -96,9 +96,9 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   `process_info(Pid, ...)` sees a real live pid.
 
 The two constructors share the rest of the public surface; the
-five BIF methods and the error type are identical on either
-path. State-machine logic does not branch on which constructor
-was used.
+BIF methods and the error type are identical on either path.
+State-machine logic does not branch on which constructor was
+used.
 
 ## Scope
 
@@ -128,6 +128,22 @@ What this crate adds on top of the codec:
 
 ## Out of scope
 
+### Known gaps (in-domain, not yet implemented)
+
+BIF coverage mirrors `erly-app-runtime`; the codec doc is the
+authority for the full list. See `docs/crates/erly-app-runtime.md`
+*Known gaps* and `docs/process/backlog.md` "BIF codec mutation
+gap." The `Status: ready` claim is in tension with these gaps.
+
+- **Mutation BIFs.** `application:load/1,2`, `unload/1`,
+  `start/1,2`, `stop/1`, `ensure_all_started/1,2,3`,
+  `ensure_started/1,2`, `takeover/2`, `permit/2`,
+  `set_env/1,2,3,4`, `unset_env/2,3`. Same module, same RPC
+  codec shape as the shipped query BIFs. A tool builder using
+  this client to query applications on a remote peer would expect
+  to `start` / `stop` them via the same client. No engineering
+  blocker.
+
 ### Out of domain
 
 - **Sans-io codec.** Encoders, decoders, typed shapes, typed
@@ -137,11 +153,12 @@ What this crate adds on top of the codec:
 - **Wire-format hardening / DoS resistance.** Per the trust
   model: this crate trusts its peer is cookie-authenticated.
   Adversarial-input handling is not a goal.
-
-### Deferred (with engineering reason)
-
-- **Tokio runtime** -- handled by the sibling crate `erly-app-runtime-tokio`
-  per ADR 0028. This crate is blocking-only.
+- **Tokio runtime.** Per ADR 0017 / ADR 0029 capability triplet
+  shape, the async surface lives in the sibling crate
+  `erly-app-runtime-tokio` (shipped). This crate is
+  blocking-only by design; the two siblings are separate crates
+  with separate runtime dependencies, not feature flags on one
+  crate.
 
 ## Definition of done for v0.1
 
@@ -165,7 +182,7 @@ What this crate adds on top of the codec:
 
 Inherits from `erly-erldist-blocking`'s peer model: the peer
 has presented a valid cookie at handshake time. Same posture
-as the rest of the phase-9.5 blocking family.
+as the rest of the live-node blocking family.
 
 ## Performance budget
 
@@ -187,7 +204,7 @@ thousands of application-runtime queries per second).
   `erly-app-runtime::tests::decoding` (re-homed post-ADR-0017);
   this crate covers the blocking-driven surface.
 - **Real-OTP integration test** (`tests/realotp.rs`): runs the
-  five BIFs end-to-end against an ephemeral `erl` node from
+  BIF methods end-to-end against an ephemeral `erl` node from
   `erly-otp-harness::OtpFixture`. Self-skips when `epmd`/`erl`
   are absent. Per ADR 0016 (adapter-crate oracle carve-out), no
   separate oracle file; the codec sibling's oracle pins the wire
@@ -199,26 +216,26 @@ thousands of application-runtime queries per second).
 mutability). All BIF methods take `&mut self`, so shared access
 across threads requires wrapping in `Arc<Mutex<AppRuntimeClient>>` --
 but moving an `AppRuntimeClient` to another thread is safe. Matches
-the rest of the phase-9.5 blocking family.
+the rest of the live-node blocking family.
 
 ## Open questions
 
-1. **Connection re-use across multiple `XClient` families.** A
+1. **Connection re-use across multiple client families.** A
    tool builder driving cluster-style queries across multiple
-   BIF families currently builds one `XClient` per family. A
-   shared-connection abstraction earns its place when a
-   consumer surfaces multi-wrapper composition; not earned at
-   v0.1.
+   BIF families currently builds one client per family.
+   `with_adapter` already lets a caller share one authenticated
+   adapter across multiple clients; a higher-level shared-
+   connection convenience is speculative ergonomics with no
+   domain-completeness basis. Not earned at v0.1.
 
 ## Notes on design choices
 
 - **Connection-owning, not borrowing.** Same call as the rest
-  of the phase-9.5 blocking family. v0.1 keeps the connection-
+  of the live-node blocking family. v0.1 keeps the connection-
   owning shape for symmetry; a borrowed-connection abstraction
-  earns its place when a consumer surfaces. `erly-cluster::
-  Session<'a, A>` is the borrowed-adapter alternative for that
-  consumer profile; the two shapes are first-class and
-  coexist.
+  is speculative ergonomics. `erly-cluster::Session<'a, A>`
+  already provides the borrowed-adapter shape for callers who
+  need it; the two shapes are first-class and coexist.
 - **Error wrapping over flattening.** `AppRuntimeClientError`
   has its own `BadRpc`, `UnexpectedReply`, and `DecodeKey`
   variants (preserving the codec's diagnostic types
@@ -232,7 +249,7 @@ the rest of the phase-9.5 blocking family.
   explicit conversion. `Connect`, `Adapter`, `RpcTimeout`,
   `NodeDown`, and `ZeroCreation` come from the
   `erly-rpc-blocking::BlockingError` trait surface shared with the
-  other phase-9.5 `-blocking` wrappers.
+  other live-node `-blocking` wrappers.
 
 ## Cross-references
 
@@ -256,7 +273,7 @@ Foundation primitives this blocking crate composes with:
   observability around long-running monitoring sessions;
   `lifecycle_events()` returns a `DistConnectionEvent` stream
   for reacting to disconnect / reconnect in supervisor-style
-  consumers.
+  callers.
 - **Backpressure.** `DistConnection::send_blocking` for
   OTP-faithful sender suspension when the dist port is busy.
 

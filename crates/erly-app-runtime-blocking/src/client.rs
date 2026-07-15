@@ -149,7 +149,7 @@ impl<A: Adapter> AppRuntimeClient<A> {
     /// decoder handles both.
     ///
     /// Reference: `lib/kernel/src/application.erl::loaded_applications/0` spec,
-    /// lines 740-752.
+    /// lines 746-752.
     pub fn loaded_applications(&mut self) -> Result<Vec<ApplicationEntry>, AppRuntimeClientError> {
         let reply = self.0.run_rpc(encode_loaded_applications_call())?;
         parse_which_applications_reply(reply, "application:loaded_applications").map_err(Into::into)
