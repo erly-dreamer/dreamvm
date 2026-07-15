@@ -43,6 +43,14 @@ struct Spec {
 /// Uses the default host printable range ([`PrintableRange::Latin1`], i.e.
 /// `+pc latin1`). Callers that honour `+pc unicode` use
 /// [`format_with_printable_range`].
+///
+/// # Errors
+///
+/// Returns an [`IoLibError`] when the format string contains an
+/// unterminated or unrecognised control sequence, when the arguments do
+/// not match the control sequences (wrong count, wrong type, or a value
+/// out of range), or when a nested chardata argument exceeds the
+/// recursion cap.
 pub fn format(format: &str, args: &[Term]) -> Result<String, IoLibError> {
     format_with_printable_range(format, args, PrintableRange::Latin1)
 }
@@ -53,6 +61,13 @@ pub fn format(format: &str, args: &[Term]) -> Result<String, IoLibError> {
 /// `t`-modified controls (`~tp`/`~tP`) treat the wider Unicode printable set
 /// as strings when `range` is [`PrintableRange::Unicode`]; plain `~p`/`~P`
 /// are always Latin-1 regardless (OTP `io_lib_pretty.erl` routing).
+///
+/// # Errors
+///
+/// Returns an [`IoLibError`] under the same conditions as [`format()`]: a
+/// malformed format string, an argument count or type mismatch, a value
+/// out of range, or a nested chardata argument that exceeds the recursion
+/// cap.
 pub fn format_with_printable_range(
     format: &str,
     args: &[Term],
