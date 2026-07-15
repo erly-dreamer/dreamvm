@@ -1,61 +1,13 @@
-//! ADR 0015 C5: run DREAM's `DreamSubstrateTx` against erly's
-//! `erly-node-substrate-conformance` battery -- the executable spec of the
-//! `NodeSubstrate` trait that `erly-node-{blocking,tokio}` are also held to.
+//! Run DREAM's substrate through erly's shared `NodeSubstrate` conformance
+//! suite.
 //!
-//! This is the gate the ADR 0015 amendment names: before C7/C8 add the next
-//! in-process hosts (code / io), DREAM's substrate implementation must be
-//! proven to satisfy the FULL `NodeSubstrate` contract, not just the
-//! file-host subset C1-C4 exercised. The battery exercises ops the file host
-//! never used (send / monitor / link / exit / spawn_request / ...).
-//!
-//! # The harness shape (why it is not the bare `DreamSubstrateTx`)
-//!
-//! `DreamSubstrateTx` is **push-only** by design (ADR 0015): its mutating ops
-//! queue a `HostOp` onto a `std::sync::mpsc` and its read ops answer from
-//! `Send + Sync` snapshots. The conformance battery, by contrast, drives a
-//! mutating op and then *immediately* reads back the OTP-observable outcome --
-//! `whereis` after `register`, `is_process_alive` after `terminate_local`,
-//! mailbox delivery after `exit` / `monitor`. The Tx alone cannot answer those
-//! reads: the authoritative state lives in the scheduler's `ProcessTable`,
-//! which the Tx never touches (it only feeds the `HostOp` drain).
-//!
-//! So the conformance subject here -- [`DreamConformance`] -- is the seam
-//! exercised END TO END, exactly as C3's `file_server_2_roundtrip` harness
-//! does, but across the battery's whole op set:
-//!
-//! - it owns a REAL `dreamvm_sched::Scheduler` (hence a real `ProcessTable`)
-//!   and a REAL `DreamSubstrateTx` wired to that scheduler's `HostOp` channel;
-//! - every mutating op goes through the real Tx -> `HostOp` -> the real
-//!   `Scheduler::drain_host_ops` (C2), pumped by `run_one()` -- the round-trip
-//!   is real, not stubbed;
-//! - read-back ops (`whereis`, `is_process_alive`) answer from the
-//!   authoritative `ProcessTable` the drain mutated;
-//! - `observe` reads the OTP-faithful mailbox messages the signal pump
-//!   delivered (the interpreter's `drain_signals` job, mirrored here because a
-//!   substrate process runs no bytecode to drive its own signal queue).
-//!
-//! # Gaps the battery surfaces (documented, not worked around)
-//!
-//! The full gap list lives in `docs/design/node-substrate-over-process-table.md`
-//! (the C5 entry). Both C5 gaps are now RESOLVED:
-//!
-//! - **Name-target monitor DOWN object + noproc** (ADR 0015 C10). RESOLVED: a
-//!   host-driven monitor-by-name now records the registered name on the target
-//!   (`ProcessTable::monitor_by_name` -> `Process::name_monitors_in`), so the
-//!   exit-walk delivers `{'DOWN', Ref, process, {Name, node()}, Reason}` (the
-//!   OTP name-target object), and an unregistered name fires the synchronous
-//!   `DOWN(noproc)` via `ProcessTable::deliver_immediate_named_down`. The two
-//!   battery name-target scenarios
-//!   (`monitor_by_unregistered_name_fires_noproc`,
-//!   `monitor_by_registered_name_fires_down_on_target_exit`) are re-enabled in
-//!   `dream_substrate_passes_signal_tier`, and the old gap test is flipped to
-//!   [`name_target_down_object_carries_name_node`] (asserting the resolved
-//!   behaviour).
-//!
-//! Everything else -- the full identity / registry / reply tiers and the whole
-//! pid-target signal surface (exit, link, monitor, kill, send in every routing
-//! form, demonitor including the name-RESOLUTION path) -- round-trips faithfully
-//! through the real Tx -> `HostOp` -> `drain_host_ops` pipeline.
+//! [`DreamConformance`] owns a real scheduler and a `DreamSubstrateTx` wired to
+//! its host-effect channel. Mutations travel through the production `HostOp`
+//! drain. Read-back uses the authoritative process table, and a small signal
+//! pump mirrors the interpreter work that a native test process cannot perform
+//! for itself. This exercises identity, registration, replies, sends, links,
+//! monitors, exits, and distributed spawn replies without substituting a fake
+//! process runtime.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -95,7 +47,7 @@ const NODE: &str = "dream@127.0.0.1";
 /// A substrate process runs no bytecode, so nothing drives its signal queue
 /// into its mailbox on its own. The harness's signal pump does that work under
 /// `&mut ProcessTable` (it has the table; `observe` does not) and mirrors each
-/// resulting OTP-observable message into this shared sink. `observe` then just
+/// resulting OTP-observable message into this shared sink. `observe` then
 /// drains the sink -- it never needs the table, satisfying the battery's
 /// `observe(&mut Mailbox)`-without-substrate-borrow contract.
 #[derive(Clone)]
@@ -104,7 +56,7 @@ struct MailboxHandle {
 }
 
 // ===========================================================================
-// The conformance subject: the seam driven end to end.
+// The conformance subject, driven end to end.
 // ===========================================================================
 
 /// A `NodeSubstrate` that drives DREAM's real `DreamSubstrateTx` + scheduler
@@ -119,7 +71,7 @@ struct DreamConformance {
     /// Pids already torn down via `terminate_local` / a fatal exit, so a later
     /// `is_process_alive` reads false even after the slot is reaped.
     ///
-    /// (The trap_exit decision is NOT tracked here: it is read live from the
+    /// (The trap_exit decision is not tracked here: it is read live from the
     /// process's own `flags.trap_exit` in `deliver_exit_signal`, matching OTP's
     /// late flag read at the receiver's signal drain -- A.15.)
     dead: HashSet<ErlPid>,
@@ -145,11 +97,11 @@ impl DreamConformance {
         AtomIndex::pack(s.parse::<Atom>().expect("valid atom"), 0, 0)
     }
 
-    /// Allocate a REAL `ProcessTable` slot and return its pid + a mailbox
-    /// handle. The Tx's own `spawn_local` only mints a placeholder pid (C3's
-    /// drive task allocates the slot in production); here the harness allocates
-    /// the slot so a monitor / send / exit has a real target + mailbox. The
-    /// table and the Tx share one `Arc<PidGenerator>` (ADR 0015 C6), so the
+    /// Allocate a real `ProcessTable` slot and return its pid and mailbox
+    /// handle. The transmitter only mints the identity; the production host
+    /// runtime allocates the slot. The harness does both so monitor, send, and
+    /// exit operations have a live target. The table and transmitter share one
+    /// `Arc<PidGenerator>`, so the
     /// table-allocated pid is as node-valid as a Tx mint -- `is_local_pid`
     /// accepts it.
     fn spawn_slot(&mut self, trap_exit: bool) -> (ErlPid, MailboxHandle) {
@@ -235,7 +187,7 @@ impl DreamConformance {
     }
 
     /// Apply a queued `Signal::Exit` exactly as the interpreter would: read the
-    /// receiver's CURRENT `trap_exit` flag and either kill (cascading DOWN/EXIT
+    /// receiver's current `trap_exit` flag and either kill (cascading DOWN/EXIT
     /// to its own observers/links via `exit_process`) or deliver an
     /// `{'EXIT', From, Reason}` message.
     fn apply_exit_signal(
@@ -291,7 +243,7 @@ impl DreamConformance {
     }
 
     /// Convert a queued `Signal::Down` into a `{'DOWN', ...}` mailbox message
-    /// (gated on the monitor still being live, per interp B1) and record it as
+    /// (gated on the monitor still being live) and record it as
     /// an `Observed::Down`.
     fn apply_down_signal(
         &mut self,
@@ -357,7 +309,7 @@ impl DreamConformance {
         }
     }
 
-    /// OTP-faithful `register/2` validation the bare push-only Tx does not do
+    /// OTP-compatible `register/2` validation the bare push-only Tx does not do
     /// (the Tx queues a `HostOp::Register` and the drain drops a conflict). The
     /// battery asserts these specific rejections, so the subject performs them
     /// against the authoritative table before queuing the bind.
@@ -463,7 +415,7 @@ impl NodeSubstrate for DreamConformance {
 
     fn send(&mut self, target: SendTarget, message: EtfTerm) -> Result<(), Self::Error> {
         // OTP `Name ! Msg` to an unregistered local name is a badarg: the
-        // battery pins that the send FAILS rather than silently dropping. The
+        // battery pins that the send fails rather than silently dropping. The
         // Tx queues unconditionally, so check resolution here.
         if let SendTarget::LocalName(name) = &target
             && self
@@ -523,7 +475,7 @@ impl NodeSubstrate for DreamConformance {
     }
 
     fn whereis(&self, name: &Atom) -> Option<ErlPid> {
-        // Authoritative read from the table the drain mutated (NOT the Tx
+        // Authoritative read from the table the drain mutated (not the Tx
         // snapshot): the battery registers via `register`, whose HostOp lands in
         // the table.
         match self
@@ -643,8 +595,8 @@ fn clone_reason(reason: &ExitReason, at: &AtomTable) -> ExitReason {
 /// - `{'DOWN', Ref, process, Object, Reason}` (a monitor down) -> [`Observed::Down`].
 ///   `Object` is the monitored pid for a pid-target monitor ([`DownTarget::Pid`])
 ///   or the `{Name, node()}` 2-tuple for a name-target monitor
-///   ([`DownTarget::Name`], ADR 0015 C10 / C5 GAP 2 -- the name atom is
-///   preserved, the node half dropped since it is the subject's own node);
+///   ([`DownTarget::Name`]); the name atom is preserved and the node half is
+///   omitted because it is the subject's own node;
 /// - anything else -> a plain [`Observed::Message`].
 fn classify_message(msg: &DreamTerm, at: &AtomTable) -> Observed {
     if let ReprView::Tuple(elems) = msg.view() {
@@ -684,16 +636,15 @@ fn classify_message(msg: &DreamTerm, at: &AtomTable) -> Observed {
 // ===========================================================================
 
 /// The identity / liveness / registry tier, end to end against the real
-/// scheduler round-trip. Every op queues a `HostOp`, the real
-/// `drain_host_ops` applies it, and the read-back comes from the authoritative
+/// scheduler round-trip. Every op queues a `HostOp`, the scheduler applies it,
+/// and read-back comes from the authoritative
 /// `ProcessTable`.
 ///
-/// Runs every identity scenario the seam serves, including
+/// Runs every identity scenario the substrate serves, including
 /// `stale_incarnation_classifies_not_local`: a same-node-name pid from a
-/// different incarnation (creation) must classify NOT local. This was a known
-/// gap (creation-blind `is_local_pid`) closed by threading the node creation
-/// through `PidGenerator` (it stamps the live creation onto minted pids and
-/// `is_local` compares both node and creation -- OTP's `(sysname, creation)`
+/// different incarnation (creation) must classify as non-local. `PidGenerator`
+/// stamps the live creation onto minted pids, and `is_local` compares both node
+/// and creation -- OTP's `(sysname, creation)`
 /// identity rule, `erl_node_tables.c`).
 #[test]
 fn dream_substrate_passes_identity_tier() {
@@ -721,17 +672,17 @@ fn dream_substrate_passes_reply_tier() {
 }
 
 /// The signal tier exercised through DREAM's real exit / link / monitor /
-/// send round-trip (Tx -> `HostOp` -> `drain_host_ops` -> the harness signal
+/// send round-trip (Tx -> `HostOp` -> scheduler drain -> the harness signal
 /// pump that mirrors the interpreter's `LoopRec` drain).
 ///
-/// Runs every signal scenario the seam serves -- the full pid-target exit /
+/// Runs every signal scenario the substrate serves -- the full pid-target exit /
 /// link / monitor / kill / send surface (the file / code / io host shape), the
-/// name-RESOLUTION paths (`send` by name, `demonitor` by name), AND the two
-/// name-target DOWN *object* scenarios
+/// registered-name paths (`send` by name, `demonitor` by name), and the two
+/// name-target `DOWN` object scenarios
 /// (`monitor_by_unregistered_name_fires_noproc`,
-/// `monitor_by_registered_name_fires_down_on_target_exit`), re-enabled now that
-/// ADR 0015 C10 resolved the gap: a host-driven monitor-by-name records the
-/// registered name on the target (`ProcessTable::monitor_by_name`), so the DOWN
+/// `monitor_by_registered_name_fires_down_on_target_exit`). A host-driven
+/// monitor-by-name records the registered name on the target
+/// (`ProcessTable::monitor_by_name`), so the `DOWN`
 /// carries the OTP `{Name, node()}` object, and an unregistered name fires the
 /// synchronous `DOWN(noproc)` (`ProcessTable::deliver_immediate_named_down`).
 #[test]
@@ -764,9 +715,8 @@ fn dream_substrate_passes_signal_tier() {
     unlink_stops_propagation(&mut DreamConformance::new());
     demonitor_stops_down(&mut DreamConformance::new());
     demonitor_by_name_stops_down(&mut DreamConformance::new());
-    // ADR 0015 C10 / C5 GAP 2 (now RESOLVED): name-target monitor DOWNs carry
-    // the OTP `{Name, node()}` object, and an unregistered-name monitor fires a
-    // synchronous DOWN(noproc). Re-enabled from the held-out gap set.
+    // Name-target monitor DOWNs carry the OTP `{Name, node()}` object, and an
+    // unregistered-name monitor fires a synchronous DOWN(noproc).
     monitor_by_unregistered_name_fires_noproc(&mut DreamConformance::new());
     monitor_by_registered_name_fires_down_on_target_exit(&mut DreamConformance::new());
     send_to_local_pid_delivers_message(&mut DreamConformance::new());
@@ -778,8 +728,8 @@ fn dream_substrate_passes_signal_tier() {
     spawn_local_named_name_collision_returns_error(&mut DreamConformance::new());
 }
 
-/// RESOLVED (ADR 0015 C10 / C5 GAP 2): a name-target monitor's DOWN now carries
-/// the OTP `{Name, node()}` object (not the resolved pid), and an
+/// A name-target monitor's `DOWN` carries the OTP `{Name, node()}` object (not
+/// the resolved pid), and an
 /// unregistered-name monitor fires a synchronous `DOWN(noproc)`.
 ///
 /// The fix: the host-driven monitor-by-name path
@@ -792,7 +742,7 @@ fn dream_substrate_passes_signal_tier() {
 /// (`monitor_by_unregistered_name_fires_noproc`,
 /// `monitor_by_registered_name_fires_down_on_target_exit`) are re-enabled in
 /// `dream_substrate_passes_signal_tier`; this test pins the same two arms
-/// directly so the resolution is visible at the gap's old site.
+/// directly so both scheduler paths remain explicit.
 #[test]
 fn name_target_down_object_carries_name_node() {
     // Arm 1: an unregistered-name monitor fires an immediate DOWN(noproc) whose
@@ -845,43 +795,23 @@ fn name_target_down_object_carries_name_node() {
     );
 }
 
-// ===========================================================================
-// R7 -- the NodeSubstrate conformance assertion for release handling.
-//
-// `docs/design/release-handling-and-dist-applications.md` §3.3 ("What the
-// NodeSubstrate seam must carry") makes a load-bearing claim: cross-node
-// takeover/failover and the relup `sync_nodes` barrier are *messages between
-// nodes*, and **"the seam needs no new capability for release handling"** --
-// every cross-node message the release / dist-app machinery sends is already a
-// landed `HostOp` / drain (§3.3:363). The seam's release obligation is a
-// *conformance* obligation, not a *new-capability* one (§3.3:385-389).
-//
-// R5/R6 already proved the release *behaviour* end to end over real daemons
-// (`r5b_dist_app_placement.rs`, `r6_dist_app_failover.rs`, differential against
-// committed C BEAM oracles). What those daemon tests do NOT isolate is the
-// claim §3.3 actually makes: that the dist_ac failover/takeover path rides ONLY
-// the *existing* seam ops. R7 closes that gap at the seam level, in the C5
-// conformance shape -- driving the dist_ac membership + AC-reply exchange over
-// the same `DreamConformance` harness the battery uses (real `Scheduler` + real
-// `ProcessTable` read-back), and asserting the OTP-observable outcomes.
-// ===========================================================================
+// Distribution application-controller traffic uses ordinary substrate
+// mechanisms: topology events, registered-name sends, mailbox delivery, and
+// local identity. Keep that mapping explicit beside the focused scenario.
 
 use dreamvm_resources::{DistEvent, DistInboxNodeDownCause};
 
-/// The seam-op subset DREAM's `dreamvm_dist_ac` (the `dist_ac.erl` surrogate at
-/// `crates/dreamvm-sched/sources/dreamvm_dist_ac.erl`) uses at runtime for
-/// boot-time placement (R5) and failover/takeover (R6), each mapped to the
-/// EXISTING `NodeSubstrate` seam op or battery-covered mechanism it rides --
-/// the structural "no new capability" enumeration §3.3 asks for.
+/// Substrate mechanisms used by `dreamvm_dist_ac` for placement and
+/// failover/takeover.
 ///
-/// | dist_ac runtime primitive | seam mechanism (EXISTING) |
+/// | dist_ac runtime primitive | substrate mechanism |
 /// |---|---|
 /// | `net_kernel:monitor_nodes(true)` (dist_ac.erl:181) | a `monitor_nodes`
 /// |   subscription; nodeup/nodedown forwarded into the subscriber mailbox by
-/// |   the scheduler's `apply_dist_events` (the C11 forwarding seam) -- the same
+/// |   the scheduler's `apply_dist_events` -- the same
 /// |   `Mailbox` the battery already drains via `observe`. |
 /// | `{nodeup, Node}` / `{nodedown, Node}` delivery | `SubstrateEvent::NodeUp`
-/// |   / `NodeDown` on the `NodeSubstrate::Mailbox` (erly `event.rs`), landed as
+/// |   / `NodeDown` on the `NodeSubstrate::Mailbox` (erly `event.rs`), delivered as
 /// |   a mailbox message by `apply_dist_events`. |
 /// | `?AC ! {ac_..._reply, ...}` (the AC reply, dist_ac.erl:245,268,272,361,402)
 /// |   | trait `send(SendTarget::LocalName)` -- battery
@@ -893,11 +823,8 @@ use dreamvm_resources::{DistEvent, DistInboxNodeDownCause};
 /// |   tier) plus the `known` list dist_ac *reconstructs* from the nodeup/
 /// |   nodedown event stream above -- no extra seam read. |
 ///
-/// Every entry maps to a seam op or mechanism the C5 battery + the trait
-/// already define. There is NO row that needs a new trait method. This `const`
-/// exists so the enumeration is checked into the conformance file beside the
-/// test that exercises it; the test below proves the three load-bearing rows
-/// (nodeup, nodedown, AC-reply send) operationally over the real seam.
+/// The test below exercises node-up, node-down, and application-controller
+/// reply delivery through these mechanisms.
 const DIST_AC_SEAM_OPS: &[&str] = &[
     "monitor_nodes (nodeup/nodedown via apply_dist_events -> Mailbox)",
     "send(SendTarget::LocalName) (the ?AC reply)",
@@ -905,47 +832,39 @@ const DIST_AC_SEAM_OPS: &[&str] = &[
     "local node identity (node()/is_local_pid)",
 ];
 
-/// R7: drive the `dist_ac` boot-time-placement + failover/takeover membership
-/// exchange over the EXISTING `NodeSubstrate` seam ops and assert the
-/// OTP-observable outcomes through the real `ProcessTable`, proving the §3.3
-/// "no new capability" claim at the seam level (the C5 conformance shape).
+/// Drive a reduced `dist_ac` placement and failover exchange through the real
+/// scheduler and process table.
 ///
 /// The scenario is the dist_ac lifecycle reduced to its seam touches:
 ///
 /// 1. A `dist_ac` surrogate process subscribes to `monitor_nodes` (the
 ///    `net_kernel:monitor_nodes(true)` of `dreamvm_dist_ac:init/1`).
-/// 2. A peer joins: the scheduler's `apply_dist_events(NodeUp)` (the C11
-///    forwarding seam) delivers `{nodeup, Node}` into the dist_ac mailbox --
-///    the takeover trigger (`handle_info({nodeup, Node}, ...)`), riding the
-///    EXISTING mailbox delivery, NOT a new op.
+/// 2. A peer joins: `apply_dist_events(NodeUp)` delivers `{nodeup, Node}` into
+///    the dist_ac mailbox, triggering takeover handling.
 /// 3. dist_ac makes its placement decision and replies to the
 ///    `application_controller` with `{ac_start_application_reply, App, start_it}`
-///    via a registered-name `send` -- the EXISTING trait `send` op; the reply
+///    via a registered-name send; the reply
 ///    lands in the real AC mailbox (authoritative read-back).
 /// 4. The peer fails: `apply_dist_events(NodeDown)` delivers `{nodedown, Node}`
 ///    into the dist_ac mailbox -- the failover trigger
-///    (`handle_info({nodedown, Node}, ...)`), again the EXISTING delivery.
+///    (`handle_info({nodedown, Node}, ...)`).
 ///
-/// Each step asserts the message arrived through the real seam; no step needs a
-/// seam op outside [`DIST_AC_SEAM_OPS`]. This is genuine seam-level coverage the
-/// daemon e2e (R5b/R6) does NOT isolate: those prove the failover *behaviour*
-/// is correct against C BEAM; this proves it rides the *seam*, the §3.3 point.
+/// Each step asserts that the message arrived through the substrate boundary;
+/// no step needs an operation outside [`DIST_AC_SEAM_OPS`].
 #[test]
 fn dist_ac_failover_takeover_rides_existing_seam_ops() {
-    // The structural claim, asserted beside the operational proof: the dist_ac
-    // path touches exactly the four EXISTING seam mechanisms, none new.
+    // Keep the structural mapping beside its operational proof.
     assert_eq!(
         DIST_AC_SEAM_OPS.len(),
         4,
         "the dist_ac release-handling path rides four existing seam mechanisms; \
-         a fifth entry would mean a new seam capability crept in -- the §3.3 \
-         no-new-capability claim would no longer hold"
+         the mapping should name the four substrate mechanisms used by dist_ac"
     );
 
     let mut subject = DreamConformance::new();
 
-    // (1) The dist_ac surrogate + the application_controller it replies to. Both
-    // are ordinary substrate processes spawned over the EXISTING `spawn_local` /
+    // (1) The dist_ac surrogate and the application_controller it replies to.
+    // Both are ordinary substrate processes spawned with `spawn_local` and
     // `spawn_local_named` ops.
     let (dist_ac, mut dist_ac_mb) = subject
         .spawn_local(SpawnOptions::default())
@@ -958,8 +877,8 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
     // dist_ac subscribes to monitor_nodes. In the running node this is
     // `net_kernel:monitor_nodes(true)`; at the seam it is one bare
     // `MonitorNodesOpts` subscription on the subscriber, after which
-    // `apply_dist_events` forwards nodeup/nodedown into its mailbox (the C11
-    // seam). Set it directly on the authoritative table -- the same state the
+    // `apply_dist_events` forwards nodeup/nodedown into its mailbox. Set it
+    // directly on the authoritative table -- the same state the
     // `monitor_nodes` BIF sets.
     subject
         .sched
@@ -970,7 +889,7 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
         .monitor_nodes
         .push(dreamvm_process::MonitorNodesOpts::BARE);
 
-    // (2) A peer joins. Drive the REAL scheduler's nodeup forwarding seam.
+    // (2) A peer joins. Drive the scheduler's nodeup forwarding path.
     let peer = "n2@127.0.0.1";
     subject.sched.apply_dist_events(vec![DistEvent::NodeUp {
         is_hidden: false,
@@ -987,11 +906,11 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
             EtfTerm::Atom(Atom::known(peer)),
         ]))],
         "the takeover trigger `{{nodeup, Node}}` must arrive in the dist_ac \
-         mailbox over the EXISTING nodeup-forwarding seam (no new seam op)"
+         mailbox through node-up forwarding"
     );
 
-    // (3) dist_ac replies to the AC with its placement decision over the
-    // EXISTING registered-name `send` op (the `?AC ! {ac_start_application_reply,
+    // (3) dist_ac replies to the AC with its placement decision using a
+    // registered-name send (the `?AC ! {ac_start_application_reply,
     // App, start_it}` of dreamvm_dist_ac.erl:245).
     let app = Atom::known("my_dist_app");
     let reply = EtfTerm::Tuple(vec![
@@ -1007,10 +926,10 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
         DreamConformance::observe(&mut ac_mb),
         vec![Observed::Message(reply)],
         "the dist_ac placement reply must reach the application_controller over \
-         the EXISTING registered-name send seam op"
+         the registered-name send path"
     );
 
-    // (4) The peer fails. Drive the REAL scheduler's nodedown forwarding seam.
+    // (4) The peer fails. Drive the scheduler's node-down forwarding path.
     // dist_ac holds no link/monitor to the peer (it only subscribes to
     // monitor_nodes), so the link/monitor vecs are empty -- the failover trigger
     // is the `{nodedown, Node}` subscriber message alone.
@@ -1029,28 +948,24 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
             EtfTerm::Atom(Atom::known(peer)),
         ]))],
         "the failover trigger `{{nodedown, Node}}` must arrive in the dist_ac \
-         mailbox over the EXISTING nodedown-forwarding seam (no new seam op)"
+         mailbox through node-down forwarding"
     );
 }
 
 // ===========================================================================
-// NIF-1 wake consolidation: every arrival kind wakes a `Waiting` process
-// through the single `Process::wake_eligible()` predicate.
+// Every arrival kind uses the same `Process::wake_eligible()` predicate.
 //
-// The wake-predicate consolidation replaced ~20 hand-rolled
-// `status == ProcessStatus::Waiting` gates across `dreamvm-process` and
-// `dreamvm-sched` with one `Process::wake_eligible()` call. Its failure mode is
-// a SILENT HANG (a missed gate drops an arrival kind), so these tests fire each
-// table-reachable arrival kind against a freshly-parked `Waiting` process and
-// assert it wakes (`Waiting -> Runnable`, queued on `pending_wakeups`). The
-// scheduler-loop arrival kinds (host-reply A4, system_monitor) share the SAME
-// predicate and are covered end-to-end by the battery above + the dreamvm-sched
-// suite; the predicate test below pins the semantics all of them now rely on.
+// Every process-table arrival path uses `Process::wake_eligible()`. Missing a
+// path leaves a waiting process parked indefinitely, so these tests fire each
+// table-reachable arrival kind at a freshly parked process and assert the
+// `Waiting -> Runnable` transition and pending wakeup. The
+// scheduler-loop arrival kinds (host replies, system_monitor) share the same
+// predicate and are covered end-to-end by the battery above and the scheduler
+// suite.
 //
 // `trap_wants_mailbox` is the reserved `NativeOutcome::AwaitMailbox` bit. It is
-// never set in production yet, so `wake_eligible()` is identical to the old
-// `== Waiting`; the predicate test sets it by hand to prove the future
-// mailbox-await trap wakes on arrivals while a plain I/O trap does not.
+// set here to distinguish a mailbox-await trap, which wakes on arrivals, from
+// a plain I/O trap, which does not.
 
 fn wake_test_scheduler() -> Scheduler {
     Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE))
@@ -1077,9 +992,9 @@ fn wake_eligible_predicate_covers_waiting_and_reserved_mailbox_trap() {
         p.trap_wants_mailbox = bit;
     };
 
-    // Only `Waiting` (any bit) and `TrapWaiting` WITH the reserved bit are
-    // wake-eligible. Everything else -- crucially a plain I/O `TrapWaiting`
-    // (bit clear) -- is not: it wakes only via `resume_completed_traps`.
+    // Only `Waiting` (any bit) and `TrapWaiting` with the reserved bit are
+    // wake-eligible. A plain I/O `TrapWaiting` (bit clear) wakes only through
+    // `resume_completed_traps`.
     set(table, ProcessStatus::Waiting, false);
     assert!(
         table.get(&pid).unwrap().wake_eligible(),
@@ -1089,7 +1004,7 @@ fn wake_eligible_predicate_covers_waiting_and_reserved_mailbox_trap() {
     set(table, ProcessStatus::TrapWaiting, false);
     assert!(
         !table.get(&pid).unwrap().wake_eligible(),
-        "a plain I/O trap must NOT be wake-eligible (K1 contract)"
+        "a plain I/O trap must not be wake-eligible"
     );
 
     set(table, ProcessStatus::TrapWaiting, true);
@@ -1142,7 +1057,7 @@ fn plain_trap_ignores_a_message_but_mailbox_trap_wakes() {
     let pid = table.spawn(SpawnOpts::default());
 
     // Plain I/O trap: the message is delivered to the mailbox but the process
-    // must NOT wake (only its trap future resumes it).
+    // must not wake (only its trap future resumes it).
     table.get_mut(&pid).unwrap().status = ProcessStatus::TrapWaiting;
     assert!(table.deliver_external(&pid, DreamTerm::from(1_i64)));
     assert_eq!(

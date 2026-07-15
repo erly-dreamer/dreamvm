@@ -1,10 +1,7 @@
-//! Unit tests for the push-only `DreamSubstrateTx` and the `HostOp` wire enum
-//! (ADR 0015 C1).
+//! Unit tests for `DreamSubstrateTx` and its `HostOp` values.
 //!
-//! These assert on the *constructed* `dreamvm_term::Term` reply shapes and the
-//! `HostOp`s pushed onto a test `std::sync::mpsc` receiver -- no scheduler, no
-//! `ProcessTable`, no real `.beam` (those land in C2 / C4). The reply-shape
-//! assertions are anchored to OTP `gen.erl:240-282`:
+//! These stay at the transmitter boundary: one operation in, one typed effect
+//! out. Reply-shape assertions are anchored to OTP `gen.erl:240-282`:
 //!
 //! - local path: caller does `receive {Mref, Reply}` -> reply is `{Mref, Reply}`
 //! - alias path (OTP 24+): caller does `receive {[alias | Mref], Reply}` ->
@@ -106,10 +103,10 @@ fn reply_gen_call_mref_builds_two_tuple_with_bare_ref() {
 #[test]
 fn reply_gen_call_local_alias_routes_to_the_alias_ref() {
     // OTP 24+ path: `receive {[alias | Mref], Reply}`. The reply term is the
-    // 2-tuple whose first element is the improper list `[alias | Mref]`, NOT
+    // 2-tuple whose first element is the improper list `[alias | Mref]`, not
     // the bare ref -- the caller pattern-matches the whole cons.
     //
-    // A LOCAL alias tag routes to the ALIAS REF (v0.8 C3), NOT the caller pid:
+    // A local alias tag routes to the alias ref, not the caller pid:
     // OTP `gen:reply` does `Alias ! {Tag, Reply}` regardless of caller locality,
     // so the reply must go through the alias registry (a live pid alias -> its
     // owner; a channel alias -> the off-VM caller's channel; unregistered ->
@@ -167,7 +164,7 @@ fn reply_gen_call_local_alias_routes_to_the_alias_ref() {
     );
 }
 
-/// A pid on a DIFFERENT node -- a remote `'$gen_call'` caller (e.g. an OTP
+/// A pid on a different node -- a remote `'$gen_call'` caller (e.g. an OTP
 /// peer's `net_adm:ping` reaching the native `net_kernel` host over dist).
 fn remote_pid(id: u32) -> Pid {
     Pid::new(atom("peer@host"), id, 0, 0)
@@ -181,7 +178,7 @@ fn remote_ref(id: u32) -> Ref {
 
 #[test]
 fn reply_gen_call_remote_alias_routes_over_dist_as_alias_send() {
-    // A REMOTE caller cannot be answered with a local mailbox enqueue: the
+    // A remote caller cannot be answered with a local mailbox enqueue: the
     // reply must ride dist back. For an OTP 24+ alias tag, that is a
     // DOP_ALIAS_SEND to the Mref alias on the caller's node (OTP gen:reply/2).
     // Without this, an inbound `net_adm:ping` to the native net_kernel host
@@ -272,7 +269,7 @@ fn send_pushes_local_pid_dest() {
 
 #[test]
 fn send_carries_the_host_self_pid_as_from() {
-    // ADR 0015 Decision 2a: the io host replies `{io_reply, ...}` via a SEND, so
+    // The I/O host replies `{io_reply, ...}` via a send, so
     // `HostOp::Send` must carry the host's own pid as the dist `From`. The Tx
     // records the host's self-pid on its first `spawn_local` (what
     // `IoHost::with_substrate` does) and stamps every subsequent `send` with it.
@@ -462,9 +459,9 @@ fn is_local_pid_compares_node_and_creation() {
         !sub.is_local_pid(&remote),
         "different-node pid is not local"
     );
-    // Same node name but a DIFFERENT creation: a stale pid from a prior
+    // Same node name but a different creation: a stale pid from a prior
     // incarnation. OTP keys node identity on `(sysname, creation)`, so this is
-    // NOT local even though the node atom matches.
+    // not local even though the node atom matches.
     let stale = Pid::new(atom(NODE), 1, 0, 1);
     assert!(
         !sub.is_local_pid(&stale),
@@ -482,13 +479,13 @@ fn is_process_alive_reports_remote_as_live() {
 }
 
 // ---------------------------------------------------------------------------
-// HostOp enum round-trips (the C2 drain consumes these by value)
+// HostOp value behavior
 // ---------------------------------------------------------------------------
 
 #[test]
 fn host_op_variants_are_clone_and_eq() {
-    // The drain matches and applies these; pin that the wire enum is a plain
-    // value type (Clone + PartialEq) so C2 can pattern-match + test against it.
+    // The scheduler consumes these by value. Keep the enum cloneable and
+    // comparable so its routing contract remains easy to test.
     let reply = HostOp::Reply {
         from: test_pid(2),
         to: test_pid(1),

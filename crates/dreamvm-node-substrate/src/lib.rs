@@ -1,36 +1,20 @@
-//! DREAM's push-only implementation of erly's [`NodeSubstrate`] trait
-//! (ADR 0015, chunk C1).
+//! Native host access to DREAM's scheduler-owned process runtime.
 //!
-//! erly's OTP-service host crates (file, code, global, io, supervisor, erpc)
-//! target the sans-io [`erly_node_substrate::NodeSubstrate`] trait instead of a
-//! concrete erly node (erly ADR 0034). This crate is DREAM's half of that seam:
-//! a [`DreamSubstrateTx`] that an erly host task drives, presenting DREAM's
-//! `ProcessTable` as the host's process substrate.
+//! erly host crates target the synchronous, sans-I/O [`NodeSubstrate`] trait
+//! instead of a concrete runtime. [`DreamSubstrateTx`] implements that trait
+//! for DREAM without sharing the scheduler's `ProcessTable` with a Tokio task.
 //!
-//! # The two-half split (ADR 0014 / ADR 0015)
+//! State-changing operations become typed [`HostOp`] values. A
+//! [`HostOpSender`] queues them and wakes an idle scheduler; the scheduler then
+//! applies them while it owns the process table. Reads that need authoritative
+//! VM state use [`SubstrateQuery`] request/reply messages. Hosts that need only
+//! their own registered names may use the push-only constructor instead.
 //!
-//! `ProcessTable` is owned by the `Scheduler` by value, one per scheduler
-//! thread, lock-free, never shared (ADR 0014). The erly host loop runs as a
-//! **tokio task** (the proven `SupervisedPgHost` topology), so it cannot hold
-//! `&mut ProcessTable`. The substrate therefore splits in two:
-//!
-//! - **`DreamSubstrateTx`** (this crate, C1): lives in the tokio host task,
-//!   implements [`NodeSubstrate`] **push-only**. Its *state-mutating* ops
-//!   ([`reply_gen_call`](NodeSubstrate::reply_gen_call), `send`, `register`,
-//!   `monitor`, ...) build a typed [`HostOp`] and push it through a
-//!   [`HostOpSender`] that wakes an idle scheduler after queueing. Its
-//!   *pure-alloc / read* ops
-//!   (`local_pid`, `local_ref`, `whereis`, `is_process_alive`, `is_local_pid`)
-//!   answer from `Send + Sync` snapshots the task owns -- no table access.
-//! - **The `HostOp` drain** (the scheduler, C2 -- not in this crate): holds the
-//!   channel receiver and, at the slot boundary, applies each [`HostOp`] under
-//!   its `&mut ProcessTable`.
-//!
-//! C1 builds the Tx half and the [`HostOp`] enum; it does **not** wire the
-//! scheduler drain (C2), the file-host drive task (C3), or a real-`.beam`
-//! round-trip (C4). Crucially it does not name `dreamvm-sched`: the scheduler
-//! is the channel's *consumer*, exactly as `dreamvm-host-runtime` avoids a
-//! `dreamvm-sched` edge by exposing a receiver the scheduler holds.
+//! The crate also owns the handles for off-VM eval and calls
+//! ([`EvalHandle`]), native callbacks into BEAM ([`NativeCallbackHandle`]), and
+//! typed process effects. The scheduler consumes these requests but remains a
+//! higher-layer dependency: this crate does not depend on `dreamvm-sched` in
+//! production.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -71,22 +55,17 @@ pub use query::{
     query_kill_process, query_process_killer_list,
 };
 
-/// The mailbox-sentinel message tag the scheduler forwards a dist node-UP event
-/// under, for the net_kernel host to lift to a
-/// [`erly_node_substrate::SubstrateEvent::NodeUp`] (ADR 0015 C11).
+/// Tag used to forward a distribution node-up event to the native
+/// `net_kernel` host as an
+/// [`erly_node_substrate::SubstrateEvent::NodeUp`].
 ///
-/// The wire shape is `{'$nodeup', NodeAtom}`. This is the shared contract
-/// between the PRODUCER (the scheduler's `forward_node_event_to_net_kernel`,
-/// `dreamvm-sched`) and the CONSUMER (the net_kernel host drive task,
-/// `dreamvm-host-runtime`); it lives here, on the seam crate both sides depend
-/// on, so the tag cannot drift between them. The `$` prefix is OTP's convention
-/// for an internal, non-user-visible message tag (cf. `'$gen_call'`), so a
-/// forwarded sentinel never collides with a real `net_kernel` protocol call.
+/// The mailbox message is `{'$nodeup', NodeAtom}`. Defining the tag here keeps
+/// the scheduler producer and host-runtime consumer in agreement.
 pub const NODEUP_FORWARD_SENTINEL: &str = "$nodeup";
 
-/// The mailbox-sentinel message tag the scheduler forwards a dist node-DOWN
-/// event under, for the net_kernel host to lift to a
-/// [`erly_node_substrate::SubstrateEvent::NodeDown`] (ADR 0015 C11).
+/// Tag used to forward a distribution node-down event to the native
+/// `net_kernel` host as an
+/// [`erly_node_substrate::SubstrateEvent::NodeDown`].
 ///
 /// The wire shape is `{'$nodedown', NodeAtom, Reason}`. See
 /// [`NODEUP_FORWARD_SENTINEL`] for why the contract lives here.
@@ -94,12 +73,8 @@ pub const NODEDOWN_FORWARD_SENTINEL: &str = "$nodedown";
 
 /// The error a [`DreamSubstrateTx`] op can fail with.
 ///
-/// The push-only ops have exactly one failure mode: the scheduler-side drain
-/// has dropped the `HostOp` receiver (the scheduler is shutting down), so the
-/// effect cannot be queued. A term that cannot cross the `erly_etf` <->
-/// `dreamvm_term` boundary is the other -- it indicates a host produced a
-/// reply shape DREAM has no analogue for (a fail-loud bug, not a runtime
-/// condition).
+/// An operation fails when the VM has stopped accepting host effects or when
+/// an ETF value has no corresponding DREAM term representation.
 #[derive(Debug, thiserror::Error)]
 pub enum SubstrateError {
     /// The scheduler-side `HostOp` receiver was dropped; the effect is
@@ -113,7 +88,7 @@ pub enum SubstrateError {
     TermConversion(String),
 }
 
-/// Private exit control for a composite native process.
+/// Exit control for a composite native process.
 ///
 /// A composite host may need to release owned processes before its own pid
 /// becomes dead. Registering one of these routes lets the host consume an exit
@@ -127,25 +102,15 @@ pub trait HostExitControl: Send + Sync {
     fn request_exit(&self, reason: EtfTerm) -> bool;
 }
 
-/// The push-only DREAM-side [`NodeSubstrate`]: a tokio host task's handle onto
-/// DREAM's process substrate.
+/// A Tokio host task's handle onto DREAM's process substrate.
 ///
-/// Holds the channel to the scheduler drain plus the `Send + Sync` snapshots
-/// that answer the read/alloc ops without touching `ProcessTable`:
-///
-/// - `pid_gen` -- the node's `PidGenerator` (shared `Arc`), for `local_pid`
-///   and the `is_local_pid` node comparison. Node-scoped and interior-mutable,
-///   so it is safe to allocate from off the scheduler thread.
-/// - `atom_table` -- the shared node `AtomTable`, for interning atoms when
-///   converting reply / message terms across the etf boundary (the same
-///   `Arc<AtomTable>` the `ProcessTable` holds).
-/// - `own_names` -- the host's own registered names, kept in step as the host
-///   registers/unregisters, so `whereis` answers the host's self-lookups from
-///   a snapshot (push-only: a host needing an authoritative cross-process read
-///   mid-turn adds a request/`oneshot` channel, the `PgHostHandle` shape -- the
-///   v1 file host needs none).
+/// Mutations are converted into [`HostOp`] values. Pid and reference
+/// allocation uses the VM's shared generators, and ETF conversion uses its
+/// shared atom table. [`Self::new`] provides local snapshot behavior;
+/// [`Self::with_query`] adds synchronous authoritative reads of scheduler-owned
+/// state.
 pub struct DreamSubstrateTx {
-    /// The channel to the scheduler-side `HostOp` drain (C2).
+    /// The channel to the scheduler-side `HostOp` drain.
     tx: HostOpSender,
     /// The node pid generator (shared), for `local_pid` / `is_local_pid`.
     pid_gen: Arc<PidGenerator>,
@@ -154,32 +119,30 @@ pub struct DreamSubstrateTx {
     /// Snapshot of the host's own registered names, for `whereis`.
     own_names: Mutex<HashMap<Atom, Pid>>,
     /// The host's own self-pid (the first `spawn_local` / `spawn_local_named`
-    /// pid), used as the dist `From` for [`HostOp::Send`] (ADR 0015 Decision
-    /// 2a). `None` until the host spawns itself; a `send` issued before any
-    /// self-spawn falls back to a node-local sentinel `from` (no v0.6 host does
-    /// this -- every host spawns its self-pid in `with_substrate` before it can
-    /// receive an event to reply to).
+    /// pid), used as the distribution `From` for [`HostOp::Send`]. `None`
+    /// until the host spawns itself; a send issued earlier uses a node-local
+    /// sentinel origin.
     self_pid: Mutex<Option<Pid>>,
     /// Composite native processes whose exit is settled by their owning host
     /// before the scheduler publishes DOWN.
     controlled_exits: Mutex<HashMap<Pid, Arc<dyn HostExitControl>>>,
-    /// The authoritative-read query channel (ADR 0015 C10), or `None` for a
-    /// push-only host.
+    /// The authoritative-read query channel, or `None` for a push-only host.
     ///
     /// `Some` for a host (global) that needs an authoritative
     /// `is_process_alive` / `whereis` for an arbitrary pid/name mid-turn: those
     /// ops round-trip a [`SubstrateQuery`] to the scheduler drain and block on
     /// the reply, reading the real `ProcessTable` instead of the `own_names`
-    /// snapshot. `None` for the file / code / io hosts, which answer from the
-    /// snapshot (the push-only path the v1 seam shipped). See [`query`].
+    /// snapshot. With `None`, `whereis` uses `own_names`, arbitrary liveness is
+    /// conservatively true, and typed introspection returns empty values. See
+    /// [`SubstrateQuery`].
     query_tx: Option<Sender<SubstrateQuery>>,
 }
 
-/// The opaque inbound-event handle a spawned local pid owns.
+/// Opaque mailbox token returned for a native host process.
 ///
-/// At C1 the drive task (C3) is not built, so the mailbox is a placeholder: the
-/// associated type the trait requires, with no inbound surface yet. C3 replaces
-/// it with the real mailbox reader the tokio drive loop polls.
+/// The real mailbox lives in the scheduler-owned process table. The host
+/// runtime installs the matching native process driver and forwards messages;
+/// erly host code only needs an associated mailbox value to retain.
 #[derive(Debug, Clone, Copy)]
 pub struct HostMailbox;
 
@@ -187,9 +150,10 @@ impl DreamSubstrateTx {
     /// Build a push-only substrate handle around the scheduler's `HostOp`
     /// channel, the node pid generator, and the shared atom table.
     ///
-    /// The file / code / io hosts use this: their `is_process_alive` / `whereis`
-    /// answer from the `own_names` snapshot. A host needing authoritative reads
-    /// (global) uses [`Self::with_query`] instead.
+    /// `whereis` can resolve names registered through this handle. Arbitrary
+    /// liveness is conservatively reported as alive, and introspection reads
+    /// return empty values. Use [`Self::with_query`] when behavior depends on
+    /// authoritative VM state.
     pub fn new(tx: HostOpSender, pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
         Self {
             tx,
@@ -220,13 +184,13 @@ impl DreamSubstrateTx {
         substrate
     }
 
-    /// Build a substrate handle wired to the authoritative-read query channel
-    /// (ADR 0015 C10).
+    /// Build a substrate handle wired to the authoritative-read query channel.
     ///
     /// Identical to [`Self::new`] plus a [`SubstrateQuery`] sender: the
-    /// `is_process_alive` / `whereis` ops round-trip a query to the scheduler
-    /// drain and block on the reply, reading the real `ProcessTable` instead of
-    /// the `own_names` snapshot. The global host uses this so
+    /// `is_process_alive`, `whereis`, and typed introspection operations
+    /// round-trip a query to the scheduler drain and block on the reply, reading
+    /// scheduler-owned VM state instead of the `own_names` snapshot. The global
+    /// host uses this so
     /// `global:where/1`'s liveness gate sees an authoritative answer for an
     /// arbitrary registered pid (one a snapshot of the host's own names cannot
     /// give). The scheduler holds the matching receiver and answers it in its
@@ -281,8 +245,7 @@ impl DreamSubstrateTx {
     }
 
     /// The sender for an outbound host effect: the host's recorded self-pid,
-    /// or a node-local sentinel if the host has not spawned yet (no v0.6 host
-    /// hits the sentinel -- see the field doc).
+    /// or a node-local sentinel if the host has not spawned yet.
     fn send_from(&self) -> Pid {
         self.self_pid
             .lock()
@@ -339,16 +302,16 @@ impl DreamSubstrateTx {
         }
     }
 
-    // --- typed introspection reads (E3, the off-VM twin) -----------------
+    // --- typed off-VM introspection reads --------------------------------
     //
     // Direct, typed reads of the BEAM side from off-VM Rust with no eval hop.
     // Each is a stated `SubstrateQuery` round-trip to the scheduler drain (an
     // off-VM caller is not on the scheduler thread, so it cannot read the
-    // authoritative `ProcessTable` in place -- the honest model per
-    // `08-observability.md`). They require the authoritative-read channel
+    // authoritative `ProcessTable` in place). They require the
+    // authoritative-read channel
     // (`Self::with_query`); a push-only host (no channel) safe-degrades to an
-    // empty / `None` result, exactly as its `is_process_alive` degrades. The
-    // on-scheduler twin of each is a direct read on `dreamvm_bif_traits::Env`.
+    // empty / `None` result. The on-scheduler counterpart of each is a direct
+    // read on `dreamvm_bif_traits::Env`.
 
     /// The node-global registered names (`erlang:registered/0`).
     pub fn registered(&self) -> Vec<Atom> {
@@ -406,11 +369,11 @@ impl NodeSubstrate for DreamSubstrateTx {
     }
 
     fn spawn_local(&mut self, _options: SpawnOptions) -> Result<(Pid, Self::Mailbox), Self::Error> {
-        // C1 mints the pid; the actual slot allocation + mailbox wiring is the
-        // drive task's job (C3). The pid is node-valid immediately.
+        // The substrate mints the identity; the host runtime owns process-slot
+        // allocation and mailbox wiring. The pid is node-valid immediately.
         let pid = self.pid_gen.next();
         // The host's first spawn is its own self-pid; record it for the
-        // HostOp::Send dist From (ADR 0015 Decision 2a).
+        // HostOp::Send needs the native host's real distribution origin.
         self.record_self_pid(&pid);
         Ok((pid, HostMailbox))
     }
@@ -422,11 +385,10 @@ impl NodeSubstrate for DreamSubstrateTx {
     ) -> Result<(Pid, Self::Mailbox), Self::Error> {
         let pid = self.pid_gen.next();
         // The host's first spawn is its own self-pid; record it for the
-        // HostOp::Send dist From (ADR 0015 Decision 2a).
+        // HostOp::Send needs the native host's real distribution origin.
         self.record_self_pid(&pid);
-        // Record the name locally so whereis answers it, and queue the
-        // table-side binding for the scheduler drain (closing the
-        // disjoint-name-table gap, ADR 0015 step 2).
+        // Record the name locally so push-only whereis answers it, and queue
+        // the authoritative table binding for the scheduler drain.
         self.own_names
             .lock()
             .expect("own_names mutex poisoned")
@@ -448,7 +410,7 @@ impl NodeSubstrate for DreamSubstrateTx {
             .retain(|_, p| p != pid);
         // The trait-driven teardown is an orderly shutdown: `None` reason -> a
         // clean `Normal` exit. The abnormal `{rust_panic, Msg}` exit-to-peers
-        // path (P2) is minted by the host-runtime supervisor's watcher, not
+        // path is minted by the host-runtime supervisor's watcher, not
         // here.
         let _ = self.push(HostOp::TerminateLocal {
             pid: pid.clone(),
@@ -474,7 +436,7 @@ impl NodeSubstrate for DreamSubstrateTx {
                 alias_ref,
             },
         };
-        // ADR 0015 Decision 2a: carry the host's own pid as the dist `From`
+        // Carry the host's own pid as the distribution `From`
         // (the drain uses it for the remote send arms; local delivery ignores
         // it -- a `!` message carries no sender in the recipient's mailbox).
         self.push(HostOp::Send {
@@ -571,9 +533,9 @@ impl NodeSubstrate for DreamSubstrateTx {
     }
 
     fn whereis(&self, name: &Atom) -> Option<Pid> {
-        // Authoritative path (ADR 0015 C10): a host wired with the query channel
+        // A host wired with the query channel
         // (global) round-trips to the scheduler drain so `whereis` sees names
-        // registered by ANY host / BEAM process, not just this host's own. The
+        // registered by any host or BEAM process, not just this host's own. The
         // snapshot-only path (file / code / io) answers from `own_names`.
         if let Some(query_tx) = &self.query_tx {
             return query::query_whereis(query_tx, name);
@@ -586,7 +548,7 @@ impl NodeSubstrate for DreamSubstrateTx {
     }
 
     fn is_process_alive(&self, pid: &Pid) -> bool {
-        // Authoritative path (ADR 0015 C10): a host wired with the query channel
+        // A host wired with the query channel
         // (global) round-trips a `SubstrateQuery::IsProcessAlive` to the
         // scheduler drain and blocks on the reply, reading the real
         // `ProcessTable`. This is `global:where/1`'s liveness gate
@@ -595,13 +557,12 @@ impl NodeSubstrate for DreamSubstrateTx {
         if let Some(query_tx) = &self.query_tx {
             // A non-local pid is the owning node's responsibility (the
             // `global:where/1` remote-pid contract); only a local pid is asked
-            // of OUR table. Defer the local/remote split to the scheduler drain,
+            // of this table. Defer the local/remote split to the scheduler drain,
             // which returns `true` for a non-local pid -- keeping the routing in
             // one place.
             return query::query_is_process_alive(query_tx, pid);
         }
-        // Push-only snapshot fallback (ADR 0015 risk note), for the file / code
-        // / io hosts that never query arbitrary liveness:
+        // Push-only fallback for hosts that never query arbitrary liveness:
         //
         // - A non-local pid: the owning node is authoritative for remote
         //   liveness, so the substrate does not claim it dead.
@@ -616,7 +577,7 @@ impl NodeSubstrate for DreamSubstrateTx {
     }
 
     fn is_local_pid(&self, pid: &Pid) -> bool {
-        // Local iff BOTH the node name AND the creation (incarnation) match
+        // Local only when both the node name and creation (incarnation) match
         // this node's generator. A same-name pid from a different incarnation
         // is a stale pid, not local -- OTP keys node identity on
         // `(sysname, creation)` (`erl_node_tables.c`). The generator owns the
@@ -633,22 +594,22 @@ impl NodeSubstrate for DreamSubstrateTx {
         let msg = OffHeapTerm::detach(&Self::build_gen_reply(&envelope.tag, reply));
 
         // Route the reply the way OTP `gen:reply/2` does
-        // (`lib/stdlib/src/gen.erl`), keyed on the TAG shape, not on caller
+        // (`lib/stdlib/src/gen.erl`), keyed on the tag shape, not on caller
         // locality:
         //
         //   reply({_To, [alias | Alias]}, R) -> Alias ! {Tag, R};   % alias tag
         //   reply({To,   Tag},           R) -> To ! {Tag, R}.       % bare Mref
         //
-        // The alias arm sends to the ALIAS REF regardless of whether the caller
-        // is local or remote. A LOCAL alias reply must NOT shortcut to the caller
+        // The alias arm sends to the alias ref regardless of whether the caller
+        // is local or remote. A local alias reply must not shortcut to the caller
         // pid's mailbox: `[alias | Ref]` is the timeout-cancellable route, and
         // the alias registry's resolution (a live pid alias -> its owner; a
         // channel alias -> the off-VM caller's channel; an unregistered alias ->
-        // silent drop) is exactly the OTP deactivate-on-timeout hygiene. The old
-        // local shortcut delivered a late reply as mailbox garbage where OTP
-        // drops it, and left the channel-alias route (the off-VM `Node::call`
-        // reply path) unreachable locally. The bare-Mref arm keeps its pid
-        // delivery: a plain monitor-ref reply IS a `To ! {Tag, R}` to the caller.
+        // silent drop) preserves OTP's deactivate-on-timeout behavior. A local
+        // shortcut would deliver a late reply as mailbox garbage where OTP
+        // drops it, and would bypass the channel-alias route used by off-VM
+        // `Node::call`. The bare-Mref arm keeps its pid
+        // delivery: a plain monitor-ref reply is a `To ! {Tag, R}` to the caller.
         match &envelope.tag {
             GenCallTag::Alias(alias_ref) => {
                 let dest = if alias_ref.node() == self.pid_gen.node() {
@@ -719,7 +680,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         args: Vec<EtfTerm>,
     ) -> Result<(), Self::Error> {
         // Convert the etf args to DREAM terms here (next to the host, off the
-        // scheduler thread), exactly as `send` converts its payload; the C2
+        // scheduler thread), as `send` converts its payload; the
         // drain then spawns the transient applier with no further conversion.
         let args = args
             .iter()
@@ -744,15 +705,14 @@ impl NodeSubstrate for DreamSubstrateTx {
     ) -> Result<Ref, TimerError<Self::Error>> {
         // `owner` is unused: DREAM's wheel arms in the draining scheduler, and
         // every current consumer (the erly gen_server `{noreply, State,
-        // Timeout}` receive-timeout) arms to SELF, so `owner == dest` and no
-        // owner routing is needed. If
-        // a future consumer needs `owner != dest`, the op grows an explicit
-        // owner then, not before.
+        // Timeout}` receive-timeout) arms to self, so `owner == dest` and no
+        // owner routing is needed. A future consumer with `owner != dest` will
+        // need that owner carried explicitly.
         let _ = owner;
         // Mint the ref synchronously (the creation-0 local shape `local_ref` /
-        // `monitor` use) so the caller has it NOW -- the gen_server stores it to
-        // match the fire and to cancel on the next message -- while the actual
-        // wheel arm is queued for the scheduler drain (push-only).
+        // `monitor` use) so the caller has it immediately. The gen_server stores
+        // it to match the fire and cancel on the next message, while the actual
+        // wheel arm is queued for the scheduler drain.
         let msg = self.to_dream(&msg).map_err(TimerError::Substrate)?;
         let counter = next_ref_counter();
         let (lo, hi) = ref_counter_words(counter);
@@ -778,9 +738,9 @@ impl NodeSubstrate for DreamSubstrateTx {
         // Push-only: the Tx never touches the wheel, so the remaining-ms is not
         // knowable synchronously. Queue the real cancel for the drain and return
         // `None` -- OTP's `cancel_timer` `false` shape (already-fired / unknown).
-        // The sole consumer, the gen_server `TimeoutTimer::cancel`, DISCARDS the
-        // read-back and drops a stale fire by ref, so the async cancel is
-        // faithful. `owner` is unused for the same reason as `start_timer`.
+        // The current consumer, gen_server `TimeoutTimer::cancel`, ignores the
+        // read-back and drops a stale fire by ref. `owner` is unused for the
+        // same reason as `start_timer`.
         let _ = owner;
         self.push(HostOp::CancelNativeTimer {
             ref_: r.clone(),

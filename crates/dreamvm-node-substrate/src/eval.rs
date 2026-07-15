@@ -1,50 +1,21 @@
-//! The off-VM `eval` handle: run `M:F(Args)` on a fresh, crash-isolated,
-//! BEAM-visible transient process and route the outcome back to an off-VM
-//! caller (v0.8 C3, the R4 eval helper).
+//! Off-VM eval, calls, and sends.
 //!
-//! # The primitive
+//! [`EvalHandle`] lets a Tokio task or OS thread interact with BEAM processes
+//! without borrowing the scheduler. Eval runs `M:F(Args)` on a fresh,
+//! BEAM-visible process. Eval and direct `gen_call` replies use a local channel
+//! alias, giving both operations the same timeout and late-reply behavior.
 //!
-//! [`Node::eval`](../../dreamvm_host_runtime/struct.Node.html) and its blocking
-//! twin need to evaluate an arbitrary Erlang/Elixir MFA from OUTSIDE the VM (a
-//! tokio task or an OS thread) and get the value back. Unlike
-//! [`NativeCallbackHandle`](crate::NativeCallbackHandle) -- which a native
-//! ON-slot BIF site holds and whose reply rides a one-shot channel -- the eval
-//! reply routes through a *channel alias* ([`AliasTarget::Channel`], the A3/R1
-//! seam): the same reply substrate [`Node::call`] uses, so an off-VM caller has
-//! ONE reply route for both `call` (a gen_server answers) and `eval` (the drain
-//! synthesises the answer from the runner's outcome).
+//! Each request deposits its [`CompletionSender`] in [`EvalPending`] before
+//! queueing the corresponding [`HostOp`]. The alias identifies both the reply
+//! sender and cancellation request. Normal returns and raises have different
+//! tagged outcomes, so returning an `{'EXIT', Reason}` tuple is not confused
+//! with raising.
 //!
-//! # How it closes the `HostOp::ApplyMfa` gaps
-//!
-//! The eval design names three gaps in the shipped [`HostOp::ApplyMfa`] device
-//! trampoline; [`HostOp::Eval`] closes all three:
-//!
-//! - **token-route -> alias.** The reply routes to a channel alias, not a
-//!   device-mailbox token, so it is BEAM-honest reply hygiene (a late reply to a
-//!   spent alias drops silently, inherited from the alias registry).
-//! - **catch -> monitor.** The runner is a real transient process; the
-//!   scheduler's own exit arm is the monitor -- it fires on ANY exit. Returns
-//!   and raises use distinct tagged outcomes on the same reply route.
-//! - **one-outstanding -> fresh alias.** Each eval mints a fresh alias ref +
-//!   fresh [`CompletionSender`], so unlimited evals are outstanding at once.
-//!
-//! # The token indirection (why the sender is handed off out-of-band)
-//!
-//! The [`CompletionSender`] cannot ride the `Clone + Eq` [`HostOp`] wire (it is
-//! a boxed `FnOnce`, neither `Clone` nor `Eq`), exactly as
-//! [`NativeCallbackHandle`]'s one-shot sender cannot. So the handle deposits it
-//! in the scheduler's [`EvalPending`] registry keyed by the caller-minted
-//! `alias` BEFORE pushing the op; the drain pops it back out, registers the
-//! channel alias, and spawns the runner. The `alias` is both the reply key and
-//! the cancel key.
-//!
-//! # Backpressure
-//!
-//! An off-VM producer is untrusted, so the op rides the scheduler's BOUNDED
-//! external-ingress lane (A4). [`EvalHandle::request`] awaits channel capacity
-//! (the async caller parks on a full buffer -- never drops, never blocks a
-//! scheduler thread); [`EvalHandle::try_request`] is the non-blocking sibling
-//! for synchronous call sites (tests, the blocking twins).
+//! Requests enter through a bounded channel. Async methods wait for capacity;
+//! `try_*` methods return [`EvalDispatchError::Full`]. Cancellation uses the
+//! trusted host-effect lane instead, allowing a drop guard to clean up without
+//! waiting for bounded capacity. Every enqueue notifies the scheduler so a
+//! parked VM observes the request promptly.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -59,7 +30,7 @@ use crate::{HostOp, SendDest};
 /// The shared `alias -> reply-sender` handoff registry backing
 /// [`HostOp::Eval`].
 ///
-/// The [`EvalHandle`] inserts a [`CompletionSender`] here BEFORE pushing the op;
+/// The [`EvalHandle`] inserts a [`CompletionSender`] here before pushing the op;
 /// the scheduler drain pops it back out (a boxed `FnOnce` sender cannot ride the
 /// `Clone + Eq` [`HostOp`] wire, so the caller-minted alias ref is the
 /// indirection) and registers it as a channel alias in the process table.
@@ -72,9 +43,8 @@ pub type EvalPending = Arc<Mutex<HashMap<Ref, CompletionSender>>>;
 pub enum EvalDispatchError {
     /// The scheduler's external-ingress channel is closed (the VM is gone).
     SchedulerGone,
-    /// The non-blocking [`EvalHandle::try_request`] found the bounded ingress
-    /// lane full. The async [`EvalHandle::request`] awaits capacity instead of
-    /// returning this.
+    /// A non-blocking `try_*` operation found the bounded ingress lane full.
+    /// Async operations wait for capacity instead of returning this.
     Full,
 }
 
@@ -94,10 +64,9 @@ impl std::error::Error for EvalDispatchError {}
 /// `Scheduler::eval_handle` (`dreamvm-sched` re-export).
 ///
 /// The off-VM sibling of the on-slot native callback handle: it queues a
-/// [`HostOp::Eval`]
-/// on the scheduler's BOUNDED external-ingress lane and routes the reply through
-/// the alias registry, so a caller with no device mailbox and no on-slot Env
-/// receives the outcome.
+/// [`HostOp::Eval`] on the scheduler's bounded external-ingress lane and routes
+/// the reply through the alias registry, so a caller with no device mailbox and
+/// no on-slot `Env` receives the outcome.
 #[derive(Clone)]
 pub struct EvalHandle {
     ingress: tokio::sync::mpsc::Sender<HostOp>,
@@ -127,7 +96,7 @@ impl EvalHandle {
     /// the scheduler's pid generator): the `from` of a [`Self::send`] and the
     /// inner `From` pid of a [`Self::request_call`] envelope. The alias carries
     /// the reply route, so this pid is only the send origin, never a reply
-    /// target -- an honest "this came from outside the VM" identity.
+    /// target. It records that the send originated outside the VM.
     ///
     /// `notify` is the scheduler's idle-wake signal: the handle pokes it after
     /// every push so an idle-parked scheduler drains the op within one loop trip
@@ -185,13 +154,13 @@ impl EvalHandle {
 
     /// The local node's name atom. Equivalent to `self.caller().node()` (the
     /// synthetic off-VM caller pid is node-local by construction), named so a
-    /// locality check reads as what it means rather than the indirect
-    /// caller-pid spelling (the known-issues papercut from the D1 lane).
+    /// locality check reads directly rather than going through the synthetic
+    /// caller pid.
     pub fn node(&self) -> &erly_symbols::Atom {
         self.caller.node()
     }
 
-    /// Mint a fresh channel-alias ref for one eval: the reply route AND the
+    /// Mint a fresh channel-alias ref for one eval: the reply route and
     /// cancel key. The creation-0 `local_ref` shape (`make_ref/0` / monitor /
     /// timer refs share the node-wide counter), stamped with the live node so it
     /// resolves as a local alias on this node -- identical to
@@ -204,10 +173,15 @@ impl EvalHandle {
             .expect("3-word local ref is always constructible")
     }
 
-    /// Deposit `reply` under `alias`, then queue the eval, AWAITING channel
-    /// capacity if the bounded external-ingress lane is full (the backpressure
-    /// story: an untrusted producer parks instead of growing VM memory). The
+    /// Deposit `reply` under `alias`, then queue the eval, waiting for channel
+    /// capacity if the bounded external-ingress lane is full. This parks an
+    /// untrusted producer instead of growing VM memory without bound. The
     /// deposited sender is reclaimed if the scheduler is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalDispatchError::SchedulerGone`] if the VM stops accepting
+    /// requests before this one is queued.
     pub async fn request(
         &self,
         alias: Ref,
@@ -225,9 +199,13 @@ impl EvalHandle {
         })
     }
 
-    /// The non-blocking sibling of [`Self::request`]: deposit + `try_send`,
-    /// returning [`EvalDispatchError::Full`] rather than awaiting. For
-    /// synchronous call sites (the blocking twins, sched-level tests).
+    /// The non-blocking sibling of [`Self::request`]. It returns
+    /// [`EvalDispatchError::Full`] when no ingress capacity is available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalDispatchError::Full`] when the ingress lane is full, or
+    /// [`EvalDispatchError::SchedulerGone`] when it has closed.
     pub fn try_request(
         &self,
         alias: Ref,
@@ -272,11 +250,16 @@ impl EvalHandle {
     }
 
     /// Deposit `reply` under `alias`, then queue an off-VM `gen_call`: register
-    /// the reply channel alias and send the pre-built `'$gen_call'` `envelope` to
-    /// `dest`. AWAITS ingress capacity (backpressure). The reply routes back
+    /// the reply channel alias and send the pre-built `'$gen_call'` `envelope`
+    /// to `dest`, waiting for bounded ingress capacity. The reply routes back
     /// through the channel alias (the `reply_gen_call` local-alias route); the
     /// caller owns the timeout via [`Self::cancel`]. Reclaims on a gone
     /// scheduler.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalDispatchError::SchedulerGone`] if the VM stops accepting
+    /// requests before this one is queued.
     pub async fn request_call(
         &self,
         alias: Ref,
@@ -294,6 +277,11 @@ impl EvalHandle {
     }
 
     /// The non-blocking sibling of [`Self::request_call`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalDispatchError::Full`] when the ingress lane is full, or
+    /// [`EvalDispatchError::SchedulerGone`] when it has closed.
     pub fn try_request_call(
         &self,
         alias: Ref,
@@ -315,8 +303,13 @@ impl EvalHandle {
         })
     }
 
-    /// Send `msg` to `dest` from the synthetic off-VM caller (no reply). AWAITS
-    /// ingress capacity (backpressure).
+    /// Send `msg` to `dest` from the synthetic off-VM caller (no reply), waiting
+    /// for bounded ingress capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalDispatchError::SchedulerGone`] if the VM stops accepting
+    /// sends before this one is queued.
     pub async fn send(&self, dest: SendDest, msg: OffHeapTerm) -> Result<(), EvalDispatchError> {
         let result = self
             .ingress
@@ -335,8 +328,15 @@ impl EvalHandle {
     /// delivers it asynchronously; this method does not wait for the receiver
     /// to consume the message.
     ///
-    /// Panics when called from an asynchronous Tokio execution context. It is
-    /// intended for ordinary OS threads and DREAM's thread process home.
+    /// # Errors
+    ///
+    /// Returns [`EvalDispatchError::SchedulerGone`] if the VM is no longer
+    /// accepting sends.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called from an asynchronous Tokio execution context. Use it
+    /// from an ordinary OS thread or DREAM's thread process home.
     pub fn send_blocking(&self, dest: SendDest, msg: DreamTerm) -> Result<(), EvalDispatchError> {
         let result = self.ingress.blocking_send(HostOp::Send {
             from: self.caller.clone(),
@@ -348,6 +348,11 @@ impl EvalHandle {
     }
 
     /// The non-blocking sibling of [`Self::send`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalDispatchError::Full`] when the ingress lane is full, or
+    /// [`EvalDispatchError::SchedulerGone`] when it has closed.
     pub fn try_send(&self, dest: SendDest, msg: DreamTerm) -> Result<(), EvalDispatchError> {
         let result = self.ingress.try_send(HostOp::Send {
             from: self.caller.clone(),
@@ -417,8 +422,8 @@ impl EvalHandle {
 
 /// Cancel-on-drop ownership for one off-VM eval or call reply route.
 ///
-/// The guard is deliberately synchronous: destructors cannot await bounded
-/// ingress capacity. Its VM-scoped [`EvalHandle`] queues one best-effort
+/// The guard is synchronous because destructors cannot await bounded ingress
+/// capacity. Its VM-scoped [`EvalHandle`] queues one best-effort
 /// [`HostOp::CancelEval`] on the scheduler's trusted lane, which unregisters a
 /// call alias and additionally kills an eval runner. `Option::take` makes
 /// explicit cancellation and normal completion mutually exclusive with the

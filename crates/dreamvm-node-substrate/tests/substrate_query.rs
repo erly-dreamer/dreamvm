@@ -1,21 +1,21 @@
-//! Integration test for the `SubstrateQuery` authoritative-read hatch
-//! (ADR 0015 C10).
+//! Integration tests for authoritative `SubstrateQuery` reads.
 //!
-//! Proves the hatch returns an answer the push-only snapshot would get WRONG:
+//! These cases distinguish the scheduler's state from a transmitter-local
+//! snapshot:
 //!
 //! - `is_process_alive(pid)` for a pid the Tx never spawned, that is alive in
 //!   the real `ProcessTable` (snapshot would have no record) -> `true`; after
 //!   the scheduler reaps the pid -> `false` (the snapshot can never observe a
 //!   death it did not cause).
-//! - `whereis(name)` for a name registered DIRECTLY in the table by another
+//! - `whereis(name)` for a name registered directly in the table by another
 //!   producer (not via the Tx's `register`) -> resolves the pid (snapshot only
-//!   knows the host's OWN names, so it would return `None`).
+//!   knows only the host's own names, so it would return `None`).
 //!
 //! # Why two threads
 //!
-//! The hatch is a synchronous round-trip: the Tx (drive-task side) blocks on a
+//! The query is a synchronous round-trip: the Tx (drive-task side) blocks on a
 //! one-shot the scheduler fills in `drain_substrate_queries` (run inside
-//! `run_one`). The blocking side and the answering side MUST be different
+//! `run_one`). The blocking side and the answering side must be different
 //! threads or the block deadlocks (the same constraint the production host has:
 //! the drive task is a tokio thread, the scheduler its own thread). So this test
 //! runs the `Scheduler` on a worker thread looping `run_one()`, and issues the
@@ -53,8 +53,8 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
     let worker = std::thread::spawn(move || {
         let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
 
-        // Spawn a real process in the table the Tx knows NOTHING about, and
-        // register a name DIRECTLY in the table (not via the Tx). The push-only
+        // Spawn a real process in the table the Tx does not know about, and
+        // register a name directly in the table (not via the Tx). The push-only
         // snapshot would miss both.
         let live_pid = sched.process_table_mut().spawn(SpawnOpts::default());
         let name = Atom::from_utf8(b"directly_registered").expect("valid atom");
@@ -152,9 +152,9 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
     worker.join().expect("worker thread joins");
 }
 
-/// The E3 introspection twin's OFF-VM half: the typed `registered()` /
-/// `process_summary()` / `memory()` reads round-trip a `SubstrateQuery` to the
-/// scheduler drain and read the authoritative `ProcessTable` -- the same
+/// Typed off-VM `registered()`, `process_summary()`, and `memory()` reads
+/// round-trip a `SubstrateQuery` to the scheduler drain and read the
+/// authoritative `ProcessTable` -- the same
 /// scheduler-worker harness as above (a synchronous round-trip needs the
 /// answering side on a different thread).
 #[test]
@@ -199,7 +199,7 @@ fn introspection_twin_reads_the_authoritative_table_off_vm() {
     let tx = DreamSubstrateTx::with_query(host_op_tx, query_tx, pid_gen, Arc::clone(&atom_table));
 
     // registered(): the directly-registered name is visible (a push-only
-    // snapshot, holding only the host's OWN names, would miss it).
+    // snapshot, holding only the host's own names, would miss it).
     assert!(
         tx.registered().contains(&name),
         "the authoritative registered() must see a name registered by another producer"

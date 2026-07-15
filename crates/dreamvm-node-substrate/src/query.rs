@@ -1,52 +1,15 @@
-//! The `SubstrateQuery` authoritative-read hatch (ADR 0015 C10).
+//! Authoritative reads of scheduler-owned VM state.
 //!
-//! The push-only `HostOp` channel (C2) is one-directional: a host queues an
-//! effect and never reads a result back. That suffices for the file / code / io
-//! hosts, whose `is_process_alive` / `whereis` calls are answered from the Tx's
-//! own-name snapshot. The **global** host is the first that needs an
-//! *authoritative* answer to `is_process_alive(Pid)` / `whereis(Name)` for an
-//! ARBITRARY pid/name mid-turn -- one the snapshot cannot give (the snapshot
-//! only knows the host's own registered names, and a registered pid may have
-//! died without the host observing it). OTP's `global:where/1`
-//! (`global.erl:2070-2082`) gates registration and `send` on exactly this
-//! liveness read.
+//! [`HostOp`](crate::HostOp) is a one-way effect lane. Reads such as process
+//! liveness, registered-name lookup, and process summaries instead use
+//! [`SubstrateQuery`]. Each request carries a fresh standard-library channel;
+//! the scheduler reads its process table and sends the answer from a later
+//! drain pass.
 //!
-//! # The shape: a request/`oneshot` mirror of the `HostOp` drain
-//!
-//! `ProcessTable` is owned by the scheduler thread by value (ADR 0014); the
-//! host drive task (a tokio task on a *different* thread) cannot read it. So an
-//! authoritative read is a **synchronous round-trip across the two threads**:
-//!
-//! ```text
-//!   HOST DRIVE TASK (tokio thread)            SCHEDULER THREAD (owns ProcessTable)
-//!     tx.is_process_alive(pid)  ----query---->  drain_substrate_queries() at slot boundary
-//!       std::mpsc::send(IsProcessAlive{           table.is_alive(pid) under &mut
-//!         pid, reply })                           reply.send(answer)
-//!       reply_rx.recv()  <-------answer---------
-//!       (blocks THIS tokio thread until the
-//!        scheduler answers -- safe: the answerer
-//!        is a DIFFERENT thread, so no deadlock)
-//! ```
-//!
-//! The reply is a `std::sync::mpsc` one-shot (a fresh channel per query). The
-//! host blocks the drive-task thread on `reply_rx.recv()`; the scheduler answers
-//! at its next slot boundary, exactly as it drains `host_op_rx`. The two
-//! channels are symmetric: `host_op_tx` carries push-only *effects*,
-//! `query_tx` carries *request/reply reads*. This is the `PgHostHandle`
-//! request/`oneshot` shape the design kept visible (ADR 0015 risk note), built
-//! once, generically, here.
-//!
-//! # Why blocking the drive-task thread is correct (and not the `block_on` ban)
-//!
-//! The stewardship ban is on `Handle::block_on` *on the scheduler thread* (it
-//! would freeze every BEAM process). Blocking the *host drive-task* thread on a
-//! `std::mpsc::recv` is different: (a) it is a different thread than the
-//! scheduler, so the scheduler keeps running and answering; (b) the global
-//! host's liveness reads are low-frequency registry-transaction gates, not a
-//! hot path. A host that needs to stay responsive while a query is outstanding
-//! would instead `.await` an async reply -- but the `NodeSubstrate` trait's
-//! `is_process_alive` / `whereis` are synchronous `&self`, so the synchronous
-//! blocking round-trip is the faithful mapping.
+//! These APIs wait synchronously. They must run on a host or application thread,
+//! never on the scheduler thread that must answer them. The two lanes do not
+//! form a total order: a query is not a fence for an effect queued concurrently
+//! with the scheduler drain.
 
 use std::sync::mpsc::{Sender, channel};
 
@@ -65,6 +28,11 @@ pub enum QueryError {
 /// The scheduler owns its process table. This handle sends a query to that
 /// scheduler and waits for the answer, so callers never observe partially
 /// updated runtime state.
+///
+/// # Blocking
+///
+/// Calls block until the scheduler replies or drops the reply channel. Do not
+/// call them from a scheduler thread.
 #[derive(Clone, Debug)]
 pub struct QueryHandle {
     tx: Sender<SubstrateQuery>,
@@ -77,6 +45,11 @@ impl QueryHandle {
     }
 
     /// Read a process summary, or `None` if the process is no longer alive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::SchedulerStopped`] if the scheduler cannot accept
+    /// or answer the query.
     pub fn process_summary(
         &self,
         pid: &Pid,
@@ -92,6 +65,11 @@ impl QueryHandle {
     }
 
     /// Read node-wide process memory totals.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QueryError::SchedulerStopped`] if the scheduler cannot accept
+    /// or answer the query.
     pub fn memory(&self) -> Result<dreamvm_bif_traits::MemoryStats, QueryError> {
         let (reply, reply_rx) = channel();
         self.tx
@@ -105,17 +83,15 @@ impl QueryHandle {
 ///
 /// Each variant maps one-to-one onto a `do_break` info key
 /// (`erts/emulator/beam/break.c`): the keys that walk *live* VM state the
-/// SIGINT/break handler thread cannot reach directly (it does not own the
-/// `ProcessTable` / code server / ETS registry under ADR 0014). The handler
-/// sends one of these over the [`SubstrateQuery`] channel and blocks on a
+/// SIGINT/break handler thread cannot reach directly because it does not own the
+/// `ProcessTable`, code server, or ETS registry. The handler sends one of these
+/// over the [`SubstrateQuery`] channel and blocks on a
 /// one-shot reply the scheduler fills at its next slot boundary -- the same
 /// cross-thread handshake the `IsProcessAlive` / `Whereis` reads use.
 ///
 /// The scheduler-side renderer (`dreamvm_sched::Scheduler::render_break_info`)
-/// walks DREAM's real tables and emits the OTP `break.c` layout. Absolute
-/// numbers (heap words, code sizes, table object counts) are DREAM-native, the
-/// `statistics(io)` posture: a faithful dump of DREAM's own internals beats a
-/// blank screen when the operator presses the key.
+/// walks DREAM's live tables and emits the OTP `break.c` layout. Counts reflect
+/// DREAM's own data structures and may differ from ERTS internal accounting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakInfoKind {
     /// `p` -- per-process info (`break.c::process_info` / `print_process_info`).
@@ -138,9 +114,9 @@ pub enum BreakInfoKind {
 /// OTP's `break.c::process_killer` walks the process table newest-first and, per
 /// process, prints its `print_process_info` block followed by the
 /// `(k)ill (n)ext (r)eturn:` prompt, then reads one key. DREAM cannot run that
-/// interactive loop on the scheduler thread (the keystrokes arrive on the
-/// SIGINT/break-handler thread, ADR 0014), so the scheduler hands the break
-/// handler the whole listing up front -- one entry per process, each carrying
+/// interactive loop on the scheduler thread because the keystrokes arrive on
+/// the SIGINT/break-handler thread. The scheduler hands the handler the whole
+/// listing up front -- one entry per process, each carrying
 /// the resolved [`Pid`] (so a `k` keypress routes straight back to a
 /// [`SubstrateQuery::KillProcess`] without re-parsing the pid text) and the
 /// pre-rendered `print_process_info` block the handler prints before the prompt.
@@ -155,9 +131,9 @@ pub struct ProcessKillEntry {
 
 /// An authoritative read request the host sends to the scheduler drain.
 ///
-/// Each variant carries a one-shot reply `Sender` the scheduler fills under its
-/// `&mut ProcessTable`. The host mints a fresh reply channel per query and
-/// blocks on the receiver. `DreamSubstrateTx` exposes the corresponding
+/// Each variant carries a one-shot reply `Sender` the scheduler fills while it
+/// owns the requested state. The caller mints a fresh reply channel per query
+/// and blocks on the receiver. `DreamSubstrateTx` exposes the corresponding
 /// process-liveness operation through its substrate trait implementation.
 #[derive(Debug)]
 pub enum SubstrateQuery {
@@ -180,7 +156,7 @@ pub enum SubstrateQuery {
     /// The scheduler answers `ProcessTable::whereis_name(name)`, resolving the
     /// canonical name atom. `None` for an unregistered name or a non-pid
     /// (port) registration. This is the authoritative analogue of the Tx's
-    /// own-name snapshot `whereis` -- it sees names registered by ANY host /
+    /// own-name snapshot `whereis` -- it sees names registered by any host or
     /// BEAM process, not just this host's.
     Whereis {
         /// The registered name to resolve.
@@ -208,7 +184,7 @@ pub enum SubstrateQuery {
     ///
     /// The break handler issues this once when the operator presses `k`, then
     /// drives the per-process `(k)ill (n)ext (r)eturn:` navigation itself over
-    /// the tty (it owns the keystroke stream, ADR 0014). The scheduler replies
+    /// the tty, where it owns the keystroke stream. The scheduler replies
     /// with one [`ProcessKillEntry`] per live process, newest-first, matching
     /// OTP `break.c::process_killer`'s descending walk. See
     /// [`query_process_killer_list`].
@@ -232,14 +208,11 @@ pub enum SubstrateQuery {
         reply: Sender<bool>,
     },
 
-    // --- typed introspection reads (E3, the off-VM twin) ------------------
+    // --- typed off-VM introspection reads --------------------------------
     //
-    // The off-VM half of the introspection twin: an off-VM caller cannot read
-    // the scheduler-owned `ProcessTable` directly (it is not on the scheduler
-    // thread), so each read is a stated round-trip over this channel -- never a
-    // racy raw read. The on-scheduler `Env` twin of each reads the table in
-    // place (`dreamvm_bif_traits::Env`). The scheduler answers all four in
-    // `drain_substrate_queries` under its `&mut ProcessTable`.
+    // An off-VM caller cannot read scheduler-owned state directly. Each request
+    // therefore round-trips through this channel; the on-scheduler counterpart
+    // reads the same state through `dreamvm_bif_traits::Env`.
     /// The node-global registered names (`erlang:registered/0`).
     Registered {
         /// The one-shot reply channel the scheduler fills with the atoms.
@@ -255,7 +228,7 @@ pub enum SubstrateQuery {
     /// A typed `process_info`-shaped summary of `pid`, or `None` if not live.
     ///
     /// A cross-process `process_info` is scheduler-owned state (OTP itself traps
-    /// for it), so this is the honest round-trip form -- never a racy raw read.
+    /// for it), so this operation round-trips through the owning scheduler.
     ProcessSummary {
         /// The process to summarise.
         pid: Pid,
@@ -293,12 +266,6 @@ pub(crate) fn query_is_process_alive(tx: &Sender<SubstrateQuery>, pid: &Pid) -> 
     reply_rx.recv().unwrap_or(true)
 }
 
-/// Issue an authoritative `whereis` round-trip: send the query, block on the
-/// one-shot reply.
-///
-/// Returns `None` if the query channel or the reply is dropped (scheduler
-/// shutting down): an unresolvable name during shutdown reads as unregistered,
-/// the safe degrade for a registry lookup.
 /// Issue a break-menu info-dump round-trip: send the [`SubstrateQuery::BreakInfo`]
 /// request, block the calling (break-handler) thread on the one-shot reply.
 ///
@@ -361,6 +328,10 @@ pub fn query_kill_process(tx: &Sender<SubstrateQuery>, pid: Pid) -> bool {
         .unwrap_or(false)
 }
 
+/// Issue an authoritative `whereis` round-trip.
+///
+/// Returns `None` when the name is unregistered or the scheduler stops before
+/// answering.
 pub(crate) fn query_whereis(tx: &Sender<SubstrateQuery>, name: &Atom) -> Option<Pid> {
     let (reply, reply_rx) = channel::<Option<Pid>>();
     if tx
@@ -376,7 +347,7 @@ pub(crate) fn query_whereis(tx: &Sender<SubstrateQuery>, name: &Atom) -> Option<
 }
 
 /// Issue a `registered` round-trip. Empty on a dropped channel (scheduler
-/// shutting down): the honest safe-degrade for a registry enumeration.
+/// shutting down), since no authoritative enumeration is available.
 pub(crate) fn query_registered(tx: &Sender<SubstrateQuery>) -> Vec<Atom> {
     let (reply, reply_rx) = channel::<Vec<Atom>>();
     if tx.send(SubstrateQuery::Registered { reply }).is_err() {

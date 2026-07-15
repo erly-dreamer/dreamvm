@@ -10,9 +10,8 @@ description = "Typed host-operation bridge between erly node services and DREAM'
 dreamvm-term       = { path = "../dreamvm-term" }
 dreamvm-etf        = { path = "../dreamvm-etf" }
 dreamvm-process    = { path = "../dreamvm-process" }
-# E3 introspection twin: the SubstrateQuery ProcessSummary/Memory reads reply
-# with the typed dreamvm_bif_traits structs (the shared home both this off-VM
-# surface and the on-scheduler Env surface can name). Downward edge.
+# Authoritative process-summary and memory queries share the value types used
+# by the scheduler-side Env surface.
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
@@ -20,31 +19,25 @@ erly-node-substrate = { workspace = true }
 erly-symbols        = { workspace = true }
 erly-etf            = { workspace = true }
 thiserror           = { workspace = true }
-# tokio::sync::oneshot is the native-callback result sink (the handle relocated
-# here from dreamvm-sched so dreamvm-bif-ssl can reach it same-layer -- Blocker A
-# of the dynamic sni_fun path). Only the `sync` feature is needed.
+# Native callback results use `tokio::sync::oneshot`. Keeping the handle here
+# lets same-layer BIF crates use it without depending on the scheduler.
 tokio               = { workspace = true }
 
 [dev-dependencies]
-# ADR 0015 C5: run DreamSubstrateTx against erly's NodeSubstrate conformance
-# battery. The battery is generic over a `ConformanceSubject`; DREAM's subject
-# (`tests/conformance.rs`) drives the REAL scheduler `drain_host_ops` (C2) so
-# every op round-trips through the real ProcessTable, not a stub.
+# Run DreamSubstrateTx against erly's shared NodeSubstrate conformance battery.
+# DREAM's subject drives a real scheduler and process table.
 erly-node-substrate-conformance = { workspace = true }
 # The scheduler that owns the ProcessTable + runs `drain_host_ops`. A dev-dep
-# only (exempt from check-layers per ADR 0001; the edge is downward regardless
-# and never present in the production graph -- the scheduler is the HostOp
-# channel's CONSUMER, exactly the host-runtime -> sched dev-only edge C3 added).
+# only (exempt from check-layers per ADR 0001); the scheduler is the HostOp
+# channel's consumer and never enters the production graph of this crate.
 dreamvm-sched      = { path = "../dreamvm-sched" }
 # The Scheduler::with_node constructor needs a BifTable input.
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # Reading delivered messages out of a process mailbox (RecvResult) when
 # normalizing the signal-tier observations.
 dreamvm-mailbox    = { path = "../dreamvm-mailbox" }
-# R7 (release-handling-and-dist-applications.md): the DistEvent enum the
-# scheduler's `apply_dist_events` consumes -- the C11 nodeup/nodedown
-# forwarding seam the R7 conformance test drives to prove the §3.3
-# "no new capability" claim for the dist_ac failover/takeover path.
+# DistEvent values exercise node-up/down forwarding in the distribution
+# conformance scenario.
 dreamvm-resources  = { path = "../dreamvm-resources" }
 
 [lints]

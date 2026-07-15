@@ -1,20 +1,13 @@
-//! The `HostOp` wire enum: the typed effect a tokio host task queues for the
-//! scheduler to apply under its `&mut ProcessTable`.
+//! Typed effects from native hosts to the scheduler.
 //!
-//! ADR 0015's decisive constraint (ADR 0014): `ProcessTable` is owned by the
-//! `Scheduler` by value, one per scheduler thread, lock-free, never shared. A
-//! tokio host task therefore cannot hold `&mut ProcessTable`; every
-//! state-mutating `NodeSubstrate` op becomes a `HostOp` pushed through a
-//! [`HostOpSender`]. Its underlying `std::sync::mpsc` channel carries the
-//! effect; its coalescing notify wakes an idle scheduler. The scheduler holds
-//! the receiver and drains it at the slot boundary (C2), applying each op
-//! against the `ProcessTable` it owns.
+//! A native host cannot borrow the scheduler-owned process table. It sends a
+//! [`HostOp`] instead, using [`HostOpSender`]. The sender preserves channel
+//! order and wakes an idle scheduler after a successful enqueue. The scheduler
+//! drains each value while it owns the process table.
 //!
-//! This enum is the *wire* between the two halves. It is deliberately built
-//! from canonical `erly_symbols` identity types (`Pid`, `Ref`, `Atom`) and
-//! already-converted `dreamvm_term::Term` payloads, so the C2 drain consumes
-//! it with no further conversion: each variant maps one-to-one onto an
-//! existing `ProcessTable` primitive (see the per-variant docs).
+//! Effects use canonical `erly_symbols` identities and detached DREAM terms.
+//! Conversion therefore happens next to the native caller, before an effect
+//! becomes visible to the scheduler.
 
 use dreamvm_messaging::{ProcessEffectError, ReplyScope};
 use dreamvm_term::OffHeapTerm;
@@ -78,6 +71,10 @@ impl HostOpSender {
     }
 
     /// Queue one effect and wake the scheduler when the queue accepted it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostOpSendError`] when the scheduler has dropped the receiver.
     pub fn send(&self, op: HostOp) -> Result<(), HostOpSendError> {
         self.tx.send(op).map_err(|_| HostOpSendError)?;
         if let Some(notify) = &self.notify {
@@ -109,8 +106,14 @@ impl QuiescenceAck {
         )))
     }
 
-    /// Wait until the scheduler has drained every ingress operation ordered
-    /// before this fence marker.
+    /// Wait for the scheduler to observe this fence marker.
+    ///
+    /// Returns `true` after acknowledgement, or `false` if the scheduler drops
+    /// its marker without acknowledging it.
+    ///
+    /// # Blocking
+    ///
+    /// Blocks the current thread until either outcome is known.
     pub fn wait(&self) -> bool {
         let (state, wake) = &*self.0;
         let mut state = state.lock().expect("quiescence fence mutex poisoned");
@@ -272,32 +275,30 @@ pub enum SendDest {
         /// The alias reference.
         alias_ref: Ref,
     },
-    /// A local process or channel alias. Alias resolution decides whether a live pid alias
-    /// enqueues into its owner's mailbox; a channel alias (the off-VM `call` /
-    /// `eval` reply route) hands the term to the waiting channel and unregisters;
-    /// an unregistered alias drops silently (BEAM reply-to-a-spent-alias
-    /// hygiene).
+    /// A local process or channel alias.
+    ///
+    /// A live process alias routes to its owner's mailbox. A channel alias (the
+    /// off-VM `call`/`eval` reply route) delivers to its waiting channel and is
+    /// then unregistered. An unregistered alias drops the message silently.
     ///
     /// `reply_gen_call` routes an `[alias | Ref]`-tagged reply here whenever the
     /// alias ref is local -- OTP `gen:reply` does `Alias ! {Tag, Reply}`
-    /// REGARDLESS of local/remote, so a local alias reply must NOT shortcut to
-    /// the caller pid's mailbox (that bypasses the alias's deactivate-on-timeout
-    /// hygiene and lands a late reply as mailbox garbage where OTP drops it).
+    /// regardless of locality, so a local alias reply must not shortcut to
+    /// the caller pid's mailbox: that would bypass alias deactivation and leave
+    /// a late reply in the mailbox where OTP would drop it.
     LocalAliasRef {
         /// The local alias reference to route through the alias registry.
         alias_ref: Ref,
     },
 }
 
-/// A typed effect a tokio host task queues for the scheduler's slot-boundary
-/// drain (ADR 0015 C2).
+/// A typed effect a native host queues for the scheduler's process-runtime
+/// drain.
 ///
-/// Every state-*mutating* `NodeSubstrate` op produces exactly one of these.
-/// Pure-alloc / read ops (`local_pid`, `local_ref`, `whereis`,
-/// `is_process_alive`, `is_local_pid`) never reach this channel -- they are
-/// answered from the Tx's own `Send + Sync` snapshots. The variants are
-/// ordered to match the trait's op list so the C2 drain's `match` reads as a
-/// direct mapping onto `ProcessTable` primitives.
+/// State-changing `NodeSubstrate` operations produce these values. Allocation
+/// stays off-thread, while authoritative reads use
+/// [`SubstrateQuery`](crate::SubstrateQuery). The variants also cover public
+/// process effects, off-VM calls and eval, and native callbacks into BEAM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostOp {
     /// Deliver a `'$gen_call'` reply to the caller.
@@ -322,13 +323,13 @@ pub enum HostOp {
     /// The scheduler routes the resolved [`SendDest`] through its ordinary
     /// send path.
     ///
-    /// `from` is the host's own pid (ADR 0015 Decision 2a). The
+    /// `from` is the host's own pid. The
     /// `NodeSubstrate::send(target, message)` trait is correctly *senderless* --
     /// a host that needs the receiver to reply embeds the reply target in the
     /// payload (the io host's `{io_reply, MRef, Reply}` goes back to the pid the
     /// inbound `{io_request, From, MRef, _}` named, not to a wire `From`). But
-    /// the dist `From` field of a *remote* `!` frame is load-bearing on the
-    /// wire, and DREAM mints the `HostOp` next to the host, where its own pid is
+    /// the distribution `From` field of a remote `!` frame is required by the
+    /// protocol. DREAM mints the `HostOp` next to the host, where its own pid is
     /// known. The scheduler also uses `from` for sender-side tracing and
     /// sequential-trace token propagation on local sends.
     Send {
@@ -342,11 +343,8 @@ pub enum HostOp {
 
     /// Register `pid` under `name` (`ProcessTable::register_name`).
     ///
-    /// This is how `spawn_local_named` lands `file_server_2` in DREAM's own
-    /// table (closing the disjoint-name-table gap, ADR 0015 §2). The spawn
-    /// itself (slot allocation) is a separate concern handled at the
-    /// supervisor / drive-task tier; `HostOp::Register` carries only the
-    /// name binding.
+    /// The spawn itself (slot allocation) is a separate host-runtime concern;
+    /// `HostOp::Register` carries only the authoritative name binding.
     Register {
         /// The name to bind.
         name: Atom,
@@ -369,13 +367,12 @@ pub enum HostOp {
     ///
     /// - `None` -> a clean `ExitReason::Normal` teardown. This is the
     ///   trait-driven `terminate_local` path (orderly host shutdown reclaiming
-    ///   the slot); a non-trapping linked peer is undisturbed, exactly as
-    ///   before this field existed.
-    /// - `Some(term)` -> an ABNORMAL exit carrying `term` as the reason (mapped
+    ///   the slot); a non-trapping linked peer is undisturbed.
+    /// - `Some(term)` -> an abnormal exit carrying `term` as the reason (mapped
     ///   through `ExitReason::from_exit_term`, so any non-sentinel term is an
     ///   `Abnormal`). The drain's `exit_process` then propagates `{'EXIT', ..,
-    ///   term}` to links and `{'DOWN', .., term}` to monitors. This is the P2
-    ///   exit-to-peers path: a supervised host's watcher translates a host-task
+    ///   term}` to links and `{'DOWN', .., term}` to monitors. A supervised
+    ///   host's watcher translates a host-task
     ///   panic into a real `{rust_panic, Msg}` BEAM exit signal so the host's
     ///   peers see a reason, not a silently-closed channel.
     TerminateLocal {
@@ -454,9 +451,8 @@ pub enum HostOp {
         reason: OffHeapTerm,
     },
 
-    /// Reply to an inbound `SPAWN_REQUEST` (erpc), routed onto the existing
-    /// `pending_dist_spawn_req_replies` queue in the drain. Inert for
-    /// `file_server_2`; load-bearing for the erpc host.
+    /// Reply to an inbound `SPAWN_REQUEST` (erpc), routed onto the scheduler's
+    /// pending distributed spawn-reply queue.
     SpawnReply {
         /// The request ref the reply correlates to.
         request_ref: Ref,
@@ -464,9 +460,8 @@ pub enum HostOp {
         /// `{DOP_SPAWN_REPLY, Ref, To, Flags, From}` `To`. The reply must route
         /// back to this pid's node, and it names the requester whose
         /// `receive {spawn_reply, Ref, ...}` is parked. It is not recoverable
-        /// from `request_ref` alone, so the host threads it through
-        /// `NodeSubstrate::reply_spawn_request(request_ref, requester, response)`
-        /// (ADR 0015 Decision 2b, erly ADR 0035).
+        /// from `request_ref` alone, so
+        /// `NodeSubstrate::reply_spawn_request` carries it explicitly.
         requester: Pid,
         /// The accept/refuse response.
         response: SpawnReplyResponse,
@@ -474,7 +469,7 @@ pub enum HostOp {
 
     /// Evaluate `catch module:function(args)` on the VM and re-deliver the
     /// outcome to `device_pid` as `{'$file_io_apply_result', token, Result}`
-    /// (the native file device's `get_until` VM-apply trampoline, KA-3).
+    /// through the native file device's `get_until` VM-apply trampoline.
     ///
     /// The native `file_io_server` device drives `io_lib:get_until` over each
     /// read chunk, applying a user-supplied tokenizer (`erl_scan:tokens`) until
@@ -484,13 +479,11 @@ pub enum HostOp {
     ///
     /// The drain spawns a transient BEAM process that enters `function(args)`
     /// against `module`, registers a one-shot apply-result route keyed on the
-    /// transient pid, and lets it run. `io_lib:get_until` / `erl_scan:tokens`
-    /// are pure (no sends/receives), so the transient runs to completion in one
-    /// slice and never blocks. When it exits, `run_one` routes its captured
-    /// outcome -- the return value, or `{'EXIT', Reason}` if it raised (mirroring
-    /// OTP `catch`) -- into `device_pid`'s mailbox as the apply-result message;
-    /// the `FileDeviceDriver` picks it up next slot and resumes the loop. One
-    /// apply is outstanding per device (the `get_until` caller blocks).
+    /// transient pid, and lets it run as an ordinary scheduled process. When it
+    /// exits, the scheduler routes its captured outcome -- the return value, or
+    /// `{'EXIT', Reason}` if it raised -- into `device_pid`'s mailbox. The
+    /// `FileDeviceDriver` then resumes the suspended request. One apply is
+    /// outstanding per device.
     ApplyMfa {
         /// The device pid awaiting the apply-result.
         device_pid: Pid,
@@ -505,10 +498,10 @@ pub enum HostOp {
     },
 
     /// Evaluate `catch module:function(args)` on the VM and hand the outcome
-    /// back to a NATIVE caller (a rustls TLS hook, the dist coordinator, a
+    /// back to a native caller (a rustls TLS hook, the dist coordinator, a
     /// socket op) via a one-shot channel keyed on `token`, rather than into a
-    /// device pid's mailbox (contrast [`HostOp::ApplyMfa`], the KA-3
-    /// file-device path).
+    /// device pid's mailbox (contrast the file-device path in
+    /// [`HostOp::ApplyMfa`]).
     ///
     /// This is the native-callback-into-BEAM primitive. A Rust native operation
     /// mid-flight needs the result of applying an Erlang fun/MFA (e.g. a custom
@@ -516,15 +509,14 @@ pub enum HostOp {
     /// resolver). That apply is arbitrary loaded bytecode -- it cannot be
     /// special-cased in Rust -- so the native site yields it here. The caller
     /// deposits a `oneshot::Sender` under `token` in the scheduler's
-    /// native-apply registry BEFORE pushing this op; the drain spawns the same
+    /// native-apply registry before pushing this op; the drain spawns the same
     /// transient applier `HostOp::ApplyMfa` uses, records a native result route,
     /// and on the applier's exit sends the ETF-encoded outcome (the return
     /// value, or `{'EXIT', Reason}` on a raise -- OTP `catch` semantics) down
-    /// the channel. The native caller `await`s the receiver OFF the scheduler
-    /// thread, so no scheduler thread ever blocks (ADR 0012 amendment,
-    /// `docs/stewardship/resilience.md`).
+    /// the channel. The native caller awaits the receiver away from the
+    /// scheduler thread, so no scheduler thread blocks.
     ///
-    /// The one-shot sender is NOT carried in the wire enum: `HostOp` is
+    /// The one-shot sender is not carried in the wire enum: `HostOp` is
     /// `Clone + Eq` and a one-shot sender is neither, so `token` is the
     /// indirection to the deposited sender.
     ApplyMfaNative {
@@ -539,11 +531,11 @@ pub enum HostOp {
         args: Vec<OffHeapTerm>,
     },
 
-    /// Apply an Erlang CLOSURE (a fun VALUE, not an `M:F`) on the VM and hand the
-    /// outcome back to a NATIVE caller via a one-shot channel keyed on `token`.
+    /// Apply an Erlang closure value (not an `M:F`) on the VM and hand the
+    /// outcome back to a native caller via a one-shot channel keyed on `token`.
     ///
-    /// The fun sibling of [`HostOp::ApplyMfaNative`]. The convergent consumers
-    /// whose callback is a `fun`, not an MFA -- a TLS `sni_fun((ServerName)) ->
+    /// The fun sibling of [`HostOp::ApplyMfaNative`]. Callers whose callback is
+    /// a `fun`, not an MFA -- a TLS `sni_fun((ServerName)) ->
     /// SslOpts`, a `verify_fun` per-certificate hook -- cannot express their
     /// target as a module/function pair. They carry the closure itself.
     ///
@@ -552,7 +544,7 @@ pub enum HostOp {
     /// consumer side round-trips to a wire-decoded `NEW_FUN_EXT` closure here).
     /// The drain resolves that wire-decoded closure to its loaded lambda
     /// (`resolve_wire_decoded_local_fun`, the same fixup the interpreter's own
-    /// `apply/2` / `apply_fun` paths use), then spawns the SAME transient applier
+    /// `apply/2` / `apply_fun` paths use), then spawns the same transient applier
     /// [`HostOp::ApplyMfaNative`] uses -- only the entry differs: it enters the
     /// closure body (`fun_label`, args then captured env in the registers) rather
     /// than an exported `M:F`. On the applier's exit the ETF-encoded outcome (the
@@ -574,7 +566,7 @@ pub enum HostOp {
 
     /// Arm a native one-shot timer in the draining scheduler's wheel, keyed by
     /// `ref_`, delivering `msg` to `dest` after `after_ms` ms
-    /// (`ProcessTable::arm_native_timer_with_ref`, v0.8 C1).
+    /// (`ProcessTable::arm_native_timer_with_ref`).
     ///
     /// The drain-side of the push-only substrate timer op: a tokio host task's
     /// [`NodeSubstrate::start_timer`](erly_node_substrate::NodeSubstrate::start_timer)
@@ -583,8 +575,8 @@ pub enum HostOp {
     /// actual wheel arm here. `wrapped` selects the fire shape: `{timeout, Ref,
     /// Msg}` (`true`, `start_timer`) or the bare `Msg` (`false`, `send_after`).
     /// A fired timer is an ordinary message (no new drain path). `owner == dest`
-    /// for every current caller (the gen_server arms to self), so no owner is
-    /// threaded through the op (v0.8 A6 wiring note).
+    /// for every current caller (the gen_server arms to self), so this effect
+    /// does not carry a separate owner.
     ArmNativeTimer {
         /// The host-minted timer ref the wheel is keyed by (the ref the host
         /// already returned to its caller, so [`Self::CancelNativeTimer`] by the
@@ -603,15 +595,15 @@ pub enum HostOp {
     },
 
     /// Cancel the native timer keyed by `ref_` in the draining scheduler's wheel
-    /// (`ProcessTable::access_native_timer(ref_, cancel = true)`, v0.8 C1).
+    /// (`ProcessTable::access_native_timer(ref_, cancel = true)`).
     ///
     /// The drain-side of the push-only substrate
     /// [`NodeSubstrate::cancel_timer`](erly_node_substrate::NodeSubstrate::cancel_timer):
-    /// the host cannot read the remaining-ms synchronously (it never touches the
-    /// wheel), so its `cancel_timer` returns `None` and queues the real cancel
-    /// here. The sole consumer (the gen_server `TimeoutTimer`) discards the
-    /// remaining-ms and relies on the stale-fire-by-ref drop, so the async cancel
-    /// is faithful.
+    /// the host cannot read the remaining time synchronously because it never
+    /// touches the wheel, so its `cancel_timer` returns `None` and queues the
+    /// cancellation without an acknowledgement. Public process handles may
+    /// attach an acknowledgement and receive the scheduler's remaining-time
+    /// result.
     CancelNativeTimer {
         /// The timer ref to cancel (the one [`Self::ArmNativeTimer`] armed).
         ref_: Ref,
@@ -629,28 +621,26 @@ pub enum HostOp {
 
     /// Evaluate `catch module:function(args)` on a fresh, crash-isolated,
     /// BEAM-visible transient process and route the outcome back through the
-    /// off-VM channel alias `alias` (v0.8 C3, the R4 eval helper).
+    /// off-VM channel alias `alias`.
     ///
-    /// This is the off-VM primitive behind the public SDK's `Node::eval`. It closes the
-    /// three [`Self::ApplyMfa`] gaps the eval design names: the reply routes to a
-    /// *channel alias* (not a device-mailbox token), the runner's crash is
-    /// captured through the *same* reply route (the scheduler exit arm is the
-    /// monitor -- it fires on any exit, normal value or `{'EXIT', Reason}`), and a
-    /// *fresh* alias per call means unlimited outstanding evals.
+    /// This is the off-VM primitive behind the public SDK's `Node::eval`. The
+    /// reply uses a channel alias rather than a device-mailbox token. The
+    /// scheduler reports both returns and raises through that route, and a
+    /// fresh alias allows multiple evals to remain outstanding.
     ///
     /// `alias` is the caller-minted channel-alias ref (the creation-0 `local_ref`
     /// shape, minted off-thread so the caller can also cancel by it). The
     /// [`CompletionSender`](dreamvm_process::CompletionSender) the reply is handed
-    /// to cannot ride this `Clone + Eq` wire, so -- exactly as
-    /// [`Self::ApplyMfaNative`] hands its one-shot sender off under a token -- the
+    /// to cannot ride this `Clone + Eq` wire. As with
+    /// [`Self::ApplyMfaNative`], the
     /// [`EvalHandle`](crate::EvalHandle) deposits it in the scheduler's eval
-    /// registry keyed by `alias` BEFORE pushing this op; the drain pops it back
+    /// registry keyed by `alias` before pushing this op; the drain pops it back
     /// out, registers the channel alias, and spawns the runner. The reply is
     /// `{Ref, {return, Value}}` or
     /// `{Ref, {raise, Class, Reason, Stacktrace}}`; unlike OTP `catch`, a
     /// legitimate `{'EXIT', _}` return is therefore not confused with a raise.
     Eval {
-        /// The caller-minted channel-alias ref: the reply route AND the cancel
+        /// The caller-minted channel-alias ref: the reply route and cancel
         /// key. Correlates to the `CompletionSender` deposited in the eval
         /// registry.
         alias: Ref,
@@ -662,12 +652,11 @@ pub enum HostOp {
         args: Vec<OffHeapTerm>,
     },
 
-    /// Cancel the eval keyed by the channel alias `alias` (v0.8 C3).
+    /// Cancel the eval keyed by the channel alias `alias`.
     ///
     /// The caller owns the eval timeout: on expiry it pushes this op, and the
-    /// drain unregisters the channel alias (a late reply then hits the
-    /// unregistered alias and drops silently -- BEAM-faithful reply-to-dead-alias
-    /// hygiene) and kills the runner (`exit(runner, kill)`). An abandoned eval
+    /// drain unregisters the channel alias, so a late reply drops silently, and
+    /// kills the runner (`exit(runner, kill)`). An abandoned eval
     /// must not run forever -- OTP's `erpc` kills the runner on timeout too
     /// (`erpc.erl` `execute_call` under the `{'DOWN', ..., timeout}` arm).
     ///
@@ -680,8 +669,8 @@ pub enum HostOp {
         alias: Ref,
     },
 
-    /// Off-VM `gen_call` to an EXISTING process (v0.8 C3, the direct-wire
-    /// `Node::call`): register the reply channel alias, then send the
+    /// Off-VM `gen_call` to an existing process: register the reply channel
+    /// alias, then send the
     /// `'$gen_call'` envelope to the server.
     ///
     /// `envelope` is the fully-built `{'$gen_call', {From, [alias | Ref]}, Req}`
@@ -691,10 +680,10 @@ pub enum HostOp {
     /// [`Self::Eval`], the [`CompletionSender`](dreamvm_process::CompletionSender)
     /// cannot ride this `Clone + Eq` wire, so the
     /// [`EvalHandle`](crate::EvalHandle) deposits it in the eval registry keyed by
-    /// `alias` BEFORE pushing this op; the drain pops it back out and registers
+    /// `alias` before pushing this op; the drain pops it back out and registers
     /// the channel alias. The caller owns the timeout via [`Self::CancelEval`].
     Call {
-        /// The caller-minted channel-alias ref: the reply route AND the cancel
+        /// The caller-minted channel-alias ref: the reply route and cancel
         /// key (correlates to the deposited `CompletionSender`).
         alias: Ref,
         /// The synthetic off-VM caller pid used as the `HostOp::Send` origin (the
@@ -720,7 +709,7 @@ pub enum HostOp {
 ///
 /// Mirrors `erly_symbols::MonitorTarget` (which is intentionally local-only --
 /// remote named monitoring is a distribution-layer concern off the seam), kept
-/// as its own enum here so the C2 drain matches on a `HostOp`-local type rather
+/// as its own enum here so the scheduler matches on a `HostOp`-local type rather
 /// than reaching into `erly-symbols` at the drain site.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorTarget {
@@ -733,7 +722,7 @@ pub enum MonitorTarget {
 /// The accept/refuse decision for a [`HostOp::SpawnReply`].
 ///
 /// Mirrors `erly_node_substrate::SpawnResponse` in a `HostOp`-local shape (the
-/// canonical identity types only, no erly-side wrapper), so the C2 drain maps
+/// canonical identity types only, no erly-side wrapper), so the scheduler maps
 /// it onto the SPAWN_REPLY dispatch DREAM already does for erpc.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpawnReplyResponse {

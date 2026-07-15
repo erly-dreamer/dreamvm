@@ -1,55 +1,19 @@
-//! The native-callback-into-BEAM handle: a native Rust operation applies an
-//! Erlang fun/MFA mid-flight and resumes with the result.
+//! Native callbacks into BEAM.
 //!
-//! # The primitive
+//! A native Rust operation may need an Erlang fun or MFA result while it is in
+//! progress. [`NativeCallbackHandle`] queues that apply for the scheduler and
+//! returns a one-shot receiver. The applied code runs as a real BEAM process;
+//! the native caller waits on its own task rather than blocking the scheduler.
 //!
-//! Several v0.7 OTP-parity gaps converge on one need: a Rust *native* operation
-//! -- a rustls TLS hook (`sni_fun` / `verify_fun`), the distribution coordinator
-//! (a custom `epmd_module:register_node/3` + `port_please/2`), a socket
-//! `select`/`nowait` resolver, a custom `erl_tracer` module -- must, in the
-//! middle of the native operation, apply an Erlang fun/MFA and use its result.
-//! The applied code is arbitrary loaded bytecode: it cannot be special-cased in
-//! Rust and it must run on the VM, on a scheduled process, under `catch`.
+//! Results follow `catch` semantics: a normal return yields the value, while a
+//! raise yields `{'EXIT', Reason}`. Missing or stale targets therefore arrive
+//! as `undef` exits rather than Rust-side special cases.
 //!
-//! This handle is the thin native-facing layer over the existing VM-apply
-//! trampoline that already backs the KA-3 native file device (`HostOp::ApplyMfa`
-//! -> transient applier -> result route). It reuses that transient-applier
-//! machinery verbatim; the ONLY new seam is the result *sink*: instead of a
-//! device pid's mailbox, the outcome is ETF-encoded and delivered down a
-//! [`tokio::sync::oneshot`] channel the native caller awaits.
-//!
-//! # Where it lives (Blocker A relocation)
-//!
-//! This type used to live in `dreamvm-sched`. But `dreamvm-sched` (and
-//! `dreamvm-interp` / `dreamvm-process`) depend on `dreamvm-bif-ssl`, so a
-//! `dreamvm-bif-ssl -> dreamvm-sched` edge -- which the dynamic TLS `sni_fun`
-//! consumer needs to reach the handle -- would be a same-layer cycle. The handle
-//! lives here in `dreamvm-node-substrate` instead (also layer 7, but with no
-//! reverse edge from any layer-7 BIF crate), so `dreamvm-bif-ssl` can reach it
-//! same-layer. `dreamvm-sched` re-exports it (`Scheduler::native_callback_handle`
-//! keeps working) and installs a per-slot clone into [`CURRENT_NATIVE_CALLBACK`]
-//! so an on-slot BIF (`ssl:listen/2`, `ssl:transport_accept/1`) can capture a
-//! handle without any layer violation. See
-//! `docs/design/native-callback-into-beam.md`.
-//!
-//! # Contract
-//!
-//! - [`NativeCallbackHandle::request`] queues the apply and returns the
-//!   receiver immediately; the caller `await`s it (or, in a synchronous test,
-//!   pumps the scheduler and `try_recv`s). [`NativeCallbackHandle::apply`] is
-//!   the `async` convenience over that.
-//! - The outcome mirrors OTP `catch module:function(args)`: the return value on
-//!   a normal return, or `{'EXIT', Reason}` on a raise. An unresolvable target
-//!   yields `{'EXIT', {undef, [{M, F, Args, []}]}}` (the OTP apply shape,
-//!   naming the target).
-//! - The caller `await`s OFF the scheduler thread (on its own tokio task), so no
-//!   scheduler thread ever blocks -- the resilience discipline (ADR 0012
-//!   amendment, `docs/stewardship/resilience.md`): never `block_on` a scheduler
-//!   thread; genuine async awaits a future.
-//! - The applier is a real scheduled process: unlike the file device's pure
-//!   tokenizer it may send/receive/spawn and run across many slots. The route
-//!   fires on its exit regardless, so blocking applied code is supported
-//!   (the native caller's `await` simply spans those slots).
+//! The handle deposits the one-shot sender in [`NativeApplyPending`] before it
+//! queues the [`HostOp`](crate::HostOp). A shared token connects the scheduler's
+//! result route to that sender. The handle lives in this crate so native BIF
+//! crates can use it without depending upward on `dreamvm-sched`; the scheduler
+//! installs the correct handle for each running slot.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -68,7 +32,7 @@ use crate::{HostOp, HostOpSender};
 /// The shared token -> one-shot-sender handoff registry backing
 /// [`HostOp::ApplyMfaNative`] / [`HostOp::ApplyFunNative`].
 ///
-/// The [`NativeCallbackHandle`] inserts a sender here BEFORE pushing the op; the
+/// The [`NativeCallbackHandle`] inserts a sender here before pushing the op; the
 /// scheduler drain pops it back out (a one-shot sender cannot ride the
 /// `Clone + Eq` `HostOp` wire enum, so `token` is the indirection) and moves it
 /// into the scheduler-side result route. Shared `Arc` so the handle (which may
@@ -118,7 +82,7 @@ impl NativeCallbackHandle {
     ///
     /// `next_token` is the scheduler-owned shared token counter: every handle a
     /// given scheduler hands out (the epmd consumer, an `erl_tracer`, the
-    /// per-slot `sni_fun` handle) MUST share one counter so their tokens never
+    /// per-slot `sni_fun` handle) share one counter so their tokens never
     /// collide in the one shared [`NativeApplyPending`] map.
     pub fn new(
         host_op_tx: HostOpSender,
@@ -139,7 +103,13 @@ impl NativeCallbackHandle {
     ///
     /// `args` are ETF terms (the `Send`-safe currency the native sites and the
     /// wire already speak); they are converted to VM terms here, next to the
-    /// caller, exactly as the KA-3 file host converts `request_apply` args.
+    /// caller, as the native file host does for `request_apply` arguments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeCallbackError::ArgConversion`] when an argument cannot
+    /// become a DREAM term, or [`NativeCallbackError::SchedulerGone`] when the
+    /// VM is no longer accepting callback work.
     pub fn request(
         &self,
         module: Atom,
@@ -155,7 +125,7 @@ impl NativeCallbackHandle {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = oneshot::channel();
 
-        // Deposit the sender BEFORE pushing the op: the drain pops it back out by
+        // Deposit the sender before pushing the op: the drain pops it back out by
         // token (a one-shot sender cannot ride the `Clone + Eq` `HostOp` wire).
         self.pending
             .lock()
@@ -185,6 +155,12 @@ impl NativeCallbackHandle {
     ///
     /// The `async` convenience over [`Self::request`]. Awaits off the scheduler
     /// thread on the caller's own task.
+    ///
+    /// # Errors
+    ///
+    /// Returns the dispatch errors from [`Self::request`], or
+    /// [`NativeCallbackError::Cancelled`] if the VM stops before producing a
+    /// result.
     pub async fn apply(
         &self,
         module: Atom,
@@ -198,7 +174,7 @@ impl NativeCallbackHandle {
     /// Queue `catch Fun(args)` on the VM and return the receiver the outcome will
     /// be sent down. Non-blocking; does no VM work itself.
     ///
-    /// The fun sibling of [`Self::request`]: the target is a CLOSURE VALUE, not
+    /// The fun sibling of [`Self::request`]: the target is a closure value, not
     /// an `M:F`. This is the path the fun-valued consumers need -- a TLS
     /// `sni_fun` / `verify_fun` is `fun((...)) -> ...`, not a module/function
     /// pair. `fun` and `args` are ETF terms (the `Send`-safe currency the native
@@ -207,6 +183,13 @@ impl NativeCallbackHandle {
     /// decodes to a wire-decoded `NEW_FUN_EXT` closure that the drain resolves to
     /// its loaded lambda before entering it -- the same fixup the interpreter's
     /// own `binary_to_term`-sourced `apply/2` uses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeCallbackError::ArgConversion`] when the fun or an
+    /// argument cannot become a DREAM term, or
+    /// [`NativeCallbackError::SchedulerGone`] when the VM is no longer
+    /// accepting callback work.
     pub fn request_fun(
         &self,
         fun: EtfTerm,
@@ -223,7 +206,7 @@ impl NativeCallbackHandle {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = oneshot::channel();
 
-        // Deposit the sender BEFORE pushing the op (see [`Self::request`]).
+        // Deposit the sender before pushing the op (see [`Self::request`]).
         self.pending
             .lock()
             .expect("native-apply registry poisoned")
@@ -250,6 +233,12 @@ impl NativeCallbackHandle {
     ///
     /// The `async` convenience over [`Self::request_fun`]. Awaits off the
     /// scheduler thread on the caller's own task.
+    ///
+    /// # Errors
+    ///
+    /// Returns the dispatch errors from [`Self::request_fun`], or
+    /// [`NativeCallbackError::Cancelled`] if the VM stops before producing a
+    /// result.
     pub async fn apply_fun(
         &self,
         fun: EtfTerm,
@@ -265,11 +254,11 @@ thread_local! {
     /// installed, so an on-slot BIF can capture a handle without a layer edge to
     /// `dreamvm-sched`. `None` outside a slot (unit tests, off-slot BIF calls);
     /// a BIF that finds `None` treats the native-callback path as unavailable
-    /// (e.g. dynamic `sni_fun` degrades to its honest option error).
+    /// (for example, dynamic `sni_fun` reports that the callback path is
+    /// unavailable).
     ///
-    /// Mirrors `dreamvm_resources::async_bif::CURRENT_VM_STATE`: the scheduler
-    /// installs a per-slot clone (cross-VM isolation once two schedulers share a
-    /// thread) and clears it after the slot.
+    /// The scheduler installs a per-slot clone and clears it after the slot,
+    /// preserving VM isolation when schedulers share a thread.
     static CURRENT_NATIVE_CALLBACK: RefCell<Option<NativeCallbackHandle>> =
         const { RefCell::new(None) };
 }
