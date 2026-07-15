@@ -61,10 +61,12 @@ error type (`GlobalClientError`).
   backs the `MockAsyncAdapter` lifecycle tests.
 - **`rpc_timeout() -> Duration` / `set_rpc_timeout(Duration)`** -- per-client
   RPC timeout (default 5 s). Applies to every async BIF method.
-- **Node-bound construction** lives on the node crate per ADR 0025 (the
-  layer rule prevents this crate at layer 5 from depending on
-  `erly-node-tokio` at layer 7). Lands when the first Node-hosted tokio
-  caller materialises.
+- **Node-bound construction** lives on the node crate per ADR 0025
+  (the layer rule prevents this crate at layer 5 from depending on
+  `erly-node-tokio` at layer 7). The blocking sibling's counterpart
+  (`Node::start_global_blocking`) shipped on `erly-node-blocking`;
+  the tokio counterpart has not yet been added to `erly-node-tokio`.
+  See *Out of scope* below.
 
 ### Async BIF methods
 
@@ -108,9 +110,12 @@ the `From<GlobalError>` impl.
 
 ## Out of scope
 
-See `docs/crates/erly-global.md` *Out of scope*; all out-of-domain
-entries there (mutating BIFs, distributed locking, cluster sync, etc.)
-apply equally here. The tokio client does not add new verbs beyond the
+See `docs/crates/erly-global.md` *Out of scope*; the codec's
+out-of-domain entries (distributed locking, cluster sync,
+`re_send`/`send` interception, etc.) apply equally here, and the
+codec's known gaps (`register_name` / `unregister_name` /
+`re_register_name` family) inherit into this crate when the codec
+adds them. The tokio client does not add new verbs beyond the
 codec's two.
 
 ### Out of domain
@@ -121,6 +126,13 @@ codec's two.
   `erly-dist-pool-tokio`.
 - **TLS transport.** Out of domain; pass a TLS adapter via `with_adapter`
   or compose at the pool tier.
+- **Node-bound construction.** Per ADR 0025 and the layer rule, the
+  Node-hosted entry point lives on `erly-node-tokio` (layer 7), not
+  here (layer 5). This crate provides the standalone constructors;
+  the Node-bound shape is the node crate's responsibility. The
+  blocking counterpart shipped on `erly-node-blocking`; the tokio
+  counterpart has not yet been added to `erly-node-tokio` and is
+  tracked in that crate's scope.
 
 ### Deferred (with engineering reason)
 
@@ -139,9 +151,6 @@ codec's two.
   covered by `tests/reply_unwrapping.rs` against `MockAsyncAdapter`.
   Lands when the async drive loop grows behaviour (timer cancellation,
   multi-call interleaving) that the mock cannot exercise faithfully.
-- **Node-bound construction.** Deferred per ADR 0025; lands when
-  `erly-node-tokio` reaches the same readiness level as
-  `erly-node-blocking` and a Node-hosted tokio caller materialises.
 
 ## Definition of done for v0.1
 
