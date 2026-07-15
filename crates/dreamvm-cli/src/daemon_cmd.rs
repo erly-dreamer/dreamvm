@@ -329,8 +329,8 @@ pub struct DaemonArgs {
 
     /// Boot DREAM as an interactive Erlang shell (`erl`-style REPL).
     ///
-    /// The `dreamvm erl` command enables this automatically. `dreamvm daemon
-    /// --shell` is the equivalent long form.
+    /// The `erl` command enables this automatically. `daemon --shell` is the
+    /// equivalent long form.
     #[arg(long = "shell")]
     pub shell: bool,
 
@@ -366,7 +366,7 @@ pub struct DaemonArgs {
     /// (`-name`, `-sname`, `-setcookie`, `-config`, `-pa`, `-pz`,
     /// `-proto_dist`, `-boot`, and `-mode`). Recognized options participate in
     /// the same configuration precedence as their DREAM equivalents. Pass them
-    /// after `--`, for example `dreamvm daemon -- -name n@h -setcookie c`.
+    /// after `--`, for example `daemon -- -name n@h -setcookie c`.
     ///
     /// `-remsh n@host` connects this shell to a named remote node. Without an
     /// explicit local `-name`/`-sname`, the target assigns DREAM a hidden dynamic

@@ -403,7 +403,7 @@ mod tests {
 pub(crate) struct LinkArgs {
     /// Directory in which to create the command entries.
     ///
-    /// Defaults to the directory of the running `dreamvm` binary
+    /// Defaults to the directory of the running executable
     /// (`std::env::current_exe()` parent).
     #[arg(value_name = "DIR")]
     pub dir: Option<PathBuf>,

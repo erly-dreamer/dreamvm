@@ -1071,6 +1071,48 @@ fn copied_application_help_uses_its_own_command_name() {
 }
 
 #[test]
+fn copied_application_native_help_does_not_assume_the_stock_executable_name() {
+    let directory = tempfile::tempdir().expect("create copied application directory");
+    let application = directory
+        .path()
+        .join(format!("guide{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(assert_cmd::cargo::cargo_bin("dreamvm"), &application)
+        .expect("copy DREAM application executable");
+
+    for command in [
+        "run",
+        "inspect",
+        "crashdump",
+        "daemon",
+        "cluster",
+        "doctor",
+        "link",
+        "build",
+        "new",
+        "lint",
+    ] {
+        let output = std::process::Command::new(&application)
+            .args([command, "--help"])
+            .output()
+            .unwrap_or_else(|error| panic!("run copied application {command} help: {error}"));
+        assert!(output.status.success(), "copied application {command} help");
+        assert!(
+            output.stderr.is_empty(),
+            "copied application {command} stderr"
+        );
+        let help = String::from_utf8(output.stdout).expect("native command help is UTF-8");
+        assert!(
+            help.contains(&format!("Usage: guide {command}")),
+            "copied application {command} help used the wrong invocation:\n{help}"
+        );
+        assert!(
+            !help.contains("dreamvm ") && !help.contains("`dreamvm` binary"),
+            "copied application {command} help assumed the stock executable name:\n{help}"
+        );
+    }
+}
+
+#[test]
 fn namespaced_erl_help_covers_common_runtime_controls_and_remote_shells() {
     let output = dreamvm_cli()
         .args(["erl", "--help"])

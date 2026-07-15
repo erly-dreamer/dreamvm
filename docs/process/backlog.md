@@ -163,6 +163,14 @@ implementation plan.
 
 Current quality-of-life candidates:
 
+- **Language-launcher parity.** The namespaced and multi-call help surfaces
+  track the pinned OTP and Elixir option inventories without requiring host
+  language binaries. Known high-level launcher gaps fail explicitly instead
+  of being ignored. They include `erl`'s `-env`, `-configfd`,
+  `-emu_type`, `-emu_flavor`, `-epmd`, `-start_epmd`, `-make`, `-compile`,
+  `-man`, and `-master`, plus Elixir and IEx's detached `--pipe-to` mode.
+  Close these as launcher-compatibility work; do not paper over them with host
+  `erl`, `elixir`, or `run_erl` dependencies in assembled applications.
 - **Network compatibility gaps.** The current `dreamvm-bif-inet` scope records
   standard OTP successes that the native hosts still stub or handle
   differently. Highest-signal gaps include classic socket metadata,
