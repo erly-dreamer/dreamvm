@@ -112,7 +112,6 @@ pub use process::{
     FUNCTION_EXPORTED_COST,
     // Process ownership and garbage-collection costs.
     GARBAGE_COLLECT0_COST,
-    GARBAGE_COLLECT1_COST,
     GROUP_LEADER0_COST,
     GROUP_LEADER2_COST,
     LINK_COST,

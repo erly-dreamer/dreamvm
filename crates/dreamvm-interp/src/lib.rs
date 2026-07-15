@@ -12249,7 +12249,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             match self.dispatch_instr::<JIT>(instr, module, &mut ip, &mut fcalls) {
                 Ok(()) => {
                     // Immediate-yield-on-self-GC: if the instruction just run was
-                    // an explicit `erlang:garbage_collect/{0,1}` (self) /
+                    // an explicit `erlang:garbage_collect/0` or
                     // `erts_internal:garbage_collect/1`, the BIF armed the
                     // table-level `pending_self_gc` one-shot. Yield the slot RIGHT
                     // HERE -- before the following `deallocate` / `return` opcodes

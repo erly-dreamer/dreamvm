@@ -1354,8 +1354,8 @@ pub struct ProcessTable {
     dist_port_suspends: HashMap<ErlPort, HashSet<ErlPid>>,
 
     /// One-shot signal that the currently-running process called an explicit
-    /// self-GC BIF (`erlang:garbage_collect/0`, `garbage_collect/1` on self,
-    /// or `erts_internal:garbage_collect/1`) during this slot.
+    /// self-GC BIF (`erlang:garbage_collect/0` or
+    /// `erts_internal:garbage_collect/1`) during this slot.
     ///
     /// The BIF also arms the target's per-process GC request (which
     /// the slot-boundary GC trigger consumes). This scalar exists so the
@@ -1373,9 +1373,9 @@ pub struct ProcessTable {
     ///
     /// Drained by `dreamvm-interp` via [`ProcessTable::take_pending_self_gc`]
     /// after each instruction; the interp then returns `InterpError::Yielded`.
-    /// Only the *self* case sets this -- a `garbage_collect/1` on a remote pid
-    /// arms that pid's GC request instead and collects when that
-    /// process next runs (its own slot boundary, its own intact roots).
+    /// Only self-GC sets this. A remote `erlang:garbage_collect/1` runs OTP's
+    /// Erlang wrapper, which queues a system task and waits for the target-owned
+    /// collection result.
     pub pending_self_gc: bool,
 
     /// One-shot yield requested by a system-task signal drained inside the
@@ -2001,8 +2001,8 @@ impl ProcessTable {
     }
 
     /// Consume the one-shot self-GC request flag set by an explicit
-    /// `erlang:garbage_collect/{0,1}` (self) / `erts_internal:garbage_collect/1`
-    /// BIF during this slot.
+    /// `erlang:garbage_collect/0` or `erts_internal:garbage_collect/1` BIF
+    /// during this slot.
     ///
     /// Returns `true` exactly once per request and clears the flag. The
     /// interpreter calls this after each instruction; on `true` it yields the

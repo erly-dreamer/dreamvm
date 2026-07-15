@@ -1,6 +1,6 @@
 //! Unit tests for process-state BIFs added in v0.5 Phase 2 batch 5:
-//! `erlang:group_leader/0`, `erlang:group_leader/2`,
-//! `erlang:garbage_collect/0`, `erlang:garbage_collect/1`.
+//! `erlang:group_leader/0`, `erlang:group_leader/2`, and
+//! `erlang:garbage_collect/0`.
 //!
 //! All tests drive the BIF bodies directly via the `ProcessBifTable`
 //! (same pattern as the in-module `#[cfg(test)]` tests in process.rs)
@@ -258,87 +258,13 @@ fn garbage_collect_0_returns_true() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// erlang:garbage_collect/1
-// ---------------------------------------------------------------------------
-
 #[test]
-fn garbage_collect_1_returns_true_for_live_pid() {
+fn garbage_collect_1_is_left_to_the_otp_erlang_wrapper() {
     let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let target = spawn_in(&mut pt);
-
-    let pid_term = Term::pid(target.clone());
-    let result = dispatch(
-        &table,
-        "erlang",
-        "garbage_collect",
-        1,
-        &caller,
-        &[pid_term],
-        &mut pt,
-    )
-    .expect("garbage_collect/1 must not raise for live pid");
-
-    match result.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "true",
-            "garbage_collect/1 must return true for live pid"
-        ),
-        other => panic!("expected atom 'true', got {other:?}"),
-    }
-}
-
-#[test]
-fn garbage_collect_1_returns_false_for_dead_pid() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let dead = dead_pid(); // high serial, not in table
-
-    let pid_term = Term::pid(dead.clone());
-    let result = dispatch(
-        &table,
-        "erlang",
-        "garbage_collect",
-        1,
-        &caller,
-        &[pid_term],
-        &mut pt,
-    )
-    .expect("garbage_collect/1 must not raise for dead pid");
-
-    match result.view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "false",
-            "garbage_collect/1 must return false for dead pid"
-        ),
-        other => panic!("expected atom 'false', got {other:?}"),
-    }
-}
-
-#[test]
-fn garbage_collect_1_raises_badarg_for_non_pid() {
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-
-    let not_a_pid = Term::from(99_i64);
-    let err = dispatch(
-        &table,
-        "erlang",
-        "garbage_collect",
-        1,
-        &caller,
-        &[not_a_pid],
-        &mut pt,
-    )
-    .expect_err("garbage_collect/1 must raise badarg for non-pid");
-
-    assert_eq!(err.class, dreamvm_error::Class::Error);
+    assert!(
+        table.lookup("erlang", "garbage_collect", 1).is_none(),
+        "OTP implements erlang:garbage_collect/1 as an Erlang wrapper over /2"
+    );
 }
 
 #[test]
@@ -371,42 +297,6 @@ fn garbage_collect_0_arms_gc_request() {
     assert!(
         pt.get(caller.inner()).unwrap().flags.gc_request.is_some(),
         "garbage_collect/0 should arm a GC request"
-    );
-}
-
-#[test]
-fn garbage_collect_1_arms_gc_request_on_target() {
-    // Verify the flag is set on the target pid, not the caller.
-    let table = ProcessBifTable::new();
-    let mut pt = make_table();
-    let caller = spawn_in(&mut pt);
-    let target = spawn_in(&mut pt);
-
-    assert!(
-        pt.get(target.inner()).unwrap().flags.gc_request.is_none(),
-        "target GC request should be clear before gc/1"
-    );
-
-    let pid_term = Term::pid(target.clone());
-    dispatch(
-        &table,
-        "erlang",
-        "garbage_collect",
-        1,
-        &caller,
-        &[pid_term],
-        &mut pt,
-    )
-    .expect("garbage_collect/1 must not raise");
-
-    assert!(
-        pt.get(target.inner()).unwrap().flags.gc_request.is_some(),
-        "gc/1 should arm the target's GC request"
-    );
-    // Caller's flag must remain clear (we did not request GC on ourselves).
-    assert!(
-        pt.get(caller.inner()).unwrap().flags.gc_request.is_none(),
-        "caller's GC request must remain clear after gc/1 on target"
     );
 }
 

@@ -1156,12 +1156,14 @@ pub struct ProcessFlags {
     /// `bif.c::process_flag_2` `am_message_queue_data` arm.
     pub message_queue_data_off_heap: bool,
 
-    /// `erlang:garbage_collect/0,1` and system-task explicit GC request.
+    /// Self-GC and system-task explicit GC request.
     ///
-    /// Set by `bif_garbage_collect_0` (self) or `bif_garbage_collect_1`
-    /// (remote pid) to signal the scheduler that a GC should run at the
-    /// next slot boundary rather than waiting for heap pressure to trigger
-    /// it naturally.
+    /// Set by `erlang:garbage_collect/0`, `erts_internal:garbage_collect/1`,
+    /// or a system task to signal the scheduler that a GC should run at the
+    /// next owned boundary rather than waiting for heap pressure to trigger it
+    /// naturally. OTP's `erlang:garbage_collect/1` remains an Erlang wrapper
+    /// over `garbage_collect/2`; remote requests therefore use the system-task
+    /// path rather than setting this flag directly.
     ///
     /// The scheduler checks this flag at the GC trigger point in `run_one`.
     /// When set, it forces the heap's `gc_minor` to run even when

@@ -7483,8 +7483,6 @@ pub fn bif_group_leader_2(
 
 /// Reduction cost for `erlang:garbage_collect/0`.
 pub const GARBAGE_COLLECT0_COST: u32 = 1;
-/// Reduction cost for `erlang:garbage_collect/1`.
-pub const GARBAGE_COLLECT1_COST: u32 = 1;
 
 /// `erlang:garbage_collect/0` -- request a GC on the calling process.
 ///
@@ -7521,59 +7519,6 @@ fn bif_garbage_collect_0(caller: &Pid, table: &mut ProcessTable) -> Result<Term,
     // the GC must collect with its current frame as roots.
     table.pending_self_gc = true;
     Ok(cached_atom!("true"))
-}
-
-// ---------------------------------------------------------------------------
-// erlang:garbage_collect/1
-// ---------------------------------------------------------------------------
-
-/// `erlang:garbage_collect/1` -- request a GC on the named process.
-///
-/// Returns `true` for a live pid, `false` for a dead one.
-///
-/// Arms a major collection on the target process entry so the
-/// scheduler forces a heap collection at the next slot boundary. For the
-/// calling process, the GC will run at the end of the current slot (and the
-/// caller yields immediately so the GC sees its live frame); for a different
-/// process, at the end of its next scheduled slot (where that process's own
-/// frame is the live root set).
-///
-/// OTP `bif.c` `garbage_collect_1` runs `erts_garbage_collect` synchronously
-/// when the target is the caller, and sends an async GC request to the target
-/// process via `erts_proc_sig_queue` when the target differs. DREAM mirrors
-/// both: the self case arms `pending_self_gc` (immediate yield, synchronous
-/// collection with intact roots); the remote case sets only the target's
-/// GC request, collected when that process next runs.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `garbage_collect_1`.
-#[bif(
-    module = "erlang",
-    name = "garbage_collect",
-    arity = 1,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_garbage_collect_1(
-    caller: &Pid,
-    pid_term: Term,
-    table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    let target_erl = match pid_term.view() {
-        ReprView::Pid(p) => p.inner().clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    if let Some(proc) = table.get_mut(&target_erl) {
-        proc.request_gc(dreamvm_process::GcRequest::Major);
-        // Only the self case collects synchronously with the caller's live
-        // frame; a remote target collects on its own next slot (intact roots
-        // are its own), so the immediate-yield one-shot is self-only.
-        if &target_erl == caller.inner() {
-            table.pending_self_gc = true;
-        }
-        Ok(cached_atom!("true"))
-    } else {
-        Ok(cached_atom!("false"))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10715,10 +10660,11 @@ mod tests {
             );
         }
         // The macro-suppression is fully lifted: the erlang test binary sees
-        // the full process surface (>= 118 entries: 112 macro + 6 hand-shim).
+        // the full native process surface. `erlang:garbage_collect/1` is
+        // intentionally absent because OTP implements it in `erlang.erl`.
         assert!(
-            PROCESS_BIF_REGISTRY.len() >= 118,
-            "expected >= 118 collected process BIFs, got {}",
+            PROCESS_BIF_REGISTRY.len() >= 117,
+            "expected >= 117 collected process BIFs, got {}",
             PROCESS_BIF_REGISTRY.len(),
         );
     }

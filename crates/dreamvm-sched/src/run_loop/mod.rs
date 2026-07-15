@@ -2427,8 +2427,8 @@ impl Scheduler {
                 // because the actual GC fires only on allocation pressure (K3), not
                 // every slot. The borrow runs GC iff the young generation -- AFTER
                 // the `roots.len()` root snapshots are pushed below -- reaches its
-                // occupancy limit, or an explicit `erlang:garbage_collect/{0,1}` is
-                // pending. Predicting it here (before the borrow) keeps the
+                // occupancy limit, or an explicit self/system-task GC is pending.
+                // Predicting it here (before the borrow) keeps the
                 // `gc_minor_start` / `gc_minor_end` trace pair balanced: a start is
                 // emitted iff a matching collection (and its end) will run.
                 //
@@ -2500,9 +2500,10 @@ impl Scheduler {
                     self.kernel.table.get_mut_with_pending_dist_roots(&erl_pid);
                 let mut pending_dist_roots = Some(pending_dist_roots);
                 if let (Some(proc), Some(task)) = (proc_opt, interp_task) {
-                    // Drain an explicit GC request from `erlang:garbage_collect/{0,1}`.
+                    // Drain an explicit self-GC request or a served system task.
                     //
-                    // The process GC request is armed by those BIFs. It causes the
+                    // The process GC request is armed by the self-GC BIFs or the
+                    // target-owned system-task path. It causes the
                     // GC to run even when `young_len() == 0` (the normal guard below
                     // would skip an empty young generation). Cleared here before the
                     // collection so a subsequent `garbage_collect/0` in the same slot
@@ -2548,7 +2549,7 @@ impl Scheduler {
                     // root snapshot accumulates into the young generation across
                     // slots, and GC fires only once the young heap reaches its
                     // occupancy limit (`young_limit`, BEAM's 233-word default). An
-                    // explicit `erlang:garbage_collect/{0,1}` still forces a
+                    // explicit self/system-task GC still forces a
                     // collection regardless of occupancy.
                     //
                     // Heap-full safety: DREAM's young generation is a grow-on-demand

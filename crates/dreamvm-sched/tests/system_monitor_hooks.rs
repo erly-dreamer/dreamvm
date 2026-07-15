@@ -130,7 +130,7 @@ fn assert_pass(result: &Term, fixture_name: &str) {
 // frame-rooted list -- post-GC `young + old` fell under the `large_heap`
 // threshold and the monitor never fired.
 //
-// The fix: `garbage_collect/{0,1}` (self) arm a `pending_self_gc` one-shot;
+// The fix: self-GC arms a `pending_self_gc` one-shot;
 // the interpreter yields the slot IMMEDIATELY after the BIF returns (before
 // `deallocate`), so the slot-boundary GC collects with the caller's live
 // X-registers and Y-stack intact as roots -- the list survives and the heap

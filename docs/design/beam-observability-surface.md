@@ -243,8 +243,8 @@ it into their supervision trees and `os_mon`/telemetry pipelines.
 `large_heap` was previously blocked by the `erlang:garbage_collect/0`
 deferred-GC bug (GC ran at the slot boundary *after* `deallocate` had
 dropped `y_top`, so the heap shrank below the threshold before the
-monitor check). **RESOLVED:** the self-GC BIFs (`garbage_collect/{0,1}`
-on self, `erts_internal:garbage_collect/1`) now arm a table-level
+monitor check). **RESOLVED:** the self-GC BIFs (`garbage_collect/0` and
+`erts_internal:garbage_collect/1`) now arm a table-level
 `pending_self_gc` one-shot, and the interpreter yields the slot
 immediately after the BIF returns (via the already-wired
 `DispatchStep::Yield` suspension path -- *not* budget-based preemption,
