@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use dreamvm_cli::{ApplicationBundle, RuntimeBundle, RuntimeProfile};
 use dreamvm_native::embed::{
-    BeamEnvironment, ChildCommandPolicy, Dream, DreamConfig, ShutdownOutcome,
+    BeamEnvironment, ChildCommandPolicy, Vm, VmConfig, ShutdownOutcome,
 };
 
 const PROBE: &str = r#"
@@ -39,9 +39,9 @@ fn runtime_bundle() -> Result<RuntimeBundle, Box<dyn std::error::Error>> {
     )?)
 }
 
-fn start(bundle: RuntimeBundle, policy: ChildCommandPolicy) -> Result<Dream, Box<dyn std::error::Error>> {
-    Ok(Dream::start_blocking(
-        DreamConfig::new()
+fn start(bundle: RuntimeBundle, policy: ChildCommandPolicy) -> Result<Vm, Box<dyn std::error::Error>> {
+    Ok(Vm::start_blocking(
+        VmConfig::new()
             .runtime_bundle(bundle)
             .beam_environment(BeamEnvironment::empty())
             .child_commands(policy),

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use dreamvm_interop_testing_example::RiskEngine;
 use dreamvm_native::prelude::*;
-use dreamvm_test::{LiveVm, Term, TestVmError, Vm, replay};
+use dreamvm_test::{LiveVm, Term, TestVmError, Vm as TestVm, replay};
 
 const CHECKOUT_GUARD: &str = include_str!("../beam/checkout_guard.erl");
 const FACTORIAL_BEAM: &[u8] =
@@ -40,7 +40,7 @@ fn erlang_module_calls_the_real_rust_service() -> Result<(), Box<dyn std::error:
 fn committed_beam_replays_otp_results() -> Result<(), Box<dyn std::error::Error>> {
     // This path is self-contained: the checked .beam image needs no OTP tree
     // because factorial does not call standard-library modules.
-    let mut vm = Vm::new();
+    let mut vm = TestVm::new();
     vm.load_beam(FACTORIAL_BEAM)?;
 
     let oracle = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/factorial-oracle.toml");

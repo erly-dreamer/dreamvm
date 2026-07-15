@@ -268,7 +268,7 @@ Current quality-of-life candidates:
   host tasks. The daemon boots on the scheduler's final thread, and internal
   `AwaitMailbox` specialists can resume one short continuation before bytecode
   continues.
-- **Distribution topology policy.** Named `Dream` instances and fixed local
+- **Distribution topology policy.** Named `Vm` instances and fixed local
   clusters already compose through the public SDK with explicit Tokio, EPMD,
   scheduler, listener, peer, and shutdown ownership. The next layer is dynamic
   membership and reconnect policy: seeds, backoff, membership changes, rolling
@@ -306,7 +306,7 @@ Current quality-of-life candidates:
   preserve source identity, resolve includes through the VM's resource view,
   and load a coherent module set. Elixir and Gleam compilation should meet the
   same abstraction at their language front ends.
-- **Runtime child-command policy.** `DreamConfig::child_commands` now gives a
+- **Runtime child-command policy.** `VmConfig::child_commands` now gives a
   custom embedder the same VM-private PATH re-entry used by generated binaries.
   The remaining work is to move command resolution beyond temporary links into
   a per-VM resolver at the port-spawn boundary. Preserve ordinary OS

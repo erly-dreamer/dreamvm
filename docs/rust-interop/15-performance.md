@@ -96,7 +96,7 @@ Choose a process home from its scheduling needs:
   request/reply services. It runs as a Tokio host task.
 - `ProcessSpec::async_task` fits async Rust libraries and I/O.
 - `ProcessSpec::thread` fits blocking or thread-affine libraries. Each live
-  process owns an OS thread, and `DreamConfig::thread_ceiling` bounds admission.
+  process owns an OS thread, and `VmConfig::thread_ceiling` bounds admission.
 - `ProcessSpec::fiber` fits a sequential mailbox loop that benefits from
   blocking-looking control flow. Fibers run on a VM scheduler, are pinned to
   one scheduler thread, use a fixed stack, and remain experimental.

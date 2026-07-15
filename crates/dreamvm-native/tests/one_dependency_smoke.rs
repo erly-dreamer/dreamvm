@@ -138,8 +138,8 @@ mod author_surface {
     type NamesFiberRecvTimeout = FiberRecvTimeout;
 
     // --- resources and bundle assembly use their named modules. ---
-    type NamesDream = Dream;
-    type NamesDreamConfig = DreamConfig;
+    type NamesVm = Vm;
+    type NamesVmConfig = VmConfig;
     type NamesBootError = BootError;
     type NamesApplicationBundle = ApplicationBundle;
     type NamesEmbeddedApplication = EmbeddedApplication;
@@ -395,8 +395,8 @@ mod end_to_end {
 
     #[test]
     fn concurrent_embedded_vms_keep_process_handles_and_shutdown_independent() {
-        let dream_a = Dream::start_blocking(DreamConfig::new()).expect("boot VM A");
-        let dream_b = Dream::start_blocking(DreamConfig::new()).expect("boot VM B");
+        let dream_a = Vm::start_blocking(VmConfig::new()).expect("boot VM A");
+        let dream_b = Vm::start_blocking(VmConfig::new()).expect("boot VM B");
         let counter_a = dream_a
             .node()
             .spawn_typed_gen_server_blocking(atom("counter"), TypedCounter { total: 0 })
@@ -450,7 +450,7 @@ mod end_to_end {
             9
         );
 
-        let dream_c = Dream::start_blocking(DreamConfig::new()).expect("boot VM C after A stops");
+        let dream_c = Vm::start_blocking(VmConfig::new()).expect("boot VM C after A stops");
         let counter_c = dream_c
             .node()
             .spawn_typed_gen_server_blocking(atom("counter"), TypedCounter { total: 0 })

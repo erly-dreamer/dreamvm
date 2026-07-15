@@ -5,7 +5,7 @@
 //! [`Vm::run_scheduled`]. It also provides the persistent scheduler seed used
 //! by DREAM's application embedding layer.
 //!
-//! Rust applications should normally use `dreamvm-native::Dream`. That facade
+//! Rust applications should normally use `dreamvm-native::Vm`. That facade
 //! adds VM lifecycle, typed messaging, native services, process handles, and
 //! graceful shutdown. Use this crate directly for one-shot bytecode execution,
 //! runtime tests, or lower-level embedding work.
@@ -718,7 +718,7 @@ impl Vm {
     /// can seed more than one persistent scheduler.
     ///
     /// This is hidden because it is runtime plumbing rather than the embedding
-    /// API. Applications use `dreamvm-native::Dream::start`.
+    /// API. Applications use `dreamvm-native::Vm::start`.
     #[doc(hidden)]
     pub fn build_persistent_scheduler(&self) -> dreamvm_sched::Scheduler {
         self.build_persistent_scheduler_with(None)

@@ -1,47 +1,47 @@
 //! Run DREAM inside a Rust program.
 //!
-//! The host owns `main()` and process lifetime. [`Dream`] owns the scheduler
-//! thread, and [`Dream::node`] provides the typed handle used to call into it.
+//! The host owns `main()` and process lifetime. [`Vm`] owns the scheduler
+//! thread, and [`Vm::node`] provides the typed handle used to call into it.
 //!
 //! ```no_run
-//! use dreamvm_host_runtime::{Dream, DreamConfig};
+//! use dreamvm_host_runtime::{Vm, VmConfig};
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let dream = Dream::start_blocking(DreamConfig::new())?;
-//!     let _node = dream.node(); // the same `Node` handle the off-VM callers use
+//!     let vm = Vm::start_blocking(VmConfig::new())?;
+//!     let _node = vm.node(); // the same `Node` handle the off-VM callers use
 //!
 //!     // ... the host app runs; Rust processes spawn via `node.spawn_*`,
 //!     //     native gen_servers supervise, typed calls route ...
 //!
-//!     let outcome = dream.stop_blocking();
+//!     let outcome = vm.stop_blocking();
 //!     println!("DREAM stopped: {outcome:?}");
 //!     Ok(())
 //! }
 //! ```
 //!
-//! [`DreamConfig::new`] starts one local scheduler with an empty BEAM code path.
-//! Add OTP-style library directories with [`DreamConfig::library_dir`] when
+//! [`VmConfig::new`] starts one local scheduler with an empty BEAM code path.
+//! Add OTP-style library directories with [`VmConfig::library_dir`] when
 //! BEAM modules need to be loadable, or install an immutable runtime payload
-//! with [`DreamConfig::runtime_bundle`]. The VM takes a one-time host
-//! environment snapshot by default; [`DreamConfig::beam_environment`] selects
-//! an empty or explicit environment instead. [`DreamConfig::child_commands`]
+//! with [`VmConfig::runtime_bundle`]. The VM takes a one-time host
+//! environment snapshot by default; [`VmConfig::beam_environment`] selects
+//! an empty or explicit environment instead. [`VmConfig::child_commands`]
 //! makes selected child tools resolve to the embedding executable without
 //! changing the Rust process environment. Distribution, EPMD, and signal
 //! handling are not installed implicitly. OTP and Elixir runtime profiles boot
-//! their base applications; [`DreamConfig::start_application`] starts
+//! their base applications; [`VmConfig::start_application`] starts
 //! application code from either a bundle or filesystem code path.
 //!
 //! # Runtime ownership
 //!
 //! DREAM owns a Tokio runtime by default. A host may lend one with
-//! [`DreamConfig::tokio_handle`]; that runtime must outlive the [`Dream`]. DREAM
+//! [`VmConfig::tokio_handle`]; that runtime must outlive the [`Vm`]. DREAM
 //! does not replace the host's global allocator.
 //!
 //! # Limits
 //!
 //! - Multiple local VMs may coexist in one process, but this does not configure
 //!   distribution or turn them into a cluster.
-//! - [`Dream::stop`] drains registered application masters, but detached and
+//! - [`Vm::stop`] drains registered application masters, but detached and
 //!   unsupervised processes are outside that contract.
 
 use std::path::PathBuf;
@@ -69,17 +69,17 @@ pub use dreamvm_code_server::{
 /// Initial environment visible to BEAM code and VM-spawned child programs.
 ///
 /// The default, [`BeamEnvironment::host_snapshot`], snapshots the host process's
-/// native environment when [`Dream::start`] is called. Use [`Self::empty`] for
+/// native environment when [`Vm::start`] is called. Use [`Self::empty`] for
 /// isolation or [`Self::from_pairs`] for a deterministic replacement:
 ///
 /// ```
-/// use dreamvm_host_runtime::{BeamEnvironment, DreamConfig};
+/// use dreamvm_host_runtime::{BeamEnvironment, VmConfig};
 ///
 /// let environment = BeamEnvironment::from_pairs([
 ///     ("APP_MODE", "test"),
 ///     ("LANG", "C"),
 /// ])?;
-/// let config = DreamConfig::new().beam_environment(environment);
+/// let config = VmConfig::new().beam_environment(environment);
 /// # Ok::<(), dreamvm_host_runtime::BeamEnvironmentError>(())
 /// ```
 ///
@@ -123,7 +123,7 @@ enum BeamEnvironmentSource {
 }
 
 impl BeamEnvironment {
-    /// Snapshot the host process environment when [`Dream::start`] is called.
+    /// Snapshot the host process environment when [`Vm::start`] is called.
     #[must_use]
     pub fn host_snapshot() -> Self {
         Self::default()
@@ -222,7 +222,7 @@ fn native_string_contains(value: &std::ffi::OsStr, needle: u32) -> bool {
     char::from_u32(needle).is_some_and(|needle| value.to_string_lossy().contains(needle))
 }
 
-/// Why an embedded [`Dream::start`] refused to boot.
+/// Why an embedded [`Vm::start`] refused to boot.
 #[derive(Debug, thiserror::Error)]
 pub enum BootError {
     /// The binary was compiled with `panic = "abort"`, but native panic
@@ -235,7 +235,7 @@ pub enum BootError {
     PanicAbort,
 
     /// The boot itself panicked (module wiring / scheduler seed). Surfaced as a
-    /// typed error rather than propagating the panic from `Dream::start`.
+    /// typed error rather than propagating the panic from `Vm::start`.
     #[error("DREAM boot panicked before the VM came up")]
     BootPanicked,
 
@@ -283,14 +283,14 @@ type RuntimeServiceFactory = Arc<
         + Sync,
 >;
 
-/// Programmatic boot configuration for [`Dream::start`].
+/// Programmatic boot configuration for [`Vm::start`].
 ///
-/// [`DreamConfig::new`] starts with one local scheduler and an empty BEAM code
-/// path. It snapshots the host environment at [`Dream::start`]. Builder methods
+/// [`VmConfig::new`] starts with one local scheduler and an empty BEAM code
+/// path. It snapshots the host environment at [`Vm::start`]. Builder methods
 /// select the host runtime, code path, BEAM environment, process limits, and
 /// shutdown policy the application needs.
 #[derive(Clone)]
-pub struct DreamConfig {
+pub struct VmConfig {
     /// A host-lent tokio runtime handle. `Some` selects the host-owns-the-runtime
     /// mode; `None` (default) makes DREAM own its runtime.
     tokio_handle: Option<tokio::runtime::Handle>,
@@ -320,7 +320,7 @@ pub struct DreamConfig {
     runtime_service_factory: Option<RuntimeServiceFactory>,
 }
 
-impl DreamConfig {
+impl VmConfig {
     /// Configure one local scheduler with an empty BEAM code path.
     ///
     /// DREAM owns the Tokio runtime unless [`Self::tokio_handle`] supplies one.
@@ -345,7 +345,7 @@ impl DreamConfig {
     /// Put BEAM code on the embedded VM's code path.
     ///
     /// Use this for applications installed on the filesystem. A bare
-    /// [`DreamConfig::new`] hosts native Rust processes without BEAM modules;
+    /// [`VmConfig::new`] hosts native Rust processes without BEAM modules;
     /// [`Self::runtime_bundle`] is the immutable alternative to a filesystem
     /// code path.
     ///
@@ -354,26 +354,26 @@ impl DreamConfig {
     /// directory. Elixir can contribute its own `lib` directory alongside it:
     ///
     /// ```no_run
-    /// # use dreamvm_host_runtime::{Dream, DreamConfig};
+    /// # use dreamvm_host_runtime::{Vm, VmConfig};
     /// // OTP only: `lists`, `gen_server`, `compile`, `erl_eval` all resolve.
-    /// let dream = Dream::start_blocking(
-    ///     DreamConfig::new().library_dir("/usr/lib/erlang/lib"),
+    /// let vm = Vm::start_blocking(
+    ///     VmConfig::new().library_dir("/usr/lib/erlang/lib"),
     /// ).unwrap();
     ///
     /// // OTP + Elixir.
-    /// let dream = Dream::start_blocking(
-    ///     DreamConfig::new().library_dirs([
+    /// let vm = Vm::start_blocking(
+    ///     VmConfig::new().library_dirs([
     ///         "/usr/lib/erlang/lib",
     ///         "/usr/lib/elixir/lib",
     ///     ]),
     /// ).unwrap();
-    /// # let _ = dream;
+    /// # let _ = vm;
     /// ```
     ///
     /// Modules lazy-load from here on first reference, exactly as in the daemon.
     /// This does not boot the application controller or any OTP application by
     /// itself. Add [`Self::start_application`] when a filesystem-backed
-    /// application should start before [`Dream::start`] returns.
+    /// application should start before [`Vm::start`] returns.
     #[must_use]
     pub fn library_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.library_dirs.push(directory.into());
@@ -421,7 +421,7 @@ impl DreamConfig {
         self
     }
 
-    /// Start an OTP application before [`Dream::start`] returns.
+    /// Start an OTP application before [`Vm::start`] returns.
     ///
     /// DREAM starts dependencies through `application:ensure_all_started/1`.
     /// The application and its `.app` resource must be available through the
@@ -509,7 +509,7 @@ impl DreamConfig {
     /// separate runtime.
     ///
     /// Offloaded async BIFs and native gen_server drive tasks run on `handle`.
-    /// The runtime must outlive the [`Dream`]. [`Dream::stop`] joins the
+    /// The runtime must outlive the [`Vm`]. [`Vm::stop`] joins the
     /// scheduler thread but does not shut down the host-owned runtime.
     #[must_use]
     pub fn tokio_handle(mut self, handle: tokio::runtime::Handle) -> Self {
@@ -528,7 +528,7 @@ impl DreamConfig {
         self
     }
 
-    /// Bound the graceful work performed by [`Dream::stop`].
+    /// Bound the graceful work performed by [`Vm::stop`].
     ///
     /// Without an explicit value, DREAM honors a positive kernel
     /// `shutdown_timeout` setting and otherwise uses five seconds. A zero
@@ -581,7 +581,7 @@ impl DreamConfig {
     }
 }
 
-impl Default for DreamConfig {
+impl Default for VmConfig {
     fn default() -> Self {
         Self::new()
     }
@@ -589,17 +589,17 @@ impl Default for DreamConfig {
 
 /// A running, embedded DREAM VM.
 ///
-/// Obtained from [`Dream::start`]. Hand [`Dream::node`] clones to as many host
-/// threads or Tokio tasks as need to reach the VM. Each `Dream` owns its
+/// Obtained from [`Vm::start`]. Hand [`Vm::node`] clones to as many host
+/// threads or Tokio tasks as need to reach the VM. Each `Vm` owns its
 /// scheduler and configured runtime resources independently. Dropping it or
-/// calling [`Dream::stop`] stops only that instance.
-pub struct Dream {
+/// calling [`Vm::stop`] stops only that instance.
+pub struct Vm {
     runtime: SchedulerRuntime,
     shutdown_timeout: Option<Duration>,
     _child_commands: Option<ChildCommandGuard>,
 }
 
-impl Dream {
+impl Vm {
     /// Start an embedded DREAM VM from `config`.
     ///
     /// # Errors
@@ -607,7 +607,7 @@ impl Dream {
     /// - [`BootError::PanicAbort`] if the binary is compiled `panic = "abort"`
     ///   (the native-call contract requires unwinding).
     /// - [`BootError::ApplicationBoot`] if a runtime-profile application or an
-    ///   application requested through [`DreamConfig::start_application`] cannot
+    ///   application requested through [`VmConfig::start_application`] cannot
     ///   start.
     /// - [`BootError::ChildCommands`] if the configured child-command entries
     ///   cannot be installed for this VM.
@@ -621,8 +621,8 @@ impl Dream {
     /// # Cancellation
     ///
     /// Cancelling startup does not leak a VM. Construction finishes on the
-    /// runtime's blocking pool and the unobserved `Dream` is then dropped.
-    pub async fn start(config: DreamConfig) -> Result<Self, BootError> {
+    /// runtime's blocking pool and the unobserved `Vm` is then dropped.
+    pub async fn start(config: VmConfig) -> Result<Self, BootError> {
         tokio::task::spawn_blocking(move || Self::start_blocking(config))
             .await
             .map_err(|_| BootError::BootPanicked)?
@@ -636,7 +636,7 @@ impl Dream {
     /// # Errors
     ///
     /// Returns the same [`BootError`] variants as [`Self::start`].
-    pub fn start_blocking(config: DreamConfig) -> Result<Self, BootError> {
+    pub fn start_blocking(config: VmConfig) -> Result<Self, BootError> {
         check_panic_strategy(cfg!(panic = "abort"))?;
         let (runtime, child_commands) = Self::boot(&config)?;
 
@@ -648,9 +648,7 @@ impl Dream {
     }
 
     /// Build the [`SchedulerRuntime`] for the requested runtime-ownership mode.
-    fn boot(
-        config: &DreamConfig,
-    ) -> Result<(SchedulerRuntime, Option<ChildCommandGuard>), BootError> {
+    fn boot(config: &VmConfig) -> Result<(SchedulerRuntime, Option<ChildCommandGuard>), BootError> {
         // The transient `dreamvm::Vm` owns a current-thread Tokio runtime.
         // Construct and drop it on a helper thread because an async host cannot
         // synchronously drop that runtime. The resulting scheduler is `Send`.
@@ -877,13 +875,13 @@ fn seed_prim_loader_config(scheduler: &mut dreamvm_sched::Scheduler) {
     );
 }
 
-impl Drop for Dream {
+impl Drop for Vm {
     fn drop(&mut self) {
         self.runtime.stop_and_join();
     }
 }
 
-/// The panic-strategy boot check, factored from [`Dream::start`] so both arms are
+/// The panic-strategy boot check, factored from [`Vm::start`] so both arms are
 /// unit-testable without compiling a second binary under `panic = "abort"`.
 ///
 /// `is_abort` is `cfg!(panic = "abort")` at the call site -- a compile-time
@@ -914,10 +912,10 @@ mod tests {
 
     #[test]
     fn explicit_environment_configs_own_independent_stores() {
-        let alpha = DreamConfig::new().beam_environment(
+        let alpha = VmConfig::new().beam_environment(
             BeamEnvironment::from_pairs([("MODE", "alpha"), ("MODE", "last-wins")]).unwrap(),
         );
-        let beta = DreamConfig::new()
+        let beta = VmConfig::new()
             .beam_environment(BeamEnvironment::from_pairs([("MODE", "beta")]).unwrap());
 
         let alpha_store = alpha.beam_environment.store();

@@ -25,7 +25,7 @@ cargo test --manifest-path examples/tokio-host/Cargo.toml
 
 ## Runtime ownership
 
-`DreamConfig::tokio_handle` lets DREAM schedule native async processes on a
+`VmConfig::tokio_handle` lets DREAM schedule native async processes on a
 runtime the application already owns. The application must keep that runtime
 alive until every VM borrowing it has stopped. Stopping DREAM does not stop the
 borrowed runtime.

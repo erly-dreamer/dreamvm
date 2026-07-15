@@ -74,7 +74,7 @@ See [Architecture](01-architecture.md) for the enforced layer map and the
 
 ## Embedding and application assembly
 
-`Dream::start` creates an application-owned VM. Multiple VMs may run in one
+`Vm::start` creates an application-owned VM. Multiple VMs may run in one
 host process with separate VM state and lifecycle, including on a shared Tokio
 runtime. This is useful for local isolation and controlled workloads, but it
 does not provide process crash isolation or a security sandbox.

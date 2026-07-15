@@ -60,8 +60,6 @@ requires every prelude item to have a tiered named-module owner.
 - `Decode`
 - `DecodeRef`
 - `Delivery`
-- `Dream`
-- `DreamConfig`
 - `Encode`
 - `ExitReason`
 - `ExitReasonExt`
@@ -78,6 +76,8 @@ requires every prelude item to have a tiered named-module owner.
 - `TypedAction`
 - `TypedCallReply`
 - `TypedGenServer`
+- `Vm`
+- `VmConfig`
 - `atom`
 - `calls`
 
@@ -156,9 +156,6 @@ requires every prelude item to have a tiered named-module owner.
 | `ChildCommandInstallError` | `dreamvm-host-runtime` |
 | `ChildCommandPolicy` | `dreamvm-host-runtime` |
 | `ChildCommandPolicyError` | `dreamvm-host-runtime` |
-| `Dream` | `dreamvm-host-runtime` |
-| `DreamConfig` | `dreamvm-host-runtime` |
-| `DreamConfigNodeExt` | `dreamvm-node` |
 | `EmbeddedApplication` | `dreamvm-host-runtime` |
 | `EpmdStrategy` | `dreamvm-node` |
 | `LocalCluster` | `dreamvm-node` |
@@ -171,6 +168,9 @@ requires every prelude item to have a tiered named-module owner.
 | `RuntimeBundleError` | `dreamvm-host-runtime` |
 | `RuntimeProfile` | `dreamvm-host-runtime` |
 | `ShutdownOutcome` | `dreamvm-host-runtime` |
+| `Vm` | `dreamvm-host-runtime` |
+| `VmConfig` | `dreamvm-host-runtime` |
+| `VmConfigNodeExt` | `dreamvm-node` |
 
 ### `dreamvm_native::process` -- tier `experimental` (76 items)
 

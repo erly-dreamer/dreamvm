@@ -33,8 +33,8 @@ struct RunReport {
 fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
     // Thread processes are deliberately scarce. A blocking integration should
     // meet a visible admission limit instead of quietly creating more threads.
-    let dream = Dream::start_blocking(DreamConfig::new().thread_ceiling(1))?;
-    let node = dream.node();
+    let vm = Vm::start_blocking(VmConfig::new().thread_ceiling(1))?;
+    let node = vm.node();
 
     // This pair exercises the fiber-side gen_call machinery in the native-only
     // kernel. The fiber parks while the async process handles the request; no
@@ -227,7 +227,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
         coordinator.call_blocking(JobProtocol::Run(input), Duration::from_secs(2))?;
     assert_eq!(restarted_result, coordinator_result);
 
-    let shutdown = dream.stop_blocking();
+    let shutdown = vm.stop_blocking();
     Ok(RunReport {
         result: fiber_result,
         thread_overflow_rejected,

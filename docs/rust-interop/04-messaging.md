@@ -52,8 +52,8 @@ struct Add {
 // `atom` accepts names fixed in the program. Use `Node::intern_atom` when a
 // name comes from runtime input.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dream = Dream::start_blocking(DreamConfig::new())?;
-    let node = dream.node();
+    let vm = Vm::start_blocking(VmConfig::new())?;
+    let node = vm.node();
     let adder = node.spawn_process_blocking(ProcessSpec::async_task(
         atom("adder"),
         move |mut ctx| async move {
@@ -80,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     assert_eq!(answer, 42);
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     Ok(())
 }
 ```

@@ -103,9 +103,9 @@ OTP, or Elixir runtime, ordered application graphs, native Rust crates, and
 `priv` resources. Mix, rebar3, and Gleam can produce application artifacts at
 build time; the resulting executable does not need those tools at runtime.
 
-Local embedded `Dream` instances have independent VM state and lifecycle, but
+Local embedded `Vm` instances have independent VM state and lifecycle, but
 they share an OS process, allocator, and native code. A Rust application can
-give one VM a distribution identity through `DreamConfig::named_node`, or use
+give one VM a distribution identity through `VmConfig::named_node`, or use
 `LocalCluster` to start a fixed, startup-verified full mesh of independent VMs.
 Dynamic membership, seed discovery, and production reconnect policy remain
 application-level topology work.

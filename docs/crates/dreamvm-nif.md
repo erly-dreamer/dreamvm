@@ -112,7 +112,7 @@ The immutable import inventory is process-wide; every VM owns a separate
 `NativeImportState` for strict posture and dangling-import diagnostics. Boot
 validates through the target scheduler, and every module visibility path
 (explicit load, autoload, atomic load, and reload) revalidates that VM's state.
-Embedded applications set the policy through `DreamConfig::strict_imports`;
+Embedded applications set the policy through `VmConfig::strict_imports`;
 `DREAM_STRICT_IMPORTS` remains the fallback when the builder is not used.
 
 Application-environment accessors distinguish three outcomes: `Undefined`

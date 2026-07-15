@@ -3,7 +3,7 @@
 //! The counters live in the VM's persistent-term table because their lifetime
 //! is wider than either child process but narrower than the host executable.
 //! A supervisor restart therefore advances the relevant counter, while a new
-//! `Dream` starts from one even when both VMs share a process.
+//! `Vm` starts from one even when both VMs share a process.
 
 use dreamvm_persistent_term::PersistentTermTable;
 use dreamvm_term::{ReprView, Term};

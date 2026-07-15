@@ -99,8 +99,8 @@ fn wait_until_dead(handle: &ProcessHandle) {
 
 #[test]
 fn group_strategies_keep_transactional_initial_start() {
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start minimal VM");
+    let node = vm.node().clone();
 
     for (strategy, prefix) in [
         (SupervisorStrategy::OneForAll, "initial_ofa"),
@@ -170,13 +170,13 @@ fn group_strategies_keep_transactional_initial_start() {
         .expect("failed initial start releases supervisor and child names");
     }
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn failed_initial_start_rolls_back_a_started_nested_subtree() {
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start minimal VM");
+    let node = vm.node().clone();
     let (events_tx, events_rx) = mpsc::channel();
 
     let nested_worker = process_child(
@@ -222,13 +222,13 @@ fn failed_initial_start_rolls_back_a_started_nested_subtree() {
     )
     .expect("rollback releases both nested supervisor and worker names");
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn an_exit_from_an_unrelated_linked_process_does_not_stop_the_supervisor() {
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start minimal VM");
+    let node = vm.node().clone();
     let (events_tx, events_rx) = mpsc::channel();
     let child_generation = Arc::new(AtomicUsize::new(0));
     let child = process_child(
@@ -264,13 +264,13 @@ fn an_exit_from_an_unrelated_linked_process_does_not_stop_the_supervisor() {
     );
     assert_eq!(child_generation.load(Ordering::SeqCst), 1);
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn one_for_all_settles_reverse_shutdown_before_forward_restart() {
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start minimal VM");
+    let node = vm.node().clone();
     let (events_tx, events_rx) = mpsc::channel();
 
     let a = process_child(
@@ -318,13 +318,13 @@ fn one_for_all_settles_reverse_shutdown_before_forward_restart() {
     assert_eq!(next(&events_rx), Event::ShutdownFinished("ofa_a", 1));
     assert_started(&events_rx, &[("ofa_a", 2), ("ofa_b", 2), ("ofa_c", 2)]);
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn one_for_all_restarts_non_temporary_siblings_only() {
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start minimal VM");
+    let node = vm.node().clone();
     let (events_tx, events_rx) = mpsc::channel();
     let temporary_generation = Arc::new(AtomicUsize::new(0));
 
@@ -401,13 +401,13 @@ fn one_for_all_restarts_non_temporary_siblings_only() {
     );
     assert_eq!(temporary_generation.load(Ordering::SeqCst), 1);
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn rest_for_one_leaves_earlier_children_running() {
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start minimal VM");
+    let node = vm.node().clone();
     let (events_tx, events_rx) = mpsc::channel();
     let a_generation = Arc::new(AtomicUsize::new(0));
 
@@ -457,13 +457,13 @@ fn rest_for_one_leaves_earlier_children_running() {
     assert_started(&events_rx, &[("rfo_b", 2), ("rfo_c", 2)]);
     assert_eq!(a_generation.load(Ordering::SeqCst), 1);
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn rest_for_one_replays_a_sibling_failure_buffered_during_shutdown() {
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start minimal VM");
+    let node = vm.node().clone();
     let (events_tx, events_rx) = mpsc::channel();
 
     let children = [
@@ -528,13 +528,13 @@ fn rest_for_one_replays_a_sibling_failure_buffered_during_shutdown() {
         &[("buffered_a", 2), ("buffered_b", 3), ("buffered_c", 3)],
     );
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn timed_shutdown_escalates_before_one_for_all_restarts() {
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start minimal VM");
+    let node = vm.node().clone();
     let (events_tx, events_rx) = mpsc::channel();
 
     let a = process_child(
@@ -591,13 +591,13 @@ fn timed_shutdown_escalates_before_one_for_all_restarts() {
         &[("timeout_a", 2), ("timeout_b", 2), ("timeout_c", 2)],
     );
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn group_restart_counts_once_against_intensity_and_then_stops() {
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start minimal VM");
+    let node = vm.node().clone();
     let (events_tx, events_rx) = mpsc::channel();
     let a_generation = Arc::new(AtomicUsize::new(0));
     let b_generation = Arc::new(AtomicUsize::new(0));
@@ -644,13 +644,13 @@ fn group_restart_counts_once_against_intensity_and_then_stops() {
     assert_eq!(a_generation.load(Ordering::SeqCst), 2);
     assert_eq!(b_generation.load(Ordering::SeqCst), 2);
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn one_for_all_restarts_a_nested_process_home_tree() {
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start minimal VM");
+    let node = vm.node().clone();
     let (events_tx, events_rx) = mpsc::channel();
 
     let crashing = process_child(
@@ -696,13 +696,13 @@ fn one_for_all_restarts_a_nested_process_home_tree() {
     );
     assert_started(&events_rx, &[("nested_trigger", 2), ("nested_worker", 2)]);
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn brutal_kill_of_a_nested_supervisor_releases_its_subtree_before_restart() {
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start minimal VM");
+    let node = vm.node().clone();
     let (events_tx, events_rx) = mpsc::channel();
 
     let trigger = process_child(
@@ -749,13 +749,13 @@ fn brutal_kill_of_a_nested_supervisor_releases_its_subtree_before_restart() {
         &[("nested_brutal_trigger", 2), ("nested_brutal_worker", 2)],
     );
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn timed_shutdown_of_a_nested_supervisor_escalates_the_whole_subtree() {
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start minimal VM");
+    let node = vm.node().clone();
     let (events_tx, events_rx) = mpsc::channel();
 
     let trigger = process_child(
@@ -815,5 +815,5 @@ fn timed_shutdown_of_a_nested_supervisor_escalates_the_whole_subtree() {
         "the nested subtree must receive its timeout window before escalation"
     );
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

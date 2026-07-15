@@ -18,12 +18,18 @@ The smallest embedded application is deliberately small:
 ```rust
 use dreamvm_native::prelude::*;
 
-let dream = Dream::start_blocking(DreamConfig::new())?;
-let node = dream.node().clone();
+let vm = Vm::start_blocking(VmConfig::new())?;
+let node = vm.node().clone();
 // Give `node` to the host threads or tasks that need the VM.
-dream.stop_blocking();
+vm.stop_blocking();
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+`dreamvm_native::Vm` is the persistent application owner. The lower-level
+`dreamvm::Vm` is a synchronous bytecode runner, while `dreamvm_test::Vm` adds
+test fixtures and source compilation. Their crate-qualified paths keep those
+jobs distinct; a test that imports both application and test preludes should
+alias the latter as `TestVm`.
 
 ## Feature boundary
 
@@ -39,8 +45,8 @@ BEAM surface but cannot remove the native process API. Runtime payload choices
 such as minimal, OTP, and Elixir remain assembly configuration rather than
 Cargo features.
 
-The feature set decides what the binary *can* run; `DreamConfig` decides what a
-particular VM loads. `DreamConfig::new()` starts with an empty application
+The feature set decides what the binary *can* run; `VmConfig` decides what a
+particular VM loads. `VmConfig::new()` starts with an empty application
 bundle and no filesystem code path. Add a `RuntimeBundle`, library directories,
 or both when that VM should load BEAM modules.
 
@@ -78,7 +84,7 @@ consumer; it is not a requirement that every public item be glob-importable.
   capabilities.
 - `process` provides `Node`, VM-scoped `ProcessHandle` values, typed services,
   Rust supervisors, and the async, thread, and fiber process homes.
-- `embed` owns `Dream`, `DreamConfig`, runtime ownership, named-node and
+- `embed` owns `Vm`, `VmConfig`, runtime ownership, named-node and
   in-process full-mesh configuration, VM-local child commands, and shutdown.
 - `resources` exposes shared Rust state through resource terms.
 - `introspection` provides typed process and memory summaries.
@@ -144,8 +150,8 @@ envelopes, or system messages; it still starts through
   runtime use `Node::intern_atom`, so construction participates in the owning
   VM's atom quota and returns `AtomTableError` instead of bypassing the VM
   boundary.
-- `Dream::start` can create several independent VMs in one process. With the
-  default `beam` feature, `DreamConfig::named_node` gives each VM its own named
+- `Vm::start` can create several independent VMs in one process. With the
+  default `beam` feature, `VmConfig::named_node` gives each VM its own named
   distribution service without connecting peers implicitly. `LocalCluster`
   explicitly composes several member configs into a full mesh with shared EPMD
   and Tokio ownership. Co-resident VMs remain independent VM states, not

@@ -10,7 +10,7 @@ one-shot execution, tests, and the persistent scheduler builder consumed by
 host-runtime. It also builds the complete static BIF table from the linked BIF
 implementation crates.
 
-Rust applications should normally use `dreamvm-native::Dream`. That facade
+Rust applications should normally use `dreamvm-native::Vm`. That facade
 provides lifecycle, native services, typed messaging, and VM-scoped process
 handles. `dreamvm::Vm` is useful when a maintainer or a low-level embedder
 needs to load `.beam` data and drive an entry function directly.

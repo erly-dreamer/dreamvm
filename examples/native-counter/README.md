@@ -34,7 +34,7 @@ without linking the BEAM bytecode engine, BIFs, ETS, ports, distribution, or
 code loading. Enable the default `beam` feature when the application also needs
 to run Erlang, Elixir, or Gleam modules.
 
-The program checks the result of `Dream::stop`; `Drained` means the scheduler
+The program checks the result of `Vm::stop`; `Drained` means the scheduler
 completed its bounded shutdown work.
 
 Next, read the

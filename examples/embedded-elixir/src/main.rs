@@ -104,14 +104,14 @@ fn required_root(variable: &str) -> Result<PathBuf, io::Error> {
     })
 }
 
-fn elixir_config() -> Result<DreamConfig, Error> {
+fn elixir_config() -> Result<VmConfig, Error> {
     let otp_root = required_root("DREAM_OTP_ROOT")?;
     let elixir_root = required_root("DREAM_ELIXIR_ROOT")?;
 
     // Filesystem libraries are the development path: recompiling a module
     // changes the live VM without rebuilding the Rust executable. Production
     // applications can pass the same config an immutable Elixir bundle.
-    Ok(DreamConfig::new()
+    Ok(VmConfig::new()
         .library_dirs([otp_root.join("lib"), elixir_root.join("lib")])
         .start_application("elixir"))
 }
@@ -159,8 +159,8 @@ async fn quote(node: &Node) -> Result<i64, Error> {
 }
 
 fn run_owned() -> Result<RunReport, Error> {
-    let dream = Dream::start_blocking(elixir_config()?)?;
-    let node = dream.node();
+    let vm = Vm::start_blocking(elixir_config()?)?;
+    let node = vm.node();
 
     // Elixir sees the Rust service as an ordinary registered GenServer. The
     // enum codecs keep its request and reply protocol typed in Rust.
@@ -178,14 +178,14 @@ fn run_owned() -> Result<RunReport, Error> {
     Ok(RunReport {
         before_reload,
         after_reload,
-        shutdown: dream.stop_blocking(),
+        shutdown: vm.stop_blocking(),
     })
 }
 
 async fn run_lent() -> Result<RunReport, Error> {
-    let dream =
-        Dream::start(elixir_config()?.tokio_handle(tokio::runtime::Handle::current())).await?;
-    let node = dream.node();
+    let vm =
+        Vm::start(elixir_config()?.tokio_handle(tokio::runtime::Handle::current())).await?;
+    let node = vm.node();
 
     let _engine = node
         .spawn_typed_gen_server(atom("price_engine"), PriceEngine { factor: 2 })
@@ -199,7 +199,7 @@ async fn run_lent() -> Result<RunReport, Error> {
     Ok(RunReport {
         before_reload,
         after_reload,
-        shutdown: dream.stop().await,
+        shutdown: vm.stop().await,
     })
 }
 

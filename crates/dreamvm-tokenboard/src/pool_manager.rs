@@ -23,7 +23,7 @@
 //! A VM-owned incarnation counter is bumped during initialization. Every start
 //! of the service -- the first one, and every supervisor restart -- increments
 //! it, and [`PoolReply::Stats`] reports the value. This lets callers distinguish
-//! a fresh service from simple name re-registration. A second `Dream` in the
+//! a fresh service from simple name re-registration. A second `Vm` in the
 //! same host gets its own sequence.
 //!
 //! ## Message types
@@ -235,7 +235,7 @@ impl HandleCall<PoolCall> for PoolManager {
 
 // Register a VM-aware constructor instead of a process-global one. The
 // persistent-term table belongs to the scheduler's Environment and therefore
-// survives this child while remaining independent across Dream instances.
+// survives this child while remaining independent across Vm instances.
 inventory::submit! {
     dreamvm_host_runtime::NativeChildType {
         name: "pool_manager",

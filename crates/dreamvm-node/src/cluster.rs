@@ -4,12 +4,12 @@ use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use dreamvm_host_runtime::{BootError, Dream, DreamConfig, Node, ShutdownOutcome};
+use dreamvm_host_runtime::{BootError, Node, ShutdownOutcome, Vm, VmConfig};
 use erly_symbols::NodeName;
 
 use crate::NamedNodeConfig;
 use crate::runtime::{DistributionControl, DistributionControlError};
-use crate::{DreamConfigNodeExt, EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
+use crate::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy, VmConfigNodeExt};
 
 const CLUSTER_RUNTIME_WORKERS: usize = 2;
 const TOPOLOGY_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -17,7 +17,7 @@ const TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 struct MemberConfig {
     name: String,
-    dream: DreamConfig,
+    config: VmConfig,
 }
 
 /// Configuration for a full-mesh cluster of embedded DREAM VMs.
@@ -43,7 +43,7 @@ impl Clone for MemberConfig {
     fn clone(&self) -> Self {
         Self {
             name: self.name.clone(),
-            dream: self.dream.clone(),
+            config: self.config.clone(),
         }
     }
 }
@@ -85,15 +85,15 @@ impl LocalClusterConfig {
 
     /// Add one named VM to the declared full mesh.
     ///
-    /// `dream` configures this member's code, applications, environment, and
+    /// `config` sets this member's code, applications, environment, and
     /// process limits. Cluster composition supplies its Tokio handle and named
     /// distribution service. A config which already carries another VM-local
     /// runtime service is rejected at startup rather than silently replaced.
     #[must_use]
-    pub fn node(mut self, name: impl Into<String>, dream: DreamConfig) -> Self {
+    pub fn node(mut self, name: impl Into<String>, config: VmConfig) -> Self {
         self.members.push(MemberConfig {
             name: name.into(),
-            dream,
+            config,
         });
         self
     }
@@ -125,7 +125,7 @@ pub enum LocalClusterStartError {
     /// Cluster composition would otherwise replace a VM-local service.
     #[error("local-cluster member {node:?} already has a VM-local runtime service")]
     RuntimeServiceAlreadyConfigured {
-        /// The member whose `DreamConfig` is already composed.
+        /// The member whose `VmConfig` is already composed.
         node: String,
     },
     /// The cluster-owned Tokio runtime could not be constructed.
@@ -145,7 +145,7 @@ pub enum LocalClusterStartError {
         #[source]
         source: EpmdStartError,
     },
-    /// One member failed during ordinary `Dream` boot.
+    /// One member failed during ordinary `Vm` boot.
     #[error("local-cluster member {node:?} could not boot: {source}")]
     NodeBoot {
         /// The member which failed.
@@ -209,7 +209,7 @@ pub enum LocalClusterStartError {
 /// the shared EPMD; call [`Self::stop`] for bounded application drains and
 /// deterministic network teardown.
 pub struct LocalCluster {
-    members: Vec<(String, Dream)>,
+    members: Vec<(String, Vm)>,
     controls: Vec<DistributionControl>,
     epmd: Option<EpmdLease>,
     runtime_handle: tokio::runtime::Handle,
@@ -296,18 +296,18 @@ impl LocalCluster {
                 .epmd(EpmdStrategy::External, epmd_address)
                 .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
                 .publish_control(control_publisher);
-            let dream = member
-                .dream
+            let config = member
+                .config
                 .tokio_handle(cluster.runtime_handle.clone())
                 .named_node(named);
-            match Dream::start_blocking(dream) {
-                Ok(dream) => match control_receiver.recv() {
+            match Vm::start_blocking(config) {
+                Ok(vm) => match control_receiver.recv() {
                     Ok(control) => {
-                        cluster.members.push((member.name, dream));
+                        cluster.members.push((member.name, vm));
                         cluster.controls.push(control);
                     }
                     Err(_) => {
-                        drop(dream);
+                        drop(vm);
                         let error = LocalClusterStartError::DistributionControlUnavailable {
                             node: member.name,
                         };
@@ -339,7 +339,7 @@ impl LocalCluster {
         self.members
             .iter()
             .find(|(member, _)| member == name)
-            .map(|(_, dream)| dream.node())
+            .map(|(_, vm)| vm.node())
     }
 
     /// Iterate member names in declaration order.
@@ -380,9 +380,9 @@ impl LocalCluster {
     /// Async twin of [`Self::stop_blocking`].
     pub async fn stop(mut self) -> Vec<(String, ShutdownOutcome)> {
         let mut outcomes = Vec::with_capacity(self.members.len());
-        while let Some((name, dream)) = self.members.pop() {
+        while let Some((name, vm)) = self.members.pop() {
             self.controls.pop();
-            outcomes.push((name, dream.stop().await));
+            outcomes.push((name, vm.stop().await));
         }
         outcomes.reverse();
         if let Some(epmd) = self.epmd.take() {
@@ -428,7 +428,7 @@ impl LocalCluster {
         let deadline = Instant::now() + TOPOLOGY_OPERATION_TIMEOUT;
         loop {
             let mut incomplete = None;
-            for (index, (name, _dream)) in self.members.iter().enumerate() {
+            for (index, (name, _vm)) in self.members.iter().enumerate() {
                 let mut expected = self
                     .members
                     .iter()
@@ -482,9 +482,9 @@ impl LocalCluster {
 
     fn stop_members(&mut self) -> Vec<(String, ShutdownOutcome)> {
         let mut outcomes = Vec::with_capacity(self.members.len());
-        while let Some((name, dream)) = self.members.pop() {
+        while let Some((name, vm)) = self.members.pop() {
             self.controls.pop();
-            outcomes.push((name, dream.stop_blocking()));
+            outcomes.push((name, vm.stop_blocking()));
         }
         outcomes.reverse();
         outcomes
@@ -503,9 +503,9 @@ impl LocalCluster {
 
 impl Drop for LocalCluster {
     fn drop(&mut self) {
-        while let Some((_name, dream)) = self.members.pop() {
+        while let Some((_name, vm)) = self.members.pop() {
             self.controls.pop();
-            drop(dream);
+            drop(vm);
         }
         drop(self.epmd.take());
         self.release_runtime();
@@ -530,7 +530,7 @@ fn validate_config(config: &LocalClusterConfig) -> Result<(), LocalClusterStartE
                 node: member.name.clone(),
             });
         }
-        if member.dream.has_runtime_service() {
+        if member.config.has_runtime_service() {
             return Err(LocalClusterStartError::RuntimeServiceAlreadyConfigured {
                 node: member.name.clone(),
             });

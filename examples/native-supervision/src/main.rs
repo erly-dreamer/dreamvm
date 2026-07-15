@@ -32,8 +32,8 @@ struct RunReport {
 fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     // The native-processes build starts with no OTP bundle or filesystem code
     // path. DREAM owns the Tokio runtime used by the async worker below.
-    let dream = Dream::start_blocking(DreamConfig::new())?;
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new())?;
+    let node = vm.node().clone();
     let generations = Arc::new(AtomicU64::new(0));
     let (started_tx, started_rx) = mpsc::channel();
 
@@ -105,7 +105,7 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     supervisor.terminate_child_blocking(atom("job_worker"))?;
     supervisor.delete_child_blocking(atom("job_worker"))?;
 
-    let shutdown = dream.stop_blocking();
+    let shutdown = vm.stop_blocking();
     Ok(RunReport {
         first,
         after_restart,

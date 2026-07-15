@@ -27,8 +27,8 @@ fn atom(name: &str) -> Atom {
 
 #[test]
 fn initial_child_init_failure_fails_the_supervisor_start() {
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start minimal VM");
+    let node = vm.node().clone();
     let later_attempts = Arc::new(AtomicUsize::new(0));
 
     let started = Child::process(atom("started_before_failure"), || {
@@ -96,14 +96,13 @@ fn initial_child_init_failure_fails_the_supervisor_start() {
         )
         .expect("failed startup releases the supervisor and child names");
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn a_minimal_native_application_restarts_a_process_spec_child() {
-    let dream =
-        Dream::start_blocking(DreamConfig::new().thread_ceiling(1)).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new().thread_ceiling(1)).expect("start minimal VM");
+    let node = vm.node().clone();
     let (started_tx, started_rx) = mpsc::channel();
     let attempts = Arc::new(AtomicUsize::new(0));
 
@@ -160,13 +159,13 @@ fn a_minimal_native_application_restarts_a_process_spec_child() {
         22
     );
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn async_and_fiber_process_specs_are_restartable_children() {
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("start minimal VM");
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("start minimal VM");
+    let node = vm.node().clone();
     let (started_tx, started_rx) = mpsc::channel();
 
     let async_started = started_tx.clone();
@@ -235,5 +234,5 @@ fn async_and_fiber_process_specs_are_restartable_children() {
         "fiber"
     );
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

@@ -8,7 +8,7 @@
 //!
 //! Most application authors do not use this crate directly. The application
 //! API called `Node` is provided by `dreamvm-native` and is obtained from
-//! `Dream::node()`. `dreamvm-node` is for runtime integrations that also own the
+//! `Vm::node()`. `dreamvm-node` is for runtime integrations that also own the
 //! scheduler drive loop, process table, and distribution inbox. The stock
 //! `dreamvm` executable is currently that integration.
 //!
@@ -77,7 +77,7 @@ mod node;
 mod runtime;
 
 pub use cluster::{LocalCluster, LocalClusterConfig, LocalClusterStartError};
-pub use embed::{DreamConfigNodeExt, NamedNodeBootError, NamedNodeConfig};
+pub use embed::{NamedNodeBootError, NamedNodeConfig, VmConfigNodeExt};
 pub use epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 pub use error::NodeCoordError;
 pub use listener::{InboundListenerEvent, InboundListenerTask};

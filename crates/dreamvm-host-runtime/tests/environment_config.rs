@@ -2,29 +2,29 @@
 
 #![cfg(feature = "beam")]
 
-use dreamvm_host_runtime::{BeamEnvironment, Dream, DreamConfig};
+use dreamvm_host_runtime::{BeamEnvironment, Vm, VmConfig};
 use dreamvm_nif::IoData;
 use erly_symbols::Atom;
 use std::time::Duration;
 
 const KEY: &str = "DREAMVM_EMBED_ENVIRONMENT_CONFIG_7D3A";
 
-fn config(environment: BeamEnvironment) -> DreamConfig {
-    DreamConfig::new()
+fn config(environment: BeamEnvironment) -> VmConfig {
+    VmConfig::new()
         .library_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"))
         .beam_environment(environment)
 }
 
 #[test]
-fn dream_config_controls_beam_environment_and_child_inheritance() {
+fn vm_config_controls_beam_environment_and_child_inheritance() {
     assert_eq!(std::env::var(KEY), Err(std::env::VarError::NotPresent));
 
-    let dream = Dream::start_blocking(config(
+    let vm = Vm::start_blocking(config(
         BeamEnvironment::from_pairs([(KEY, "configured")]).expect("valid explicit environment"),
     ))
     .expect("start with explicit environment");
 
-    let configured: IoData = dream
+    let configured: IoData = vm
         .node()
         .eval_blocking(
             "environment_probe",
@@ -32,10 +32,10 @@ fn dream_config_controls_beam_environment_and_child_inheritance() {
             &[KEY.to_string()],
             Duration::from_secs(2),
         )
-        .expect("os:getenv/1 reads DreamConfig environment");
+        .expect("os:getenv/1 reads VmConfig environment");
     assert_eq!(configured.as_slice(), b"configured");
 
-    let written: Atom = dream
+    let written: Atom = vm
         .node()
         .eval_blocking(
             "environment_probe",
@@ -49,7 +49,7 @@ fn dream_config_controls_beam_environment_and_child_inheritance() {
 
     #[cfg(unix)]
     {
-        let output: IoData = dream
+        let output: IoData = vm
             .node()
             .eval_blocking(
                 "environment_probe",
@@ -60,11 +60,11 @@ fn dream_config_controls_beam_environment_and_child_inheritance() {
             .expect("os:cmd/1 inherits current VM environment");
         assert_eq!(output.as_slice(), b"changed-in-vm");
     }
-    dream.stop_blocking();
+    vm.stop_blocking();
 
-    let dream = Dream::start_blocking(config(BeamEnvironment::empty()))
-        .expect("start with empty environment");
-    let missing: Atom = dream
+    let vm =
+        Vm::start_blocking(config(BeamEnvironment::empty())).expect("start with empty environment");
+    let missing: Atom = vm
         .node()
         .eval_blocking(
             "environment_probe",
@@ -74,12 +74,12 @@ fn dream_config_controls_beam_environment_and_child_inheritance() {
         )
         .expect("os:getenv/1 returns false for missing variable");
     assert_eq!(missing.as_str(), "false");
-    dream.stop_blocking();
+    vm.stop_blocking();
 
     if let Ok(host_path) = std::env::var("PATH") {
-        let dream = Dream::start_blocking(config(BeamEnvironment::host_snapshot()))
+        let vm = Vm::start_blocking(config(BeamEnvironment::host_snapshot()))
             .expect("start with host snapshot");
-        let vm_path: IoData = dream
+        let vm_path: IoData = vm
             .node()
             .eval_blocking(
                 "environment_probe",
@@ -89,6 +89,6 @@ fn dream_config_controls_beam_environment_and_child_inheritance() {
             )
             .expect("default environment snapshots PATH");
         assert_eq!(vm_path.as_slice(), host_path.as_bytes());
-        dream.stop_blocking();
+        vm.stop_blocking();
     }
 }

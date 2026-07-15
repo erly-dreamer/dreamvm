@@ -16,7 +16,7 @@ bundle does not produce a native-only executable.
 native-processes
   pids, mailboxes, links, monitors, names, supervision
   async, thread, and fiber process homes
-  local Node and Dream ownership, introspection, and shutdown
+  local Node and Vm ownership, introspection, and shutdown
 
 beam
   everything in native-processes
@@ -47,7 +47,7 @@ has `beam` enabled.
 ## Boundary contract
 
 The native-only build provides the common Rust-facing term, codec, messaging,
-resource, and process APIs. `Dream::start` constructs `ProcessKernel` directly;
+resource, and process APIs. `Vm::start` constructs `ProcessKernel` directly;
 there are no placeholder BEAM registries and no public operations that merely
 fail because the interpreter is missing.
 

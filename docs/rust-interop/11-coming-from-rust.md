@@ -70,8 +70,8 @@ impl HandleCall<Increment> for Counter {
 The host starts the VM and service:
 
 ```rust
-let dream = Dream::start_blocking(DreamConfig::new())?;
-let counter = dream.node().spawn_typed_gen_server_blocking(
+let vm = Vm::start_blocking(VmConfig::new())?;
+let counter = vm.node().spawn_typed_gen_server_blocking(
     atom("counter"),
     Counter { value: 0 },
 )?;
@@ -81,12 +81,12 @@ let count = counter.call_blocking(
     std::time::Duration::from_secs(2),
 )?;
 assert_eq!(count.value, 42);
-assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 ```
 
 Use `atom("counter")` for fixed names written in the program. It accepts a
 `&'static str`; for a name supplied at runtime, use
-`dream.node().intern_atom(name)`. That method applies this VM's atom quota and
+`vm.node().intern_atom(name)`. That method applies this VM's atom quota and
 returns `AtomTableError` when the name cannot be admitted. Inside a `#[bif]`
 body, use `env.intern_atom(name)`; capacity failures become the BEAM
 `system_limit` exception.
@@ -110,8 +110,8 @@ generator.
 
 The host-facing API has four main pieces:
 
-- `Dream` owns one running VM, its runtime resources, and its shutdown.
-- `DreamConfig` chooses Tokio ownership, thread limits, and shutdown policy.
+- `Vm` owns one running VM, its runtime resources, and its shutdown.
+- `VmConfig` chooses Tokio ownership, thread limits, and shutdown policy.
   BEAM-capable builds also configure code paths, runtime contents, and
   applications there.
 - `Node` is the cloneable handle host tasks and threads use to spawn, call,
@@ -119,7 +119,7 @@ The host-facing API has four main pieces:
 - `ProcessHandle` identifies a process together with the VM that created it.
   Its `pid()` is the canonical pid used in encoded terms and diagnostics.
 
-One OS process may host several `Dream` instances. Their process tables,
+One OS process may host several `Vm` instances. Their process tables,
 registered names, code state, and lifecycle are separate. They still share the
 address space, allocator, native code, and process-wide host facilities, so
 they are not security sandboxes or independent crash domains.
@@ -166,9 +166,9 @@ produces a BEAM-capable build.
 This Cargo choice and the VM's runtime contents are separate:
 
 - the feature says what the binary is capable of running;
-- `DreamConfig` says what this VM actually loads.
+- `VmConfig` says what this VM actually loads.
 
-`DreamConfig::new()` begins with an empty BEAM code path even in a
+`VmConfig::new()` begins with an empty BEAM code path even in a
 BEAM-capable build. Add a `RuntimeBundle` or filesystem library directories
 when the VM should load Erlang, Elixir, Gleam, or application modules.
 
@@ -188,7 +188,7 @@ reason, and supervision behavior.
 `TypedGenServer` is the easiest default for a stateful service. Use
 `ProcessSpec` when the body reads more naturally as a receive loop.
 
-Set `DreamConfig::thread_ceiling` before using thread homes. A spawn beyond the
+Set `VmConfig::thread_ceiling` before using thread homes. A spawn beyond the
 ceiling returns `SpawnProcessError::PoolSaturated` instead of queuing work or
 creating an unbounded thread.
 
@@ -229,7 +229,7 @@ behavior.
 
 ## Use async and blocking APIs in the right place
 
-`Dream::start`, `Node::spawn_*`, calls, sends, and `Dream::stop` have async
+`Vm::start`, `Node::spawn_*`, calls, sends, and `Vm::stop` have async
 forms for Tokio tasks. Their `*_blocking` twins are for ordinary OS threads.
 Do not call a blocking twin from a Tokio worker.
 
@@ -237,8 +237,8 @@ By default DREAM owns a Tokio runtime for typed services and async process
 homes. An async application can lend its existing runtime:
 
 ```rust
-let dream = Dream::start(
-    DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()),
+let vm = Vm::start(
+    VmConfig::new().tokio_handle(tokio::runtime::Handle::current()),
 )
 .await?;
 ```
@@ -295,7 +295,7 @@ With the default `beam` feature, choose how the VM receives its modules:
 
 Making an application available on the code path does not necessarily start
 it. Configure application startup when the service should be running before
-`Dream::start` returns.
+`Vm::start` returns.
 
 Start with [Embedded rules](../../examples/embedded-rules/) for a Rust-owned
 Erlang application, [Embedded Elixir](../../examples/embedded-elixir/) for a
@@ -313,7 +313,7 @@ Dropping a `ProcessHandle` does not stop its process. A process normally stops
 by returning from its body, returning a stop action, receiving an application
 stop message, following a link, or participating in VM shutdown.
 
-Call `Dream::stop` for bounded graceful shutdown. Dropping `Dream` performs
+Call `Vm::stop` for bounded graceful shutdown. Dropping `Vm` performs
 immediate teardown instead. Dropping a pending call future cancels the caller's
 wait, not the target process.
 

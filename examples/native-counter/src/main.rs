@@ -63,8 +63,8 @@ impl HandleCall<Get> for Counter {
 fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     // This build contains only DREAM's native process runtime. Enable the
     // default `beam` feature when an application also needs BEAM modules.
-    let dream = Dream::start_blocking(DreamConfig::new())?;
-    let node = dream.node();
+    let vm = Vm::start_blocking(VmConfig::new())?;
+    let node = vm.node();
     let name = atom("counter");
 
     // The handle keeps off-VM routing attached to this DREAM instance. Its
@@ -73,7 +73,7 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     let incremented = counter.call_blocking(Increment { by: 42 }, Duration::from_secs(2))?;
     let current = counter.call_blocking(Get, Duration::from_secs(2))?;
 
-    let shutdown = dream.stop_blocking();
+    let shutdown = vm.stop_blocking();
     Ok(RunReport {
         incremented,
         current,

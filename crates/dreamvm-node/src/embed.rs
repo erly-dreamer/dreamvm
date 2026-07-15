@@ -3,7 +3,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc::SyncSender;
 
-use dreamvm_host_runtime::{DreamConfig, install_net_kernel_host};
+use dreamvm_host_runtime::{VmConfig, install_net_kernel_host};
 use dreamvm_term::AtomIndex;
 use erly_symbols::{Atom, NodeName};
 
@@ -107,19 +107,19 @@ impl NamedNodeConfig {
     }
 }
 
-/// Add named-node distribution to an embedded [`DreamConfig`].
+/// Add named-node distribution to an embedded [`VmConfig`].
 ///
 /// The service establishes the node name, cookie, creation, listener, and
 /// `net_kernel` host before OTP applications start. Application callbacks
 /// therefore observe the final node identity, matching static `-name` and
 /// `-sname` startup in OTP.
-pub trait DreamConfigNodeExt {
+pub trait VmConfigNodeExt {
     /// Attach one named distribution service to this VM.
     #[must_use]
     fn named_node(self, config: NamedNodeConfig) -> Self;
 }
 
-impl DreamConfigNodeExt for DreamConfig {
+impl VmConfigNodeExt for VmConfig {
     fn named_node(self, config: NamedNodeConfig) -> Self {
         self.with_runtime_service_factory(move |scheduler, runtime| {
             build_named_node(config.clone(), scheduler, runtime)

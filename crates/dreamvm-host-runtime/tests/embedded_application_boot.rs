@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::{
-    ApplicationBundle, BootError, Dream, DreamConfig, RuntimeBundle, ShutdownOutcome,
+    ApplicationBundle, BootError, RuntimeBundle, ShutdownOutcome, Vm, VmConfig,
 };
 use dreamvm_nif::OwnedTerm;
 
@@ -201,9 +201,9 @@ fn otp_profile_reports_a_missing_kernel_application_at_boot() {
     )
     .unwrap();
 
-    let error = match Dream::start_blocking(DreamConfig::new().runtime_bundle(runtime)) {
-        Ok(dream) => {
-            let _ = dream.stop_blocking();
+    let error = match Vm::start_blocking(VmConfig::new().runtime_bundle(runtime)) {
+        Ok(vm) => {
+            let _ = vm.stop_blocking();
             panic!("an OTP profile without kernel.app must not report a usable VM");
         }
         Err(error) => error,
@@ -215,9 +215,9 @@ fn otp_profile_reports_a_missing_kernel_application_at_boot() {
     );
 }
 
-fn compile_probe(dream: &Dream, module: &str, value: i64) {
+fn compile_probe(vm: &Vm, module: &str, value: i64) {
     let source = format!("defmodule {module} do\n  def answer, do: {value}\nend");
-    let _: OwnedTerm = dream
+    let _: OwnedTerm = vm
         .node()
         .eval_blocking(
             "Elixir.Code",
@@ -235,15 +235,15 @@ fn embedded_elixir_code_can_compile_a_module() {
         return;
     };
 
-    let dream = Dream::start_blocking(
-        DreamConfig::new()
+    let vm = Vm::start_blocking(
+        VmConfig::new()
             .library_dirs(library_dirs)
             .start_application("elixir"),
     )
     .expect("embedded DREAM boots OTP and Elixir applications");
 
-    compile_probe(&dream, "EmbeddedProfileProbe", 42);
-    let answer: i64 = dream
+    compile_probe(&vm, "EmbeddedProfileProbe", 42);
+    let answer: i64 = vm
         .node()
         .eval_blocking(
             "Elixir.EmbeddedProfileProbe",
@@ -254,7 +254,7 @@ fn embedded_elixir_code_can_compile_a_module() {
         .expect("the compiled Elixir module is loaded");
     assert_eq!(answer, 42);
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
@@ -264,14 +264,14 @@ fn elixir_profile_boot_is_isolated_per_vm() {
         return;
     };
     let runtime = elixir_profile();
-    let alpha = Dream::start_blocking(
-        DreamConfig::new()
+    let alpha = Vm::start_blocking(
+        VmConfig::new()
             .library_dirs(library_dirs.clone())
             .runtime_bundle(runtime.clone()),
     )
     .expect("the first Elixir profile boots");
-    let beta = Dream::start_blocking(
-        DreamConfig::new()
+    let beta = Vm::start_blocking(
+        VmConfig::new()
             .library_dirs(library_dirs)
             .runtime_bundle(runtime),
     )
@@ -314,13 +314,12 @@ fn otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bound
     let ordered_log = tempfile::NamedTempFile::new().expect("ordered shutdown log is created");
     let ordered_path = ordered_log.path().to_string_lossy().into_owned();
 
-    let dream = Dream::start_blocking(DreamConfig::new().runtime_bundle(runtime.clone()))
+    let vm = Vm::start_blocking(VmConfig::new().runtime_bundle(runtime.clone()))
         .expect("DREAM boots the application controller from embedded OTP bytes");
-    dream
-        .node()
+    vm.node()
         .compile_and_load_blocking(SHUTDOWN_ORDER_PROBE, Duration::from_secs(10))
         .expect("shutdown-order application callback compiles");
-    let _: OwnedTerm = dream
+    let _: OwnedTerm = vm
         .node()
         .eval_blocking(
             "dreamvm_shutdown_order_probe",
@@ -329,7 +328,7 @@ fn otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bound
             Duration::from_secs(10),
         )
         .expect("both probe applications start");
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     let observed = std::fs::read_to_string(ordered_log.path())
         .expect("the hook and both stop callbacks write their order");
     assert_eq!(
@@ -339,17 +338,16 @@ fn otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bound
 
     let bounded_log = tempfile::NamedTempFile::new().expect("bounded shutdown log is created");
     let bounded_path = bounded_log.path().to_string_lossy().into_owned();
-    let dream = Dream::start_blocking(
-        DreamConfig::new()
+    let vm = Vm::start_blocking(
+        VmConfig::new()
             .runtime_bundle(runtime)
             .shutdown_timeout(Duration::from_millis(100)),
     )
     .expect("a second embedded OTP VM boots independently");
-    dream
-        .node()
+    vm.node()
         .compile_and_load_blocking(SHUTDOWN_ORDER_PROBE, Duration::from_secs(10))
         .expect("blocking shutdown application callback compiles");
-    let _: OwnedTerm = dream
+    let _: OwnedTerm = vm
         .node()
         .eval_blocking(
             "dreamvm_shutdown_order_probe",
@@ -359,7 +357,7 @@ fn otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bound
         )
         .expect("the blocking probe application starts");
     let started = Instant::now();
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::TimedOut);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::TimedOut);
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "the host deadline must not wait for the five-second callback"

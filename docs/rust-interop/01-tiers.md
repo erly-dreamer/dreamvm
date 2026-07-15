@@ -99,8 +99,8 @@ If the body performs initialization before its first receive, call
 `ctx.ready()` when initialization succeeds. Otherwise the first receive
 acknowledges readiness.
 
-By default each `Dream` owns a Tokio runtime. A Tokio application can lend its
-current runtime with `DreamConfig::tokio_handle`; the application must keep
+By default each `Vm` owns a Tokio runtime. A Tokio application can lend its
+current runtime with `VmConfig::tokio_handle`; the application must keep
 that runtime alive until the VM stops. See
 [Tokio host](../../examples/tokio-host/).
 
@@ -125,7 +125,7 @@ let worker = node.spawn_process_blocking(spec)?;
 Blocking `Node` calls and sends also belong on ordinary OS threads.
 
 Each live thread process consumes one permit from
-`DreamConfig::thread_ceiling`. Once the ceiling is reached, spawning another
+`VmConfig::thread_ceiling`. Once the ceiling is reached, spawning another
 thread process returns `SpawnProcessError::PoolSaturated`. DREAM does not queue
 it or create an unbounded fallback thread.
 

@@ -1,7 +1,7 @@
 //! Embed DREAM's Rust process system without the BEAM engine.
 //!
-//! Start a [`Dream`], clone its [`Node`] handle into application tasks, and use
-//! [`Dream::stop`] for bounded graceful shutdown. This build supports async,
+//! Start a [`Vm`], clone its [`Node`] handle into application tasks, and use
+//! [`Vm::stop`] for bounded graceful shutdown. This build supports async,
 //! thread, and fiber process homes but does not load or execute BEAM code.
 
 use std::time::Duration;
@@ -26,16 +26,16 @@ pub enum BootError {
 ///
 /// The default owns its Tokio runtime, admits up to 128 concurrent thread-home
 /// processes, and uses a five-second shutdown deadline. Use
-/// [`DreamConfig::thread_ceiling`] or [`DreamConfig::shutdown_timeout`] to
+/// [`VmConfig::thread_ceiling`] or [`VmConfig::shutdown_timeout`] to
 /// change those limits.
 #[derive(Clone)]
-pub struct DreamConfig {
+pub struct VmConfig {
     pub(crate) tokio_handle: Option<tokio::runtime::Handle>,
     pub(crate) thread_ceiling: usize,
     pub(crate) shutdown_timeout: Option<Duration>,
 }
 
-impl DreamConfig {
+impl VmConfig {
     /// Start from the native process defaults.
     #[must_use]
     pub fn new() -> Self {
@@ -48,7 +48,7 @@ impl DreamConfig {
 
     /// Run DREAM's async work on an existing Tokio runtime.
     ///
-    /// The runtime must outlive the returned [`Dream`]. [`Dream::stop`] joins
+    /// The runtime must outlive the returned [`Vm`]. [`Vm::stop`] joins
     /// DREAM's scheduler thread but does not shut down the borrowed runtime.
     #[must_use]
     pub fn tokio_handle(mut self, handle: tokio::runtime::Handle) -> Self {
@@ -79,7 +79,7 @@ impl DreamConfig {
     }
 }
 
-impl Default for DreamConfig {
+impl Default for VmConfig {
     fn default() -> Self {
         Self::new()
     }
@@ -87,16 +87,16 @@ impl Default for DreamConfig {
 
 /// A running native DREAM process system.
 ///
-/// Obtained from [`Dream::start`]. The runtime owns one scheduler thread; its
+/// Obtained from [`Vm::start`]. The runtime owns one scheduler thread; its
 /// [`Node`] is cheap to clone into host threads and Tokio tasks. Calling
-/// [`Dream::stop`] performs a bounded drain. Dropping `Dream` stops and joins
+/// [`Vm::stop`] performs a bounded drain. Dropping `Vm` stops and joins
 /// immediately without that graceful drain.
-pub struct Dream {
+pub struct Vm {
     runtime: SchedulerRuntime,
     shutdown_timeout: Option<Duration>,
 }
 
-impl Dream {
+impl Vm {
     /// Start a native process system and wait for its scheduler to become ready.
     ///
     /// # Errors
@@ -108,8 +108,8 @@ impl Dream {
     /// # Cancellation
     ///
     /// Cancelling startup does not leak a VM. Construction finishes on the
-    /// runtime's blocking pool and the unobserved `Dream` is then dropped.
-    pub async fn start(config: DreamConfig) -> Result<Self, BootError> {
+    /// runtime's blocking pool and the unobserved `Vm` is then dropped.
+    pub async fn start(config: VmConfig) -> Result<Self, BootError> {
         tokio::task::spawn_blocking(move || Self::start_blocking(config))
             .await
             .map_err(|_| BootError::BootPanicked)?
@@ -125,7 +125,7 @@ impl Dream {
     /// Returns [`BootError::PanicAbort`] when the binary uses `panic = "abort"`,
     /// or [`BootError::BootPanicked`] when runtime construction panics before
     /// the scheduler starts.
-    pub fn start_blocking(config: DreamConfig) -> Result<Self, BootError> {
+    pub fn start_blocking(config: VmConfig) -> Result<Self, BootError> {
         if cfg!(panic = "abort") {
             return Err(BootError::PanicAbort);
         }
@@ -164,7 +164,7 @@ impl Dream {
     /// scheduler ended before it acknowledged shutdown.
     ///
     /// Consuming `self` makes the graceful shutdown point explicit. Dropping
-    /// `Dream` instead performs immediate teardown.
+    /// `Vm` instead performs immediate teardown.
     ///
     /// # Cancellation
     ///

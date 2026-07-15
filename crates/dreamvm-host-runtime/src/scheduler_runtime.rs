@@ -4,7 +4,7 @@
 //! off-VM callers. It can own a Tokio runtime or borrow one supplied by the host.
 //! A higher layer can attach one [`SchedulerRuntimeService`] without making
 //! host-runtime depend on that service's crate.
-//! Application authors normally use `Dream`; this module is the lower-level
+//! Application authors normally use `Vm`; this module is the lower-level
 //! bridge used by runtime assembly and `dreamvm-test`.
 
 use std::sync::Arc;
@@ -107,7 +107,7 @@ struct RuntimeCancellationState {
 /// attempts the bounded application drain.
 ///
 /// This is an inter-crate runtime seam, not the supported application facade.
-/// Use `Dream` from `dreamvm-native`. Multiple instances own independent
+/// Use `Vm` from `dreamvm-native`. Multiple instances own independent
 /// schedulers and VM services; a runtime handle supplied by the host may be
 /// shared deliberately.
 pub struct SchedulerRuntime {

@@ -172,14 +172,14 @@ fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("benchmark process names are valid atoms")
 }
 
-fn start_service(runtime: &Runtime, home: Home) -> (Dream, ProcessHandle) {
-    let dream = Dream::start_blocking(
-        DreamConfig::new()
+fn start_service(runtime: &Runtime, home: Home) -> (Vm, ProcessHandle) {
+    let vm = Vm::start_blocking(
+        VmConfig::new()
             .tokio_handle(runtime.handle().clone())
             .thread_ceiling(1),
     )
     .expect("benchmark VM starts");
-    let node = dream.node();
+    let node = vm.node();
     let name = atom(home.id());
 
     let handle = match home {
@@ -226,7 +226,7 @@ fn start_service(runtime: &Runtime, home: Home) -> (Dream, ProcessHandle) {
             .expect("fiber process starts"),
     };
 
-    (dream, handle)
+    (vm, handle)
 }
 
 async fn verify_service(handle: &ProcessHandle) {
@@ -291,7 +291,7 @@ fn bench_round_trips(c: &mut Criterion, runtime: &Runtime) {
     group.throughput(Throughput::Elements(CALLER_CONCURRENCY as u64));
 
     for home in Home::ALL {
-        let (dream, handle) = start_service(runtime, home);
+        let (vm, handle) = start_service(runtime, home);
         runtime.block_on(verify_service(&handle));
 
         for shape in shapes() {
@@ -308,7 +308,7 @@ fn bench_round_trips(c: &mut Criterion, runtime: &Runtime) {
             });
         }
 
-        assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
     group.finish();
 }

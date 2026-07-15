@@ -48,7 +48,7 @@ dreamvm-native = {
 
 This keeps pids, mailboxes, links, monitors, registered names, supervision,
 and Rust process homes. It omits BEAM bytecode loading and execution, BIF
-implementations, ETS, ports, and distribution. `DreamConfig::new()` therefore
+implementations, ETS, ports, and distribution. `VmConfig::new()` therefore
 starts the native process kernel without an OTP bundle or filesystem code
 path, and the example needs no Erlang or Elixir installation.
 

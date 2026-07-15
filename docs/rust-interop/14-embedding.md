@@ -1,8 +1,8 @@
 # Embed DREAM in a Rust application
 
-Use `Dream` when a Rust application should own a persistent local VM or a
-native DREAM process system. `Dream` owns the scheduler lifecycle.
-`Dream::node()` returns the cloneable handle used by host threads and tasks to
+Use `Vm` when a Rust application should own a persistent local VM or a
+native DREAM process system. `Vm` owns the scheduler lifecycle.
+`Vm::node()` returns the cloneable handle used by host threads and tasks to
 spawn processes, send messages, make calls, and, in a BEAM-capable build,
 evaluate modules.
 
@@ -27,7 +27,7 @@ dreamvm-native = {
 }
 ```
 
-Both modes expose `Dream`, `DreamConfig`, `Node`, native process homes,
+Both modes expose `Vm`, `VmConfig`, `Node`, native process homes,
 supervision, process introspection, and bounded shutdown. The default `beam`
 feature additionally exposes code loading and evaluation, runtime bundles,
 the BEAM environment, imports, BIF authoring, and BEAM-facing native child
@@ -43,13 +43,13 @@ use std::time::Duration;
 use dreamvm_native::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dream = Dream::start_blocking(DreamConfig::new())?;
-    let node = dream.node().clone();
+    let vm = Vm::start_blocking(VmConfig::new())?;
+    let node = vm.node().clone();
 
     // Spawn native processes or make calls through `node`.
     drop(node);
 
-    match dream.stop_blocking() {
+    match vm.stop_blocking() {
         ShutdownOutcome::Drained => Ok(()),
         outcome => Err(std::io::Error::other(format!(
             "DREAM stopped without a clean drain: {outcome:?}"
@@ -59,13 +59,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-With the `native-processes` feature, `DreamConfig::new()` starts the Rust
+With the `native-processes` feature, `VmConfig::new()` starts the Rust
 process kernel. With the default `beam` feature, it starts a local VM with an
 empty code path and a minimal empty runtime bundle. A bare configuration does
 not discover a host OTP installation, start distribution or EPMD, install
 signal handlers, or start an OTP application controller.
 
-`Dream::stop` consumes the VM, performs a bounded drain, and joins its
+`Vm::stop` consumes the VM, performs a bounded drain, and joins its
 scheduler thread. See [Shut down explicitly](#shut-down-explicitly) for the
 limits of that drain.
 
@@ -73,18 +73,18 @@ limits of that drain.
 
 This section requires the default `beam` feature.
 
-`DreamConfig::library_dir` accepts an OTP-style library directory. Each one
+`VmConfig::library_dir` accepts an OTP-style library directory. Each one
 contains application directories with `ebin` children:
 
 ```rust,no_run
 use dreamvm_native::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dream = Dream::start_blocking(
-        DreamConfig::new().library_dir("/usr/lib/erlang/lib"),
+    let vm = Vm::start_blocking(
+        VmConfig::new().library_dir("/usr/lib/erlang/lib"),
     )?;
 
-    let total: i64 = dream
+    let total: i64 = vm
         .node()
         .eval_blocking(
             "lists",
@@ -94,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
     assert_eq!(total, 6);
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     Ok(())
 }
 ```
@@ -147,8 +147,8 @@ use std::time::Duration;
 use dreamvm_native::prelude::*;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dream = Dream::start_blocking(
-        DreamConfig::new()
+    let vm = Vm::start_blocking(
+        VmConfig::new()
             .library_dirs([
                 "/usr/lib/erlang/lib",
                 "/usr/lib/elixir/lib",
@@ -156,14 +156,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .start_application("elixir"),
     )?;
 
-    let modules: OwnedTerm = dream.node().eval_blocking(
+    let modules: OwnedTerm = vm.node().eval_blocking(
         "Elixir.Code",
         "compile_string",
         &["defmodule Sample do\n  def answer, do: 42\nend".to_owned()],
         Duration::from_secs(10),
     )?;
     drop(modules);
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     Ok(())
 }
 ```
@@ -177,7 +177,7 @@ compiles the same Elixir module twice, calls a typed Rust service from both
 generations, and runs with either a DREAM-owned or host-lent Tokio runtime.
 
 When a host already receives an `ERL_LIBS` environment value,
-`DreamConfig::erl_libs` can parse that platform-separated string. Prefer the
+`VmConfig::erl_libs` can parse that platform-separated string. Prefer the
 typed path builders in ordinary Rust code.
 
 ## Install immutable runtime contents
@@ -190,7 +190,7 @@ typed path builders in ordinary Rust code.
 | `RuntimeBundle::otp(otp, applications)` | OTP plus application archives; starts `kernel` and `stdlib` |
 | `RuntimeBundle::elixir(otp, elixir, applications)` | OTP, Elixir, and application archives; also starts `elixir` |
 
-The selection belongs to `DreamConfig`; it is not process-global. Cloned
+The selection belongs to `VmConfig`; it is not process-global. Cloned
 bundles share immutable archive bytes.
 
 ```rust,no_run
@@ -200,7 +200,7 @@ use dreamvm_native::embed::{ApplicationBundle, EmbeddedApplication, RuntimeBundl
 fn config(
     otp_zip: &'static [u8],
     application_zip: &'static [u8],
-) -> Result<DreamConfig, Box<dyn std::error::Error>> {
+) -> Result<VmConfig, Box<dyn std::error::Error>> {
     let application = EmbeddedApplication::from_zip_bytes(
         "my_app",
         "1.2.3",
@@ -208,7 +208,7 @@ fn config(
     )?;
     let applications = ApplicationBundle::new([application])?;
     let runtime = RuntimeBundle::otp(otp_zip, applications)?;
-    Ok(DreamConfig::new()
+    Ok(VmConfig::new()
         .runtime_bundle(runtime)
         .start_application("my_app"))
 }
@@ -229,7 +229,7 @@ same deterministic format and runtime validator as `dreamvm build`. The
 embeds the resulting archive with `include_bytes!`, and proves that only the
 copied executable is needed at runtime.
 
-`Dream::start` runs the selected profile's base applications through the real
+`Vm::start` runs the selected profile's base applications through the real
 OTP application controller before returning. Additional application archives
 remain loadable but stopped until `start_application` names them. This keeps
 library-only dependencies available without assuming that every bundled
@@ -239,7 +239,7 @@ application should run.
 
 This section requires the default `beam` feature.
 
-The default BEAM environment is a one-time snapshot taken when `Dream::start`
+The default BEAM environment is a one-time snapshot taken when `Vm::start`
 runs. Select an empty environment or a complete replacement when the VM should
 not inherit the host environment:
 
@@ -251,7 +251,7 @@ let environment = BeamEnvironment::from_pairs([
     ("APP_MODE", "test"),
     ("LANG", "C"),
 ])?;
-let config = DreamConfig::new().beam_environment(environment);
+let config = VmConfig::new().beam_environment(environment);
 # Ok::<(), BeamEnvironmentError>(())
 ```
 
@@ -301,8 +301,8 @@ fn main() -> ExitCode {
     }
 
     let policy = ChildCommandPolicy::current_executable();
-    let dream = Dream::start_blocking(
-        DreamConfig::new()
+    let vm = Vm::start_blocking(
+        VmConfig::new()
             .runtime_bundle(bundle)
             .beam_environment(BeamEnvironment::empty())
             .child_commands(policy),
@@ -311,7 +311,7 @@ fn main() -> ExitCode {
 
     // Run the Rust application. System.cmd("mix", ...) inside this VM now
     // starts the bundled Mix launcher even when the host has no Mix install.
-    match dream.stop_blocking() {
+    match vm.stop_blocking() {
         ShutdownOutcome::Drained => ExitCode::SUCCESS,
         outcome => {
             eprintln!("DREAM stopped without draining: {outcome:?}");
@@ -328,7 +328,7 @@ argv-zero name in the application's `main`. DREAM cannot infer the behavior of
 an application-specific command.
 
 The policy changes only the selected VM's environment. It creates a private
-command directory for that `Dream`, prepends it to the VM's `PATH`, and creates
+command directory for that `Vm`, prepends it to the VM's `PATH`, and creates
 a private writable `HOME` only when the configured environment has none. It
 does not mutate Rust's process environment, and two local VMs receive distinct
 directories. An empty policy is a no-op.
@@ -340,9 +340,9 @@ VM environment or a separate application policy.
 
 ## Lend DREAM a Tokio runtime
 
-By default, each `Dream` creates and owns a Tokio runtime for async native
+By default, each `Vm` creates and owns a Tokio runtime for async native
 processes and VM work. An async host can lend its current runtime with
-`DreamConfig::tokio_handle`. The host needs its own Tokio dependency because
+`VmConfig::tokio_handle`. The host needs its own Tokio dependency because
 `dreamvm-native` does not re-export Tokio.
 
 Start, spawn, and stop operations have async forms for Tokio applications:
@@ -352,16 +352,16 @@ use dreamvm_native::prelude::*;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dream = Dream::start(
-        DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()),
+    let vm = Vm::start(
+        VmConfig::new().tokio_handle(tokio::runtime::Handle::current()),
     )
     .await?;
 
-    let node = dream.node().clone();
+    let node = vm.node().clone();
     // Async Node spawn, call, and send operations can be awaited directly.
     drop(node);
 
-    let outcome = dream.stop().await;
+    let outcome = vm.stop().await;
     assert_eq!(outcome, ShutdownOutcome::Drained);
     Ok(())
 }
@@ -378,7 +378,7 @@ ownership choice while the VM boots Elixir and reloads live code.
 
 ## Run multiple local VMs
 
-Multiple `Dream` instances can run concurrently in one process. Each has its
+Multiple `Vm` instances can run concurrently in one process. Each has its
 own scheduler, process table, VM services, shutdown state, and, for a
 BEAM-capable build, code path, application controller, and BEAM environment.
 
@@ -389,8 +389,8 @@ available when a protocol or diagnostic needs the canonical BEAM pid.
 `node.bind_pid(pid)` asserts that a raw pid belongs to that node; it does not
 look up whether the process is alive.
 
-Independent `Dream` values do not connect merely because they coexist. Give one
-VM a distribution identity with `DreamConfig::named_node`, or declare an
+Independent `Vm` values do not connect merely because they coexist. Give one
+VM a distribution identity with `VmConfig::named_node`, or declare an
 in-process full mesh explicitly:
 
 ```rust,no_run
@@ -399,8 +399,8 @@ use dreamvm_native::embed::{LocalCluster, LocalClusterConfig};
 
 let cluster = LocalCluster::start_blocking(
     LocalClusterConfig::new("development-cookie")
-        .node("alpha@127.0.0.1", DreamConfig::new())
-        .node("beta@127.0.0.1", DreamConfig::new()),
+        .node("alpha@127.0.0.1", VmConfig::new())
+        .node("beta@127.0.0.1", VmConfig::new()),
 )?;
 
 let alpha = cluster.node("alpha@127.0.0.1").expect("declared member");
@@ -427,17 +427,17 @@ migrate workloads between VMs.
 
 ## Bound blocking process homes
 
-`DreamConfig::thread_ceiling(n)` limits concurrent `ProcessSpec::thread`
+`VmConfig::thread_ceiling(n)` limits concurrent `ProcessSpec::thread`
 processes. A spawn beyond the limit returns
 `SpawnProcessError::PoolSaturated`; it is not queued. The default is 128 per
-`Dream`.
+`Vm`.
 
 The limit does not apply to Tokio tasks, scheduler fibers, or Tokio's own
 blocking pool.
 
 ## Shut down explicitly
 
-`Dream::stop` waits synchronously for bounded scheduler work and joins the
+`Vm::stop` waits synchronously for bounded scheduler work and joins the
 scheduler thread. In a BEAM-capable VM it first applies the kernel shutdown
 hook, if configured, and sends `shutdown` to registered application masters.
 Detached and unsupervised processes are outside that application-master
@@ -451,10 +451,10 @@ budget directly:
 use std::time::Duration;
 use dreamvm_native::prelude::*;
 
-let dream = Dream::start_blocking(
-    DreamConfig::new().shutdown_timeout(Duration::from_secs(2)),
+let vm = Vm::start_blocking(
+    VmConfig::new().shutdown_timeout(Duration::from_secs(2)),
 )?;
-let outcome = dream.stop_blocking();
+let outcome = vm.stop_blocking();
 assert_eq!(outcome, ShutdownOutcome::Drained);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
@@ -463,9 +463,9 @@ assert_eq!(outcome, ShutdownOutcome::Drained);
 `TimedOut` means remaining work was abandoned. `SchedulerStopped` means the
 scheduler ended before acknowledging the request.
 
-Dropping `Dream` joins the scheduler thread but skips the graceful kernel and
+Dropping `Vm` joins the scheduler thread but skips the graceful kernel and
 application-master drain. The final binary must use `panic = "unwind"`;
-`Dream::start` returns `BootError::PanicAbort` for an aborting panic strategy.
+`Vm::start` returns `BootError::PanicAbort` for an aborting panic strategy.
 
 ## Current limits
 

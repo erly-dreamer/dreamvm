@@ -193,7 +193,7 @@ scheduler threads is UB). The table is plain safe Rust, keeping
 The host process environment is an input boundary, not mutable VM state. DREAM
 never writes the C `environ`; Rust or NIF code that calls `std::env::var`
 directly therefore does not see later `os:putenv` changes.
-`DreamConfig::beam_environment` and the stock CLI's `--beam-env` /
+`VmConfig::beam_environment` and the stock CLI's `--beam-env` /
 `--beam-env-set` options select the initial table without touching the host.
 
 ## `async_bif` -- async-BIF ownership attribution (K1 remnant)

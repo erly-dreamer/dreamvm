@@ -69,8 +69,8 @@ fn process_body() {
 }
 
 fn host_handles(
-    _dream: Dream,
-    _config: DreamConfig,
+    _vm: Vm,
+    _config: VmConfig,
     _outcome: ShutdownOutcome,
     _node: Node,
     _process: ProcessHandle,

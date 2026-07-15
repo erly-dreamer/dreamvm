@@ -1,7 +1,7 @@
-//! Application-facing embedding behavior through the public `Dream` API.
+//! Application-facing embedding behavior through the public `Vm` API.
 //!
-//! These tests use `Dream::start`, `DreamConfig`, `Dream::node`, and
-//! `Dream::stop` without reaching into `SchedulerRuntime` or the scheduler.
+//! These tests use `Vm::start`, `VmConfig`, `Vm::node`, and
+//! `Vm::stop` without reaching into `SchedulerRuntime` or the scheduler.
 //!
 //! The main path boots an embedded VM, spawns a native gen server through its
 //! `Node`, serves a typed call, and stops gracefully. The remaining cases cover
@@ -11,7 +11,7 @@
 //! running scheduler thread, both runtime-ownership modes serve calls, and
 //! concurrent starts produce independent VMs.
 
-use dreamvm_host_runtime::{Dream, DreamConfig, ProcessSpec, ShutdownOutcome, SpawnProcessError};
+use dreamvm_host_runtime::{ProcessSpec, ShutdownOutcome, SpawnProcessError, Vm, VmConfig};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use erly_etf::Term as EtfTerm;
@@ -90,20 +90,19 @@ struct SumReq {
 }
 
 /// Boot, spawn a native service through the `Node`, serve a typed call, and
-/// stop entirely through the public `Dream` surface.
+/// stop entirely through the public `Vm` surface.
 #[test]
-fn embedded_dream_serves_a_native_gen_server_call_end_to_end() {
+fn embedded_vm_serves_a_native_gen_server_call_end_to_end() {
     let _serial = serial_embed_test();
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("embedded boot");
+    let vm = Vm::start_blocking(VmConfig::new()).expect("embedded boot");
 
     // Spawn the service on the running VM off the caller thread, through the Node.
-    dream
-        .node()
+    vm.node()
         .spawn_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
         .expect("spawn sum");
 
     // Serve the typed call end-to-end and decode the reply.
-    let reply: i64 = dream
+    let reply: i64 = vm
         .node()
         .call_blocking(
             atom("sum"),
@@ -114,7 +113,7 @@ fn embedded_dream_serves_a_native_gen_server_call_end_to_end() {
     assert_eq!(reply, 42, "the embedded gen_server answered 20 + 22");
 
     // A second call on the same running VM (a fresh reply alias each time).
-    let again: i64 = dream
+    let again: i64 = vm
         .node()
         .call_blocking(
             atom("sum"),
@@ -124,23 +123,22 @@ fn embedded_dream_serves_a_native_gen_server_call_end_to_end() {
         .expect("call sum again");
     assert_eq!(again, 3);
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
 fn explicit_zero_shutdown_budget_reports_timeout() {
     let _serial = serial_embed_test();
-    let dream =
-        Dream::start_blocking(DreamConfig::new().shutdown_timeout(std::time::Duration::ZERO))
-            .expect("embedded boot");
+    let vm = Vm::start_blocking(VmConfig::new().shutdown_timeout(std::time::Duration::ZERO))
+        .expect("embedded boot");
 
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::TimedOut);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::TimedOut);
 }
 
 /// The host-lends-a-runtime mode: DREAM's tasks ride the caller's tokio runtime
 /// (`.tokio_handle(...)`) instead of DREAM building its own. Same call, served.
 #[test]
-fn embedded_dream_on_a_lent_runtime_serves_a_call() {
+fn embedded_vm_on_a_lent_runtime_serves_a_call() {
     let _serial = serial_embed_test();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -149,14 +147,12 @@ fn embedded_dream_on_a_lent_runtime_serves_a_call() {
         .expect("test runtime");
 
     runtime.block_on(async {
-        let dream_a = Dream::start_blocking(
-            DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()),
-        )
-        .expect("first embedded boot on a lent runtime");
-        let dream_b = Dream::start_blocking(
-            DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()),
-        )
-        .expect("second embedded boot on the same lent runtime");
+        let dream_a =
+            Vm::start_blocking(VmConfig::new().tokio_handle(tokio::runtime::Handle::current()))
+                .expect("first embedded boot on a lent runtime");
+        let dream_b =
+            Vm::start_blocking(VmConfig::new().tokio_handle(tokio::runtime::Handle::current()))
+                .expect("second embedded boot on the same lent runtime");
 
         // Spawning + call_blocking park the calling thread, so run them off the
         // async worker while the lent runtime keeps driving the VM.
@@ -201,8 +197,8 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
         .expect("test runtime");
 
     runtime.block_on(async {
-        let dream = Dream::start_blocking(
-            DreamConfig::new()
+        let vm = Vm::start_blocking(
+            VmConfig::new()
                 .tokio_handle(tokio::runtime::Handle::current())
                 .thread_ceiling(1),
         )
@@ -215,8 +211,7 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
                 let _ = release_rx.recv();
                 Ok(())
             });
-            dream
-                .node()
+            vm.node()
                 .spawn_process_blocking(first)
                 .expect("first thread starts");
 
@@ -225,19 +220,19 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
                 Ok(())
             });
             assert!(matches!(
-                dream.node().spawn_process_blocking(overflow),
+                vm.node().spawn_process_blocking(overflow),
                 Err(SpawnProcessError::PoolSaturated)
             ));
 
             release_tx.send(()).expect("release first thread");
-            dream.stop_blocking();
+            vm.stop_blocking();
         })
         .await
         .expect("blocking task joins");
     });
 }
 
-/// Clean teardown: [`Dream::stop_blocking`] joins this VM's scheduler thread
+/// Clean teardown: [`Vm::stop_blocking`] joins this VM's scheduler thread
 /// before it returns. The owned runtime's workers may still tear down in the
 /// background.
 #[cfg(target_os = "linux")]
@@ -246,10 +241,9 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
     let _serial = serial_embed_test();
 
     for _ in 0..3 {
-        let dream = Dream::start_blocking(DreamConfig::new()).expect("boot");
+        let vm = Vm::start_blocking(VmConfig::new()).expect("boot");
         let (task_tx, task_rx) = std::sync::mpsc::sync_channel(1);
-        dream
-            .node()
+        vm.node()
             .spawn_process_blocking(ProcessSpec::fiber(
                 atom("scheduler_task_probe"),
                 move |_fiber| {
@@ -263,7 +257,7 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
         let task = task_rx.recv().expect("probe reported its Linux task path");
         assert!(task.exists(), "this VM's scheduler task is live");
 
-        dream.stop_blocking();
+        vm.stop_blocking();
         let mut went_down = false;
         for _ in 0..200 {
             if !task.exists() {
@@ -286,7 +280,7 @@ fn racing_starts_both_produce_live_vms() {
     let start = |barrier: std::sync::Arc<std::sync::Barrier>| {
         std::thread::spawn(move || {
             barrier.wait();
-            Dream::start_blocking(DreamConfig::new()).expect("racing embedded boot")
+            Vm::start_blocking(VmConfig::new()).expect("racing embedded boot")
         })
     };
     let first = start(barrier.clone());

@@ -28,7 +28,7 @@ The default prelude is application-facing: typed services and raw ETF
 plumbing stays in its owning runtime crate. `OwnedTerm` keeps arbitrary detached
 BEAM values nameable without exposing the VM's packed term word, including
 heterogeneous async and blocking eval calls. Host-side process handles are
-scoped to the VM that created them, and multiple `Dream` instances may run
+scoped to the VM that created them, and multiple `Vm` instances may run
 concurrently with independent lifecycle and VM state.
 
 `dreamvm build` selects explicit minimal, OTP, or Elixir runtime contents and
@@ -57,8 +57,8 @@ Embedded distribution can reuse `EpmdLease` and the scheduler-facing
 `DreamNode::drive_scheduler_once` cycle. `DistributionRuntime` owns the inbound
 handshake task and orders listener close, scheduler drain, peer teardown, and
 EPMD shutdown through the VM-local `SchedulerRuntimeService` lifecycle.
-`NamedNodeConfig` and `DreamConfigNodeExt` provide the SDK-facing composition
-for owned and borrowed `Dream` runtimes. Node identity, cookie, creation,
+`NamedNodeConfig` and `VmConfigNodeExt` provide the SDK-facing composition
+for owned and borrowed `Vm` runtimes. Node identity, cookie, creation,
 listener, and `net_kernel` are established before requested applications start;
 later application failure aborts the service and releases its network resources.
 The primitive deliberately adds no seed list or periodic reconnect sweep.

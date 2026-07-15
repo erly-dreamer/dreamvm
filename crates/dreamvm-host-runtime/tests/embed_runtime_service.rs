@@ -1,4 +1,4 @@
-//! VM-local service composition through the `Dream` facade.
+//! VM-local service composition through the `Vm` facade.
 
 #![cfg(feature = "beam")]
 
@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::{
-    BootError, Dream, DreamConfig, ProcessSpec, SchedulerRuntimeService, ShutdownOutcome,
-    SpawnProcessError,
+    BootError, ProcessSpec, SchedulerRuntimeService, ShutdownOutcome, SpawnProcessError, Vm,
+    VmConfig,
 };
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
@@ -34,11 +34,11 @@ fn wait_for(events: &Events, event: &'static str) {
     }
 }
 
-fn expect_boot_error(result: Result<Dream, BootError>) -> BootError {
+fn expect_boot_error(result: Result<Vm, BootError>) -> BootError {
     match result {
-        Ok(dream) => {
-            drop(dream);
-            panic!("service factory unexpectedly booted a Dream");
+        Ok(vm) => {
+            drop(vm);
+            panic!("service factory unexpectedly booted a VM");
         }
         Err(error) => error,
     }
@@ -83,8 +83,8 @@ impl SchedulerRuntimeService for RecordingService {
     }
 }
 
-fn configured_service(handle: Option<tokio::runtime::Handle>, events: Events) -> DreamConfig {
-    let config = DreamConfig::new()
+fn configured_service(handle: Option<tokio::runtime::Handle>, events: Events) -> VmConfig {
+    let config = VmConfig::new()
         .thread_ceiling(1)
         .with_runtime_service_factory(move |_, _| {
             record(&events, "factory");
@@ -98,10 +98,9 @@ fn configured_service(handle: Option<tokio::runtime::Handle>, events: Events) ->
     }
 }
 
-fn assert_thread_ceiling(dream: &Dream) {
+fn assert_thread_ceiling(vm: &Vm) {
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    dream
-        .node()
+    vm.node()
         .spawn_process_blocking(ProcessSpec::thread(atom("first"), move |mut ctx| {
             ctx.ready();
             let _ = release_rx.recv();
@@ -110,8 +109,7 @@ fn assert_thread_ceiling(dream: &Dream) {
         .expect("first thread-home process starts");
 
     let overflow =
-        dream
-            .node()
+        vm.node()
             .spawn_process_blocking(ProcessSpec::thread(atom("overflow"), |mut ctx| {
                 ctx.ready();
                 Ok(())
@@ -120,11 +118,11 @@ fn assert_thread_ceiling(dream: &Dream) {
     release_tx.send(()).expect("release first thread home");
 }
 
-fn assert_graceful(config: DreamConfig, events: &Events) {
-    let dream = Dream::start_blocking(config).expect("service-backed Dream boots");
+fn assert_graceful(config: VmConfig, events: &Events) {
+    let vm = Vm::start_blocking(config).expect("service-backed VM boots");
     wait_for(events, "drive");
-    assert_thread_ceiling(&dream);
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_thread_ceiling(&vm);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 
     let events = events.lock().expect("events lock");
     let begin = events.iter().position(|event| *event == "begin").unwrap();
@@ -140,10 +138,10 @@ fn assert_graceful(config: DreamConfig, events: &Events) {
     assert!(!events.contains(&"abort"));
 }
 
-fn assert_drop(config: DreamConfig, events: &Events) {
-    let dream = Dream::start_blocking(config).expect("service-backed Dream boots");
+fn assert_drop(config: VmConfig, events: &Events) {
+    let vm = Vm::start_blocking(config).expect("service-backed VM boots");
     wait_for(events, "drive");
-    drop(dream);
+    drop(vm);
 
     let events = events.lock().expect("events lock");
     let abort = events.iter().position(|event| *event == "abort").unwrap();
@@ -193,7 +191,7 @@ fn service_factory_composes_owned_and_lent_runtime_lifecycles() {
     assert_eq!(
         host_runtime.block_on(async { tokio::spawn(async { 42 }).await.unwrap() }),
         42,
-        "Dream never shuts down a lent runtime"
+        "Vm never shuts down a lent runtime"
     );
 }
 
@@ -201,7 +199,7 @@ fn service_factory_composes_owned_and_lent_runtime_lifecycles() {
 fn application_boot_failure_aborts_a_service_created_before_applications() {
     let _serial = serial_test();
     let events = Arc::new(Mutex::new(Vec::new()));
-    let error = expect_boot_error(Dream::start_blocking(
+    let error = expect_boot_error(Vm::start_blocking(
         configured_service(None, Arc::clone(&events)).start_application("missing_application"),
     ));
 
@@ -256,12 +254,12 @@ fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
     let _serial = serial_test();
     #[cfg(target_os = "linux")]
     let (owned_task_tx, owned_task_rx) = std::sync::mpsc::sync_channel(1);
-    let unrelated = Dream::start_blocking(DreamConfig::new()).expect("unrelated Dream boots");
+    let unrelated = Vm::start_blocking(VmConfig::new()).expect("unrelated Vm boots");
 
     let owned_events = Arc::new(Mutex::new(Vec::new()));
     let factory_events = Arc::clone(&owned_events);
-    let error = expect_boot_error(Dream::start_blocking(
-        DreamConfig::new().with_runtime_service_factory(
+    let error = expect_boot_error(Vm::start_blocking(
+        VmConfig::new().with_runtime_service_factory(
             move |_, _| -> Result<RecordingService, FactoryFailure> {
                 record(&factory_events, "factory");
                 #[cfg(target_os = "linux")]
@@ -323,8 +321,8 @@ fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
     let factory_events = Arc::clone(&lent_events);
     #[cfg(target_os = "linux")]
     let (lent_task_tx, lent_task_rx) = std::sync::mpsc::sync_channel(1);
-    let error = expect_boot_error(Dream::start_blocking(
-        DreamConfig::new()
+    let error = expect_boot_error(Vm::start_blocking(
+        VmConfig::new()
             .tokio_handle(host_runtime.handle().clone())
             .with_runtime_service_factory(
                 move |_, _| -> Result<RecordingService, FactoryFailure> {
@@ -361,6 +359,6 @@ fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
     assert_eq!(
         host_runtime.block_on(async { tokio::spawn(async { 42 }).await.unwrap() }),
         42,
-        "failed Dream boot never shuts down a lent runtime"
+        "failed Vm boot never shuts down a lent runtime"
     );
 }

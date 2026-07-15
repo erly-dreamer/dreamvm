@@ -7,23 +7,23 @@
 //! builds, BIF authoring, typed imports, application configuration, NIF
 //! interception, and runtime bundles.
 //!
-//! Start with [`DreamConfig::new`](crate::embed::DreamConfig::new) when the
+//! Start with [`VmConfig::new`](crate::embed::VmConfig::new) when the
 //! application needs only native Rust processes:
 //!
 //! ```no_run
 //! use dreamvm_native::prelude::*;
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let dream = Dream::start_blocking(DreamConfig::new())?;
-//!     let node = dream.node().clone();
+//!     let vm = Vm::start_blocking(VmConfig::new())?;
+//!     let node = vm.node().clone();
 //!     // Clone `node` into the threads or tasks that need the VM.
 //!     drop(node);
-//!     dream.stop_blocking();
+//!     vm.stop_blocking();
 //!     Ok(())
 //! }
 //! ```
 //!
-//! [`DreamConfig::new`](crate::embed::DreamConfig::new) starts with an empty
+//! [`VmConfig::new`](crate::embed::VmConfig::new) starts with an empty
 //! BEAM code path even when the `beam` Cargo feature is enabled. Add a
 //! `RuntimeBundle` or filesystem library directories when the VM should load
 //! Erlang, Elixir, Gleam, or application modules.
@@ -62,9 +62,9 @@
 //! }
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let dream = Dream::start_blocking(DreamConfig::new())?;
+//!     let vm = Vm::start_blocking(VmConfig::new())?;
 //!     let name = atom("calculator");
-//!     let calculator = dream.node().spawn_typed_gen_server_blocking(name, Calculator)?;
+//!     let calculator = vm.node().spawn_typed_gen_server_blocking(name, Calculator)?;
 //!     assert_eq!(
 //!         calculator.call_blocking(
 //!             Add { left: 20, right: 22 },
@@ -72,7 +72,7 @@
 //!         )?,
 //!         42,
 //!     );
-//!     assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+//!     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 //!     Ok(())
 //! }
 //! ```
@@ -332,33 +332,33 @@ pub mod embed {
     //!
     //! **Stability: experimental.** This API may change before 1.0.
     //!
-    //! [`Dream::start`] boots a VM from [`DreamConfig::new`], with builders for
+    //! [`Vm::start`] boots a VM from [`VmConfig::new`], with builders for
     //! runtime ownership, process limits, and shutdown. BEAM-capable builds
-    //! also configure the VM environment and runtime bundle. [`Dream::node`]
+    //! also configure the VM environment and runtime bundle. [`Vm::node`]
     //! returns its typed [`Node`](crate::process::Node) handle, and
-    //! [`Dream::stop`] runs the bounded application drain and reports a
-    //! [`ShutdownOutcome`]. With `beam`, `DreamConfigNodeExt::named_node`
+    //! [`Vm::stop`] runs the bounded application drain and reports a
+    //! [`ShutdownOutcome`]. With `beam`, `VmConfigNodeExt::named_node`
     //! attaches one VM-local named distribution service without implicit peer
     //! connections. `LocalCluster` composes several such VMs into an explicit
     //! in-process full mesh with shared EPMD ownership.
     //!
     //! The Cargo feature selects which capabilities can be configured; the
-    //! [`DreamConfig`] selects what each VM actually loads. A fresh config has
+    //! [`VmConfig`] selects what each VM actually loads. A fresh config has
     //! an empty code path and is ready for native Rust processes. Runtime
     //! bundles and library directories add BEAM code explicitly.
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
-        BootError, ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError, Dream,
-        DreamConfig, EmbeddedApplication, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
-        RuntimeProfile, ShutdownOutcome,
+        BootError, ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError,
+        EmbeddedApplication, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
+        RuntimeProfile, ShutdownOutcome, Vm, VmConfig,
     };
     #[cfg(not(feature = "beam"))]
-    pub use dreamvm_host_runtime::{BootError, Dream, DreamConfig, ShutdownOutcome};
+    pub use dreamvm_host_runtime::{BootError, ShutdownOutcome, Vm, VmConfig};
     #[cfg(feature = "beam")]
     pub use dreamvm_node::{
-        DreamConfigNodeExt, EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterStartError,
-        NamedNodeBootError, NamedNodeConfig,
+        EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterStartError, NamedNodeBootError,
+        NamedNodeConfig, VmConfigNodeExt,
     };
 }
 
@@ -632,7 +632,7 @@ pub mod introspection {
 /// [`resources`], and the other named modules.
 pub mod prelude {
     pub use crate::codec::{Bytes, Decode, DecodeRef, Encode, OwnedTerm, TermRef};
-    pub use crate::embed::{Dream, DreamConfig, ShutdownOutcome};
+    pub use crate::embed::{ShutdownOutcome, Vm, VmConfig};
     pub use crate::messaging::{Delivery, Request};
     pub use crate::process::{
         Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, Pid, ProcessHandle,

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
-    Child, Dream, DreamConfig, Node, ProcessHandle, ProcessSpec, ShutdownOutcome, SupervisorSpec,
+    Child, Node, ProcessHandle, ProcessSpec, ShutdownOutcome, SupervisorSpec, Vm, VmConfig,
 };
 use erly_symbols::Atom;
 
@@ -42,10 +42,10 @@ async fn wait_until_reaped(node: Node, process: ProcessHandle) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_fiber_initialization_reaps_the_child_before_shutdown() {
-    let dream = Dream::start(DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()))
+    let vm = Vm::start(VmConfig::new().tokio_handle(tokio::runtime::Handle::current()))
         .await
         .expect("DREAM starts from async Rust");
-    let node = dream.node().clone();
+    let node = vm.node().clone();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
 
@@ -85,15 +85,15 @@ async fn cancelling_fiber_initialization_reaps_the_child_before_shutdown() {
         .expect("cancelled fiber stack is dropped")
         .expect("drop signal reaches the test");
 
-    assert_eq!(dream.stop().await, ShutdownOutcome::Drained);
+    assert_eq!(vm.stop().await, ShutdownOutcome::Drained);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_supervisor_initialization_reaps_the_in_flight_child() {
-    let dream = Dream::start(DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()))
+    let vm = Vm::start(VmConfig::new().tokio_handle(tokio::runtime::Handle::current()))
         .await
         .expect("DREAM starts from async Rust");
-    let node = dream.node().clone();
+    let node = vm.node().clone();
     let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let child = Child::process(atom("slow_child"), move || {
@@ -130,5 +130,5 @@ async fn cancelling_supervisor_initialization_reaps_the_in_flight_child() {
 
     wait_until_reaped(node.clone(), node.bind_pid(pid)).await;
 
-    assert_eq!(dream.stop().await, ShutdownOutcome::Drained);
+    assert_eq!(vm.stop().await, ShutdownOutcome::Drained);
 }

@@ -30,7 +30,7 @@
 //! count to show that the scheduler continues to resume the fiber over time.
 //!
 //! The incarnation reported with those stats belongs to the VM. It advances
-//! when this supervised body restarts, but a separate `Dream` in the same host
+//! when this supervised body restarts, but a separate `Vm` in the same host
 //! starts its own sequence at one.
 
 use std::sync::Arc;

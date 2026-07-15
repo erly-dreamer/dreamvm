@@ -3,7 +3,7 @@ use sdk::bif::{CancelToken, EnvOps, Exception, Term, bif};
 use sdk::codec::{ConvError, Inspect, TermBuilder};
 use sdk::config::{AppEnvError, app_env};
 use sdk::embed::{
-    ApplicationBundle, BeamEnvironment, BeamEnvironmentError, DreamConfigNodeExt,
+    ApplicationBundle, BeamEnvironment, BeamEnvironmentError, VmConfigNodeExt,
     EmbeddedApplication, EpmdStrategy, LocalClusterConfig, NamedNodeConfig, RuntimeBundle,
     RuntimeBundleError,
 };
@@ -118,14 +118,14 @@ pub fn configure_application_bundle(
     otp_bytes: &'static [u8],
     application_bytes: &'static [u8],
     dependency_bytes: &'static [u8],
-) -> Result<DreamConfig, Box<dyn std::error::Error>> {
+) -> Result<VmConfig, Box<dyn std::error::Error>> {
     let application =
         EmbeddedApplication::from_zip_bytes("consumer", "1.0.0", application_bytes)?;
     let dependency =
         EmbeddedApplication::from_zip_bytes("consumer_dependency", "2.0.0", dependency_bytes)?;
     let applications = ApplicationBundle::new([application, dependency])?;
     let bundle = RuntimeBundle::otp(otp_bytes, applications)?;
-    Ok(DreamConfig::new()
+    Ok(VmConfig::new()
         .runtime_bundle(bundle)
         .start_application("consumer"))
 }
@@ -134,12 +134,12 @@ pub fn configure_application_bundle(
 pub fn configure_profiles(
     otp: &'static [u8],
     elixir: &'static [u8],
-) -> Result<[DreamConfig; 3], RuntimeBundleError> {
+) -> Result<[VmConfig; 3], RuntimeBundleError> {
     Ok([
-        DreamConfig::new().runtime_bundle(RuntimeBundle::minimal(ApplicationBundle::empty())),
-        DreamConfig::new()
+        VmConfig::new().runtime_bundle(RuntimeBundle::minimal(ApplicationBundle::empty())),
+        VmConfig::new()
             .runtime_bundle(RuntimeBundle::otp(otp, ApplicationBundle::empty())?),
-        DreamConfig::new().runtime_bundle(RuntimeBundle::elixir(
+        VmConfig::new().runtime_bundle(RuntimeBundle::elixir(
             otp,
             elixir,
             ApplicationBundle::empty(),
@@ -148,11 +148,11 @@ pub fn configure_profiles(
 }
 
 /// Every BEAM environment source is available through the one-dependency SDK.
-pub fn configure_environments() -> Result<[DreamConfig; 3], BeamEnvironmentError> {
+pub fn configure_environments() -> Result<[VmConfig; 3], BeamEnvironmentError> {
     Ok([
-        DreamConfig::new().beam_environment(BeamEnvironment::host_snapshot()),
-        DreamConfig::new().beam_environment(BeamEnvironment::empty()),
-        DreamConfig::new().beam_environment(BeamEnvironment::from_pairs([
+        VmConfig::new().beam_environment(BeamEnvironment::host_snapshot()),
+        VmConfig::new().beam_environment(BeamEnvironment::empty()),
+        VmConfig::new().beam_environment(BeamEnvironment::from_pairs([
             ("APP_MODE", "test"),
             ("LANG", "C"),
         ])?),
@@ -160,20 +160,20 @@ pub fn configure_environments() -> Result<[DreamConfig; 3], BeamEnvironmentError
 }
 
 /// Native import validation is configurable per embedded VM.
-pub fn configure_strict_imports() -> DreamConfig {
-    DreamConfig::new().strict_imports(true)
+pub fn configure_strict_imports() -> VmConfig {
+    VmConfig::new().strict_imports(true)
 }
 
 /// Filesystem library roots remain typed through the public facade.
-pub fn configure_library_dirs() -> DreamConfig {
-    DreamConfig::new()
+pub fn configure_library_dirs() -> VmConfig {
+    VmConfig::new()
         .library_dir("/opt/dream/lib")
         .library_dirs(["/opt/otp/lib", "/opt/elixir/lib"])
 }
 
 /// Embedded node identity is configurable through the one-dependency SDK.
-pub fn configure_named_node() -> DreamConfig {
-    DreamConfig::new().named_node(
+pub fn configure_named_node() -> VmConfig {
+    VmConfig::new().named_node(
         NamedNodeConfig::new("consumer@127.0.0.1", "consumer-cookie").epmd(
             EpmdStrategy::External,
             std::net::SocketAddr::from(([127, 0, 0, 1], 4369)),
@@ -184,8 +184,8 @@ pub fn configure_named_node() -> DreamConfig {
 /// A full-mesh local cluster is configurable through the one-dependency SDK.
 pub fn configure_local_cluster() -> LocalClusterConfig {
     LocalClusterConfig::new("consumer-cluster-cookie")
-        .node("consumer_a@127.0.0.1", DreamConfig::new())
-        .node("consumer_b@127.0.0.1", DreamConfig::new())
+        .node("consumer_a@127.0.0.1", VmConfig::new())
+        .node("consumer_b@127.0.0.1", VmConfig::new())
 }
 
 #[derive(Clone, Debug, Decode, Encode, Request)]
@@ -595,8 +595,8 @@ mod tests {
 
     #[test]
     fn blocking_call_deadline_cancels_an_unanswered_alias() {
-        let dream = Dream::start_blocking(DreamConfig::new()).expect("start external consumer VM");
-        let silent = dream
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start external consumer VM");
+        let silent = vm
             .node()
             .spawn_process_blocking(ProcessSpec::async_task(
                 Atom::known("silent_ping_server"),
@@ -615,13 +615,13 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "the blocking caller must not wait past its deadline"
         );
-        assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 
     #[test]
     fn dynamic_atoms_enter_through_the_vm_owned_node() {
-        let dream = Dream::start_blocking(DreamConfig::new()).expect("start external consumer VM");
-        let atom = dream
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start external consumer VM");
+        let atom = vm
             .node()
             .intern_atom("runtime_selected_name")
             .expect("intern dynamic atom");
@@ -629,10 +629,10 @@ mod tests {
 
         let too_long = "a".repeat(256);
         assert!(matches!(
-            dream.node().intern_atom(&too_long),
+            vm.node().intern_atom(&too_long),
             Err(AtomTableError::NameTooLong { len: 256, max: 255 })
         ));
-        assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 
     #[test]

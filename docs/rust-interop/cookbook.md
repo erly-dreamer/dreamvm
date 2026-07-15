@@ -1,7 +1,7 @@
 # Rust process recipes
 
 These small patterns cover mailbox work that appears in many native services.
-They assume `use dreamvm_native::prelude::*;` and a running `Dream`. Recipes
+They assume `use dreamvm_native::prelude::*;` and a running `Vm`. Recipes
 that need mailbox internals, fiber deadlines, or supervision policy import
 those specialist names from `messaging` or `process`. Start with [Coming from
 Rust](11-coming-from-rust.md) if the process homes or typed message codec are

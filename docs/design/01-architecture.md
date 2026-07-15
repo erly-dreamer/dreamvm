@@ -46,7 +46,7 @@ in `just gate` enforce that one-dependency shape.
 `dreamvm-host-runtime` owns application-facing VM lifecycle and off-scheduler
 Rust process homes. It creates the scheduler thread, connects host tasks and
 bounded threads to scheduler-owned state through queued effects, and exposes
-the `Dream` and `Node` handles used by the SDK.
+the `Vm` and `Node` handles used by the SDK.
 
 `dreamvm-sched` is the runtime composition point. `ProcessKernel` owns common
 process tables, timers, native hosts, ingress, and VM-scoped reply identity.
@@ -123,7 +123,7 @@ threads from independently mutating one process.
 
 All schedulers in a VM share an `Environment` containing VM-owned registries
 and configuration. Each scheduler owns its run queue, resident process table,
-I/O receivers, caches, and scheduler-local accounting. Multiple `Dream`
+I/O receivers, caches, and scheduler-local accounting. Multiple `Vm`
 instances have separate environments and lifecycle, even when they borrow the
 same host Tokio runtime.
 
@@ -153,7 +153,7 @@ task, optional EPMD lease, and two-phase peer/listener/EPMD teardown around the
 scheduler drain. It implements host-runtime's downward-defined
 `SchedulerRuntimeService`, whose factory and callbacks run on the owning
 scheduler thread. This avoids a host-runtime -> node dependency cycle while
-preserving per-VM ownership. `DreamConfig` carries the type-erased service
+preserving per-VM ownership. `VmConfig` carries the type-erased service
 factory through owned and borrowed runtime boot, but keeps it out of the
 application-facing API. Node naming and reconnect timing are still outside the
 SDK. This limitation is tracked in the

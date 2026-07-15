@@ -34,7 +34,7 @@ beam = [
 
 [dependencies]
 # The VM crate builds a seeded Scheduler. This layer pairs it with a Node and a
-# SchedulerRuntime, which is the machinery behind `Dream::start`. The production
+# SchedulerRuntime, which is the machinery behind `Vm::start`. The production
 # edge is downward (layer 8 -> 7); dreamvm's reciprocal dependency is test-only.
 dreamvm = { path = "../dreamvm", optional = true }
 # The RustProcess trait whose lifecycle owns the host task (start/shutdown).

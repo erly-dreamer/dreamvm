@@ -351,14 +351,14 @@ Each generated import registers its MFA in the final Rust binary. A VM checks
 those registrations against its own code server:
 
 - At boot, an import whose module is already loaded but whose export is missing
-  causes `Dream::start` to return `BootError::MissingNativeImports`. The error
+  causes `Vm::start` to return `BootError::MissingNativeImports`. The error
   lists every missing target found in that pass.
 - A module not loaded at boot is allowed. DREAM checks its imports when the
   module is loaded later.
 - A normal reload that removes an imported export is accepted, matching BEAM
   hot-code behavior. DREAM records the dangling import. Calling it returns
   `ImportError::Undef`.
-- Set `DreamConfig::strict_imports(true)` to reject a load that would break an
+- Set `VmConfig::strict_imports(true)` to reject a load that would break an
   import. The previous module generation remains active. This is a per-VM
   choice, so independent embedded VMs may use different policies.
 
@@ -367,7 +367,7 @@ next call without rebuilding the Rust binary.
 
 From BEAM code, `dreamvm:native_info(NativePid)` includes the VM's current
 `dangling_imports` list. `DREAM_STRICT_IMPORTS=1` or `true` remains a
-compatibility default when `DreamConfig::strict_imports` is not called. An
+compatibility default when `VmConfig::strict_imports` is not called. An
 explicit builder value wins over the environment for that VM.
 
 ## Prefer a process boundary for state or waiting

@@ -5,8 +5,8 @@ distributed node identity, listener, peer connections, and the routing lifecycle
 between `dreamvm-distribution` and DREAM's process model.
 
 This is runtime infrastructure, not the Rust application API named `Node`.
-Application authors normally depend on `dreamvm-native`, start a `Dream`, and
-use the `Node` returned by `Dream::node()`. Direct consumers of `DreamNode` must
+Application authors normally depend on `dreamvm-native`, start a `Vm`, and
+use the `Node` returned by `Vm::node()`. Direct consumers of `DreamNode` must
 also own a scheduler drive loop, process table, distribution inbox, and Tokio
 runtime.
 
@@ -39,8 +39,8 @@ The root module is the supported import path:
 - `DistributionRuntime`: ownership of one node, its inbound listener task, and
   its optional EPMD lease, with two-phase network teardown around the scheduler
   drain;
-- `NamedNodeConfig` and `DreamConfigNodeExt`: public composition of that runtime
-  service into owned or borrowed `Dream` boot;
+- `NamedNodeConfig` and `VmConfigNodeExt`: public composition of that runtime
+  service into owned or borrowed `Vm` boot;
 - `NamedNodeBootError`: typed configuration, EPMD, listener, and host-install
   failures preserved through `BootError::RuntimeService`;
 - `LocalClusterConfig`, `LocalCluster`, and `LocalClusterStartError`: an
@@ -66,8 +66,8 @@ The source modules are private. Consumers should not depend on their layout.
 
 ### Construction and configuration
 
-Application embedders use `DreamConfig::named_node` after importing
-`DreamConfigNodeExt`. `NamedNodeConfig::new` requires a complete `name@host`
+Application embedders use `VmConfig::named_node` after importing
+`VmConfigNodeExt`. `NamedNodeConfig::new` requires a complete `name@host`
 identity and a non-empty cookie. Its defaults are visible distribution, an
 ephemeral listener, a 60-second tick time, and `EpmdStrategy::Auto` at
 `127.0.0.1:4369`. Builders select a different EPMD strategy/address, listener
@@ -80,7 +80,7 @@ callbacks observe the final node identity. If application boot subsequently
 fails, host-runtime invokes the service abort path and waits for listener and
 owned-EPMD release before returning the boot error.
 
-`LocalClusterConfig::new(cookie).node(name, dream_config)` declares a full
+`LocalClusterConfig::new(cookie).node(name, vm_config)` declares a full
 mesh. The cluster root acquires one EPMD lease, lends its actual address and one
 Tokio runtime to every member, boots members in declaration order, and dials
 each pair once in deterministic order. Startup returns only after each
@@ -89,7 +89,7 @@ Default EPMD ownership is a private embedded daemon on an OS-assigned loopback
 port. `tokio_handle` borrows a host runtime instead of creating one; `epmd`
 selects embedded, auto, or external ownership.
 
-Each member's `DreamConfig` still controls its code, applications,
+Each member's `VmConfig` still controls its code, applications,
 environment, process limits, and shutdown deadline. The cluster supplies the
 runtime handle and named-node service. A config which already carries another
 VM-local runtime service is rejected instead of silently replaced.
@@ -266,7 +266,7 @@ There is no static oracle for nonces, sockets, and assigned ports.
 
 ## Current limitations
 
-- Named `Dream` configuration composes one node service. It does not expose
+- Named `Vm` configuration composes one node service. It does not expose
   seed topology, periodic convergence, TLS, fixed-port bypass, or custom
   `epmd_module` through the application facade; those remain lower-level
   `DreamNode` capabilities until a coherent public configuration needs them.
@@ -293,7 +293,7 @@ Integration tests cover:
 - two-phase peer/listener/EPMD teardown and independent runtime isolation;
 - two same-named embedded scheduler runtimes with independent EPMD, listeners,
   peers, and shutdown;
-- owned and borrowed `Dream` named-node boot, application-start ordering,
+- owned and borrowed `Vm` named-node boot, application-start ordering,
   typed boot errors, and rollback after application failure;
 - owned and borrowed two- and three-VM `LocalCluster` startup, BEAM-visible
   full-mesh convergence, independent VM state, deterministic shutdown, and

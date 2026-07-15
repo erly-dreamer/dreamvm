@@ -8,7 +8,7 @@ Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 application code and native host services. It composes lower-level process,
 mailbox, codec, and erly behavior crates into:
 
-- local VM ownership through `Dream`, `DreamConfig`, and `Node`;
+- local VM ownership through `Vm`, `VmConfig`, and `Node`;
 - typed and raw gen_servers, Rust supervision trees, and three process homes;
 - VM-scoped calls, sends, spawning, introspection, and shutdown; and
 - BEAM-only adapters for runtime bundles, native child registration, and OTP
@@ -30,11 +30,11 @@ The crate has two additive feature levels:
 
 | Feature | Runtime surface |
 | --- | --- |
-| `native-processes` | Local `Dream` and `Node`, process handles, typed and raw gen_servers, supervision, introspection, shutdown, and async, thread, and fiber process homes |
+| `native-processes` | Local `Vm` and `Node`, process handles, typed and raw gen_servers, supervision, introspection, shutdown, and async, thread, and fiber process homes |
 | Default `beam` | Everything above, plus eval, code paths, runtime and application bundles, BEAM environment configuration, ETS, distribution-facing hosts, native import validation, and BEAM-triggered native child registration |
 
 `beam` implies `native-processes`. Selecting neither feature is a compile
-error. Native-only `Dream::start` constructs `ProcessKernel` directly and does
+error. Native-only `Vm::start` constructs `ProcessKernel` directly and does
 not expose BEAM operations that fail later at runtime. The dependency contract
 and shared ownership boundary are documented in the
 [native process capability boundary](../design/native-process-capability-boundary.md).
@@ -114,8 +114,8 @@ sleep operations.
 
 ### Embedding and runtime ownership
 
-`Dream::start` creates one local runtime and returns access to its `Node`.
-`DreamConfig` can either lend an existing Tokio handle or let DREAM own a Tokio
+`Vm::start` creates one local runtime and returns access to its `Node`.
+`VmConfig` can either lend an existing Tokio handle or let DREAM own a Tokio
 runtime. Both feature modes also configure the thread-home ceiling and shutdown
 deadline.
 
@@ -129,21 +129,21 @@ The `beam` configuration additionally owns:
 - an optional child-command policy for bundled language tools; and
 - native import validation policy.
 
-These settings belong to one `Dream`; they are not process-global. Filesystem
-code paths are load-only unless `DreamConfig::start_application` names an
+These settings belong to one `Vm`; they are not process-global. Filesystem
+code paths are load-only unless `VmConfig::start_application` names an
 application. An OTP runtime bundle starts `kernel` and `stdlib`; an Elixir
 runtime bundle starts those applications and `elixir`. Additional bundled
 applications start only when named explicitly.
 
-Rust embedders add filesystem roots with `DreamConfig::library_dir` or
-`library_dirs`, keeping paths as `PathBuf`s. `DreamConfig::erl_libs` remains as
+Rust embedders add filesystem roots with `VmConfig::library_dir` or
+`library_dirs`, keeping paths as `PathBuf`s. `VmConfig::erl_libs` remains as
 compatibility sugar for a platform-separated `ERL_LIBS` value.
 
-`DreamConfig::child_commands` is the embedding counterpart to the CLI's
+`VmConfig::child_commands` is the embedding counterpart to the CLI's
 self-tool path. It gives one VM a private directory whose selected command
 names point to the embedding executable, prepends that directory to the
 VM-owned `PATH`, and supplies a private writable `HOME` when the environment
-does not already have one. The guard lives with `Dream`, so independent VMs do
+does not already have one. The guard lives with `Vm`, so independent VMs do
 not share directories. Dropping the VM removes its directory. DREAM's own
 hard-exit paths also release every still-live directory before terminating,
 without making the directories process-global. The embedding application
@@ -154,7 +154,7 @@ platforms stage one local executable and prefer hard links for the command
 names, falling back to copies when the executable and temporary directory are
 on different filesystems or hard links are unavailable.
 
-`SchedulerRuntime` is the lower-level bridge used by `Dream` and
+`SchedulerRuntime` is the lower-level bridge used by `Vm` and
 `dreamvm-test`. It drives a compile-selected `Scheduler` on a dedicated OS
 thread, keeps the owned or borrowed Tokio runtime available to native hosts,
 constructs the `Node` ingress handles, and joins the scheduler during teardown.
@@ -171,7 +171,7 @@ Application boot failure after construction also invokes abort before the
 scheduler is joined. The service is owned by one `SchedulerRuntime`; two
 embedded VMs never share one accidentally.
 
-The BEAM `DreamConfig` carries one type-erased service factory through both
+The BEAM `VmConfig` carries one type-erased service factory through both
 owned and borrowed Tokio runtime boot. Factory failure joins the scheduler
 before returning a typed boot error. The hook is hidden runtime assembly
 plumbing; `dreamvm-node` supplies the public named-node configuration built on
@@ -348,18 +348,18 @@ lane and drives finite runnable work until the scheduler reports drained.
 Parked processes, future timers, and idle long-lived services do not hold the
 fence open.
 
-`Dream::stop` first settles work that was already runnable, then asks OTP's
+`Vm::stop` first settles work that was already runnable, then asks OTP's
 application controller to stop applications in controller order. The bounded
 drain keeps timers and I/O moving while a managed stop callback is in progress;
 an empty run queue by itself does not end that drain. It then joins the
 scheduler thread and reports `Drained`, `TimedOut`, or `SchedulerStopped`.
 When a controller is running, it owns the kernel `shutdown_func`: the hook runs
-once before the first application stop callback. A `DreamConfig` shutdown
+once before the first application stop callback. A `VmConfig` shutdown
 deadline bounds that controller-owned work as well as the surrounding runtime
 drain, and expiry is reported as `TimedOut`.
 Detached and unsupervised processes do not hold graceful shutdown open.
 Dropping without an explicit stop still stops and joins the scheduler, but
-callers that care about graceful drain should inspect `Dream::stop`'s outcome.
+callers that care about graceful drain should inspect `Vm::stop`'s outcome.
 An owned Tokio runtime is released only after the scheduler has joined; a lent
 runtime remains the embedder's responsibility.
 
@@ -370,7 +370,7 @@ runtime remains the embedder's responsibility.
   and distributed shutdown. Host-runtime does not configure peer seed lists,
   periodic reconnect sweeps, local clusters, or arbitrary release boot scripts.
   Runtime-profile and explicitly requested applications use the real OTP
-  application controller. Multiple `Dream` instances remain independent VMs;
+  application controller. Multiple `Vm` instances remain independent VMs;
   naming them does not implicitly connect them.
 - Coexisting VMs share one OS process, allocator, native code, tracing
   subscriber, CPU topology, and other process-wide facilities. This is not a

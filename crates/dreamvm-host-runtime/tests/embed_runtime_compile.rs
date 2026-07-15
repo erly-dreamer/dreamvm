@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use dreamvm_host_runtime::{CompileError, Dream, DreamConfig, Node};
+use dreamvm_host_runtime::{CompileError, Node, Vm, VmConfig};
 use dreamvm_nif::{ImportError, OwnedTerm, beam_module};
 use dreamvm_term::Term;
 use erly_etf::Term as EtfTerm;
@@ -204,9 +204,9 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
     };
     let _vm = exclusive_vm();
 
-    let dream = Dream::start_blocking(DreamConfig::new().library_dir(otp.join("lib")))
+    let vm = Vm::start_blocking(VmConfig::new().library_dir(otp.join("lib")))
         .expect("embedded DREAM boots");
-    let node = dream.node();
+    let node = vm.node();
 
     node.spawn_gen_server_blocking::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
         .expect("spawn the native gen_server");
@@ -224,15 +224,15 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
         .expect("bridge:add/2 -> gen_server:call(adder, ..) -> the Rust server");
     assert_eq!(sum, 42);
 
-    dream.stop_blocking();
+    vm.stop_blocking();
 }
 
-/// A bare `DreamConfig::new()` has no filesystem or bundled BEAM modules.
+/// A bare `VmConfig::new()` has no filesystem or bundled BEAM modules.
 #[test]
 fn default_config_without_library_dirs_reaches_no_beam_module() {
     let _vm = exclusive_vm();
-    let dream = Dream::start_blocking(DreamConfig::new()).expect("embedded DREAM boots");
-    let node = dream.node();
+    let vm = Vm::start_blocking(VmConfig::new()).expect("embedded DREAM boots");
+    let node = vm.node();
 
     let outcome: Result<i64, _> =
         node.eval_blocking("lists", "sum", &[vec![1i64, 2, 3]], Duration::from_secs(2));
@@ -241,7 +241,7 @@ fn default_config_without_library_dirs_reaches_no_beam_module() {
         "an embedded VM with no code source must not resolve `lists` (got {outcome:?})"
     );
 
-    dream.stop_blocking();
+    vm.stop_blocking();
 }
 
 /// The async facade compiles, loads, and calls a module on one running VM.
@@ -253,9 +253,9 @@ fn compile_and_load_async_runs_the_complete_pipeline() {
     };
     let _vm = exclusive_vm();
 
-    let dream = Dream::start_blocking(DreamConfig::new().library_dir(otp.join("lib")))
+    let vm = Vm::start_blocking(VmConfig::new().library_dir(otp.join("lib")))
         .expect("embedded DREAM boots with a code path");
-    let node = dream.node();
+    let node = vm.node();
 
     node.spawn_gen_server_blocking::<Adder>("adder".parse().unwrap(), EtfTerm::Nil)
         .expect("the native Rust gen_server starts");
@@ -281,7 +281,7 @@ fn compile_and_load_async_runs_the_complete_pipeline() {
         .expect("the freshly-compiled Erlang calls the Rust server");
     assert_eq!(sum, 42);
 
-    dream.stop_blocking();
+    vm.stop_blocking();
 }
 
 /// Compiler diagnostics retain OTP's structured error and warning terms.
@@ -293,9 +293,9 @@ fn compile_and_load_async_surfaces_compiler_errors() {
     };
     let _vm = exclusive_vm();
 
-    let dream = Dream::start_blocking(DreamConfig::new().library_dir(otp.join("lib")))
+    let vm = Vm::start_blocking(VmConfig::new().library_dir(otp.join("lib")))
         .expect("embedded DREAM boots");
-    let node = dream.node();
+    let node = vm.node();
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -312,11 +312,11 @@ fn compile_and_load_async_surfaces_compiler_errors() {
         "expected compiler diagnostics, got {err:?}"
     );
 
-    dream.stop_blocking();
+    vm.stop_blocking();
 }
 
 #[test]
-fn dream_config_controls_breaking_import_reloads() {
+fn vm_config_controls_breaking_import_reloads() {
     let Some(otp) = otp_root() else {
         eprintln!("SKIP: no OTP root");
         return;
@@ -330,8 +330,8 @@ fn dream_config_controls_breaking_import_reloads() {
                     -export([other/0]).\n\
                     other() -> 2.\n";
 
-    let strict = Dream::start_blocking(
-        DreamConfig::new()
+    let strict = Vm::start_blocking(
+        VmConfig::new()
             .library_dir(otp_lib.clone())
             .strict_imports(true),
     )
@@ -359,12 +359,8 @@ fn dream_config_controls_breaking_import_reloads() {
     );
     strict.stop_blocking();
 
-    let permissive = Dream::start_blocking(
-        DreamConfig::new()
-            .library_dir(otp_lib)
-            .strict_imports(false),
-    )
-    .expect("permissive embedded DREAM boots");
+    let permissive = Vm::start_blocking(VmConfig::new().library_dir(otp_lib).strict_imports(false))
+        .expect("permissive embedded DREAM boots");
     permissive
         .node()
         .compile_and_load_blocking(good, Duration::from_secs(10))

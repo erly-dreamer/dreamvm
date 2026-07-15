@@ -25,7 +25,7 @@ internals would weaken the acceptance evidence.
 The pool manager and document watcher expose incarnation counters so the
 acceptance UI can prove that supervision started a fresh Rust service. Those
 counters are stored in the owning VM's persistent-term table: they survive a
-child or application restart, but independent `Dream` instances do not share a
+child or application restart, but independent `Vm` instances do not share a
 sequence. A second Tokenboard application instance inside one VM is not a
 supported ownership unit because both services intentionally use fixed
 registered names.

@@ -154,8 +154,8 @@ the ordinary code-path mechanisms:
 - `ERL_LIBS` for OTP-style library directories;
 - `[code].paths` in `dream.toml`.
 
-The embedded Rust API is different: `DreamConfig::new()` starts with an
-empty code path. Use `DreamConfig::library_dir(...)` or `library_dirs(...)`
+The embedded Rust API is different: `VmConfig::new()` starts with an
+empty code path. Use `VmConfig::library_dir(...)` or `library_dirs(...)`
 when an embedded host needs BEAM modules. See
 [the embedding guide](rust-interop/14-embedding.md).
 

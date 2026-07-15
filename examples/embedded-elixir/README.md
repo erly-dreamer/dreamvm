@@ -34,7 +34,7 @@ DREAM_ELIXIR_ROOT="$(mise where elixir)" \
 cargo run --manifest-path examples/embedded-elixir/Cargo.toml -- lent
 ```
 
-Both paths use the same `DreamConfig`, process protocol, Elixir source, and
+Both paths use the same `VmConfig`, process protocol, Elixir source, and
 shutdown contract. The integration test runs both modes and checks that the
 Elixir reload still reaches the live Rust service:
 

@@ -4,18 +4,18 @@
 //! scheduler. Application code normally uses the curated `dreamvm-native`
 //! facade instead.
 //!
-//! Runtime integrations that depend on this crate directly use [`Dream`] to
+//! Runtime integrations that depend on this crate directly use [`Vm`] to
 //! own a local runtime and [`Node`] for off-VM access:
 //!
 //! ```no_run
-//! use dreamvm_host_runtime::{Dream, DreamConfig, ShutdownOutcome};
+//! use dreamvm_host_runtime::{Vm, VmConfig, ShutdownOutcome};
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let dream = Dream::start_blocking(DreamConfig::new())?;
-//!     let node = dream.node().clone();
+//!     let vm = Vm::start_blocking(VmConfig::new())?;
+//!     let node = vm.node().clone();
 //!     // Spawn native processes or make VM calls through `node`.
 //!     drop(node);
-//!     assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+//!     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 //!     Ok(())
 //! }
 //! ```
@@ -196,11 +196,11 @@ pub use dreamvm_node_substrate::EvalDispatchError;
 #[cfg(feature = "beam")]
 pub use embed::{
     ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError, BootError,
-    Dream, DreamConfig, EmbeddedApplication, RuntimeArchiveError, RuntimeBundle,
-    RuntimeBundleError, RuntimeProfile,
+    EmbeddedApplication, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+    Vm, VmConfig,
 };
 #[cfg(not(feature = "beam"))]
-pub use embed::{BootError, Dream, DreamConfig};
+pub use embed::{BootError, Vm, VmConfig};
 #[cfg(feature = "beam")]
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
 pub use node::{

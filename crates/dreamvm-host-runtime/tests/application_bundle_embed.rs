@@ -6,9 +6,7 @@ use std::io::{Cursor, Write};
 use std::time::Duration;
 
 use dreamvm_code_server::{APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER};
-use dreamvm_host_runtime::{
-    ApplicationBundle, Dream, DreamConfig, EmbeddedApplication, RuntimeBundle,
-};
+use dreamvm_host_runtime::{ApplicationBundle, EmbeddedApplication, RuntimeBundle, Vm, VmConfig};
 use sha2::{Digest, Sha256};
 
 fn sha256(bytes: &[u8]) -> String {
@@ -57,13 +55,13 @@ fn bundle() -> ApplicationBundle {
 }
 
 #[test]
-fn dream_config_loads_a_module_from_an_immutable_bundle() {
+fn vm_config_loads_a_module_from_an_immutable_bundle() {
     let runtime = RuntimeBundle::minimal(bundle());
-    let dream = Dream::start_blocking(DreamConfig::new().runtime_bundle(runtime)).unwrap();
-    let result: i64 = dream
+    let vm = Vm::start_blocking(VmConfig::new().runtime_bundle(runtime)).unwrap();
+    let result: i64 = vm
         .node()
         .eval_blocking("factorial", "fact", &[5_i64], Duration::from_secs(2))
         .unwrap();
     assert_eq!(result, 120);
-    dream.stop_blocking();
+    vm.stop_blocking();
 }

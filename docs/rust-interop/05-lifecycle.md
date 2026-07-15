@@ -243,7 +243,7 @@ DREAM catches unwinding panics at its supported native boundaries:
 The process panic message is a UTF-8 binary capped at 256 bytes. Links,
 monitors, and supervisors observe the resulting exit reason.
 
-Panic containment requires unwinding. `Dream::start` returns
+Panic containment requires unwinding. `Vm::start` returns
 `BootError::PanicAbort` when the binary uses `panic = "abort"`, and DREAM's
 assembly command rejects that build configuration.
 
@@ -308,7 +308,7 @@ Cancelling a process body is cooperative except for a scheduler fiber:
   stuck outside its mailbox may continue until that operation returns.
 
 Runtime shutdown cancellation is not reported as a process panic. Call
-`Dream::stop` for the graceful, bounded shutdown path; see
+`Vm::stop` for the graceful, bounded shutdown path; see
 [Embedding DREAM](14-embedding.md) for the difference between `stop` and drop.
 
 ## Testing failure paths

@@ -25,8 +25,8 @@ application, spawns a typed Rust gen server, and calls it through the public
 SDK:
 
 ```rust
-let dream = Dream::start_blocking(DreamConfig::new())?;
-let node = dream.node();
+let vm = Vm::start_blocking(VmConfig::new())?;
+let node = vm.node();
 
 let counter = node.spawn_typed_gen_server_blocking(name, Counter { value: 0 })?;
 let count: Count = counter.call_blocking(
@@ -34,7 +34,7 @@ let count: Count = counter.call_blocking(
     std::time::Duration::from_secs(2),
 )?;
 
-assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 ```
 
 It prints:

@@ -45,12 +45,12 @@ struct RunReport {
 }
 
 async fn run() -> Result<RunReport, Error> {
-    let dream = Dream::start(
-        DreamConfig::new().tokio_handle(tokio::runtime::Handle::current()),
+    let vm = Vm::start(
+        VmConfig::new().tokio_handle(tokio::runtime::Handle::current()),
     )
     .await?;
     let name = atom("multiplier");
-    let multiplier = dream
+    let multiplier = vm
         .node()
         .spawn_typed_gen_server(name, Multiplier)
         .await?;
@@ -61,7 +61,7 @@ async fn run() -> Result<RunReport, Error> {
         .await?;
 
     // DREAM leaves the borrowed Tokio runtime running after the VM drains.
-    let shutdown = dream.stop().await;
+    let shutdown = vm.stop().await;
 
     Ok(RunReport { product, shutdown })
 }

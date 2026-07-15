@@ -275,7 +275,7 @@ interpreter is adapting the owning subsystem to live process state.
   the coupling.
 - Standalone `call_function*` helpers are useful for focused tests and tools but
   do not install the full scheduler, code-path, trap, or distribution runtime.
-  Application-facing embedding should use `Dream` and `Node`.
+  Application-facing embedding should use `Vm` and `Node`.
 
 Confirmed BEAM-visible differences belong in the
 [backlog](../process/backlog.md) and differential suites. Historical buildout

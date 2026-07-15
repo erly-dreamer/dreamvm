@@ -79,7 +79,7 @@ registries.
 The scheduler installs the owning `Arc<VmRegistries>` in a slot-scoped
 thread-local while it dispatches synchronous BIFs. Off-slot and asynchronous
 work must capture an explicit `Arc`; it must not rely on scheduler-thread
-context. Independent `Dream` instances therefore receive independent mutable
+context. Independent `Vm` instances therefore receive independent mutable
 BIF state even when they share one OS process.
 
 Some host facts are intentionally process-wide, including native code,
@@ -166,7 +166,7 @@ should not fork their identity or lifecycle types.
 
 - Distribution BIFs can queue connect, disconnect, node-flag, and
   `net_kernel:start` requests, but a higher runtime driver must service them.
-  Embedded `DreamConfig` does not install that driver yet.
+  Embedded `VmConfig` does not install that driver yet.
 - Terminal behavior depends on Unix file descriptors, termios, terminfo, and
   the host libc width tables. Non-interactive streams follow the corresponding
   OTP error or no-op behavior.

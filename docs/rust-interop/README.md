@@ -48,7 +48,7 @@ unification can add BEAM support without removing the Rust process APIs.
 
 The feature set controls what is compiled into the binary. It does not decide
 what a particular VM loads. A Rust-only build has no BEAM engine. In a
-BEAM-capable build, `DreamConfig::new()` still starts with an empty BEAM code
+BEAM-capable build, `VmConfig::new()` still starts with an empty BEAM code
 path. The application adds a runtime bundle or filesystem library directories
 and chooses which applications to start. See
 [Embedding DREAM](14-embedding.md) for host-owned VMs and
@@ -56,7 +56,7 @@ and chooses which applications to start. See
 
 ## Learn the four main concepts
 
-- `Dream` owns one running VM and its shutdown. Several `Dream` instances can
+- `Vm` owns one running VM and its shutdown. Several `Vm` instances can
   run in one OS process with separate VM state.
 - `Node` is the cloneable host-side handle for spawning processes, making
   calls, and sending messages. BEAM-capable builds also use it to evaluate

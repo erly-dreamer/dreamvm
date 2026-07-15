@@ -1,4 +1,4 @@
-//! Public in-process cluster composition through embedded `Dream` runtimes.
+//! Public in-process cluster composition through embedded `Vm` runtimes.
 
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use dreamvm_host_runtime::{BootError, DreamConfig, ShutdownOutcome};
+use dreamvm_host_runtime::{BootError, ShutdownOutcome, VmConfig};
 use dreamvm_node::{EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterStartError};
 use erly_symbols::Atom;
 
@@ -23,8 +23,8 @@ fn unused_address() -> SocketAddr {
     listener.local_addr().expect("read ephemeral address")
 }
 
-fn member_config(fixture: &FixtureLibrary) -> DreamConfig {
-    DreamConfig::new().library_dir(fixture.root())
+fn member_config(fixture: &FixtureLibrary) -> VmConfig {
+    VmConfig::new().library_dir(fixture.root())
 }
 
 fn connected_nodes(cluster: &LocalCluster, member: &str) -> Vec<String> {
@@ -178,10 +178,10 @@ fn partial_node_boot_failure_rolls_back_vms_and_shared_epmd() {
     let error = LocalCluster::start_blocking(
         LocalClusterConfig::new(COOKIE)
             .epmd(EpmdStrategy::Embedded, epmd)
-            .node("rollback_alpha@127.0.0.1", DreamConfig::new())
+            .node("rollback_alpha@127.0.0.1", VmConfig::new())
             .node(
                 "rollback_beta@127.0.0.1",
-                DreamConfig::new().start_application("missing_application"),
+                VmConfig::new().start_application("missing_application"),
             ),
     )
     .expect_err("second member boot must fail");
@@ -206,15 +206,15 @@ fn membership_validation_fails_before_runtime_acquisition() {
     assert!(matches!(
         LocalCluster::start_blocking(
             LocalClusterConfig::new(COOKIE)
-                .node("duplicate@127.0.0.1", DreamConfig::new())
-                .node("duplicate@127.0.0.1", DreamConfig::new())
+                .node("duplicate@127.0.0.1", VmConfig::new())
+                .node("duplicate@127.0.0.1", VmConfig::new())
         ),
         Err(LocalClusterStartError::DuplicateNode { node })
             if node == "duplicate@127.0.0.1"
     ));
     assert!(matches!(
         LocalCluster::start_blocking(
-            LocalClusterConfig::new(COOKIE).node("missing-host", DreamConfig::new())
+            LocalClusterConfig::new(COOKIE).node("missing-host", VmConfig::new())
         ),
         Err(LocalClusterStartError::InvalidNodeName { name, .. }) if name == "missing-host"
     ));

@@ -1,4 +1,4 @@
-//! Public named-node composition through the embedded `Dream` facade.
+//! Public named-node composition through the embedded `Vm` facade.
 
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use dreamvm_host_runtime::{BootError, Dream, DreamConfig, ShutdownOutcome};
-use dreamvm_node::{DreamConfigNodeExt, EpmdStrategy, NamedNodeBootError, NamedNodeConfig};
+use dreamvm_host_runtime::{BootError, ShutdownOutcome, Vm, VmConfig};
+use dreamvm_node::{EpmdStrategy, NamedNodeBootError, NamedNodeConfig, VmConfigNodeExt};
 use erly_epmd_tokio::{EpmdClient, PortResponse};
 use erly_symbols::Atom;
 
@@ -30,10 +30,10 @@ fn unused_address() -> SocketAddr {
     listener.local_addr().expect("read ephemeral address")
 }
 
-fn boot_error(config: DreamConfig) -> BootError {
-    match Dream::start_blocking(config) {
-        Ok(dream) => {
-            dream.stop_blocking();
+fn boot_error(config: VmConfig) -> BootError {
+    match Vm::start_blocking(config) {
+        Ok(vm) => {
+            vm.stop_blocking();
             panic!("named node unexpectedly booted")
         }
         Err(error) => error,
@@ -49,8 +49,8 @@ fn named_source(error: &BootError) -> &NamedNodeBootError {
     }
 }
 
-fn assert_identity(dream: &Dream, expected: &str) {
-    let (node, alive, cookie, creation, net_kernel): (Atom, bool, Atom, i64, bool) = dream
+fn assert_identity(vm: &Vm, expected: &str) {
+    let (node, alive, cookie, creation, net_kernel): (Atom, bool, Atom, i64, bool) = vm
         .node()
         .eval_blocking(
             "named_boot_probe",
@@ -68,16 +68,16 @@ fn assert_identity(dream: &Dream, expected: &str) {
 }
 
 #[test]
-fn owned_and_lent_dream_boot_with_vm_local_node_identity() {
+fn owned_and_lent_vm_boot_with_vm_local_node_identity() {
     let _serial = serial_test();
     let fixture = FixtureLibrary::named_boot_probe();
     let owned_epmd = unused_address();
-    let owned = Dream::start_blocking(
-        DreamConfig::new()
+    let owned = Vm::start_blocking(
+        VmConfig::new()
             .library_dir(fixture.root())
             .named_node(private_node("owned_embed@127.0.0.1", owned_epmd)),
     )
-    .expect("owned named Dream boots");
+    .expect("owned named Vm boots");
     assert_identity(&owned, "owned_embed@127.0.0.1");
     assert_eq!(owned.stop_blocking(), ShutdownOutcome::Drained);
 
@@ -87,13 +87,13 @@ fn owned_and_lent_dream_boot_with_vm_local_node_identity() {
         .build()
         .expect("lent runtime");
     let lent_epmd = unused_address();
-    let lent = Dream::start_blocking(
-        DreamConfig::new()
+    let lent = Vm::start_blocking(
+        VmConfig::new()
             .tokio_handle(runtime.handle().clone())
             .library_dir(fixture.root())
             .named_node(private_node("lent_embed@127.0.0.1", lent_epmd)),
     )
-    .expect("lent named Dream boots");
+    .expect("lent named Vm boots");
     assert_identity(&lent, "lent_embed@127.0.0.1");
     assert_eq!(lent.stop_blocking(), ShutdownOutcome::Drained);
     assert_eq!(
@@ -113,12 +113,12 @@ fn same_named_vms_on_private_epmds_stop_independently() {
         .expect("probe runtime");
     let epmd_a = unused_address();
     let epmd_b = unused_address();
-    let first = Dream::start_blocking(
-        DreamConfig::new().named_node(private_node("isolated_embed@127.0.0.1", epmd_a)),
+    let first = Vm::start_blocking(
+        VmConfig::new().named_node(private_node("isolated_embed@127.0.0.1", epmd_a)),
     )
     .expect("first named VM boots");
-    let second = Dream::start_blocking(
-        DreamConfig::new().named_node(private_node("isolated_embed@127.0.0.1", epmd_b)),
+    let second = Vm::start_blocking(
+        VmConfig::new().named_node(private_node("isolated_embed@127.0.0.1", epmd_b)),
     )
     .expect("second named VM boots");
 
@@ -150,7 +150,7 @@ fn same_named_vms_on_private_epmds_stop_independently() {
 fn invalid_identity_and_listener_conflict_preserve_typed_sources() {
     let _serial = serial_test();
     let invalid =
-        boot_error(DreamConfig::new().named_node(private_node("missing_host", unused_address())));
+        boot_error(VmConfig::new().named_node(private_node("missing_host", unused_address())));
     assert!(matches!(
         named_source(&invalid),
         NamedNodeBootError::InvalidNodeName { .. }
@@ -159,7 +159,7 @@ fn invalid_identity_and_listener_conflict_preserve_typed_sources() {
     let occupied = TcpListener::bind(unused_address()).expect("occupy listener address");
     let listen_address = occupied.local_addr().expect("occupied address");
     let conflict = boot_error(
-        DreamConfig::new().named_node(
+        VmConfig::new().named_node(
             private_node("listener_conflict@127.0.0.1", unused_address())
                 .listen_address(listen_address),
         ),
@@ -175,7 +175,7 @@ fn application_boot_failure_releases_named_node_resources() {
     let _serial = serial_test();
     let epmd = unused_address();
     let error = boot_error(
-        DreamConfig::new()
+        VmConfig::new()
             .named_node(private_node("failed_app@127.0.0.1", epmd))
             .start_application("missing_application"),
     );
@@ -250,13 +250,13 @@ fn application_callback_observes_named_identity_during_start() -> Result<(), Box
         return Ok(());
     };
     let fixture = FixtureLibrary::named_boot_probe();
-    let dream = Dream::start_blocking(
-        DreamConfig::new()
+    let vm = Vm::start_blocking(
+        VmConfig::new()
             .library_dirs([otp_lib, fixture.root().to_path_buf()])
             .named_node(private_node("app_boot@127.0.0.1", unused_address()))
             .start_application("named_boot_probe"),
     )?;
-    assert_identity(&dream, "app_boot@127.0.0.1");
-    assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
+    assert_identity(&vm, "app_boot@127.0.0.1");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     Ok(())
 }

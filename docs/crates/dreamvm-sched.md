@@ -18,7 +18,7 @@ The BEAM `Scheduler` contains `ProcessKernel` as the common owner of process
 tables, host ingress, native hosts, timers, and VM-scoped reply identity. It
 adds the interpreter pool and BEAM runtime services around that kernel.
 
-Application authors should normally enter through `dreamvm::Dream`. The types
+Application authors should normally enter through `dreamvm-native::Vm`. The types
 in this crate are useful to runtime maintainers, tests, and custom low-level
 hosts that accept the ownership obligations described here.
 

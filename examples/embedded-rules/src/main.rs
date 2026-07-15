@@ -67,8 +67,8 @@ fn application_bundle() -> Result<ApplicationBundle, ApplicationBundleError> {
 
 fn run() -> Result<Quote, Box<dyn std::error::Error>> {
     let runtime = RuntimeBundle::minimal(application_bundle()?);
-    let dream = Dream::start_blocking(DreamConfig::new().runtime_bundle(runtime))?;
-    let node = dream.node();
+    let vm = Vm::start_blocking(VmConfig::new().runtime_bundle(runtime))?;
+    let node = vm.node();
 
     // BEAM code sees this as an ordinary registered gen_server. The derive
     // attributes keep its request and reply tuples typed on the Rust side.
@@ -79,7 +79,7 @@ fn run() -> Result<Quote, Box<dyn std::error::Error>> {
     // import gives its stable MFA an ordinary Rust signature.
     let quote = order_rules::quote(node, 120, 20, Duration::from_secs(2))?;
 
-    let shutdown = dream.stop_blocking();
+    let shutdown = vm.stop_blocking();
     if shutdown != ShutdownOutcome::Drained {
         return Err(
             io::Error::other(format!("DREAM did not shut down cleanly: {shutdown:?}")).into(),
