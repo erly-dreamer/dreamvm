@@ -180,7 +180,7 @@ introduced silent divergence (some local copies mis-described
   typed `DecodeX` error rather than collapsing it to
   `MissingKey`. Plain "key absent or wrong type both return
   None" lookups should stay local to the caller; the strict
-  helper earns its place when the absent-vs-wrong-type
+  helper exists for callers where the absent-vs-wrong-type
   distinction is load-bearing.
 
 Seven shape-asserting decode helpers consolidate the pattern that was
@@ -234,9 +234,9 @@ sites `.map_err` to their own error type. Helpers:
   malformed input; we do not harden against attacker-tuned inputs.
 - **Salsa and async.** Per ADRs 0002 and 0003, a `erly-etf-salsa`
   adapter crate has clear shape and purpose (sync/salsa wrapper
-  around this sans-io foundation) and ships when its scope doc is
-  written, not on caller demand. This crate stays sans-io and
-  `Send + Sync + 'static`.
+  around this sans-io foundation) and is governed by the scope-doc
+  process (ADR 0005), not caller demand. This crate stays sans-io
+  and `Send + Sync + 'static`.
 - **Logging.** Foundation crates return data; they do not log.
 - **Big-integer arithmetic.** `BigInt` here is a wire-format value,
   not a number. A `num-bigint` adapter is the right home; not in
@@ -260,9 +260,10 @@ sites `.map_err` to their own error type. Helpers:
 - **Bulk-binary decode benchmark.** The 200 MB/s budget for
   bulk-binary workloads is not yet measured -- the criterion suite
   uses a 1 MB list of `{ok, 42}` which is atom-heavy and pays
-  per-element allocation. Deferred until a binary-blob workload
-  fixture (real Dbgi or synthetic 1 MB BINARY_EXT) is captured;
-  existing measurements describe atom-heavy workloads honestly.
+  per-element allocation. Engineering reason: a binary-blob workload
+  fixture (real Dbgi or synthetic 1 MB BINARY_EXT) is not yet
+  captured; existing measurements describe atom-heavy workloads
+  honestly.
 
 ## Definition of done for v0.1
 
@@ -305,7 +306,8 @@ sites `.map_err` to their own error type. Helpers:
     commodity x86_64. Atom-heavy small-term lists pay an
     allocate-per-element cost and are bounded separately by
     that allocation throughput, not the bulk-binary line.
-    This workload is deferred pending a binary-blob fixture.
+    This workload is unmeasured pending a binary-blob fixture
+    (see Out of scope).
   - Allocation: one per-term `Vec` for compound terms (tuple, list,
     map, binary). Atoms reuse `Arc<str>` from `erly-symbols`.
 - Benchmarks: Criterion target in `crates/erly-etf/benches/etf.rs`,
