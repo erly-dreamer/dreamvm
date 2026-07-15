@@ -67,13 +67,6 @@ dropped -- correct tokio-node behaviour; a real OTP peer receives the reply
 over a dist connection. Wire-shape correctness of the reply encoding is
 covered by `erly-file-host-core`'s round-trip tests.
 
-## Future: `spawn_blocking` offload
-
-Open question 2 from `erly-file-host-core.md`: the tokio bridge is the
-natural home for an optional `spawn_blocking` offload for `std::fs` calls
-(behind a `FileHostConfig` knob). Deferred-with-trigger: a caller profile
-where drive-thread file I/O is measurable.
-
 ## Definition of done
 
 v0.1 ships:
@@ -92,7 +85,7 @@ v0.1 ships:
   that requests reach the correct handler; reply wire-shape correctness is
   covered by `erly-file-host-core`'s round-trip tests (replies routed via a
   local caller pid are silently dropped, as documented in `Reply path`
-  below).
+  above).
 - **Deferred carried**: `spawn_blocking` offload deferred-with-trigger per
   Open question 2.
 
@@ -137,9 +130,11 @@ Tokio-runtime bridge over `erly-file-host-core`. Currently inherits sync
 
 ### Deferred (with engineering reason)
 
-- **`spawn_blocking` file-I/O offload** -- deferred-with-trigger: a caller
-  profile where drive-thread file I/O is measurable. Lands here when triggered.
-  See Open question 2 in `erly-file-host-core.md`.
+- **`spawn_blocking` file-I/O offload** -- deferred-with-trigger: a
+  performance optimization (offloading synchronous `std::fs` to a blocking
+  thread pool behind a `FileHostConfig` knob) that waits for a caller
+  profile where drive-thread file I/O is measurable. Lands here when
+  triggered. See Open question 2 in `erly-file-host-core.md`.
 
 ### Out of domain
 
