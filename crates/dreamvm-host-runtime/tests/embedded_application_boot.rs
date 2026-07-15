@@ -2,8 +2,9 @@
 
 #![cfg(feature = "beam")]
 
-use std::path::PathBuf;
-use std::time::Duration;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::{
     ApplicationBundle, BootError, Dream, DreamConfig, RuntimeBundle, ShutdownOutcome,
@@ -82,6 +83,48 @@ fn runtime_archive(path: &str) -> Vec<u8> {
     archive
 }
 
+fn embedded_otp_profile(root: &Path) -> RuntimeBundle {
+    let mut archive = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut archive));
+        let options =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let mut applications = std::fs::read_dir(root.join("lib"))
+            .expect("OTP lib directory is readable")
+            .map(|entry| entry.expect("OTP application entry is readable").path())
+            .collect::<Vec<_>>();
+        applications.sort();
+
+        for application in applications {
+            let ebin = application.join("ebin");
+            if !ebin.is_dir() {
+                continue;
+            }
+            let mut files = std::fs::read_dir(ebin)
+                .expect("OTP ebin directory is readable")
+                .map(|entry| entry.expect("OTP ebin entry is readable").path())
+                .filter(|path| path.is_file())
+                .collect::<Vec<_>>();
+            files.sort();
+            for file in files {
+                let archive_path = file
+                    .strip_prefix(root)
+                    .expect("OTP ebin file is below its runtime root")
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                zip.start_file(archive_path, options)
+                    .expect("OTP archive entry starts");
+                let bytes = std::fs::read(file).expect("OTP ebin file is readable");
+                zip.write_all(&bytes).expect("OTP archive entry is written");
+            }
+        }
+        zip.finish().expect("OTP archive is finished");
+    }
+
+    RuntimeBundle::otp(archive, ApplicationBundle::empty())
+        .expect("installed OTP ebin files form an OTP runtime profile")
+}
+
 fn elixir_profile() -> RuntimeBundle {
     RuntimeBundle::elixir(
         runtime_archive("lib/dream_profile_otp/ebin/profile.marker"),
@@ -94,13 +137,24 @@ fn elixir_profile() -> RuntimeBundle {
 const SHUTDOWN_ORDER_PROBE: &str = r#"
 -module(dreamvm_shutdown_order_probe).
 -behaviour(application).
--export([setup/1, start/2, stop/1, loop/0]).
+-export([setup/1, setup_blocking/1, shutdown/1, start/2, stop/1, loop/0]).
 
 setup(Path) when is_binary(Path) ->
+    ok = application:set_env(kernel, dreamvm_probe_path, Path),
+    ok = application:set_env(kernel, shutdown_func,
+                             {dreamvm_shutdown_order_probe, shutdown}),
     ok = load(shutdown_first, first, Path),
     ok = load(shutdown_second, second, Path),
     ok = application:start(shutdown_first),
     ok = application:start(shutdown_second),
+    ok.
+
+setup_blocking(Path) when is_binary(Path) ->
+    ok = application:set_env(kernel, dreamvm_probe_path, Path),
+    ok = application:set_env(kernel, shutdown_func,
+                             {dreamvm_shutdown_order_probe, shutdown}),
+    ok = load(shutdown_blocking, blocking, Path),
+    ok = application:start(shutdown_blocking),
     ok.
 
 load(App, Label, Path) ->
@@ -121,11 +175,19 @@ loop() ->
         _ -> loop()
     end.
 
+shutdown(_Reason) ->
+    {ok, Path} = application:get_env(kernel, dreamvm_probe_path),
+    append(Path, hook).
+
 stop({second, Path}) ->
     receive after 100 -> ok end,
     append(Path, second);
 stop({first, Path}) ->
-    append(Path, first).
+    append(Path, first);
+stop({blocking, Path}) ->
+    append(Path, blocking_started),
+    receive after 5000 -> ok end,
+    append(Path, blocking_finished).
 
 append(Path, Label) ->
     file:write_file(Path, [atom_to_list(Label), "\n"], [append]).
@@ -243,47 +305,69 @@ fn elixir_profile_boot_is_isolated_per_vm() {
 }
 
 #[test]
-fn application_shutdown_waits_for_each_master_in_controller_order() {
+fn otp_profile_shutdown_runs_the_hook_once_before_ordered_callbacks_and_is_bounded() {
     let Some(otp) = otp_root() else {
-        eprintln!("SKIP: application shutdown order needs OTP");
+        eprintln!("SKIP: embedded OTP shutdown acceptance needs OTP");
         return;
     };
-    let mut path = std::env::temp_dir();
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system clock is after the Unix epoch")
-        .as_nanos();
-    path.push(format!(
-        "dreamvm-shutdown-order-{}-{nonce}.log",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let runtime = embedded_otp_profile(&otp);
+    let ordered_log = tempfile::NamedTempFile::new().expect("ordered shutdown log is created");
+    let ordered_path = ordered_log.path().to_string_lossy().into_owned();
 
-    let dream = Dream::start_blocking(
-        DreamConfig::new()
-            .library_dir(otp.join("lib"))
-            .start_application("stdlib"),
-    )
-    .expect("embedded DREAM boots the OTP application controller");
+    let dream = Dream::start_blocking(DreamConfig::new().runtime_bundle(runtime.clone()))
+        .expect("DREAM boots the application controller from embedded OTP bytes");
     dream
         .node()
         .compile_and_load_blocking(SHUTDOWN_ORDER_PROBE, Duration::from_secs(10))
         .expect("shutdown-order application callback compiles");
-    let path_arg = path.to_string_lossy().into_owned();
     let _: OwnedTerm = dream
         .node()
         .eval_blocking(
             "dreamvm_shutdown_order_probe",
             "setup",
-            &[path_arg],
+            &[ordered_path],
             Duration::from_secs(10),
         )
         .expect("both probe applications start");
     assert_eq!(dream.stop_blocking(), ShutdownOutcome::Drained);
-    let observed = std::fs::read_to_string(&path).expect("both stop callbacks write their order");
-    let _ = std::fs::remove_file(path);
+    let observed = std::fs::read_to_string(ordered_log.path())
+        .expect("the hook and both stop callbacks write their order");
     assert_eq!(
-        observed, "second\nfirst\n",
-        "OTP stops the most recently started application completely before the previous one"
+        observed, "hook\nsecond\nfirst\n",
+        "OTP runs shutdown_func once, then stops applications completely in controller order"
+    );
+
+    let bounded_log = tempfile::NamedTempFile::new().expect("bounded shutdown log is created");
+    let bounded_path = bounded_log.path().to_string_lossy().into_owned();
+    let dream = Dream::start_blocking(
+        DreamConfig::new()
+            .runtime_bundle(runtime)
+            .shutdown_timeout(Duration::from_millis(100)),
+    )
+    .expect("a second embedded OTP VM boots independently");
+    dream
+        .node()
+        .compile_and_load_blocking(SHUTDOWN_ORDER_PROBE, Duration::from_secs(10))
+        .expect("blocking shutdown application callback compiles");
+    let _: OwnedTerm = dream
+        .node()
+        .eval_blocking(
+            "dreamvm_shutdown_order_probe",
+            "setup_blocking",
+            &[bounded_path],
+            Duration::from_secs(10),
+        )
+        .expect("the blocking probe application starts");
+    let started = Instant::now();
+    assert_eq!(dream.stop_blocking(), ShutdownOutcome::TimedOut);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the host deadline must not wait for the five-second callback"
+    );
+    let observed = std::fs::read_to_string(bounded_log.path())
+        .expect("the hook and blocking callback write their progress");
+    assert_eq!(
+        observed, "hook\nblocking_started\n",
+        "the same deadline bounds controller-owned application shutdown"
     );
 }

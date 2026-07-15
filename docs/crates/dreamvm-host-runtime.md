@@ -351,6 +351,10 @@ application controller to stop applications in controller order. The bounded
 drain keeps timers and I/O moving while a managed stop callback is in progress;
 an empty run queue by itself does not end that drain. It then joins the
 scheduler thread and reports `Drained`, `TimedOut`, or `SchedulerStopped`.
+When a controller is running, it owns the kernel `shutdown_func`: the hook runs
+once before the first application stop callback. A `DreamConfig` shutdown
+deadline bounds that controller-owned work as well as the surrounding runtime
+drain, and expiry is reported as `TimedOut`.
 Detached and unsupervised processes do not hold graceful shutdown open.
 Dropping without an explicit stop still stops and joins the scheduler, but
 callers that care about graceful drain should inspect `Dream::stop`'s outcome.
