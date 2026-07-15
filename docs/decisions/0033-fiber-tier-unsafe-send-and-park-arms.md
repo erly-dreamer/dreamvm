@@ -9,9 +9,8 @@ ref-scan park rides it and the take-first arm lands BESIDE it), ADR
 0030 (exit-interrupt; `resolve_ready_trap` is the shared tail), ADR
 0021 (the unsafe carve-out class this instantiates), ADR 0009 (unsafe
 posture). Implements `docs/rust-interop/01-tiers.md` Home 2 and
-`03-env-and-suspend.md`; the composition evidence is
-`spikes/fiber-integration/fiber_trap_spike.rs` (five proofs against
-the real scheduler, zero new seams).
+`03-env-and-suspend.md`; the maintained composition evidence is
+`crates/dreamvm-sched/tests/fiber_integration.rs`.
 
 ## Context
 

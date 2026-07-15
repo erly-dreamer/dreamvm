@@ -1,14 +1,11 @@
-//! v0.8 D3: the fiber tier's scheduler integration, against the REAL machinery.
+//! Fiber processes integrated with the production scheduler.
 //!
-//! Starts with the five proofs from `spikes/fiber-integration/fiber_trap_spike.rs`
-//! and keeps the later wake regressions beside them. It drives the production
-//! seams directly: the token-keyed
+//! These tests drive the token-keyed
 //! bootstrap registry + synthetic `dreamvm_fiber:boot/1` entry
 //! (`dreamvm_sched::fiber`), the fiber-aware branch of `resume_completed_traps`
 //! (the ambient channel + `fiber_park` gating), and the shared trap-resolution
-//! tail (bytecode-return exit). A fiber body is a raw corosensei coroutine that
-//! speaks the ambient channel directly (the ergonomic `Fiber` handle is a later
-//! increment); every proof keeps a CPU-bound co-runner sibling alive.
+//! tail. A fiber body is a raw corosensei coroutine that speaks the ambient
+//! channel directly; every proof keeps a CPU-bound co-runner sibling alive.
 //!
 //! Coverage:
 //! - `fiber_sleeps_scheduler_moves_on_then_resumes_with_heap_term`: park on a

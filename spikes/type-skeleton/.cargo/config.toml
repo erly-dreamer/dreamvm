@@ -1,3 +1,0 @@
-# Build artifacts stay in the spike dir (gitignored), never /tmp.
-[build]
-target-dir = "target-disk"

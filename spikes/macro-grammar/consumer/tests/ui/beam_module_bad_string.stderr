@@ -1,5 +1,0 @@
-error: invalid BEAM module name "not a module": expected an Elixir module (`Elixir.Foo.Bar`) or a lowercase Erlang atom (`my_mod`)
- --> tests/ui/beam_module_bad_string.rs:4:15
-  |
-4 | #[beam_module("not a module")]
-  |               ^^^^^^^^^^^^^^

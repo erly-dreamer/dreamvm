@@ -1,9 +1,6 @@
-// F1 (tribunal, promoted from spikes/type-skeleton at B3) -- a #[bif]-shaped
-// fn holds &mut BifEnv (the NoSuspend pole) and names a suspend verb. The
-// typestate forbids it: NoSuspend does not implement IsSuspendable, and the
-// method-level bound makes the failure an E0277 with the
-// #[diagnostic::on_unimplemented] hint RENDERED (the load-bearing encoding --
-// an impl-block encoding would fail as a hintless E0599).
+// A `#[bif]`-shaped function holds a non-suspending environment and tries to
+// invoke a suspension operation. The method-level capability bound keeps the
+// failure on `IsSuspendable` and renders its corrective diagnostic.
 
 use dreamvm_bif_traits::{BifEnv, BifProcess};
 

@@ -1,5 +1,0 @@
-error: unknown `#[import]` option; expected `inline` (Rung 1, in-process apply) or nothing (Rung 0, eval-backed)
- --> tests/ui/import_unknown_option.rs:6:14
-  |
-6 |     #[import(cached)]
-  |              ^^^^^^

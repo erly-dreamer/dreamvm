@@ -1,8 +1,6 @@
-// F5 (tribunal, promoted from spikes/type-skeleton at B3) -- a borrowed view
-// crossing a thread boundary. 02's law: the only term shape that may cross
-// threads is the detached owner. TermRef<'a> is !Send; asserting Send on it
-// must fail. (assert_send isolates the Send bound; a raw thread::spawn would
-// also trip 'static, muddying which law fired.)
+// A borrowed term view cannot cross a thread boundary. Only a detached owner
+// may do so. `assert_send` isolates the `Send` bound; `thread::spawn` would also
+// require `'static` and obscure the contract this test checks.
 
 use dreamvm_nif::TermRef;
 use dreamvm_term::Term;

@@ -1,12 +1,6 @@
-// F3-positive (tribunal, v0.8 C2) -- the owned-delivery invariant made to
-// compile. A `TermRef` borrowed from an OWNED `Delivery` is held ACROSS a
-// suspend (the `__suspend_probe`, which pins the real suspend verbs' encoding
-// and takes `&mut Env`). It COMPILES because `Delivery::borrow` ties its
-// lifetime to the `Delivery` value, which owns its detached backing and is
-// disjoint from the `&mut Env` reborrow -- exactly the property the whole
-// suspend borrow story rests on (03-env-and-suspend.md "THE OWNED-DELIVERY
-// INVARIANT"). A future `'a`-tied zero-copy `Delivery` that borrowed from the
-// fiber/env would make this fail; that it compiles is the guard.
+// A `TermRef` borrowed from an owned `Delivery` remains valid across a suspend.
+// `Delivery::borrow` ties the view to the delivery's detached backing, which is
+// disjoint from the mutable VM context used by the suspension operation.
 
 use dreamvm_bif_traits::pole::CanSuspend;
 use dreamvm_bif_traits::{BifProcess, Env};

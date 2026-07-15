@@ -1,9 +1,0 @@
-error[E0502]: cannot borrow `*env` as mutable because it is also borrowed as immutable
-  --> tests/compile/fail/f2_slot_borrow_across_call.rs:12:5
-   |
-11 |     let name: &str = env.arg_ref(0)?; // borrows &Env (slot backing)
-   |                      --- immutable borrow occurs here
-12 |     env.call(peer, Notify { who: 1 })?; // ERROR: name still borrows env
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ mutable borrow occurs here
-13 |     process_str(name); // force name to outlive the call
-   |                 ---- immutable borrow later used here
