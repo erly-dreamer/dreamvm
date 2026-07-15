@@ -44,8 +44,8 @@ not "improving":
   test, and renders as the 32-bit two's-complement `\xffffffNN`.
 
 The caller profile: any non-BYO-substrate Rust tool that prints terms the
-way `erl_call` does -- the near-term concrete caller is the
-the caller-side `erl_call`-compatible CLI's result-printing stage. The
+way `erl_call` does. The near-term concrete caller is an
+`erl_call`-compatible CLI's result-printing stage. The
 tool-builder test passes regardless: any `ei`-style Rust client
 builder that wants to show RPC results the way `erl_call` does wants
 exactly this formatter.
@@ -212,7 +212,8 @@ it over the whole corpus.
   this crate casts `i32 as u32` (the realistic positive-hash case).
   `old_uniq` is a small positive compiler hash in practice. Funs in
   RPC results are rare and this exact bit-pattern rarer still; the
-  faithful 64-bit-`%lu` path is deferred until a caller needs it.
+  faithful 64-bit-`%lu` path would only matter for a negative-hash
+  closure, which does not arise from the compiler.
 
 - **32-bit `ei` build thresholds.** `ei_big_to_str`'s `EI_ULONGLONG`
   decimal path and `print_string`'s signed-char read are reproduced
@@ -342,10 +343,11 @@ Load-bearing decisions:
 ## Open questions
 
 1. **`NativeRecord` rendering shape.** The additive `#Record{...}`
-   form is a judgment call (no `ei` precedent). If a caller needs
-   either strict `ei` `-1`-equivalent behaviour (decline to print) or
-   a specific record syntax, revisit when that caller appears.
+   form is a judgment call (no `ei` precedent). There is no `ei`
+   behaviour to be faithful to; the structural rendering is the
+   useful-output choice. A caller wanting strict decline-to-print
+   or a specific record syntax would need a new option.
 2. **Char-count return value.** `ei_print_term` returns the written
-   char count; the Rust surface returns `String` / `fmt::Result`. If
-   a caller needs the count without measuring the `String`, add it
-   then -- speculative ergonomics, not in-domain functionality.
+   char count; the Rust surface returns `String` / `fmt::Result`.
+   The count is derivable from the `String` length. Speculative
+   ergonomics, not in-domain functionality.
