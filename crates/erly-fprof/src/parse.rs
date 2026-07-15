@@ -14,9 +14,9 @@ use crate::event::{FprofEvent, FprofMfaArgs, GcKind};
 
 /// Decode one ETF term into a typed [`FprofEvent`]. Unknown
 /// `trace_ts` tags surface as [`FprofEvent::Unknown`] (preserving
-/// the term verbatim) rather than producing an error -- a
-/// recording that mostly contains recognised tags should still
-/// be readable when one frame happens to carry a tag we do not
+/// the term verbatim) rather than producing an error, so a
+/// recording that mostly contains recognised tags is still
+/// readable when one frame happens to carry a tag we do not
 /// model.
 pub(crate) fn parse_event(term: Term, frame_index: usize) -> Result<FprofEvent, FprofError> {
     let tuple = match &term {

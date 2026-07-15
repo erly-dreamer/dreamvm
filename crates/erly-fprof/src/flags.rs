@@ -7,7 +7,7 @@ use crate::event::FprofEvent;
 ///
 /// This is pure inference from the event vocabulary; it is not metadata
 /// carried in the trace file (the file has no flag sidecar). Engines use
-/// it to reason about what was traced -- for example, absence of `in`/`out`
+/// it to reason about what was traced. For example, absence of `in`/`out`
 /// events means the `running` trace flag was off, so own-time cannot be
 /// separated from wall-clock time.
 ///
