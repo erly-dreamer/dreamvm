@@ -17,7 +17,7 @@ pub enum MsaccClientError {
 
     /// Mid-call control-plane error from the underlying [`Adapter`].
     /// For the default [`DistConnection`] adapter this wraps a
-    /// [`DistBlockingError`]; tests may surface their mock's own error
+    /// [`DistBlockingError`]; a custom adapter surfaces its own error
     /// type through the same variant.
     ///
     /// [`Adapter`]: crate::Adapter
@@ -62,10 +62,9 @@ pub enum MsaccClientError {
         source: MsaccError,
     },
 
-    /// Caller passed a `duration` of zero to `sample`; the BIF would
-    /// accept it but produce a zero-window snapshot, which is almost
-    /// certainly not what the consumer intended. Validated client-side
-    /// because the cost of one round-trip for a useless result is real.
+    /// Caller passed a `duration` of zero to `sample`. The remote BIF
+    /// would accept it but produce a zero-window snapshot; validated
+    /// client-side to skip the round-trip.
     #[error("invalid window for sample: {0}")]
     InvalidWindow(&'static str),
 
