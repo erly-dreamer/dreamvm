@@ -1257,6 +1257,8 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "num-bigint",
+ "num-traits",
  "rustix",
 ]
 
@@ -1838,6 +1840,7 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "loom",
+ "num-bigint",
 ]
 
 [[package]]
