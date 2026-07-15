@@ -258,14 +258,17 @@ or immediately after a callback returns a hibernate action. Typed services opt
 in with `TypedHibernate` and
 `Node::spawn_hibernating_typed_gen_server`.
 
-The `Node` spawn methods return anonymous services by default because Rust
-callers already receive a VM-scoped `ProcessHandle`. The corresponding
-`spawn_named_*` methods opt into registry ownership for services addressed by
-BEAM code or independently started processes. Supervisor child IDs are also
-separate from registration. `Child::typed_gen_server` and `Child::gen_server`
-are anonymous; their `named_*` counterparts request a registered process and
-use that name as the default child id. The `Child::id` builder lets an
-application give the supervisor slot a different identity.
+`ServiceSpec` is the reusable application-facing start description for raw and
+typed services. Its constructors select typed or raw callbacks and optional
+hibernation; `.registered(name)` and `.pending_work_limits(limits)` carry the
+remaining process policy. The same value starts directly through
+`Node::spawn_service` or under `Child::service(id, spec)`, so a supervisor child
+id stays independent of process registration. A typed factory may return the
+service directly or `Result<T, E>` where `E: Encode`. The factory runs inside
+the caught initialization step after name registration; a collision does not
+invoke it, and an encoded error reaches `SpawnError::InitFailed` unchanged.
+The older `spawn_*_gen_server` and specialized child methods remain convenience
+entry points for existing callers.
 
 `SupervisorSpec` and `Child` provide Rust authoring over
 `erly-supervisor-host-core`. They apply OTP defaults, validate the tree, and
@@ -280,6 +283,9 @@ factory contract plus a `HibernateAfter` policy into every replacement.
 Raw `Hibernate` children use `Child::hibernating_gen_server` and its named
 counterpart; `G::init` creates fresh working state for every replacement and
 the idle policy follows the replacement.
+`SupervisorSpec::pending_work_limits` applies only to the supervisor process.
+Each child keeps the policy from its own `ServiceSpec` or `ProcessSpec` across
+initial start, dynamic start, nested lowering, and restart.
 Application code starts these trees through `Node::spawn_supervisor`; scheduler
 borrows and erased child factories remain private lowering details. The public
 child constructors cover raw and typed gen_servers, process homes, and nested
@@ -329,7 +335,7 @@ handshake. A BEAM supervisor can still own a registered Rust service through
 
 Every home has a pid, mailbox, links, monitors, exit reason, optional
 registration through `.registered(name)`, and the shared `link_to_parent`,
-`trap_exit`, and `init_timeout` options. Async and
+`trap_exit`, `init_timeout`, and `pending_work_limits` options. Async and
 thread bodies acknowledge initialization with `ready()` or their first
 receive; fibers use the corresponding receive handshake. A failed or timed-out
 initialization fails the spawn rather than leaving an unowned process behind.
@@ -337,6 +343,9 @@ initialization fails the spawn rather than leaving an unowned process behind.
 starts reject a handle from another VM before converting it to the scheduler's
 raw pid form. Restart and dynamic-child factories repeat that check for every
 fresh `ProcessSpec`.
+VM defaults and process-local pending-work limits compose by taking the lower
+finite threshold for messages and signals. A supervised replacement reapplies
+the local value with fresh generation-local accounting.
 Async and thread contexts provide `try_recv` for nonblocking drains and report
 empty and closed mailboxes separately. Fibers provide `try_recv` with no closed
 state because their mailbox is owned directly by the VM process.

@@ -2021,6 +2021,45 @@ impl Node {
         }
     }
 
+    /// Start a raw or typed Rust service from a reusable specification.
+    ///
+    /// The specification carries registration, hibernation, construction, and
+    /// pending-work policy. The returned handle remains bound to this VM.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancelling the future before it returns reaps any service process the
+    /// scheduler created for this request.
+    pub async fn spawn_service(
+        &self,
+        spec: crate::ServiceSpec,
+    ) -> Result<ProcessHandle, SpawnError> {
+        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            spec.start(scheduler, &tokio::runtime::Handle::current())
+        });
+        let lease = self.run_spawn_factory(factory).await?;
+        Ok(self.assume_pid_scope(lease.claim()))
+    }
+
+    /// Blocking twin of [`Self::spawn_service`].
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
+    pub fn spawn_service_blocking(
+        &self,
+        spec: crate::ServiceSpec,
+    ) -> Result<ProcessHandle, SpawnError> {
+        crate::blocking::run(|| {
+            let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+                spec.start(scheduler, &tokio::runtime::Handle::current())
+            });
+            let lease = self.run_spawn_factory_blocking(factory)?;
+            Ok(self.assume_pid_scope(lease.claim()))
+        })
+    }
+
     /// Spawn an anonymous native Rust gen_server `G` and return a VM-scoped
     /// [`ProcessHandle`]. Construction runs on the scheduler thread; the
     /// service drive task uses the VM's runtime.
@@ -2917,6 +2956,7 @@ impl ProcessHome for home::AsyncTask {
                 link_to_parent,
                 trap_exit,
                 init_timeout,
+                pending_work_limits,
             } = spec;
             let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -2926,6 +2966,7 @@ impl ProcessHome for home::AsyncTask {
                 link_to_parent,
                 trap_exit,
                 AckLatch::new_async(ack_tx),
+                pending_work_limits,
             );
             let lease = node.run_process_spawn_factory(factory).await?;
             node.await_init_async(lease, ack_rx, init_timeout).await
@@ -2942,12 +2983,19 @@ impl ProcessHome for home::AsyncTask {
             link_to_parent,
             trap_exit,
             init_timeout,
+            pending_work_limits,
         } = spec;
         let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
         let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
         let latch = AckLatch::new(ack_tx);
-        let factory =
-            async_spawn_factory(home.body, registration, link_to_parent, trap_exit, latch);
+        let factory = async_spawn_factory(
+            home.body,
+            registration,
+            link_to_parent,
+            trap_exit,
+            latch,
+            pending_work_limits,
+        );
         let lease = node.run_process_spawn_factory_blocking(factory)?;
         node.await_init_blocking(lease, ack_rx, init_timeout)
     }
@@ -2965,6 +3013,7 @@ impl ProcessHome for home::Thread {
                 link_to_parent,
                 trap_exit,
                 init_timeout,
+                pending_work_limits,
             } = spec;
             let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
             let permit =
@@ -2981,6 +3030,7 @@ impl ProcessHome for home::Thread {
                 trap_exit,
                 AckLatch::new_async(ack_tx),
                 permit,
+                pending_work_limits,
             );
             let lease = node.run_process_spawn_factory(factory).await?;
             node.await_init_async(lease, ack_rx, init_timeout).await
@@ -2997,6 +3047,7 @@ impl ProcessHome for home::Thread {
             link_to_parent,
             trap_exit,
             init_timeout,
+            pending_work_limits,
         } = spec;
         let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
         let permit =
@@ -3014,6 +3065,7 @@ impl ProcessHome for home::Thread {
             trap_exit,
             latch,
             permit,
+            pending_work_limits,
         );
         let lease = node.run_process_spawn_factory_blocking(factory)?;
         node.await_init_blocking(lease, ack_rx, init_timeout)
@@ -3032,6 +3084,7 @@ impl ProcessHome for home::Fiber {
                 link_to_parent,
                 trap_exit,
                 init_timeout,
+                pending_work_limits,
             } = spec;
             let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -3045,6 +3098,7 @@ impl ProcessHome for home::Fiber {
                 trap_exit,
                 stack_bytes,
                 AckLatch::new_async(ack_tx),
+                pending_work_limits,
             )?;
             let lease = node.run_process_spawn_factory(factory).await?;
             node.await_init_async(lease, ack_rx, init_timeout).await
@@ -3061,6 +3115,7 @@ impl ProcessHome for home::Fiber {
             link_to_parent,
             trap_exit,
             init_timeout,
+            pending_work_limits,
         } = spec;
         let link_to_parent = resolve_link_parent(node.vm_scope_id(), link_to_parent)?;
         let (ack_tx, ack_rx) = std::sync::mpsc::channel::<InitAck>();
@@ -3075,6 +3130,7 @@ impl ProcessHome for home::Fiber {
             trap_exit,
             stack_bytes,
             latch,
+            pending_work_limits,
         )?;
         let lease = node.run_process_spawn_factory_blocking(factory)?;
         node.await_init_blocking(lease, ack_rx, init_timeout)

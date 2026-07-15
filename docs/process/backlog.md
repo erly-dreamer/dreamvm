@@ -247,24 +247,13 @@ Current quality-of-life candidates:
   host tasks. The daemon boots on the scheduler's final thread, and internal
   `AwaitMailbox` specialists can resume one short continuation before bytecode
   continues.
-- **Per-process resource policy.** Close this in coherent layers:
-
-  - Pending-message and pending-signal accounting now follows admitted work
-    through cross-scheduler staging and every mailbox-backed native bridge
-    until the process body receives it. `ProcessSummary` exposes those counts
-    separately from BEAM's `message_queue_len`, and both scheduler engines
-    enforce the existing typed overflow exits against the complete count.
-  - Replace the queue-specific `VmConfig` builders with that narrow typed
-    process-limit configuration. A process-specific limit may tighten but not
-    disable the VM backstop; supervised replacements must receive the same
-    policy. Keep the thread-home ceiling as separate VM admission instead of
-    collecting unrelated settings in one policy object.
-  - Leave Rust-owned memory and scheduling budgets out until each process home
-    has real attribution and preemption semantics; a BEAM heap or reduction
-    count is not a Tokio or OS-thread budget. Defaults remain OTP-compatible,
-    and in-process limits are not a hostile-tenant sandbox. Do not invent an OTP
-    `process_flag` name that stock BEAM rejects; the Rust-owned spawn boundary
-    can be additive without changing pure-BEAM behavior.
+- **Resource-budget follow-ups.** Leave Rust-owned memory and scheduling
+  budgets out until each process home has real attribution and preemption
+  semantics; a BEAM heap or reduction count is not a Tokio or OS-thread budget.
+  Defaults remain OTP-compatible, and in-process limits are not a
+  hostile-tenant sandbox. Do not invent an OTP `process_flag` name that stock
+  BEAM rejects; the Rust-owned spawn boundary can be additive without changing
+  pure-BEAM behavior.
 - **Distribution topology policy.** Named `Vm` instances and fixed local
   clusters already compose through the public SDK with explicit Tokio, EPMD,
   scheduler, listener, peer, and shutdown ownership. The next layer is dynamic

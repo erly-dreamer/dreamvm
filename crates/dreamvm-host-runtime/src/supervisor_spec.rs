@@ -28,6 +28,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use dreamvm_process::PendingWorkLimits;
 use dreamvm_sched::{ChildSpawnError, Scheduler};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServer;
@@ -45,6 +46,7 @@ use crate::gen_supervisor_host::{
 };
 use crate::node::{SpawnError, VmScopeId, map_spawn_error, registered_name_collision};
 use crate::process_tier::{ProcessSpec, SupervisedProcessHome, ThreadTierPool};
+use crate::service_spec::ServiceSpec;
 use crate::typed_gen_server::{TypedGenServer, TypedHibernate};
 use crate::{Hibernate, HibernateAfter};
 
@@ -455,6 +457,23 @@ impl Child {
         }
     }
 
+    /// A raw or typed Rust service described by a reusable specification.
+    ///
+    /// `id` is supervisor metadata and remains independent of the optional
+    /// registered name on `spec`. The specification's factory runs for the
+    /// initial child and every replacement.
+    pub fn service(id: Atom, spec: ServiceSpec) -> Self {
+        let start: RuntimeChildFactory = Arc::new(move |runtime, _thread_pool, _scope| {
+            let spec = spec.clone();
+            let runtime = runtime.clone();
+            Arc::new(move |sched| spec.start(sched, &runtime).map(StartedChild::ready))
+        });
+        Self {
+            spec: default_child_spec(id, ChildType::Worker),
+            source: ChildSource::Native(start),
+        }
+    }
+
     /// A restartable async, thread, or fiber process child.
     ///
     /// `make_spec` is called for the initial start and every restart. It must
@@ -631,6 +650,7 @@ pub struct SupervisorSpec {
     max_restarts: u32,
     max_seconds: u64,
     auto_shutdown: AutoShutdown,
+    pending_work_limits: PendingWorkLimits,
     children: Vec<Child>,
 }
 
@@ -651,6 +671,7 @@ impl SupervisorSpec {
             max_restarts: DEFAULT_MAX_RESTARTS,
             max_seconds: DEFAULT_MAX_SECONDS,
             auto_shutdown: AutoShutdown::Never,
+            pending_work_limits: PendingWorkLimits::new(),
             children: Vec::new(),
         }
     }
@@ -678,6 +699,15 @@ impl SupervisorSpec {
     /// Set the OTP-24 `auto_shutdown` policy. Defaults to `never`.
     pub fn auto_shutdown(mut self, policy: AutoShutdown) -> Self {
         self.auto_shutdown = policy;
+        self
+    }
+
+    /// Apply pending-work limits to the supervisor process itself.
+    ///
+    /// Child services and process homes retain the policies on their own
+    /// specifications.
+    pub fn pending_work_limits(mut self, limits: PendingWorkLimits) -> Self {
+        self.pending_work_limits = limits;
         self
     }
 
@@ -774,6 +804,7 @@ impl SupervisorSpec {
             self.auto_shutdown,
             children,
             runtime,
+            self.pending_work_limits,
             Some(dynamic_lowerer),
         )
         .map_err(|e| SpecError::StartFailed {

@@ -758,11 +758,9 @@ impl ProcessKernel {
     }
 
     #[cfg_attr(feature = "beam", allow(dead_code))]
-    fn spawn_fiber(&mut self, future: FiberFuture) -> ErlPid {
-        let pid = self.table.spawn(SpawnOpts {
-            message_queue_data_off_heap: Some(true),
-            ..SpawnOpts::default()
-        });
+    fn spawn_fiber(&mut self, future: FiberFuture, mut opts: SpawnOpts) -> ErlPid {
+        opts.message_queue_data_off_heap = Some(true);
+        let pid = self.table.spawn(opts);
         if let Some(process) = self.table.get_mut(&pid) {
             process.flags.is_fiber = true;
             process.flags.migration_pinned = true;
@@ -2634,12 +2632,22 @@ pub type Scheduler = ProcessKernel;
 /// Fiber integration for the native process kernel.
 pub mod fiber {
     use dreamvm_fiber::FiberFuture;
+    use dreamvm_process::SpawnOpts;
     use erly_symbols::Pid;
 
     use super::ProcessKernel;
 
     /// Spawn a fiber directly into the shared process kernel.
     pub fn spawn_fiber(kernel: &mut ProcessKernel, fiber: FiberFuture) -> Pid {
-        kernel.spawn_fiber(fiber)
+        kernel.spawn_fiber(fiber, SpawnOpts::default())
+    }
+
+    /// Spawn a fiber with process-local spawn policy.
+    pub fn spawn_fiber_with_opts(
+        kernel: &mut ProcessKernel,
+        fiber: FiberFuture,
+        opts: SpawnOpts,
+    ) -> Pid {
+        kernel.spawn_fiber(fiber, opts)
     }
 }

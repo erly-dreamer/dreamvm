@@ -38,7 +38,9 @@ use dreamvm_nif::{Decode, Encode, OwnedTerm, encode_owned_to_term};
 use dreamvm_node_substrate::{
     HostMonitorTarget, HostOp, HostOpSender, ProcessEffectAck, ProcessEffectOutcome, SendDest,
 };
-use dreamvm_process::{ExitReason, PendingMessage, PendingMessageTracker, SpawnOpts};
+use dreamvm_process::{
+    ExitReason, PendingMessage, PendingMessageTracker, PendingWorkLimits, SpawnOpts,
+};
 use dreamvm_resources::ResourceOwner;
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory};
@@ -1072,6 +1074,7 @@ pub struct ProcessSpec<H> {
     pub(crate) link_to_parent: Option<ProcessHandle>,
     pub(crate) trap_exit: bool,
     pub(crate) init_timeout: Option<Duration>,
+    pub(crate) pending_work_limits: PendingWorkLimits,
 }
 
 impl ProcessSpec<crate::home::AsyncTask> {
@@ -1095,6 +1098,7 @@ impl ProcessSpec<crate::home::AsyncTask> {
             link_to_parent: None,
             trap_exit: false,
             init_timeout: None,
+            pending_work_limits: PendingWorkLimits::new(),
         }
     }
 }
@@ -1119,6 +1123,7 @@ impl ProcessSpec<crate::home::Thread> {
             link_to_parent: None,
             trap_exit: false,
             init_timeout: None,
+            pending_work_limits: PendingWorkLimits::new(),
         }
     }
 }
@@ -1155,6 +1160,7 @@ impl ProcessSpec<crate::home::Fiber> {
             link_to_parent: None,
             trap_exit: false,
             init_timeout: None,
+            pending_work_limits: PendingWorkLimits::new(),
         }
     }
 
@@ -1205,6 +1211,13 @@ impl<H> ProcessSpec<H> {
         self.init_timeout = Some(timeout);
         self
     }
+
+    /// Apply process-local pending-message and pending-signal limits.
+    #[must_use]
+    pub fn pending_work_limits(mut self, limits: PendingWorkLimits) -> Self {
+        self.pending_work_limits = limits;
+        self
+    }
 }
 
 mod sealed_supervised_home {
@@ -1242,6 +1255,7 @@ impl sealed_supervised_home::Sealed for crate::home::AsyncTask {
                 link_to_parent,
                 trap_exit,
                 init_timeout,
+                pending_work_limits,
             } = make_spec();
             let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -1251,6 +1265,7 @@ impl sealed_supervised_home::Sealed for crate::home::AsyncTask {
                 link_to_parent,
                 trap_exit,
                 AckLatch::new_async(ack_tx),
+                pending_work_limits,
             );
             let pid = factory(sched)?;
             Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
@@ -1271,6 +1286,7 @@ impl sealed_supervised_home::Sealed for crate::home::Thread {
                 link_to_parent,
                 trap_exit,
                 init_timeout,
+                pending_work_limits,
             } = make_spec();
             let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
             let permit = thread_pool
@@ -1288,6 +1304,7 @@ impl sealed_supervised_home::Sealed for crate::home::Thread {
                 trap_exit,
                 AckLatch::new_async(ack_tx),
                 permit,
+                pending_work_limits,
             );
             let pid = factory(sched)?;
             Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
@@ -1308,6 +1325,7 @@ impl sealed_supervised_home::Sealed for crate::home::Fiber {
                 link_to_parent,
                 trap_exit,
                 init_timeout,
+                pending_work_limits,
             } = make_spec();
             let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -1319,6 +1337,7 @@ impl sealed_supervised_home::Sealed for crate::home::Fiber {
                 home.stack_bytes
                     .unwrap_or(dreamvm_fiber::DEFAULT_STACK_BYTES),
                 AckLatch::new_async(ack_tx),
+                pending_work_limits,
             )
             .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
             let pid = factory(sched)?;
@@ -1359,10 +1378,14 @@ fn install_tier_bridge(
     link_to_parent: &Option<ErlPid>,
     trap_exit: bool,
     native_type: &'static str,
+    pending_work_limits: PendingWorkLimits,
 ) -> Result<(ErlPid, HostOpSender), ChildSpawnError> {
-    let (pid, host) =
-        spawn_rust_process(bridge, SpawnOpts::default(), sched.process_table_mut())
-            .map_err(|_| -> ChildSpawnError { Box::new(SpawnError::ProcessLimitReached) })?;
+    let opts = SpawnOpts {
+        pending_work_limits,
+        ..SpawnOpts::default()
+    };
+    let (pid, host) = spawn_rust_process(bridge, opts, sched.process_table_mut())
+        .map_err(|_| -> ChildSpawnError { Box::new(SpawnError::ProcessLimitReached) })?;
     if let Some(name) = registration {
         let name_idx = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
         if sched
@@ -1398,6 +1421,7 @@ pub(crate) fn async_spawn_factory(
     link_to_parent: Option<ErlPid>,
     trap_exit: bool,
     latch: AckLatch,
+    pending_work_limits: PendingWorkLimits,
 ) -> SpawnChildFactory {
     Box::new(
         move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
@@ -1413,6 +1437,7 @@ pub(crate) fn async_spawn_factory(
                 &link_to_parent,
                 trap_exit,
                 "async",
+                pending_work_limits,
             )?;
             let resource_owner = sched
                 .capture_resource_owner(&pid)
@@ -1505,6 +1530,7 @@ pub(crate) fn thread_spawn_factory(
     trap_exit: bool,
     latch: AckLatch,
     permit: OwnedSemaphorePermit,
+    pending_work_limits: PendingWorkLimits,
 ) -> SpawnChildFactory {
     Box::new(
         move |sched: &mut Scheduler| -> Result<ErlPid, ChildSpawnError> {
@@ -1521,6 +1547,7 @@ pub(crate) fn thread_spawn_factory(
                 &link_to_parent,
                 trap_exit,
                 "thread",
+                pending_work_limits,
             )?;
             let resource_owner = sched
                 .capture_resource_owner(&pid)
@@ -1614,6 +1641,7 @@ pub(crate) fn sync_spawn_factory(
     trap_exit: bool,
     stack_bytes: usize,
     latch: AckLatch,
+    pending_work_limits: PendingWorkLimits,
 ) -> Result<SpawnChildFactory, SpawnError> {
     if stack_bytes > isize::MAX as usize {
         return Err(SpawnError::FiberStackAllocation {
@@ -1668,7 +1696,14 @@ pub(crate) fn sync_spawn_factory(
                     return Err(Box::new(error));
                 }
             }
-            let pid = dreamvm_sched::fiber::spawn_fiber(sched, fiber);
+            let pid = dreamvm_sched::fiber::spawn_fiber_with_opts(
+                sched,
+                fiber,
+                SpawnOpts {
+                    pending_work_limits,
+                    ..SpawnOpts::default()
+                },
+            );
             let resource_owner = sched
                 .capture_resource_owner(&pid)
                 .expect("a newly installed fiber process is live");

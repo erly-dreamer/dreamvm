@@ -80,6 +80,7 @@ mod process_tier;
 #[doc(hidden)]
 pub mod runtime_assembly;
 mod scheduler_runtime;
+mod service_spec;
 mod supervise;
 mod supervisor_spec;
 #[cfg(feature = "beam")]
@@ -165,6 +166,7 @@ pub use native_validation::{NativeBootReport, validate_native_registrations};
 // is the channel-tier one, which also carries a `Closed` arm.)
 pub use dreamvm_atom_table::AtomTableError;
 pub use dreamvm_fiber::{Deadline, Fiber};
+pub use dreamvm_process::{PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits};
 // Re-exported for `register_native_gen_server!`'s expansion (the macro names it
 // through `$crate`, so a downstream native crate needs no `dreamvm-sched` edge).
 pub use dreamvm_sched::ChildSpawnError;
@@ -185,6 +187,7 @@ pub use gen_supervisor_host::{
 };
 // Rust supervision builders plus the shared OTP child-spec vocabulary.
 pub use erly_supervisor_host_core::{AutoShutdown, ChildType, Modules, RestartType, Shutdown};
+pub use service_spec::{IntoServiceInit, ServiceSpec};
 pub use supervisor_spec::{
     Child, SpecError, SupervisorChildStartError, SupervisorOperationError, SupervisorSpec,
     SupervisorStartError, SupervisorStrategy,

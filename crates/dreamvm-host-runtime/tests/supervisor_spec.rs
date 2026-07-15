@@ -12,9 +12,10 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    AutoShutdown, Child, ExitReasonExt, ProcessSpec, RestartType, SchedulerRuntime, Shutdown,
-    SpawnError, SpecError, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
-    SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
+    AutoShutdown, Child, ExitReasonExt, PendingWorkLimit, PendingWorkLimits, ProcessSpec,
+    RestartType, SchedulerRuntime, Shutdown, SpawnError, SpecError, SupervisorChildCounts,
+    SupervisorChildStartError, SupervisorChildStatus, SupervisorOperationError, SupervisorSpec,
+    SupervisorStartError, SupervisorStrategy,
 };
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Encode, TermBuilder};
@@ -533,6 +534,9 @@ fn supervised_restart_starts_with_fresh_pending_message_accounting() {
     let release_first = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let factory_starts = Arc::clone(&starts);
     let factory_release = Arc::clone(&release_first);
+    let pending_limits = PendingWorkLimits::new().with_pending_messages(
+        PendingWorkLimit::new(7).expect("valid process pending-message limit"),
+    );
 
     let supervisor = vm
         .node()
@@ -553,6 +557,7 @@ fn supervised_restart_starts_with_fresh_pending_message_accounting() {
                             std::future::pending::<Result<(), ExitReason>>().await
                         }
                     })
+                    .pending_work_limits(pending_limits)
                 })
                 .restart(RestartType::Permanent),
             ),
@@ -578,6 +583,7 @@ fn supervised_restart_starts_with_fresh_pending_message_accounting() {
             .expect("scheduler answers")
             .expect("first generation remains alive");
         if summary.pending_message_count == 1 {
+            assert_eq!(summary.pending_message_limit, Some(7));
             break;
         }
         assert!(
@@ -603,6 +609,7 @@ fn supervised_restart_starts_with_fresh_pending_message_accounting() {
                 .expect("scheduler answers")
                 .expect("replacement remains alive");
             assert_eq!(summary.pending_message_count, 0);
+            assert_eq!(summary.pending_message_limit, Some(7));
             break;
         }
         assert!(

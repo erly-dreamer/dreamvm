@@ -63,7 +63,7 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     let node = vm.node();
     // The handle keeps off-VM routing attached to this DREAM instance. Its
     // `pid()` remains the canonical pid encoded into process protocols.
-    let counter = node.spawn_typed_gen_server_blocking(Counter { value: 0 })?;
+    let counter = node.spawn_service_blocking(ServiceSpec::typed(|| Counter { value: 0 }))?;
     let incremented = counter.call_blocking(Increment { by: 42 }, Duration::from_secs(2))?;
     let current = counter.call_blocking(Get, Duration::from_secs(2))?;
 

@@ -16,10 +16,11 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender, SubstrateError};
-use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
+use dreamvm_process::{
+    PendingMessage, PendingMessageTracker, PendingWorkLimits, PidGenerator, SpawnOpts,
+};
 use dreamvm_rust_process::{RustProcess, spawn_rust_process};
 use dreamvm_sched::Scheduler;
-#[cfg(feature = "beam")]
 use dreamvm_term::OffHeapTerm;
 use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
@@ -160,7 +161,7 @@ mod bridge_accounting_tests {
 /// The returned `wiring` bundles the scheduler-side channels; a gen_server
 /// answers from its own state and never gates on an authoritative arbitrary-pid
 /// liveness read, so it is push-only (`wiring.query_tx` unused).
-trait InitFailureReason: Sized {
+pub(crate) trait InitFailureReason: Sized {
     fn from_etf(reason: EtfTerm) -> Self;
 }
 
@@ -170,7 +171,6 @@ impl InitFailureReason for EtfTerm {
     }
 }
 
-#[cfg(feature = "beam")]
 impl InitFailureReason for OffHeapTerm {
     fn from_etf(reason: EtfTerm) -> Self {
         let reason = dreamvm_etf::etf_to_dream_unindexed(&reason)
@@ -179,7 +179,7 @@ impl InitFailureReason for OffHeapTerm {
     }
 }
 
-enum GenServerBootError<R> {
+pub(crate) enum GenServerBootError<R> {
     Init(R),
     ProcessLimitReached,
 }
@@ -206,6 +206,7 @@ fn owned_boot_error(error: GenServerBootError<OffHeapTerm>) -> OffHeapTerm {
 fn boot_gen_server<G, F, R>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
+    pending_work_limits: PendingWorkLimits,
     init: F,
 ) -> Result<GenServerBoot<G::State>, GenServerBootError<R>>
 where
@@ -213,8 +214,9 @@ where
     F: FnOnce() -> Result<G::State, R>,
     R: InitFailureReason,
 {
-    // This hook is user code. Run it before allocating a process so a panic
-    // cannot leave an unreachable slot behind.
+    // Resolve `G::trap_exit` before allocation so a panic cannot leave an
+    // unreachable slot behind. The state factory intentionally runs later,
+    // after registration, inside the caught initialization closure.
     let trap_exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(G::trap_exit))
         .map_err(|payload| GenServerBootError::Init(R::from_etf(startup_panic_reason(payload))))?;
 
@@ -237,9 +239,12 @@ where
     };
 
     let (supervised, inbound) = SupervisedGenServer::new();
-    let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
-            .map_err(|_| GenServerBootError::ProcessLimitReached)?;
+    let opts = SpawnOpts {
+        pending_work_limits,
+        ..SpawnOpts::default()
+    };
+    let (supervisor_pid, host) = spawn_rust_process(supervised, opts, sched.process_table_mut())
+        .map_err(|_| GenServerBootError::ProcessLimitReached)?;
 
     // Honour the callback's exit policy. OTP's ordinary gen_server process
     // does not trap exits by default; callbacks that need linked exits as
@@ -465,6 +470,23 @@ pub(crate) fn spawn_anonymous_gen_server<G: GenServer>(
     spawn_gen_server_with_init::<G, _>(sched, None, runtime, || G::init(init_args))
 }
 
+pub(crate) fn spawn_gen_server_with_limits<G: GenServer>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    init_args: EtfTerm,
+    runtime: &Handle,
+    pending_work_limits: PendingWorkLimits,
+) -> Result<ErlPid, GenServerError<SubstrateError>> {
+    spawn_gen_server_with_init_reason::<G, _, EtfTerm>(
+        sched,
+        registration,
+        runtime,
+        pending_work_limits,
+        || G::init(init_args),
+    )
+    .map_err(standard_boot_error)
+}
+
 pub(crate) fn spawn_gen_server_with_state_driver<G, D>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
@@ -486,6 +508,7 @@ fn spawn_gen_server_with_init_reason<G, F, R>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
     runtime: &Handle,
+    pending_work_limits: PendingWorkLimits,
     init: F,
 ) -> Result<ErlPid, GenServerBootError<R>>
 where
@@ -497,14 +520,16 @@ where
         sched,
         registration,
         runtime,
+        pending_work_limits,
         init,
     )
 }
 
-fn spawn_gen_server_with_init_reason_driver<G, D, F, R>(
+pub(crate) fn spawn_gen_server_with_init_reason_driver<G, D, F, R>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
     runtime: &Handle,
+    pending_work_limits: PendingWorkLimits,
     init: F,
 ) -> Result<ErlPid, GenServerBootError<R>>
 where
@@ -513,7 +538,7 @@ where
     F: FnOnce() -> Result<D::State, R>,
     R: InitFailureReason,
 {
-    let mut boot = boot_gen_server::<G, _, R>(sched, registration, init)?;
+    let mut boot = boot_gen_server::<G, _, R>(sched, registration, pending_work_limits, init)?;
     D::bind_pid(&mut boot.state, &boot.pid);
     let pid = boot.pid.clone();
     // P2 exit-to-peers: the supervisor pid was minted before the task starts, so
@@ -551,8 +576,14 @@ where
     D: HostedDriver,
     F: FnOnce() -> Result<D::State, EtfTerm>,
 {
-    spawn_gen_server_with_init_reason_driver::<G, D, _, EtfTerm>(sched, registration, runtime, init)
-        .map_err(standard_boot_error)
+    spawn_gen_server_with_init_reason_driver::<G, D, _, EtfTerm>(
+        sched,
+        registration,
+        runtime,
+        PendingWorkLimits::new(),
+        init,
+    )
+    .map_err(standard_boot_error)
 }
 
 pub(crate) fn spawn_gen_server_with_init<G, F>(
@@ -565,8 +596,14 @@ where
     G: GenServer,
     F: FnOnce() -> Result<G::State, EtfTerm>,
 {
-    spawn_gen_server_with_init_reason::<G, _, EtfTerm>(sched, registration, runtime, init)
-        .map_err(standard_boot_error)
+    spawn_gen_server_with_init_reason::<G, _, EtfTerm>(
+        sched,
+        registration,
+        runtime,
+        PendingWorkLimits::new(),
+        init,
+    )
+    .map_err(standard_boot_error)
 }
 
 #[cfg(feature = "beam")]
@@ -585,6 +622,7 @@ where
         sched,
         registration,
         runtime,
+        PendingWorkLimits::new(),
         init,
     )
     .map_err(owned_boot_error)
@@ -622,6 +660,25 @@ pub(crate) fn spawn_anonymous_hibernating_gen_server<G: Hibernate>(
     spawn_hibernating_gen_server_with_init::<G, _>(sched, None, runtime, hibernate_after, || {
         G::init(init_args)
     })
+}
+
+pub(crate) fn spawn_hibernating_gen_server_with_limits<G: Hibernate>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    init_args: EtfTerm,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+    pending_work_limits: PendingWorkLimits,
+) -> Result<ErlPid, GenServerError<SubstrateError>> {
+    spawn_hibernating_gen_server_with_init_reason_driver::<G, RawDriver<G>, _, EtfTerm>(
+        sched,
+        registration,
+        runtime,
+        hibernate_after,
+        pending_work_limits,
+        || G::init(init_args),
+    )
+    .map_err(standard_boot_error)
 }
 
 pub(crate) fn spawn_hibernating_gen_server_with_state_driver<G, D>(
@@ -676,8 +733,32 @@ where
     D: HostedHibernateDriver,
     F: FnOnce() -> Result<D::State, EtfTerm>,
 {
-    let mut boot =
-        boot_gen_server::<G, _, EtfTerm>(sched, registration, init).map_err(standard_boot_error)?;
+    spawn_hibernating_gen_server_with_init_reason_driver::<G, D, _, EtfTerm>(
+        sched,
+        registration,
+        runtime,
+        hibernate_after,
+        PendingWorkLimits::new(),
+        init,
+    )
+    .map_err(standard_boot_error)
+}
+
+pub(crate) fn spawn_hibernating_gen_server_with_init_reason_driver<G, D, F, R>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+    pending_work_limits: PendingWorkLimits,
+    init: F,
+) -> Result<ErlPid, GenServerBootError<R>>
+where
+    G: Hibernate<State = D::State>,
+    D: HostedHibernateDriver,
+    F: FnOnce() -> Result<D::State, R>,
+    R: InitFailureReason,
+{
+    let mut boot = boot_gen_server::<G, _, R>(sched, registration, pending_work_limits, init)?;
     D::bind_pid(&mut boot.state, &boot.pid);
     let pid = boot.pid.clone();
     let exit_route = Some(crate::supervise::HostExitRoute {

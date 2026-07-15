@@ -6,7 +6,10 @@ use std::io::{Cursor, Write};
 use std::time::Duration;
 
 use dreamvm_code_server::{APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER};
-use dreamvm_host_runtime::{ApplicationBundle, EmbeddedApplication, RuntimeBundle, Vm, VmConfig};
+use dreamvm_host_runtime::{
+    ApplicationBundle, EmbeddedApplication, PendingWorkLimit, PendingWorkLimits, RuntimeBundle, Vm,
+    VmConfig,
+};
 use erly_symbols::Atom;
 use sha2::{Digest, Sha256};
 
@@ -77,7 +80,9 @@ fn mailbox_backstop_is_configurable_and_scoped_to_one_vm() {
     let bounded = run_probe(
         VmConfig::new()
             .runtime_bundle(runtime.clone())
-            .max_message_queue_len(10),
+            .pending_work_limits(
+                PendingWorkLimits::new().with_pending_messages(PendingWorkLimit::new(10).unwrap()),
+            ),
     );
     let unbounded = run_probe(VmConfig::new().runtime_bundle(runtime));
 

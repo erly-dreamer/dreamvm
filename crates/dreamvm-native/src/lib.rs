@@ -59,7 +59,9 @@
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let vm = Vm::start_blocking(VmConfig::new())?;
-//!     let calculator = vm.node().spawn_typed_gen_server_blocking(Calculator)?;
+//!     let calculator = vm
+//!         .node()
+//!         .spawn_service_blocking(ServiceSpec::typed(|| Calculator))?;
 //!     assert_eq!(
 //!         calculator.call_blocking(
 //!             Add { left: 20, right: 22 },
@@ -424,12 +426,11 @@ pub mod process {
     //! Build a [`SupervisorSpec`] and start it with
     //! [`Node::spawn_supervisor`]. The returned [`SupervisorHandle`] can add,
     //! stop, restart, and delete children while the tree is running.
-    //! [`Child::typed_gen_server`] accepts a factory that returns fresh service
-    //! state for the initial process and every restart. Its `named_*` counterpart
-    //! registers each replacement under the same name; `.id(...)` keeps the
-    //! supervisor child id independent when needed. Hibernation-capable raw and
-    //! typed services have matching constructors. [`Child::process`] asks for
-    //! a fresh `ProcessSpec` because each spec owns an `FnOnce` body.
+    //! [`Child::service`] accepts the same cloneable [`ServiceSpec`] used by
+    //! direct starts. Its factory returns fresh service state for the initial
+    //! process and every restart; registration, hibernation, and pending-work
+    //! policy stay on that specification. [`Child::process`] asks for a fresh
+    //! `ProcessSpec` because each spec owns an `FnOnce` body.
     //! [`SupervisorStrategy`] selects
     //! `one_for_one`, `one_for_all`, or `rest_for_one`; restart type, shutdown
     //! policy, intensity, and nested supervisors use the ordinary OTP
@@ -439,8 +440,8 @@ pub mod process {
     //!
     //! ## Typed callbacks
     //!
-    //! Implement [`TypedGenServer`], construct the service as an ordinary Rust
-    //! value, and pass it to [`Node::spawn_typed_gen_server`]: the
+    //! Implement [`TypedGenServer`], construct a [`ServiceSpec::typed`] factory,
+    //! and pass it to [`Node::spawn_service`]: the
     //! callbacks speak the [`codec`](crate::codec), not raw terms. List request
     //! types with [`calls!`](calls), then implement [`HandleCall<R>`](HandleCall)
     //! for each one; its [`Request`](crate::messaging::Request) determines the
@@ -521,8 +522,9 @@ pub mod process {
     pub use dreamvm_host_runtime::{
         AsyncCtx, AutoShutdown, CallError, Child, ChildType, EvalDispatchError, ExitReason,
         ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage, Node,
-        NodeDest, NodeDestError, ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec,
-        RecvTimeout, RegisteredNameOwner, ResolveError, RestartType, SendError, Shutdown,
+        NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits,
+        ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec, RecvTimeout,
+        RegisteredNameOwner, ResolveError, RestartType, SendError, ServiceSpec, Shutdown,
         SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
         SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
         SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
@@ -669,7 +671,8 @@ pub mod prelude {
     pub use crate::embed::{ShutdownOutcome, Vm, VmConfig};
     pub use crate::messaging::{Delivery, Request};
     pub use crate::process::{
-        Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, Pid, ProcessHandle,
-        ProcessSpec, TypedAction, TypedCallReply, TypedGenServer, atom, calls,
+        Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, PendingWorkLimit,
+        PendingWorkLimitError, PendingWorkLimits, Pid, ProcessHandle, ProcessSpec, ServiceSpec,
+        TypedAction, TypedCallReply, TypedGenServer, atom, calls,
     };
 }

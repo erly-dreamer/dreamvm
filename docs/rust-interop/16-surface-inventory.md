@@ -43,17 +43,17 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (164 items, 11 modules)
+## The Rust SDK surface -- `dreamvm-native` (168 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 25 common-path items.
+`use dreamvm_native::prelude::*` names 29 common-path items.
 The named modules below remain the complete facade. The inventory check
 requires every prelude item to have a tiered named-module owner.
 
-### Curated prelude (25 items)
+### Curated prelude (29 items)
 
 - `Atom`
 - `Bytes`
@@ -67,10 +67,14 @@ requires every prelude item to have a tiered named-module owner.
 - `NoMessage`
 - `Node`
 - `OwnedTerm`
+- `PendingWorkLimit`
+- `PendingWorkLimitError`
+- `PendingWorkLimits`
 - `Pid`
 - `ProcessHandle`
 - `ProcessSpec`
 - `Request`
+- `ServiceSpec`
 - `ShutdownOutcome`
 - `TermRef`
 - `TypedAction`
@@ -178,7 +182,7 @@ requires every prelude item to have a tiered named-module owner.
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmConfigNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` -- tier `experimental` (79 items)
+### `dreamvm_native::process` -- tier `experimental` (83 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -222,6 +226,9 @@ requires every prelude item to have a tiered named-module owner.
 | `NodeDest` | `dreamvm-host-runtime` |
 | `NodeDestError` | `dreamvm-host-runtime` |
 | `NodeName` | `erly-symbols` |
+| `PendingWorkLimit` | `dreamvm-host-runtime` |
+| `PendingWorkLimitError` | `dreamvm-host-runtime` |
+| `PendingWorkLimits` | `dreamvm-host-runtime` |
 | `Pid` | `erly-symbols` |
 | `Port` | `erly-symbols` |
 | `ProcessEffectError` | `dreamvm-host-runtime` |
@@ -234,6 +241,7 @@ requires every prelude item to have a tiered named-module owner.
 | `ResolveError` | `dreamvm-host-runtime` |
 | `RestartType` | `dreamvm-host-runtime` |
 | `SendError` | `dreamvm-host-runtime` |
+| `ServiceSpec` | `dreamvm-host-runtime` |
 | `Shutdown` | `dreamvm-host-runtime` |
 | `SpawnError` | `dreamvm-host-runtime` |
 | `SpecError` | `dreamvm-host-runtime` |

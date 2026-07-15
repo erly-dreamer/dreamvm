@@ -18,7 +18,7 @@ use sdk::messaging::{
     Dest, DestError, NodeDownReason, NodeInfo, ReplyError, ReplyScopeError, ReplyTo,
 };
 use sdk::process::{
-    AtomError, AtomTableError, CallError, CallReply, CastReply, CompileError, EtfTerm,
+    AtomError, AtomTableError, CallError, CallReply, CastReply, Child, CompileError, EtfTerm,
     EvalDispatchError, EvalError, Fiber, FiberCallError, FiberEvalError, FiberRecvTimeout,
     FiberUnroutableDest, GenCallEnvelope, GenServer, InfoReply, IntoNodeDest, Mfa, MfaParseError,
     MultiCallOutcome, NativeFiber, NodeDest, NodeDestError, Port, ProcessEffectError,
@@ -58,6 +58,23 @@ pub fn process_facade_contract(
     monitor: ProcessMonitor,
 ) -> (Atom, ProcessEffectError, ProcessMonitor) {
     (atom("native_sdk_consumer"), error, monitor)
+}
+
+/// Build the checked VM and per-service pending-work API through the renamed
+/// public facade.
+pub fn pending_work_facade_contract() -> (VmConfig, ServiceSpec, Child) {
+    let vm_limits = PendingWorkLimits::new()
+        .with_pending_messages(PendingWorkLimit::new(1_024).expect("valid SDK limit"));
+    let service_limits = PendingWorkLimits::new()
+        .with_pending_signals(PendingWorkLimit::new(128).expect("valid SDK limit"));
+    let spec = ServiceSpec::typed(|| Counter { calls: 0 })
+        .registered(atom("sdk_counter"))
+        .pending_work_limits(service_limits);
+    (
+        VmConfig::new().pending_work_limits(vm_limits),
+        spec.clone(),
+        Child::service(atom("counter_slot"), spec),
+    )
 }
 
 /// Classify every public process-start failure without parsing display text.

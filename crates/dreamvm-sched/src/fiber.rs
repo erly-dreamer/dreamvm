@@ -121,6 +121,15 @@ pub fn install_fiber_module(sched: &mut Scheduler) -> DreamModule {
 /// (`Node::spawn_process`) whose factory holds only `&mut Scheduler` can spawn a
 /// fiber with no module reference to thread through.
 pub fn spawn_fiber(sched: &mut Scheduler, fiber: dreamvm_fiber::FiberFuture) -> ErlPid {
+    spawn_fiber_with_opts(sched, fiber, SpawnOpts::default())
+}
+
+/// Spawn a fiber with process-local spawn policy.
+pub fn spawn_fiber_with_opts(
+    sched: &mut Scheduler,
+    fiber: dreamvm_fiber::FiberFuture,
+    mut opts: SpawnOpts,
+) -> ErlPid {
     let module = installed_fiber_module(sched);
     let token = dreamvm_fiber::deposit_pending_fiber(fiber);
     let boot_fn = sched
@@ -133,9 +142,9 @@ pub fn spawn_fiber(sched: &mut Scheduler, fiber: dreamvm_fiber::FiberFuture) -> 
             function: boot_fn,
             args: vec![Term::int(token as i64)],
         },
-        SpawnOpts {
-            message_queue_data_off_heap: Some(true),
-            ..SpawnOpts::default()
+        {
+            opts.message_queue_data_off_heap = Some(true);
+            opts
         },
     );
     if let Some(proc) = sched.process_table_mut().get_mut(&pid) {

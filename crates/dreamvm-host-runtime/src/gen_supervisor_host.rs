@@ -470,6 +470,7 @@ pub fn spawn_supervisor(
         auto_shutdown,
         children,
         runtime,
+        dreamvm_process::PendingWorkLimits::new(),
         None,
     )
     .map(StartedSupervisor::into_pid)
@@ -490,6 +491,7 @@ pub(crate) fn spawn_supervisor_initializing(
     auto_shutdown: AutoShutdown,
     children: Vec<SupervisedChildSpec>,
     runtime: &Handle,
+    pending_work_limits: dreamvm_process::PendingWorkLimits,
     dynamic_lowerer: Option<DynamicChildLowerer>,
 ) -> Result<StartedSupervisor, GenServerError<SubstrateError>> {
     let (supervised, inbound) = SupervisedSupervisor::new();
@@ -503,9 +505,12 @@ pub(crate) fn spawn_supervisor_initializing(
         lower_child,
     });
     let nested_exit: Arc<dyn HostExitControl> = Arc::new(NestedExitSender(nested_exit_tx.clone()));
-    let (supervisor_pid, host) =
-        spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut())
-            .map_err(|_| GenServerError::Substrate(SubstrateError::ProcessLimitReached))?;
+    let opts = SpawnOpts {
+        pending_work_limits,
+        ..SpawnOpts::default()
+    };
+    let (supervisor_pid, host) = spawn_rust_process(supervised, opts, sched.process_table_mut())
+        .map_err(|_| GenServerError::Substrate(SubstrateError::ProcessLimitReached))?;
 
     // OTP supervisors set process_flag(trap_exit, true): a linked child's exit
     // arrives as a signal the supervisor decides on, not a kill.

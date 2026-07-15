@@ -1,0 +1,385 @@
+//! Public `ServiceSpec` lifecycle and policy coverage.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+#[cfg(feature = "beam")]
+use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "beam")]
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::{
+    Child, HandleCall, HibernateAfter, NoMessage, PendingWorkLimit, PendingWorkLimits, RestartType,
+    SchedulerRuntime, ServiceSpec, SpawnError, SpecError, SupervisorChildStartError,
+    SupervisorChildStatus, SupervisorSpec, SupervisorStartError, TypedCallReply, TypedGenServer,
+    TypedHibernate, calls,
+};
+use dreamvm_messaging::Request;
+use dreamvm_nif::{Decode, Encode};
+use dreamvm_sched::Scheduler;
+use erly_etf::Term as EtfTerm;
+use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
+use erly_node_substrate::GenCallEnvelope;
+use erly_symbols::Atom;
+
+const TIMEOUT: Duration = Duration::from_secs(2);
+
+fn atom(name: &str) -> Atom {
+    Atom::from_utf8(name.as_bytes()).expect("valid atom")
+}
+
+fn runtime() -> SchedulerRuntime {
+    #[cfg(feature = "beam")]
+    let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    #[cfg(not(feature = "beam"))]
+    let scheduler = Scheduler::new();
+    SchedulerRuntime::spawn(scheduler)
+}
+
+fn limits(messages: u64, signals: u64) -> PendingWorkLimits {
+    PendingWorkLimits::new()
+        .with_pending_messages(PendingWorkLimit::new(messages).expect("valid message limit"))
+        .with_pending_signals(PendingWorkLimit::new(signals).expect("valid signal limit"))
+}
+
+#[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
+#[term(tuple)]
+struct InitReason {
+    stage: Atom,
+    code: i64,
+}
+
+struct IdleService;
+
+impl TypedGenServer for IdleService {
+    type Calls = NoMessage;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+struct RawService;
+
+impl GenServer for RawService {
+    type State = i64;
+
+    fn init(args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        match args {
+            EtfTerm::Integer(value) => Ok(i64::from(value)),
+            other => Err(other),
+        }
+    }
+
+    fn handle_call(state: Self::State, _call: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: EtfTerm::Integer(i32::try_from(state).expect("test state fits")),
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _message: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _message: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+impl dreamvm_host_runtime::Hibernate for RawService {
+    type Dormant = i64;
+
+    fn hibernate(state: Self::State) -> Self::Dormant {
+        state
+    }
+
+    fn resume(dormant: Self::Dormant) -> Result<Self::State, EtfTerm> {
+        Ok(dormant)
+    }
+}
+
+fn assert_init_reason(error: SpawnError, expected: &InitReason) {
+    match error {
+        SpawnError::InitFailed { reason } => {
+            assert_eq!(
+                reason.decode::<InitReason>().expect("decode reason"),
+                *expected
+            )
+        }
+        other => panic!("expected InitFailed, got {other:?}"),
+    }
+}
+
+#[test]
+fn fallible_typed_factories_preserve_the_exact_reason_direct_and_supervised() {
+    let vm = runtime();
+    let direct_reason = InitReason {
+        stage: atom("direct"),
+        code: 41,
+    };
+    let expected = direct_reason.clone();
+    let error = vm
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(move || {
+            Err::<IdleService, _>(direct_reason.clone())
+        }))
+        .expect_err("direct fallible factory must reject startup");
+    assert_init_reason(error, &expected);
+
+    let supervised_reason = InitReason {
+        stage: atom("supervised"),
+        code: 42,
+    };
+    let expected = supervised_reason.clone();
+    let error = vm
+        .node()
+        .spawn_supervisor_blocking(SupervisorSpec::new().child(Child::service(
+            atom("fallible_service"),
+            ServiceSpec::typed(move || Err::<IdleService, _>(supervised_reason.clone())),
+        )))
+        .expect_err("supervised fallible factory must reject startup");
+    match error {
+        SpecError::StartFailed {
+            source:
+                SupervisorStartError::InitialChild {
+                    id,
+                    source:
+                        SupervisorChildStartError::Spawn {
+                            source: SpawnError::InitFailed { reason },
+                        },
+                },
+        } => {
+            assert_eq!(id, atom("fallible_service"));
+            assert_eq!(
+                reason.decode::<InitReason>().expect("decode reason"),
+                expected
+            );
+        }
+        other => panic!("unexpected supervisor error: {other:?}"),
+    }
+}
+
+#[test]
+fn public_service_collision_does_not_invoke_the_factory() {
+    let vm = runtime();
+    let name = atom("unique_service");
+    let _first = vm
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| IdleService).registered(name.clone()))
+        .expect("first service owns the name");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory_calls = Arc::clone(&calls);
+    let error = vm
+        .node()
+        .spawn_service_blocking(
+            ServiceSpec::typed(move || {
+                factory_calls.fetch_add(1, Ordering::SeqCst);
+                IdleService
+            })
+            .registered(name),
+        )
+        .expect_err("the second service must lose the name collision");
+    assert!(matches!(error, SpawnError::AlreadyStarted { .. }));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn raw_service_constructors_apply_the_same_policy() {
+    let vm = runtime();
+    let policy = limits(11, 13);
+    let plain = vm
+        .node()
+        .spawn_service_blocking(
+            ServiceSpec::gen_server::<RawService>(EtfTerm::Integer(1)).pending_work_limits(policy),
+        )
+        .expect("start raw service");
+    let hibernating = vm
+        .node()
+        .spawn_service_blocking(
+            ServiceSpec::hibernating_gen_server::<RawService>(
+                EtfTerm::Integer(2),
+                HibernateAfter::Never,
+            )
+            .pending_work_limits(policy),
+        )
+        .expect("start hibernating raw service");
+
+    for process in [plain, hibernating] {
+        let summary = process
+            .summary_blocking()
+            .expect("read summary")
+            .expect("service alive");
+        assert_eq!(summary.pending_message_limit, Some(11));
+        assert_eq!(summary.pending_signal_limit, Some(13));
+    }
+}
+
+#[derive(Clone, Debug, Decode, Encode, Request)]
+#[term(tuple)]
+#[reply(u64)]
+struct Generation;
+
+#[derive(Clone, Debug, Decode, Encode, Request)]
+#[term(tuple)]
+#[reply(bool)]
+struct Restart;
+
+struct RestartingService {
+    generation: u64,
+    hibernations: Arc<AtomicUsize>,
+}
+
+struct DormantService {
+    generation: u64,
+    hibernations: Arc<AtomicUsize>,
+}
+
+impl TypedGenServer for RestartingService {
+    type Calls = calls![Generation, Restart];
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl HandleCall<Generation> for RestartingService {
+    fn handle_call(&mut self, _request: Generation) -> TypedCallReply<u64> {
+        TypedCallReply::Reply(self.generation)
+    }
+}
+
+impl HandleCall<Restart> for RestartingService {
+    fn handle_call(&mut self, _request: Restart) -> TypedCallReply<bool> {
+        TypedCallReply::stop(true, atom("restart_requested"))
+    }
+}
+
+impl TypedHibernate for RestartingService {
+    type Dormant = DormantService;
+
+    fn hibernate(self) -> Self::Dormant {
+        self.hibernations.fetch_add(1, Ordering::SeqCst);
+        DormantService {
+            generation: self.generation,
+            hibernations: self.hibernations,
+        }
+    }
+
+    fn resume(dormant: Self::Dormant) -> Result<Self, dreamvm_nif::OwnedTerm> {
+        Ok(Self {
+            generation: dormant.generation,
+            hibernations: dormant.hibernations,
+        })
+    }
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn supervised_service_restarts_with_fresh_state_and_retains_its_spec() {
+    let vm = runtime();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let hibernations = Arc::new(AtomicUsize::new(0));
+    let factory_starts = Arc::clone(&starts);
+    let factory_hibernations = Arc::clone(&hibernations);
+    let name = atom("restartable_service");
+    let policy = limits(7, 9);
+    let service = ServiceSpec::hibernating_typed(
+        move || RestartingService {
+            generation: factory_starts.fetch_add(1, Ordering::SeqCst) as u64 + 1,
+            hibernations: Arc::clone(&factory_hibernations),
+        },
+        HibernateAfter::After(Duration::from_millis(20)),
+    )
+    .registered(name.clone())
+    .pending_work_limits(policy);
+    let supervisor =
+        vm.node()
+            .spawn_supervisor_blocking(SupervisorSpec::new().intensity(3, 5).child(
+                Child::service(atom("service_slot"), service).restart(RestartType::Permanent),
+            ))
+            .expect("start service tree");
+
+    wait_until(
+        || hibernations.load(Ordering::SeqCst) >= 1,
+        "initial hibernation",
+    );
+    let first_generation: u64 = vm
+        .node()
+        .call_blocking(name.clone(), Generation, TIMEOUT)
+        .expect("wake and call first generation");
+    assert_eq!(first_generation, 1);
+    let _: bool = vm
+        .node()
+        .call_blocking(name.clone(), Restart, TIMEOUT)
+        .expect("request restart");
+    wait_until(|| starts.load(Ordering::SeqCst) >= 2, "replacement factory");
+
+    let replacement = loop {
+        let child = supervisor
+            .children_blocking()
+            .expect("read children")
+            .remove(0);
+        if let SupervisorChildStatus::Running(process) = child.status
+            && process
+                .call_blocking(Generation, TIMEOUT)
+                .is_ok_and(|generation| generation == 2)
+        {
+            break process;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let summary = replacement
+        .summary_blocking()
+        .expect("read summary")
+        .expect("replacement alive");
+    assert_eq!(summary.registered_name, Some(name));
+    assert_eq!(summary.pending_message_limit, Some(7));
+    assert_eq!(summary.pending_signal_limit, Some(9));
+    wait_until(
+        || hibernations.load(Ordering::SeqCst) >= 2,
+        "replacement hibernation",
+    );
+}
+
+#[test]
+fn supervisor_policy_is_distinct_from_its_child_service_policy() {
+    let vm = runtime();
+    let supervisor = vm
+        .node()
+        .spawn_supervisor_blocking(
+            SupervisorSpec::new()
+                .pending_work_limits(limits(2, 3))
+                .child(Child::service(
+                    atom("policy_child"),
+                    ServiceSpec::typed(|| IdleService).pending_work_limits(limits(5, 7)),
+                )),
+        )
+        .expect("start policy tree");
+
+    let supervisor_summary = supervisor
+        .process()
+        .summary_blocking()
+        .expect("read supervisor")
+        .expect("supervisor alive");
+    assert_eq!(supervisor_summary.pending_message_limit, Some(2));
+    assert_eq!(supervisor_summary.pending_signal_limit, Some(3));
+
+    let child = supervisor
+        .children_blocking()
+        .expect("read children")
+        .remove(0);
+    let SupervisorChildStatus::Running(child) = child.status else {
+        panic!("child is not running")
+    };
+    let child_summary = child
+        .summary_blocking()
+        .expect("read child")
+        .expect("child alive");
+    assert_eq!(child_summary.pending_message_limit, Some(5));
+    assert_eq!(child_summary.pending_signal_limit, Some(7));
+}

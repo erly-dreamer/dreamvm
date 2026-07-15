@@ -317,6 +317,7 @@ pub fn spawn_native_fiber<F: NativeFiber>(
         false,
         dreamvm_fiber::DEFAULT_STACK_BYTES,
         crate::process_tier::AckLatch::new(ack_tx),
+        dreamvm_process::PendingWorkLimits::new(),
     )
     .map_err(|error| text_start_error(format!("fiber spawn failed: {error}")))?;
 

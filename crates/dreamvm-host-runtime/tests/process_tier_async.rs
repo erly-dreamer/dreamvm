@@ -12,7 +12,8 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    ExitReason, ExitReasonExt, ProcessSpec, SchedulerRuntime, SpawnError, TryRecvError,
+    ExitReason, ExitReasonExt, PendingWorkLimit, PendingWorkLimits, ProcessSpec, SchedulerRuntime,
+    SpawnError, TryRecvError,
 };
 use dreamvm_messaging::{Delivery, ProcessEffectError, Request};
 use dreamvm_nif::{Bytes, Decode, Encode};
@@ -33,15 +34,6 @@ fn booted_vm() -> SchedulerRuntime {
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let sched = Scheduler::new();
-    SchedulerRuntime::spawn(sched)
-}
-
-fn vm_with_message_cap(cap: u64) -> SchedulerRuntime {
-    #[cfg(feature = "beam")]
-    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    #[cfg(not(feature = "beam"))]
-    let sched = Scheduler::new();
-    sched.set_max_message_queue_len(cap).unwrap();
     SchedulerRuntime::spawn(sched)
 }
 
@@ -133,14 +125,20 @@ fn process_summary_keeps_forwarded_async_messages_pending_until_receive() {
 
 #[test]
 fn async_process_pending_limit_exits_owner_with_typed_reason() {
-    let vm = vm_with_message_cap(2);
+    let vm = booted_vm();
     let node = vm.node().clone();
     let target = node
-        .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
-            ctx.ready();
-            std::future::pending::<()>().await;
-            Ok(())
-        }))
+        .spawn_process_blocking(
+            ProcessSpec::async_task(move |mut ctx| async move {
+                ctx.ready();
+                std::future::pending::<()>().await;
+                Ok(())
+            })
+            .pending_work_limits(
+                PendingWorkLimits::new()
+                    .with_pending_messages(PendingWorkLimit::new(2).expect("valid process limit")),
+            ),
+        )
         .expect("spawn capped process");
 
     let target_pid = target.pid().clone();

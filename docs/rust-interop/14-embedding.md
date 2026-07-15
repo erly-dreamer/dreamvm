@@ -478,16 +478,18 @@ An embedder can add VM-wide backstops for mailbox and in-transit signal growth:
 use dreamvm_native::prelude::*;
 
 let vm = Vm::start_blocking(
-    VmConfig::new()
-        .max_message_queue_len(10_000)
-        .max_signal_queue_len(20_000),
+    VmConfig::new().pending_work_limits(
+        PendingWorkLimits::new()
+            .with_pending_messages(PendingWorkLimit::new(10_000)?)
+            .with_pending_signals(PendingWorkLimit::new(20_000)?),
+    ),
 )?;
 # vm.stop_blocking();
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Both limits default to zero, which means unbounded and preserves ordinary OTP
-behavior. Reaching a non-zero mailbox limit exits the process with
+Absent limits mean unbounded and preserve ordinary OTP behavior. Reaching a
+finite pending-message limit exits the process with
 `{message_queue_overflow, Limit}`; reaching the signal limit exits it with
 `{signal_queue_overflow, Limit}`. Entries below the limit are not dropped or
 reordered.

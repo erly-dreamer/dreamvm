@@ -736,6 +736,31 @@ pub(crate) fn spawn_anonymous_typed_gen_server<T: TypedGenServer>(
     )
 }
 
+pub(crate) fn spawn_typed_gen_server_with_init<T, F>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    pending_work_limits: dreamvm_process::PendingWorkLimits,
+    init: F,
+) -> Result<ErlPid, crate::gen_server_host::GenServerBootError<dreamvm_term::OffHeapTerm>>
+where
+    T: TypedGenServer,
+    F: FnOnce() -> Result<T, dreamvm_term::OffHeapTerm>,
+{
+    let reply_router = TypedReplyRouter::from_scheduler(sched, runtime);
+    crate::gen_server_host::spawn_gen_server_with_init_reason_driver::<
+        TypedAdapter<T>,
+        TypedDriver<T>,
+        _,
+        dreamvm_term::OffHeapTerm,
+    >(sched, registration, runtime, pending_work_limits, || {
+        init().map(|service| TypedState {
+            service,
+            reply_router,
+        })
+    })
+}
+
 /// Scheduler-level assembly seam for a named hibernating typed service.
 ///
 /// Application code uses
@@ -772,6 +797,39 @@ pub(crate) fn spawn_anonymous_hibernating_typed_gen_server<T: TypedHibernate>(
         TypedAdapter<T>,
         TypedDriver<T>,
     >(sched, None, state, runtime, hibernate_after)
+}
+
+pub(crate) fn spawn_hibernating_typed_gen_server_with_init<T, F>(
+    sched: &mut Scheduler,
+    registration: Option<Atom>,
+    runtime: &Handle,
+    hibernate_after: HibernateAfter,
+    pending_work_limits: dreamvm_process::PendingWorkLimits,
+    init: F,
+) -> Result<ErlPid, crate::gen_server_host::GenServerBootError<dreamvm_term::OffHeapTerm>>
+where
+    T: TypedHibernate,
+    F: FnOnce() -> Result<T, dreamvm_term::OffHeapTerm>,
+{
+    let reply_router = TypedReplyRouter::from_scheduler(sched, runtime);
+    crate::gen_server_host::spawn_hibernating_gen_server_with_init_reason_driver::<
+        TypedAdapter<T>,
+        TypedDriver<T>,
+        _,
+        dreamvm_term::OffHeapTerm,
+    >(
+        sched,
+        registration,
+        runtime,
+        hibernate_after,
+        pending_work_limits,
+        || {
+            init().map(|service| TypedState {
+                service,
+                reply_router,
+            })
+        },
+    )
 }
 
 /// Spawn a typed service from BEAM init arguments.

@@ -4,7 +4,10 @@ use sdk::prelude::*;
 
 /// Build a native-only configuration through the renamed public facade.
 pub fn config() -> VmConfig {
-    VmConfig::new()
+    VmConfig::new().pending_work_limits(
+        PendingWorkLimits::new()
+            .with_pending_messages(PendingWorkLimit::new(1_024).expect("valid SDK limit")),
+    )
 }
 
 #[derive(Clone, Debug, Decode, Encode, Request)]
@@ -51,7 +54,18 @@ pub fn process_specs() {
         Ok(())
     });
     let _named = ProcessSpec::async_task(|_ctx| async { Ok(()) })
-        .registered(atom("native_async"));
+        .registered(atom("native_async"))
+        .pending_work_limits(
+            PendingWorkLimits::new()
+                .with_pending_signals(PendingWorkLimit::new(64).expect("valid SDK limit")),
+        );
+    let service = ServiceSpec::typed(|| Echo)
+        .registered(atom("native_echo"))
+        .pending_work_limits(
+            PendingWorkLimits::new()
+                .with_pending_messages(PendingWorkLimit::new(128).expect("valid SDK limit")),
+        );
+    let _child = sdk::process::Child::service(atom("echo_slot"), service);
 }
 
 #[cfg(test)]

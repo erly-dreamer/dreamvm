@@ -183,13 +183,21 @@ semantics match the ordinary typed constructors. Raw `Hibernate` services use
 `Child::hibernating_gen_server` or `Child::named_hibernating_gen_server`, with
 the same idle policy as their direct `Node` spawn methods.
 
+For new Rust starts, use `ServiceSpec`. `typed` and `hibernating_typed` accept a
+factory that returns either the service or `Result<T, E>` with an encodable
+error. `gen_server` and `hibernating_gen_server` carry raw ETF initialization
+arguments. Registration and pending-work limits live on the specification, and
+the same cloneable value works with `Node::spawn_service` and
+`Child::service`. Each supervised replacement invokes the factory again.
+
 Use `ProcessSpec` instead when the process is better expressed as an async,
 blocking-thread, or scheduler-fiber receive loop. Implement `GenServer` from
 the same `process` module when a service needs raw ETF terms, gen-call
 envelopes, or system messages; it still starts through
 `Node::spawn_gen_server`. Both paths are anonymous by default. Registration is
-an explicit `.registered(name)` builder on `ProcessSpec`, or a
-`Node::spawn_named_gen_server` operation for the raw callback path.
+an explicit `.registered(name)` builder on `ProcessSpec` or `ServiceSpec`. The
+existing `Node::spawn_named_gen_server` operation remains a convenience for
+the raw callback path.
 Raw callbacks with reconstructible state implement `Hibernate` and use
 `Node::spawn_hibernating_gen_server`; the named and blocking forms follow the
 same naming pattern as the ordinary raw service methods.

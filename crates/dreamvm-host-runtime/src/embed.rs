@@ -319,10 +319,6 @@ impl IntoIterator for NativeImportTargets {
 /// Why an embedded [`Vm::start`] refused to boot.
 #[derive(Debug, thiserror::Error)]
 pub enum BootError {
-    /// A configured pending-work limit cannot be represented by the VM.
-    #[error("invalid pending-work limit: {0}")]
-    PendingWorkLimit(#[from] dreamvm_process::PendingWorkLimitError),
-
     /// The binary was compiled with `panic = "abort"`, but native panic
     /// isolation requires unwinding at the call boundary.
     #[error(
@@ -413,10 +409,8 @@ pub struct VmConfig {
     /// The thread-tier pool ceiling: the maximum number of concurrent
     /// [`Node::spawn_process`] OS-thread processes before a spawn is refused.
     thread_ceiling: usize,
-    /// VM-wide mailbox length backstop. Zero preserves OTP's unbounded default.
-    max_message_queue_len: u64,
-    /// VM-wide in-transit signal-queue backstop. Zero leaves it unbounded.
-    max_signal_queue_len: u64,
+    /// VM-wide defaults for pending messages and signals.
+    pending_work_limits: dreamvm_process::PendingWorkLimits,
     /// OTP-style library directories whose `<app>/ebin` children feed the code
     /// path. An empty list adds no filesystem code path; a runtime bundle may
     /// still supply BEAM modules.
@@ -450,8 +444,7 @@ impl VmConfig {
         Self {
             tokio_handle: None,
             thread_ceiling: DEFAULT_THREAD_CEILING,
-            max_message_queue_len: 0,
-            max_signal_queue_len: 0,
+            pending_work_limits: dreamvm_process::PendingWorkLimits::new(),
             library_dirs: Vec::new(),
             runtime_bundle: RuntimeBundle::minimal(ApplicationBundle::empty()),
             start_applications: Vec::new(),
@@ -650,37 +643,14 @@ impl VmConfig {
         self
     }
 
-    /// Set a VM-wide mailbox length backstop.
+    /// Set VM-wide pending-message and pending-signal defaults.
     ///
-    /// A non-zero `limit` terminates a process whose complete pending-message
-    /// count reaches the limit with `{message_queue_overflow, Limit}` at its
-    /// next owner boundary. The count remains process-owned while messages move
-    /// through bytecode mailboxes, fibers, async or thread homes, and hosted
-    /// services. Zero, the default, leaves queues unbounded and preserves
-    /// ordinary OTP behavior. Messages below the limit are neither dropped nor
-    /// reordered.
-    ///
-    /// This is a resilience bound for processes in this VM, not a hostile-tenant
-    /// isolation boundary.
+    /// Processes terminate through ordinary teardown when either configured
+    /// count reaches its finite threshold. An absent threshold preserves OTP's
+    /// unbounded behavior. Process-local limits may tighten these defaults.
     #[must_use]
-    pub fn max_message_queue_len(mut self, limit: u64) -> Self {
-        self.max_message_queue_len = limit;
-        self
-    }
-
-    /// Set a VM-wide in-transit signal-queue length backstop.
-    ///
-    /// A non-zero `limit` terminates a process whose pending signal count reaches
-    /// the limit with `{signal_queue_overflow, Limit}` before that process folds
-    /// the signals. The policy applies to every process home. Zero, the default,
-    /// leaves the queue unbounded and preserves ordinary OTP behavior. Signals
-    /// below the limit are neither dropped nor reordered.
-    ///
-    /// This is a resilience bound for processes in this VM, not a hostile-tenant
-    /// isolation boundary.
-    #[must_use]
-    pub fn max_signal_queue_len(mut self, limit: u64) -> Self {
-        self.max_signal_queue_len = limit;
+    pub fn pending_work_limits(mut self, limits: dreamvm_process::PendingWorkLimits) -> Self {
+        self.pending_work_limits = limits;
         self
     }
 
@@ -836,8 +806,10 @@ impl Vm {
         scheduler
             .native_import_state()
             .set_strict_imports(config.strict_imports);
-        scheduler.set_max_message_queue_len(config.max_message_queue_len)?;
-        scheduler.set_max_signal_queue_len(config.max_signal_queue_len)?;
+        scheduler
+            .process_table()
+            .pending_work_defaults()
+            .set(config.pending_work_limits);
 
         let validation = crate::validate_native_registrations(&mut scheduler);
         if validation.imports.should_fail_boot() {
@@ -1088,14 +1060,15 @@ mod tests {
     #[test]
     fn queue_backstops_are_explicit_and_per_config() {
         let unbounded = VmConfig::new();
-        let bounded = VmConfig::new()
-            .max_message_queue_len(1_000)
-            .max_signal_queue_len(250);
+        let bounded_limits = dreamvm_process::PendingWorkLimits::new()
+            .try_with_pending_messages(1_000)
+            .unwrap()
+            .try_with_pending_signals(250)
+            .unwrap();
+        let bounded = VmConfig::new().pending_work_limits(bounded_limits);
 
-        assert_eq!(unbounded.max_message_queue_len, 0);
-        assert_eq!(unbounded.max_signal_queue_len, 0);
-        assert_eq!(bounded.max_message_queue_len, 1_000);
-        assert_eq!(bounded.max_signal_queue_len, 250);
+        assert!(unbounded.pending_work_limits.is_empty());
+        assert_eq!(bounded.pending_work_limits, bounded_limits);
     }
 
     #[test]

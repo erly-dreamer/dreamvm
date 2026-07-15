@@ -329,12 +329,6 @@ Without `unsafe-arena`, the crate forbids unsafe Rust.
 - `min_heap_size` sets initial capacity and is reported through process flags,
   but garbage collection does not yet enforce it as a continuing post-GC heap
   floor.
-- Higher Rust facades do not yet project pending-work limits into `ProcessSpec`,
-  `ServiceSpec`, or supervisor builders. That work should reuse
-  `PendingWorkLimit`/`PendingWorkLimits` rather than introduce another policy type.
-  The existing VM configuration keys feed the checked store through the
-  scheduler boundary; a future configuration cleanup can expose the checked
-  value earlier without changing process-layer semantics.
 - The in-process runtime is not a hostile-tenant isolation boundary. Process
   ownership and per-VM registries prevent accidental state sharing; they do not
   sandbox native code or malicious bytecode.

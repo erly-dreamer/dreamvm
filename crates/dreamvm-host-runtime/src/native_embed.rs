@@ -37,6 +37,7 @@ pub enum BootError {
 pub struct VmConfig {
     pub(crate) tokio_handle: Option<tokio::runtime::Handle>,
     pub(crate) thread_ceiling: usize,
+    pub(crate) pending_work_limits: dreamvm_process::PendingWorkLimits,
     pub(crate) shutdown_timeout: Option<Duration>,
 }
 
@@ -47,6 +48,7 @@ impl VmConfig {
         Self {
             tokio_handle: None,
             thread_ceiling: DEFAULT_THREAD_CEILING,
+            pending_work_limits: dreamvm_process::PendingWorkLimits::new(),
             shutdown_timeout: None,
         }
     }
@@ -70,6 +72,13 @@ impl VmConfig {
     #[must_use]
     pub fn thread_ceiling(mut self, ceiling: usize) -> Self {
         self.thread_ceiling = ceiling;
+        self
+    }
+
+    /// Set VM-wide pending-message and pending-signal defaults.
+    #[must_use]
+    pub fn pending_work_limits(mut self, limits: dreamvm_process::PendingWorkLimits) -> Self {
+        self.pending_work_limits = limits;
         self
     }
 
@@ -142,6 +151,10 @@ impl Vm {
             }
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let scheduler = dreamvm_sched::ProcessKernel::new();
+                scheduler
+                    .process_table()
+                    .pending_work_defaults()
+                    .set(config.pending_work_limits);
                 match config.tokio_handle {
                     Some(handle) => SchedulerRuntime::spawn_with_handle_and_thread_ceiling(
                         scheduler,
