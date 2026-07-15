@@ -204,10 +204,7 @@ Current quality-of-life candidates:
   complete: direct command, control, close, and info operations charge OTP's
   40-reduction port-operation cost; connect and `badsig` charge 20; port sends
   combine that work with the ordinary send charge; and operations whose OTP
-  bodies do not bump reductions remain at the call baseline. The remaining
-  audit is the asynchronous-statistics runtime-state gap plus code
-  metadata/loading and high-level `code:*` adapters outside the live-frame
-  scan. The completed
+  bodies do not bump reductions remain at the call baseline. The completed
   runtime-state source audit
   keeps C-backed atom conversion, direct `system_info`, match-spec test, and
   synchronous `statistics` arms at the OTP call baseline: their OTP 29 bodies
@@ -221,13 +218,18 @@ Current quality-of-life candidates:
   table walk DREAM actually performs. OTP 29's allocator gather fans out by
   auxiliary-thread count rather than live-process count; the pinned oracle is
   flat across process-table growth, so DREAM does not invent a paging or
-  process-count continuation contract. The remaining runtime-state residuals
-  are the asynchronous `statistics(scheduler_wall_time |
-  microstate_accounting | garbage_collection | io)` gatherers. Those need
-  explicit continuations or an oracle-backed equivalent, not a guessed
-  flat/proportional cost. For each remaining family,
-  distinguish a baseline-only OTP operation from one that reports work or
-  yields; do not substitute the cost of a registered fallback stub.
+  process-count continuation contract. The statistics gather residual is also
+  complete. OTP's wall-time, microstate, GC, and
+  I/O BIF arms trap into reply-gather loops, but the trap itself does not force
+  a schedule-out; it supplies an asynchronous cross-thread rendezvous. DREAM's
+  GC and I/O projections are constant-time VM-local aggregates and remain at
+  baseline. Wall-time and microstate accounting construct one record per total
+  normal scheduler, including offline schedulers, and charge the records they
+  visit. Their snapshots are already locally available, so no synthetic
+  continuation or wait state is warranted. The remaining audit is code
+  metadata/loading and high-level `code:*` adapters outside the live-frame
+  scan; distinguish a baseline-only OTP operation from one that reports work
+  or yields, and do not substitute the cost of a registered fallback stub.
 - **Bulk-BIF continuation residuals.** The process-owned CPU continuation seam
   and `jiffy:encode/{1,2}` and `jiffy:decode/{1,2}` are complete: slices charge
   completed work, retained terms are GC roots, and real-BEAM interleaving tests

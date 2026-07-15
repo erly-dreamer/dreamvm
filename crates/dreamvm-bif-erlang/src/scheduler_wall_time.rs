@@ -69,9 +69,12 @@
 //! - once enabled, `statistics(scheduler_wall_time)` is a list of
 //!   `{SchedulerId, ActiveTime, TotalTime}` with 1-based ids and
 //!   `ActiveTime =< TotalTime` for every entry.
+//! - with `+S 4:2 +SDcpu 2 +SDio 3`, the list contains four normal and two
+//!   dirty-CPU records. Reducing the online count does not remove either
+//!   offline normal scheduler.
 //!
-//! OTP returns 64 entries (32 normal + dirty schedulers); DREAM returns one
-//! entry per online normal scheduler (`1..=N` for the `+S` count, a single
+//! OTP returns normal and dirty-CPU entries; DREAM returns one entry per total
+//! normal scheduler (`1..=N` for the `+S N:M` total, a single
 //! `{1, _, _}` at the shipped N=1 default; no dirty schedulers). The triple
 //! shape and the `Active <= Total` invariant are asserted by the unit tests
 //! below; the `1..=N` enumeration is asserted by `gathers_all_n_schedulers`.
@@ -191,8 +194,8 @@ pub fn total_us_since_enable(vm: &VmRegistries) -> u64 {
 /// clamped to `TotalTime` so clock skew between the slot timer and the wall
 /// epoch can never produce a ratio above 1.0.
 ///
-/// EVERY online scheduler appears in the list, `1..=N` where `N` is
-/// [`VmRegistries::online_schedulers`] (the runtime-plumbed `+S` count). A
+/// EVERY normal scheduler appears in the list, `1..=N` where `N` is
+/// [`VmRegistries::total_schedulers`] (the fixed `+S N:M` total). A
 /// scheduler that flushed no busy time this interval appears with
 /// `ActiveTime = 0` -- matching OTP, which gathers one record per scheduler
 /// regardless of activity. At the shipped N=1 default this is the single
@@ -219,12 +222,12 @@ pub fn statistics_result_on(vm: &VmRegistries) -> Term {
         return atom("undefined");
     }
 
-    // OTP gathers one record PER online scheduler -- `erl_process.c`'s
+    // OTP gathers one record PER normal scheduler -- `erl_process.c`'s
     // `erts_get_sched_wall_time` writes a record for every scheduler, and
     // `erts_internal:gather_sched_wall_time_result/1` collects all N into the
     // list, with `Active=0` for any scheduler that was idle this interval. We
-    // mirror that exactly: enumerate `1..=N` (the online-scheduler count plumbed
-    // in by the runtime at pool startup) rather than only the schedulers that
+    // mirror that exactly: enumerate `1..=N` (the fixed total-scheduler count
+    // plumbed in by the runtime at pool startup) rather than only schedulers that
     // happened to flush busy time. An idle scheduler thus still appears with
     // `Active=0`. At the shipped N=1 default this is the single
     // `{1, Active, Total}` entry, identical to the historical behaviour; the
@@ -237,7 +240,7 @@ pub fn statistics_result_on(vm: &VmRegistries) -> Term {
         map.clone()
     };
     let n = vm
-        .online_schedulers
+        .total_schedulers
         .load(Ordering::Relaxed)
         .max(1) // never emit an empty list: at least the main scheduler.
         .min(u32::MAX as usize) as u32;
@@ -292,6 +295,7 @@ mod tests {
             // Restore the shipped N=1 default so a sibling test (and the real
             // runtime fallback) starts from a single-scheduler view.
             vm.online_schedulers.store(1, Ordering::Relaxed);
+            vm.total_schedulers.store(1, Ordering::Relaxed);
         }
     }
 
@@ -361,10 +365,10 @@ mod tests {
         let _r = ResetOnDrop;
         set_enabled(true);
         let vm = current_or_fallback();
-        // Two online schedulers so both recorded entries are enumerated; the
+        // Two total schedulers so both recorded entries are enumerated; the
         // `ResetOnDrop` restores N=1 for siblings.
         use std::sync::atomic::Ordering;
-        vm.online_schedulers.store(2, Ordering::Relaxed);
+        vm.total_schedulers.store(2, Ordering::Relaxed);
 
         // Record busy time for two schedulers. Total wall is tiny (just elapsed
         // since enable), so the per-scheduler active is clamped to it -- still a
@@ -422,10 +426,12 @@ mod tests {
         let vm = current_or_fallback();
         use std::sync::atomic::Ordering;
 
-        // Three online schedulers (+S3), but only scheduler 2 recorded activity.
-        // OTP gathers one record PER scheduler regardless of activity, so the
-        // result must list all three (1, 2, 3) with 1 and 3 idle (Active=0).
-        vm.online_schedulers.store(3, Ordering::Relaxed);
+        // Three total schedulers but only one online (`+S 3:1`), and only
+        // scheduler 2 has recorded activity. OTP gathers one record PER normal
+        // scheduler regardless of online state or activity, so the result must
+        // list all three (1, 2, 3) with 1 and 3 idle (Active=0).
+        vm.total_schedulers.store(3, Ordering::Relaxed);
+        vm.online_schedulers.store(1, Ordering::Relaxed);
         record_active(&vm, 2, 250);
 
         let res = statistics_result();
@@ -433,7 +439,7 @@ mod tests {
         assert_eq!(
             items.len(),
             3,
-            "one entry per online scheduler, got {items:?}"
+            "one entry per normal scheduler, got {items:?}"
         );
 
         let (id1, active1, total1) = triple_ints(&items[0]);
@@ -459,7 +465,7 @@ mod tests {
         let _r = ResetOnDrop;
         set_enabled(true);
         let vm = current_or_fallback();
-        // The shipped default: online_schedulers == 1. Even with activity
+        // The shipped default: total_schedulers == 1. Even with activity
         // recorded for a (nonexistent at N=1) scheduler 2, only `1..=1` is
         // enumerated -- exactly one entry, identical to the historical behaviour.
         record_active(&vm, 1, 400);
@@ -468,6 +474,6 @@ mod tests {
         let items = list_elems(&res);
         assert_eq!(items.len(), 1, "N=1 default yields exactly one entry");
         let (id, _active, _total) = triple_ints(&items[0]);
-        assert_eq!(id, 1, "the single online scheduler");
+        assert_eq!(id, 1, "the single normal scheduler");
     }
 }

@@ -354,23 +354,7 @@ pub struct VmRegistries {
 
     /// The number of online normal schedulers (`+S N:M`), `1` by default.
     ///
-    /// Set once by the scheduler runtime at pool startup
-    /// (`Scheduler::set_scheduler_counts`). Read by
-    /// `statistics(scheduler_wall_time)` to enumerate `1..=N` so that EVERY
-    /// online scheduler appears in the result list -- with `Active=0` for the
-    /// idle ones -- matching OTP, which gathers one record per scheduler
-    /// regardless of whether it accumulated busy time.
-    ///
-    /// A single `Relaxed` atomic: one writer (the boot-time pool setup) and
-    /// one reader (the BIF gather). At the shipped N=1 default this is `1`, so
-    /// the `1..=N` enumeration yields the single `{1, Active, Total}` entry,
-    /// identical to the historical single-scheduler behaviour.
-    ///
-    /// OTP source: `erts/preloaded/src/erts_internal.erl`'s
-    /// `gather_sched_wall_time_result/1` walks the per-scheduler records that
-    /// `erl_process.c::erts_get_sched_wall_time` produced -- one per scheduler.
-    ///
-    /// This is also the mutable ONLINE count that
+    /// Set at scheduler-pool startup, then adjusted when
     /// `erlang:system_flag(schedulers_online, N)` writes and
     /// `erlang:system_info(schedulers_online)` reads back (bounded by
     /// [`Self::total_schedulers`]). At boot online == total (OTP's default:
@@ -383,6 +367,11 @@ pub struct VmRegistries {
     /// `1` by default. Fixed at pool startup by
     /// `Scheduler::set_scheduler_counts`; never changes at runtime (OTP: the
     /// online count is adjustable, the total is not).
+    ///
+    /// `statistics(scheduler_wall_time | microstate_accounting)` enumerates
+    /// this fixed total rather than [`Self::online_schedulers`]. OTP gathers a
+    /// record from every normal scheduler, including schedulers currently
+    /// offline under `+S N:M` or `system_flag(schedulers_online, M)`.
     ///
     /// The validation upper bound for `erlang:system_flag(schedulers_online, N)`:
     /// OTP's `erts_set_schedulers_online` rejects `N < 1` and

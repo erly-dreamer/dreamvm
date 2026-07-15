@@ -180,10 +180,24 @@ receives their replies in Erlang (`erlang.erl::au_mem_data/1`,
 `erl_alloc.c::erts_request_alloc_info`). A pinned oracle remains flat when the
 live-process count grows, so DREAM does not add a process-count continuation
 that OTP does not have. Atom- and list-shaped `memory/1` arguments capture
-before category validation, like OTP; the scalar fallback does not. The
-asynchronous `statistics(scheduler_wall_time | microstate_accounting |
-garbage_collection | io)` gatherers still need explicit continuation contracts;
-their synchronous DREAM projections must not be assigned invented costs.
+before category validation, like OTP; the scalar fallback does not.
+
+The statistics gather audit follows the work DREAM actually performs.
+`scheduler_wall_time` and `microstate_accounting` clone their per-scheduler
+state and construct one record per total normal scheduler, including offline
+schedulers; they charge one additional reduction per record. The disabled
+wall-time fast path remains baseline-only. `garbage_collection` and `io` read
+fixed VM-local atomic aggregates and remain baseline-only.
+
+OTP implements these four keys as request fan-outs followed by Erlang receive
+loops. Its BIF trap transfers control to the gather function but does not by
+itself force a schedule-out; the caller parks only while a scheduler reply is
+unavailable. DREAM has no remote replies to await: its GC and I/O aggregates
+are constant-time, and its wall-time and microstate snapshots are immediately
+available from the current VM. A synthetic continuation would therefore add a
+state transition that does not correspond to DREAM work. The scheduler count
+is configuration-bounded, and proportional construction is charged at the
+runtime-intercept seam for both direct calls and external funs.
 
 `dreamvm:native_info/0` and continuation-form `native_info/1` are additive
 DREAM APIs with no OTP cost to copy. They charge one additional reduction per

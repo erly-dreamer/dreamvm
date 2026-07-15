@@ -7675,6 +7675,33 @@ fn dispatch_runtime_bif(
             },
         );
     }
+    // `erlang:statistics/1` has two scheduler-proportional snapshot arms.
+    // Keep their observed work attached to the runtime-intercept outcome; the
+    // generic Erlang fan-out below carries only a `Result` and is intentionally
+    // baseline-only apart from fixed wrapper costs.
+    if module_name == "erlang" && func_name == "statistics" && arity == 1 {
+        let key = match args[0].view() {
+            ReprView::Atom(a) => a.atom().as_str().to_string(),
+            _ => {
+                return Some(RuntimeBifDispatch::baseline(Err(
+                    Exception::badarg_no_interner(),
+                )));
+            }
+        };
+        return Some(
+            match dispatch::runtime_statistics::statistics_value(
+                &key,
+                ctx,
+                caller.current_slot_reductions,
+            ) {
+                Some(outcome) => RuntimeBifDispatch {
+                    result: Ok(outcome.term),
+                    extra_reductions: outcome.extra_reductions,
+                },
+                None => RuntimeBifDispatch::baseline(Err(Exception::badarg_no_interner())),
+            },
+        );
+    }
     // `erlang:memory/*` owns a proportional VM-state scan and therefore
     // returns its observed work alongside the value. Keep that explicit at
     // the runtime-intercept seam instead of hiding it in the baseline-only
@@ -7692,17 +7719,11 @@ fn dispatch_runtime_bif(
             });
         }
     }
-    dispatch_erlang_runtime_bif(
-        func_name,
-        arity,
-        args,
-        ctx,
-        bif_resolver,
-        caller.current_slot_reductions,
-    )
-    .map(|result| RuntimeBifDispatch {
-        result,
-        extra_reductions: erlang_runtime_extra_reductions(func_name, arity),
+    dispatch_erlang_runtime_bif(func_name, arity, args, ctx, bif_resolver).map(|result| {
+        RuntimeBifDispatch {
+            result,
+            extra_reductions: erlang_runtime_extra_reductions(func_name, arity),
+        }
     })
 }
 
@@ -7732,7 +7753,6 @@ fn dispatch_erlang_runtime_bif(
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
     bif_resolver: &impl dreamvm_ir::BifResolver,
-    current_slot_reductions: u64,
 ) -> Option<Result<Term, Exception>> {
     // Fan-out: try each sub-dispatcher in turn.
     // code-loading arms (module_loaded, check_process_code, get_module_info,
@@ -7850,17 +7870,6 @@ fn dispatch_erlang_runtime_bif(
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
             match dispatch::runtime_system_info::system_info_value(&key, ctx) {
-                Some(v) => Some(Ok(v)),
-                None => Some(Err(Exception::badarg_no_interner())),
-            }
-        }
-        ("statistics", 1) => {
-            let key = match args[0].view() {
-                ReprView::Atom(a) => a.atom().as_str().to_string(),
-                _ => return Some(Err(Exception::badarg_no_interner())),
-            };
-            match dispatch::runtime_statistics::statistics_value(&key, ctx, current_slot_reductions)
-            {
                 Some(v) => Some(Ok(v)),
                 None => Some(Err(Exception::badarg_no_interner())),
             }

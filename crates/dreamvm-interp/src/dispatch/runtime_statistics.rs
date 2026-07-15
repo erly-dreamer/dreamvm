@@ -1,12 +1,35 @@
 //! `erlang:statistics/1` BIF handler.
 //!
 //! Provides `statistics_value` which maps an `erlang:statistics/1` key to its
-//! BEAM-faithful value. VM totals, epochs, and destructive last-call state are
+//! BEAM-faithful value and reports any scheduler-proportional work performed
+//! while building it. VM totals, epochs, and destructive last-call state are
 //! owned by the current VM's typed `RuntimeMetrics`.
 
 use dreamvm_term::Term;
 
 use crate::ProcessBifCtx;
+
+/// A recognised statistics value and work beyond the ordinary BIF-call cost.
+pub(crate) struct StatisticsValue {
+    pub(crate) term: Term,
+    pub(crate) extra_reductions: u32,
+}
+
+impl StatisticsValue {
+    fn baseline(term: Term) -> Self {
+        Self {
+            term,
+            extra_reductions: 0,
+        }
+    }
+
+    fn scheduler_snapshot(term: Term, schedulers_visited: usize) -> Self {
+        Self {
+            term,
+            extra_reductions: schedulers_visited.min(u32::MAX as usize) as u32,
+        }
+    }
+}
 
 /// Return the value for a recognised `erlang:statistics/1` key. Returns
 /// `None` for an unrecognised key so the dispatch loop raises `badarg`.
@@ -16,7 +39,7 @@ pub(crate) fn statistics_value(
     key: &str,
     ctx: &ProcessBifCtx<'_>,
     current_slot_reductions: u64,
-) -> Option<Term> {
+) -> Option<StatisticsValue> {
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
     let tuple = |elems: Vec<Term>| Term::tuple(elems);
     let int = |n: i64| Term::from(n);
@@ -79,7 +102,7 @@ pub(crate) fn statistics_value(
         list
     };
 
-    match key {
+    let term = match key {
         // `{TotalWallMs, DeltaWallMs}`
         "wall_clock" => {
             let (total, delta) = runtime_metrics.wall_clock();
@@ -261,7 +284,16 @@ pub(crate) fn statistics_value(
         // `gather_sched_wall_time_result`; underlying data from
         // `erts/emulator/beam/erl_process.c::erts_get_sched_wall_time`.
         "scheduler_wall_time" | "scheduler_wall_time_all" => {
-            Some(dreamvm_bif_erlang::scheduler_wall_time::statistics_result())
+            let term = dreamvm_bif_erlang::scheduler_wall_time::statistics_result();
+            if matches!(term.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "undefined")
+            {
+                return Some(StatisticsValue::baseline(term));
+            }
+            let schedulers = runtime_vm
+                .total_schedulers
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .max(1);
+            return Some(StatisticsValue::scheduler_snapshot(term, schedulers));
         }
         // microstate accounting: per-scheduler thread-state timing.
         //
@@ -274,7 +306,14 @@ pub(crate) fn statistics_value(
         //
         // OTP source: `erl_bif_info.c::statistics_1` (`am_microstate_accounting`)
         // -> `erts_msacc_gather`.
-        "microstate_accounting" => Some(dreamvm_bif_erlang::msacc::statistics_result()),
+        "microstate_accounting" => {
+            let term = dreamvm_bif_erlang::msacc::statistics_result();
+            let schedulers = runtime_vm
+                .total_schedulers
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .max(1);
+            return Some(StatisticsValue::scheduler_snapshot(term, schedulers));
+        }
 
         // `{N1, N2, ...}` -- run queue lengths as a TUPLE (one element per run queue).
         //
@@ -299,8 +338,10 @@ pub(crate) fn statistics_value(
             ))
         }
 
-        _ => None,
-    }
+        _ => return None,
+    };
+
+    term.map(StatisticsValue::baseline)
 }
 
 // ---------------------------------------------------------------------------
@@ -331,7 +372,7 @@ mod tests {
         let _pid = process_table.spawn(SpawnOpts::default());
         let process_bif_table = ProcessBifTable::new();
         let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        super::statistics_value(key, &ctx, 0)
+        super::statistics_value(key, &ctx, 0).map(|outcome| outcome.term)
     }
 
     fn stats_on(
@@ -345,9 +386,41 @@ mod tests {
         let process_bif_table = ProcessBifTable::new();
         let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         dreamvm_bif_erlang::vm_registries::set_current_vm(vm);
-        let result = super::statistics_value(key, &ctx, in_flight).expect("known statistics key");
+        let result = super::statistics_value(key, &ctx, in_flight)
+            .expect("known statistics key")
+            .term;
         dreamvm_bif_erlang::vm_registries::clear_current_vm();
         result
+    }
+
+    fn stats_with_work_on(
+        vm: Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>,
+        key: &str,
+    ) -> (Term, u32) {
+        let atom_table = Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        dreamvm_bif_erlang::vm_registries::set_current_vm(vm);
+        let outcome = super::statistics_value(key, &ctx, 0).expect("known statistics key");
+        dreamvm_bif_erlang::vm_registries::clear_current_vm();
+        (outcome.term, outcome.extra_reductions)
+    }
+
+    fn list_len(term: &Term) -> usize {
+        let mut len = 0;
+        let mut cursor = term.clone();
+        loop {
+            match cursor.view() {
+                ReprView::Cons(_, tail) => {
+                    len += 1;
+                    cursor = tail.clone();
+                }
+                ReprView::Nil => return len,
+                other => panic!("statistics result must be a proper list: {other:?}"),
+            }
+        }
     }
 
     fn stats_pair(term: &Term) -> (i64, i64) {
@@ -406,6 +479,49 @@ mod tests {
             (0, 0),
             "a new VM must not inherit the dropped VM's total or baseline"
         );
+    }
+
+    #[test]
+    fn scheduler_snapshots_include_offline_schedulers_and_charge_entries_visited() {
+        use std::sync::atomic::Ordering;
+
+        use dreamvm_bif_erlang::vm_registries::VmRegistries;
+
+        let vm = Arc::new(VmRegistries::new());
+        vm.total_schedulers.store(4, Ordering::Relaxed);
+        vm.online_schedulers.store(2, Ordering::Relaxed);
+        vm.wall_time_enabled.store(true, Ordering::Relaxed);
+        *vm.sched_wall_enabled_at.lock().unwrap() = Some(std::time::Instant::now());
+
+        let (wall_time, wall_time_work) =
+            stats_with_work_on(Arc::clone(&vm), "scheduler_wall_time");
+        assert_eq!(
+            list_len(&wall_time),
+            4,
+            "offline normal schedulers remain visible"
+        );
+        assert_eq!(wall_time_work, 4, "one work unit per snapshot entry");
+
+        let (msacc, msacc_work) = stats_with_work_on(vm, "microstate_accounting");
+        assert_eq!(
+            list_len(&msacc),
+            4,
+            "offline normal schedulers remain visible"
+        );
+        assert_eq!(msacc_work, 4, "one work unit per snapshot entry");
+    }
+
+    #[test]
+    fn disabled_scheduler_wall_time_does_not_charge_snapshot_work() {
+        use std::sync::atomic::Ordering;
+
+        use dreamvm_bif_erlang::vm_registries::VmRegistries;
+
+        let vm = Arc::new(VmRegistries::new());
+        vm.total_schedulers.store(4, Ordering::Relaxed);
+        let (value, work) = stats_with_work_on(vm, "scheduler_wall_time");
+        assert!(matches!(value.view(), ReprView::Atom(a) if a.atom().as_str() == "undefined"));
+        assert_eq!(work, 0, "the disabled fast path does not scan schedulers");
     }
 
     // MS-1: statistics(run_queues) -- MISSING key; OTP returns a tuple.

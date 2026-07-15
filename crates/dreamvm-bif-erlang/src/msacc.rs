@@ -17,6 +17,14 @@
 //!
 //! # The faithful subset DREAM accounts
 //!
+//! DREAM emits one record for every total normal scheduler, including an
+//! offline scheduler under `+S N:M`. OTP additionally reports its dirty,
+//! async, auxiliary, and poll threads. DREAM has no equivalent scheduler
+//! classes to measure, so it does not fabricate records for them. A pinned
+//! OTP probe with `+S 4:2 +SDcpu 2 +SDio 3` reports four `scheduler` records
+//! among twelve VM-thread records, confirming that the normal span follows the
+//! fixed total rather than the online count.
+//!
 //! OTP's default (non-extended) build defines 7 states:
 //! `aux`, `check_io`, `emulator`, `gc`, `other`, `port`, `sleep`
 //! (`erl_msacc.h:61-67`). DREAM's scheduler run-loop maps cleanly onto a
@@ -315,7 +323,7 @@ fn reset_counters(vm: &crate::vm_registries::VmRegistries) {
 
 /// Build the `statistics(microstate_accounting)` result.
 ///
-/// Always returns a list of one `#{type, id, counters}` map per online
+/// Always returns a list of one `#{type, id, counters}` map per normal
 /// scheduler:
 ///
 /// ```erlang
@@ -345,7 +353,7 @@ fn reset_counters(vm: &crate::vm_registries::VmRegistries) {
 /// The counters accumulate only while [`is_enabled`] holds (the scheduler slot
 /// loop gates the per-slot flush on the flag -- the zero-cost-when-disabled
 /// contract is unchanged); this gather reads whatever the map holds and fills
-/// any online scheduler that never flushed with a zeroed counter map, exactly
+/// any normal scheduler that never flushed with a zeroed counter map, exactly
 /// as `scheduler_wall_time` enumerates `1..=N` with `Active=0` for idle
 /// schedulers.
 ///
@@ -364,12 +372,12 @@ pub fn statistics_result() -> Term {
         map.clone()
     };
 
-    // Enumerate every online scheduler `1..=N` (never an empty list: at least
+    // Enumerate every normal scheduler `1..=N` (never an empty list: at least
     // the main scheduler), filling the ones that never accumulated with zeroed
     // counters -- the same `1..=N`-with-idle-fill shape `scheduler_wall_time`
     // uses so the result matches OTP's one-record-per-thread contract.
     let n = vm
-        .online_schedulers
+        .total_schedulers
         .load(Ordering::Relaxed)
         .max(1)
         .min(u32::MAX as usize) as u32;
@@ -451,6 +459,9 @@ mod tests {
             // Disable + clear so a sibling test starts clean.
             let _ = set_enabled(Some(false));
             let _ = set_enabled(None);
+            current_or_fallback()
+                .total_schedulers
+                .store(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -462,11 +473,11 @@ mod tests {
         // Disabled + counters cleared (reset).
         set_enabled(Some(false));
         set_enabled(None);
-        // Pin the online-scheduler count so the enumeration is deterministic
+        // Pin the total-scheduler count so the enumeration is deterministic
         // against the shared fallback VM (sibling tests may have stored a
         // different value).
         current_or_fallback()
-            .online_schedulers
+            .total_schedulers
             .store(1, Ordering::Relaxed);
         let res = statistics_result();
         // A standard (msacc-compiled-in) OTP build returns a LIST from
@@ -512,7 +523,7 @@ mod tests {
         let _r = ResetOnDrop;
         set_enabled(Some(true)); // enable also clears counters
         current_or_fallback()
-            .online_schedulers
+            .total_schedulers
             .store(1, Ordering::Relaxed);
         let res = statistics_result();
         // No scheduler has flushed yet -> one zeroed scheduler map (OTP gathers
@@ -532,11 +543,11 @@ mod tests {
         let _g = MSACC_GUARD.lock().unwrap();
         let _r = ResetOnDrop;
         set_enabled(Some(true));
-        // Pin the online-scheduler count so exactly one entry (scheduler 1, the
+        // Pin the total-scheduler count so exactly one entry (scheduler 1, the
         // one we flush into) is enumerated, deterministic against the shared
         // fallback VM.
         current_or_fallback()
-            .online_schedulers
+            .total_schedulers
             .store(1, Ordering::Relaxed);
 
         // Flush a scheduler accumulator with some emulator + gc time. The
@@ -592,7 +603,7 @@ mod tests {
         let _r = ResetOnDrop;
         set_enabled(Some(true));
         let vm = current_or_fallback();
-        vm.online_schedulers.store(1, Ordering::Relaxed);
+        vm.total_schedulers.store(1, Ordering::Relaxed);
         let mut acc = SlotAccumulator::new();
         acc.record(MsaccState::Emulator, 5000);
         acc.flush_into(&vm, 1);

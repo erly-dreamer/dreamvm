@@ -1487,10 +1487,8 @@ impl Scheduler {
         // while TOTAL starts at `N`; `erlang:system_flag(schedulers_online, K)`
         // later adjusts the online cell against the fixed total (see
         // `system_flag/2`'s `schedulers_online` arm).
-        // `online_schedulers` also drives `statistics(scheduler_wall_time)`'s
-        // `1..=N` enumeration (one record per online scheduler, Active=0 for the
-        // idle ones -- OTP's one-record-per-scheduler gather). Single writer
-        // (boot-time pool setup), Relaxed reads in the BIFs; never races.
+        // Statistics gathers enumerate `total_schedulers`, not this mutable
+        // online count: OTP includes offline normal schedulers in its replies.
         self.env
             .vm_registries
             .online_schedulers

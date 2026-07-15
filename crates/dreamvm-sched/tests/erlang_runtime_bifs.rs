@@ -234,16 +234,21 @@ fn drive_caller_with_max_processes(dir: &Path, caller: &str, max_processes: u32)
     panic!("entry did not reach a terminal state in 50000 slots")
 }
 
-/// `drive_caller` that first sets the runtime online-scheduler count to
-/// `n` (`+S n`). Used by the multi-scheduler `scheduler_wall_time`
+/// `drive_caller` that first sets the runtime total and online scheduler counts
+/// to `n` (`+S n`). Used by the multi-scheduler `scheduler_wall_time`
 /// differential: at `+S>1` OTP returns one `{Id, Active, Total}` entry per
-/// online scheduler, with `Active=0` for idle ones. This harness drives a
+/// normal scheduler, with `Active=0` for idle ones. This harness drives a
 /// single scheduler thread (only scheduler 1 ever records busy time), so it
 /// directly exercises the idle-schedulers-report-zero enumeration.
 fn drive_caller_with_scheduler_count(dir: &Path, caller: &str, n: u32) -> Term {
+    drive_caller_with_scheduler_counts(dir, caller, n, n)
+}
+
+/// `drive_caller` with separate total and online scheduler counts (`+S N:M`).
+fn drive_caller_with_scheduler_counts(dir: &Path, caller: &str, total: u32, online: u32) -> Term {
     let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
-    sched.set_scheduler_count(n);
+    sched.set_scheduler_counts(total, online);
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
@@ -2971,7 +2976,7 @@ fn scheduler_wall_time_enable_returns_accumulator_list() {
 }
 
 /// At `+S3`, `erlang:statistics(scheduler_wall_time)` returns one entry per
-/// online scheduler (ids 1, 2, 3), with `Active=0` for the idle ones --
+/// normal scheduler (ids 1, 2, 3), with `Active=0` for the idle ones --
 /// matching OTP's one-record-per-scheduler gather
 /// (`erl_process.c::erts_get_sched_wall_time`). This harness drives a single
 /// scheduler thread, so only scheduler 1 records busy time; 2 and 3 are idle
@@ -3029,7 +3034,93 @@ fn scheduler_wall_time_reports_all_schedulers_at_plus_s3() {
     assert_eq!(
         ids,
         vec![1, 2, 3],
-        "+S3 must report one entry per online scheduler (ids 1,2,3)"
+        "+S3 must report one entry per normal scheduler (ids 1,2,3)"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// OTP gathers statistics from every normal scheduler, including schedulers
+/// parked by `+S N:M`. With four total and two online schedulers, both
+/// scheduler wall-time and DREAM's normal-scheduler msacc subset therefore
+/// contain four records rather than two.
+#[test]
+fn scheduler_statistics_include_offline_schedulers_at_plus_s4_2() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("statistics-plus-s4-2");
+
+    compile(
+        &erlc,
+        &dir,
+        "statistics_s4_2",
+        "-module(statistics_s4_2).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             _ = erts_internal:scheduler_wall_time(true),\n\
+             SWT = erlang:statistics(scheduler_wall_time),\n\
+             MSA = erlang:statistics(microstate_accounting),\n\
+             Result = {erlang:system_info(schedulers),\n\
+                       erlang:system_info(schedulers_online),\n\
+                       erlang:length(SWT), erlang:length(MSA)},\n\
+             _ = erts_internal:scheduler_wall_time(false),\n\
+             Result.\n",
+    );
+
+    let value = drive_caller_with_scheduler_counts(&dir, "statistics_s4_2", 4, 2);
+    let ReprView::Tuple(fields) = value.view() else {
+        panic!("statistics fixture must return a tuple, got {value:?}");
+    };
+    let values: Vec<i64> = fields
+        .iter()
+        .map(|field| match field.view() {
+            ReprView::Int(value) => value,
+            other => panic!("statistics fixture field must be an integer, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(values, vec![4, 2, 4, 4]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Scheduler snapshot work is charged through the shared runtime-intercept
+/// seam, including invocation through an external fun. Increasing the fixed
+/// scheduler set from one to four adds exactly the three additional records
+/// the gather constructs.
+#[test]
+fn scheduler_statistics_charge_each_snapshot_record_through_external_fun() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP not installed");
+        return;
+    };
+    let dir = unique_tmpdir("statistics-reductions");
+
+    compile(
+        &erlc,
+        &dir,
+        "statistics_reductions",
+        "-module(statistics_reductions).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Gather = fun erlang:statistics/1,\n\
+             {Before, _} = erlang:statistics(exact_reductions),\n\
+             _ = Gather(microstate_accounting),\n\
+             {After, _} = erlang:statistics(exact_reductions),\n\
+             After - Before.\n",
+    );
+
+    let one = drive_caller_with_scheduler_count(&dir, "statistics_reductions", 1);
+    let four = drive_caller_with_scheduler_count(&dir, "statistics_reductions", 4);
+    let int = |term: Term| match term.view() {
+        ReprView::Int(value) => value,
+        other => panic!("reduction fixture must return an integer, got {other:?}"),
+    };
+    assert_eq!(
+        int(four) - int(one),
+        3,
+        "four schedulers construct and charge three more records than one"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
