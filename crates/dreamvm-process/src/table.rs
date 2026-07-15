@@ -7204,7 +7204,13 @@ impl ProcessTable {
     pub fn expire_timers(&mut self, now: u64) -> usize {
         let fired = self.timers.expire(now);
         let count = fired.len();
-        for (dest, msg, timer_ref, kind) in fired {
+        for dreamvm_timer::FiredTimer {
+            dest,
+            msg,
+            timer_ref,
+            kind,
+        } in fired
+        {
             // A receive-after timer (`receive ... after T`) delivers NO message:
             // it just resumes the waiting process past its receive block. The
             // resume IP was stashed on the process when the timer was armed

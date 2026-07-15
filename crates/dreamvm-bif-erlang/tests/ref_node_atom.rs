@@ -1,28 +1,20 @@
-//! Tests for task #68: ref / timer-ref node atom follows live node identity.
+//! Reference node identity across BIF, monitor, and timer minting.
 //!
-//! The three ref-minting paths -- `make_ref/0`, `fresh_ref` (monitor refs),
-//! and `TimerWheel::start` (timer refs) -- must carry `nonode@nohost` before
-//! distribution is up, and the live node atom once distribution is seeded.
+//! Refs minted before distribution use `nonode@nohost`. A VM constructed with
+//! a node name uses that identity for refs minted by its process table.
 //!
 //! # Binary isolation
 //!
-//! This file is a standalone test binary so the `seed_live_node` call (which
-//! writes a `OnceLock` and cannot be undone within a process) does not bleed
-//! into the sibling `time_bifs.rs` binary, which relies on the "no live node
-//! seeded" state for its `make_ref_values_are_unique` test.
-//!
-//! # Pre-seed coverage
-//!
-//! `make_ref/0` before dist-up (i.e. `nonode@nohost` node atom) is exercised
-//! by `time_bifs::make_ref_values_are_unique` in the sibling binary, which
-//! never calls `seed_live_node`. Only the post-seed path is exercised here.
+//! This is a standalone test binary because `seed_live_node` writes a
+//! process-wide `OnceLock`. Keeping it isolated preserves the unseeded clock
+//! and identity assumptions in `time_bifs.rs`.
 
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, VmRegistries, lifecycle::seed_live_node, vm_registries};
 use dreamvm_error::NativeOutcome;
-use dreamvm_process::{PidGenerator, ProcessTable, SpawnOpts};
+use dreamvm_process::{PidGenerator, ProcessTable};
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use dreamvm_timer::{DeliveryKind, TimerWheel};
 use erly_symbols::Atom;
@@ -123,45 +115,6 @@ fn timer_ref_with_node_carries_live_atom() {
     );
 }
 
-/// `TimerWheel::set_node` updates future refs without touching already-minted ones.
-#[test]
-fn timer_ref_set_node_updates_future_refs() {
-    let dest = Term::int(0);
-    let mut w = TimerWheel::new();
-    // Mint one ref with the default nonode@nohost.
-    let r_before = w.start(
-        0,
-        1000,
-        OffHeapTerm::detach(&dest),
-        OffHeapTerm::detach(&dest),
-        DeliveryKind::Bare,
-    );
-    assert_eq!(r_before.node().as_str(), "nonode@nohost");
-
-    // Update the node atom.
-    w.set_node(atom("updated@host"));
-
-    // A newly-minted ref carries the updated atom.
-    let r_after = w.start(
-        0,
-        1000,
-        OffHeapTerm::detach(&dest),
-        OffHeapTerm::detach(&dest),
-        DeliveryKind::Bare,
-    );
-    assert_eq!(
-        r_after.node().as_str(),
-        "updated@host",
-        "set_node must affect future timer refs"
-    );
-    // The already-minted ref is unchanged.
-    assert_eq!(
-        r_before.node().as_str(),
-        "nonode@nohost",
-        "set_node must not retroactively modify already-minted refs"
-    );
-}
-
 /// `ProcessTable::with_pid_gen` propagates the pid-generator's node atom into
 /// the `TimerWheel` it creates -- so a named scheduler's timer refs carry the
 /// live node atom.
@@ -171,11 +124,16 @@ fn process_table_with_pid_gen_seeds_timer_wheel_node() {
     let pid_gen = PidGenerator::new(live_node.clone());
     let mut table = ProcessTable::with_pid_gen(pid_gen, Arc::new(AtomTable::default()));
 
-    // Spawn a dummy process so we have a valid dest pid.
-    let _dummy = table.spawn(SpawnOpts::default());
-
+    let value = Term::int(0);
+    let timer_ref = table.timers_mut().start(
+        0,
+        1_000,
+        OffHeapTerm::detach(&value),
+        OffHeapTerm::detach(&value),
+        DeliveryKind::Bare,
+    );
     assert_eq!(
-        table.timers_mut().node_atom().as_str(),
+        timer_ref.node().as_str(),
         "sched@host",
         "ProcessTable::with_pid_gen must seed the timer wheel with the live node atom"
     );

@@ -14081,9 +14081,7 @@ mod tests {
 
     #[test]
     fn send_after_timer_kind_is_bare() {
-        // Verify the wheel stores DeliveryKind::Bare for send_after timers.
-        // Expiry with Bare kind delivers the raw message (no {timeout,...} wrap);
-        // the wheel records the kind and expire returns it in the fired quad.
+        // Expiry preserves the bare-delivery kind selected by send_after.
         let mut pt = make_table();
         let caller = make_pid();
         // Zero delay so it fires immediately on expire.
@@ -14098,9 +14096,9 @@ mod tests {
         let now = dreamvm_timer::now_ms();
         let fired = pt.timers_mut().expire(now);
         assert_eq!(fired.len(), 1);
-        let (_, _, _, kind) = &fired[0];
+        let kind = fired[0].kind;
         assert_eq!(
-            *kind,
+            kind,
             dreamvm_timer::DeliveryKind::Bare,
             "send_after must yield DeliveryKind::Bare on expiry"
         );
@@ -14350,9 +14348,8 @@ mod tests {
     /// gated only by `is_not_internal_ref` (`erl_hl_timer.c:2245`), and a ref
     /// minted before `setnode` stays internal afterwards.
     ///
-    /// This is the epoch-split regression guard: were the wheel restamped to the
-    /// live node name at bring-up (e.g. a stray `TimerWheel::set_node` wired into
-    /// the `net_kernel:start` path), post-dist mints would carry a node atom
+    /// This is the epoch-split regression guard: if the wheel identity were
+    /// changed at distribution bring-up, later mints would carry a node atom
     /// `normalize_timer_ref_for_lookup` does not recognize (it accepts only
     /// `pid_gen.node()` or the sentinel), and cancel/read would start missing.
     #[test]
