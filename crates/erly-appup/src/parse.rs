@@ -2,7 +2,7 @@
 //!
 //! Converts a `erly_etf::Term` (the result of OTP's `file:consult/1`
 //! re-encoded as ETF) into a typed [`Appup`]. Defaults are materialised
-//! on parse; consumers always see a fully-populated value.
+//! on parse; callers always see a fully-populated value.
 
 use erly_etf::{Sign, Term};
 use erly_symbols::Atom;

@@ -19,7 +19,7 @@ as a sum-type variant. The crate decides nothing about whether
 the instructions are *applicable* to a given module pair, *safe*
 under a given runtime, or *compatible* with the module graph;
 it surfaces the *shape* of the upgrade plan, normalised once so
-consumers do not redo the per-instruction sifting work.
+tool builders do not redo the per-instruction sifting work.
 
 This is the fourth crate of phase 6 (HCR safety primitives).
 `erly-appup` answers "what did the developer write down?";
@@ -92,15 +92,15 @@ pub struct VersionRegex(pub Vec<u8>);    // OTP says binary()
 `upgrades` and `downgrades` preserve source order (instead of
 keying by version) because OTP's `appup_search_for_version/2`
 walks the list **in source order** and stops at the first match.
-A consumer reordering the list would change the matcher's
+A caller reordering the list would change the matcher's
 behaviour for two overlapping regex entries; we preserve order
 to stay faithful to OTP's semantics. `BTreeMap` would lose this.
 
 `VersionRegex` carries raw bytes (OTP says `binary()`); the
 canonical interpretation is "compile against the OTP `re`
-module's PCRE syntax." erly-appup does not execute the regex --
+module's PCRE syntax." erly-appup does not execute the regex;
 it surfaces the bytes faithfully and leaves matcher choice to
-consumers (most will reach for `regex` or `pcre2`).
+tool builders (most will reach for `regex` or `pcre2`).
 
 `Instruction` enumerates every documented variant. Categories
 follow the appup doc:
@@ -193,7 +193,7 @@ BrutalPurge`, etc.) follow the appup doc verbatim. `from_term`
 materialises defaults during parsing. The supervisor shorthand
 `{update, Mod, supervisor}` follows OTP's `systools_rc`
 expansion and materialises as `static`, `default`, `{advanced,
-[]}`, brutal purges, and no dependencies. The consumer always
+[]}`, brutal purges, and no dependencies. The caller always
 sees a fully-populated `UpdateInstruction`, never a "this field
 is Default and you have to know what that means" sentinel.
 
@@ -248,15 +248,21 @@ pub enum ToplevelDetail {
 }
 ```
 
-Errors carry **no `Anno`** -- unlike `erly-spec`, `.appup` source
+Errors carry **no `Anno`**. Unlike `erly-spec`, `.appup` source
 text never reaches this crate. The Term we receive has no source
-positions; consumers that want positional diagnostics carry them
-in a parallel structure (out of scope here; lands when
-`erly-erl-term` does).
+positions; callers that want positional diagnostics carry them
+in a parallel structure. The `from_source_bytes` path collapses
+`erly-erl-term`'s typed `ParseError` into a flat `SourceParse`
+detail string (see design choices); structured position access
+means calling `erly_erl_term::parse_term` directly and routing
+the typed error yourself, then handing the parsed term to
+`from_term`. That round-trip is available today; what is out of
+scope here is a structured-position variant on this crate's own
+error enum.
 
 `UnknownInstructionTag` covers a tag we do not recognise (e.g. a
 future OTP extension). It is a `Result::Err`, not a panic;
-consumers can choose to skip-and-continue, log, or fail hard.
+callers can choose to skip-and-continue, log, or fail hard.
 `UnsupportedInstructionShape` covers a known tag with the wrong
 arity (e.g. a five-tuple `{update, ...}` that does not match any
 of the six accepted arities: 2, 3, 4, 6, 7, 8).
@@ -265,7 +271,7 @@ of the six accepted arities: 2, 3, 4, 6, 7, 8).
 (`PrePurge` not a recognised atom, `Timeout` not a positive
 integer / `default` / `infinity`, etc.). The `detail` string is
 human-readable; the fixed `tag` and `field` strings let
-consumers pattern-match programmatically.
+callers pattern-match programmatically.
 
 ## Out of scope
 
@@ -280,13 +286,18 @@ consumers pattern-match programmatically.
 - **Applicability checking.** Whether the appup's instructions
   are *appropriate* for the actual diff between two compiled
   modules (e.g. an `update` with `Change = soft` against a
-  module that needs `code_change/3`) is policy in a
-  higher-tier consumer.
+  module that needs `code_change/3`) is policy at a higher
+  tier, in an analyzer that holds both the appup and the
+  compiled beam pair.
 - **Regex matching against version strings.** Surfacing the
   regex bytes is in scope; executing them against a candidate
-  version is the consumer's call. Different consumers pick
-  different regex engines (`regex` vs `pcre2` vs OTP's `re`);
-  baking one in here is presumptuous.
+  version is a separate runtime concern. Different tool
+  builders pick different regex engines (`regex` vs `pcre2`
+  vs OTP's `re`), and OTP's `re` binds to a forked PCRE that
+  is not 100% upstream-PCRE-compatible. Baking one engine in
+  here would force a single choice on every caller. An
+  integrated matcher, if it earns its place, belongs in a
+  focused `erly-appup-match` sibling, not in this parser.
 - **Generating an appup from a module diff.** A `erly-appup-
   synth` crate (anticipated, not on the roadmap) would suggest
   appup instructions given a `ModuleDiff`. Different shape;
@@ -305,34 +316,26 @@ consumers pattern-match programmatically.
   (`Version` is "%VSN%") is acceptable -- we faithfully
   represent what we received.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002. A
-  `erly-appup-salsa` adapter is a focused sibling crate that
-  ships when its scope doc is nailed down and a consumer wants
-  one.
+  `erly-appup-salsa` adapter, if it earns its place, ships as
+  a focused sibling with its own scope doc.
 
 ### Deferred (with engineering reason)
 
-- **Pretty-printer comment preservation.** Tool-builder test:
-  a developer's `%% upgrade from 1.2.3` comment survives a
-  round-trip. Engineering reason: comments live in source
-  syntax; ETF terms have none. Comment-preserving round trips
-  belong in a future `erly-erl-term`-based parser that emits
-  a CST. Not v0.1.
-- **Regex-engine integration.** Tool-builder test: a consumer
-  asks "does this version match this VersionRegex?" via a
-  built-in helper. Engineering reason: see Out of domain;
-  picking a regex engine is presumptuous, and the OTP `re`
-  PCRE flavour is not 100% PCRE-compatible (Erlang's `re`
-  binds to a forked PCRE). If a consumer surfaces a real
-  matching need, a `erly-appup-match` adapter crate is the
-  right shape.
-- **OTP-version-bump real fixtures.** Tool-builder test: an
-  appup whose top-level `Vsn` differs across OTP versions.
-  Engineering reason: same constraint as `erly-beam-diff` --
-  the workspace pins a single OTP toolchain in `mise.toml`,
-  and multi-version fixture regeneration is the open
-  workspace-wide question. v0.1 ships single-toolchain
-  fixtures; multi-toolchain coverage follows whatever the
-  workspace settles on.
+- **Pretty-printer comment preservation.** A developer's
+  `%% upgrade from 1.2.3` comment would be expected to survive
+  a round-trip through parse then print. *Engineering reason:*
+  comments live in source syntax; ETF terms have none. The
+  `from_term` path receives a comment-stripped term by
+  construction. Comment-preserving round trips need a CST-
+  emitting parser layered on `erly-erl-term` (which has
+  landed, but only as a typed-term parser, not a CST); that
+  is a separate surface, not v0.1 of this crate.
+- **OTP-version-bump real fixtures.** *Engineering reason:*
+  same constraint as `erly-beam-diff`. The workspace pins a
+  single OTP toolchain in `mise.toml`, and multi-version
+  fixture regeneration is the open workspace-wide question.
+  v0.1 ships single-toolchain fixtures; multi-toolchain
+  coverage follows whatever the workspace settles on.
 
 ## Definition of done for v0.1
 
@@ -401,9 +404,9 @@ parsing their own appups.
   `from_term` walks the term once and constructs flat owned
   values; that is `O(n)` in the term node count.
 - Benchmarks: not earned. The crate is not in any hot loop;
-  consumers parse one appup per application per analysis pass.
-  If a future incremental analyzer surfaces a perf concern,
-  reconsider.
+  tool builders parse one appup per application per analysis
+  pass. If a future incremental analyzer surfaces a perf
+  concern, reconsider.
 
 ## Test strategy
 
@@ -477,13 +480,13 @@ No `unsafe`, no panics on user input.
    args as `Vec<Term>`. Map-keyed terms inside args have
    non-deterministic insertion order through some ETF
    encoders; we exclude them from the property generator
-   for v0.1. If a consumer surfaces a real `apply(M, F,
-   [Map])` appup, revisit.
+   for v0.1. If a real-world `apply(M, F, [Map])` appup
+   surfaces in the wild, revisit.
 4. **Comment-preserving CST.** The `from_term` shape loses
-   comments by construction (terms have none). When
-   `erly-erl-term` lands and a consumer wants comment-
-   preserving edits, a separate CST view is the right shape;
-   not this crate's surface.
+   comments by construction (terms have none). A CST-emitting
+   parser layered on `erly-erl-term` (which ships only a
+   typed-term parser today) is the right shape for comment-
+   preserving edits; not this crate's surface.
 5. **Fixture regeneration toolchain.** The xtask
    `gen-appup-fixtures` runs an escript identical in pattern to
    `gen-spec-fixtures`. It pins to the same `mise.toml` OTP
@@ -497,9 +500,9 @@ Four load-bearing decisions:
   `erly_etf::Term`; `from_source_bytes` composes
   `erly_erl_term::parse_term` with `from_term`. Source-
   parsing logic lives in a shared foundation (`erly-erl-term`),
-  not duplicated across three view crates -- this crate, plus
+  not duplicated across three view crates: this crate, plus
   `erly-relup` and `erly-release`. Both entries surface
-  the same `AppupError` so consumers can hand off to a single
+  the same `AppupError` so callers can hand off to a single
   error handler regardless of which entry they used.
 - **Flat-string `SourceParse { detail }` over structured
   `SourceParse(erly_erl_term::ParseError)`.** The source-
@@ -507,10 +510,10 @@ Four load-bearing decisions:
   type as a variant field, preserving line/col fields for
   programmatic extraction. The flat-string shape was chosen
   to keep this crate's public error surface decoupled from
-  erly-erl-term's internals -- if erly-erl-term's error
+  erly-erl-term's internals: if erly-erl-term's error
   type evolves, this crate's surface stays stable. Position
   information is still available as text in the message
-  (`"at line N, col M: ..."`). Consumers wanting structured
+  (`"at line N, col M: ..."`). Callers wanting structured
   position access call `erly_erl_term::parse_term` directly,
   route the typed error themselves, then call `from_term`
   on success.
@@ -520,13 +523,13 @@ Four load-bearing decisions:
   depends on which appears first. A `BTreeMap`-keyed
   representation would silently reorder and break compatibility
   with OTP's matcher. `Vec<VersionedInstructions>` is faithful
-  even though it loses cheap by-version lookup -- consumers
+  even though it loses cheap by-version lookup; callers
   needing that lookup compose their own helper.
 - **Materialised defaults.** OTP allows
   `{update, foo}` (six implicit defaults) and
   `{update, foo, dynamic, default, soft, brutal_purge,
   brutal_purge, []}` (everything explicit). The typed
   `UpdateInstruction` populates all fields; the pretty-printer
-  emits the shortest equivalent form. Consumers see one
-  concrete shape, not eight wire variants -- the parsing
+  emits the shortest equivalent form. Callers see one
+  concrete shape, not eight wire variants; the parsing
   burden lives in this crate, where it belongs.

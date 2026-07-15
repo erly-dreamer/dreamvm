@@ -56,7 +56,7 @@ pub struct Version(pub String);
 ///
 /// OTP encodes these as ETF binaries (e.g. `<<"^10\\.0$">>`). The
 /// canonical interpretation is OTP `re` PCRE syntax. erly-appup does
-/// not execute the regex; consumers pick their own engine.
+/// not execute the regex; tool builders pick their own engine.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VersionRegex(pub Vec<u8>);
 
@@ -188,7 +188,7 @@ pub enum Instruction {
 /// flag form `{update, Mod, supervisor}`, the change form
 /// `{update, Mod, Change}`, and the dep-modules form
 /// `{update, Mod, DepMods}`. `from_term` normalises all eight forms into
-/// this struct so consumers always see one concrete shape. The supervisor
+/// this struct so callers always see one concrete shape. The supervisor
 /// shorthand uses OTP's `systools_rc` expansion, so it materialises as
 /// `static`, `default`, `{advanced, []}`, brutal purges, and no dependencies.
 #[derive(Debug, Clone, PartialEq, Eq)]

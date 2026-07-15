@@ -74,7 +74,7 @@
 //! the source `Term`). No `unsafe`.
 //!
 //! The parser does not execute regex version patterns: a
-//! [`VersionMatch::Regex`] carries the raw pattern bytes, and consumers
+//! [`VersionMatch::Regex`] carries the raw pattern bytes, and tool builders
 //! pick their own regex engine. Source order is preserved in `upgrades`
 //! and `downgrades`; OTP matches versions with a linear walk, so
 //! reordering entries changes matcher behaviour for overlapping patterns.
@@ -102,7 +102,7 @@ pub use types::{
 /// The input must be the single term from an Erlang `.appup` file as
 /// produced by `file:consult/1` (typically re-encoded as ETF for offline
 /// consumption). All instruction defaults are materialised on parse;
-/// consumers always see a fully-populated value.
+/// callers always see a fully-populated value.
 ///
 /// Errors do not carry source positions; `.appup` terms have none.
 pub fn from_term(term: &erly_etf::Term) -> Result<Appup, AppupError> {
