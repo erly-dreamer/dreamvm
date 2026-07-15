@@ -8,9 +8,8 @@ description = "Selective-receive result and sweep value types shared by the unif
 
 [features]
 default = []
-# C4 copying-collector flip (C2): forwards to `dreamvm-term/unsafe-arena` so
-# dependents that off-heap-detach mailbox terms (the unified `Inbox` in
-# `dreamvm-process`) can enable it through this crate. Default OFF.
+# Forward the arena-backed term representation to dependents that detach terms
+# before placing them in another process's inbox. Disabled by default.
 unsafe-arena = ["dreamvm-term/unsafe-arena"]
 
 [dependencies]

@@ -1,15 +1,12 @@
-//! `dreamvm-mailbox` -- the selective-receive value vocabulary shared by the
-//! unified process inbox.
+//! Selective-receive value types shared by DREAM's process runtime.
 //!
 //! # What this crate is
 //!
-//! A small sans-io layer-5 crate holding the pure value types the BEAM
+//! This sans-I/O layer-5 crate holds the pure values that the BEAM
 //! selective-receive machinery exchanges with its caller. The per-process
-//! queue itself now lives in `dreamvm-process`'s unified `Inbox` -- one
-//! arrival-ordered queue carrying both messages and typed signals
-//! (`InboxEntry`). This crate carries only the result/sweep vocabulary that
-//! `Inbox` returns, kept here (below `dreamvm-process`) so the types stay
-//! pid-agnostic:
+//! queue lives in `dreamvm-process::Inbox`, which carries messages and signals
+//! in arrival order. Keeping the result and sweep types below
+//! `dreamvm-process` lets them remain pid-agnostic:
 //!
 //! - [`RecvResult`] -- the outcome of a selective-receive scan
 //!   (`Consumed(Term)` on a match, `Suspend` on a miss).
@@ -17,12 +14,12 @@
 //!   self-mailbox sweep (a caller-side `receive Pat -> ... after 0` drain):
 //!   `Keep`, `Remove`, `Forward(target)`.
 //!
-//! # Selective receive (where it lives now)
+//! # Selective receive
 //!
 //! BEAM's `receive` iterates the queue in arrival order: non-matching messages
-//! stay in place; only the first matching message is removed; on a miss the
+//! stay in place; only the first matching message is removed. On a miss the
 //! process suspends and re-scans from a save pointer (not the head) when a new
-//! message arrives. That scan -- and the save pointer -- now live in
+//! message arrives. The scan and save pointer live in
 //! `dreamvm-process`'s `Inbox`, which skips interleaved signal entries so the
 //! scan sees a pure-message view in arrival order. A miss yields
 //! [`RecvResult::Suspend`]; suspension/wakeup is the caller's responsibility
@@ -51,10 +48,9 @@ use dreamvm_term::Term;
 /// The action an `Inbox` sweep predicate requests for one message.
 ///
 /// A sweep is a synchronous, self-mailbox pass: the running process walks its
-/// OWN mailbox in receive (FIFO) order and decides, per message, one of three
-/// fates. This is the primitive behind a caller-side `receive Pat -> ... after 0`
-/// drain -- the only mailbox-rewrite shape OTP ever performs (OTP never mutates
-/// another process's mailbox cross-process). Two consumers motivate it:
+/// own mailbox in receive (FIFO) order and decides, per message, one of three
+/// fates. It is the primitive behind a caller-side
+/// `receive Pat -> ... after 0` drain. DREAM uses it for:
 ///
 /// - `pg`'s `demonitor/2` flush: drop stale `{'DOWN', ...}` messages
 ///   ([`SweepAction::Remove`]).
@@ -62,11 +58,11 @@ use dreamvm_term::Term;
 ///   `{tcp, ...}` / `{udp, ...}` data to the new controlling process
 ///   ([`SweepAction::Forward`]).
 ///
-/// The action is generic over the forward target type `F` so that this crate
-/// (layer 5, below `dreamvm-process`) never has to name a pid type. The
+/// The action is generic over the forward target type `F` so this crate does
+/// not have to name a pid type. The
 /// `dreamvm-process` wrapper instantiates `F` as `erly_symbols::Pid` and routes
-/// each forward through `ProcessTable::send`, inheriting the C4 off-heap detach
-/// and cross-scheduler routing rather than hand-rolling the enqueue.
+/// each forward through `ProcessTable::send`, preserving term ownership and
+/// cross-scheduler routing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SweepAction<F> {
     /// Leave the message in place. Receive-order relative to other kept
@@ -77,7 +73,7 @@ pub enum SweepAction<F> {
     Remove,
     /// Remove the message here and re-send it to `F`. The term crosses into
     /// another process's mailbox, so the caller MUST route it through the
-    /// normal send path (which performs the C4 detach). The `Inbox` sweep
+    /// normal send path. The `Inbox` sweep
     /// only excises it and hands it back tagged with the target.
     Forward(F),
 }
