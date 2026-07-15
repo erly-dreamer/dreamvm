@@ -98,9 +98,11 @@ bash "$repo_root/scripts/check-worktree-cargo-target.sh" "$slot_dir"
 # across worktrees; most workspace-member artifacts miss and rebuild. A slot
 # target that already has content keeps its own (better) incremental cache.
 main_target="$repo_root/target"
-# Cargo may leave this metadata file behind after a clean. It carries no build
-# artifacts and should not prevent an otherwise empty target from being seeded.
-slot_artifact="$(find "$slot_target" -mindepth 1 -maxdepth 1 ! -name .rustc_info.json -print -quit)"
+# Cargo may leave its metadata file behind after a clean, and every slot owns a
+# `tmp/` directory for build-script scratch data. Neither is a build artifact,
+# so neither should prevent an otherwise empty target from being seeded.
+slot_artifact="$(find "$slot_target" -mindepth 1 -maxdepth 1 \
+    ! -name .rustc_info.json ! -name tmp -print -quit)"
 if [[ -z "$slot_artifact" && -d "$main_target/debug" ]]; then
     rm -f "$slot_target/.rustc_info.json"
     if cp --reflink=always -a "$main_target/." "$slot_target/" 2>/dev/null; then
