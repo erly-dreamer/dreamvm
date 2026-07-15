@@ -24,8 +24,11 @@
 //! finish within the guard) while OTP prints `{ok, Crc}` -- so the assert fails
 //! loudly on regression and the crc double-checks byte-fidelity when it passes.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use support::{TempFile, executable_tempfile};
 
 /// The `mise`-pinned OTP install root. `None` when not installed (CI without
 /// `mise install` skips rather than fails).
@@ -88,25 +91,8 @@ fn streaming_escript(count: u32, guard_ms: u32) -> String {
     )
 }
 
-fn write_escript(body: &str, tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-gentcp-{tag}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, body).expect("write escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat escript").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod escript");
-    }
-    p
+fn write_escript(body: &str, tag: &str) -> TempFile {
+    executable_tempfile(&format!("gentcp-{tag}"), ".escript", body)
 }
 
 /// Run `escript script` under `bin`, returning the single result line
@@ -155,7 +141,6 @@ fn dream_gentcp_sustained_stream_matches_otp() {
     // The contract: DREAM completes the same stream in time and folds the same
     // crc. Under the boot-eval blind-poll bug DREAM prints `stall` here.
     let dream_result = run_result(&dream_bin(), &["escript"], &script, &otp_root);
-    let _ = std::fs::remove_file(&script);
     assert_eq!(
         dream_result, otp_result,
         "DREAM gen_tcp stream diverged from OTP 29.0.1: expected {otp_result:?}, got \

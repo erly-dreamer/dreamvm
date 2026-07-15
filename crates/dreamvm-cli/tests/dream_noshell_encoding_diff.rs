@@ -17,8 +17,11 @@
 //! bytes equal OTP-29's on the same `-noshell -eval` invocation. Skips when the
 //! mise-pinned OTP is not installed (CI without `mise install`).
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use support::{TempFile, executable_tempfile};
 
 /// The `mise`-pinned OTP install root. `None` when not installed (CI without
 /// `mise install` skips rather than fails).
@@ -119,29 +122,12 @@ fn run_dream_escript(otp_root: &Path, script: &Path) -> Vec<u8> {
 }
 
 /// Write a `%%! -noshell` escript that runs `Body` and `chmod +x` it.
-fn write_escript(body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-escript-enc-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(
-        &p,
+fn write_escript(body: &str) -> TempFile {
+    executable_tempfile(
+        "escript-enc",
+        ".escript",
         format!("#!/usr/bin/env escript\n%%! -noshell\nmain(_) -> {body}\n"),
     )
-    .expect("write escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat escript").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod escript");
-    }
-    p
 }
 
 /// `dreamvm escript` must down-code `~ts` / `~p` latin1-range output to the bare
@@ -206,7 +192,6 @@ fn dream_escript_noshell_latin1_downcodes_like_otp() {
             "dreamvm escript {body:?} stdout diverged: dream={dream_bytes:02x?} otp={otp_bytes:02x?} \
              (escript -noshell must down-code latin1-range output to the bare byte, not UTF-8)"
         );
-        let _ = std::fs::remove_file(&script);
     }
 }
 
@@ -437,5 +422,4 @@ fn dream_escript_noshell_utf8_binary_downcodes_like_otp() {
          dream={dream_bytes:02x?} otp={otp_bytes:02x?} \
          (escript -noshell must down-code U+00E9 to latin1 byte 0xe9, not emit raw UTF-8)"
     );
-    let _ = std::fs::remove_file(&script);
 }

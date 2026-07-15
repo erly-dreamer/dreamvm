@@ -64,7 +64,7 @@
 
 mod support;
 
-use support::otp_root;
+use support::{otp_root, tempfile};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -83,19 +83,6 @@ fn dream_bin() -> PathBuf {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
     assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
     bin
-}
-
-fn tempfile(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-time-cal-diff-{tag}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    p
 }
 
 /// Run `cmd` with a timeout; return (stdout, stderr) or an error.
@@ -462,8 +449,7 @@ fn time_calendar_os_diff_matches_otp() {
         return;
     };
 
-    let script = tempfile("main");
-    std::fs::write(&script, DRIVER).expect("write escript");
+    let script = tempfile("time-cal-diff-main", ".escript", DRIVER);
 
     // --- Run on OTP 29.0.1 ---
     let mut otp_cmd = Command::new(otp_escript(&otp_root));
@@ -519,7 +505,4 @@ fn time_calendar_os_diff_matches_otp() {
             failures.join("\n")
         );
     }
-
-    // Clean up.
-    let _ = std::fs::remove_file(&script);
 }

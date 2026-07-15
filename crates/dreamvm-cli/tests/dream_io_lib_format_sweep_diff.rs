@@ -35,7 +35,7 @@
 
 mod support;
 
-use support::otp_root;
+use support::{TempFile, executable_tempfile, otp_root};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -218,25 +218,8 @@ fn build_battery_escript() -> String {
     body
 }
 
-fn write_escript(body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-io-fmt-sweep-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, body).expect("write escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat escript").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod escript");
-    }
-    p
+fn write_escript(body: &str) -> TempFile {
+    executable_tempfile("io-fmt-sweep", ".escript", body)
 }
 
 /// Run `escript script` under the given binary, returning the `Idx|Body` result
@@ -298,7 +281,6 @@ fn dream_io_lib_format_sweep_matches_otp() {
 
     // The contract: DREAM matches OTP byte-for-byte across the whole battery.
     let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
-    let _ = std::fs::remove_file(&script);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM io_lib:format diverged from OTP 29.0.1 on a control sequence"
@@ -366,7 +348,6 @@ fn dream_local_closure_renders_otp_fun_form() {
 
     let otp_lines = run(&otp_bin(&otp_root, "escript"), &[]);
     let dream_lines = run(&dream_bin(), &["escript"]);
-    let _ = std::fs::remove_file(&script);
 
     // `#Fun<atom.int.int>`: module atom non-empty, then OldIndex and OldUniq,
     // each a (possibly negative) integer with at least one digit. rsplitn from

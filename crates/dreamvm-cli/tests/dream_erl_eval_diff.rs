@@ -52,7 +52,7 @@
 
 mod support;
 
-use support::otp_root;
+use support::{TempFile, executable_tempfile, otp_root};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -93,25 +93,8 @@ fn build_eval_escript(exprs: &[&str], render: &str) -> String {
     body
 }
 
-fn write_escript(body: &str, tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-erl-eval-{tag}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, body).expect("write escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat escript").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod escript");
-    }
-    p
+fn write_escript(body: &str, tag: &str) -> TempFile {
+    executable_tempfile(&format!("erl-eval-{tag}"), ".escript", body)
 }
 
 /// Run `escript script` under `bin`, returning the `Idx|Body` result lines.
@@ -299,7 +282,6 @@ fn dream_erl_eval_values_match_otp() {
     );
 
     let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
-    let _ = std::fs::remove_file(&script);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM erl_eval value flow diverged from OTP 29.0.1"
@@ -387,7 +369,6 @@ fn dream_erl_eval_reason_bif_stacktrace_matches_otp() {
 
     // The contract: DREAM matches OTP -- no spurious reason-BIF frame.
     let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &otp_root);
-    let _ = std::fs::remove_file(&script);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM reason-BIF stacktrace top frame diverged from OTP 29.0.1"

@@ -42,7 +42,7 @@
 
 mod support;
 
-use support::otp_root;
+use support::{TempFile, executable_tempfile, otp_root};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -289,25 +289,8 @@ fn build_battery_escript() -> String {
     body
 }
 
-fn write_escript(body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-filename-sweep-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, body).expect("write escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat escript").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod escript");
-    }
-    p
+fn write_escript(body: &str) -> TempFile {
+    executable_tempfile("filename-sweep", ".escript", body)
 }
 
 /// Run `escript script` under the given binary with the given env, returning
@@ -385,6 +368,4 @@ fn dream_filename_sweep_matches_otp() {
             "DREAM produced a different number of filename result lines than OTP (env {env:?})"
         );
     }
-
-    let _ = std::fs::remove_file(&script);
 }

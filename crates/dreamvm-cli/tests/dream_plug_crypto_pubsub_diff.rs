@@ -47,7 +47,7 @@
 
 mod support;
 
-use support::{elixir_root, otp_root};
+use support::{TempFile, elixir_root, otp_root, tempfile};
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -331,13 +331,8 @@ case System.argv() do
 end
 "#;
 
-fn write_oracle() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "dream_plug_crypto_oracle_{}.exs",
-        std::process::id()
-    ));
-    std::fs::write(&path, ORACLE).expect("write oracle .exs");
-    path
+fn write_oracle() -> TempFile {
+    tempfile("plug-crypto-oracle", ".exs", ORACLE)
 }
 
 /// Skip-guard: returns the resolved toolchain + ebins, or `None` when a
@@ -374,7 +369,6 @@ fn plug_crypto_pubsub_battery_matches_otp() {
     );
 
     let actual = run_dream(&script, &["selfcheck"], &otp, &elixir, &ebins_str);
-    let _ = std::fs::remove_file(&script);
 
     assert!(
         !actual.timed_out,
@@ -457,7 +451,6 @@ fn plug_crypto_cross_vm_token_interop() {
         &ebins_str,
     );
 
-    let _ = std::fs::remove_file(&script);
     let _ = std::fs::remove_file(&dream_tok);
     let _ = std::fs::remove_file(&otp_tok);
 

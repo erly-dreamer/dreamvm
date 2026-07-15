@@ -60,8 +60,11 @@
 //!
 //! Skips cleanly when the mise-pinned OTP 29.0.1 is absent.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use support::{TempFile, executable_tempfile};
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -331,29 +334,12 @@ filters_extra() ->
     p("flt_prog_np", fun() -> logger_filters:progress(EvP, stop) end).
 "#;
 
-fn write_probe() -> PathBuf {
+fn write_probe() -> TempFile {
     write_probe_text(PROBE, "surface")
 }
 
-fn write_probe_text(text: &str, tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-logger-{tag}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, text).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat probe").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod probe");
-    }
-    p
+fn write_probe_text(text: &str, tag: &str) -> TempFile {
+    executable_tempfile(&format!("logger-{tag}"), ".escript", text)
 }
 
 /// Scrub the two per-run nondeterminisms (pids + the escript module suffix)
@@ -487,8 +473,6 @@ fn dream_logger_surface_matches_otp() {
             .env("RUST_LOG", "off"),
         "dreamvm escript",
     );
-
-    let _ = std::fs::remove_file(&script);
 
     // --- the keyed p/2 rows: each must match exactly -------------------------
     for key in KEYED_ROWS {
@@ -638,8 +622,6 @@ fn dream_logger_formatter_edges_match_otp() {
             .env("RUST_LOG", "off"),
         "dreamvm escript",
     );
-
-    let _ = std::fs::remove_file(&script);
 
     for (key, expected) in EDGE_BASELINES {
         let o = line_value(&otp, key)

@@ -47,8 +47,11 @@
 //!
 //! OTP 29.0.1.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use support::{TempFile, executable_tempfile};
 
 // ---------------------------------------------------------------------------
 // Infrastructure helpers
@@ -70,32 +73,8 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-fn tempfile(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-rt-sweep-{tag}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    p
-}
-
-fn write_escript(tag: &str, body: &str) -> PathBuf {
-    let path = tempfile(tag);
-    std::fs::write(&path, body).expect("write escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&path)
-            .expect("stat escript")
-            .permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&path, perm).expect("chmod escript");
-    }
-    path
+fn write_escript(tag: &str, body: &str) -> TempFile {
+    executable_tempfile(&format!("rt-sweep-{tag}"), ".escript", body)
 }
 
 /// Run an escript to completion and return stdout.
@@ -177,7 +156,6 @@ fn dream_observer_backend_matches_otp() {
     let script = write_escript("obs-backend", OBSERVER_BACKEND_PROBE);
     let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
     let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
-    let _ = std::fs::remove_file(&script);
 
     for key in &[
         "sys_info_is_list=",
@@ -232,7 +210,6 @@ fn dream_dbg_lifecycle_matches_otp() {
     let script = write_escript("dbg-lifecycle", DBG_LIFECYCLE_PROBE);
     let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
     let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
-    let _ = std::fs::remove_file(&script);
 
     let otp_val = line_value(&otp_out, "dbg_lifecycle=");
     let dream_val = line_value(&dream_out, "dbg_lifecycle=");
@@ -292,7 +269,6 @@ fn dream_scheduler_module_matches_otp() {
     let script = write_escript("scheduler", SCHEDULER_PROBE);
     let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
     let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
-    let _ = std::fs::remove_file(&script);
 
     for key in &[
         "sample_is_tuple=",
@@ -370,7 +346,6 @@ fn dream_msacc_available_and_print_match_otp() {
     let script = write_escript("msacc", MSACC_PROBE);
     let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
     let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
-    let _ = std::fs::remove_file(&script);
 
     // Every observable must now MATCH OTP byte-for-byte: available/stats-shape/
     // start/stop/reset booleans, and -- the load-bearing pin -- print returning
@@ -444,7 +419,6 @@ fn dream_sasl_release_handler_matches_otp() {
     let script = write_escript("sasl", SASL_PROBE);
     let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
     let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
-    let _ = std::fs::remove_file(&script);
 
     for key in &[
         "which_releases_is_list=",
@@ -513,7 +487,6 @@ fn dream_system_information_matches_otp() {
     let script = write_escript("sys-info", SYSTEM_INFORMATION_PROBE);
     let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
     let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
-    let _ = std::fs::remove_file(&script);
 
     let Some(elixir_out) = run_elixir_sanity_check() else {
         eprintln!("skip sanity_check comparison: pinned Elixir is not on PATH");

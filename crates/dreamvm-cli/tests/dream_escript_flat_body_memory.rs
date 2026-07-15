@@ -32,8 +32,11 @@
 //! far below the pre-fix multi-GB footprint. The 5x+ gap between the two regimes
 //! is well outside sampling noise, so the bound is both load-bearing and stable.
 
+mod support;
+
 use std::path::PathBuf;
 use std::process::Command;
+use support::{TempFile, executable_tempfile};
 
 fn dream_bin() -> PathBuf {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
@@ -56,25 +59,8 @@ fn flat_body_escript(n: usize) -> String {
     s
 }
 
-fn write_escript(body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-flat-body-mem-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, body).expect("write escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat escript").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod escript");
-    }
-    p
+fn write_escript(body: &str) -> TempFile {
+    executable_tempfile("flat-body-mem", ".escript", body)
 }
 
 /// Read `VmRSS` (in KiB) for a live pid from `/proc`, or `None` once it exits.
@@ -126,7 +112,6 @@ fn dream_escript_flat_body_rss_bounded() {
         }
     }
     let status = child.wait().expect("wait");
-    let _ = std::fs::remove_file(&script);
 
     assert!(
         status.success(),

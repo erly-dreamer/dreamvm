@@ -72,6 +72,8 @@ use std::process::Command;
 
 mod support;
 
+use support::{TempFile, executable_tempfile};
+
 /// The `mise`-pinned OTP install root. `None` when not installed (CI without
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
@@ -259,25 +261,8 @@ dirty_through_frag() ->
 "#;
 
 /// Write `body` to a fresh executable `.escript` under the temp dir.
-fn write_script(stem: &str, body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-{stem}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, body).expect("write driver escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat driver").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod driver");
-    }
-    p
+fn write_script(stem: &str, body: &str) -> TempFile {
+    executable_tempfile(stem, ".escript", body)
 }
 
 /// A fresh, empty mnesia working directory unique to (stem, pid, nanos). mnesia
@@ -373,7 +358,6 @@ fn dream_mnesia_frag_matches_otp() {
     let (dream_lines, dream_stderr) =
         run_driver(&dream_bin(), &["escript"], &script, &dream_dir, &otp_root);
 
-    let _ = std::fs::remove_file(&script);
     let _ = std::fs::remove_dir_all(&otp_dir);
     let _ = std::fs::remove_dir_all(&dream_dir);
 

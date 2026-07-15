@@ -41,8 +41,11 @@
 //! boolean probes (`first =:= last`, `next_of_first =:= prev_of_first`) and
 //! ordered-set numeric probes; these are portable and byte-identical.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use support::{TempFile, executable_tempfile};
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -145,25 +148,8 @@ mnesia_bag_first() ->
     mnesia:stop().
 "#;
 
-fn write_driver() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-ets-hash-last-prev-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, DRIVER).expect("write driver escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat driver").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod driver");
-    }
-    p
+fn write_driver() -> TempFile {
+    executable_tempfile("ets-hash-last-prev", ".escript", DRIVER)
 }
 
 fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<String> {
@@ -213,7 +199,6 @@ fn dream_ets_hash_last_prev_matches_otp() {
     );
 
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
-    let _ = std::fs::remove_file(&script);
 
     assert_eq!(
         dream_lines, otp_lines,

@@ -50,8 +50,11 @@
 //!
 //! Skips when the mise-pinned OTP is not installed (CI without `mise install`).
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use support::{TempFile, executable_tempfile};
 
 /// The `mise`-pinned OTP install root. `None` when not installed.
 fn mise_otp_root() -> Option<PathBuf> {
@@ -147,29 +150,12 @@ const PROBE_BODY: &str = r#"
 "#;
 
 /// Write the probe escript and `chmod +x` it.
-fn write_probe_escript() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-dist-bif-{}-{nanos}.escript",
-        std::process::id()
-    ));
+fn write_probe_escript() -> TempFile {
     let src = format!(
         "#!/usr/bin/env escript\n%%! -noshell\nmain(_) ->{}\n",
         PROBE_BODY
     );
-    std::fs::write(&p, src).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat escript").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod escript");
-    }
-    p
+    executable_tempfile("dist-bif", ".escript", src)
 }
 
 /// Stdout of `OTP escript <script>`, filtered to the `key=value` probe lines.
@@ -255,7 +241,6 @@ fn dream_dist_bif_matches_otp_non_distributed() {
     );
 
     let dream = run_dream(&otp_root, &script);
-    let _ = std::fs::remove_file(&script);
 
     assert_eq!(
         dream, otp,

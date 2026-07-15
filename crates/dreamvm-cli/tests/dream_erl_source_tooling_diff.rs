@@ -44,7 +44,7 @@
 
 mod support;
 
-use support::otp_root;
+use support::{TempFile, otp_root, tempfile};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -330,15 +330,8 @@ fn build_battery_escript() -> String {
     s
 }
 
-fn write_temp(name: &str, content: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!("{}-{}-{nanos}", name, std::process::id()));
-    std::fs::write(&p, content).expect("write temp file");
-    p
+fn write_temp(name: &str, content: &str) -> TempFile {
+    tempfile(name, "", content)
 }
 
 fn chmod_exec(path: &Path) {
@@ -417,8 +410,6 @@ fn dream_erl_source_tooling_matches_otp() {
 
     // Contract: DREAM matches OTP byte-for-byte across the whole battery.
     let dream_lines = run_battery(&dream_bin(), &["escript"], &script, &macro_file, &otp_root);
-    let _ = std::fs::remove_file(&script);
-    let _ = std::fs::remove_file(&macro_file);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM erl_pp/erl_anno/erl_features/epp_dodger/erl_syntax diverged from OTP 29.0.1"

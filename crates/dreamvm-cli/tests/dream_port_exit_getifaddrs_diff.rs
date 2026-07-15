@@ -32,9 +32,12 @@
 //! cargo test -p dreamvm-cli --test dream_port_exit_getifaddrs_diff -- --ignored
 //! ```
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+use support::{TempFile, tempfile};
 
 // ---------------------------------------------------------------------------
 // Harness helpers
@@ -94,17 +97,8 @@ fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
     }
 }
 
-fn write_escript(tag: &str, body: &str) -> PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!(
-        "dream-port-getifaddrs-{tag}-{}-{stamp}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&path, body).expect("write escript");
-    path
+fn write_escript(tag: &str, body: &str) -> TempFile {
+    tempfile(&format!("port-getifaddrs-{tag}"), ".escript", body)
 }
 
 /// Keep only deterministic `tag=value` lines (lines containing `=`).
@@ -218,7 +212,6 @@ fn port_exit_and_getifaddrs_match_otp() {
 
     // DREAM.
     let dream_run = run_dream(&otp_root, &script);
-    let _ = std::fs::remove_file(&script);
     assert!(
         !dream_run.timed_out,
         "dreamvm escript timed out; stderr:\n{}",

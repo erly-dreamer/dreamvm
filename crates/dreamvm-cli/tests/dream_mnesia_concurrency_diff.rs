@@ -65,8 +65,11 @@
 //! is then asserted to emit identical lines. Node names in lock-grant results
 //! are normalised inside the probe so no non-portable artifact leaks in.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use support::{TempFile, executable_tempfile};
 
 /// The `mise`-pinned OTP install root. `None` when not installed (CI without
 /// `mise install` skips rather than fails).
@@ -208,25 +211,8 @@ drain(N) -> receive {done, {atomic, ok}} -> drain(N+1) after 0 -> N end.
 "#;
 
 /// Write `body` to a fresh executable `.escript` under the temp dir.
-fn write_script(stem: &str, body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-{stem}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, body).expect("write driver escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat driver").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod driver");
-    }
-    p
+fn write_script(stem: &str, body: &str) -> TempFile {
+    executable_tempfile(stem, ".escript", body)
 }
 
 /// Run the driver under `bin` (prefixing `escript` for the dream subcommand)
@@ -289,7 +275,6 @@ fn dream_mnesia_concurrency_matches_otp() {
     );
 
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root, &[]);
-    let _ = std::fs::remove_file(&script);
 
     assert_eq!(
         dream_lines, otp_lines,
@@ -346,7 +331,6 @@ fn dream_mnesia_contended_txn_cross_scheduler_matches_otp() {
         &otp_root,
         &[("DREAM_SCHEDULERS", "2")],
     );
-    let _ = std::fs::remove_file(&script);
 
     assert_eq!(
         dream_lines, otp_lines,

@@ -34,7 +34,7 @@
 
 mod support;
 
-use support::otp_root;
+use support::{TempFile, executable_tempfile, otp_root};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -115,25 +115,8 @@ fn build_escript() -> String {
     body
 }
 
-fn write_escript(body: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-io-pretty-wrap-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, body).expect("write escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat escript").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod escript");
-    }
-    p
+fn write_escript(body: &str) -> TempFile {
+    executable_tempfile("io-pretty-wrap", ".escript", body)
 }
 
 /// Split the marker-delimited output into a vec of `(index, body)` so the
@@ -198,7 +181,6 @@ fn dream_io_lib_pretty_wrap_matches_otp() {
 
     // DREAM must match OTP byte-for-byte on every case.
     let dream_blocks = run(&dream_bin(), &["escript"], &script, &otp_root);
-    let _ = std::fs::remove_file(&script);
 
     assert_eq!(
         dream_blocks.len(),

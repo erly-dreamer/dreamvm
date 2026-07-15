@@ -46,8 +46,11 @@
 //! Every probe reduces its result to a deterministic, node-independent shape
 //! (lists sorted, exceptions caught to `{caught,C,E}`, refs/pids never printed).
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use support::{TempFile, executable_tempfile};
 
 /// The `mise`-pinned OTP install root. `None` when not installed (CI without
 /// `mise install` skips rather than fails).
@@ -274,25 +277,8 @@ errors(Dir) ->
 "#;
 
 /// Write the driver to a temp `.escript` and `chmod +x` it.
-fn write_driver() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-dets-adv-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, DRIVER).expect("write driver escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat driver").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod driver");
-    }
-    p
+fn write_driver() -> TempFile {
+    executable_tempfile("dets-adv", ".escript", DRIVER)
 }
 
 /// Run the driver under `bin` (prefixing `escript` for the dream subcommand) and
@@ -350,7 +336,6 @@ fn dream_dets_advanced_matches_otp() {
     );
 
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
-    let _ = std::fs::remove_file(&script);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM dets advanced-op result diverged from OTP 29.0.1 \

@@ -59,7 +59,7 @@
 
 mod support;
 
-use support::otp_root;
+use support::{TempFile, otp_root, tempfile};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -118,17 +118,8 @@ fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
 }
 
 /// Write a temp escript file, return its path.
-fn write_escript(tag: &str, body: &str) -> PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!(
-        "dream-binary-unicode-{tag}-{}-{stamp}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&path, body).expect("write escript");
-    path
+fn write_escript(tag: &str, body: &str) -> TempFile {
+    tempfile(&format!("binary-unicode-{tag}"), ".escript", body)
 }
 
 /// Keep only deterministic `tag=value` lines (lines containing `=`).
@@ -436,7 +427,6 @@ fn binary_module_matches_otp() {
 
     // DREAM.
     let dream_run = run_dream(&otp_root, &script);
-    let _ = std::fs::remove_file(&script);
     assert!(
         !dream_run.timed_out,
         "dreamvm escript timed out; stderr:\n{}",
@@ -486,7 +476,6 @@ fn unicode_module_matches_otp() {
 
     // DREAM.
     let dream_run = run_dream(&otp_root, &script);
-    let _ = std::fs::remove_file(&script);
     assert!(
         !dream_run.timed_out,
         "dreamvm escript timed out; stderr:\n{}",

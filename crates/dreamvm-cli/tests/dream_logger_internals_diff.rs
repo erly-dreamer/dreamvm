@@ -49,8 +49,11 @@
 //!
 //! Skips cleanly when the mise-pinned OTP 29.0.1 is absent.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use support::{TempFile, executable_tempfile};
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -291,25 +294,8 @@ reconfigure_api() ->
     io:format("RECONF_PRIM=~w~n",   [maps:get(level, Prim)]).
 "#;
 
-fn write_probe() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-logger-internals-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, PROBE).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat probe").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod probe");
-    }
-    p
+fn write_probe() -> TempFile {
+    executable_tempfile("logger-internals", ".escript", PROBE)
 }
 
 /// Extract all `KEY=...` rows where KEY is ALL_CAPS + underscores + digits.
@@ -378,8 +364,6 @@ fn dream_logger_internals_match_otp() {
             .env("RUST_LOG", "off"),
         "dreamvm escript",
     );
-
-    let _ = std::fs::remove_file(&script);
 
     // --- Sanity-pin OTP baselines so a broken install cannot pass vacuously ---
 

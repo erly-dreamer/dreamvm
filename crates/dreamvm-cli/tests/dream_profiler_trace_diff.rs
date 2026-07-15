@@ -42,8 +42,11 @@
 //!   `set_pattern_trace(true, ...)` for call_time.
 //! - `lib/tools/src/cprof.erl` -- call_count-only, no F_TRACE_CALLS needed.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use support::{TempFile, executable_tempfile};
 
 // ---------------------------------------------------------------------------
 // Infrastructure helpers
@@ -65,32 +68,8 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-fn tempfile(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-prof-diff-{tag}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    p
-}
-
-fn write_escript(tag: &str, body: &str) -> PathBuf {
-    let path = tempfile(tag);
-    std::fs::write(&path, body).expect("write escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&path)
-            .expect("stat escript")
-            .permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&path, perm).expect("chmod escript");
-    }
-    path
+fn write_escript(tag: &str, body: &str) -> TempFile {
+    executable_tempfile(&format!("prof-diff-{tag}"), ".escript", body)
 }
 
 fn run_escript(bin: &Path, prefix_args: &[&str], script: &Path) -> String {
@@ -162,7 +141,6 @@ fn dream_call_count_basic_restart_pause_false_matches_otp() {
     let script = write_escript("cc-basic", CALL_COUNT_PROBE);
     let otp_out = run_escript(&otp_escript(&otp_root), &[], &script);
     let dream_out = run_escript(&dream_bin(), &["escript"], &script);
-    let _ = std::fs::remove_file(&script);
 
     // Sanity: OTP must have completed the run.
     assert!(
@@ -252,7 +230,6 @@ fn dream_call_time_count_shape_matches_otp() {
     let script = write_escript("ct-basic", CALL_TIME_PROBE);
     let otp_out = run_escript(&otp_escript(&otp_root), &[], &script);
     let dream_out = run_escript(&dream_bin(), &["escript"], &script);
-    let _ = std::fs::remove_file(&script);
 
     assert!(
         line_value(&otp_out, "ct_after_false=").is_some(),
@@ -328,7 +305,6 @@ fn dream_cprof_call_counts_match_otp() {
     let script = write_escript("cprof", CPROF_PROBE);
     let otp_out = run_escript(&otp_escript(&otp_root), &[], &script);
     let dream_out = run_escript(&dream_bin(), &["escript"], &script);
-    let _ = std::fs::remove_file(&script);
 
     assert!(
         line_value(&otp_out, "cprof_stop_is_int=").is_some(),
@@ -406,7 +382,6 @@ fn dream_eprof_lifecycle_matches_otp() {
     let script = write_escript("eprof-lifecycle", EPROF_PROBE);
     let otp_out = run_escript(&otp_escript(&otp_root), &[], &script);
     let dream_out = run_escript(&dream_bin(), &["escript"], &script);
-    let _ = std::fs::remove_file(&script);
 
     for marker in &[
         "EPROF_ANALYZE_TOTAL=ok",
@@ -457,7 +432,6 @@ fn dream_eprof_call_counts_match_otp() {
     let script = write_escript("eprof-calls", EPROF_CALLS_PROBE);
     let otp_out = run_escript(&otp_escript(&otp_root), &[], &script);
     let dream_out = run_escript(&dream_bin(), &["escript"], &script);
-    let _ = std::fs::remove_file(&script);
 
     // Extract the CALLS count for ordsets:add_element/2 from the analyze output.
     // Line format: `ordsets:add_element/2      N  ...`

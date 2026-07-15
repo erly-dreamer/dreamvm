@@ -25,10 +25,13 @@
 //!
 //! OTP citation: OTP 29.0.1.
 
+mod support;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use support::{TempFile, executable_tempfile};
 
 // ---------------------------------------------------------------------------
 // Infrastructure helpers
@@ -50,32 +53,8 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-fn tempfile(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-obsmon-{tag}-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    p
-}
-
-fn write_escript(tag: &str, body: &str) -> PathBuf {
-    let path = tempfile(tag);
-    std::fs::write(&path, body).expect("write escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&path)
-            .expect("stat escript")
-            .permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&path, perm).expect("chmod escript");
-    }
-    path
+fn write_escript(tag: &str, body: &str) -> TempFile {
+    executable_tempfile(&format!("obsmon-{tag}"), ".escript", body)
 }
 
 fn run_escript_simple(bin: &Path, prefix_args: &[&str], script: &Path) -> String {
@@ -322,7 +301,6 @@ fn dream_observer_backend_deep_matches_otp() {
     let script = write_escript("obs-deep", OBSERVER_BACKEND_DEEP_PROBE);
     let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
     let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
-    let _ = std::fs::remove_file(&script);
 
     for key in &[
         "sys_info_is_list=",
@@ -600,7 +578,6 @@ fn dream_os_mon_application_and_apis_match_otp() {
     let script = write_escript("os-mon-app", OS_MON_APPLICATION_PROBE);
     let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
     let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
-    let _ = std::fs::remove_file(&script);
 
     for key in &[
         "os_mon_started=",
@@ -753,7 +730,6 @@ fn dream_etop_text_columns_and_sort_match_otp() {
     // DREAM 8 s = 26 s) inside nextest's 60 s slow-timeout cap.
     let dream_mem_out = run_capped(dream_mem_cmd, Duration::from_secs(8));
     check_output("DREAM sort=memory", &dream_mem_out);
-    let _ = std::fs::remove_file(&mem_script);
 
     // sort=reductions: DREAM must produce valid output.
     let reds_script_body = "#!/usr/bin/env escript\n\
@@ -775,5 +751,4 @@ fn dream_etop_text_columns_and_sort_match_otp() {
         .env("DREAM_SCHEDULERS", "1");
     let dream_reds_out = run_capped(dream_reds_cmd, Duration::from_secs(8));
     check_output("DREAM sort=reductions", &dream_reds_out);
-    let _ = std::fs::remove_file(&reds_script);
 }

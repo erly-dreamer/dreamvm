@@ -26,7 +26,7 @@
 
 mod support;
 
-use support::otp_root;
+use support::{TempFile, otp_root, tempfile};
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -41,17 +41,8 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-fn write_escript(tag: &str, body: &str) -> PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = std::env::temp_dir().join(format!(
-        "dream-existing-atom-{tag}-{}-{stamp}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&path, body).expect("write escript");
-    path
+fn write_escript(tag: &str, body: &str) -> TempFile {
+    tempfile(&format!("existing-atom-{tag}"), ".escript", body)
 }
 
 fn run_escript(bin: &Path, prefix: &[&str], script: &Path, otp_root: &Path) -> String {
@@ -116,7 +107,6 @@ main(_) ->
     let script = write_escript("membership", body);
     let otp_out = run_escript(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
     let dream_out = run_escript(&dream_bin(), &["escript"], &script, &otp_root);
-    let _ = std::fs::remove_file(&script);
     assert!(!otp_out.is_empty(), "OTP produced no output; check escript");
     assert_eq!(
         dream_out, otp_out,

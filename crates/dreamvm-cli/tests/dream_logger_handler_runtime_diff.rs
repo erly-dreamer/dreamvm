@@ -67,7 +67,7 @@
 
 mod support;
 
-use support::TempDir;
+use support::{TempDir, TempFile, executable_tempfile};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -266,25 +266,8 @@ disk_log_h_config_shape(Dir) ->
     logger:remove_handler(sh).
 "#;
 
-fn write_probe() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    p.push(format!(
-        "dream-logger-handler-runtime-{}-{nanos}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&p, PROBE).expect("write probe escript");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat probe").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod probe");
-    }
-    p
+fn write_probe() -> TempFile {
+    executable_tempfile("logger-handler-runtime", ".escript", PROBE)
 }
 
 /// Collapse the per-run escript module name (the `log/2` callback's
@@ -389,7 +372,6 @@ fn dream_logger_handler_runtime_matches_otp() {
         "dreamvm escript",
     );
 
-    let _ = std::fs::remove_file(&script);
     let _ = std::fs::remove_dir_all(&otp_dir);
     let _ = std::fs::remove_dir_all(&dream_dir);
 
