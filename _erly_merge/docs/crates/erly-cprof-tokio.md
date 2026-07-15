@@ -197,12 +197,33 @@ itself exits unexpectedly mid-call.
 
 ## Out of scope
 
+### Known gaps (in-domain, not yet implemented)
+
+- **`cprof:pause/*` wrappers.** `pause/0,1,2,3`
+  (cprof.erl:249-297) suspend counting at the current count,
+  preserving both breakpoints and accumulated counts. This is
+  distinct from `restart` (which zeroes counters) and `stop`
+  (which removes breakpoints). A tool builder wanting to freeze
+  counts at a point, read them via `analyse`, then resume would
+  reach for `pause`. No engineering blocker; the gap is in
+  tension with the `Status: ready` claim. Same gap as the
+  blocking sibling.
+- **Scoped `stop` / `restart` wrappers.** `stop/1,2,3` and
+  `restart/1,2,3` (cprof.erl:150-181, 205-237) mirror the
+  `start/*` arity table. The crate supports scoped `start` via
+  `CprofScope` but only unscoped `stop` / `restart`. A tool
+  builder running multiple scoped profiles simultaneously would
+  expect scoped teardown for symmetry. No engineering blocker.
+
 ### Out of domain
 
-- **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6).
-  The layer rule prevents `CprofTokioClient` (layer 5) from depending on
-  `erly-node-tokio` (layer 7). Per ADR 0025, Node-bound construction
-  lands as `Node::start_cprof_tokio` on `erly-node-tokio`.
+- **Node-bound construction.** Lives on `erly-node-tokio`
+  (layer 7) per ADR 0025; the layer rule prevents
+  `CprofTokioClient` (layer 5) from depending on it. The
+  blocking sibling's `Node::start_cprof_blocking` is shipped on
+  `erly-node-blocking`; the tokio counterpart
+  (`Node::start_cprof_tokio`) is not yet implemented on
+  `erly-node-tokio`.
 - **Differential oracle** -- not applicable; this is an adapter
   crate per ADR 0016. The wire-format oracle lives in `erly-cprof`
   and `erly-etf`.
@@ -217,34 +238,27 @@ itself exits unexpectedly mid-call.
 
 ### Deferred (with engineering reason)
 
-- **`cprof:pause/*` wrappers.** The use case (suspend counting, read a
-  clean snapshot, resume counting) is real but the "clean snapshot" goal
-  is served better by restart + analyse. Engineering reason: surfacing
-  pause as a separate wrapper invites callers to build pause/resume
-  state machines that are harder to reason about than a clean
-  start/restart/stop sequence. Lands when a caller surfaces a workload
-  that specifically needs the pause semantics.
-- **Scoped `stop` / `restart` wrappers.** `stop/1,2,3` and
-  `restart/1,2,3` mirror the `start/*` arity table. Engineering reason:
-  scoped teardown is only useful if multiple overlapping scopes are
-  active simultaneously, which the current single-scope session model
-  does not encourage. Lands when a caller surfaces multi-scope
-  interleaving.
-- **`sample` with immediate analysis (no sleep).** A variant of `sample`
-  that issues start, triggers a single RPC on the remote (e.g. a
-  user-supplied function call), then analyses. Engineering reason:
-  requires a way to express the "workload RPC" generically, which is a
-  separate API design question. Lands when a caller surfaces it.
 - **Real-OTP integration tests for the async path.** The blocking
-  sibling's `tests/realotp.rs` exercises the same OTP BIFs end-to-end;
-  the async path exercises the same wire protocol via the shared
-  `_internals`. Engineering reason: a parallel async integration test
-  requires a tokio runtime around the same OTP test node fixture, which
-  adds infra complexity with no new signal beyond what the blocking test
-  already covers. Lands when a caller surfaces an async-specific
-  integration scenario.
-- **Criterion benchmarks.** Per ADR 0015. Trigger: a caller with a
-  sustained high-frequency profiling workload.
+  sibling's `tests/realotp.rs` exercises the same OTP BIFs
+  end-to-end; the async path exercises the same wire protocol
+  via the shared `_internals`. *Engineering reason:* a parallel
+  async integration test requires a tokio runtime around the
+  same OTP test node fixture, which adds infra complexity for
+  no new signal beyond what the blocking test already covers.
+  The async drive loop itself is covered by the mock-async-
+  adapter tests in `tests/reply_unwrapping.rs`.
+- **Criterion benchmarks.** Per ADR 0015. Trigger: a caller
+  with a sustained high-frequency profiling workload.
+
+### Speculative ergonomics (ship when a caller anchors the shape)
+
+- **`sample` with immediate analysis (no sleep).** A variant of
+  `sample` that issues start, triggers a single RPC on the
+  remote (e.g. a user-supplied function call), then analyses.
+  Sugar over the existing fine-grained `start` / `analyse` /
+  `stop` API; the shape of the "workload RPC" parameter is
+  unanchored until a caller surfaces a concrete workload to
+  drive between start and analyse.
 
 ## Definition of done for v0.1
 
@@ -318,12 +332,13 @@ the hot path.
    start/analyse/stop legs of `sample`, but not the sleep leg's
    additional base budget. A caller with very large modules (slow
    `analyse`) or very tight latency budgets may want separate control
-   over these values. Same trigger as the blocking sibling: surfaces
-   when a caller hits the default.
-2. **Scoped `stop/restart`.** Deferred; see Out of scope. If a caller
-   builds a multi-scope profiling harness, scoped teardown becomes
-   necessary. The `CprofScope` enum is already in place; encoding
-   scoped stop/restart is mechanical once the need surfaces.
+   over these values. Speculative ergonomics: no caller has hit the
+   default yet. Same posture as the blocking sibling.
+2. **Scoped `stop/restart`.** Known gap (see above). The
+   `CprofScope` enum is already in place; encoding scoped
+   stop/restart is mechanical. The open question is whether a
+   multi-scope profiling harness shape emerges that needs scoped
+   teardown, at which point the gap closes.
 
 ## Notes on design choices
 
