@@ -237,13 +237,16 @@ cprof never produces fun-form MFAs.
 
 ### Deferred (with engineering reason)
 
-- **Streaming iterator.** v0.1 returns the parsed analysis as
-  a `CprofAnalysis` containing `Vec<CprofModule>`.
-  *Engineering reason:* a typical cprof analysis is bounded
-  by `loaded_modules * exported_functions`, comfortably fits
-  in memory.
 - **Criterion benchmarks.** Per the deferred-benchmark
-  pattern.
+  pattern: cold path, no hot caller yet.
+
+### Speculative ergonomics (ship when a caller anchors the shape)
+
+- **Streaming iterator.** v0.1 returns the parsed analysis as
+  a `CprofAnalysis` containing `Vec<CprofModule>`. A streaming
+  iterator is sugar over the vec; the working set is bounded by
+  `loaded_modules * exported_functions` and comfortably fits in
+  memory, so no caller is under pressure.
 
 ## Definition of done for v0.1
 
