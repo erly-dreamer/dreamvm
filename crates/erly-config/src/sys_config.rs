@@ -105,9 +105,8 @@ impl SysConfig {
     ///
     /// Includes are skipped (resolving them requires I/O). Across `App`
     /// entries with the same name, the merge follows
-    /// `application_controller:merge_app_env/2`
-    /// (`application_controller.erl:1744-1762`) and
-    /// `get_env_key/2` (`application_controller.erl:1757-1762`):
+    /// `application_controller:merge_app_env/2` and
+    /// `get_env_key/2`:
     /// env2's value wins when a key is present in both; keys absent
     /// from env2 carry through from env1; keys present only in env2
     /// appear at the front of the merged proplist. Duplicate keys
@@ -117,10 +116,10 @@ impl SysConfig {
     /// occurrence in the merged proplist wins.
     ///
     /// The returned `BTreeMap` orders applications alphabetically
-    /// by `AppName` (and per-app keys alphabetically as well) --
-    /// source order is preserved by `SysConfig::entries`, but the
-    /// merged view sorts. Consumers that need source order should
-    /// fold over `self.entries` directly.
+    /// by `AppName` (and per-app keys alphabetically as well).
+    /// Source order is preserved by `SysConfig::entries`; the merged
+    /// view sorts. Consumers that need source order should fold over
+    /// `self.entries` directly.
     pub fn merged_env(&self) -> BTreeMap<Atom, BTreeMap<Atom, Term>> {
         let mut per_app: BTreeMap<Atom, Vec<(Atom, Term)>> = BTreeMap::new();
         for entry in &self.entries {
@@ -226,9 +225,9 @@ impl SysConfig {
     ///
     /// # OTP semantics
     ///
-    /// Mirrors `application_controller.erl::check_conf_sys/4`
-    /// (lines 1979-2005). The function walks the top-level config entries
-    /// **left-to-right**, folding each into an accumulator via `merge_env`:
+    /// Mirrors `application_controller:check_conf_sys/4`. The function walks
+    /// the top-level config entries **left-to-right**, folding each into an
+    /// accumulator via `merge_env`:
     ///
     /// - An `App` entry is appended to the output at its position.
     /// - An `Include` entry causes the resolver to be called for its path;
@@ -295,7 +294,7 @@ impl SysConfig {
 /// The rendered form is structurally equivalent for canonical,
 /// parser-producible values supported by `erly-erl-term`'s printer:
 /// `parse_sys_config(render_sys_config(&cfg).as_bytes()) == Ok(cfg)`.
-/// It is NOT byte-for-byte equal to any specific OTP input. Whitespace
+/// It is not byte-for-byte equal to any specific OTP input. Whitespace
 /// and comments are not preserved. Atom quoting follows `erly-symbols`'
 /// canonical rules; include paths are re-encoded as Erlang charlist strings.
 pub fn render_sys_config(config: &SysConfig) -> String {
@@ -425,8 +424,7 @@ fn parse_env_list(term: &Term) -> Result<Vec<(Atom, Term)>, SysConfigError> {
     Ok(env)
 }
 
-/// Mirrors `application_controller:merge_app_env/2`
-/// (`application_controller.erl:1744-1762`).
+/// Mirrors `application_controller:merge_app_env/2`.
 ///
 /// For each `{Key, Val}` in `env1`:
 /// - If `Key` is present in `env2`, take `env2`'s value (and remove that entry
