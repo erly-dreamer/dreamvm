@@ -134,19 +134,46 @@ the pattern every mailbox-owning substrate-generic host must use; see
 
 ### Out of domain
 
-- **Structured format-argument access** -- out-of-domain.
-- **Thread / task ownership** -- out-of-domain: the host drives no threads.
+- **Structured format-argument access.** The host renders MFA
+  `put_chars` requests to text via `erly_io_lib`; the raw
+  format arguments (`Fmt`, `Args`) are not exposed as structured
+  data. A caller needing the pre-render arguments intercepts
+  before the host, not through it.
+- **Terminal option semantics (`{setopts, ...}` / `{getopts, ...}`).**
+  Terminal options (echo mode, canonical mode, binary mode,
+  expand_fun) are terminal-driver concerns. A programmatic
+  `IoSink` has no terminal to configure. Unsupported requests
+  receive `{error, request}`, which lets OTP fall back to
+  ordinary character output (`group.erl:499-500`).
+- **Thread / task ownership.** The host drives no threads;
+  thread / task concerns live at the `-blocking` / `-tokio`
+  bridge tier.
 
 ### Deferred (with engineering reason)
 
-- **`get_chars` / `get_until` / `get_line`** -- deferred: input-mode io
-  requests. Trigger: a caller needs interactive REPL-style IO redirect.
-- **Async IoSink** -- deferred: `IoSink::handle` is synchronous to avoid
-  executor coupling. A future `AsyncIoSink` variant would be `async fn handle`.
-  Trigger: a caller with a slow async sink that blocks the host task.
-- **Multiple group leaders per node** -- deferred; architecture question.
-- **Terminal option semantics for `{setopts, ...}` / `{getopts, ...}`** --
-  deferred: unsupported requests receive `{error, request}`.
+- **`get_chars` / `get_until` / `get_line`** -- input-mode io
+  requests. *Engineering reason:* the output path is synchronous
+  dispatch (decode request, call sink, send reply). Input
+  requests need the host to produce data from a source, which
+  requires a new `IoSource` trait alongside `IoSink` and a
+  pending-state machine: a sans-io host cannot block waiting for
+  source data, so `handle_event` would need to return a "pending"
+  variant and gain a resume entry point for when the source
+  produces data. That is a different control-flow shape from the
+  current fire-and-forget output dispatch, not just a new encoder.
+- **Async IoSink.** `IoSink::handle` is synchronous to avoid
+  executor coupling. *Speculative ergonomics:* a future
+  `AsyncIoSink` variant (`async fn handle`) is sugar on the
+  complete synchronous trait; waits for a consumer with a slow
+  async sink that would otherwise block the host task.
+- **Parameterising the registered name.** The host registers as
+  `group_leader`; a caller wanting an alternative registration
+  (`user`, `standard_error`) cannot change it.
+  *Speculative ergonomics:* the name is a discovery convenience
+  only (I/O routing is via the per-process `group_leader()` BIF,
+  not the registered name); parameterising `with_substrate` is a
+  small API change that waits for a consumer running multiple
+  named hosts.
 
 ---
 
