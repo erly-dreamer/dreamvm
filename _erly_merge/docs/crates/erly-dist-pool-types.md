@@ -111,8 +111,10 @@ machines to unit-test at the codec level. Test obligations:
 - **Compile-time coverage**: the crate compiles correctly as a
   dependency of both pool crates; any type-shape regression
   fails their test suites.
-- **Round-trip serde tests**: deferred until a caller needs
-  serde impls (no `serde` feature exists yet).
+- **Round-trip serde tests** (speculative ergonomics): no
+  `serde` feature exists yet. A serde feature + round-trip
+  tests wait for a caller that needs to serialize
+  `PoolEvent` / `PeerSnapshot` for cross-process reporting.
 - The public enums are intentionally exhaustive (no
   `#[non_exhaustive]`): both pool crates own the full event
   surface and non-exhaustive guards would force unnecessary
@@ -135,9 +137,10 @@ Sans-io. No runtime dep.
 
 ## Open questions
 
-1. **serde feature?**: defer until first caller needing
-   to serialize PoolEvent / PeerSnapshot for cross-process
-   reporting.
+1. **serde feature?** (speculative ergonomics): no `serde`
+   feature exists yet. A feature + impls wait for a caller
+   that needs to serialize `PoolEvent` / `PeerSnapshot` for
+   cross-process reporting.
 
 ## Notes on shape
 
