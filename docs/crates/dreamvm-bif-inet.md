@@ -86,7 +86,9 @@ ownership transfer, active delivery, socket monitoring, and owner-exit cleanup.
 `inet:cancel_monitor/1` retires an active monitor. Both IPv4 and IPv6 stream
 and datagram sockets are supported. `inet:info/1` reports OTP-compatible
 lifecycle states, controlling-process ownership and linkage, and live
-per-socket wire counters for listeners, TCP connections, and UDP sockets.
+per-socket wire counters for listeners, TCP connections, and UDP sockets. Its
+`monitors` field matches OTP's outgoing-monitor meaning (`[]` for classic inet
+sockets); `inet:monitor/1` watchers are the separate `monitored_by` relation.
 `inet:getstat/1,2` exposes those same counters for both transports, including
 OTP's default key order, selected-key order and duplicates, and error shapes.
 
@@ -142,8 +144,7 @@ claims that the behavior is permanently out of scope.
 - `inet:info/1` omits OTP fields that describe the C port rather than the
   socket: port-allocation memory and the port command queues (`memory`,
   `input`, and `output`). DREAM does not invent resource equivalents for those
-  figures. Monitor-list metadata is not exposed yet; socket monitoring itself
-  is implemented.
+  figures.
 - Setting an active-count option directly to zero changes the stored mode but
   does not send the synchronous `tcp_passive` or `udp_passive` notification
   that OTP sends. Natural exhaustion of a positive active budget does send the

@@ -158,6 +158,20 @@ impl InetMonitorRegistry {
             .by_ref
             .len()
     }
+
+    /// Number of processes currently monitoring one socket.
+    ///
+    /// This is the port's `monitored_by` relationship in OTP terminology, not
+    /// the outgoing `monitors` field returned by classic `inet:info/1`.
+    #[cfg(test)]
+    pub(crate) fn watcher_count(&self, socket_key: usize) -> usize {
+        self.state
+            .lock()
+            .expect("inet monitor registry poisoned")
+            .by_socket
+            .get(&socket_key)
+            .map_or(0, Vec::len)
+    }
 }
 
 fn deliver_down(mref: &Term, monitor: SocketMonitor, reason: &Term) {

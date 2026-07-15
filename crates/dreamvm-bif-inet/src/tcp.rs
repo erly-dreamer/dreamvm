@@ -4461,9 +4461,12 @@ pub fn bif_inet_cancel_monitor_1(mref_term: Term) -> Result<Term, Exception> {
 ///
 /// DREAM reports the fields with direct equivalents in its resource-backed
 /// implementation: lifecycle states, controlling-process ownership/linkage,
-/// and per-socket wire counters. C BEAM port allocation and command-queue
-/// figures (`memory`, `input`, and `output`) have no honest resource equivalent
-/// and are omitted. A closed handle matches OTP's state-only map.
+/// outgoing monitor relationships, and per-socket wire counters. Classic inet
+/// ports do not monitor processes, so `monitors` is `[]`; processes watching a
+/// socket through `inet:monitor/1` are the distinct `monitored_by` relationship.
+/// C BEAM port allocation and command-queue figures (`memory`, `input`, and
+/// `output`) have no honest resource equivalent and are omitted. A closed
+/// handle matches OTP's state-only map.
 #[dreamvm_bif_macro::bif(module = "inet", name = "info", arity = 1, cost = 3)]
 pub fn bif_inet_info_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -4556,6 +4559,10 @@ fn inet_info_map(snapshot: InetInfoSnapshot) -> Term {
     }
 
     if let Some(stats) = snapshot.stats {
+        // OTP copies `erlang:port_info(Socket, monitors)`: processes monitored
+        // by the port, not processes monitoring it (`monitored_by`). DREAM's
+        // classic resources have no outgoing process monitors either.
+        pairs.push((mk(b"monitors"), Term::nil()));
         let value = |n: u64| Term::from(n as i64);
         let counters = Term::map_from_pairs(vec![
             (mk(b"recv_oct"), value(stats.recv_oct)),
@@ -11211,10 +11218,66 @@ mod tests {
             "owner must be the socket's sole lifecycle link: {info:?}"
         );
         assert!(lookup("counters").is_some());
-        for key in ["memory", "input", "output", "monitors"] {
+        for key in ["memory", "input", "output"] {
             assert!(lookup(key).is_none(), "unsupported `{key}` must be omitted");
         }
 
+        let _ = bif_inet_close_1_inner(udp);
+    }
+
+    /// `inet:monitor/1` records incoming watchers (`monitored_by` in OTP
+    /// terminology); it must not leak them into `inet:info/1`'s outgoing
+    /// `monitors` field.
+    #[test]
+    fn inet_info_monitors_are_distinct_from_socket_watchers() {
+        let rt = rt();
+        let _g = rt.enter();
+        let owner = pid_term(6101);
+        dreamvm_resources::async_bif::set_current_pid(pid_of(&owner));
+        let udp = rref_term(
+            &crate::udp::bif_udp_open_1_inner(int(0)).expect("gen_udp:open/1 must succeed"),
+        );
+        let key = match udp.view() {
+            ReprView::Resource(rref) => rref.as_ptr() as usize,
+            _ => unreachable!("UDP handle must be a resource"),
+        };
+
+        let first = bif_inet_monitor_1_inner(udp.clone()).expect("first monitor");
+        let second = bif_inet_monitor_1_inner(udp.clone()).expect("second monitor");
+        assert_eq!(
+            crate::monitor::current_or_standalone_monitor_registry().watcher_count(key),
+            2,
+            "both incoming watcher records must be live"
+        );
+
+        let info = bif_inet_info_1_inner(udp.clone()).expect("inet:info/1");
+        let ReprView::Map(entries) = info.view() else {
+            panic!("inet:info/1 must return a map, got {info:?}");
+        };
+        let monitors_key = atom_term("monitors");
+        let monitors = entries
+            .iter()
+            .find(|(key, _)| key == &monitors_key)
+            .map(|(_, value)| value)
+            .expect("live inet info must contain monitors");
+        assert!(
+            matches!(monitors.view(), ReprView::Nil),
+            "incoming watchers are not outgoing monitors: {info:?}"
+        );
+
+        assert!(matches!(
+            bif_inet_cancel_monitor_1_inner(first)
+                .expect("cancel first")
+                .view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "true"
+        ));
+        assert!(matches!(
+            bif_inet_cancel_monitor_1_inner(second)
+                .expect("cancel second")
+                .view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "true"
+        ));
+        dreamvm_resources::async_bif::clear_current_pid();
         let _ = bif_inet_close_1_inner(udp);
     }
 
