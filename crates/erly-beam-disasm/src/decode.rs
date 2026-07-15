@@ -25,7 +25,7 @@ pub struct Disassembly {
     /// `OpcodeMax` from the `Code` sub-header.
     pub opcode_max: u32,
     /// The `Type` chunk's format version, or `None` when the module carries no
-    /// `Type` chunk. Lets a consumer mirror OTP's trust posture over the proven
+    /// `Type` chunk. Lets a caller mirror OTP's trust posture over the proven
     /// operand types (trust v3/v4, discard v2) without re-parsing the chunk.
     /// Read from the chunk's 4-byte version header (`types::type_chunk_version`).
     pub type_chunk_version: Option<u32>,

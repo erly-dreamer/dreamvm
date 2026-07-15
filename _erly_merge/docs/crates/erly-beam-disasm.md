@@ -54,6 +54,10 @@ pub struct Disassembly {
     /// Always 0 (`BEAM_FORMAT_NUMBER`); validated on decode.
     pub instruction_set: u32,
     pub opcode_max: u32,
+    /// The `Type` chunk's format version, or `None` when the module
+    /// carries no `Type` chunk. Lets a caller mirror OTP's trust posture
+    /// (trust v3/v4, discard v2) without re-parsing the chunk.
+    pub type_chunk_version: Option<u32>,
     pub functions: Vec<Function>,
 }
 
@@ -114,7 +118,7 @@ pub enum Operand {
     /// bignums in arithmetic-BIF operand positions (a `gc_bif '+'` with
     /// a `2^64` argument carries an inline `{integer, 2^64}`, not a
     /// `LitT` reference). Carried as the canonical `erly_etf::BigInt`
-    /// wire shape (reused, not forked) so a consumer can reconstruct the
+    /// wire shape (reused, not forked) so a caller can reconstruct the
     /// full-precision value; values that fit `i64` always stay
     /// `Integer`.
     BigInteger(erly_etf::BigInt),
@@ -152,6 +156,7 @@ pub enum Operand {
 }
 
 pub struct Alloc { pub kind: AllocKind, pub value: u64 }   // Words|Floats|Funs
+pub enum AllocKind { Words, Floats, Funs }
 pub struct Lambda {
     pub module: Atom, pub function: Atom, pub arity: u32,
     pub label: u32, pub index: u32, pub num_free: u32, pub old_uniq: u32,
@@ -163,8 +168,15 @@ pub struct BeamType {
     pub bitstring_unit: Option<u16>,
 }
 
+/// Numeric range metadata attached to integer / float type bits.
+/// `low` / `high` are the decoded bounds.
+pub struct BeamTypeRange {
+    pub low: BeamTypeBound,
+    pub high: BeamTypeBound,
+}
+
 /// Primary type bits decoded from the `Type` chunk entry.
-/// Consumers pattern-match on `BeamType::kinds` to determine
+/// Callers pattern-match on `BeamType::kinds` to determine
 /// which value sets the register can hold at this program point.
 pub enum BeamTypeKind {
     Atom, Bitstring, Cons, Float, Fun, Integer,
@@ -233,7 +245,7 @@ NumFree:32, OldUniq:32>>]>>` (`beam_dict.erl`).
 
 - **Re-assembly (encode direction).** This crate decodes. Emitting a
   `Code` chunk is the assembler's job; there is no erly assembler and
-  no consumer profile for one. Round-trip property tests are therefore
+  no audience for one. Round-trip property tests are therefore
   N/A; correctness rests on the differential oracle (the decode is the
   whole product, and `beam_disasm` is the reference for it).
 - **Control-flow / data-flow analysis over the instructions.** That is
@@ -242,20 +254,17 @@ NumFree:32, OldUniq:32>>]>>` (`beam_dict.erl`).
   stream they would consume; it does not interpret it.
 - **Semantic operand regrouping.** `beam_disasm` reshapes instructions
   into per-opcode tuples (pulling out fail labels, live counts). We
-  keep operands in faithful wire order; consumers that want the
+  keep operands in faithful wire order; callers that want the
   semantic shape layer it on top using opcode knowledge. (Design
   choice, below.)
-
-### Deferred (with engineering reason)
-
-- **Full `beam_types` lattice lowering.** `z=5` operands now resolve
-  the `Type` chunk's external table summary (primary type bits plus
-  numeric bounds) and keep the raw table index. What remains deferred is
-  lowering that summary into the full OTP `beam_types` semantic lattice
-  or an `erly-types` equivalent. That is larger than disassembly: it
-  touches native-record, tuple-field, map-field, and compiler-internal
-  type semantics and may earn a focused crate once a second consumer
-  appears. This is in-domain-deferred, not out-of-domain.
+- **Full `beam_types` lattice lowering.** The wire format's `Type`
+  chunk external table is fully decoded: primary type bits, numeric
+  bounds, and bitstring unit, matching what OTP's `beam_disasm`
+  renders as `{tr, Reg, Type}`. Lowering that summary into the full
+  OTP `beam_types` semantic lattice (tuple-field, map-field,
+  native-record, and compiler-internal type semantics) is type
+  analysis, not disassembly. That belongs in `erly-types` (ready
+  v0.1), the focused crate for lattice algebra.
 
 ## Definition of done for v0.1
 
@@ -263,7 +272,8 @@ NumFree:32, OldUniq:32>>]>>` (`beam_dict.erl`).
   supported OTP 29 range, all six extended tags, and all size
   encodings.
 - Operands resolved: atoms, literals, imports (`ExtFunc`), strings,
-  lambdas (`Lambda`), lines attached where the `Line` chunk is present.
+  lambdas (`Lambda`), typed registers (`TypedReg` via the `Type`
+  chunk), lines attached where the `Line` chunk is present.
 - Deprecated opcodes decode (generic path) without panicking.
 - Differential oracle (ADR 0008) green against `beam_disasm:file/1`
   over a real multi-construct fixture corpus (see Test strategy).
@@ -290,8 +300,8 @@ Workload: disassemble one module's `Code` chunk. Cold path (a tool
 runs over a release's worth of `.beam` files once). Budget:
 "don't be embarrassing" -- linear single pass over the byte stream,
 operands resolved by direct table indexing, no quadratic rescans. No
-benchmark gate at v0.1; the named trigger for one is a consumer that
-disassembles a whole release tree in a latency-sensitive loop.
+benchmark gate at v0.1; the named trigger for one is a tool builder
+disassembling a whole release tree in a latency-sensitive loop.
 
 ## Test strategy
 
@@ -323,9 +333,10 @@ disassembles a whole release tree in a latency-sensitive loop.
   size-encoding boundary cases for all operand tag families --
   4-bit, 11-bit, multi-byte, `n==7` nested-length; extended-tag
   decoding; `i`-tag `i64`/`BigInteger` boundary at exactly
-  `i64::MAX` and beyond); `src/types.rs` (9 tests, `Operand`
-  variant construction and accessor correctness; `Instruction`
-  display; `Label` ordering); `src/opcodes.rs` (3 tests, opcode
+   `i64::MAX` and beyond); `src/types.rs` (18 tests, `Type`-chunk
+   decoding: primary-type bit expansion per version (v26/v27/v29),
+   numeric range bounds, bitstring unit metadata, any-type sentinel
+   validation, version header reads); `src/opcodes.rs` (3 tests, opcode
   table coverage -- all 191 OTP-29 opcodes present,
   deprecated-opcode name lookups).
 - **Fuzz target.** Deferred (engineering reason: fuzz harness and
@@ -364,14 +375,10 @@ already-parsed bytes. No logging (foundation tier returns data).
 - **Semantic instruction view.** Whether a later layer (or this crate
   behind a feature) should offer the `beam_disasm`-style regrouped
   shape (named fail label, destination register) on top of the faithful
-  operand list. Deferred until a consumer wants it; the faithful list
-  is the lossless primitive and the regrouped view is derivable from
-  it. Not a v0.1 gap -- speculative ergonomics per the
-  scope-and-completeness bar.
-- **`Type`-chunk lattice crate.** If `Dbgi` type info and
-  `erly-types` both want full `beam_types` lowering, it may earn its own
-  focused crate rather than living here. Revisit when the second
-  consumer appears.
+  operand list. Speculative ergonomics: the faithful list is the
+  lossless primitive, the regrouped view is derivable from it, and the
+  shape would follow whatever a caller's analysis needs. Not a
+  completeness gap per the scope-and-completeness bar.
 
 ## Notes on design choices
 
@@ -379,12 +386,12 @@ already-parsed bytes. No logging (foundation tier returns data).
 emits a different tuple shape per instruction family (`{test, Name,
 Fail, Args}`, `{gc_bif, Name, Fail, Live, Args, Dst}`, ...). That zoo
 exists because Erlang has no enums; in Rust it would be 50+ struct
-variants encoding opcode knowledge that belongs in the consumer, not
+variants encoding opcode knowledge that belongs in the caller, not
 the decoder. We keep `Instruction { op, args }` with operands in wire
 order and a rich `Operand` enum. Nothing is lost -- the non-uniformity
 of those instructions lives in the *operand* encoding (extended-tag
 lists, alloc-lists), which the `Operand` enum represents directly. A
-consumer that wants "the fail label of this test" reads it from the
+caller that wants "the fail label of this test" reads it from the
 known operand position for that opcode. The oracle test owns the
 explicit mapping between the two models, which is where the
 correspondence should be pinned.

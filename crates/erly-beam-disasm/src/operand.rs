@@ -44,7 +44,7 @@ pub enum Operand {
     /// carried as the canonical [`BigInt`] wire shape (sign + little-
     /// endian base-256 digits) rather than truncated. Values that fit
     /// `i64` always stay [`Operand::Integer`]; this variant only appears
-    /// past that range, so consumers can match `Integer` for the common
+    /// past that range, so callers can match `Integer` for the common
     /// case and `BigInteger` for the spill.
     BigInteger(BigInt),
     /// `a` tag: atom-table reference, resolved to its [`Atom`].

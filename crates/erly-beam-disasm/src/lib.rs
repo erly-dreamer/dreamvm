@@ -56,7 +56,7 @@
 //! Raw operand bytes are not directly useful on their own: an atom
 //! operand is a table index, an external call names an import-table
 //! slot, a string operand is a slice into the string table. This crate
-//! resolves every table reference in one pass, so a consumer sees
+//! resolves every table reference in one pass, so a caller sees
 //! [`Operand::Atom`], [`Operand::ExtFunc`], [`Operand::String`], and
 //! the other resolved variants rather than bare indices.
 //!
@@ -92,7 +92,7 @@
 //!
 //! Operands are preserved in wire order. OTP's `beam_disasm.erl`
 //! regroups operands per instruction into Erlang-tuple shapes; this
-//! crate keeps the original ordering so a consumer can map each
+//! crate keeps the original ordering so a caller can map each
 //! instruction back to its bytes one-to-one. Source locations for
 //! `line` instructions are attached out-of-band via
 //! [`Instruction::location`] rather than rewriting the operand list.

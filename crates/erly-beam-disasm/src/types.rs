@@ -188,7 +188,7 @@ pub(crate) fn decode_type_table(raw: Option<&[u8]>) -> Result<Vec<BeamType>, Dis
 /// [`decode_type_table`] validates against `VERSION_26 | VERSION_27 |
 /// VERSION_29`.
 ///
-/// Surfaced (on [`crate::Disassembly`]) so a consumer can mirror OTP's trust
+/// Surfaced (on [`crate::Disassembly`]) so a caller can mirror OTP's trust
 /// posture without re-parsing the chunk: OTP structurally validates and trusts
 /// v3/v4 but discards v2 (`init_fallback_type_table`, `beam_file.c`). The
 /// decoder itself stays version-agnostic once the header passes its
