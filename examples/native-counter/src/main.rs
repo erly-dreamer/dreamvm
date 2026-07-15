@@ -9,6 +9,12 @@ struct Increment {
     by: u64,
 }
 
+#[derive(Clone, Debug, Decode, Encode)]
+#[term(tuple)]
+struct Add {
+    by: u64,
+}
+
 #[derive(Clone, Debug, Decode, Encode, Request)]
 #[term(tuple)]
 #[reply(CurrentCount)]
@@ -39,8 +45,13 @@ struct RunReport {
 
 impl TypedGenServer for Counter {
     type Calls = calls![Increment, Get];
-    type Cast = NoMessage;
+    type Cast = Add;
     type Info = NoMessage;
+
+    fn handle_cast(&mut self, message: Add) -> TypedAction {
+        self.value += message.by;
+        TypedAction::Continue
+    }
 }
 
 impl HandleCall<Increment> for Counter {
@@ -65,6 +76,7 @@ fn run() -> Result<RunReport, Box<dyn std::error::Error>> {
     // `pid()` remains the canonical pid encoded into process protocols.
     let counter = node.spawn_service_blocking(ServiceSpec::typed(|| Counter { value: 0 }))?;
     let incremented = counter.call_blocking(Increment { by: 42 }, Duration::from_secs(2))?;
+    counter.cast_blocking(Add { by: 8 })?;
     let current = counter.call_blocking(Get, Duration::from_secs(2))?;
 
     let shutdown = vm.stop_blocking();
@@ -100,7 +112,7 @@ mod tests {
             run().expect("example runs"),
             RunReport {
                 incremented: Count { value: 42 },
-                current: CurrentCount { value: 42 },
+                current: CurrentCount { value: 50 },
                 shutdown: ShutdownOutcome::Drained,
             }
         );

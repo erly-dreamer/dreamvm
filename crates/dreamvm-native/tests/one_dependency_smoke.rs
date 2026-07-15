@@ -334,17 +334,15 @@ mod end_to_end {
     }
 
     // The embedder's surface, prelude + dreamvm-test only: boot a live VM, spawn
-    // the prelude-defined gen_server through the `Node` handle, and CALL it -- no
-    // hand-rolled `$gen_call` wire, no raw `Scheduler` drive. (`spawn_gen_server`
-    // is also blocking, so this stays a synchronous `#[test]`: the async surface
-    // is `Node::call` / `send`, exercised in `dreamvm-host-runtime`.)
+    // the prelude-defined gen_server through a `ServiceSpec`, and CALL it -- no
+    // hand-rolled `$gen_call` wire and no raw `Scheduler` drive.
     #[test]
     fn a_prelude_defined_gen_server_answers_a_real_gen_server_call() {
         let vm = dreamvm_test::LiveVm::new();
         let node = vm.node().clone();
 
         let counter = node
-            .spawn_gen_server_blocking::<Counter>(EtfTerm::Nil)
+            .spawn_service_blocking(ServiceSpec::gen_server::<Counter>(EtfTerm::Nil))
             .expect("spawn counter through the Node");
 
         // {add, 5} -> 5, {add, 7} -> 12, get -> 12: real call round trips, typed.
@@ -366,8 +364,8 @@ mod end_to_end {
         );
     }
 
-    // The typed twin over the same surface. Its call set proves that two
-    // Request types with different replies route through the prelude alone.
+    // The one-shot typed-value shortcut remains useful when an already-built
+    // anonymous value needs no policy. Reusable services use `ServiceSpec`.
     #[test]
     fn a_prelude_defined_typed_gen_server_answers_a_real_gen_server_call() {
         let vm = dreamvm_test::LiveVm::new();
@@ -399,11 +397,15 @@ mod end_to_end {
         let dream_b = Vm::start_blocking(VmConfig::new()).expect("boot VM B");
         let counter_a = dream_a
             .node()
-            .spawn_named_typed_gen_server_blocking(atom("counter"), TypedCounter { total: 0 })
+            .spawn_service_blocking(
+                ServiceSpec::typed(|| TypedCounter { total: 0 }).registered(atom("counter")),
+            )
             .expect("spawn counter A");
         let counter_b = dream_b
             .node()
-            .spawn_named_typed_gen_server_blocking(atom("counter"), TypedCounter { total: 0 })
+            .spawn_service_blocking(
+                ServiceSpec::typed(|| TypedCounter { total: 0 }).registered(atom("counter")),
+            )
             .expect("spawn counter B");
 
         assert_eq!(
@@ -453,7 +455,9 @@ mod end_to_end {
         let dream_c = Vm::start_blocking(VmConfig::new()).expect("boot VM C after A stops");
         let counter_c = dream_c
             .node()
-            .spawn_named_typed_gen_server_blocking(atom("counter"), TypedCounter { total: 0 })
+            .spawn_service_blocking(
+                ServiceSpec::typed(|| TypedCounter { total: 0 }).registered(atom("counter")),
+            )
             .expect("spawn counter C");
         assert_eq!(counter_a.pid(), counter_c.pid());
 

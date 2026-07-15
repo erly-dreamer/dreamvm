@@ -7,8 +7,8 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    HandleCall, NodeDestError, SchedulerRuntime, SendError, TypedAction, TypedCallReply,
-    TypedGenServer, calls,
+    HandleCall, NodeDestError, SchedulerRuntime, SendError, ServiceSpec, TypedAction,
+    TypedCallReply, TypedGenServer, calls,
 };
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, TermRef};
@@ -98,7 +98,7 @@ async fn casts_and_bare_sends_reach_distinct_typed_callbacks() {
     let node = vm.node().clone();
     let name = atom("channel_counter_async");
     let process = node
-        .spawn_named_typed_gen_server(name.clone(), ChannelCounter::new())
+        .spawn_service(ServiceSpec::typed(ChannelCounter::new).registered(name.clone()))
         .await
         .expect("spawn channel counter");
 
@@ -129,7 +129,7 @@ fn blocking_casts_share_send_destination_and_dead_pid_semantics() {
     let node_a = vm_a.node().clone();
     let name = atom("channel_counter_blocking");
     let process = node_a
-        .spawn_named_typed_gen_server_blocking(name.clone(), ChannelCounter::new())
+        .spawn_service_blocking(ServiceSpec::typed(ChannelCounter::new).registered(name.clone()))
         .expect("spawn blocking channel counter");
 
     node_a

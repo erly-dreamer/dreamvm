@@ -480,8 +480,8 @@ use dreamvm_native::prelude::*;
 let vm = Vm::start_blocking(
     VmConfig::new().pending_work_limits(
         PendingWorkLimits::new()
-            .with_pending_messages(PendingWorkLimit::new(10_000)?)
-            .with_pending_signals(PendingWorkLimit::new(20_000)?),
+            .try_with_pending_messages(10_000)?
+            .try_with_pending_signals(20_000)?,
     ),
 )?;
 # vm.stop_blocking();

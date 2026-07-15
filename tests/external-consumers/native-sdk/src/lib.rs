@@ -23,9 +23,9 @@ use sdk::process::{
     FiberEvalError, FiberRecvTimeout,
     FiberUnroutableDest, GenCallEnvelope, GenServer, InfoReply, IntoNodeDest, Mfa, MfaParseError,
     MultiCallOutcome, NativeFiber, NodeDest, NodeDestError, Port, ProcessEffectError, ProcessMonitor,
-    RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, SpawnError, SpecError,
-    SupervisorChildStartError, SupervisorOperationError, SupervisorStartError, TryRecvError, atom,
-    register_native_fiber, register_native_gen_server,
+    RecvTimeout, Ref, RegisteredNameOwner, ResolveError, SendError, ServiceStart, SpawnError,
+    SpecError, SupervisorChildStartError, SupervisorOperationError, SupervisorStartError,
+    TryRecvError, atom, register_native_fiber, register_native_gen_server,
     register_native_typed_gen_server,
 };
 use sdk::resources::{
@@ -63,17 +63,20 @@ pub fn process_facade_contract(
 
 /// Build the checked VM and per-service pending-work API through the renamed
 /// public facade.
-pub fn pending_work_facade_contract() -> (VmConfig, ServiceSpec, Child) {
+pub fn pending_work_facade_contract() -> (VmConfig, ServiceSpec, ServiceStart, Child) {
     let vm_limits = PendingWorkLimits::new()
-        .with_pending_messages(PendingWorkLimit::new(1_024).expect("valid SDK limit"));
+        .try_with_pending_messages(1_024)
+        .expect("valid SDK limit");
     let service_limits = PendingWorkLimits::new()
-        .with_pending_signals(PendingWorkLimit::new(128).expect("valid SDK limit"));
+        .try_with_pending_signals(128)
+        .expect("valid SDK limit");
     let spec = ServiceSpec::typed(|| Counter { calls: 0 })
         .registered(atom("sdk_counter"))
         .pending_work_limits(service_limits);
     (
         VmConfig::new().pending_work_limits(vm_limits),
         spec.clone(),
+        ServiceStart::typed(Counter { calls: 0 }).registered(atom("sdk_counter_once")),
         Child::service(atom("counter_slot"), spec),
     )
 }

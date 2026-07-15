@@ -10,7 +10,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
     Child, HandleCall, HibernateAfter, NoMessage, PendingWorkLimit, PendingWorkLimits, RestartType,
-    SchedulerRuntime, ServiceSpec, SpawnError, SpecError, SupervisorChildStartError,
+    SchedulerRuntime, ServiceSpec, ServiceStart, SpawnError, SpecError, SupervisorChildStartError,
     SupervisorChildStatus, SupervisorSpec, SupervisorStartError, TypedCallReply, TypedGenServer,
     TypedHibernate, calls,
 };
@@ -382,4 +382,97 @@ fn supervisor_policy_is_distinct_from_its_child_service_policy() {
         .expect("child alive");
     assert_eq!(child_summary.pending_message_limit, Some(5));
     assert_eq!(child_summary.pending_signal_limit, Some(7));
+}
+
+#[test]
+fn one_shot_hibernating_service_keeps_its_value_name_and_policy() {
+    let vm = runtime();
+    let hibernations = Arc::new(AtomicUsize::new(0));
+    let name = atom("one_shot_hibernating");
+    let service = RestartingService {
+        generation: 23,
+        hibernations: Arc::clone(&hibernations),
+    };
+    let process = vm
+        .node()
+        .spawn_service_once_blocking(
+            ServiceStart::hibernating_typed(
+                service,
+                HibernateAfter::After(Duration::from_millis(20)),
+            )
+            .registered(name.clone())
+            .pending_work_limits(limits(17, 19)),
+        )
+        .expect("start preconstructed hibernating service");
+
+    wait_until(
+        || hibernations.load(Ordering::SeqCst) == 1,
+        "one-shot hibernation",
+    );
+    assert_eq!(
+        process
+            .call_blocking(Generation, TIMEOUT)
+            .expect("wake preconstructed service"),
+        23
+    );
+    let summary = process
+        .summary_blocking()
+        .expect("read summary")
+        .expect("service alive");
+    assert_eq!(summary.registered_name, Some(name));
+    assert_eq!(summary.pending_message_limit, Some(17));
+    assert_eq!(summary.pending_signal_limit, Some(19));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_shot_service_starts_through_the_async_node_path() {
+    let vm = runtime();
+    let process = vm
+        .node()
+        .spawn_service_once(ServiceStart::typed(IdleService))
+        .await
+        .expect("start preconstructed service asynchronously");
+    assert!(process.summary().await.expect("read summary").is_some());
+}
+
+struct DropTrackedService(Arc<AtomicUsize>);
+
+impl Drop for DropTrackedService {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl TypedGenServer for DropTrackedService {
+    type Calls = NoMessage;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+#[test]
+fn one_shot_name_collision_drops_the_unstarted_value_without_leaking_a_process() {
+    let vm = runtime();
+    let name = atom("occupied_one_shot_name");
+    let existing = vm
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| IdleService).registered(name.clone()))
+        .expect("occupy registered name");
+    let drops = Arc::new(AtomicUsize::new(0));
+
+    let error = vm
+        .node()
+        .spawn_service_once_blocking(
+            ServiceStart::typed(DropTrackedService(Arc::clone(&drops))).registered(name),
+        )
+        .expect_err("one-shot value cannot replace the registered service");
+
+    assert!(matches!(error, SpawnError::AlreadyStarted { .. }));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(
+        existing
+            .summary_blocking()
+            .expect("read existing service")
+            .is_some(),
+        "the collision leaves only the original service alive",
+    );
 }

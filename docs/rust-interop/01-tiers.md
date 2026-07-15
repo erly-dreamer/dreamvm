@@ -47,7 +47,9 @@ impl HandleCall<Increment> for Counter {
 Spawn the service through the VM's `Node`:
 
 ```rust
-let counter = node.spawn_typed_gen_server_blocking(Counter { value: 0 })?;
+let counter = node.spawn_service_blocking(
+    ServiceSpec::typed(|| Counter { value: 0 }),
+)?;
 let count = counter.call_blocking(
     Increment { by: 1 },
     std::time::Duration::from_secs(2),

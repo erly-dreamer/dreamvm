@@ -37,10 +37,10 @@ let count: Count = counter.call_blocking(
 assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 ```
 
-It prints:
+The complete example also sends a typed cast before it prints:
 
 ```text
-count: 42
+count: 50
 shutdown: Drained
 ```
 

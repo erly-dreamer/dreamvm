@@ -12,7 +12,8 @@
 //! After an idle stretch, the service trades its working state for a smaller
 //! dormant state. The cache below increments a counter from `Drop`, which proves
 //! the working allocation was released before the next message rebuilds it.
-//! Tests exercise both the scheduler-level seam and the public `Node` methods.
+//! Tests exercise both the scheduler-level seam and the public `ServiceSpec`
+//! path.
 
 #![cfg(feature = "beam")]
 
@@ -22,8 +23,8 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    CallError, HandleCall, Hibernate, HibernateAfter, NoMessage, SchedulerRuntime, TypedCallReply,
-    TypedGenServer, TypedHibernate, spawn_hibernating_gen_server,
+    CallError, HandleCall, Hibernate, HibernateAfter, NoMessage, SchedulerRuntime, ServiceSpec,
+    TypedCallReply, TypedGenServer, TypedHibernate, spawn_hibernating_gen_server,
 };
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder};
@@ -417,13 +418,13 @@ fn typed_reply_hibernates_immediately_and_wakes_on_the_next_call() {
     let vm = SchedulerRuntime::spawn(sched);
     let server = vm
         .node()
-        .spawn_hibernating_typed_gen_server_blocking(
-            TypedCached {
+        .spawn_service_blocking(ServiceSpec::hibernating_typed(
+            || TypedCached {
                 count: 0,
                 _cache: Cache::build(),
             },
             HibernateAfter::Never,
-        )
+        ))
         .expect("the typed hibernating service must start");
 
     assert_eq!(
@@ -463,13 +464,15 @@ fn named_hibernating_typed_service_is_reachable_through_the_registry() {
     let vm = SchedulerRuntime::spawn(sched);
 
     vm.node()
-        .spawn_named_hibernating_typed_gen_server_blocking(
-            atom("typed_cached_service"),
-            TypedCached {
-                count: 0,
-                _cache: Cache::build(),
-            },
-            HibernateAfter::Never,
+        .spawn_service_blocking(
+            ServiceSpec::hibernating_typed(
+                || TypedCached {
+                    count: 0,
+                    _cache: Cache::build(),
+                },
+                HibernateAfter::Never,
+            )
+            .registered(atom("typed_cached_service")),
         )
         .expect("the named hibernating service must start");
 
@@ -494,10 +497,10 @@ fn raw_hibernating_services_start_through_node() {
     let vm = SchedulerRuntime::spawn(sched);
     let anonymous = vm
         .node()
-        .spawn_hibernating_gen_server_blocking::<Cached>(
+        .spawn_service_blocking(ServiceSpec::hibernating_gen_server::<Cached>(
             EtfTerm::Nil,
             HibernateAfter::After(Duration::from_millis(40)),
-        )
+        ))
         .expect("start anonymous raw hibernating service");
 
     assert_eq!(
@@ -517,10 +520,9 @@ fn raw_hibernating_services_start_through_node() {
     assert_eq!(RESUMES.load(Ordering::SeqCst), 1);
 
     vm.node()
-        .spawn_named_hibernating_gen_server_blocking::<Cached>(
-            atom("raw_cached_service"),
-            EtfTerm::Nil,
-            HibernateAfter::Never,
+        .spawn_service_blocking(
+            ServiceSpec::hibernating_gen_server::<Cached>(EtfTerm::Nil, HibernateAfter::Never)
+                .registered(atom("raw_cached_service")),
         )
         .expect("start named raw hibernating service");
     let count: i64 = vm
@@ -536,7 +538,10 @@ fn typed_resume_failure_preserves_its_owned_exit_reason() {
     let vm = SchedulerRuntime::spawn(sched);
     let server = vm
         .node()
-        .spawn_hibernating_typed_gen_server_blocking(FailingResume, HibernateAfter::Never)
+        .spawn_service_blocking(ServiceSpec::hibernating_typed(
+            || FailingResume,
+            HibernateAfter::Never,
+        ))
         .expect("the failing-resume service must start");
 
     assert_eq!(

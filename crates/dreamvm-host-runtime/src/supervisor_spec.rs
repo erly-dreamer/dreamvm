@@ -5,9 +5,8 @@
 //! it through [`Node::spawn_supervisor`](crate::Node::spawn_supervisor). A child
 //! may be:
 //!
-//! - a typed Rust service created from a reusable factory with
-//!   [`Child::typed_gen_server`];
-//! - a Rust gen_server created with [`Child::gen_server`];
+//! - a raw or typed Rust service described by a reusable [`ServiceSpec`] and
+//!   added with [`Child::service`];
 //! - a restartable async, thread, or fiber [`ProcessSpec`] factory
 //!   ([`Child::process`]);
 //! - a nested Rust-defined supervisor ([`Child::supervisor`]).
@@ -30,8 +29,6 @@ use std::sync::Arc;
 
 use dreamvm_process::PendingWorkLimits;
 use dreamvm_sched::{ChildSpawnError, Scheduler};
-use erly_etf::Term as EtfTerm;
-use erly_genserver_core::GenServer;
 use erly_supervisor_host_core::{
     AutoShutdown, ChildSpec, ChildType, Modules, RestartStrategy, RestartType, Shutdown,
 };
@@ -39,16 +36,13 @@ use erly_symbols::Atom;
 use thiserror::Error;
 use tokio::runtime::Handle;
 
-use crate::gen_server_host::spawn_gen_server;
 use crate::gen_supervisor_host::{
     ChildFactory, DynamicChildLowerer, StartedChild, StartedSupervisor, SupervisedChildSpec,
     spawn_supervisor_initializing,
 };
-use crate::node::{SpawnError, VmScopeId, map_spawn_error, registered_name_collision};
+use crate::node::{SpawnError, VmScopeId, map_spawn_error};
 use crate::process_tier::{ProcessSpec, SupervisedProcessHome, ThreadTierPool};
 use crate::service_spec::ServiceSpec;
-use crate::typed_gen_server::{TypedGenServer, TypedHibernate};
-use crate::{Hibernate, HibernateAfter};
 
 type RuntimeChildFactory =
     Arc<dyn Fn(&Handle, Arc<ThreadTierPool>, VmScopeId) -> ChildFactory + Send + Sync>;
@@ -260,203 +254,6 @@ pub struct Child {
 }
 
 impl Child {
-    /// An anonymous typed Rust service child.
-    ///
-    /// `id` names the child inside the supervisor; it does not register the
-    /// process. `make_service` runs for the initial start and every restart, so
-    /// each process receives a fresh service value. The factory runs on a VM
-    /// scheduler thread and must stay short and non-blocking.
-    pub fn typed_gen_server<T, F>(id: Atom, make_service: F) -> Self
-    where
-        T: TypedGenServer,
-        F: Fn() -> T + Send + Sync + 'static,
-    {
-        Self {
-            spec: default_child_spec(id, ChildType::Worker),
-            source: typed_gen_server_source(None, make_service),
-        }
-    }
-
-    /// A typed Rust service child registered under `name`.
-    ///
-    /// The registered name is also used as the supervisor child id. Use
-    /// [`Child::id`] when those identities should differ. `make_service` runs
-    /// for the initial start and every restart. The factory runs on a VM
-    /// scheduler thread and must stay short and non-blocking.
-    pub fn named_typed_gen_server<T, F>(name: Atom, make_service: F) -> Self
-    where
-        T: TypedGenServer,
-        F: Fn() -> T + Send + Sync + 'static,
-    {
-        Self {
-            spec: default_child_spec(name.clone(), ChildType::Worker),
-            source: typed_gen_server_source(Some(name), make_service),
-        }
-    }
-
-    /// An anonymous hibernating typed Rust service child.
-    ///
-    /// `id` names the child inside the supervisor; it does not register the
-    /// process. `make_service` runs for the initial start and every restart.
-    /// `hibernate_after` controls idle compaction for each instance. The
-    /// factory runs on a VM scheduler thread and must stay short and
-    /// non-blocking.
-    pub fn hibernating_typed_gen_server<T, F>(
-        id: Atom,
-        make_service: F,
-        hibernate_after: HibernateAfter,
-    ) -> Self
-    where
-        T: TypedHibernate,
-        F: Fn() -> T + Send + Sync + 'static,
-    {
-        Self {
-            spec: default_child_spec(id, ChildType::Worker),
-            source: hibernating_typed_gen_server_source(None, make_service, hibernate_after),
-        }
-    }
-
-    /// A hibernating typed Rust service child registered under `name`.
-    ///
-    /// The registered name is also used as the supervisor child id. Use
-    /// [`Child::id`] when those identities should differ. `make_service` runs
-    /// for the initial start and every restart. `hibernate_after` controls idle
-    /// compaction for each instance. The factory runs on a VM scheduler thread
-    /// and must stay short and non-blocking.
-    pub fn named_hibernating_typed_gen_server<T, F>(
-        name: Atom,
-        make_service: F,
-        hibernate_after: HibernateAfter,
-    ) -> Self
-    where
-        T: TypedHibernate,
-        F: Fn() -> T + Send + Sync + 'static,
-    {
-        Self {
-            spec: default_child_spec(name.clone(), ChildType::Worker),
-            source: hibernating_typed_gen_server_source(Some(name), make_service, hibernate_after),
-        }
-    }
-
-    /// An anonymous native Rust `gen_server` child. `id` names the child inside
-    /// the supervisor; it does not register the process. Defaults to a `worker`
-    /// with a 5000ms shutdown timeout.
-    pub fn gen_server<G: GenServer>(id: Atom, init_args: EtfTerm) -> Self {
-        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool, _scope| {
-            let init_args = init_args.clone();
-            let rt = rt.clone();
-            let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
-                crate::gen_server_host::spawn_anonymous_gen_server::<G>(
-                    sched,
-                    init_args.clone(),
-                    &rt,
-                )
-                .map_err(|e| -> ChildSpawnError { Box::new(e) })
-                .map(StartedChild::ready)
-            });
-            factory
-        });
-        Self {
-            spec: default_child_spec(id, ChildType::Worker),
-            source: ChildSource::Native(start),
-        }
-    }
-
-    /// A native Rust `gen_server` child registered under `name`.
-    ///
-    /// The registered name is also used as the supervisor child id. Use
-    /// [`Child::id`] when those identities should differ.
-    pub fn named_gen_server<G: GenServer>(name: Atom, init_args: EtfTerm) -> Self {
-        let reg_name = name.clone();
-        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool, _scope| {
-            let name = reg_name.clone();
-            let init_args = init_args.clone();
-            let rt = rt.clone();
-            let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
-                if let Some(error) = registered_name_collision(sched, &name) {
-                    return Err(Box::new(error));
-                }
-                spawn_gen_server::<G>(sched, name.clone(), init_args.clone(), &rt)
-                    .map_err(|e| -> ChildSpawnError { Box::new(e) })
-                    .map(StartedChild::ready)
-            });
-            factory
-        });
-        Self {
-            spec: default_child_spec(name, ChildType::Worker),
-            source: ChildSource::Native(start),
-        }
-    }
-
-    /// An anonymous hibernating native Rust `gen_server` child.
-    ///
-    /// `id` names the child inside the supervisor; it does not register the
-    /// process. `G::init` runs for the initial start and every restart, and
-    /// `hibernate_after` controls idle compaction for each instance.
-    pub fn hibernating_gen_server<G: Hibernate>(
-        id: Atom,
-        init_args: EtfTerm,
-        hibernate_after: HibernateAfter,
-    ) -> Self {
-        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool, _scope| {
-            let init_args = init_args.clone();
-            let rt = rt.clone();
-            let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
-                crate::gen_server_host::spawn_anonymous_hibernating_gen_server::<G>(
-                    sched,
-                    init_args.clone(),
-                    &rt,
-                    hibernate_after,
-                )
-                .map_err(|e| -> ChildSpawnError { Box::new(e) })
-                .map(StartedChild::ready)
-            });
-            factory
-        });
-        Self {
-            spec: default_child_spec(id, ChildType::Worker),
-            source: ChildSource::Native(start),
-        }
-    }
-
-    /// A hibernating native Rust `gen_server` child registered under `name`.
-    ///
-    /// The registered name is also used as the supervisor child id. Use
-    /// [`Child::id`] when those identities should differ. `G::init` runs for
-    /// the initial start and every restart, and `hibernate_after` controls idle
-    /// compaction for each instance.
-    pub fn named_hibernating_gen_server<G: Hibernate>(
-        name: Atom,
-        init_args: EtfTerm,
-        hibernate_after: HibernateAfter,
-    ) -> Self {
-        let reg_name = name.clone();
-        let start: RuntimeChildFactory = Arc::new(move |rt: &Handle, _thread_pool, _scope| {
-            let name = reg_name.clone();
-            let init_args = init_args.clone();
-            let rt = rt.clone();
-            let factory: ChildFactory = Arc::new(move |sched: &mut Scheduler| {
-                if let Some(error) = registered_name_collision(sched, &name) {
-                    return Err(Box::new(error));
-                }
-                crate::gen_server_host::spawn_hibernating_gen_server::<G>(
-                    sched,
-                    name.clone(),
-                    init_args.clone(),
-                    &rt,
-                    hibernate_after,
-                )
-                .map_err(|e| -> ChildSpawnError { Box::new(e) })
-                .map(StartedChild::ready)
-            });
-            factory
-        });
-        Self {
-            spec: default_child_spec(name, ChildType::Worker),
-            source: ChildSource::Native(start),
-        }
-    }
-
     /// A raw or typed Rust service described by a reusable specification.
     ///
     /// `id` is supervisor metadata and remains independent of the optional
@@ -506,8 +303,8 @@ impl Child {
         }
     }
 
-    /// Override the supervisor-internal child id (defaults to the constructor's
-    /// `name`/`id`).
+    /// Override the supervisor-internal child id (defaults to the id passed to
+    /// the constructor).
     pub fn id(mut self, id: Atom) -> Self {
         self.spec.id = id;
         self
@@ -561,81 +358,6 @@ impl Child {
             factory: self.source.lower(runtime, thread_pool, scope),
         })
     }
-}
-
-fn typed_gen_server_source<T, F>(registration: Option<Atom>, make_service: F) -> ChildSource
-where
-    T: TypedGenServer,
-    F: Fn() -> T + Send + Sync + 'static,
-{
-    let make_service: Arc<dyn Fn() -> T + Send + Sync> = Arc::new(make_service);
-    let start: RuntimeChildFactory = Arc::new(move |runtime, _thread_pool, _scope| {
-        let registration = registration.clone();
-        let make_service = Arc::clone(&make_service);
-        let runtime = runtime.clone();
-        Arc::new(move |sched| {
-            if let Some(name) = registration.as_ref()
-                && let Some(error) = registered_name_collision(sched, name)
-            {
-                return Err(Box::new(error));
-            }
-            let service = make_service();
-            match registration.clone() {
-                Some(name) => {
-                    crate::typed_gen_server::spawn_typed_gen_server(sched, name, service, &runtime)
-                }
-                None => crate::typed_gen_server::spawn_anonymous_typed_gen_server(
-                    sched, service, &runtime,
-                ),
-            }
-            .map(StartedChild::ready)
-            .map_err(|error| -> ChildSpawnError { Box::new(error) })
-        })
-    });
-    ChildSource::Native(start)
-}
-
-fn hibernating_typed_gen_server_source<T, F>(
-    registration: Option<Atom>,
-    make_service: F,
-    hibernate_after: HibernateAfter,
-) -> ChildSource
-where
-    T: TypedHibernate,
-    F: Fn() -> T + Send + Sync + 'static,
-{
-    let make_service: Arc<dyn Fn() -> T + Send + Sync> = Arc::new(make_service);
-    let start: RuntimeChildFactory = Arc::new(move |runtime, _thread_pool, _scope| {
-        let registration = registration.clone();
-        let make_service = Arc::clone(&make_service);
-        let runtime = runtime.clone();
-        Arc::new(move |sched| {
-            if let Some(name) = registration.as_ref()
-                && let Some(error) = registered_name_collision(sched, name)
-            {
-                return Err(Box::new(error));
-            }
-            let service = make_service();
-            match registration.clone() {
-                Some(name) => crate::typed_gen_server::spawn_hibernating_typed_gen_server(
-                    sched,
-                    name,
-                    service,
-                    &runtime,
-                    hibernate_after,
-                ),
-                None => crate::typed_gen_server::spawn_anonymous_hibernating_typed_gen_server(
-                    sched,
-                    service,
-                    &runtime,
-                    hibernate_after,
-                ),
-            }
-            .map(StartedChild::ready)
-            .map_err(|error| -> ChildSpawnError { Box::new(error) })
-        })
-    });
-    ChildSource::Native(start)
 }
 
 /// A Rust-side OTP supervision tree, built fluently and started through
@@ -884,6 +606,7 @@ fn default_child_spec(id: Atom, child_type: ChildType) -> ChildSpec {
 
 #[cfg(test)]
 mod tests {
+    use erly_etf::Term as EtfTerm;
     use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
     use erly_node_substrate::GenCallEnvelope;
 
@@ -916,7 +639,10 @@ mod tests {
 
     #[test]
     fn child_builders_preserve_otp_defaults_and_overrides() {
-        let default_worker = Child::gen_server::<Worker>(Atom::known("worker"), EtfTerm::Nil);
+        let default_worker = Child::service(
+            Atom::known("worker"),
+            ServiceSpec::gen_server::<Worker>(EtfTerm::Nil),
+        );
         assert_eq!(default_worker.spec.id, Atom::known("worker"));
         assert_eq!(default_worker.spec.restart_type, RestartType::Permanent);
         assert_eq!(default_worker.spec.shutdown, Shutdown::Timeout(5000));
@@ -929,12 +655,15 @@ mod tests {
         assert_eq!(default_supervisor.spec.child_type, ChildType::Supervisor);
         assert_eq!(default_supervisor.spec.shutdown, Shutdown::Infinity);
 
-        let tuned = Child::gen_server::<Worker>(Atom::known("worker"), EtfTerm::Nil)
-            .id(Atom::known("custom_id"))
-            .restart(RestartType::Transient)
-            .shutdown(Shutdown::BrutalKill)
-            .modules(Modules::List(vec![Atom::known("module")]))
-            .significant(true);
+        let tuned = Child::service(
+            Atom::known("worker"),
+            ServiceSpec::gen_server::<Worker>(EtfTerm::Nil),
+        )
+        .id(Atom::known("custom_id"))
+        .restart(RestartType::Transient)
+        .shutdown(Shutdown::BrutalKill)
+        .modules(Modules::List(vec![Atom::known("module")]))
+        .significant(true);
         assert_eq!(tuned.spec.id, Atom::known("custom_id"));
         assert_eq!(tuned.spec.restart_type, RestartType::Transient);
         assert_eq!(tuned.spec.shutdown, Shutdown::BrutalKill);
@@ -949,8 +678,11 @@ mod tests {
             RestartType::Transient,
             RestartType::Temporary,
         ] {
-            let child = Child::gen_server::<Worker>(Atom::known("worker"), EtfTerm::Nil)
-                .restart(restart_type);
+            let child = Child::service(
+                Atom::known("worker"),
+                ServiceSpec::gen_server::<Worker>(EtfTerm::Nil),
+            )
+            .restart(restart_type);
             assert_eq!(child.spec.restart_type, restart_type);
         }
         for shutdown in [
@@ -958,8 +690,11 @@ mod tests {
             Shutdown::Timeout(1234),
             Shutdown::Infinity,
         ] {
-            let child =
-                Child::gen_server::<Worker>(Atom::known("worker"), EtfTerm::Nil).shutdown(shutdown);
+            let child = Child::service(
+                Atom::known("worker"),
+                ServiceSpec::gen_server::<Worker>(EtfTerm::Nil),
+            )
+            .shutdown(shutdown);
             assert_eq!(child.spec.shutdown, shutdown);
         }
     }

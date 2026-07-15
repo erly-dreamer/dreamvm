@@ -14,7 +14,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
     CallError, IntoNodeDest, MultiCallOutcome, Node, NodeDest, RegisteredNameOwner,
-    SchedulerRuntime, SpawnError, ThreadTierPool, runtime_assembly, spawn_gen_server,
+    SchedulerRuntime, ServiceSpec, SpawnError, ThreadTierPool, runtime_assembly, spawn_gen_server,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::Request;
@@ -31,6 +31,10 @@ const NODE: &str = "dream@127.0.0.1";
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn registered_raw_service<G: GenServer>(name: Atom) -> ServiceSpec {
+    ServiceSpec::gen_server::<G>(EtfTerm::Nil).registered(name)
 }
 
 struct TableLowerer<'a>(&'a AtomTable);
@@ -604,7 +608,7 @@ fn spawn_gen_server_through_the_node_then_call_it() {
 
     let pid = vm
         .node()
-        .spawn_named_gen_server_blocking::<Sum>(atom("sum2"), EtfTerm::Nil)
+        .spawn_service_blocking(registered_raw_service::<Sum>(atom("sum2")))
         .expect("spawn sum2 through the node");
     assert_eq!(
         pid.pid().node().as_str(),
@@ -632,7 +636,7 @@ fn node_spawn_preserves_the_gen_server_init_reason() {
 
     let result = vm
         .node()
-        .spawn_named_gen_server_blocking::<FailsInit>(atom("fails_init"), EtfTerm::Nil);
+        .spawn_service_blocking(registered_raw_service::<FailsInit>(atom("fails_init")));
 
     let expected = OwnedTerm::encode(&(atom("bad_config"), atom("missing_port")));
     assert!(
@@ -654,7 +658,7 @@ fn raw_service_collision_reports_a_registered_port_owner() {
 
     let error = vm
         .node()
-        .spawn_named_gen_server_blocking::<Sum>(name.clone(), EtfTerm::Nil)
+        .spawn_service_blocking(registered_raw_service::<Sum>(name.clone()))
         .expect_err("a service cannot replace a registered port");
 
     assert!(matches!(
@@ -673,19 +677,19 @@ async fn async_and_blocking_service_spawns_report_the_same_collision() {
     let node = vm.node().clone();
     let name = atom("one_service_owner");
     let first = node
-        .spawn_named_gen_server::<Sum>(name.clone(), EtfTerm::Nil)
+        .spawn_service(registered_raw_service::<Sum>(name.clone()))
         .await
         .expect("start the first service");
 
     let async_error = node
-        .spawn_named_gen_server::<Sum>(name.clone(), EtfTerm::Nil)
+        .spawn_service(registered_raw_service::<Sum>(name.clone()))
         .await
         .expect_err("the async start sees the occupied name");
     let blocking_node = node.clone();
     let blocking_name = name.clone();
     let blocking_error = tokio::task::spawn_blocking(move || {
         blocking_node
-            .spawn_named_gen_server_blocking::<Sum>(blocking_name, EtfTerm::Nil)
+            .spawn_service_blocking(registered_raw_service::<Sum>(blocking_name))
             .expect_err("the blocking start sees the occupied name")
     })
     .await

@@ -11,9 +11,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
     CallError, Child, DetachedReplyError, HandleCall, IntoNodeDest, NoMessage, NodeDestError,
-    ProcessSpec, RestartType, SchedulerRuntime, SpawnError, SpecError, SupervisorChildStartError,
-    SupervisorOperationError, SupervisorSpec, SupervisorStartError, TypedCallReply, TypedGenServer,
-    calls,
+    ProcessSpec, RestartType, SchedulerRuntime, ServiceSpec, SpawnError, SpecError,
+    SupervisorChildStartError, SupervisorOperationError, SupervisorSpec, SupervisorStartError,
+    TypedCallReply, TypedGenServer, calls,
 };
 use dreamvm_messaging::{Delivery, ProcessEffectError, ReplyScopeError, Request};
 use dreamvm_nif::{Decode, Encode};
@@ -33,6 +33,10 @@ struct Add(i64);
 struct Get;
 
 struct Counter(i64);
+
+fn counter_spec() -> ServiceSpec {
+    ServiceSpec::typed(|| Counter(0)).registered(atom("counter"))
+}
 
 impl TypedGenServer for Counter {
     type Calls = calls![Add, Get];
@@ -75,11 +79,11 @@ fn colliding_counters() -> (
     let vm_b = runtime();
     let process_a = vm_a
         .node()
-        .spawn_named_typed_gen_server_blocking(atom("counter"), Counter(0))
+        .spawn_service_blocking(counter_spec())
         .expect("spawn A counter");
     let process_b = vm_b
         .node()
-        .spawn_named_typed_gen_server_blocking(atom("counter"), Counter(0))
+        .spawn_service_blocking(counter_spec())
         .expect("spawn B counter");
     assert_eq!(
         process_a.pid(),
@@ -113,11 +117,11 @@ fn colliding_pids_never_cross_vm_process_handles() {
     let vm_b = runtime();
     let process_a = vm_a
         .node()
-        .spawn_named_typed_gen_server_blocking(atom("counter"), Counter(0))
+        .spawn_service_blocking(counter_spec())
         .expect("spawn A counter");
     let process_b = vm_b
         .node()
-        .spawn_named_typed_gen_server_blocking(atom("counter"), Counter(0))
+        .spawn_service_blocking(counter_spec())
         .expect("spawn B counter");
 
     assert_eq!(
@@ -194,7 +198,7 @@ fn colliding_pids_never_cross_vm_process_handles() {
     let vm_c = runtime();
     let process_c = vm_c
         .node()
-        .spawn_named_typed_gen_server_blocking(atom("counter"), Counter(0))
+        .spawn_service_blocking(counter_spec())
         .expect("spawn recreated counter");
     assert_eq!(process_a.pid(), process_c.pid());
 

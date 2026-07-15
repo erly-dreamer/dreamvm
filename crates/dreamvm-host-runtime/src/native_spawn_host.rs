@@ -171,8 +171,8 @@ pub fn raw_native_gen_server_init<G: erly_genserver_core::GenServer>(
 /// // Elixir: :dreamvm.spawn_native(:my_planner, init_args)
 /// ```
 ///
-/// Rust-started services do not need registration: construct them through
-/// [`Node::spawn_gen_server`](crate::Node::spawn_gen_server). Prefer
+/// Rust-started services do not need link-time registration: describe them with
+/// [`ServiceSpec::gen_server`](crate::ServiceSpec::gen_server). Prefer
 /// [`register_native_typed_gen_server!`](crate::register_native_typed_gen_server)
 /// when the initialization and callback protocol can use the typed codec.
 #[macro_export]

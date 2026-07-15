@@ -1,12 +1,14 @@
 //! One-dependency consumer for DREAM's native process capability.
 
 use sdk::prelude::*;
+use sdk::process::ServiceStart;
 
 /// Build a native-only configuration through the renamed public facade.
 pub fn config() -> VmConfig {
     VmConfig::new().pending_work_limits(
         PendingWorkLimits::new()
-            .with_pending_messages(PendingWorkLimit::new(1_024).expect("valid SDK limit")),
+            .try_with_pending_messages(1_024)
+            .expect("valid SDK limit"),
     )
 }
 
@@ -57,15 +59,18 @@ pub fn process_specs() {
         .registered(atom("native_async"))
         .pending_work_limits(
             PendingWorkLimits::new()
-                .with_pending_signals(PendingWorkLimit::new(64).expect("valid SDK limit")),
+                .try_with_pending_signals(64)
+                .expect("valid SDK limit"),
         );
     let service = ServiceSpec::typed(|| Echo)
         .registered(atom("native_echo"))
         .pending_work_limits(
             PendingWorkLimits::new()
-                .with_pending_messages(PendingWorkLimit::new(128).expect("valid SDK limit")),
+                .try_with_pending_messages(128)
+                .expect("valid SDK limit"),
         );
     let _child = sdk::process::Child::service(atom("echo_slot"), service);
+    let _one_shot = ServiceStart::typed(Echo).registered(atom("one_shot_echo"));
 }
 
 #[cfg(test)]
@@ -267,14 +272,16 @@ mod tests {
         let supervisor = vm
             .node()
             .spawn_supervisor_blocking(SupervisorSpec::new().children([
-                Child::typed_gen_server(plain_id.clone(), || Echo),
-                Child::hibernating_typed_gen_server(
+                Child::service(plain_id.clone(), ServiceSpec::typed(|| Echo)),
+                Child::service(
                     sleeping_id.clone(),
-                    move || HibernatingEcho {
-                        hibernations: Arc::clone(&factory_hibernations),
-                        resumes: Arc::clone(&factory_resumes),
-                    },
-                    HibernateAfter::Never,
+                    ServiceSpec::hibernating_typed(
+                        move || HibernatingEcho {
+                            hibernations: Arc::clone(&factory_hibernations),
+                            resumes: Arc::clone(&factory_resumes),
+                        },
+                        HibernateAfter::Never,
+                    ),
                 ),
             ]))
             .expect("start anonymous typed children");
@@ -306,13 +313,16 @@ mod tests {
         let generations = Arc::new(AtomicUsize::new(0));
         let factory_generations = Arc::clone(&generations);
 
-        let child = Child::named_typed_gen_server(service_name.clone(), move || {
-            let generation = factory_generations.fetch_add(1, Ordering::SeqCst) + 1;
-            RestartingEcho {
-                generation: generation as u64,
-            }
-        })
-        .id(child_id.clone());
+        let child = Child::service(
+            child_id.clone(),
+            ServiceSpec::typed(move || {
+                let generation = factory_generations.fetch_add(1, Ordering::SeqCst) + 1;
+                RestartingEcho {
+                    generation: generation as u64,
+                }
+            })
+            .registered(service_name.clone()),
+        );
         let supervisor = node
             .spawn_supervisor_blocking(
                 SupervisorSpec::new().intensity(5, 60).child(child),
@@ -361,17 +371,22 @@ mod tests {
         let child_id = atom("typed_child_slot");
         let factory_runs = Arc::new(AtomicUsize::new(0));
         let existing = node
-            .spawn_named_typed_gen_server_blocking(service_name.clone(), Echo)
+            .spawn_service_blocking(
+                ServiceSpec::typed(|| Echo).registered(service_name.clone()),
+            )
             .expect("occupy the registered name");
 
         let child_factory_runs = Arc::clone(&factory_runs);
         let error = node
             .spawn_supervisor_blocking(SupervisorSpec::new().child(
-                Child::named_typed_gen_server(service_name.clone(), move || {
-                    child_factory_runs.fetch_add(1, Ordering::SeqCst);
-                    Echo
-                })
-                .id(child_id.clone()),
+                Child::service(
+                    child_id.clone(),
+                    ServiceSpec::typed(move || {
+                        child_factory_runs.fetch_add(1, Ordering::SeqCst);
+                        Echo
+                    })
+                    .registered(service_name.clone()),
+                ),
             ))
             .expect_err("the supervised child cannot take an occupied name");
         assert!(matches!(
@@ -407,15 +422,17 @@ mod tests {
         let factory_hibernations = Arc::clone(&hibernations);
         let factory_resumes = Arc::clone(&resumes);
 
-        let child = Child::named_hibernating_typed_gen_server(
-            service_name.clone(),
-            move || HibernatingEcho {
-                hibernations: Arc::clone(&factory_hibernations),
-                resumes: Arc::clone(&factory_resumes),
-            },
-            HibernateAfter::After(Duration::from_millis(10)),
-        )
-        .id(atom("sleeping_echo_slot"));
+        let child = Child::service(
+            atom("sleeping_echo_slot"),
+            ServiceSpec::hibernating_typed(
+                move || HibernatingEcho {
+                    hibernations: Arc::clone(&factory_hibernations),
+                    resumes: Arc::clone(&factory_resumes),
+                },
+                HibernateAfter::After(Duration::from_millis(10)),
+            )
+            .registered(service_name.clone()),
+        );
         let _supervisor = node
             .spawn_supervisor_blocking(SupervisorSpec::new().child(child))
             .expect("start hibernating typed child");
@@ -448,15 +465,20 @@ mod tests {
         let named = atom("raw_named_counter");
         let supervisor = node
             .spawn_supervisor_blocking(SupervisorSpec::new().children([
-                Child::hibernating_gen_server::<RawHibernatingCounter>(
+                Child::service(
                     anonymous_id.clone(),
-                    EtfTerm::SmallInteger(0),
-                    HibernateAfter::After(Duration::from_millis(10)),
+                    ServiceSpec::hibernating_gen_server::<RawHibernatingCounter>(
+                        EtfTerm::SmallInteger(0),
+                        HibernateAfter::After(Duration::from_millis(10)),
+                    ),
                 ),
-                Child::named_hibernating_gen_server::<RawHibernatingCounter>(
+                Child::service(
                     named.clone(),
-                    EtfTerm::SmallInteger(40),
-                    HibernateAfter::Never,
+                    ServiceSpec::hibernating_gen_server::<RawHibernatingCounter>(
+                        EtfTerm::SmallInteger(40),
+                        HibernateAfter::Never,
+                    )
+                    .registered(named.clone()),
                 ),
             ]))
             .expect("start raw hibernating children");
@@ -486,15 +508,15 @@ mod tests {
         let second = Vm::start_blocking(VmConfig::new()).expect("start second native VM");
         let first_echo = first
             .node()
-            .spawn_typed_gen_server_blocking(Echo)
+            .spawn_service_blocking(ServiceSpec::typed(|| Echo))
             .expect("start first echo service");
         let second_echo = second
             .node()
-            .spawn_named_typed_gen_server_blocking(atom("echo"), Echo)
+            .spawn_service_blocking(ServiceSpec::typed(|| Echo).registered(atom("echo")))
             .expect("start second echo service");
         let duplicate = second
             .node()
-            .spawn_named_typed_gen_server_blocking(atom("echo"), Echo)
+            .spawn_service_blocking(ServiceSpec::typed(|| Echo).registered(atom("echo")))
             .expect_err("typed services expose registered-name collisions");
         assert!(matches!(
             duplicate,

@@ -29,8 +29,8 @@
 //!   `{global, Name}` / `{via, Mod, Name}` destination via `Mod:whereis_name`
 //!   eval. Their blocking counterparts cannot await that resolver, so those
 //!   destinations stay a typed `NodeDestError::NeedsAsyncResolver` there.
-//! - [`Node::spawn_gen_server`] launches a native gen_server and returns a
-//!   VM-scoped [`ProcessHandle`].
+//! - [`Node::spawn_service`] launches a raw or typed Rust service from a
+//!   reusable specification and returns a VM-scoped [`ProcessHandle`].
 //! - [`Node::intern_atom`] admits a runtime-selected atom name through this
 //!   VM's atom policy. Fixed protocol names use [`Atom::known`].
 //!
@@ -71,24 +71,21 @@ use dreamvm_sched::{
     SpawnChildRequest,
 };
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
-use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{GenServer, GenServerError};
+use erly_genserver_core::GenServerError;
 use erly_supervisor_host_core::{ChildStatus, ChildType, Modules};
 use erly_symbols::{Atom, Pid, Ref};
 #[cfg(feature = "beam")]
 use erly_symbols::{AtomError, Mfa};
 
 use crate::gen_supervisor_host::{StartedSupervisor, SupervisorControl};
-use crate::hibernate::{Hibernate, HibernateAfter};
 use crate::home;
 use crate::process_tier::{
     AckLatch, InitAck, ProcessSpec, ThreadTierPool, async_spawn_factory, resolve_link_parent,
     sync_spawn_factory, thread_spawn_factory,
 };
-use crate::spawn_gen_server;
 use crate::supervisor_spec::{Child, SupervisorOperationError};
 use crate::supervisor_spec::{SpecError, SupervisorSpec, SupervisorStartError};
-use crate::typed_gen_server::{TypedGenServer, TypedHibernate};
+use crate::typed_gen_server::TypedGenServer;
 
 #[derive(Clone, Copy)]
 struct AsyncDeadline {
@@ -2094,163 +2091,50 @@ impl Node {
         })
     }
 
-    /// Spawn an anonymous native Rust gen_server `G` and return a VM-scoped
-    /// [`ProcessHandle`]. Construction runs on the scheduler thread; the
-    /// service drive task uses the VM's runtime.
-    /// # Cancellation
+    /// Start one already-constructed typed service.
     ///
-    /// Cancelling the future before it returns reaps any child the scheduler
-    /// created for this request.
-    pub async fn spawn_gen_server<G>(&self, init_args: EtfTerm) -> Result<ProcessHandle, SpawnError>
-    where
-        G: GenServer + 'static,
-    {
-        self.spawn_gen_server_with_registration::<G>(None, init_args)
-            .await
-    }
-
-    /// Blocking twin of [`Self::spawn_gen_server`].
-    ///
-    /// # Panics
-    ///
-    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
-    /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    pub fn spawn_gen_server_blocking<G>(
-        &self,
-        init_args: EtfTerm,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        G: GenServer + 'static,
-    {
-        crate::blocking::run(|| {
-            self.spawn_gen_server_with_registration_blocking::<G>(None, init_args)
-        })
-    }
-
-    /// Spawn a native Rust gen_server `G` registered under `name`.
-    pub async fn spawn_named_gen_server<G>(
-        &self,
-        name: Atom,
-        init_args: EtfTerm,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        G: GenServer + 'static,
-    {
-        self.spawn_gen_server_with_registration::<G>(Some(name), init_args)
-            .await
-    }
-
-    /// Blocking twin of [`Self::spawn_named_gen_server`].
-    ///
-    /// # Panics
-    ///
-    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
-    /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    pub fn spawn_named_gen_server_blocking<G>(
-        &self,
-        name: Atom,
-        init_args: EtfTerm,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        G: GenServer + 'static,
-    {
-        crate::blocking::run(|| {
-            self.spawn_gen_server_with_registration_blocking::<G>(Some(name), init_args)
-        })
-    }
-
-    /// Spawn an anonymous raw [`Hibernate`] service.
-    ///
-    /// This is the compacting twin of [`Self::spawn_gen_server`]. Callback
-    /// messages and replies remain `EtfTerm`; use
-    /// [`Self::spawn_hibernating_typed_gen_server`] for codec-driven protocols.
-    /// `hibernate_after` controls idle compaction, while callback hibernate
-    /// replies compact immediately.
+    /// Unlike [`Self::spawn_service`], this consumes a move-only
+    /// [`ServiceStart`](crate::ServiceStart) and cannot be reused for a restart.
     ///
     /// # Cancellation
     ///
-    /// Cancelling the future before it returns reaps any child the scheduler
-    /// created for this request.
-    pub async fn spawn_hibernating_gen_server<G>(
+    /// Cancelling the future before it returns reaps any service process the
+    /// scheduler created for this request.
+    pub async fn spawn_service_once(
         &self,
-        init_args: EtfTerm,
-        hibernate_after: HibernateAfter,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        G: Hibernate,
-    {
-        self.spawn_hibernating_gen_server_with_registration::<G>(None, init_args, hibernate_after)
-            .await
+        start: crate::ServiceStart,
+    ) -> Result<ProcessHandle, SpawnError> {
+        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            start.start(scheduler, &tokio::runtime::Handle::current())
+        });
+        let lease = self.run_spawn_factory(factory).await?;
+        Ok(self.assume_pid_scope(lease.claim()))
     }
 
-    /// Blocking twin of [`Self::spawn_hibernating_gen_server`].
+    /// Blocking twin of [`Self::spawn_service_once`].
     ///
     /// # Panics
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
     /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    pub fn spawn_hibernating_gen_server_blocking<G>(
+    pub fn spawn_service_once_blocking(
         &self,
-        init_args: EtfTerm,
-        hibernate_after: HibernateAfter,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        G: Hibernate,
-    {
+        start: crate::ServiceStart,
+    ) -> Result<ProcessHandle, SpawnError> {
         crate::blocking::run(|| {
-            self.spawn_hibernating_gen_server_with_registration_blocking::<G>(
-                None,
-                init_args,
-                hibernate_after,
-            )
+            let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+                start.start(scheduler, &tokio::runtime::Handle::current())
+            });
+            let lease = self.run_spawn_factory_blocking(factory)?;
+            Ok(self.assume_pid_scope(lease.claim()))
         })
     }
 
-    /// Spawn a raw [`Hibernate`] service registered under `name`.
-    pub async fn spawn_named_hibernating_gen_server<G>(
-        &self,
-        name: Atom,
-        init_args: EtfTerm,
-        hibernate_after: HibernateAfter,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        G: Hibernate,
-    {
-        self.spawn_hibernating_gen_server_with_registration::<G>(
-            Some(name),
-            init_args,
-            hibernate_after,
-        )
-        .await
-    }
-
-    /// Blocking twin of [`Self::spawn_named_hibernating_gen_server`].
+    /// Spawn an already-constructed typed service as an anonymous process.
     ///
-    /// # Panics
-    ///
-    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
-    /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    pub fn spawn_named_hibernating_gen_server_blocking<G>(
-        &self,
-        name: Atom,
-        init_args: EtfTerm,
-        hibernate_after: HibernateAfter,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        G: Hibernate,
-    {
-        crate::blocking::run(|| {
-            self.spawn_hibernating_gen_server_with_registration_blocking::<G>(
-                Some(name),
-                init_args,
-                hibernate_after,
-            )
-        })
-    }
-
-    /// Spawn a [`TypedGenServer`] whose callbacks receive decoded protocol
-    /// values. The caller constructs the service with ordinary Rust values
-    /// before spawning it.
+    /// Prefer [`ServiceSpec::typed`](crate::ServiceSpec::typed) for reusable or
+    /// supervised state, or [`ServiceStart::typed`](crate::ServiceStart::typed)
+    /// when a preconstructed value needs registration or pending-work policy.
     ///
     /// # Cancellation
     ///
@@ -2260,7 +2144,7 @@ impl Node {
     where
         T: TypedGenServer,
     {
-        self.spawn_typed_gen_server_with_registration(None, service)
+        self.spawn_service_once(crate::ServiceStart::typed(service))
             .await
     }
 
@@ -2277,406 +2161,7 @@ impl Node {
     where
         T: TypedGenServer,
     {
-        crate::blocking::run(|| {
-            self.spawn_typed_gen_server_with_registration_blocking(None, service)
-        })
-    }
-
-    /// Spawn a typed service registered under `name`.
-    pub async fn spawn_named_typed_gen_server<T>(
-        &self,
-        name: Atom,
-        service: T,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        T: TypedGenServer,
-    {
-        self.spawn_typed_gen_server_with_registration(Some(name), service)
-            .await
-    }
-
-    /// Blocking twin of [`Self::spawn_named_typed_gen_server`].
-    ///
-    /// # Panics
-    ///
-    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
-    /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    pub fn spawn_named_typed_gen_server_blocking<T>(
-        &self,
-        name: Atom,
-        service: T,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        T: TypedGenServer,
-    {
-        crate::blocking::run(|| {
-            self.spawn_typed_gen_server_with_registration_blocking(Some(name), service)
-        })
-    }
-
-    /// Spawn a typed service that can compact its state while hibernating.
-    ///
-    /// `hibernate_after` controls hibernation after idle time. Returning
-    /// [`TypedCallReply::ReplyHibernate`](crate::TypedCallReply::ReplyHibernate)
-    /// or [`TypedAction::Hibernate`](crate::TypedAction::Hibernate) from a
-    /// callback hibernates immediately, even when the idle policy is
-    /// [`HibernateAfter::Never`].
-    ///
-    /// # Cancellation
-    ///
-    /// Cancelling the future before it returns reaps any child the scheduler
-    /// created for this request.
-    pub async fn spawn_hibernating_typed_gen_server<T>(
-        &self,
-        service: T,
-        hibernate_after: HibernateAfter,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        T: TypedHibernate,
-    {
-        self.spawn_hibernating_typed_gen_server_with_registration(None, service, hibernate_after)
-            .await
-    }
-
-    /// Blocking twin of [`Self::spawn_hibernating_typed_gen_server`].
-    ///
-    /// # Panics
-    ///
-    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
-    /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    pub fn spawn_hibernating_typed_gen_server_blocking<T>(
-        &self,
-        service: T,
-        hibernate_after: HibernateAfter,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        T: TypedHibernate,
-    {
-        crate::blocking::run(|| {
-            self.spawn_hibernating_typed_gen_server_with_registration_blocking(
-                None,
-                service,
-                hibernate_after,
-            )
-        })
-    }
-
-    /// Spawn a hibernating typed service registered under `name`.
-    pub async fn spawn_named_hibernating_typed_gen_server<T>(
-        &self,
-        name: Atom,
-        service: T,
-        hibernate_after: HibernateAfter,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        T: TypedHibernate,
-    {
-        self.spawn_hibernating_typed_gen_server_with_registration(
-            Some(name),
-            service,
-            hibernate_after,
-        )
-        .await
-    }
-
-    /// Blocking twin of [`Self::spawn_named_hibernating_typed_gen_server`].
-    ///
-    /// # Panics
-    ///
-    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
-    /// Multi-thread Tokio tasks hand their worker off while this call runs.
-    pub fn spawn_named_hibernating_typed_gen_server_blocking<T>(
-        &self,
-        name: Atom,
-        service: T,
-        hibernate_after: HibernateAfter,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        T: TypedHibernate,
-    {
-        crate::blocking::run(|| {
-            self.spawn_hibernating_typed_gen_server_with_registration_blocking(
-                Some(name),
-                service,
-                hibernate_after,
-            )
-        })
-    }
-
-    async fn spawn_gen_server_with_registration<G>(
-        &self,
-        registration: Option<Atom>,
-        init_args: EtfTerm,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        G: GenServer + 'static,
-    {
-        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-            if let Some(name) = registration.as_ref()
-                && let Some(error) = registered_name_collision(scheduler, name)
-            {
-                return Err(Box::new(error));
-            }
-            match registration {
-                Some(name) => spawn_gen_server::<G>(
-                    scheduler,
-                    name,
-                    init_args,
-                    &tokio::runtime::Handle::current(),
-                ),
-                None => crate::gen_server_host::spawn_anonymous_gen_server::<G>(
-                    scheduler,
-                    init_args,
-                    &tokio::runtime::Handle::current(),
-                ),
-            }
-            .map_err(|error| -> ChildSpawnError { Box::new(error) })
-        });
-        let lease = self.run_spawn_factory(factory).await?;
-        Ok(self.assume_pid_scope(lease.claim()))
-    }
-
-    fn spawn_gen_server_with_registration_blocking<G>(
-        &self,
-        registration: Option<Atom>,
-        init_args: EtfTerm,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        G: GenServer + 'static,
-    {
-        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-            if let Some(name) = registration.as_ref()
-                && let Some(error) = registered_name_collision(scheduler, name)
-            {
-                return Err(Box::new(error));
-            }
-            match registration {
-                Some(name) => spawn_gen_server::<G>(
-                    scheduler,
-                    name,
-                    init_args,
-                    &tokio::runtime::Handle::current(),
-                ),
-                None => crate::gen_server_host::spawn_anonymous_gen_server::<G>(
-                    scheduler,
-                    init_args,
-                    &tokio::runtime::Handle::current(),
-                ),
-            }
-            .map_err(|error| -> ChildSpawnError { Box::new(error) })
-        });
-        let lease = self.run_spawn_factory_blocking(factory)?;
-        Ok(self.assume_pid_scope(lease.claim()))
-    }
-
-    async fn spawn_hibernating_gen_server_with_registration<G>(
-        &self,
-        registration: Option<Atom>,
-        init_args: EtfTerm,
-        hibernate_after: HibernateAfter,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        G: Hibernate,
-    {
-        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-            if let Some(name) = registration.as_ref()
-                && let Some(error) = registered_name_collision(scheduler, name)
-            {
-                return Err(Box::new(error));
-            }
-            match registration {
-                Some(name) => crate::spawn_hibernating_gen_server::<G>(
-                    scheduler,
-                    name,
-                    init_args,
-                    &tokio::runtime::Handle::current(),
-                    hibernate_after,
-                ),
-                None => crate::gen_server_host::spawn_anonymous_hibernating_gen_server::<G>(
-                    scheduler,
-                    init_args,
-                    &tokio::runtime::Handle::current(),
-                    hibernate_after,
-                ),
-            }
-            .map_err(|error| -> ChildSpawnError { Box::new(error) })
-        });
-        let lease = self.run_spawn_factory(factory).await?;
-        Ok(self.assume_pid_scope(lease.claim()))
-    }
-
-    fn spawn_hibernating_gen_server_with_registration_blocking<G>(
-        &self,
-        registration: Option<Atom>,
-        init_args: EtfTerm,
-        hibernate_after: HibernateAfter,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        G: Hibernate,
-    {
-        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-            if let Some(name) = registration.as_ref()
-                && let Some(error) = registered_name_collision(scheduler, name)
-            {
-                return Err(Box::new(error));
-            }
-            match registration {
-                Some(name) => crate::spawn_hibernating_gen_server::<G>(
-                    scheduler,
-                    name,
-                    init_args,
-                    &tokio::runtime::Handle::current(),
-                    hibernate_after,
-                ),
-                None => crate::gen_server_host::spawn_anonymous_hibernating_gen_server::<G>(
-                    scheduler,
-                    init_args,
-                    &tokio::runtime::Handle::current(),
-                    hibernate_after,
-                ),
-            }
-            .map_err(|error| -> ChildSpawnError { Box::new(error) })
-        });
-        let lease = self.run_spawn_factory_blocking(factory)?;
-        Ok(self.assume_pid_scope(lease.claim()))
-    }
-
-    async fn spawn_typed_gen_server_with_registration<T>(
-        &self,
-        registration: Option<Atom>,
-        service: T,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        T: TypedGenServer,
-    {
-        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-            if let Some(name) = registration.as_ref()
-                && let Some(error) = registered_name_collision(scheduler, name)
-            {
-                return Err(Box::new(error));
-            }
-            match registration {
-                Some(name) => crate::spawn_typed_gen_server(
-                    scheduler,
-                    name,
-                    service,
-                    &tokio::runtime::Handle::current(),
-                ),
-                None => crate::typed_gen_server::spawn_anonymous_typed_gen_server(
-                    scheduler,
-                    service,
-                    &tokio::runtime::Handle::current(),
-                ),
-            }
-            .map_err(|error| -> ChildSpawnError { Box::new(error) })
-        });
-        let lease = self.run_spawn_factory(factory).await?;
-        Ok(self.assume_pid_scope(lease.claim()))
-    }
-
-    fn spawn_typed_gen_server_with_registration_blocking<T>(
-        &self,
-        registration: Option<Atom>,
-        service: T,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        T: TypedGenServer,
-    {
-        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-            if let Some(name) = registration.as_ref()
-                && let Some(error) = registered_name_collision(scheduler, name)
-            {
-                return Err(Box::new(error));
-            }
-            match registration {
-                Some(name) => crate::spawn_typed_gen_server(
-                    scheduler,
-                    name,
-                    service,
-                    &tokio::runtime::Handle::current(),
-                ),
-                None => crate::typed_gen_server::spawn_anonymous_typed_gen_server(
-                    scheduler,
-                    service,
-                    &tokio::runtime::Handle::current(),
-                ),
-            }
-            .map_err(|error| -> ChildSpawnError { Box::new(error) })
-        });
-        let lease = self.run_spawn_factory_blocking(factory)?;
-        Ok(self.assume_pid_scope(lease.claim()))
-    }
-
-    async fn spawn_hibernating_typed_gen_server_with_registration<T>(
-        &self,
-        registration: Option<Atom>,
-        service: T,
-        hibernate_after: HibernateAfter,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        T: TypedHibernate,
-    {
-        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-            if let Some(name) = registration.as_ref()
-                && let Some(error) = registered_name_collision(scheduler, name)
-            {
-                return Err(Box::new(error));
-            }
-            match registration {
-                Some(name) => crate::spawn_hibernating_typed_gen_server(
-                    scheduler,
-                    name,
-                    service,
-                    &tokio::runtime::Handle::current(),
-                    hibernate_after,
-                ),
-                None => crate::typed_gen_server::spawn_anonymous_hibernating_typed_gen_server(
-                    scheduler,
-                    service,
-                    &tokio::runtime::Handle::current(),
-                    hibernate_after,
-                ),
-            }
-            .map_err(|error| -> ChildSpawnError { Box::new(error) })
-        });
-        let lease = self.run_spawn_factory(factory).await?;
-        Ok(self.assume_pid_scope(lease.claim()))
-    }
-
-    fn spawn_hibernating_typed_gen_server_with_registration_blocking<T>(
-        &self,
-        registration: Option<Atom>,
-        service: T,
-        hibernate_after: HibernateAfter,
-    ) -> Result<ProcessHandle, SpawnError>
-    where
-        T: TypedHibernate,
-    {
-        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
-            if let Some(name) = registration.as_ref()
-                && let Some(error) = registered_name_collision(scheduler, name)
-            {
-                return Err(Box::new(error));
-            }
-            match registration {
-                Some(name) => crate::spawn_hibernating_typed_gen_server(
-                    scheduler,
-                    name,
-                    service,
-                    &tokio::runtime::Handle::current(),
-                    hibernate_after,
-                ),
-                None => crate::typed_gen_server::spawn_anonymous_hibernating_typed_gen_server(
-                    scheduler,
-                    service,
-                    &tokio::runtime::Handle::current(),
-                    hibernate_after,
-                ),
-            }
-            .map_err(|error| -> ChildSpawnError { Box::new(error) })
-        });
-        let lease = self.run_spawn_factory_blocking(factory)?;
-        Ok(self.assume_pid_scope(lease.claim()))
+        self.spawn_service_once_blocking(crate::ServiceStart::typed(service))
     }
 
     async fn run_spawn_factory(

@@ -13,9 +13,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
     AutoShutdown, Child, ExitReasonExt, PendingWorkLimit, PendingWorkLimits, ProcessSpec,
-    RestartType, SchedulerRuntime, Shutdown, SpawnError, SpecError, SupervisorChildCounts,
-    SupervisorChildStartError, SupervisorChildStatus, SupervisorOperationError, SupervisorSpec,
-    SupervisorStartError, SupervisorStrategy,
+    RestartType, SchedulerRuntime, ServiceSpec, Shutdown, SpawnError, SpecError,
+    SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
+    SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
 };
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Encode, TermBuilder};
@@ -39,6 +39,17 @@ fn scheduler() -> Scheduler {
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn raw_service<G: GenServer>(id: Atom, init_args: EtfTerm) -> Child {
+    Child::service(id, ServiceSpec::gen_server::<G>(init_args))
+}
+
+fn registered_raw_service<G: GenServer>(name: Atom, init_args: EtfTerm) -> Child {
+    Child::service(
+        name.clone(),
+        ServiceSpec::gen_server::<G>(init_args).registered(name),
+    )
 }
 
 /// A trivial supervised gen_server child; it just needs a live pid + name.
@@ -170,12 +181,10 @@ fn node_start_preserves_the_gen_server_init_error_source() {
     let vm = SchedulerRuntime::spawn(scheduler());
     let error = vm
         .node()
-        .spawn_supervisor_blocking(
-            SupervisorSpec::new().child(Child::gen_server::<FailingWorker>(
-                atom("failing_worker"),
-                EtfTerm::Nil,
-            )),
-        )
+        .spawn_supervisor_blocking(SupervisorSpec::new().child(raw_service::<FailingWorker>(
+            atom("failing_worker"),
+            EtfTerm::Nil,
+        )))
         .expect_err("an initial gen_server init error fails the tree start");
 
     let SpecError::StartFailed {
@@ -203,7 +212,9 @@ fn user_system_limit_init_reason_is_not_process_admission() {
     let vm = SchedulerRuntime::spawn(scheduler());
     let error = vm
         .node()
-        .spawn_gen_server_blocking::<FailingWorker>(EtfTerm::Atom(atom("system_limit")))
+        .spawn_service_blocking(ServiceSpec::gen_server::<FailingWorker>(EtfTerm::Atom(
+            atom("system_limit"),
+        )))
         .expect_err("the callback deliberately rejects initialization");
 
     assert!(matches!(
@@ -221,10 +232,10 @@ fn supervisor_start_reports_process_limit_and_releases_its_own_slot() {
     let vm = SchedulerRuntime::spawn(sched);
     let error = vm
         .node()
-        .spawn_supervisor_blocking(SupervisorSpec::new().child(Child::gen_server::<Worker>(
-            atom("capacity_worker"),
-            EtfTerm::Nil,
-        )))
+        .spawn_supervisor_blocking(
+            SupervisorSpec::new()
+                .child(raw_service::<Worker>(atom("capacity_worker"), EtfTerm::Nil)),
+        )
         .expect_err("the supervisor consumes the only process slot");
 
     assert!(matches!(
@@ -252,11 +263,11 @@ fn nested_initial_failure_reaches_the_top_level_start_call() {
     let vm = SchedulerRuntime::spawn(scheduler());
     let nested = SupervisorSpec::new()
         .named(atom("nested_supervisor"))
-        .child(Child::named_gen_server::<Worker>(
+        .child(registered_raw_service::<Worker>(
             atom("nested_started_child"),
             EtfTerm::Nil,
         ))
-        .child(Child::named_gen_server::<FailingWorker>(
+        .child(registered_raw_service::<FailingWorker>(
             atom("bad_grandchild"),
             EtfTerm::Nil,
         ));
@@ -293,7 +304,7 @@ fn nested_initial_failure_reaches_the_top_level_start_call() {
     // the nested cleanup is transactional, not an unobserved background stop.
     let replacement_nested = SupervisorSpec::new()
         .named(atom("nested_supervisor"))
-        .child(Child::named_gen_server::<Worker>(
+        .child(registered_raw_service::<Worker>(
             atom("nested_started_child"),
             EtfTerm::Nil,
         ));
@@ -318,7 +329,7 @@ fn running_supervisor_manages_dynamic_children_through_their_full_lifecycle() {
     let id = atom("dynamic_worker");
 
     let first = supervisor
-        .start_child_blocking(Child::gen_server::<Worker>(id.clone(), EtfTerm::Nil))
+        .start_child_blocking(raw_service::<Worker>(id.clone(), EtfTerm::Nil))
         .expect("dynamic child starts");
     assert!(first.summary_blocking().expect("summary query").is_some());
     assert_eq!(
@@ -339,7 +350,7 @@ fn running_supervisor_manages_dynamic_children_through_their_full_lifecycle() {
     ));
 
     let duplicate = supervisor
-        .start_child_blocking(Child::gen_server::<Worker>(id.clone(), EtfTerm::Nil))
+        .start_child_blocking(raw_service::<Worker>(id.clone(), EtfTerm::Nil))
         .expect_err("a running child keeps its id reserved");
     assert!(matches!(
         duplicate,
@@ -383,7 +394,7 @@ fn running_supervisor_manages_dynamic_children_through_their_full_lifecycle() {
     ));
 
     let replacement = supervisor
-        .start_child_blocking(Child::gen_server::<Worker>(id.clone(), EtfTerm::Nil))
+        .start_child_blocking(raw_service::<Worker>(id.clone(), EtfTerm::Nil))
         .expect("deleting the specification releases its id");
     assert_ne!(second.pid(), replacement.pid());
     supervisor
@@ -440,17 +451,15 @@ fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
 
     // A one_for_one top supervisor owns a native gen_server and a nested
     // supervisor whose child is another gen_server.
-    let subtree = SupervisorSpec::new()
-        .named(atom("subtree"))
-        .child(Child::named_gen_server::<RestartWorker>(
-            atom("sub_worker"),
-            EtfTerm::Atom(atom("sub")),
-        ));
+    let subtree =
+        SupervisorSpec::new().named(atom("subtree")).child(
+            registered_raw_service::<RestartWorker>(atom("sub_worker"), EtfTerm::Atom(atom("sub"))),
+        );
 
     let spec = SupervisorSpec::new()
         .named(atom("top_sup"))
         .intensity(5, 60)
-        .child(Child::named_gen_server::<RestartWorker>(
+        .child(registered_raw_service::<RestartWorker>(
             atom("top_worker"),
             EtfTerm::Atom(atom("top")),
         ))
@@ -661,7 +670,7 @@ fn significant_child_requires_auto_shutdown() {
     // `never` is rejected.
     let err = SupervisorSpec::new()
         .child(
-            Child::gen_server::<Worker>(atom("w"), EtfTerm::Nil)
+            raw_service::<Worker>(atom("w"), EtfTerm::Nil)
                 .restart(RestartType::Transient)
                 .significant(true),
         )
@@ -680,7 +689,7 @@ fn significant_child_cannot_be_permanent() {
     let err = SupervisorSpec::new()
         .auto_shutdown(AutoShutdown::AnySignificant)
         .child(
-            Child::gen_server::<Worker>(atom("w"), EtfTerm::Nil)
+            raw_service::<Worker>(atom("w"), EtfTerm::Nil)
                 .restart(RestartType::Permanent)
                 .significant(true),
         )
@@ -698,7 +707,7 @@ fn significant_transient_child_with_auto_shutdown_is_accepted() {
     SupervisorSpec::new()
         .auto_shutdown(AutoShutdown::AnySignificant)
         .child(
-            Child::gen_server::<Worker>(atom("w"), EtfTerm::Nil)
+            raw_service::<Worker>(atom("w"), EtfTerm::Nil)
                 .restart(RestartType::Transient)
                 .significant(true),
         )
@@ -709,8 +718,8 @@ fn significant_transient_child_with_auto_shutdown_is_accepted() {
 #[test]
 fn duplicate_child_ids_are_rejected() {
     let err = SupervisorSpec::new()
-        .child(Child::gen_server::<Worker>(atom("dup"), EtfTerm::Nil))
-        .child(Child::gen_server::<Worker>(atom("dup"), EtfTerm::Nil))
+        .child(raw_service::<Worker>(atom("dup"), EtfTerm::Nil))
+        .child(raw_service::<Worker>(atom("dup"), EtfTerm::Nil))
         .validate()
         .expect_err("duplicate ids must be rejected");
     assert!(matches!(
@@ -723,7 +732,7 @@ fn duplicate_child_ids_are_rejected() {
 fn nested_bad_combination_fails_the_whole_tree() {
     // A bad grandchild fails the parent's validate (recursion).
     let bad_sub = SupervisorSpec::new().child(
-        Child::gen_server::<Worker>(atom("g"), EtfTerm::Nil)
+        raw_service::<Worker>(atom("g"), EtfTerm::Nil)
             .restart(RestartType::Transient)
             .significant(true),
     );
@@ -746,7 +755,7 @@ fn start_rejects_an_invalid_tree_without_spawning() {
         .node()
         .spawn_supervisor_blocking(
             SupervisorSpec::new().child(
-                Child::gen_server::<Worker>(atom("never_started"), EtfTerm::Nil)
+                raw_service::<Worker>(atom("never_started"), EtfTerm::Nil)
                     .restart(RestartType::Transient)
                     .significant(true),
             ),
@@ -757,7 +766,9 @@ fn start_rejects_an_invalid_tree_without_spawning() {
         SpecError::SignificantRequiresAutoShutdown { id } if id == atom("never_started")
     ));
     vm.node()
-        .spawn_named_gen_server_blocking::<Worker>(atom("never_started"), EtfTerm::Nil)
+        .spawn_service_blocking(
+            ServiceSpec::gen_server::<Worker>(EtfTerm::Nil).registered(atom("never_started")),
+        )
         .expect("the rejected tree did not claim the child name");
     drop(vm);
 }

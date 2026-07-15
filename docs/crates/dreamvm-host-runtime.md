@@ -230,15 +230,16 @@ named-node configuration built on this lower-layer seam.
 
 ### Services and supervision
 
-`Node::spawn_gen_server` hosts an `erly_genserver_core::GenServer` with ordinary
-gen_call, cast, info, continuation, timeout, system-message, link, monitor, and
-termination behavior. `TypedGenServer` adds codec-driven request, cast, and
-info protocols without changing that lifecycle. Both paths share the receive,
-timeout, hibernation, system-message, and shutdown drivers. The raw path
-converts at its declared ETF callback boundary; the typed path decodes and
-replies directly from DREAM terms, preserving alias tags and shared binary
-backing. Typed timeout fields and `HibernateAfter::After` accept `Duration`;
-typed stop, terminate, and resume-failure reasons use `OwnedTerm`.
+The raw `ServiceSpec::gen_server` path runs an
+`erly_genserver_core::GenServer` with ordinary gen_call, cast, info,
+continuation, timeout, system-message, link, monitor, and termination behavior.
+`ServiceSpec::typed` describes codec-driven request, cast, and info protocols
+without changing that lifecycle. Both paths share the receive, timeout,
+hibernation, system-message, and shutdown drivers.
+The raw path converts at its declared ETF callback boundary; the typed path
+decodes and replies directly from DREAM terms, preserving alias tags and
+shared binary backing. Typed timeout fields and `HibernateAfter::After` accept
+`Duration`; typed stop, terminate, and resume-failure reasons use `OwnedTerm`.
 
 `SchedulerRuntime` treats a published trap continuation as runnable boundary
 work even when the bytecode run queue is empty. It parks only after
@@ -252,12 +253,11 @@ a monitored caller a prompt terminal result. Unknown casts and info messages
 are dropped. Channel-specific foreign callbacks let an intentionally open
 service choose a different reply, stop, or continuation policy.
 
-Hibernating services can
-replace working state with a smaller dormant representation while retaining
-their pid and mailbox. They may do so after an idle `HibernateAfter` deadline
-or immediately after a callback returns a hibernate action. Typed services opt
-in with `TypedHibernate` and
-`Node::spawn_hibernating_typed_gen_server`.
+Hibernating services can replace working state with a smaller dormant
+representation while retaining their pid and mailbox. They may do so after an
+idle `HibernateAfter` deadline or immediately after a callback returns a
+hibernate action. Typed services opt in with `TypedHibernate` and start through
+`ServiceSpec::hibernating_typed` or `ServiceStart::hibernating_typed`.
 
 `ServiceSpec` is the reusable application-facing start description for raw and
 typed services. Its constructors select typed or raw callbacks and optional
@@ -268,22 +268,26 @@ id stays independent of process registration. A typed factory may return the
 service directly or `Result<T, E>` where `E: Encode`. The factory runs inside
 the caught initialization step after name registration; a collision does not
 invoke it, and an encoded error reaches `SpawnError::InitFailed` unchanged.
-The older `spawn_*_gen_server` and specialized child methods remain convenience
-entry points for existing callers.
+Factories and raw `GenServer::init` callbacks run on a scheduler thread and
+must remain short and nonblocking. Applications can construct expensive or
+blocking state beforehand and use `ServiceStart`, or choose a process home
+suited to that work.
+
+`ServiceStart` is the move-only counterpart for an already-constructed typed
+value. It carries optional registration, hibernation, and pending-work policy
+through `Node::spawn_service_once`, but is deliberately not accepted by
+`Child::service`: a supervisor needs a reusable factory for replacement state.
+The anonymous `Node::spawn_typed_gen_server` pair remains as compact one-shot
+sugar when no extra policy is needed.
 
 `SupervisorSpec` and `Child` provide Rust authoring over
 `erly-supervisor-host-core`. They apply OTP defaults, validate the tree, and
 support named-child `one_for_one`, `one_for_all`, and `rest_for_one` trees
 containing native services, process-home factories, and nested Rust
-supervisors.
-Typed-service and process-home children hold reusable factories. DREAM invokes
-them for the initial start and every restart, giving each typed service fresh
-Rust state and each process home a fresh `ProcessSpec` and `FnOnce` body.
-`Child::hibernating_typed_gen_server` and its named counterpart carry the same
-factory contract plus a `HibernateAfter` policy into every replacement.
-Raw `Hibernate` children use `Child::hibernating_gen_server` and its named
-counterpart; `G::init` creates fresh working state for every replacement and
-the idle policy follows the replacement.
+supervisors. `Child::service` accepts a `ServiceSpec`; `Child::process` accepts
+a factory for fresh `ProcessSpec` values. DREAM invokes those factories for the
+initial start and every restart, so typed services, raw services, and process
+homes receive fresh state while retaining their configured policy.
 `SupervisorSpec::pending_work_limits` applies only to the supervisor process.
 Each child keeps the policy from its own `ServiceSpec` or `ProcessSpec` across
 initial start, dynamic start, nested lowering, and restart.
@@ -510,10 +514,9 @@ runtime remains the embedder's responsibility.
 
 ## Current limitations
 
-- Queue backstops are VM-wide. A narrow per-process override and the final
-  typed configuration surface remain open. Rust-owned memory and
-  off-scheduler work are outside BEAM heap and reduction accounting and need
-  separate attribution and preemption designs.
+- Pending-work limits have VM defaults and per-process overrides. Rust-owned
+  memory and off-scheduler work remain outside BEAM heap and reduction
+  accounting and need separate attribution and preemption designs.
 - Host-runtime does not own distribution policy. `dreamvm-node` adds public
   named-node configuration above this crate and owns EPMD, listeners, peers,
   and distributed shutdown. Host-runtime does not configure peer seed lists,

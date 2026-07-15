@@ -11,7 +11,7 @@
 //! Registration, links, monitors, timeouts, supervision, and the ordinary
 //! gen_server wire format therefore behave the same on both paths. Authors who
 //! need direct ETF access implement [`GenServer`] and use
-//! [`Node::spawn_gen_server`](crate::Node::spawn_gen_server).
+//! [`ServiceSpec::gen_server`](crate::ServiceSpec::gen_server).
 //!
 //! Messages outside the declared protocol go to channel-specific foreign
 //! callbacks. The safe defaults stop on an unknown call with
@@ -75,9 +75,10 @@ pub enum TypedCallReply<R> {
     /// Reply now, then hibernate until the next message arrives (OTP
     /// `{reply, R, S, hibernate}`).
     ///
-    /// Use [`Node::spawn_hibernating_typed_gen_server`](crate::Node::spawn_hibernating_typed_gen_server)
-    /// with a [`TypedHibernate`] service to compact Rust state. The ordinary
-    /// typed spawn retains the state and simply returns to its blocking wait.
+    /// Use [`ServiceSpec::hibernating_typed`](crate::ServiceSpec::hibernating_typed)
+    /// or [`ServiceStart::hibernating_typed`](crate::ServiceStart::hibernating_typed)
+    /// with a [`TypedHibernate`] service to compact Rust state. An ordinary
+    /// typed start retains the state and simply returns to its blocking wait.
     ReplyHibernate(R),
     /// Continue serving messages and reply with the future's value when it is
     /// ready (OTP `{noreply, State}` followed by `gen_server:reply/2`).
@@ -512,8 +513,8 @@ pub trait TypedGenServer: Send + Sized + 'static {
 
 /// State compaction for a typed service that can hibernate.
 ///
-/// Implement this trait and spawn the service with
-/// [`Node::spawn_hibernating_typed_gen_server`](crate::Node::spawn_hibernating_typed_gen_server)
+/// Implement this trait and start the service with
+/// [`ServiceSpec::hibernating_typed`](crate::ServiceSpec::hibernating_typed)
 /// when [`TypedCallReply::ReplyHibernate`] or [`TypedAction::Hibernate`] should
 /// release reconstructible Rust state. The callback-requested action and the
 /// idle [`HibernateAfter`] policy use the same dormant representation.
@@ -698,11 +699,10 @@ impl<T: TypedHibernate> HostedHibernateDriver for TypedDriver<T> {
     }
 }
 
-/// Scheduler-level assembly seam for a named typed Rust gen_server.
+/// Scheduler-level assembly seam for a registered typed Rust gen_server.
 ///
-/// Application code uses
-/// [`Node::spawn_named_typed_gen_server`](crate::Node::spawn_named_typed_gen_server),
-/// which owns scheduler ingress and returns a VM-scoped process handle.
+/// Application code uses [`ServiceSpec::typed`](crate::ServiceSpec::typed) or
+/// [`ServiceStart::typed`](crate::ServiceStart::typed).
 #[doc(hidden)]
 pub fn spawn_typed_gen_server<T: TypedGenServer>(
     sched: &mut Scheduler,
@@ -719,20 +719,6 @@ pub fn spawn_typed_gen_server<T: TypedGenServer>(
         Some(name),
         state,
         runtime,
-    )
-}
-
-pub(crate) fn spawn_anonymous_typed_gen_server<T: TypedGenServer>(
-    sched: &mut Scheduler,
-    service: T,
-    runtime: &Handle,
-) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    let state = TypedState {
-        service,
-        reply_router: TypedReplyRouter::from_scheduler(sched, runtime),
-    };
-    crate::gen_server_host::spawn_gen_server_with_state_driver::<TypedAdapter<T>, TypedDriver<T>>(
-        sched, None, state, runtime,
     )
 }
 
@@ -759,44 +745,6 @@ where
             reply_router,
         })
     })
-}
-
-/// Scheduler-level assembly seam for a named hibernating typed service.
-///
-/// Application code uses
-/// [`Node::spawn_named_hibernating_typed_gen_server`](crate::Node::spawn_named_hibernating_typed_gen_server).
-#[doc(hidden)]
-pub fn spawn_hibernating_typed_gen_server<T: TypedHibernate>(
-    sched: &mut Scheduler,
-    name: Atom,
-    service: T,
-    runtime: &Handle,
-    hibernate_after: HibernateAfter,
-) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    let state = TypedState {
-        service,
-        reply_router: TypedReplyRouter::from_scheduler(sched, runtime),
-    };
-    crate::gen_server_host::spawn_hibernating_gen_server_with_state_driver::<
-        TypedAdapter<T>,
-        TypedDriver<T>,
-    >(sched, Some(name), state, runtime, hibernate_after)
-}
-
-pub(crate) fn spawn_anonymous_hibernating_typed_gen_server<T: TypedHibernate>(
-    sched: &mut Scheduler,
-    service: T,
-    runtime: &Handle,
-    hibernate_after: HibernateAfter,
-) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    let state = TypedState {
-        service,
-        reply_router: TypedReplyRouter::from_scheduler(sched, runtime),
-    };
-    crate::gen_server_host::spawn_hibernating_gen_server_with_state_driver::<
-        TypedAdapter<T>,
-        TypedDriver<T>,
-    >(sched, None, state, runtime, hibernate_after)
 }
 
 pub(crate) fn spawn_hibernating_typed_gen_server_with_init<T, F>(

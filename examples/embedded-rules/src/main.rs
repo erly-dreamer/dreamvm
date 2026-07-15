@@ -69,7 +69,8 @@ fn run() -> Result<Quote, Box<dyn std::error::Error>> {
     // BEAM code sees this as an ordinary registered gen_server. The derive
     // attributes keep its request and reply tuples typed on the Rust side.
     let name = atom("discount_rules");
-    let _rules = node.spawn_named_typed_gen_server_blocking(name, DiscountRules)?;
+    let _rules = node
+        .spawn_service_blocking(ServiceSpec::typed(|| DiscountRules).registered(name))?;
 
     // build.rs compiled and packed the Erlang application. The generated
     // import gives its stable MFA an ordinary Rust signature.

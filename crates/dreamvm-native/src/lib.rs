@@ -468,10 +468,12 @@ pub mod process {
     //!
     //! ### Starting a typed service from BEAM
     //!
-    //! A service started by Rust code is constructed normally and passed to
-    //! [`Node::spawn_typed_gen_server`]. To let an Erlang or Elixir supervisor
-    //! start the same service through `dreamvm:spawn_native/2,3`, register a
-    //! constructor at link time:
+    //! A preconstructed Rust value starts through [`ServiceStart::typed`] and
+    //! [`Node::spawn_service_once`]. The anonymous
+    //! [`Node::spawn_typed_gen_server`] method is the shortest form when no
+    //! registration or process policy is needed. To let an Erlang or Elixir
+    //! supervisor start the same service through `dreamvm:spawn_native/2,3`,
+    //! register a constructor at link time:
     //!
     //! ```
     //! # #[cfg(feature = "beam")]
@@ -505,8 +507,8 @@ pub mod process {
     //! A raw [`GenServer`] can opt into the same BEAM-started path with
     //! [`register_native_gen_server!`]. Its ordinary [`GenServer::init`]
     //! callback receives the `InitArgs` term and controls the raw ETF reply
-    //! protocol. Registration is unnecessary when Rust constructs the service
-    //! and starts it directly through [`Node::spawn_gen_server`].
+    //! protocol. Link-time registration is unnecessary when Rust starts the
+    //! service through [`ServiceSpec::gen_server`].
     //!
     //! [`Atom`], [`NodeName`], [`Pid`], [`Port`], [`Ref`], and [`Mfa`] are the
     //! identity types the host API speaks. Use [`atom`] for a name fixed in the
@@ -514,9 +516,9 @@ pub mod process {
     //! [`AtomError`] and [`MfaParseError`] report fallible dynamic construction.
     //!
     //! Implement [`GenServer`] when the callback must inspect raw ETF terms,
-    //! gen-call envelopes, or system messages. It uses the same
-    //! [`Node::spawn_gen_server`] entry point. Implement [`Hibernate`] and use
-    //! [`Node::spawn_hibernating_gen_server`] when its Rust state can be
+    //! gen-call envelopes, or system messages, then use
+    //! [`ServiceSpec::gen_server`]. Implement [`Hibernate`] and use
+    //! [`ServiceSpec::hibernating_gen_server`] when its Rust state can be
     //! compacted while idle. Scheduler-level spawn functions are runtime
     //! implementation details and are not part of this SDK.
     pub use crate::fixed_atom::atom;
@@ -526,11 +528,12 @@ pub mod process {
         ExitReason, ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage,
         Node, NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits,
         ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec, RecvTimeout,
-        RegisteredNameOwner, ResolveError, RestartType, SendError, ServiceSpec, Shutdown,
-        SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
-        SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
-        SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
-        TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, calls,
+        RegisteredNameOwner, ResolveError, RestartType, SendError, ServiceSpec, ServiceStart,
+        Shutdown, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
+        SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
+        SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
+        ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer,
+        TypedHibernate, calls,
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{CompileError, EvalError, NativeFiber, register_native_fiber};
@@ -673,8 +676,8 @@ pub mod prelude {
     pub use crate::embed::{ShutdownOutcome, Vm, VmConfig};
     pub use crate::messaging::{Delivery, Request};
     pub use crate::process::{
-        Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, PendingWorkLimit,
-        PendingWorkLimitError, PendingWorkLimits, Pid, ProcessHandle, ProcessSpec, ServiceSpec,
-        TypedAction, TypedCallReply, TypedGenServer, atom, calls,
+        Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, PendingWorkLimits, Pid,
+        ProcessHandle, ProcessSpec, ServiceSpec, TypedAction, TypedCallReply, TypedGenServer, atom,
+        calls,
     };
 }

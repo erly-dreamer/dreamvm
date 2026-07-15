@@ -1,7 +1,7 @@
 //! Hosted Rust services using the standard `gen_server` protocol.
 //!
 //! Application code implements [`GenServer`] and starts it through
-//! [`Node::spawn_gen_server`](crate::Node::spawn_gen_server). BEAM callers use
+//! [`ServiceSpec::gen_server`](crate::ServiceSpec::gen_server). BEAM callers use
 //! ordinary `gen_server:call/2` and `gen_server:cast/2`; DREAM forwards the
 //! protocol to the substrate-neutral callbacks in `erly-genserver-core`.
 //!
@@ -448,10 +448,10 @@ impl<G: Hibernate> HostedHibernateDriver for RawDriver<G> {
     }
 }
 
-/// Scheduler-level assembly seam for a named Rust gen_server.
+/// Scheduler-level assembly seam for a registered Rust gen_server.
 ///
-/// Application code uses [`Node::spawn_named_gen_server`](crate::Node::spawn_named_gen_server),
-/// which owns scheduler ingress and returns a VM-scoped process handle.
+/// Application code uses [`ServiceSpec::gen_server`](crate::ServiceSpec::gen_server)
+/// and [`Node::spawn_service`](crate::Node::spawn_service).
 #[doc(hidden)]
 pub fn spawn_gen_server<G: GenServer>(
     sched: &mut Scheduler,
@@ -460,14 +460,6 @@ pub fn spawn_gen_server<G: GenServer>(
     runtime: &Handle,
 ) -> Result<ErlPid, GenServerError<SubstrateError>> {
     spawn_gen_server_with_init::<G, _>(sched, Some(name), runtime, || G::init(init_args))
-}
-
-pub(crate) fn spawn_anonymous_gen_server<G: GenServer>(
-    sched: &mut Scheduler,
-    init_args: EtfTerm,
-    runtime: &Handle,
-) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    spawn_gen_server_with_init::<G, _>(sched, None, runtime, || G::init(init_args))
 }
 
 pub(crate) fn spawn_gen_server_with_limits<G: GenServer>(
@@ -630,10 +622,8 @@ where
 
 /// Scheduler-level assembly seam for a named hibernating Rust gen_server.
 ///
-/// Application code starts raw hibernating services through
-/// [`Node::spawn_named_hibernating_gen_server`](crate::Node::spawn_named_hibernating_gen_server)
-/// and typed services through
-/// [`Node::spawn_named_hibernating_typed_gen_server`](crate::Node::spawn_named_hibernating_typed_gen_server).
+/// Rust application code uses
+/// [`ServiceSpec::hibernating_gen_server`](crate::ServiceSpec::hibernating_gen_server).
 #[doc(hidden)]
 pub fn spawn_hibernating_gen_server<G: Hibernate>(
     sched: &mut Scheduler,
@@ -649,17 +639,6 @@ pub fn spawn_hibernating_gen_server<G: Hibernate>(
         hibernate_after,
         || G::init(init_args),
     )
-}
-
-pub(crate) fn spawn_anonymous_hibernating_gen_server<G: Hibernate>(
-    sched: &mut Scheduler,
-    init_args: EtfTerm,
-    runtime: &Handle,
-    hibernate_after: HibernateAfter,
-) -> Result<ErlPid, GenServerError<SubstrateError>> {
-    spawn_hibernating_gen_server_with_init::<G, _>(sched, None, runtime, hibernate_after, || {
-        G::init(init_args)
-    })
 }
 
 pub(crate) fn spawn_hibernating_gen_server_with_limits<G: Hibernate>(
@@ -679,26 +658,6 @@ pub(crate) fn spawn_hibernating_gen_server_with_limits<G: Hibernate>(
         || G::init(init_args),
     )
     .map_err(standard_boot_error)
-}
-
-pub(crate) fn spawn_hibernating_gen_server_with_state_driver<G, D>(
-    sched: &mut Scheduler,
-    registration: Option<Atom>,
-    state: D::State,
-    runtime: &Handle,
-    hibernate_after: HibernateAfter,
-) -> Result<ErlPid, GenServerError<SubstrateError>>
-where
-    G: Hibernate<State = D::State>,
-    D: HostedHibernateDriver,
-{
-    spawn_hibernating_gen_server_with_init_driver::<G, D, _>(
-        sched,
-        registration,
-        runtime,
-        hibernate_after,
-        || Ok(state),
-    )
 }
 
 fn spawn_hibernating_gen_server_with_init<G, F>(

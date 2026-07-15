@@ -216,10 +216,12 @@ fn start_service(runtime: &Runtime, home: Home) -> (Vm, ProcessHandle) {
 
     let handle = match home {
         Home::RawGenServer => node
-            .spawn_named_gen_server_blocking::<RawEchoService>(name, EtfTerm::Nil)
+            .spawn_service_blocking(
+                ServiceSpec::gen_server::<RawEchoService>(EtfTerm::Nil).registered(name),
+            )
             .expect("raw gen_server starts"),
         Home::TypedGenServer => node
-            .spawn_named_typed_gen_server_blocking(name, EchoService)
+            .spawn_service_blocking(ServiceSpec::typed(|| EchoService).registered(name))
             .expect("typed gen_server starts"),
         Home::AsyncTask => node
             .spawn_process_blocking(

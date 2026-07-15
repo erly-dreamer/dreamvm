@@ -69,6 +69,11 @@ where
 /// or placed under a supervisor with [`Child::service`](crate::Child::service).
 /// Typed factories run after pid allocation and registration, and run again for
 /// every supervised replacement.
+///
+/// Factories and raw `GenServer::init` callbacks execute on a scheduler thread.
+/// Keep them short and nonblocking. Construct expensive or blocking state
+/// beforehand and start it with [`ServiceStart`](crate::ServiceStart), or use a
+/// process home suited to that work.
 #[derive(Clone)]
 pub struct ServiceSpec {
     registration: Option<Atom>,
@@ -207,7 +212,9 @@ impl ServiceSpec {
     }
 }
 
-fn map_typed_boot_error(error: GenServerBootError<dreamvm_term::OffHeapTerm>) -> ChildSpawnError {
+pub(crate) fn map_typed_boot_error(
+    error: GenServerBootError<dreamvm_term::OffHeapTerm>,
+) -> ChildSpawnError {
     let error = match error {
         GenServerBootError::Init(reason) => SpawnError::InitFailed {
             reason: OwnedTerm::from_off_heap(reason),

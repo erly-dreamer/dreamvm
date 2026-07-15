@@ -210,7 +210,9 @@ its alias, so a late result is dropped instead of becoming mailbox garbage.
 Represent expected failures in the request's reply type.
 
 A service with reconstructible caches or buffers can implement
-`TypedHibernate` and start through `Node::spawn_hibernating_typed_gen_server`.
+`TypedHibernate` and start through `ServiceSpec::hibernating_typed`. Use
+`ServiceStart::hibernating_typed` when the service value is already built and
+will be started only once.
 `TypedCallReply::ReplyHibernate` replies before shedding the working state;
 `TypedAction::Hibernate` does the same after a cast, info message, or foreign
 term. The next message rebuilds the service before its callback runs. An
@@ -219,11 +221,11 @@ period. `HibernateAfter::After` takes a `Duration`, and a failed
 `TypedHibernate::resume` returns its open reason as an `OwnedTerm`.
 
 Raw ETF callback services use the parallel `Hibernate` trait and
-`Node::spawn_hibernating_gen_server` methods. Their dormant state has the same
+`ServiceSpec::hibernating_gen_server`. Their dormant state has the same
 idle and immediate-hibernate lifecycle, while callback messages, replies, and
 resume failures retain the raw `EtfTerm` vocabulary.
 
-Initialization failures from `Node::spawn_typed_gen_server` use
+Initialization failures from a fallible `ServiceSpec::typed` factory use
 `SpawnError::InitFailed { reason }`, retaining the `OwnedTerm` returned by the
 service constructor.
 
@@ -241,15 +243,13 @@ For a transient child, `normal`, `shutdown`, and `{shutdown, _}` are graceful
 and do not trigger a restart. Use an abnormal reason from `ExitReason::stop`
 when a transient child should be restarted.
 
-Rust-authored trees use `Child` factories and `Node::spawn_supervisor`.
-`Child::typed_gen_server` asks for `Fn() -> Service`, so the initial process and
-every replacement receive fresh service state. Its named counterpart registers
-each replacement under the same name. `Child::process` similarly asks for a
-fresh `ProcessSpec` because every process-home restart needs a new `FnOnce`
-body. The hibernating typed constructors add a `HibernateAfter` policy without
-changing that factory contract. Raw services that implement `Hibernate` use
-`Child::hibernating_gen_server` or `Child::named_hibernating_gen_server`; their
-`G::init` callback runs again for each replacement.
+Rust-authored trees use `Child::service` and `Node::spawn_supervisor`.
+`ServiceSpec::typed` owns an `Fn() -> Service`, so the initial process and every
+replacement receive fresh state. Registration and hibernation policy stay on
+that same specification. `Child::process` similarly asks for a fresh
+`ProcessSpec` because every process-home restart needs a new `FnOnce` body. Raw
+services use `ServiceSpec::gen_server` or `hibernating_gen_server`; `G::init`
+runs again for each replacement.
 
 `SupervisorStrategy` offers the named-child `OneForOne`, `OneForAll`, and
 `RestForOne` strategies. Group strategies stop affected siblings in reverse

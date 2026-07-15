@@ -3,7 +3,7 @@
 use std::marker::PhantomData;
 
 use dreamvm_host_runtime::{
-    HandleCall, NoMessage, ProcessHandle, SpawnError, TypedCallReply, TypedGenServer,
+    HandleCall, NoMessage, ProcessHandle, ServiceStart, SpawnError, TypedCallReply, TypedGenServer,
 };
 use dreamvm_messaging::Request;
 use dreamvm_nif::Decode;
@@ -87,7 +87,9 @@ where
         .parse::<Atom>()
         .map_err(|source| StubServerError::InvalidName { source })?;
     vm.node()
-        .spawn_named_typed_gen_server_blocking(atom, Stub::<R, _>::new(handler))
+        .spawn_service_once_blocking(
+            ServiceStart::typed(Stub::<R, _>::new(handler)).registered(atom),
+        )
         .map_err(|source| StubServerError::Spawn {
             name: name.to_owned(),
             source: Box::new(source),

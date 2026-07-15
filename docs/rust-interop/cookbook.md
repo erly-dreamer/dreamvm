@@ -127,12 +127,14 @@ A supervisor needs a recipe it can run again, not a service value it can only
 move once. Return fresh state from the child factory:
 
 ```rust,ignore
-use dreamvm_native::process::{Child, SupervisorSpec};
+use dreamvm_native::process::{Child, ServiceSpec, SupervisorSpec};
 
-let counter = Child::named_typed_gen_server(atom("counter"), || Counter { value: 0 })
+let counter = Child::service(
     // The supervisor's id and the process's registered name serve different
     // jobs, so they do not have to match.
-    .id(atom("primary_counter"));
+    atom("primary_counter"),
+    ServiceSpec::typed(|| Counter { value: 0 }).registered(atom("counter")),
+);
 
 let supervisor = node
     .spawn_supervisor(
@@ -144,18 +146,18 @@ let supervisor = node
     .await?;
 ```
 
-Call `Child::typed_gen_server` when the child only needs the VM-scoped handle
-returned by `SupervisorHandle::children`. If the service implements
-`TypedHibernate`, use `hibernating_typed_gen_server` or
-`named_hibernating_typed_gen_server` and pass its `HibernateAfter` policy. All
-four constructors invoke the factory for the first child and every restart.
-Factories run briefly on a VM scheduler thread, so use them to assemble state
-from ready values rather than to wait on network or filesystem work.
+Leave `.registered(...)` off the `ServiceSpec` when the child only needs the
+VM-scoped handle returned by `SupervisorHandle::children`. If the service
+implements `TypedHibernate`, use `ServiceSpec::hibernating_typed` and pass its
+`HibernateAfter` policy. The factory runs for the first child and every
+restart. Factories run briefly on a VM scheduler thread, so use them to
+assemble state from ready values rather than to wait on network or filesystem
+work.
 
 For a raw `GenServer` that implements `Hibernate`, use
-`Child::hibernating_gen_server` or `Child::named_hibernating_gen_server`.
-Those constructors run `G::init` for every replacement and preserve the same
-`HibernateAfter` policy across restarts.
+`ServiceSpec::hibernating_gen_server` inside `Child::service`. It runs `G::init`
+for every replacement and preserves the same `HibernateAfter` policy across
+restarts.
 
 ## Supervise a restartable process home
 

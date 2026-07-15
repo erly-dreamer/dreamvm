@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use dreamvm_host_runtime::{CallError, Node, ProcessSpec, ShutdownOutcome, VmConfig};
+use dreamvm_host_runtime::{CallError, Node, ProcessSpec, ServiceSpec, ShutdownOutcome, VmConfig};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_node::{LocalCluster, LocalClusterConfig};
@@ -219,7 +219,9 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
     let beta_atom = atom(BETA);
 
     let named = beta
-        .spawn_named_gen_server_blocking::<ProbeServer>(atom("remote_probe"), EtfTerm::Nil)
+        .spawn_service_blocking(
+            ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil).registered(atom("remote_probe")),
+        )
         .expect("spawn remote named server");
     let local_reply: i64 = beta
         .call(
@@ -278,7 +280,7 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
     assert!(started.elapsed() < OPERATION_TIMEOUT);
 
     let crashing = beta
-        .spawn_gen_server_blocking::<ProbeServer>(EtfTerm::Nil)
+        .spawn_service_blocking(ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil))
         .expect("spawn remote crashing server");
     let crashing = alpha.assume_pid_scope(wire_pid(BETA, crashing.pid()));
     let crashed: Result<i64, CallError> = crashing
@@ -299,7 +301,7 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
     );
 
     let cancelled = beta
-        .spawn_gen_server_blocking::<ProbeServer>(EtfTerm::Nil)
+        .spawn_service_blocking(ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil))
         .expect("spawn remote held-call server");
     let cancelled_pid = cancelled.pid().clone();
     let cancelled_remote = alpha.assume_pid_scope(wire_pid(BETA, &cancelled_pid));
@@ -320,7 +322,7 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
     wait_for_monitor_state(&beta, &cancelled_pid, false).await;
 
     let disconnected = beta
-        .spawn_gen_server_blocking::<ProbeServer>(EtfTerm::Nil)
+        .spawn_service_blocking(ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil))
         .expect("spawn peer-loss server");
     let disconnected_pid = disconnected.pid().clone();
     let disconnected_remote = alpha.assume_pid_scope(wire_pid(BETA, &disconnected_pid));
@@ -382,7 +384,7 @@ async fn async_context_links_and_monitors_across_embedded_named_vms() {
     let beta = cluster.node(BETA).expect("beta").clone();
 
     let target = beta
-        .spawn_gen_server_blocking::<ProbeServer>(EtfTerm::Nil)
+        .spawn_service_blocking(ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil))
         .expect("spawn remote lifecycle target");
     let remote_target = wire_pid(BETA, target.pid());
     let (armed_tx, armed_rx) = tokio::sync::oneshot::channel();

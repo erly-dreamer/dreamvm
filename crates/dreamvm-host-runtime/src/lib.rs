@@ -81,6 +81,7 @@ mod process_tier;
 pub mod runtime_assembly;
 mod scheduler_runtime;
 mod service_spec;
+mod service_start;
 mod supervise;
 mod supervisor_spec;
 #[cfg(feature = "beam")]
@@ -175,12 +176,12 @@ pub use dreamvm_sched::ChildSpawnError;
 #[doc(hidden)]
 #[cfg(feature = "beam")]
 pub use typed_gen_server::spawn_registered_typed_gen_server;
+#[doc(hidden)]
+pub use typed_gen_server::spawn_typed_gen_server;
 pub use typed_gen_server::{
     CallCons, CallSet, CastReply, HandleCall, InfoReply, NoMessage, TypedAction, TypedCallDispatch,
     TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, TypedReplyContext,
 };
-#[doc(hidden)]
-pub use typed_gen_server::{spawn_hibernating_typed_gen_server, spawn_typed_gen_server};
 // Run an OTP-style supervisor tree over Rust services.
 pub use gen_supervisor_host::{
     ChildFactory, StartedChild, SupervisedChildSpec, SupervisedSupervisor, spawn_supervisor,
@@ -188,6 +189,7 @@ pub use gen_supervisor_host::{
 // Rust supervision builders plus the shared OTP child-spec vocabulary.
 pub use erly_supervisor_host_core::{AutoShutdown, ChildType, Modules, RestartType, Shutdown};
 pub use service_spec::{IntoServiceInit, ServiceSpec};
+pub use service_start::ServiceStart;
 pub use supervisor_spec::{
     Child, SpecError, SupervisorChildStartError, SupervisorOperationError, SupervisorSpec,
     SupervisorStartError, SupervisorStrategy,

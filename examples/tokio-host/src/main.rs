@@ -47,7 +47,7 @@ async fn run() -> Result<RunReport, Error> {
     .await?;
     let multiplier = vm
         .node()
-        .spawn_typed_gen_server(Multiplier)
+        .spawn_service(ServiceSpec::typed(|| Multiplier))
         .await?;
 
     // Calls from a Tokio task use the async method and an explicit deadline.

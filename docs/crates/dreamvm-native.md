@@ -146,19 +146,19 @@ The blocking form reports `global` and `via` destinations as
 `NodeDestError::NeedsAsyncResolver`; it does not hide them among generic
 non-repliers.
 
-Rust code starts a constructed service through
-`Node::spawn_typed_gen_server`. This ordinary path is anonymous: the returned
-`ProcessHandle` is its address. Use `Node::spawn_named_typed_gen_server` when
-BEAM code or an independently started process needs to find the service by a
-registered name.
+When a service may be started again, describe it with `ServiceSpec` and start
+it through `Node::spawn_service` or `Child::service`. `typed` accepts a factory
+that returns either the service or `Result<T, E>` with an encodable error. Raw
+callbacks use `gen_server`; the hibernating constructors add the corresponding
+idle policy. Registration and pending-work limits live on the specification,
+and every supervised replacement receives fresh state. The supervisor child id
+is always explicit and independent of registration.
 
-A Rust-authored supervisor takes a service factory instead of one constructed
-value. `Child::typed_gen_server(id, factory)` creates an anonymous child, while
-`Child::named_typed_gen_server(name, factory)` registers each replacement under
-the same name. The factory runs for the initial start and every restart, so it
-must return fresh service state. A named constructor uses its registered name
-as the default supervisor child id; `.id(...)` keeps those identities separate
-when that reads better in the tree.
+When the Rust value already exists or cannot be reconstructed, use
+`ServiceStart::typed(value)` and `Node::spawn_service_once`. `ServiceStart` is
+move-only and cannot be supervised. `Node::spawn_typed_gen_server` is the
+shortest anonymous form for an already-built value that needs no additional
+policy.
 
 A service that BEAM code starts through
 `dreamvm:spawn_native/2,3` also supplies a fallible constructor from its
@@ -172,35 +172,20 @@ A codec failure has the stable shape
 `{wrong_type, Expected, Got}`. Either failure removes the provisional process
 and registration before returning.
 
-Services that can discard reconstructible state implement `TypedHibernate`
-and start with `Node::spawn_hibernating_typed_gen_server`. They can hibernate
-after an idle deadline or directly from a callback with
+Services that can discard reconstructible state implement `TypedHibernate`.
+`ServiceSpec::hibernating_typed` covers reusable factory state;
+`ServiceStart::hibernating_typed` covers one already-constructed value. They
+can hibernate after an idle deadline or directly from a callback with
 `TypedCallReply::ReplyHibernate` or `TypedAction::Hibernate`; the next message
-resumes the working state before dispatch. Rust supervision offers the same
-choice through `Child::hibernating_typed_gen_server` and
-`Child::named_hibernating_typed_gen_server`; their factory and registration
-semantics match the ordinary typed constructors. Raw `Hibernate` services use
-`Child::hibernating_gen_server` or `Child::named_hibernating_gen_server`, with
-the same idle policy as their direct `Node` spawn methods.
-
-For new Rust starts, use `ServiceSpec`. `typed` and `hibernating_typed` accept a
-factory that returns either the service or `Result<T, E>` with an encodable
-error. `gen_server` and `hibernating_gen_server` carry raw ETF initialization
-arguments. Registration and pending-work limits live on the specification, and
-the same cloneable value works with `Node::spawn_service` and
-`Child::service`. Each supervised replacement invokes the factory again.
+resumes the working state before dispatch. Raw `Hibernate` services use
+`ServiceSpec::hibernating_gen_server`.
 
 Use `ProcessSpec` instead when the process is better expressed as an async,
 blocking-thread, or scheduler-fiber receive loop. Implement `GenServer` from
 the same `process` module when a service needs raw ETF terms, gen-call
-envelopes, or system messages; it still starts through
-`Node::spawn_gen_server`. Both paths are anonymous by default. Registration is
-an explicit `.registered(name)` builder on `ProcessSpec` or `ServiceSpec`. The
-existing `Node::spawn_named_gen_server` operation remains a convenience for
-the raw callback path.
-Raw callbacks with reconstructible state implement `Hibernate` and use
-`Node::spawn_hibernating_gen_server`; the named and blocking forms follow the
-same naming pattern as the ordinary raw service methods.
+envelopes, or system messages; start it with `ServiceSpec::gen_server`.
+Registration is an explicit `.registered(name)` builder on `ProcessSpec`,
+`ServiceSpec`, or `ServiceStart`.
 When BEAM code must start that raw service through `dreamvm:spawn_native/2,3`,
 `register_native_gen_server!` adds its type to the executable's link-time
 registry. This is the raw counterpart to

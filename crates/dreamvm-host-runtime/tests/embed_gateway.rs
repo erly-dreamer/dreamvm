@@ -11,7 +11,7 @@
 //! running scheduler thread, both runtime-ownership modes serve calls, and
 //! concurrent starts produce independent VMs.
 
-use dreamvm_host_runtime::{ProcessSpec, ShutdownOutcome, SpawnError, Vm, VmConfig};
+use dreamvm_host_runtime::{ProcessSpec, ServiceSpec, ShutdownOutcome, SpawnError, Vm, VmConfig};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use erly_etf::Term as EtfTerm;
@@ -80,6 +80,10 @@ impl GenServer for Sum {
     }
 }
 
+fn registered_sum() -> ServiceSpec {
+    ServiceSpec::gen_server::<Sum>(EtfTerm::Nil).registered(atom("sum"))
+}
+
 /// `{sum_req, A, B}` -- the codec tuple `Sum` matches; the reply decodes as `i64`.
 #[derive(Encode, Decode, Request, Clone)]
 #[term(tuple)]
@@ -98,7 +102,7 @@ fn embedded_vm_serves_a_native_gen_server_call_end_to_end() {
 
     // Spawn the service on the running VM off the caller thread, through the Node.
     vm.node()
-        .spawn_named_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
+        .spawn_service_blocking(registered_sum())
         .expect("spawn sum");
 
     // Serve the typed call end-to-end and decode the reply.
@@ -159,11 +163,11 @@ fn embedded_vm_on_a_lent_runtime_serves_a_call() {
         let reply = tokio::task::spawn_blocking(move || {
             let sum_a = dream_a
                 .node()
-                .spawn_named_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
+                .spawn_service_blocking(registered_sum())
                 .expect("spawn sum A");
             let sum_b = dream_b
                 .node()
-                .spawn_named_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
+                .spawn_service_blocking(registered_sum())
                 .expect("spawn sum B");
             assert_eq!(sum_a.pid(), sum_b.pid());
             assert_eq!(
@@ -334,11 +338,11 @@ fn racing_starts_both_produce_live_vms() {
     let second = second.join().expect("second boot thread joins");
     first
         .node()
-        .spawn_named_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
+        .spawn_service_blocking(registered_sum())
         .expect("first racing VM serves work");
     second
         .node()
-        .spawn_named_gen_server_blocking::<Sum>(atom("sum"), EtfTerm::Nil)
+        .spawn_service_blocking(registered_sum())
         .expect("second racing VM serves work");
     assert_eq!(first.stop_blocking(), ShutdownOutcome::Drained);
     assert_eq!(second.stop_blocking(), ShutdownOutcome::Drained);
