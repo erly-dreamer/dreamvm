@@ -2792,9 +2792,8 @@ mod unit_tests {
         // The `%%!` row on line 2 (after the shebang) is split on whitespace and
         // returned verbatim -- this is how an archive escript names its main
         // module via `-escript main <Module>`.
-        let dir = std::env::temp_dir().join(format!("dream-shebang-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("a.escript");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("a.escript");
         std::fs::write(
             &script,
             "#!/usr/bin/env escript\n%%!-escript main real_main +S3\nmain(_) -> ok.\n",
@@ -2804,18 +2803,15 @@ mod unit_tests {
             parse_shebang_args(&script),
             vec!["-escript", "main", "real_main", "+S3"]
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn parse_shebang_args_none_when_no_emu_row() {
         // A script with no `%%!` row contributes no extra args.
-        let dir = std::env::temp_dir().join(format!("dream-shebang-none-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("b.escript");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("b.escript");
         std::fs::write(&script, "#!/usr/bin/env escript\nmain(_) -> ok.\n").unwrap();
         assert!(parse_shebang_args(&script).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

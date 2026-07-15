@@ -14157,31 +14157,19 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
 "
         );
 
-        let dir = {
-            let mut p = std::env::temp_dir();
-            p.push(format!(
-                "dreamvm-serve-epmd-{}-{:?}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            std::fs::create_dir_all(&p).expect("mkdir");
-            p
-        };
+        let dir = tempfile::tempdir().expect("tempdir");
 
         // Compile my_epmd.beam with the pinned erlc.
-        let erl = dir.join("my_epmd.erl");
+        let erl = dir.path().join("my_epmd.erl");
         std::fs::write(&erl, &src).expect("write .erl");
         let status = Command::new(&erlc)
             .arg("-o")
-            .arg(&dir)
+            .arg(dir.path())
             .arg(&erl)
             .status()
             .expect("spawn erlc");
         assert!(status.success(), "erlc failed for my_epmd");
-        let beam = std::fs::read(dir.join("my_epmd.beam")).expect("read .beam");
+        let beam = std::fs::read(dir.path().join("my_epmd.beam")).expect("read .beam");
 
         struct TableLowerer<'a>(&'a AtomTable);
         impl AtomLowerer for TableLowerer<'_> {
@@ -14248,8 +14236,6 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
                 .contains(&"sa3@127.0.0.1".to_owned()),
             "B's pool must hold the mandatory peer after the barrier returns"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -- reopen_stderr_log_fd ---------------------------------------------------

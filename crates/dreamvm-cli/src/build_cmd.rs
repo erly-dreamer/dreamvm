@@ -3837,26 +3837,19 @@ mod tests {
     /// project before an assembled binary can be built.
     #[test]
     fn the_generated_crate_resolves_with_cargo() {
-        let dir = std::env::temp_dir().join(format!(
-            "dreamvm-build-resolve-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(dir.join("src")).expect("mkdir");
-        materialize_runtime_source(&dir).expect("extract runtime source bundle");
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("mkdir");
+        materialize_runtime_source(dir.path()).expect("extract runtime source bundle");
 
         // A manifest with NO native crates: the CLI dep alone is what broke.
         let manifest = BuildManifest::parse("[runtime]\nprofile = \"minimal\"\n").unwrap();
         std::fs::write(
-            dir.join("Cargo.toml"),
-            generate_cargo_toml(&manifest, &dir, &dir),
+            dir.path().join("Cargo.toml"),
+            generate_cargo_toml(&manifest, dir.path(), dir.path()),
         )
         .expect("write toml");
         std::fs::write(
-            dir.join("src/main.rs"),
+            dir.path().join("src/main.rs"),
             generate_main_rs(
                 &manifest,
                 "x86_64-unknown-linux-gnu",
@@ -3871,7 +3864,7 @@ mod tests {
 
         let out = std::process::Command::new("cargo")
             .arg("generate-lockfile")
-            .current_dir(&dir)
+            .current_dir(dir.path())
             .output()
             .expect("spawn cargo");
 
@@ -3881,10 +3874,8 @@ mod tests {
             "the generated crate must resolve; `cargo generate-lockfile` failed:\n{stderr}"
         );
         assert!(
-            dir.join("Cargo.lock").is_file(),
+            dir.path().join("Cargo.lock").is_file(),
             "a lockfile must be produced"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
