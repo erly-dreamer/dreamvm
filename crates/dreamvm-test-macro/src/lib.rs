@@ -34,7 +34,7 @@
 
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{FnArg, ItemFn, Pat, parse_macro_input, spanned::Spanned};
+use syn::{FnArg, ItemFn, Pat, Type, parse_macro_input, spanned::Spanned};
 
 /// Give a synchronous test function a fresh, minimal `&mut dreamvm_test::Vm`.
 ///
@@ -70,20 +70,36 @@ fn expand(func: ItemFn) -> Result<proc_macro2::TokenStream, syn::Error> {
         ));
     }
 
-    // Exactly one parameter, the VM binding. Everything else (return type,
-    // generics-free body, attributes) is preserved verbatim.
+    if sig.constness.is_some()
+        || sig.unsafety.is_some()
+        || sig.abi.is_some()
+        || sig.variadic.is_some()
+        || !sig.generics.params.is_empty()
+        || sig.generics.where_clause.is_some()
+    {
+        return Err(syn::Error::new(
+            sig.fn_token.span(),
+            "#[dreamvm_test::test] requires an ordinary, non-generic Rust function",
+        ));
+    }
+
+    // Exactly one parameter, the VM binding. The return type, body, attributes,
+    // and visibility are preserved verbatim.
     let vm_pat = match sig.inputs.len() {
         1 => match &sig.inputs[0] {
-            FnArg::Typed(pat) => match &*pat.pat {
-                Pat::Ident(_) | Pat::Wild(_) => (*pat.pat).clone(),
-                other => {
-                    return Err(syn::Error::new(
-                        other.span(),
-                        "#[dreamvm_test::test] wants a simple binding, e.g. \
-                         `fn t(vm: &mut Vm)`",
-                    ));
+            FnArg::Typed(pat) => {
+                validate_vm_type(&pat.ty)?;
+                match &*pat.pat {
+                    Pat::Ident(_) | Pat::Wild(_) => (*pat.pat).clone(),
+                    other => {
+                        return Err(syn::Error::new(
+                            other.span(),
+                            "#[dreamvm_test::test] wants a simple binding, e.g. \
+                             `fn t(vm: &mut Vm)`",
+                        ));
+                    }
                 }
-            },
+            }
             FnArg::Receiver(recv) => {
                 return Err(syn::Error::new(
                     recv.span(),
@@ -113,4 +129,84 @@ fn expand(func: ItemFn) -> Result<proc_macro2::TokenStream, syn::Error> {
             ::dreamvm_test::Vm::boot_test(|#vm_pat| #block)
         }
     })
+}
+
+fn validate_vm_type(ty: &Type) -> Result<(), syn::Error> {
+    let Type::Reference(reference) = ty else {
+        return Err(vm_type_error(ty));
+    };
+    if reference.mutability.is_none() {
+        return Err(vm_type_error(ty));
+    }
+    let Type::Path(path) = &*reference.elem else {
+        return Err(vm_type_error(ty));
+    };
+    let Some(last) = path.path.segments.last() else {
+        return Err(vm_type_error(ty));
+    };
+    if last.ident != "Vm" || !last.arguments.is_empty() {
+        return Err(vm_type_error(ty));
+    }
+    Ok(())
+}
+
+fn vm_type_error(ty: &Type) -> syn::Error {
+    syn::Error::new(
+        ty.span(),
+        "#[dreamvm_test::test] expects one `&mut Vm` parameter",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand;
+    use syn::{ItemFn, parse_quote};
+
+    #[test]
+    fn accepts_qualified_mutable_vm_path() {
+        let item: ItemFn = parse_quote! {
+            fn works(vm: &mut dreamvm_test::Vm) {
+                let _ = vm;
+            }
+        };
+        assert!(expand(item).is_ok());
+    }
+
+    #[test]
+    fn rejects_a_parameter_that_only_happens_to_be_replaced_by_the_expansion() {
+        let item: ItemFn = parse_quote! {
+            fn wrong(value: usize) {
+                let _ = value;
+            }
+        };
+        let error = expand(item).expect_err("a non-VM parameter must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "#[dreamvm_test::test] expects one `&mut Vm` parameter"
+        );
+    }
+
+    #[test]
+    fn rejects_an_immutable_vm_reference() {
+        let item: ItemFn = parse_quote! {
+            fn wrong(vm: &Vm) {
+                let _ = vm;
+            }
+        };
+        assert!(expand(item).is_err());
+    }
+
+    #[test]
+    fn rejects_signature_modifiers_the_expansion_cannot_preserve() {
+        let item: ItemFn = parse_quote! {
+            unsafe fn wrong<T>(vm: &mut Vm) where T: Clone {
+                let _ = vm;
+            }
+        };
+        let error = expand(item).expect_err("unsupported modifiers must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "#[dreamvm_test::test] requires an ordinary, non-generic Rust function"
+        );
+    }
 }
