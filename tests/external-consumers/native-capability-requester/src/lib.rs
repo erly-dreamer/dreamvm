@@ -56,11 +56,308 @@ pub fn process_specs() {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::thread;
     use std::time::Duration;
 
-    use sdk::process::{CallError, NodeDestError, RegisteredNameOwner, SpawnError};
+    use sdk::process::{
+        CallError, Child, HibernateAfter, NodeDestError, RegisteredNameOwner, SpawnError,
+        SpecError, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
+        SupervisorSpec, SupervisorStartError, TypedHibernate,
+    };
 
     use super::*;
+
+    #[derive(Clone, Debug, Decode, Encode, Request)]
+    #[term(tuple)]
+    #[reply(u64)]
+    struct Generation;
+
+    #[derive(Clone, Debug, Decode, Encode, Request)]
+    #[term(tuple)]
+    #[reply(bool)]
+    struct Restart;
+
+    struct RestartingEcho {
+        generation: u64,
+    }
+
+    impl TypedGenServer for RestartingEcho {
+        type Calls = calls![Generation, Restart];
+        type Cast = NoMessage;
+        type Info = NoMessage;
+    }
+
+    impl HandleCall<Generation> for RestartingEcho {
+        fn handle_call(&mut self, _request: Generation) -> TypedCallReply<u64> {
+            TypedCallReply::Reply(self.generation)
+        }
+    }
+
+    impl HandleCall<Restart> for RestartingEcho {
+        fn handle_call(&mut self, _request: Restart) -> TypedCallReply<bool> {
+            TypedCallReply::stop(true, atom("restart_requested"))
+        }
+    }
+
+    struct HibernatingEcho {
+        hibernations: Arc<AtomicUsize>,
+        resumes: Arc<AtomicUsize>,
+    }
+
+    struct DormantEcho {
+        hibernations: Arc<AtomicUsize>,
+        resumes: Arc<AtomicUsize>,
+    }
+
+    impl TypedGenServer for HibernatingEcho {
+        type Calls = Ping;
+        type Cast = NoMessage;
+        type Info = NoMessage;
+    }
+
+    impl HandleCall<Ping> for HibernatingEcho {
+        fn handle_call(&mut self, request: Ping) -> TypedCallReply<Pong> {
+            TypedCallReply::Reply(Pong {
+                sequence: request.sequence,
+            })
+        }
+    }
+
+    impl TypedHibernate for HibernatingEcho {
+        type Dormant = DormantEcho;
+
+        fn hibernate(self) -> Self::Dormant {
+            self.hibernations.fetch_add(1, Ordering::SeqCst);
+            DormantEcho {
+                hibernations: self.hibernations,
+                resumes: self.resumes,
+            }
+        }
+
+        fn resume(dormant: Self::Dormant) -> Result<Self, OwnedTerm> {
+            dormant.resumes.fetch_add(1, Ordering::SeqCst);
+            Ok(Self {
+                hibernations: dormant.hibernations,
+                resumes: dormant.resumes,
+            })
+        }
+    }
+
+    fn running_child(supervisor: &SupervisorHandle, id: &Atom) -> ProcessHandle {
+        find_running_child(supervisor, id).expect("child is running")
+    }
+
+    fn find_running_child(supervisor: &SupervisorHandle, id: &Atom) -> Option<ProcessHandle> {
+        supervisor
+            .children_blocking()
+            .expect("read supervisor children")
+            .into_iter()
+            .find_map(|child| match child {
+                sdk::process::SupervisorChild {
+                    id: child_id,
+                    status: SupervisorChildStatus::Running(process),
+                    ..
+                } if &child_id == id => Some(process),
+                _ => None,
+            })
+    }
+
+    fn wait_until(timeout: Duration, mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + timeout;
+        while !ready() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "condition did not become true before {timeout:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn supervised_anonymous_typed_children_are_addressed_by_their_handles() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start native VM");
+        let plain_id = atom("plain_echo_slot");
+        let sleeping_id = atom("anonymous_sleeping_echo_slot");
+        let hibernations = Arc::new(AtomicUsize::new(0));
+        let resumes = Arc::new(AtomicUsize::new(0));
+        let factory_hibernations = Arc::clone(&hibernations);
+        let factory_resumes = Arc::clone(&resumes);
+        let supervisor = vm
+            .node()
+            .spawn_supervisor_blocking(SupervisorSpec::new().children([
+                Child::typed_gen_server(plain_id.clone(), || Echo),
+                Child::hibernating_typed_gen_server(
+                    sleeping_id.clone(),
+                    move || HibernatingEcho {
+                        hibernations: Arc::clone(&factory_hibernations),
+                        resumes: Arc::clone(&factory_resumes),
+                    },
+                    HibernateAfter::Never,
+                ),
+            ]))
+            .expect("start anonymous typed children");
+
+        assert_eq!(
+            running_child(&supervisor, &plain_id)
+                .call_blocking(Ping { sequence: 3 }, Duration::from_secs(1))
+                .expect("call the ordinary typed child by handle"),
+            Pong { sequence: 3 }
+        );
+        assert_eq!(
+            running_child(&supervisor, &sleeping_id)
+                .call_blocking(Ping { sequence: 4 }, Duration::from_secs(1))
+                .expect("call the hibernation-capable child by handle"),
+            Pong { sequence: 4 }
+        );
+        assert_eq!(hibernations.load(Ordering::SeqCst), 0);
+        assert_eq!(resumes.load(Ordering::SeqCst), 0);
+
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
+    fn supervised_typed_service_restarts_with_fresh_state_and_the_same_name() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start native VM");
+        let node = vm.node().clone();
+        let child_id = atom("echo_slot");
+        let service_name = atom("supervised_echo");
+        let generations = Arc::new(AtomicUsize::new(0));
+        let factory_generations = Arc::clone(&generations);
+
+        let child = Child::named_typed_gen_server(service_name.clone(), move || {
+            let generation = factory_generations.fetch_add(1, Ordering::SeqCst) + 1;
+            RestartingEcho {
+                generation: generation as u64,
+            }
+        })
+        .id(child_id.clone());
+        let supervisor = node
+            .spawn_supervisor_blocking(
+                SupervisorSpec::new().intensity(5, 60).child(child),
+            )
+            .expect("start typed service under Rust supervision");
+
+        let first = running_child(&supervisor, &child_id);
+        assert_eq!(
+            node.call_blocking(
+                service_name.clone(),
+                Generation,
+                Duration::from_secs(1)
+            )
+            .expect("call the initial service by its registered name"),
+            1
+        );
+        assert!(
+            node.call_blocking(
+                service_name.clone(),
+                Restart,
+                Duration::from_secs(1)
+            )
+            .expect("the stopping call still replies")
+        );
+
+        wait_until(Duration::from_secs(2), || {
+            find_running_child(&supervisor, &child_id).is_some_and(|process| process != first)
+        });
+        let replacement = running_child(&supervisor, &child_id);
+        assert_ne!(replacement, first);
+        assert_eq!(generations.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            node.call_blocking(service_name, Generation, Duration::from_secs(1))
+                .expect("the registered name routes to the replacement"),
+            2
+        );
+
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
+    fn supervised_typed_name_collision_keeps_child_id_and_name_distinct() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start native VM");
+        let node = vm.node().clone();
+        let service_name = atom("occupied_typed_name");
+        let child_id = atom("typed_child_slot");
+        let factory_runs = Arc::new(AtomicUsize::new(0));
+        let existing = node
+            .spawn_named_typed_gen_server_blocking(service_name.clone(), Echo)
+            .expect("occupy the registered name");
+
+        let child_factory_runs = Arc::clone(&factory_runs);
+        let error = node
+            .spawn_supervisor_blocking(SupervisorSpec::new().child(
+                Child::named_typed_gen_server(service_name.clone(), move || {
+                    child_factory_runs.fetch_add(1, Ordering::SeqCst);
+                    Echo
+                })
+                .id(child_id.clone()),
+            ))
+            .expect_err("the supervised child cannot take an occupied name");
+        assert!(matches!(
+            error,
+            SpecError::StartFailed {
+                source: SupervisorStartError::InitialChild {
+                    id,
+                    source: SupervisorChildStartError::Spawn {
+                        source: SpawnError::AlreadyStarted {
+                            name,
+                            existing: RegisteredNameOwner::Pid(pid),
+                        },
+                    },
+                },
+            } if id == child_id && name == service_name && pid == *existing.pid()
+        ));
+        assert_eq!(
+            factory_runs.load(Ordering::SeqCst),
+            0,
+            "a collision is reported before constructing service state"
+        );
+
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
+    fn supervised_hibernating_typed_service_resumes_after_its_idle_deadline() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start native VM");
+        let node = vm.node().clone();
+        let service_name = atom("sleeping_echo");
+        let hibernations = Arc::new(AtomicUsize::new(0));
+        let resumes = Arc::new(AtomicUsize::new(0));
+        let factory_hibernations = Arc::clone(&hibernations);
+        let factory_resumes = Arc::clone(&resumes);
+
+        let child = Child::named_hibernating_typed_gen_server(
+            service_name.clone(),
+            move || HibernatingEcho {
+                hibernations: Arc::clone(&factory_hibernations),
+                resumes: Arc::clone(&factory_resumes),
+            },
+            HibernateAfter::After(Duration::from_millis(10)),
+        )
+        .id(atom("sleeping_echo_slot"));
+        let _supervisor = node
+            .spawn_supervisor_blocking(SupervisorSpec::new().child(child))
+            .expect("start hibernating typed child");
+
+        wait_until(Duration::from_secs(1), || {
+            hibernations.load(Ordering::SeqCst) >= 1
+        });
+        assert_eq!(
+            node.call_blocking(
+                service_name,
+                Ping { sequence: 9 },
+                Duration::from_secs(1)
+            )
+            .expect("the idle child resumes before dispatch"),
+            Pong { sequence: 9 }
+        );
+        assert_eq!(resumes.load(Ordering::SeqCst), 1);
+
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
 
     #[test]
     fn native_only_vms_keep_equal_pids_in_separate_scopes() {

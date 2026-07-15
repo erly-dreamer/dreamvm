@@ -418,9 +418,13 @@ pub mod process {
     //! Build a [`SupervisorSpec`] and start it with
     //! [`Node::spawn_supervisor`]. The returned [`SupervisorHandle`] can add,
     //! stop, restart, and delete children while the tree is running.
-    //! [`Child::process`] accepts a factory that
-    //! returns a fresh `ProcessSpec` for every restart; this is required because
-    //! each spec owns an `FnOnce` body. [`SupervisorStrategy`] selects
+    //! [`Child::typed_gen_server`] accepts a factory that returns fresh service
+    //! state for the initial process and every restart. Its `named_*` counterpart
+    //! registers each replacement under the same name; `.id(...)` keeps the
+    //! supervisor child id independent when needed. Hibernation-capable typed
+    //! services have matching constructors. [`Child::process`] asks for a fresh
+    //! `ProcessSpec` because each spec owns an `FnOnce` body.
+    //! [`SupervisorStrategy`] selects
     //! `one_for_one`, `one_for_all`, or `rest_for_one`; restart type, shutdown
     //! policy, intensity, and nested supervisors use the ordinary OTP
     //! vocabulary. Startup returns after every initial child acknowledges

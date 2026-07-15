@@ -244,16 +244,21 @@ The `Node` spawn methods return anonymous services by default because Rust
 callers already receive a VM-scoped `ProcessHandle`. The corresponding
 `spawn_named_*` methods opt into registry ownership for services addressed by
 BEAM code or independently started processes. Supervisor child IDs are also
-separate from registration: `Child::gen_server` is anonymous, while
-`Child::named_gen_server` requests a registered process.
+separate from registration. `Child::typed_gen_server` and `Child::gen_server`
+are anonymous; their `named_*` counterparts request a registered process and
+use that name as the default child id. The `Child::id` builder lets an
+application give the supervisor slot a different identity.
 
 `SupervisorSpec` and `Child` provide Rust authoring over
 `erly-supervisor-host-core`. They apply OTP defaults, validate the tree, and
 support named-child `one_for_one`, `one_for_all`, and `rest_for_one` trees
 containing native services, process-home factories, and nested Rust
 supervisors.
-`Child::process` invokes its factory for the initial child and every restart so
-each instance receives a fresh `ProcessSpec` and `FnOnce` body.
+Typed-service and process-home children hold reusable factories. DREAM invokes
+them for the initial start and every restart, giving each typed service fresh
+Rust state and each process home a fresh `ProcessSpec` and `FnOnce` body.
+`Child::hibernating_typed_gen_server` and its named counterpart carry the same
+factory contract plus a `HibernateAfter` policy into every replacement.
 Application code starts these trees through `Node::spawn_supervisor`; scheduler
 borrows and erased child factories remain private lowering details. The public
 child constructors cover raw and typed gen_servers, process homes, and nested

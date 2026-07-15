@@ -5,6 +5,8 @@
 //! it through [`Node::spawn_supervisor`](crate::Node::spawn_supervisor). A child
 //! may be:
 //!
+//! - a typed Rust service created from a reusable factory with
+//!   [`Child::typed_gen_server`];
 //! - a Rust gen_server created with [`Child::gen_server`];
 //! - a restartable async, thread, or fiber [`ProcessSpec`] factory
 //!   ([`Child::process`]);
@@ -36,6 +38,7 @@ use erly_symbols::Atom;
 use thiserror::Error;
 use tokio::runtime::Handle;
 
+use crate::HibernateAfter;
 use crate::gen_server_host::spawn_gen_server;
 use crate::gen_supervisor_host::{
     ChildFactory, DynamicChildLowerer, StartedChild, StartedSupervisor, SupervisedChildSpec,
@@ -43,6 +46,7 @@ use crate::gen_supervisor_host::{
 };
 use crate::node::{SpawnError, map_spawn_error, registered_name_collision};
 use crate::process_tier::{ProcessSpec, SupervisedProcessHome, ThreadTierPool};
+use crate::typed_gen_server::{TypedGenServer, TypedHibernate};
 
 type RuntimeChildFactory = Arc<dyn Fn(&Handle, Arc<ThreadTierPool>) -> ChildFactory + Send + Sync>;
 
@@ -253,6 +257,84 @@ pub struct Child {
 }
 
 impl Child {
+    /// An anonymous typed Rust service child.
+    ///
+    /// `id` names the child inside the supervisor; it does not register the
+    /// process. `make_service` runs for the initial start and every restart, so
+    /// each process receives a fresh service value. The factory runs on a VM
+    /// scheduler thread and must stay short and non-blocking.
+    pub fn typed_gen_server<T, F>(id: Atom, make_service: F) -> Self
+    where
+        T: TypedGenServer,
+        F: Fn() -> T + Send + Sync + 'static,
+    {
+        Self {
+            spec: default_child_spec(id, ChildType::Worker),
+            source: typed_gen_server_source(None, make_service),
+        }
+    }
+
+    /// A typed Rust service child registered under `name`.
+    ///
+    /// The registered name is also used as the supervisor child id. Use
+    /// [`Child::id`] when those identities should differ. `make_service` runs
+    /// for the initial start and every restart. The factory runs on a VM
+    /// scheduler thread and must stay short and non-blocking.
+    pub fn named_typed_gen_server<T, F>(name: Atom, make_service: F) -> Self
+    where
+        T: TypedGenServer,
+        F: Fn() -> T + Send + Sync + 'static,
+    {
+        Self {
+            spec: default_child_spec(name.clone(), ChildType::Worker),
+            source: typed_gen_server_source(Some(name), make_service),
+        }
+    }
+
+    /// An anonymous hibernating typed Rust service child.
+    ///
+    /// `id` names the child inside the supervisor; it does not register the
+    /// process. `make_service` runs for the initial start and every restart.
+    /// `hibernate_after` controls idle compaction for each instance. The
+    /// factory runs on a VM scheduler thread and must stay short and
+    /// non-blocking.
+    pub fn hibernating_typed_gen_server<T, F>(
+        id: Atom,
+        make_service: F,
+        hibernate_after: HibernateAfter,
+    ) -> Self
+    where
+        T: TypedHibernate,
+        F: Fn() -> T + Send + Sync + 'static,
+    {
+        Self {
+            spec: default_child_spec(id, ChildType::Worker),
+            source: hibernating_typed_gen_server_source(None, make_service, hibernate_after),
+        }
+    }
+
+    /// A hibernating typed Rust service child registered under `name`.
+    ///
+    /// The registered name is also used as the supervisor child id. Use
+    /// [`Child::id`] when those identities should differ. `make_service` runs
+    /// for the initial start and every restart. `hibernate_after` controls idle
+    /// compaction for each instance. The factory runs on a VM scheduler thread
+    /// and must stay short and non-blocking.
+    pub fn named_hibernating_typed_gen_server<T, F>(
+        name: Atom,
+        make_service: F,
+        hibernate_after: HibernateAfter,
+    ) -> Self
+    where
+        T: TypedHibernate,
+        F: Fn() -> T + Send + Sync + 'static,
+    {
+        Self {
+            spec: default_child_spec(name.clone(), ChildType::Worker),
+            source: hibernating_typed_gen_server_source(Some(name), make_service, hibernate_after),
+        }
+    }
+
     /// An anonymous native Rust `gen_server` child. `id` names the child inside
     /// the supervisor; it does not register the process. Defaults to a `worker`
     /// with a 5000ms shutdown timeout.
@@ -389,6 +471,81 @@ impl Child {
             factory: self.source.lower(runtime, thread_pool),
         })
     }
+}
+
+fn typed_gen_server_source<T, F>(registration: Option<Atom>, make_service: F) -> ChildSource
+where
+    T: TypedGenServer,
+    F: Fn() -> T + Send + Sync + 'static,
+{
+    let make_service: Arc<dyn Fn() -> T + Send + Sync> = Arc::new(make_service);
+    let start: RuntimeChildFactory = Arc::new(move |runtime, _thread_pool| {
+        let registration = registration.clone();
+        let make_service = Arc::clone(&make_service);
+        let runtime = runtime.clone();
+        Arc::new(move |sched| {
+            if let Some(name) = registration.as_ref()
+                && let Some(error) = registered_name_collision(sched, name)
+            {
+                return Err(Box::new(error));
+            }
+            let service = make_service();
+            match registration.clone() {
+                Some(name) => {
+                    crate::typed_gen_server::spawn_typed_gen_server(sched, name, service, &runtime)
+                }
+                None => crate::typed_gen_server::spawn_anonymous_typed_gen_server(
+                    sched, service, &runtime,
+                ),
+            }
+            .map(StartedChild::ready)
+            .map_err(|error| -> ChildSpawnError { Box::new(error) })
+        })
+    });
+    ChildSource::Native(start)
+}
+
+fn hibernating_typed_gen_server_source<T, F>(
+    registration: Option<Atom>,
+    make_service: F,
+    hibernate_after: HibernateAfter,
+) -> ChildSource
+where
+    T: TypedHibernate,
+    F: Fn() -> T + Send + Sync + 'static,
+{
+    let make_service: Arc<dyn Fn() -> T + Send + Sync> = Arc::new(make_service);
+    let start: RuntimeChildFactory = Arc::new(move |runtime, _thread_pool| {
+        let registration = registration.clone();
+        let make_service = Arc::clone(&make_service);
+        let runtime = runtime.clone();
+        Arc::new(move |sched| {
+            if let Some(name) = registration.as_ref()
+                && let Some(error) = registered_name_collision(sched, name)
+            {
+                return Err(Box::new(error));
+            }
+            let service = make_service();
+            match registration.clone() {
+                Some(name) => crate::typed_gen_server::spawn_hibernating_typed_gen_server(
+                    sched,
+                    name,
+                    service,
+                    &runtime,
+                    hibernate_after,
+                ),
+                None => crate::typed_gen_server::spawn_anonymous_hibernating_typed_gen_server(
+                    sched,
+                    service,
+                    &runtime,
+                    hibernate_after,
+                ),
+            }
+            .map(StartedChild::ready)
+            .map_err(|error| -> ChildSpawnError { Box::new(error) })
+        })
+    });
+    ChildSource::Native(start)
 }
 
 /// A Rust-side OTP supervision tree, built fluently and started through

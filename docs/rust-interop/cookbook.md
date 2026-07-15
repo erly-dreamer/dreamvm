@@ -119,6 +119,37 @@ process's failure boundary: if it panics or is cancelled, no reply is sent. For
 a `TypedGenServer`, prefer `TypedCallReply::defer`; DREAM then owns this pattern
 and keeps the service responsive while the future runs.
 
+## Supervise a typed service
+
+A supervisor needs a recipe it can run again, not a service value it can only
+move once. Return fresh state from the child factory:
+
+```rust,ignore
+use dreamvm_native::process::{Child, SupervisorSpec};
+
+let counter = Child::named_typed_gen_server(atom("counter"), || Counter { value: 0 })
+    // The supervisor's id and the process's registered name serve different
+    // jobs, so they do not have to match.
+    .id(atom("primary_counter"));
+
+let supervisor = node
+    .spawn_supervisor(
+        SupervisorSpec::new()
+            .named(atom("counter_supervisor"))
+            .intensity(3, 60)
+            .child(counter),
+    )
+    .await?;
+```
+
+Call `Child::typed_gen_server` when the child only needs the VM-scoped handle
+returned by `SupervisorHandle::children`. If the service implements
+`TypedHibernate`, use `hibernating_typed_gen_server` or
+`named_hibernating_typed_gen_server` and pass its `HibernateAfter` policy. All
+four constructors invoke the factory for the first child and every restart.
+Factories run briefly on a VM scheduler thread, so use them to assemble state
+from ready values rather than to wait on network or filesystem work.
+
 ## Supervise a restartable process home
 
 A supervisor child is a factory, not one `ProcessSpec`. Each restart needs a

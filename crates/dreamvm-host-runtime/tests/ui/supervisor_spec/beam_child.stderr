@@ -5,23 +5,39 @@ error[E0599]: no function or associated item named `beam` found for struct `drea
   |                    ^^^^ function or associated item not found in `dreamvm_host_runtime::Child`
   |
 note: if you're trying to build a new `dreamvm_host_runtime::Child` consider using one of the following associated functions:
-      dreamvm_host_runtime::Child::gen_server
-      dreamvm_host_runtime::Child::named_gen_server
-      dreamvm_host_runtime::Child::process
-      dreamvm_host_runtime::Child::supervisor
+      dreamvm_host_runtime::Child::typed_gen_server
+      dreamvm_host_runtime::Child::named_typed_gen_server
+      dreamvm_host_runtime::Child::hibernating_typed_gen_server
+      dreamvm_host_runtime::Child::named_hibernating_typed_gen_server
+      and $N others
  --> src/supervisor_spec.rs
   |
-  |       pub fn gen_server<G: GenServer>(id: Atom, init_args: EtfTerm) -> Self {
-  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-...
-  |       pub fn named_gen_server<G: GenServer>(name: Atom, init_args: EtfTerm) -> Self {
-  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-...
-  | /     pub fn process<H, F>(id: Atom, make_spec: F) -> Self
+  | /     pub fn typed_gen_server<T, F>(id: Atom, make_service: F) -> Self
   | |     where
-  | |         H: SupervisedProcessHome,
-  | |         F: Fn() -> ProcessSpec<H> + Send + Sync + 'static,
-  | |__________________________________________________________^
+  | |         T: TypedGenServer,
+  | |         F: Fn() -> T + Send + Sync + 'static,
+  | |_____________________________________________^
 ...
-  |       pub fn supervisor(id: Atom, spec: SupervisorSpec) -> Self {
-  |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  | /     pub fn named_typed_gen_server<T, F>(name: Atom, make_service: F) -> Self
+  | |     where
+  | |         T: TypedGenServer,
+  | |         F: Fn() -> T + Send + Sync + 'static,
+  | |_____________________________________________^
+...
+  | /     pub fn hibernating_typed_gen_server<T, F>(
+  | |         id: Atom,
+  | |         make_service: F,
+  | |         hibernate_after: HibernateAfter,
+... |
+  | |         T: TypedHibernate,
+  | |         F: Fn() -> T + Send + Sync + 'static,
+  | |_____________________________________________^
+...
+  | /     pub fn named_hibernating_typed_gen_server<T, F>(
+  | |         name: Atom,
+  | |         make_service: F,
+  | |         hibernate_after: HibernateAfter,
+... |
+  | |         T: TypedHibernate,
+  | |         F: Fn() -> T + Send + Sync + 'static,
+  | |_____________________________________________^

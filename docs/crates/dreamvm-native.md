@@ -139,7 +139,17 @@ Rust code starts a constructed service through
 `Node::spawn_typed_gen_server`. This ordinary path is anonymous: the returned
 `ProcessHandle` is its address. Use `Node::spawn_named_typed_gen_server` when
 BEAM code or an independently started process needs to find the service by a
-registered name. A service that BEAM code starts through
+registered name.
+
+A Rust-authored supervisor takes a service factory instead of one constructed
+value. `Child::typed_gen_server(id, factory)` creates an anonymous child, while
+`Child::named_typed_gen_server(name, factory)` registers each replacement under
+the same name. The factory runs for the initial start and every restart, so it
+must return fresh service state. A named constructor uses its registered name
+as the default supervisor child id; `.id(...)` keeps those identities separate
+when that reads better in the tree.
+
+A service that BEAM code starts through
 `dreamvm:spawn_native/2,3` also supplies a fallible constructor from its
 initialization term and registers with
 `register_native_typed_gen_server!`. The macro infers a constructor
@@ -155,7 +165,10 @@ Services that can discard reconstructible state implement `TypedHibernate`
 and start with `Node::spawn_hibernating_typed_gen_server`. They can hibernate
 after an idle deadline or directly from a callback with
 `TypedCallReply::ReplyHibernate` or `TypedAction::Hibernate`; the next message
-resumes the working state before dispatch.
+resumes the working state before dispatch. Rust supervision offers the same
+choice through `Child::hibernating_typed_gen_server` and
+`Child::named_hibernating_typed_gen_server`; their factory and registration
+semantics match the ordinary typed constructors.
 
 Use `ProcessSpec` instead when the process is better expressed as an async,
 blocking-thread, or scheduler-fiber receive loop. Implement `GenServer` from
