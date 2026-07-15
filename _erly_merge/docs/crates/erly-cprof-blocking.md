@@ -53,9 +53,10 @@ References:
 
 - `~/github/erlang/otp/lib/tools/src/cprof.erl`:
   - `start/0` (line 72): all modules + on_load.
-  - `start/1` (line 84): single module atom.
-  - `start/2` (line 107): module + function atoms.
-  - `start/3` (line 122): module + function + arity.
+  - `start/1` (line 90): single module atom, MFA tuple, or
+    trace-pattern spec.
+  - `start/2` (line 102): module + function atoms.
+  - `start/3` (line 119): module + function + arity.
   - `stop/0` (line 133): removes all breakpoints.
   - `restart/0` (line 187): zeroes counters without removing
     breakpoints.
@@ -275,6 +276,23 @@ pub enum CprofClientError {
 
 ## Out of scope
 
+### Known gaps (in-domain, not yet implemented)
+
+- **`cprof:pause/*` wrappers.** `pause/0,1,2,3`
+  (cprof.erl:249-297) suspend counting at the current count,
+  preserving both breakpoints and accumulated counts. This is
+  distinct from `restart` (which zeroes counters) and `stop`
+  (which removes breakpoints). A tool builder wanting to freeze
+  counts at a point, read them via `analyse`, then resume would
+  reach for `pause`. No engineering blocker; the gap is in
+  tension with the `Status: ready` claim.
+- **Scoped `stop` / `restart` wrappers.** `stop/1,2,3` and
+  `restart/1,2,3` (cprof.erl:150-181, 205-237) mirror the
+  `start/*` arity table. The crate supports scoped `start` via
+  `CprofScope` but only unscoped `stop` / `restart`. A tool
+  builder running multiple scoped profiles simultaneously would
+  expect scoped teardown for symmetry. No engineering blocker.
+
 ### Out of domain
 
 - **`to_file` / output formatting.** I/O and presentation;
@@ -283,34 +301,25 @@ pub enum CprofClientError {
   composes `erly-cluster` for membership with one `CprofClient`
   per node. This crate stays single-node.
 - **Salsa, async.** ADR 0002 / 0003. Layer 5 (I/O-allowed, sync).
+- **Tokio runtime.** Handled by the sibling crate
+  `erly-cprof-tokio` per ADR 0028 / ADR 0029. This crate is
+  blocking-only by design.
 - **Logging.** Foundation rule: return data, don't log.
 
 ### Deferred (with engineering reason)
 
-- **`cprof:pause/*` wrappers.** The use case (suspend counting,
-  read a clean snapshot, resume counting) is real but the "clean
-  snapshot" goal is served better by restart + analyse. Engineering
-  reason: surfacing pause as a separate wrapper invites callers
-  to build pause/resume state machines that are harder to reason
-  about than a clean start/restart/stop sequence. Lands when a
-  caller surfaces a workload that specifically needs the pause
-  semantics.
-- **Scoped `stop` / `restart` wrappers.** `stop/1,2,3` and
-  `restart/1,2,3` mirror the `start/*` arity table. Engineering
-  reason: scoped teardown is only useful if multiple overlapping
-  scopes are active simultaneously, which the current single-scope
-  session model does not encourage. Lands when a caller surfaces
-  multi-scope interleaving.
-- **`sample` with immediate analysis (no sleep).** A variant of
-  `sample` that issues start, triggers a single RPC on the remote
-  (e.g. a user-supplied function call), then analyses. Engineering
-  reason: requires a way to express the "workload RPC" generically,
-  which is a separate API design question. Lands when a caller
-  surfaces it.
 - **Criterion benchmarks.** Per ADR 0015. Trigger: a caller
   with a sustained high-frequency profiling workload.
-- **Tokio runtime -- handled by the sibling crate `erly-cprof-tokio` per
-  ADR 0028. This crate is blocking-only.**
+
+### Speculative ergonomics (ship when a caller anchors the shape)
+
+- **`sample` with immediate analysis (no sleep).** A variant of
+  `sample` that issues start, triggers a single RPC on the remote
+  (e.g. a user-supplied function call), then analyses. Sugar over
+  the existing fine-grained `start` / `analyse` / `stop` API; the
+  shape of the "workload RPC" parameter is unanchored until a
+  caller surfaces a concrete workload to drive between start and
+  analyse.
 
 ## Definition of done for v0.1
 
@@ -400,13 +409,15 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
    start/analyse/stop legs of `sample`, but not the sleep leg's
    additional base budget. A caller with very large modules (slow
    `analyse`) or very tight latency budgets may want separate control
-   over these values. Same trigger as msacc-blocking and
-   instrument-blocking: surfaces when a caller hits the default.
+   over these values. Speculative ergonomics: no caller has hit the
+   default yet. Same posture as msacc-blocking and
+   instrument-blocking.
 2. **Scoped `stop/restart`.** `cprof:stop/1,2,3` and `restart/1,2,3`
-   are deferred. If a caller builds a multi-scope profiling harness,
-   scoped teardown becomes necessary. The `CprofScope` enum is already
-   in place; encoding scoped stop/restart is mechanical once the need
-   surfaces.
+   are known gaps (see above). The `CprofScope` enum is already in
+   place; encoding scoped stop/restart is mechanical. The open
+   question is whether a multi-scope profiling harness shape
+   emerges that needs scoped teardown, at which point the gap
+   closes.
 ## Notes on design choices
 
 - **`sample(scope, duration)` calls `timer:sleep/1` remotely.**
