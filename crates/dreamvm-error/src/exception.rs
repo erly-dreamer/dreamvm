@@ -1,52 +1,14 @@
-//! [`Exception`] -- the runtime exception value.
+//! The process-local BEAM exception value and its owned transfer form.
 //!
-//! ## Pre-built constructor shapes
-//!
-//! Each constructor matches the OTP-canonical expanded exception value as
-//! produced by `expand_error_value` in
-//! `erts/emulator/beam/beam_common.c:742-778`. The shapes are:
-//!
-//! | Constructor       | Class | Expanded value               | OTP index |
-//! |-------------------|-------|------------------------------|-----------|
-//! | `badarg`          | Error | atom `badarg`                | 3         |
-//! | `badarith`        | Error | atom `badarith`              | 4         |
-//! | `badmatch(V)`     | Error | `{badmatch, V}`              | 5         |
-//! | `function_clause` | Error | atom `function_clause`       | 6         |
-//! | `case_clause(V)`  | Error | `{case_clause, V}`           | 7         |
-//! | `if_clause`       | Error | atom `if_clause`             | 8         |
-//! | `undef`           | Error | atom `undef`                 | 9         |
-//! | `badfun(V)`       | Error | `{badfun, V}`                | 10        |
-//! | `badarity(F, A)`  | Error | `{badarity, {F, A}}`         | 11        |
-//! | `badmap(V)`       | Error | `{badmap, V}`                | 18        |
-//! | `nocatch(V)`      | Error | `{nocatch, V}` (see below)   | --         |
-//! | `error(R)`        | Error | `R` (generic)                | --         |
-//! | `exit(R)`         | Exit  | `R`                          | --         |
-//! | `throw(V)`        | Throw | `V`                          | --         |
-//!
-//! ## `undef` shape
-//!
-//! OTP's raw `freason = EXC_UNDEF` expands to the atom `undef` via
-//! `error_atom[9]` in `beam_common.c:392`. The formatted error report
-//! from `error_handler` may wrap this in `{undef, [{M,F,A,[]}]}` for
-//! display purposes, but the raw `fvalue` seen by a `try/catch` is just
-//! the atom `undef`. `Exception::undef()` matches this.
-//!
-//! ## `nocatch` shape
-//!
-//! When a `throw` escapes all catch frames, the interpreter in
-//! `beam_common.c:512-515` promotes it:
-//! ```c
-//! Value = TUPLE2(hp, am_nocatch, Value);  // {nocatch, OldValue}
-//! c_p->freason = EXC_ERROR;               // class becomes Error
-//! ```
-//! `Exception::nocatch(V)` constructs the post-promotion shape directly.
-//! The promotion itself is a dispatch-loop concern in `dreamvm-interp`.
+//! Prebuilt constructors match OTP's expanded reasons and reason-code indices
+//! from `erts/emulator/beam/error.h` and `beam_common.c::expand_error_value`.
+//! Generic [`Exception::error`], [`Exception::exit`], and [`Exception::throw`]
+//! preserve an arbitrary reason term.
 
 use dreamvm_term::{OffHeapTerm, Term};
 
 use crate::class::Class;
 use crate::flags::ExceptionFlags;
-use crate::interner::AtomInterner;
 use crate::stack_trace::StackTrace;
 
 /// The runtime exception value.
@@ -54,12 +16,9 @@ use crate::stack_trace::StackTrace;
 /// Process-local: set on raise, cleared on catch. Carries the exception
 /// class, packed `freason` flags, the reason term, and the raw stack trace.
 ///
-/// ## Construction
-///
-/// Use the pre-built constructors (`Exception::badarg`, `Exception::exit`,
-/// etc.) or the generic `Exception::error` / `Exception::exit` /
-/// `Exception::throw` constructors. All constructors that need to produce
-/// atom-valued reason terms take an `&impl AtomInterner` argument.
+/// Prefer the named constructors for OTP prebuilt reasons and the generic
+/// [`Self::error`], [`Self::exit`], or [`Self::throw`] constructors for
+/// arbitrary terms.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Exception {
     /// The exception class.
@@ -325,7 +284,7 @@ impl Exception {
     /// Mutable references to every collectable term slot this exception holds.
     ///
     /// A copying collector uses these roots to trace and rewrite terms in place
-    /// them in place when the exception is held live on a process across a
+    /// when the exception is held live on a process across a
     /// collection (the in-flight `interp.exception` slot drained at slot entry,
     /// OTP's `fvalue`/`ftrace` rootset entry, `erl_gc.c` `setup_rootset`).
     ///
@@ -374,108 +333,6 @@ impl Exception {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Pre-built constructors (atom-valued reasons)
-    // -----------------------------------------------------------------------
-
-    /// `error:badarg` -- argument failed a type or shape check.
-    ///
-    /// OTP: `EXC_BADARG` (index 3), `error_atom[3] = am_badarg`.
-    /// `erts/emulator/beam/error.h` line 135.
-    pub fn badarg<I: AtomInterner>(interner: &I) -> Self {
-        let value = Term::atom_indexed(interner.intern("badarg"));
-        Self::error_with_code(value, 3)
-    }
-
-    /// `error:badarith` -- arithmetic operation on a non-numeric value.
-    ///
-    /// OTP: `EXC_BADARITH` (index 4), `error_atom[4] = am_badarith`.
-    /// `erts/emulator/beam/error.h` line 137.
-    pub fn badarith<I: AtomInterner>(interner: &I) -> Self {
-        let value = Term::atom_indexed(interner.intern("badarith"));
-        Self::error_with_code(value, 4)
-    }
-
-    /// `error:function_clause` -- no function clause matched the arguments.
-    ///
-    /// OTP: `EXC_FUNCTION_CLAUSE` (index 6), `error_atom[6] = am_function_clause`.
-    /// `erts/emulator/beam/error.h` line 141.
-    pub fn function_clause<I: AtomInterner>(interner: &I) -> Self {
-        let value = Term::atom_indexed(interner.intern("function_clause"));
-        Self::error_with_code(value, 6)
-    }
-
-    /// `error:if_clause` -- no `if` guard matched.
-    ///
-    /// OTP: `EXC_IF_CLAUSE` (index 8), `error_atom[8] = am_if_clause`.
-    /// `erts/emulator/beam/error.h` line 145.
-    pub fn if_clause<I: AtomInterner>(interner: &I) -> Self {
-        let value = Term::atom_indexed(interner.intern("if_clause"));
-        Self::error_with_code(value, 8)
-    }
-
-    /// `error:undef` -- undefined function.
-    ///
-    /// OTP: `EXC_UNDEF` (index 9), `error_atom[9] = am_undef`.
-    /// `erts/emulator/beam/error.h` line 147; `beam_common.c:392`.
-    ///
-    /// The raw `fvalue` visible to `try/catch` is the atom `undef`.
-    /// Formatted crash reports may display `{undef,[{M,F,A,[]}]}`; that
-    /// shape comes from `error_handler`, not from the raw exception value.
-    pub fn undef<I: AtomInterner>(interner: &I) -> Self {
-        let value = Term::atom_indexed(interner.intern("undef"));
-        Self::error_with_code(value, 9)
-    }
-
-    // -----------------------------------------------------------------------
-    // Pre-built constructors (tuple-valued reasons)
-    // -----------------------------------------------------------------------
-
-    /// `error:{badmatch, V}` -- pattern match failed on value `V`.
-    ///
-    /// OTP: `EXC_BADMATCH` (index 5); `expand_error_value` wraps the stored
-    /// value in `TUPLE2(am_badmatch, Value)`.
-    /// `erts/emulator/beam/beam_common.c:754,766-768`.
-    pub fn badmatch<I: AtomInterner>(interner: &I, v: Term) -> Self {
-        let tag = Term::atom_indexed(interner.intern("badmatch"));
-        let value = Term::tuple(vec![tag, v]);
-        Self::error_with_code(value, 5)
-    }
-
-    /// `error:{case_clause, V}` -- no `case` clause matched value `V`.
-    ///
-    /// OTP: `EXC_CASE_CLAUSE` (index 7); `expand_error_value` wraps in
-    /// `TUPLE2(am_case_clause, Value)`.
-    /// `erts/emulator/beam/beam_common.c:755,766-768`.
-    pub fn case_clause<I: AtomInterner>(interner: &I, v: Term) -> Self {
-        let tag = Term::atom_indexed(interner.intern("case_clause"));
-        let value = Term::tuple(vec![tag, v]);
-        Self::error_with_code(value, 7)
-    }
-
-    /// `error:{badfun, V}` -- attempted to call a non-fun value `V`.
-    ///
-    /// OTP: `EXC_BADFUN` (index 10); `expand_error_value` wraps in
-    /// `TUPLE2(am_badfun, Value)`.
-    /// `erts/emulator/beam/beam_common.c:757,766-768`.
-    pub fn badfun<I: AtomInterner>(interner: &I, v: Term) -> Self {
-        let tag = Term::atom_indexed(interner.intern("badfun"));
-        let value = Term::tuple(vec![tag, v]);
-        Self::error_with_code(value, 10)
-    }
-
-    /// `error:{badarity, {Fun, Args}}` -- fun called with wrong arity.
-    ///
-    /// OTP: `EXC_BADARITY` (index 11); `expand_error_value` wraps in
-    /// `TUPLE2(am_badarity, Value)`.
-    /// `erts/emulator/beam/beam_common.c:758,766-768`.
-    pub fn badarity<I: AtomInterner>(interner: &I, fun: Term, args: Term) -> Self {
-        let tag = Term::atom_indexed(interner.intern("badarity"));
-        let inner = Term::tuple(vec![fun, args]);
-        let value = Term::tuple(vec![tag, inner]);
-        Self::error_with_code(value, 11)
-    }
-
     /// `error:{nocatch, V}` -- a `throw` escaped all catch frames.
     ///
     /// BEAM's dispatch loop promotes an uncaught throw in `beam_common.c:512-515`:
@@ -485,8 +342,13 @@ impl Exception {
     /// ```
     /// This constructor produces the post-promotion shape. The promotion
     /// itself is a dispatch-loop mechanic in `dreamvm-interp`.
-    pub fn nocatch<I: AtomInterner>(interner: &I, v: Term) -> Self {
-        let tag = Term::atom_indexed(interner.intern("nocatch"));
+    pub fn nocatch(v: Term) -> Self {
+        use std::sync::OnceLock;
+        static NOCATCH_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = NOCATCH_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"nocatch").expect("valid ASCII atom"))
+            .clone();
+        let tag = Term::atom(atom);
         let value = Term::tuple(vec![tag, v]);
         // No pre-built code index; nocatch is a runtime promotion, not a
         // static BEAM exception code.
@@ -507,15 +369,15 @@ impl Exception {
     }
 
     // -----------------------------------------------------------------------
-    // Interner-free constructors (for macro-generated BIF wrappers)
+    // Prebuilt constructors
     // -----------------------------------------------------------------------
 
-    /// `error:{badrecord, V}` -- value was a tuple but not the expected record.
+    /// `error:{badrecord, V}` -- value is not the expected record.
     ///
     /// OTP: `EXC_BADRECORD` (index 20); `error.h` line 170.
-    /// Emitted by the compiler when `is_tagged_tuple` fails due to a wrong tag
-    /// at the `badrecord` instruction site.
-    pub fn badrecord_no_interner(v: Term) -> Self {
+    /// Emitted when the compiler's record check fails at a `badrecord`
+    /// instruction site.
+    pub fn badrecord(v: Term) -> Self {
         use std::sync::OnceLock;
         static BADRECORD_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = BADRECORD_ATOM
@@ -531,7 +393,7 @@ impl Exception {
     /// is the OTP `{{Module, Name}, Field}` shape.
     ///
     /// OTP: `EXC_BADFIELD` (index 21); `error.h` line 172.
-    pub fn badfield_no_interner(fvalue: Term) -> Self {
+    pub fn badfield(fvalue: Term) -> Self {
         use std::sync::OnceLock;
         static BADFIELD_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = BADFIELD_ATOM
@@ -546,7 +408,7 @@ impl Exception {
     /// `{{Module, Name}, Field}` shape.
     ///
     /// OTP: `EXC_NOVALUE` (index 22); `error.h` line 174.
-    pub fn novalue_no_interner(fvalue: Term) -> Self {
+    pub fn novalue(fvalue: Term) -> Self {
         use std::sync::OnceLock;
         static NOVALUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = NOVALUE_ATOM
@@ -558,14 +420,9 @@ impl Exception {
 
     /// `error:function_clause` -- no function clause matched the arguments.
     ///
-    /// Interner-free variant used by the `func_info` dispatch arm in
-    /// `dreamvm-interp`. `func_info` is reached when `select_val`'s default
-    /// label falls through to the function entry marker with no matching clause.
-    ///
     /// OTP: `EXC_FUNCTION_CLAUSE` (index 6), `error_atom[6] = am_function_clause`.
-    /// `erts/emulator/beam/error.h` line 141.
-    /// OTP source: `erts/emulator/beam/beam_emu.c` `OpCase(func_info)`.
-    pub fn function_clause_no_interner() -> Self {
+    /// `erts/emulator/beam/error.h` and `beam_emu.c::func_info`.
+    pub fn function_clause() -> Self {
         use std::sync::OnceLock;
         static FUNCTION_CLAUSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = FUNCTION_CLAUSE_ATOM
@@ -580,13 +437,9 @@ impl Exception {
 
     /// `error:badarith` -- arithmetic operation on a non-numeric value.
     ///
-    /// Interner-free variant for `#[bif]`-generated wrappers that do not have
-    /// access to an `AtomInterner`. Uses a `OnceLock`-cached atom so the
-    /// allocation happens at most once per process lifetime.
-    ///
     /// OTP: `EXC_BADARITH` (index 4), `error_atom[4] = am_badarith`.
     /// `erts/emulator/beam/error.h` line 137.
-    pub fn badarith_no_interner() -> Self {
+    pub fn badarith() -> Self {
         use std::sync::OnceLock;
         static BADARITH_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = BADARITH_ATOM
@@ -600,12 +453,12 @@ impl Exception {
 
     /// `error:undef` -- undefined function.
     ///
-    /// Interner-free variant. Raised when bytecode calls a function that
-    /// is not exported by the loaded module.
+    /// Raised when bytecode calls a function that is not exported by the
+    /// loaded module.
     ///
     /// OTP: `EXC_UNDEF` (index 9), `error_atom[9] = am_undef`.
     /// `erts/emulator/beam/error.h` line 147; `beam_common.c:392`.
-    pub fn undef_no_interner() -> Self {
+    pub fn undef() -> Self {
         use std::sync::OnceLock;
         static UNDEF_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = UNDEF_ATOM
@@ -633,12 +486,12 @@ impl Exception {
     /// `m`/`f`/`args_or_arity` go into the top frame as
     /// `{m, f, args_or_arity, []}`. Pass the args LIST when known (apply
     /// path); pass the arity integer otherwise (direct dispatch path).
-    pub fn undef_with_mfa_no_interner(
+    pub fn undef_with_mfa(
         m: dreamvm_term::Term,
         f: dreamvm_term::Term,
         args_or_arity: dreamvm_term::Term,
     ) -> Self {
-        Self::undef_no_interner().with_synthetic_top_frame(m, f, args_or_arity)
+        Self::undef().with_synthetic_top_frame(m, f, args_or_arity)
     }
 
     /// Attach an EEP-54 `error_info` map for the top stacktrace frame.
@@ -708,15 +561,15 @@ impl Exception {
 
     /// `error:timeout_value` -- a `receive ... after T` had an invalid `T`.
     ///
-    /// Interner-free variant. Raised by `wait_timeout` when the timeout
-    /// operand is neither the atom `infinity` nor a non-negative integer in
+    /// Raised by `wait_timeout` when the timeout operand is neither the atom
+    /// `infinity` nor a non-negative integer in
     /// the `0..=ERTS_MAX` range (a negative or non-integer timeout value).
     ///
     /// OTP: `EXC_TIMEOUT_VALUE` (index 12), `error_atom[12] = am_timeout_value`.
     /// `erts/emulator/beam/error.h` line 154; `beam_common.c:395`. The raise
     /// path is `wait.src` in `emu/msg_instrs.tab`
     /// (`c_p->freason = EXC_TIMEOUT_VALUE; goto find_func_info;`).
-    pub fn timeout_value_no_interner() -> Self {
+    pub fn timeout_value() -> Self {
         use std::sync::OnceLock;
         static TIMEOUT_VALUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = TIMEOUT_VALUE_ATOM
@@ -729,15 +582,35 @@ impl Exception {
         Self::error_with_code(value, 12)
     }
 
-    /// `error:badarg` -- argument failed a type or shape check.
+    /// `error:noproc` -- a requested process or port does not exist.
     ///
-    /// Interner-free variant for `#[bif]`-generated wrappers that do not have
-    /// access to an `AtomInterner`. Uses a `OnceLock`-cached atom so the
-    /// allocation happens at most once per process lifetime.
+    /// OTP: `EXC_NOPROC` (index 13), `error_atom[13] = am_noproc`.
+    pub fn noproc() -> Self {
+        use std::sync::OnceLock;
+        static NOPROC_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = NOPROC_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"noproc").expect("valid ASCII atom"))
+            .clone();
+        Self::error_with_code(Term::atom(atom), 13)
+    }
+
+    /// `error:notalive` -- the local node is not alive for distribution.
+    ///
+    /// OTP: `EXC_NOTALIVE` (index 14), `error_atom[14] = am_notalive`.
+    pub fn notalive() -> Self {
+        use std::sync::OnceLock;
+        static NOTALIVE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = NOTALIVE_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"notalive").expect("valid ASCII atom"))
+            .clone();
+        Self::error_with_code(Term::atom(atom), 14)
+    }
+
+    /// `error:badarg` -- argument failed a type or shape check.
     ///
     /// OTP: `EXC_BADARG` (index 3), `error_atom[3] = am_badarg`.
     /// `erts/emulator/beam/error.h` line 135.
-    pub fn badarg_no_interner() -> Self {
+    pub fn badarg() -> Self {
         use std::sync::OnceLock;
         static BADARG_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = BADARG_ATOM
@@ -752,11 +625,9 @@ impl Exception {
     /// `error:system_limit` -- a runtime resource limit was exceeded (e.g. a
     /// binary larger than the maximum a binary can hold).
     ///
-    /// Interner-free variant for callers without an `AtomInterner`.
-    ///
     /// OTP: `EXC_SYSTEM_LIMIT` (index 15), `error_atom[15] = am_system_limit`.
     /// `erts/emulator/beam/error.h:160`, `beam_common.c:398`.
-    pub fn system_limit_no_interner() -> Self {
+    pub fn system_limit() -> Self {
         use std::sync::OnceLock;
         static SYSTEM_LIMIT_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = SYSTEM_LIMIT_ATOM
@@ -769,12 +640,24 @@ impl Exception {
         Self::error_with_code(value, 15)
     }
 
-    /// `error:{badmatch, V}` -- interner-free variant.
+    /// `error:notsup` -- the requested operation is not supported.
+    ///
+    /// OTP: `EXC_NOTSUP` (index 17), `error_atom[17] = am_notsup`.
+    pub fn notsup() -> Self {
+        use std::sync::OnceLock;
+        static NOTSUP_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = NOTSUP_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"notsup").expect("valid ASCII atom"))
+            .clone();
+        Self::error_with_code(Term::atom(atom), 17)
+    }
+
+    /// `error:{badmatch, V}` -- pattern match failed on `V`.
     ///
     /// OTP: `EXC_BADMATCH` (index 5); `expand_error_value` wraps in
     /// `TUPLE2(am_badmatch, Value)`.
     /// `erts/emulator/beam/beam_common.c:754`.
-    pub fn badmatch_no_interner(v: Term) -> Self {
+    pub fn badmatch(v: Term) -> Self {
         use std::sync::OnceLock;
         static BADMATCH_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = BADMATCH_ATOM
@@ -785,12 +668,12 @@ impl Exception {
         Self::error_with_code(value, 5)
     }
 
-    /// `error:{case_clause, V}` -- interner-free variant.
+    /// `error:{case_clause, V}` -- no `case` clause matched `V`.
     ///
     /// OTP: `EXC_CASE_CLAUSE` (index 7); `expand_error_value` wraps in
     /// `TUPLE2(am_case_clause, Value)`.
     /// `erts/emulator/beam/beam_common.c:755`.
-    pub fn case_clause_no_interner(v: Term) -> Self {
+    pub fn case_clause(v: Term) -> Self {
         use std::sync::OnceLock;
         static CASE_CLAUSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = CASE_CLAUSE_ATOM
@@ -812,7 +695,7 @@ impl Exception {
     /// wraps the saved value in `TUPLE2(am_try_clause, Value)`
     /// (`beam_common.c:759-768`); slot 16 of `error_atom` is `am_try_clause`
     /// (`beam_common.c:382`).
-    pub fn try_clause_no_interner(v: Term) -> Self {
+    pub fn try_clause(v: Term) -> Self {
         use std::sync::OnceLock;
         static TRY_CLAUSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = TRY_CLAUSE_ATOM
@@ -829,7 +712,7 @@ impl Exception {
     /// are true.
     ///
     /// OTP source: `erts/emulator/beam/beam_common.c`, opcode 73 handler.
-    pub fn if_clause_no_interner() -> Self {
+    pub fn if_clause() -> Self {
         use std::sync::OnceLock;
         static IF_CLAUSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = IF_CLAUSE_ATOM
@@ -842,11 +725,8 @@ impl Exception {
 
     /// `error:{badfun, V}` -- attempted to call a non-fun value `V`.
     ///
-    /// Interner-free variant for dispatch arms that do not have access to an
-    /// `AtomInterner`. Uses a `OnceLock`-cached atom.
-    ///
     /// OTP: `EXC_BADFUN` (index 10); `beam_common.c:1617-1621`.
-    pub fn badfun_no_interner(v: Term) -> Self {
+    pub fn badfun(v: Term) -> Self {
         use std::sync::OnceLock;
         static BADFUN_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = BADFUN_ATOM
@@ -859,11 +739,8 @@ impl Exception {
 
     /// `error:{badarity, {Fun, Args}}` -- fun called with wrong arity.
     ///
-    /// Interner-free variant for dispatch arms that do not have access to an
-    /// `AtomInterner`. Uses a `OnceLock`-cached atom.
-    ///
     /// OTP: `EXC_BADARITY` (index 11); `beam_common.c:1669-1674`.
-    pub fn badarity_no_interner(fun: Term, args: Term) -> Self {
+    pub fn badarity(fun: Term, args: Term) -> Self {
         use std::sync::OnceLock;
         static BADARITY_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = BADARITY_ATOM
@@ -882,7 +759,7 @@ impl Exception {
     /// `BADKEY`; `expand_error_value` wraps the saved key in
     /// `TUPLE2(am_badkey, Value)` (`beam_common.c:759-768`), and slot 19 of
     /// `error_atom` is `am_badkey` (`beam_common.c:382`).
-    pub fn badkey_no_interner(key: Term) -> Self {
+    pub fn badkey(key: Term) -> Self {
         use std::sync::OnceLock;
         static BADKEY_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = BADKEY_ATOM
@@ -900,7 +777,7 @@ impl Exception {
     /// the map instructions when their map operand is not a map.
     /// `erts/emulator/beam/erl_map.c:152,241,1189` set `BIF_P->fvalue` then
     /// `BIF_ERROR(BIF_P, BADMAP)`; `error.h:166` defines `EXC_BADMAP` index 18.
-    pub fn badmap_no_interner(val: Term) -> Self {
+    pub fn badmap(val: Term) -> Self {
         use std::sync::OnceLock;
         static BADMAP_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
         let atom = BADMAP_ATOM
@@ -909,6 +786,98 @@ impl Exception {
         let tag = dreamvm_term::Term::atom(atom);
         let value = Term::tuple(vec![tag, val]);
         Self::error_with_code(value, 18)
+    }
+
+    // Historical names retained until workspace callers finish migrating to
+    // the canonical constructors above. They are hidden from generated docs.
+    #[doc(hidden)]
+    pub fn badrecord_no_interner(v: Term) -> Self {
+        Self::badrecord(v)
+    }
+
+    #[doc(hidden)]
+    pub fn badfield_no_interner(value: Term) -> Self {
+        Self::badfield(value)
+    }
+
+    #[doc(hidden)]
+    pub fn novalue_no_interner(value: Term) -> Self {
+        Self::novalue(value)
+    }
+
+    #[doc(hidden)]
+    pub fn function_clause_no_interner() -> Self {
+        Self::function_clause()
+    }
+
+    #[doc(hidden)]
+    pub fn badarith_no_interner() -> Self {
+        Self::badarith()
+    }
+
+    #[doc(hidden)]
+    pub fn undef_no_interner() -> Self {
+        Self::undef()
+    }
+
+    #[doc(hidden)]
+    pub fn undef_with_mfa_no_interner(m: Term, f: Term, args_or_arity: Term) -> Self {
+        Self::undef_with_mfa(m, f, args_or_arity)
+    }
+
+    #[doc(hidden)]
+    pub fn timeout_value_no_interner() -> Self {
+        Self::timeout_value()
+    }
+
+    #[doc(hidden)]
+    pub fn badarg_no_interner() -> Self {
+        Self::badarg()
+    }
+
+    #[doc(hidden)]
+    pub fn system_limit_no_interner() -> Self {
+        Self::system_limit()
+    }
+
+    #[doc(hidden)]
+    pub fn badmatch_no_interner(v: Term) -> Self {
+        Self::badmatch(v)
+    }
+
+    #[doc(hidden)]
+    pub fn case_clause_no_interner(v: Term) -> Self {
+        Self::case_clause(v)
+    }
+
+    #[doc(hidden)]
+    pub fn try_clause_no_interner(v: Term) -> Self {
+        Self::try_clause(v)
+    }
+
+    #[doc(hidden)]
+    pub fn if_clause_no_interner() -> Self {
+        Self::if_clause()
+    }
+
+    #[doc(hidden)]
+    pub fn badfun_no_interner(v: Term) -> Self {
+        Self::badfun(v)
+    }
+
+    #[doc(hidden)]
+    pub fn badarity_no_interner(fun: Term, args: Term) -> Self {
+        Self::badarity(fun, args)
+    }
+
+    #[doc(hidden)]
+    pub fn badkey_no_interner(key: Term) -> Self {
+        Self::badkey(key)
+    }
+
+    #[doc(hidden)]
+    pub fn badmap_no_interner(value: Term) -> Self {
+        Self::badmap(value)
     }
 
     // -----------------------------------------------------------------------
@@ -1070,29 +1039,6 @@ impl Exception {
     pub fn is_panic(&self) -> bool {
         self.flags.is_panic()
     }
-
-    // -----------------------------------------------------------------------
-    // Conversion helpers
-    // -----------------------------------------------------------------------
-
-    /// Produces the `{Class, Reason, Stacktrace}` triple that OTP exposes
-    /// from `try`/`catch` pattern matching.
-    ///
-    /// The class atom (`error`, `exit`, or `throw`) and the reason term are
-    /// taken from `self`. This low-level conversion returns `[]` for the
-    /// stacktrace element; the interpreter materialises captured frames when it
-    /// handles `try`/`catch`.
-    ///
-    /// OTP source: the `{Class, Reason, Stacktrace}` shape is documented in
-    /// `https://www.erlang.org/doc/system/errors.html` and produced by the
-    /// `try`/`catch` instruction handler in `beam_emu.c`.
-    pub fn to_beam_tuple<I: AtomInterner>(&self, interner: &I) -> Term {
-        let class_atom = Term::atom_indexed(interner.intern(self.class.as_str()));
-        let reason = self.value.clone();
-        // The interpreter owns live stacktrace materialisation.
-        let stacktrace = Term::nil();
-        Term::tuple(vec![class_atom, reason, stacktrace])
-    }
 }
 
 #[cfg(test)]
@@ -1101,12 +1047,11 @@ mod tests {
 
     use super::*;
 
-    /// `badmap_no_interner` produces OTP's `error:{badmap, Val}` with reason
-    /// code index 18 (`EXC_BADMAP`).
+    /// `badmap` produces OTP's `error:{badmap, Val}` with reason code index 18.
     #[test]
     fn badmap_shape_matches_otp() {
         let arg = Term::int(42);
-        let exc = Exception::badmap_no_interner(arg.clone());
+        let exc = Exception::badmap(arg.clone());
 
         assert_eq!(exc.class, Class::Error);
         assert_eq!(exc.flags.reason_code_index(), 18);
@@ -1209,5 +1154,53 @@ mod tests {
         // error_1/2 never set top_frame_error_info.
         let exc2 = Exception::error_2(Term::int(0), Term::nil());
         assert_eq!(exc2.top_frame_error_info, None);
+    }
+
+    fn exception_with_every_term_slot() -> Exception {
+        let mut exception = Exception::error_3(Term::int(1), Term::int(2), Term::int(3))
+            .with_synthetic_top_frame(Term::int(4), Term::int(5), Term::int(6));
+        exception.captured_stack = Some(Box::new(Term::int(7)));
+        exception.provided_stacktrace = Some(Box::new(Term::int(8)));
+        exception.omit_raise_site_frame = true;
+        exception
+    }
+
+    #[test]
+    fn off_heap_round_trip_preserves_every_exception_field() {
+        let exception = exception_with_every_term_slot();
+
+        assert_eq!(
+            OffHeapException::detach(exception.clone()).into_exception(),
+            exception
+        );
+    }
+
+    #[test]
+    fn term_root_traversal_reaches_every_collectable_slot() {
+        let mut exception = exception_with_every_term_slot();
+        let replacement = Term::int(99);
+        let mut count = 0;
+        for root in exception.term_roots_mut() {
+            *root = replacement.clone();
+            count += 1;
+        }
+
+        assert_eq!(count, 8);
+        assert_eq!(exception.value, replacement);
+        assert_eq!(exception.top_frame_args.as_deref(), Some(&replacement));
+        assert_eq!(exception.captured_stack.as_deref(), Some(&replacement));
+        assert_eq!(
+            exception.top_frame_error_info.as_deref(),
+            Some(&replacement)
+        );
+        assert_eq!(exception.provided_stacktrace.as_deref(), Some(&replacement));
+        let synthetic = exception
+            .synthetic_top_frame
+            .as_deref()
+            .expect("synthetic frame remains present");
+        assert_eq!(
+            synthetic,
+            &(replacement.clone(), replacement.clone(), replacement)
+        );
     }
 }

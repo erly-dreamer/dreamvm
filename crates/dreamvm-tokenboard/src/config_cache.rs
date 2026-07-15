@@ -123,7 +123,7 @@ fn atom(name: &str) -> Term {
 
 /// `error:noproc` -- a call to a name nothing is registered under.
 fn noproc() -> Exception {
-    Exception::error(Term::atom(erly_symbols::Atom::known("noproc")))
+    Exception::noproc()
 }
 
 #[cfg(test)]

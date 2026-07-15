@@ -167,18 +167,18 @@ impl ExceptionFlags {
 
     /// Returns a copy with the given flag bits set.
     #[must_use]
-    pub const fn with_bits(self, bits: u16) -> Self {
+    pub(crate) const fn with_bits(self, bits: u16) -> Self {
         Self(self.0 | bits)
     }
 
     /// Returns a copy with the pre-built exception code index set.
     ///
-    /// `index` must fit in 5 bits (0..=31). Indices 0-22 are defined by OTP;
-    /// the upper range is reserved.
+    /// `index` must name one of OTP's 23 entries (`0..=22`).
     #[must_use]
-    pub const fn with_reason_code(self, index: u8) -> Self {
+    pub(crate) const fn with_reason_code(self, index: u8) -> Self {
+        assert!(index <= 22, "OTP exception reason index must be in 0..=22");
         let cleared = self.0 & !Self::REASON_CODE_MASK;
-        Self(cleared | (((index as u16) << Self::REASON_CODE_SHIFT) & Self::REASON_CODE_MASK))
+        Self(cleared | ((index as u16) << Self::REASON_CODE_SHIFT))
     }
 }
 
@@ -273,5 +273,11 @@ mod tests {
             // Bit 15 must always be zero.
             assert_eq!(flags.bits() & (1 << 15), 0, "bit 15 must not be set");
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "OTP exception reason index must be in 0..=22")]
+    fn reason_code_rejects_reserved_indices() {
+        let _ = ExceptionFlags::new().with_reason_code(23);
     }
 }

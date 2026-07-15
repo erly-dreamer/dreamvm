@@ -1,6 +1,6 @@
 //! [`StackTrace`], [`StackFrame`], and [`Location`].
 //!
-//! Stack traces are captured as a bounded ring of [`StackFrame`] values.
+//! Stack traces are captured as a bounded sequence of [`StackFrame`] values.
 //! The default capacity is [`DEFAULT_BACKTRACE_SIZE`](crate::DEFAULT_BACKTRACE_SIZE)
 //! (8, matching OTP's `DEFAULT_BACKTRACE_SIZE`). Frames are stored most-
 //! recent first; when the ring is full, the oldest frame is discarded on
@@ -11,8 +11,8 @@ use dreamvm_term::AtomIndex;
 
 /// A raw stack trace: a bounded sequence of [`StackFrame`]s.
 ///
-/// Capped at [`DEFAULT_BACKTRACE_SIZE`](crate::DEFAULT_BACKTRACE_SIZE) frames
-/// by default. Frames are in LIFO order (most recent first).
+/// Capped at [`DEFAULT_BACKTRACE_SIZE`](crate::DEFAULT_BACKTRACE_SIZE) frames.
+/// Frames are in LIFO order (most recent first).
 ///
 /// ## "No trace" sentinel
 ///

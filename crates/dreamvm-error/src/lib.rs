@@ -1,49 +1,27 @@
-//! Exceptions and native-dispatch control values shared by the runtime.
+//! BEAM exceptions and the control values shared across native dispatch.
 //!
-//! Owns the three-class taxonomy (`error` / `exit` / `throw`), the runtime
-//! `Exception` value, the `freason`-compatible flag layout, stack-trace
-//! capture, and the data shapes `dreamvm-interp` uses for try/catch
-//! unwinding. It also defines the native outcome and continuation types that
-//! must cross between otherwise-independent BIF, process, and interpreter
-//! crates.
+//! [`Exception`] carries an `error`, `exit`, or `throw` reason through the
+//! interpreter. Its constructors preserve OTP's reason shapes and `freason`
+//! metadata, while [`OffHeapException`] provides the owned form needed when an
+//! exception crosses a process-heap boundary.
 //!
-//! ## What this crate owns
+//! The crate also contains the internal [`NativeOutcome`] protocol and the
+//! continuation data shared by BIF, process, interpreter, and scheduler
+//! crates. It is synchronous and performs no I/O.
 //!
-//! - [`AppEnvLookupError`] -- an opaque source chain for application-config
-//!   lookup failures shared by the codec and BIF environment.
-//! - [`Exception`] -- the process-local exception value set on raise,
-//!   cleared on catch.
-//! - [`Class`] -- the three-class taxonomy.
-//! - [`ExceptionFlags`] -- packed `u16` mirroring BEAM's `freason` bits
-//!   (`erts/emulator/beam/error.h`).
-//! - [`StackTrace`] / [`StackFrame`] / [`Location`] -- raw stack capture;
-//!   capped at [`DEFAULT_BACKTRACE_SIZE`] by default.
-//! - [`CatchFrame`] -- the data shape pushed at a `try` entry; the
-//!   dispatch-loop unwinding that consumes it lives in `dreamvm-interp`.
-//! - [`AtomInterner`] -- the interface for materialising atom `Term`s at
-//!   exception-construction time; implemented by `dreamvm-atom-table`.
-//! - [`NativeOutcome`] and [`MailboxAwait`] -- internal BIF dispatch and
-//!   scheduler-parking requests.
-//! - [`ApplyFunContinuation`] -- shared resumable state for higher-order BIFs.
+//! ```
+//! use dreamvm_error::{Class, Exception};
 //!
-//! ## What this crate does not own
-//!
-//! - Dispatch-loop unwinding (walking the virtual stack to the nearest
-//!   `CatchFrame`) -- that lives in `dreamvm-interp`.
-//! - Atom table management -- `dreamvm-atom-table` at the same layer.
-//! - Cross-process exit signals and link propagation -- `dreamvm-process`.
-//!
-//! ## Layer
-//!
-//! Layer 5. Depends on `dreamvm-term` (layer 4) and `erly-symbols`.
-//! Pure data and algorithms; no async, no I/O (ADR 0002).
+//! let exception = Exception::badarg();
+//! assert_eq!(exception.class, Class::Error);
+//! assert_eq!(exception.flags.reason_code_index(), 3);
+//! ```
 
 mod app_env;
 mod catch_frame;
 mod class;
 mod exception;
 mod flags;
-mod interner;
 mod stack_trace;
 
 pub use app_env::AppEnvLookupError;
@@ -51,7 +29,6 @@ pub use catch_frame::CatchFrame;
 pub use class::Class;
 pub use exception::{Exception, OffHeapException};
 pub use flags::ExceptionFlags;
-pub use interner::AtomInterner;
 pub use stack_trace::{Location, StackFrame, StackTrace};
 
 /// Traversal order for an ETS fold continuation.
@@ -592,16 +569,13 @@ pub enum NativeOutcome {
 ///
 /// A native body returns this to park until an inbox MESSAGE whose term carries
 /// one of `refs` at a fixed position arrives (or is already queued). Matching is
-/// ref-EQUALITY at fixed tuple positions ONLY -- no user predicates run in the
-/// scheduler's inbox path. Two refs (not one) because gen_call's monitor-alias
-/// idiom watches the reply-ref and the monitor-ref together; OTP's reply shapes
-/// put the ref first in `{Ref, Reply}` and second in `{'DOWN', Ref, ..}` /
-/// `{timeout, Ref, ..}`, which is the fixed shape-probe the scan applies.
+/// reference equality at fixed tuple positions; no user predicate runs in the
+/// scheduler's inbox path. Most protocols watch one or two refs, so those cases
+/// stay inline. Larger sets are supported and spill to the heap.
 #[derive(Debug)]
 pub struct MailboxAwait {
-    /// The refs to watch, by equality, at the fixed tuple positions. At most two
-    /// in every current consumer (reply-ref + monitor-ref); a `SmallVec` keeps
-    /// the common case allocation-free.
+    /// The refs to watch at the fixed tuple positions. A `SmallVec` keeps up to
+    /// two refs allocation-free.
     pub refs: smallvec::SmallVec<[dreamvm_term::Ref; 2]>,
     /// Relative timeout in monotonic milliseconds, or `None` for `infinity`.
     /// A deadline arms a `DeliveryKind::AwaitTimeout` wheel entry; on expiry the
@@ -849,10 +823,6 @@ impl NativeOutcome {
 /// Every BIF crate's dispatch table holds entries of this type. Changing
 /// this signature updates one place.
 ///
-/// The type was previously duplicated verbatim across all 12 BIF crates;
-/// it now lives here because `dreamvm-error` already defines `Exception`
-/// and is a dependency of every BIF crate.
-///
 /// Returns [`NativeOutcome`] directly: the outcome protocol folds the
 /// synchronous-raise path into `NativeOutcome::Except`, so there is no outer
 /// `Result`. The macro shim performs that fold at the boundary (an inner-body
@@ -901,24 +871,10 @@ impl std::fmt::Display for BifDeclaration {
 
 inventory::collect!(BifDeclaration);
 
-/// A BIF registration submitted via `inventory::submit!` by the `#[bif]` macro.
+/// A BIF registration submitted to the link-time inventory by `#[bif]`.
 ///
-/// Each `#[bif]`-annotated function (for non-process-aware BIFs) emits one
-/// `inventory::submit!{ BifRegistration { ... } }` that lands in the linker
-/// section collected by `inventory::iter::<BifRegistration>()`.
-///
-/// `BifTable::new()` (in `dreamvm-bif-erlang`) walks that iterator to build
-/// the merged dispatch table at VM startup. This replaces the per-crate
-/// `BIF_REGISTRY: &[BifEntry]` static arrays and the manual
-/// `table.extend(crate::BIF_REGISTRY.iter()...)` calls in `build_bif_table`.
-///
-/// ## Why this lives in `dreamvm-error`
-///
-/// `dreamvm-error` already owns `BifFn` and `NativeOutcome`; every BIF crate
-/// depends on it. The macro emits `::dreamvm_error::BifRegistration { ... }`,
-/// which resolves in the consumer's link context. The macro crate itself has
-/// no runtime dependency on `dreamvm-error` -- the type reference is purely
-/// in the emitted token stream.
+/// The runtime collects these records into its dispatch table at startup.
+/// Process-aware BIFs use their separate environment inventory.
 #[derive(Clone, Copy)]
 pub struct BifRegistration {
     /// The Erlang module name, e.g. `"erlang"`.
@@ -1001,8 +957,31 @@ pub mod extra_reductions {
 /// Default maximum stack-trace depth.
 ///
 /// Matches OTP's `DEFAULT_BACKTRACE_SIZE` (`erts/emulator/beam/error.h:207`).
-/// The runtime can override this through its backtrace-depth configuration.
 ///
 /// OTP source: `erts/emulator/beam/error.h`, line 207:
 /// `#define DEFAULT_BACKTRACE_SIZE 8`
 pub const DEFAULT_BACKTRACE_SIZE: usize = 8;
+
+#[cfg(test)]
+mod extra_reduction_tests {
+    use super::extra_reductions::{charge_extra_reductions, take_extra_reductions};
+
+    #[test]
+    fn charges_accumulate_and_drain_once() {
+        let _ = take_extra_reductions();
+        charge_extra_reductions(2);
+        charge_extra_reductions(3);
+
+        assert_eq!(take_extra_reductions(), 5);
+        assert_eq!(take_extra_reductions(), 0);
+    }
+
+    #[test]
+    fn accumulated_charge_saturates() {
+        let _ = take_extra_reductions();
+        charge_extra_reductions(u32::MAX);
+        charge_extra_reductions(1);
+
+        assert_eq!(take_extra_reductions(), u32::MAX);
+    }
+}

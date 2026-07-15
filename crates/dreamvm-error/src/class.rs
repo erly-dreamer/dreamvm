@@ -17,8 +17,7 @@ pub enum Class {
     /// `erlang:error/1,2,3` -- programming error; stack trace captured by
     /// default; written to the logger on unhandled process termination.
     Error,
-    /// `erlang:exit/1` -- explicit process termination; not necessarily a
-    /// bug; no stack trace by default.
+    /// `erlang:exit/1` -- explicit process termination; not necessarily a bug.
     Exit,
     /// `erlang:throw/1` -- non-local control flow; if uncaught becomes a
     /// `nocatch` error at the process boundary.

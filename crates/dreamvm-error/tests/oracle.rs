@@ -134,53 +134,53 @@ fn build_and_check_reason(entry: &OracleEntry) -> Exception {
     match entry.name.as_str() {
         // Atom-reason exceptions: reason is the bare atom.
         "badarg" => {
-            let ex = Exception::badarg_no_interner();
+            let ex = Exception::badarg();
             assert_atom_reason("badarg", &ex.value, "badarg");
             ex
         }
         "badarith" => {
-            let ex = Exception::badarith_no_interner();
+            let ex = Exception::badarith();
             assert_atom_reason("badarith", &ex.value, "badarith");
             ex
         }
         "function_clause" => {
-            let ex = Exception::function_clause_no_interner();
+            let ex = Exception::function_clause();
             assert_atom_reason("function_clause", &ex.value, "function_clause");
             ex
         }
         "if_clause" => {
-            let ex = Exception::if_clause_no_interner();
+            let ex = Exception::if_clause();
             assert_atom_reason("if_clause", &ex.value, "if_clause");
             ex
         }
         "undef" => {
-            let ex = Exception::undef_no_interner();
+            let ex = Exception::undef();
             assert_atom_reason("undef", &ex.value, "undef");
             ex
         }
         "system_limit" => {
-            let ex = Exception::system_limit_no_interner();
+            let ex = Exception::system_limit();
             assert_atom_reason("system_limit", &ex.value, "system_limit");
             ex
         }
         // Tuple-reason exceptions: reason is {tag, value}.
         "badmatch" => {
             // OTP oracle: {badmatch, 2}.
-            let ex = Exception::badmatch_no_interner(Term::from(2i64));
+            let ex = Exception::badmatch(Term::from(2i64));
             let v = assert_tagged_tuple("badmatch", &ex.value, "badmatch");
             assert_eq!(*v, Term::from(2i64), "badmatch value");
             ex
         }
         "case_clause" => {
             // OTP oracle: {case_clause, 1}.
-            let ex = Exception::case_clause_no_interner(Term::from(1i64));
+            let ex = Exception::case_clause(Term::from(1i64));
             let v = assert_tagged_tuple("case_clause", &ex.value, "case_clause");
             assert_eq!(*v, Term::from(1i64), "case_clause value");
             ex
         }
         "badfun" => {
             // OTP oracle: {badfun, 42}.
-            let ex = Exception::badfun_no_interner(Term::from(42i64));
+            let ex = Exception::badfun(Term::from(42i64));
             let v = assert_tagged_tuple("badfun", &ex.value, "badfun");
             assert_eq!(*v, Term::from(42i64), "badfun value");
             ex
@@ -191,7 +191,7 @@ fn build_and_check_reason(entry: &OracleEntry) -> Exception {
             // outer tag plus the inner {_, [1, 2]} shape.
             let fun = Term::from(0i64); // opaque stand-in for the fun term.
             let args = Term::cons(Term::from(1i64), Term::cons(Term::from(2i64), Term::nil()));
-            let ex = Exception::badarity_no_interner(fun, args.clone());
+            let ex = Exception::badarity(fun, args.clone());
             let inner = assert_tagged_tuple("badarity_args", &ex.value, "badarity");
             match inner.view() {
                 ReprView::Tuple(pair) if pair.len() == 2 => {

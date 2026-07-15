@@ -2570,7 +2570,7 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
             // (`inject_erlang_bif_fault`) decorates this Error-class
             // exception with the `{erlang, link, [Pid], [{error_info,
             // #{module => erl_erts_errors}}]}` top frame.
-            return Err(Exception::error(cached_atom!("noproc")));
+            return Err(Exception::noproc());
         }
         let noproc_reason = cached_atom!("noproc");
         let target_pid = Pid::new(target_erl.clone());
@@ -4397,7 +4397,7 @@ fn monitor_node_impl(
     // immediate `{nodedown, Node}` (that is the *distributed*-but-unreachable
     // behaviour, owned by the daemon's nodedown fan-out).
     if !crate::lifecycle::is_alive_override() {
-        return Err(Exception::error(cached_atom!("notalive")));
+        return Err(Exception::notalive());
     }
 
     // Distributed: a non-local node that is not currently connected delivers

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "BEAM exceptions, stack traces, and try/catch unwinding for DREAM"
+description = "BEAM exceptions and native dispatch control values for DREAM"
 
 [features]
 default = []
