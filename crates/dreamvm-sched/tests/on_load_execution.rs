@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 
 use dreamvm_atom_table::AtomTable;
@@ -438,6 +439,13 @@ fn native_answer(_args: &[Term]) -> NativeOutcome {
     NativeOutcome::Return(Term::int(84))
 }
 
+static MISSING_WRAPPER_NATIVE_CALLED: AtomicBool = AtomicBool::new(false);
+
+fn missing_wrapper_native_answer(_args: &[Term]) -> NativeOutcome {
+    MISSING_WRAPPER_NATIVE_CALLED.store(true, Ordering::SeqCst);
+    NativeOutcome::Return(Term::int(84))
+}
+
 /// Runtime intercepts are emulator services, not native-backed wrapper calls.
 /// A resolvable `code.beam` must not make `code:ensure_loaded/1` autoload that
 /// wrapper before DREAM's code-loading intercept has a chance to run.
@@ -544,6 +552,7 @@ fn native_backed_call_loads_wrapper_and_runs_on_load_first() {
         1,
         native_answer as dreamvm_error::BifFn,
     )]);
+    bif_table.require_wrapper_module("on_load_ok");
     let mut sched = Scheduler::new(AtomTable::default(), bif_table.clone());
     sched.code_path_mut().add_pathz(dir.clone());
 
@@ -595,6 +604,140 @@ fn native_backed_call_loads_wrapper_and_runs_on_load_first() {
         parts[3].as_atom().map(|atom| atom.atom().as_str()),
         Some("on_load_ran"),
         "the wrapper's on_load side effect must happen before native dispatch"
+    );
+}
+
+/// A declared interception is a contract: its wrapper must exist and complete
+/// its load transaction before native dispatch. Missing wrapper bytecode must
+/// fail with `undef`, not silently turn the intercepted module into a
+/// native-only module.
+#[test]
+fn native_backed_call_fails_loud_when_wrapper_is_missing() {
+    MISSING_WRAPPER_NATIVE_CALLED.store(false, Ordering::SeqCst);
+
+    let mut bif_table = bif_table_with_persistent_term();
+    bif_table.extend([(
+        "on_load_ok",
+        "answer",
+        0,
+        1,
+        missing_wrapper_native_answer as dreamvm_error::BifFn,
+    )]);
+    bif_table.require_wrapper_module("on_load_ok");
+    let mut sched = Scheduler::new(AtomTable::default(), bif_table.clone());
+
+    let driver_repr =
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("native_wrapper_call"))
+            .expect("parse driver");
+    let driver_module: DreamModule =
+        lower(&driver_repr, &TableLowerer(sched.atom_table()), &bif_table).expect("lower driver");
+    sched.register_module(Arc::new(driver_module.clone()));
+
+    let entry_pid = sched.spawn(
+        driver_module,
+        EntryPoint {
+            function: sched.atom_table().intern("run").expect("intern run"),
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+
+    let exception = (0..10_000)
+        .find_map(|_| match sched.run_one() {
+            RunResult::Exception(pid, dreamvm_sched::InterpError::Exception(exception))
+                if pid == entry_pid =>
+            {
+                Some(exception)
+            }
+            RunResult::Exception(pid, error) if pid == entry_pid => {
+                panic!("entry pid raised an unexpected interpreter error: {error:?}")
+            }
+            RunResult::Exited(pid, _, value) if pid == entry_pid => {
+                panic!("missing wrapper unexpectedly returned {value}")
+            }
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                None
+            }
+            RunResult::NodeTerminated(reason) => panic!("node terminated: {reason:?}"),
+            _ => None,
+        })
+        .expect("missing wrapper call must raise within 10,000 slots");
+
+    assert_eq!(
+        exception.value.as_atom().map(|atom| atom.atom().as_str()),
+        Some("undef")
+    );
+    assert!(
+        !MISSING_WRAPPER_NATIVE_CALLED.load(Ordering::SeqCst),
+        "native dispatch must remain unreachable when its wrapper is missing"
+    );
+}
+
+/// Native-only modules go straight through the indexed BIF classification.
+/// Poisoning the code-path lock makes any accidental filesystem probe fail the
+/// test immediately while leaving the native body usable.
+#[test]
+fn native_only_call_does_not_probe_the_code_path() {
+    let mut bif_table = bif_table_with_persistent_term();
+    bif_table.extend([(
+        "on_load_ok",
+        "answer",
+        0,
+        1,
+        native_answer as dreamvm_error::BifFn,
+    )]);
+    let mut sched = Scheduler::new(AtomTable::default(), bif_table.clone());
+    for tag in [
+        "native-only-first",
+        "native-only-second",
+        "native-only-third",
+    ] {
+        sched.code_path_mut().add_pathz(unique_tmpdir(tag));
+    }
+
+    let driver_repr =
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("native_wrapper_call"))
+            .expect("parse driver");
+    let driver_module: DreamModule =
+        lower(&driver_repr, &TableLowerer(sched.atom_table()), &bif_table).expect("lower driver");
+    sched.register_module(Arc::new(driver_module.clone()));
+
+    let environment = sched.arc_environment();
+    assert!(
+        std::thread::spawn(move || {
+            let _guard = environment.code_path.write().unwrap();
+            panic!("poison code-path lock as a no-probe tripwire");
+        })
+        .join()
+        .is_err()
+    );
+
+    let entry_pid = sched.spawn(
+        driver_module,
+        EntryPoint {
+            function: sched.atom_table().intern("run").expect("intern run"),
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let result = drive_to_exit(&mut sched, &entry_pid);
+    let ReprView::Tuple(parts) = result.view() else {
+        panic!("native-only probe must return a tuple, got {result:?}");
+    };
+    assert_eq!(parts.len(), 4);
+    assert_eq!(
+        parts[0].as_atom().map(|atom| atom.atom().as_str()),
+        Some("false")
+    );
+    assert_eq!(parts[1].as_int(), Some(84));
+    assert_eq!(
+        parts[2].as_atom().map(|atom| atom.atom().as_str()),
+        Some("false")
+    );
+    assert_eq!(
+        parts[3].as_atom().map(|atom| atom.atom().as_str()),
+        Some("missing")
     );
 }
 

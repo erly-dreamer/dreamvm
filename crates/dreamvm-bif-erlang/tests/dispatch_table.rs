@@ -77,6 +77,31 @@ fn lookup_add_returns_consistent_bif_ref() {
     );
 }
 
+#[test]
+fn wrapper_requirement_is_attached_to_registered_bif_refs() {
+    fn answer(_args: &[Term]) -> NativeOutcome {
+        NativeOutcome::Return(Term::int(42))
+    }
+
+    let mut table = BifTable::new();
+    table.extend([
+        ("wrapper", "answer", 0, 1, answer as dreamvm_error::BifFn),
+        (
+            "native_only",
+            "answer",
+            0,
+            1,
+            answer as dreamvm_error::BifFn,
+        ),
+    ]);
+    table.require_wrapper_module("wrapper");
+
+    let wrapped = table.lookup("wrapper", "answer", 0).unwrap();
+    let native_only = table.lookup("native_only", "answer", 0).unwrap();
+    assert!(table.requires_wrapper(wrapped));
+    assert!(!table.requires_wrapper(native_only));
+}
+
 // ---------------------------------------------------------------------------
 // Entry retrieval tests
 // ---------------------------------------------------------------------------

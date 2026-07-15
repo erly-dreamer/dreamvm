@@ -225,6 +225,16 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
     // PROCESS_BIF_REGISTRY MFA.
     table.extend_process_bif_resolver();
 
+    // Wrapper ownership is link-time NIF-interception policy, not something
+    // dispatch infers from whichever `.beam` files happen to be on disk. Mark
+    // it only after the table is fully extended so every BifRef in an
+    // intercepted module receives the immutable classification.
+    for interception in dreamvm_code_server::nif_interception::all() {
+        for module in interception.modules {
+            table.require_wrapper_module(module);
+        }
+    }
+
     table
 }
 // ---------------------------------------------------------------------------

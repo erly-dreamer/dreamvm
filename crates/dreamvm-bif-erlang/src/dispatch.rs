@@ -303,6 +303,13 @@ pub struct BifTable {
     /// re-clone when both operands are small integers; see
     /// [`crate::int_fast`].
     int_fast_ops: Vec<Option<IntFastOp>>,
+    /// Native BIFs whose unchanged BEAM wrapper must commit before dispatch.
+    ///
+    /// This is populated once, after the canonical table has received every
+    /// extension, from the validated NIF-interception registry. Dispatch reads
+    /// it by [`BifRef`]; it never probes the code path to infer policy from a
+    /// file that happens to be present.
+    wrapper_required_bifs: Vec<u8>,
 }
 
 impl BifTable {
@@ -401,7 +408,33 @@ impl BifTable {
             process_resolver: HashMap::default(),
             pdict_bifs,
             int_fast_ops,
+            wrapper_required_bifs: Vec::new(),
         }
+    }
+
+    /// Mark every currently registered BIF in `module` as wrapper-required.
+    ///
+    /// Call this only after all [`Self::extend`] operations. The canonical
+    /// builder applies the modules from the validated NIF-interception
+    /// registry as its final table-construction step. Keeping the policy on
+    /// `BifRef` makes dispatch a single indexed byte read rather than an MFA
+    /// lookup or code-path scan.
+    pub fn require_wrapper_module(&mut self, module: &str) {
+        self.wrapper_required_bifs
+            .resize(self.entries.len() + self.ext.len(), 0);
+        for ((registered_module, _, _), bif) in &self.by_mfa {
+            if registered_module == module {
+                self.wrapper_required_bifs[bif.index() as usize] = 1;
+            }
+        }
+    }
+
+    /// Whether `bif` requires its unchanged BEAM wrapper to load first.
+    #[inline]
+    pub fn requires_wrapper(&self, bif: BifRef) -> bool {
+        self.wrapper_required_bifs
+            .get(bif.index() as usize)
+            .is_some_and(|required| *required != 0)
     }
 
     /// Return `true` if `bif` is one of the process-dictionary BIFs.

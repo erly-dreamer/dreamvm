@@ -20620,7 +20620,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // DREAM modules with no BEAM file also retain their existing behavior;
         // there is no load transaction to run.
         if let Some((target_module, target_function, autoload_possible)) =
-            self.native_target_needs_autoload(module_name, func_name, arity)
+            self.native_target_needs_autoload(module_name, func_name, arity, static_bif_hint)
         {
             return Handled(self.signal_autoload(
                 trace_label,
@@ -21255,18 +21255,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module_name: &str,
         function_name: &str,
         arity: u32,
+        static_bif_hint: Option<BifRef>,
     ) -> Option<(AtomIndex, AtomIndex, bool)> {
-        if module_name == "erlang" || is_genuine_otp_bif(module_name, function_name, arity) {
+        // Direct call sites carry their table resolution in the lowered
+        // ExtFunc. Dynamic apply sites have no hint and perform the same MFA
+        // lookup they need for eventual BIF dispatch. Wrapper policy itself is
+        // immutable table metadata, never a code-path inference.
+        let bif =
+            static_bif_hint.or_else(|| self.bif_table.lookup(module_name, function_name, arity))?;
+        if !self.bif_table.requires_wrapper(bif) {
             return None;
         }
-
-        // This gate protects native-backed exports whose Rust implementation
-        // is registered before their BEAM wrapper loads. Ordinary runtime
-        // intercepts also pass through `dispatch_resolved_mfa`, but they are
-        // emulator services rather than native wrapper implementations. In
-        // particular, forcing `code:ensure_loaded/1` to autoload `code.beam`
-        // here bypasses the code-loading intercept that boot depends on.
-        self.bif_table.lookup(module_name, function_name, arity)?;
 
         let ctx = self.proc_ctx.as_ref()?;
         let modules = ctx.module_table.as_ref()?;
@@ -21286,16 +21285,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .as_ref()
             .is_some_and(|server| server.lock().unwrap().is_preloaded(module.atom()))
         {
-            return None;
-        }
-
-        // Do not turn native-only DREAM modules into undef. Only a resolvable
-        // wrapper creates an OTP load/on_load obligation.
-        let wrapper_exists = ctx
-            .code_path
-            .as_ref()
-            .is_some_and(|path| path.read().unwrap().which(module.atom()).is_some());
-        if !wrapper_exists {
             return None;
         }
 

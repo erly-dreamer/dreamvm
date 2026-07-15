@@ -10,9 +10,20 @@
 fn jiffy_bifs_are_in_the_merged_table() {
     let table = dreamvm::build_bif_table();
     for (f, a) in [("encode", 1), ("encode", 2), ("decode", 1), ("decode", 2)] {
+        let bif = table
+            .lookup("jiffy", f, a)
+            .unwrap_or_else(|| panic!("jiffy:{f}/{a} must be registered in the merged BIF table"));
         assert!(
-            table.lookup("jiffy", f, a).is_some(),
-            "jiffy:{f}/{a} must be registered in the merged BIF table"
+            !table.requires_wrapper(bif),
+            "jiffy:{f}/{a} is native-only and must not trigger wrapper loading"
         );
     }
+
+    let zstd = table
+        .lookup("zstd", "init_compress_nif", 0)
+        .expect("zstd:init_compress_nif/0 must be registered");
+    assert!(
+        table.requires_wrapper(zstd),
+        "the validated zstd interception must classify its BIFs as wrapper-required"
+    );
 }
