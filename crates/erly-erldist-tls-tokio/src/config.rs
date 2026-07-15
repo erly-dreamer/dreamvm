@@ -157,7 +157,7 @@ pub enum TlsClientMode {
     },
     /// No certificate verification.
     ///
-    /// **Test fixtures only -- never use in production.**
+    /// **Test fixtures only; never use in production.**
     Insecure,
 }
 
@@ -188,7 +188,7 @@ pub enum TlsServerMode {
     },
     /// No client-cert verification.
     ///
-    /// **Test fixtures only -- never use in production.**
+    /// **Test fixtures only; never use in production.**
     Insecure,
 }
 

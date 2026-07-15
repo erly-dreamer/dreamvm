@@ -1,4 +1,4 @@
-//! Async `TlsDistConnection` -- post-handshake tokio distribution connection
+//! Async `TlsDistConnection`: post-handshake tokio distribution connection
 //! over TLS.
 //!
 //! Owns a `tokio-rustls` TLS stream (either client-side or server-side) and
@@ -296,8 +296,9 @@ impl TlsDistState {
     /// pending data in the send queue. Mirrors OTP `dist_util.erl:1231-1238`
     /// `need_to_tick/4` clauses 1 and 2: when the send queue has bytes, the
     /// peer is already receiving data from us and a tick would be redundant.
-    /// (Clause 3 -- nothing read from a hidden peer -- is a higher-layer
-    /// read-counter concern; it does not apply at the adapter level.)
+    /// (Clause 3, which covers the "nothing read from a hidden peer" case, is
+    /// a higher-layer read-counter concern; it does not apply at the adapter
+    /// level.)
     pub(crate) fn should_send_tick(&self) -> bool {
         self.last_write_at.elapsed() >= self.tick_interval && self.write_buf.is_empty()
     }
@@ -455,9 +456,10 @@ impl TlsDistConnection {
     /// This counts the plaintext frames still waiting to be handed to rustls,
     /// NOT any TLS records rustls has already encrypted into its own send buffer
     /// but not yet pushed to the socket. [`Self::try_flush`] deliberately feeds
-    /// rustls only when its send buffer has drained (see there), so on a stalled
-    /// peer the accumulation shows up here in `write_buf` -- exactly what a
-    /// `+zdbbl`-style busy watermark needs -- rather than vanishing into rustls.
+    /// rustls only when its send buffer has drained (see there). On a stalled
+    /// peer the accumulation therefore shows up here in `write_buf`, which is
+    /// exactly what a `+zdbbl`-style busy watermark needs, rather than
+    /// vanishing into rustls.
     pub fn pending_write_bytes(&self) -> usize {
         self.state.write_buf_len()
     }
@@ -468,7 +470,7 @@ impl TlsDistConnection {
     ///
     /// The non-flushing half of [`AsyncAdapter::send`]: where `send` encodes then
     /// awaits a full flush of the write buffer, this only appends the encoded frame
-    /// to the write buffer and returns immediately -- the bytes are driven onto
+    /// to the write buffer and returns immediately. The bytes are driven onto
     /// the TLS stream later by [`Self::try_flush`] (or the next `send` / `poll`).
     /// This lets a caller accumulate frames and drive back-pressure off
     /// [`Self::pending_write_bytes`] (a `+zdbbl` distribution-buffer busy
@@ -489,11 +491,11 @@ impl TlsDistConnection {
     /// The rustls counterpart of the plaintext
     /// `erly_erldist_tokio::DistConnection::try_flush`. It never awaits, so a
     /// slow peer leaves the residual queued (observable via
-    /// [`Self::pending_write_bytes`]) instead of stalling the caller -- the
-    /// property the plaintext `poll_inner` non-blocking flush and the busy-dist
-    /// accumulating producer both rely on. Drive this each serve-loop cycle after
-    /// [`Self::enqueue`]; the buffer accumulates across cycles until the peer
-    /// drains.
+    /// [`Self::pending_write_bytes`]) instead of stalling the caller. That is
+    /// the property the plaintext `poll_inner` non-blocking flush and the
+    /// busy-dist accumulating producer both rely on. Drive this each serve-loop
+    /// cycle after [`Self::enqueue`]; the buffer accumulates across cycles until
+    /// the peer drains.
     ///
     /// Returns `Err(Closed)` if the connection is closed. A genuine socket write
     /// error surfaces as `Err(Write(_))`; the caller closes the connection as it
@@ -838,9 +840,9 @@ fn tls_wants_write(stream: &TlsStream<TcpStream>) -> bool {
 /// drives `TcpStream::try_write` directly, TLS has to go through rustls'
 /// encrypt-then-write pipeline, which tokio-rustls exposes only via the async
 /// `AsyncWrite` methods. We drive those with a no-op waker and treat `Pending`
-/// as WouldBlock -- never awaiting, so one stalled peer cannot wedge a shared
-/// serve loop (the same guarantee the plaintext `poll_inner` non-blocking flush
-/// gives).
+/// as WouldBlock, never awaiting. One stalled peer therefore cannot wedge a
+/// shared serve loop (the same guarantee the plaintext `poll_inner` non-blocking
+/// flush gives).
 ///
 /// Back-pressure fidelity is the subtle part. rustls buffers plaintext into an
 /// internal send buffer that has no natural limit, and tokio-rustls' `poll_write`
@@ -850,7 +852,7 @@ fn tls_wants_write(stream: &TlsStream<TcpStream>) -> bool {
 /// `pending_write_bytes`) would never trip. To avoid that we:
 ///
 /// 1. Flush rustls' already-buffered records first (`poll_flush`). If the socket
-///    cannot take them (`Pending`), STOP without feeding more -- the backlog
+///    cannot take them (`Pending`), STOP without feeding more; the backlog
 ///    stays in `write_buf`, which is exactly what makes the watermark climb.
 /// 2. Only once rustls' send buffer has drained, feed the next bounded
 ///    [`TLS_FEED_WINDOW`] of plaintext. This bounds the amount that can sit

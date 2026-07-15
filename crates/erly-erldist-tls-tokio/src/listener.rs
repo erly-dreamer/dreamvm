@@ -1,4 +1,4 @@
-//! Async TLS dist listener -- accepts inbound TLS distribution connections.
+//! Async TLS dist listener: accepts inbound TLS distribution connections.
 //!
 //! Mirrors `erly-erldist-tokio::listener` in shape; adds TLS server-side
 //! handshake before the dist handshake.
