@@ -17652,6 +17652,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             *first = Term::port(DreamPort::new(port));
         }
 
+        // The node-global name registry lives with the process table, while
+        // the port-info values live with the port table. Capture the reverse
+        // lookup before borrowing the latter so the info arms can expose a
+        // registered port's real name.
+        let registered_port_name = match args.first().map(Term::view) {
+            Some(ReprView::Port(port)) => self
+                .proc_ctx
+                .as_ref()?
+                .table
+                .name_of_port(port.inner())
+                .map(Term::atom_indexed),
+            _ => None,
+        };
+
         let ctx = self.proc_ctx.as_mut()?;
         let port_table = ctx.port_table.as_mut()?;
 
@@ -17779,14 +17793,42 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // OTP: `erlang.erl:12261` -> `erts_internal:port_info/1` (NIF).
                 // `erts_internal.erl:234`.
                 ("port_info", 1) => dreamvm_port::ops::port_info_1(args[0].clone(), port_table)
-                    .map(dreamvm_error::NativeOutcome::Return),
+                    .map(|info| {
+                        let info = match (&registered_port_name, info.view()) {
+                            (Some(name), ReprView::Cons(_, _) | ReprView::Nil) => {
+                                let key = Term::atom(
+                                    erly_symbols::Atom::from_utf8(b"registered_name")
+                                        .expect("static registered_name atom"),
+                                );
+                                Term::cons(Term::tuple(vec![key, name.clone()]), info)
+                            }
+                            _ => info,
+                        };
+                        dreamvm_error::NativeOutcome::Return(info)
+                    }),
                 // port_info/2 -- both erlang: and erts_internal: forms.
                 //
                 // OTP: `erlang.erl:12315` -> `erts_internal:port_info/2` (NIF).
                 // `erts_internal.erl:271`.
                 ("port_info", 2) => {
                     dreamvm_port::ops::port_info_2(args[0].clone(), args[1].clone(), port_table)
-                        .map(dreamvm_error::NativeOutcome::Return)
+                        .map(|info| {
+                            let asks_for_registered_name = matches!(
+                                args[1].view(),
+                                ReprView::Atom(key) if key.atom().as_str() == "registered_name"
+                            );
+                            let info = match (
+                                asks_for_registered_name,
+                                &registered_port_name,
+                                info.view(),
+                            ) {
+                                (true, Some(name), ReprView::Nil) => {
+                                    Term::tuple(vec![args[1].clone(), name.clone()])
+                                }
+                                _ => info,
+                            };
+                            dreamvm_error::NativeOutcome::Return(info)
+                        })
                 }
                 // port_set_data/2 + port_get_data/1 -- the per-port opaque data
                 // slot. Both `erlang:` and `erts_internal:` surfaces accept
@@ -17827,6 +17869,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // re-installed the OWNER's own token (owner-as-sender), which wrongly
         // preserved/bumped the token instead of resetting it.
         if let Some((closed_port, owner)) = port_close_link_exit {
+            ctx.table.unregister_port(&closed_port);
             let trapping = ctx
                 .table
                 .get(&owner)
@@ -23574,6 +23617,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
             BangOpResult::PortClosed { port, owner } => {
+                ctx.table.unregister_port(&port);
                 // OTP: `{Port, closed}` delivered to owner on bang-op close.
                 let closed_msg = dreamvm_port::ops::port_closed_message(&port);
                 let owner_term = Term::pid(dreamvm_term::Pid::new(owner.clone()));

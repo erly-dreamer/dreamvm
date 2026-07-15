@@ -185,13 +185,16 @@ descriptors and create no child, so they do not carry an environment handle.
   send API -- interp-local, no `dreamvm-process`/`-sched` change).
 - `port_connect/2`: transfer port ownership to a new Pid. Registered in BIF
   registry; delivery of `{Port, connected}` to old owner is caller-driven.
-- `port_info/1`: returns
-  `[{name,Charlist},{links,[]},{id,N},{connected,Pid},{input,0},{output,0},{os_pid,N}]`.
-  `name` is a charlist (OTP `buf_to_intlist`), not a binary.
+- `port_info/1`: returns OTP's standard `name`, `links`, `id`, `connected`,
+  `input`, `output`, and `os_pid` entries, prefixed with `registered_name` when
+  the port is registered. `name` is a charlist (OTP `buf_to_intlist`), not a
+  binary; the link, owner, and byte counters are live values.
 - `port_info/2`: returns `{Item, Value}` or `undefined`. Items: `connected`,
   `id`, `name` (charlist), `os_pid`, `links`, plus the `input`/`output`/`memory`/
   `queue_size`/`monitors`/`monitored_by`/`registered_name`/`parallelism`/
-  `locking` keys (some stubbed -- see BEAM-compat deviations).
+  `locking` keys. Registered names come from the node-global process registry;
+  every port-close path releases the name for reuse. The values without an
+  exact DREAM analogue are called out under BEAM-compat deviations.
 - Port message shapes: `{Port, {data, Data}}`, `{Port, eof}`, `{Port, closed}`,
   `{Port, {exit_status, N}}`.
 - **Port data list/binary mode**: live ports retain
@@ -238,6 +241,9 @@ descriptors and create no child, so they do not carry an environment handle.
   Charlist}, ...)` now works when the path is an Erlang charlist (list of
   unicode codepoints). OTP's `os:find_executable/1` returns charlists, so
   this is load-bearing for peer and any OTP code that builds exec paths.
+- **Existing-descriptor ports**: `open_port({fd, In, Out}, Options)` wraps the
+  supplied descriptors without spawning a child, including independent input
+  and output directions and the normal list/binary delivery modes.
 - **Per-VM I/O byte accounting (`dreamvm-resources::io_accounting`)**: feeds
   `erlang:statistics(io) -> {{input, BytesIn}, {output, BytesOut}}`.
   Each VM owns one typed `Arc<IoAccounting>` in `VmRegistries`; every sibling
@@ -342,13 +348,11 @@ descriptors and create no child, so they do not carry an environment handle.
   `ram_file_drv` -- are emulated in-VM, above; this exclusion is about the
   dynamic-load mechanism, not the built-ins.)
 - **`port_control/3`.** Deprecated upstream.
-- **UDP / TCP socket ports.** `inet_drv` is separate; defers to networking
-  stack work (v0.4+).
+- **UDP / TCP socket ports.** Classic and modern sockets belong to
+  `dreamvm-bif-inet`; this crate owns the generic port-driver mechanism.
 
 ### Deferred (with engineering reason)
 
-- **`{fd, In, Out}` open_port mode.** OTP-internal edge case; not needed at v0.6.
-- **Port descriptors / port_set_data / port_get_data.** Niche; no v0.3 consumer.
 - **Criterion benchmark for pipe throughput.** Deferred to C4 (v0.3 benchmark
   chunk). Engineering reason: the benchmark harness lands as a separate chunk to
   avoid scope inflation of the B3 buildout.
@@ -474,20 +478,12 @@ the engineering reason for deferral, and the milestone target.
   | no          | yes | `{Port,eof}` (port may stay open) | `{Port,eof}` |
   | yes         | yes | `{Port,{exit_status,N}}` then `{Port,eof}` | same |
 
-- **`{connect, Pid}` option in `port_command/2`.** Not implemented. OTP supports
-  `port_command(Port, {command, {connect, Pid}})` as a command-form of ownership
-  transfer. The standalone `port_connect/2` BIF is implemented; the command form
-  is deferred as no v0.6 consumer requires it yet.
-
-- **`port_info` `input` / `output` byte counters stubbed at 0.** OTP returns
-  `prt->bytes_in` / `prt->bytes_out` (`erts/emulator/beam/erl_bif_info.c`,
-  `am_input` / `am_output` branches). DREAM does not yet instrument per-port
-  byte counters, so `erlang:port_info(Port, input)` and `(Port, output)` always
-  return `0`. The shape (`{input, N}` / `{output, N}`) is correct; only the
-  value is a stub. Wiring real counters requires threading byte accounting
-  through the stdin-write and stdout-reader paths -- tracked in backlog. The
-  `memory`, `queue_size`, `monitors`, `monitored_by`, `parallelism`, and
-  `locking` keys are similarly stubbed with OTP-faithful shapes.
+- **Port-info values without a direct runtime analogue.** `input`, `output`,
+  `queue_size`, the owner link, and `registered_name` are live values. `memory`
+  is an explicit estimate because DREAM does not use OTP's port allocation
+  layout. `monitors` and `monitored_by` remain empty until port-monitor sets are
+  represented, while `parallelism` and `locking` reflect DREAM's current
+  single-scheduler driver model rather than OTP driver flags.
 
 ## Release-readiness checklist (ADR 0005 7-item walk)
 

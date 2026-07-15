@@ -4550,6 +4550,7 @@ impl Scheduler {
                     // ports that were still open then, but an EOF event can arrive
                     // a slot later.)
                     if matches!(msg, PortMessage::Exit) {
+                        self.kernel.table.unregister_port(&port);
                         self.io.port_table.remove_port(port.id());
                     }
                     continue;
@@ -4566,6 +4567,7 @@ impl Scheduler {
                             ExitReason::Normal,
                         );
                         // The terminated port leaves the table (OTP `terminate_port`).
+                        self.kernel.table.unregister_port(&port);
                         self.io.port_table.remove_port(port.id());
                     }
                     other => {

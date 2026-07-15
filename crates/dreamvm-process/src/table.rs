@@ -6627,6 +6627,34 @@ impl ProcessTable {
             .name_of(&RegName::Pid(pid.clone()))
     }
 
+    /// Look up the name registered by `port`, if any.
+    ///
+    /// Port lifecycle owners use this reverse lookup for `port_info/1,2` and
+    /// to release a registration when the port closes.
+    ///
+    /// OTP citation: `register.c::erts_whereis_name_to_id` stores processes
+    /// and ports in the same node-global registry.
+    pub fn name_of_port(&self, port: &ErlPort) -> Option<AtomIndex> {
+        self.name_registry
+            .read()
+            .expect("name registry poisoned")
+            .name_of(&RegName::Port(port.clone()))
+    }
+
+    /// Remove the name held by `port`, returning it when one was registered.
+    ///
+    /// A port registration has the port's lifetime: every explicit or natural
+    /// close path calls this alongside removing the live port.
+    ///
+    /// OTP citation: `register.c::erts_unregister_name` is called from port
+    /// termination cleanup when `prt->common.u.alive.reg` is set.
+    pub fn unregister_port(&mut self, port: &ErlPort) -> Option<AtomIndex> {
+        self.name_registry
+            .write()
+            .expect("name registry poisoned")
+            .unregister_id(&RegName::Port(port.clone()))
+    }
+
     /// All currently-registered names, order unspecified.
     ///
     /// OTP citation: `register.c::registered_0` -- walks the hash table
@@ -9635,9 +9663,17 @@ mod tests {
 
         assert_eq!(
             t.whereis_name(&name),
-            Some(RegName::Port(port)),
+            Some(RegName::Port(port.clone())),
             "whereis must return the registered port"
         );
+        assert_eq!(
+            t.name_of_port(&port),
+            Some(name.clone()),
+            "name_of_port must return the registered name"
+        );
+        assert_eq!(t.unregister_port(&port), Some(name.clone()));
+        assert_eq!(t.whereis_name(&name), None);
+        assert_eq!(t.name_of_port(&port), None);
     }
 
     #[test]

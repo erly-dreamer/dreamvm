@@ -1047,8 +1047,9 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
 
     // OTP ERTS_PORT_INFO_1_ITEMS order: registered_name (first, omitted if
     // unregistered), name, links, id, connected, input, output, os_pid.
-    // DREAM does not yet track registered_name per port, so we skip it (matches
-    // OTP's "start++" path for unregistered ports).
+    // PortTable does not own the node-global name registry, so this context-free
+    // layer builds the unnamed shape. The interpreter prepends the registered
+    // pair when its ProcessTable reverse lookup finds one.
     let mut pairs = vec![
         // `name` is a charlist in OTP (`buf_to_intlist`), not a binary.
         info_pair("name", string_to_charlist(&port.name)),
@@ -1101,19 +1102,20 @@ pub fn port_info_1(port_term: Term, table: &PortTable) -> Result<Term, Exception
 /// | `connected`      | `port.owner_pid` | real  |
 /// | `id`             | `port.id`        | real  |
 /// | `input`          | `port.bytes_in`  | real  |
-/// | `links`          | link table       | stub [] |
+/// | `links`          | owner link       | real common case |
 /// | `locking`        | driver flags     | stub `port_level` |
-/// | `memory`         | port alloc size  | stub 0 |
+/// | `memory`         | port alloc size  | explicit estimate |
 /// | `monitored_by`   | monitor list     | stub [] |
 /// | `monitors`       | monitor tree     | stub [] |
 /// | `name`           | `port.name`      | real  |
 /// | `os_pid`         | `port.os_pid`    | real  |
 /// | `output`         | `port.bytes_out` | real  |
 /// | `parallelism`    | sched flags      | stub `false` |
-/// | `queue_size`     | output queue     | stub 0 |
-/// | `registered_name`| name registry    | stub [] |
+/// | `queue_size`     | output queue     | real  |
+/// | `registered_name`| process registry | supplied by interpreter |
 ///
-/// Stubs are documented with the OTP line that drives the real value.
+/// Approximations and unrepresented values are documented with the OTP line
+/// that drives the reference value.
 /// Returns `undefined` for an unknown key (OTP: `THE_NON_VALUE` path at
 /// `erl_bif_info.c` line 3895).
 /// Returns `undefined` if the port is not open (dead port).
@@ -1160,7 +1162,9 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
 
         // `registered_name` -- atom if registered, `[]` (empty list) if not.
         // OTP: `erl_bif_info.c` line 3810: returns `NIL` when `reg == NULL`.
-        // DREAM has no per-port name registry yet; always returns `[]`.
+        // The node-global registry belongs to ProcessTable. This context-free
+        // function returns the unnamed sentinel; the live interpreter
+        // intercept replaces it with `{registered_name, Name}` when needed.
         "registered_name" => Term::nil(),
 
         // --- stub keys (not yet tracked by DREAM) ---
@@ -1253,8 +1257,8 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
     // `{registered_name, Name}`.  This mirrors the `process_info` quirk.
     // OTP: `erl_bif_info.c` `erts_bld_port_info` `am_registered_name` branch --
     // `if (reg) res = {registered_name, reg->name}; else return NIL;`.
-    // DREAM has no per-port name registry yet, so an unnamed port always hits
-    // the bare-`[]` path.
+    // The live interpreter intercept owns the ProcessTable reverse lookup and
+    // replaces this sentinel for a registered port.
     if item_str == "registered_name" {
         return Ok(value);
     }

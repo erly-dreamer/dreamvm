@@ -658,6 +658,15 @@ fn natural_child_eof_delivers_exit_signal_to_trapping_owner() {
         .port_table_mut()
         .open_port(&cfg, owner.clone(), &handle)
         .expect("open /bin/true port");
+    let port_name = sched
+        .process_table()
+        .atom_table()
+        .intern("natural_eof_port")
+        .expect("intern port name");
+    sched
+        .process_table_mut()
+        .register_port(port_name.clone(), port.clone())
+        .expect("register live port");
 
     // A spinner keeps run_one slotting while the reader task observes EOF.
     let atom_table = AtomTable::default();
@@ -697,6 +706,11 @@ fn natural_child_eof_delivers_exit_signal_to_trapping_owner() {
     assert!(
         !sched.port_table_mut().port_erl_ids().any(|id| id == port),
         "the EOF'd port must be removed from the port table"
+    );
+    assert_eq!(
+        sched.process_table().whereis_name(&port_name),
+        None,
+        "natural EOF must release the port's registered name"
     );
 
     sched

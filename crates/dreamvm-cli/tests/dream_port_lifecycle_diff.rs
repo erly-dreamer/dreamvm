@@ -33,8 +33,9 @@
 //!   `sys_drivers.c::port_inp_failure` (`dd->alive == 1`).
 //!
 //! - **Port command options and names are real.** Port BIFs accept a
-//!   registered port name. `port_command/3` rejects unknown options, reports
-//!   `notsup` for `force` when the driver has no soft-busy support, and accepts
+//!   registered port name, `port_info/1,2` report it, and closing the port frees
+//!   it for reuse. `port_command/3` rejects unknown options, reports `notsup`
+//!   for `force` when the driver has no soft-busy support, and accepts
 //!   `nosuspend`. The raw `erts_internal` call returns its sentinel atoms;
 //!   the public wrapper turns them into exceptions.
 //!
@@ -221,8 +222,20 @@ fn port_command_options_and_registered_names_match_otp() {
          \x20\x20\x20\x20Raw = [erts_internal:port_command(named_cat_port, <<\"x\">>, [bogus]),\n\
          \x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_command(named_cat_port, <<\"x\">>, [nosuspend | bogus]),\n\
          \x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_command(named_cat_port, <<\"x\">>, [force])],\n\
-         \x20\x20\x20\x20io:format(\"public=~p raw=~p~n\", [Public, Raw]),\n\
+         \x20\x20\x20\x20Info = [erlang:port_info(P, registered_name),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20erlang:port_info(named_cat_port, registered_name),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20lists:keyfind(registered_name, 1, erlang:port_info(P))],\n\
+         \x20\x20\x20\x20io:format(\"public=~p raw=~p info=~p~n\", [Public, Raw, Info]),\n\
          \x20\x20\x20\x20true = port_close(named_cat_port),\n\
+         \x20\x20\x20\x20undefined = whereis(named_cat_port),\n\
+         \x20\x20\x20\x20P2 = open_port({spawn_executable, \"/bin/cat\"}, []),\n\
+         \x20\x20\x20\x20true = register(named_cat_port, P2),\n\
+         \x20\x20\x20\x20true = port_close(P2),\n\
+         \x20\x20\x20\x20P3 = open_port({spawn_executable, \"/bin/cat\"}, []),\n\
+         \x20\x20\x20\x20true = register(bang_close_port, P3),\n\
+         \x20\x20\x20\x20P3 ! {self(), close},\n\
+         \x20\x20\x20\x20receive {P3, closed} -> ok after 1500 -> erlang:error(close_timeout) end,\n\
+         \x20\x20\x20\x20undefined = whereis(bang_close_port),\n\
          \x20\x20\x20\x20halt(0).\n\
          capture(Fun) -> try Fun() catch error:Reason -> Reason end.\n",
     );
@@ -245,7 +258,12 @@ fn port_death_propagates_link_exit_like_otp() {
          main(_) ->\n\
          \x20\x20\x20\x20process_flag(trap_exit, true),\n\
          \x20\x20\x20\x20P = open_port({spawn_executable, \"/bin/sh\"}, [exit_status, use_stdio, {args, [\"-c\", \"exit 3\"]}]),\n\
+         \x20\x20\x20\x20true = register(natural_exit_port, P),\n\
          \x20\x20\x20\x20Msgs = collect(P, [], 2),\n\
+         \x20\x20\x20\x20undefined = whereis(natural_exit_port),\n\
+         \x20\x20\x20\x20P2 = open_port({spawn_executable, \"/bin/cat\"}, []),\n\
+         \x20\x20\x20\x20true = register(natural_exit_port, P2),\n\
+         \x20\x20\x20\x20true = port_close(P2),\n\
          \x20\x20\x20\x20io:format(\"msgs=~p~n\", [Msgs]),\n\
          \x20\x20\x20\x20halt(0).\n\
          collect(_P, Acc, 0) -> lists:reverse(Acc);\n\
@@ -255,6 +273,42 @@ fn port_death_propagates_link_exit_like_otp() {
          \x20\x20\x20\x20\x20\x20\x20\x20{'EXIT', P, R} -> collect(P, [{exit_signal, R} | Acc], N - 1)\n\
          \x20\x20\x20\x20after 1500 -> lists:reverse(Acc)\n\
          \x20\x20\x20\x20end.\n",
+    );
+}
+
+/// A name registered to a port is released when the owning process exits and
+/// scheduler cleanup closes that port.
+#[test]
+fn owner_exit_releases_registered_port_name_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: owner_exit_releases_registered_port_name_like_otp requires mise OTP 29.0.1"
+        );
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "owner_name_cleanup",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20Parent = self(),\n\
+         \x20\x20\x20\x20{Owner, Ref} = spawn_monitor(fun() ->\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20P = open_port({spawn_executable, \"/bin/cat\"}, []),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20true = register(owner_exit_port, P),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20Parent ! ready,\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20receive stop -> ok end\n\
+         \x20\x20\x20\x20end),\n\
+         \x20\x20\x20\x20receive ready -> ok after 1500 -> erlang:error(ready_timeout) end,\n\
+         \x20\x20\x20\x20exit(Owner, kill),\n\
+         \x20\x20\x20\x20receive {'DOWN', Ref, process, Owner, killed} -> ok\n\
+         \x20\x20\x20\x20after 1500 -> erlang:error(down_timeout) end,\n\
+         \x20\x20\x20\x20undefined = whereis(owner_exit_port),\n\
+         \x20\x20\x20\x20P2 = open_port({spawn_executable, \"/bin/cat\"}, []),\n\
+         \x20\x20\x20\x20true = register(owner_exit_port, P2),\n\
+         \x20\x20\x20\x20true = port_close(P2),\n\
+         \x20\x20\x20\x20io:format(\"released=true~n\"),\n\
+         \x20\x20\x20\x20halt(0).\n",
     );
 }
 

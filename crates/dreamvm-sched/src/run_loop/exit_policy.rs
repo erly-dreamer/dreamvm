@@ -52,7 +52,10 @@ impl Scheduler {
 
         let term_pid = dreamvm_term::Pid::new(pid.clone());
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            self.io.port_table.close_ports_for_owner(pid, &handle);
+            let closed_ports = self.io.port_table.close_ports_for_owner(pid, &handle);
+            for (port, _) in closed_ports {
+                self.kernel.table.unregister_port(&port);
+            }
             // Release every socket owned by the dying process.
             dreamvm_bif_inet::close_owned_sockets_for_owner(
                 &self.env.tcp_registry,
