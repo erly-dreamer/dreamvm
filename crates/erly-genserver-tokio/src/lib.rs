@@ -1,50 +1,113 @@
-//! Thin async bridge over `erly-genserver-core`.
+//! Host a Rust-side `gen_server` on `erly-node-tokio`'s async runtime.
 //!
-//! `erly-genserver-tokio` wires the substrate-generic gen_server model from
-//! `erly-genserver-core` onto `erly-node-tokio`'s async runtime. It adds only
-//! the async-specific pieces on top of the shared core:
+//! This crate is the async sibling in the gen_server family. It adds an
+//! async callback trait ([`AsyncGenServer`]) and a ready-made drive loop
+//! ([`spawn_genserver`]) on top of the substrate-generic
+//! `erly-genserver-core` model, and re-exports that crate's full public
+//! surface so consumers of `erly-genserver-tokio` do not need a second
+//! dependency to name the callback and dispatch types.
 //!
-//! - The [`AsyncGenServer`] callback trait with async methods (`init`,
-//!   `handle_call`, `handle_cast`, `handle_info`, `handle_sys`, `terminate`)
+//! ## Quick start
+//!
+//! Implement the [`AsyncGenServer`] callback trait, then call
+//! [`spawn_genserver`] to allocate a pid, run `init`, and drive the mailbox
+//! loop as a tokio task:
+//!
+//! ```ignore
+//! use erly_etf::Term;
+//! use erly_genserver_tokio::{
+//!     AsyncGenServer, CallReply, CastReply, InfoReply, spawn_genserver,
+//! };
+//! use erly_node_tokio::{GenCallEnvelope, Node};
+//! use erly_symbols::Atom;
+//!
+//! // 1. Implement the async callbacks (see `erly-genserver-core` for the
+//! //    reply enums).
+//! struct EchoServer;
+//! impl AsyncGenServer for EchoServer {
+//!     type State = u64;
+//!     async fn init(_args: Term) -> Result<u64, Term> { Ok(0) }
+//!     async fn handle_call(state: u64, _env: GenCallEnvelope)
+//!         -> CallReply<u64> { /* ... */ }
+//!     async fn handle_cast(state: u64, _msg: Term)
+//!         -> CastReply<u64> { /* ... */ }
+//!     async fn handle_info(state: u64, _msg: Term)
+//!         -> InfoReply<u64> { /* ... */ }
+//! }
+//!
+//! // 2. Spawn the named process. `spawn_genserver` allocates the pid, runs
+//! //    `init`, and spawns the drive loop as a tokio task.
+//! # async fn run(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
+//! let pid = spawn_genserver::<EchoServer>(
+//!     node, Atom::known("echo"), Term::Nil,
+//! ).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The example uses `ignore` because it needs a concrete [`AsyncGenServer`]
+//! implementation and a populated `Node` that the caller supplies.
+//!
+//! ## Background
+//!
+//! OTP's `gen_server` is the canonical server behaviour: a process that
+//! holds state, answers synchronous `call` requests, accepts asynchronous
+//! `cast` messages, and reacts to arbitrary `info` messages. The callback
+//! return shapes tell the drive loop whether to reply, continue, arm a
+//! timeout, hibernate, or stop.
+//!
+//! The callback shapes, event routing, and reply application live in
+//! `erly-genserver-core`, which is substrate-generic: it depends on no
+//! specific runtime. The `NodeSubstrate` trait (in `erly-node-substrate`)
+//! supplies the primitives the model needs: spawn a named pid, deliver to a
+//! mailbox, reply to a `gen_call`, arm and cancel timers. This crate wires
+//! that model to `erly-node-tokio`'s async `Node`; the
+//! `erly-genserver-blocking` sibling wires it to the blocking node.
+//!
+//! If you are coming from Rust and have not worked with the BEAM: a
+//! `gen_server` is roughly an actor with a typed message protocol. The
+//! `call` / `cast` distinction maps to request/response versus
+//! fire-and-forget. State lives in the process, not shared; each event is
+//! handled in turn against the current state.
+//!
+//! ## Main entry points
+//!
+//! - [`spawn_genserver`] - the async entry point. Allocates a pid via the
+//!   substrate seam, calls `G::init`, and spawns the drive loop as a tokio
+//!   task. Returns the allocated `Pid` on success.
+//! - [`AsyncGenServer`] - the async callback trait (`init`, `handle_call`,
+//!   `handle_cast`, `handle_info`, `handle_sys`, `terminate`), each
 //!   returning `impl Future + Send`.
-//! - [`spawn_genserver`]: the async entry point (allocates a pid via the
-//!   substrate seam, calls `G::init`, spawns the drive loop as a tokio task).
+//! - [`handle_node_event`] - feed one `NodeEvent` (peer connect or
+//!   disconnect) through the gen_server callbacks. Use it from a custom
+//!   drive loop.
+//! - [`CallReply`], [`CastReply`], [`InfoReply`], [`SysReply`],
+//!   [`Outcome`], [`ApplyResult`], [`classify`], [`apply_outcome`], and
+//!   [`GenServerError`] are re-exported from `erly-genserver-core` so
+//!   consumers name them without a second dependency.
 //!
-//! All other public items -- the reply enums ([`CallReply`], [`CastReply`],
-//! [`InfoReply`], [`SysReply`]), routing types, mapper helpers, and error
-//! type -- are re-exported from `erly-genserver-core` so consumers of
-//! `erly-genserver-tokio` get them without an extra dep.
+//! ## Related crates
 //!
-//! ## Parity with the blocking sibling
+//! - `erly-genserver-core` - the substrate-generic callback model and
+//!   dispatch primitives this crate drives.
+//! - `erly-genserver-blocking` - blocking sibling over `erly-node-blocking`.
+//! - `erly-node-tokio` - the async `Node` runtime this crate drives over.
 //!
-//! As of this crate's current version, `erly-genserver-tokio` reaches full
-//! behavioural parity with `erly-genserver-blocking`:
+//! ## Runtime stance and limitations
 //!
-//! - `handle_sys` with a default-ignore implementation (matching
-//!   [`GenServer::handle_sys`](erly_genserver_core::GenServer::handle_sys)).
-//! - `SubstrateEvent`-based routing via core's [`classify`] (identical
-//!   semantics across sync and async siblings; routing drift is eliminated).
-//! - OTP-faithful `terminate_local` init teardown on `G::init` failure.
-//! - Killed-mailbox interception: `MailboxEvent::Killed` is intercepted before
-//!   the `SubstrateEvent::from` conversion (which would map it to `Exit` and
-//!   misroute it to `handle_info`). The real exit reason is forwarded verbatim
-//!   to `terminate`, matching OTP's `gen_server.erl:2377-2379`.
+//! Tokio. [`spawn_genserver`] must be called from within a tokio runtime
+//! context; the drive loop is spawned on the current runtime as a tokio
+//! task. The built-in drive loop pumps node events (peer connect and
+//! disconnect) on every iteration: `SubstrateEvent::NodeUp` and `NodeDown`
+//! are delivered to `handle_info` as `{nodeup, NodeName}` and
+//! `{nodedown, NodeName}` terms.
 //!
-//! ## Node events in the convenience driver
-//!
-//! [`spawn_genserver`]'s built-in drive loop pumps node events (peer
-//! connect/disconnect) via [`handle_node_event`] on every iteration, using
-//! `Node::pending_events_notified` so the `select!` wakes promptly without
-//! a polling tick. `SubstrateEvent::NodeUp` / `NodeDown` are delivered to
-//! `handle_info` as `{nodeup, NodeName}` / `{nodedown, NodeName}` terms,
-//! matching OTP gen_server behaviour.
-//!
-//! ## Layer
-//!
-//! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Depends on
-//! `erly-genserver-core` (8, same-layer DAG per ADR 0009) and
-//! `erly-node-tokio` (7). See `docs/crates/erly-genserver-tokio.md` for full
-//! scope.
+//! The receive-timeout leg (a callback returning `{noreply, State,
+//! Timeout}`) requires a substrate that hosts a timer engine.
+//! `erly-node-tokio`'s `Node` does not, so arming a timeout panics rather
+//! than silently dropping it. The timeout surface is usable on a
+//! timer-hosting substrate, which drives its own loop over the same core
+//! primitives. No feature flags.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

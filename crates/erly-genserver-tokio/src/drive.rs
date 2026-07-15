@@ -1,4 +1,18 @@
 //! The async gen_server drive loop and [`spawn_genserver`] entry point.
+//!
+//! [`spawn_genserver`] is the async entry point: it allocates a pid via the
+//! substrate seam, runs `G::init`, and spawns the drive loop as a tokio
+//! task. The drive loop awaits mailbox and node events via `tokio::select!`,
+//! converts each into a `SubstrateEvent`, and threads it through the
+//! substrate-neutral [`classify`] + [`apply_outcome`] from `erly-genserver-core`
+//! with `.await` on each callback. A foreign runtime writes its own loop
+//! over the same core functions; only the waiting differs.
+//!
+//! [`handle_node_event`] is the helper for consumers writing their own drive
+//! loops: it maps `NodeEvent::PeerConnected` / `PeerDisconnected` onto
+//! `SubstrateEvent::NodeUp` / `NodeDown`, then threads them through
+//! [`classify`] + [`apply_outcome`] exactly as mailbox events are. Other
+//! `NodeEvent` variants are silently ignored.
 
 use std::future::Future;
 
@@ -39,17 +53,14 @@ fn normal_atom() -> Term {
 ///   [`handle_info`](Self::handle_info)
 /// - `SubstrateEvent::SysCall` -> [`handle_sys`](Self::handle_sys)
 ///
-/// The `decode_gen_call` fallback for raw `MailboxEvent::Message` is dropped:
-/// the node now delivers inbound `'$gen_call'` as the structured
-/// `MailboxEvent::GenCall`, so re-decoding is redundant.
-///
 /// # Killed mailbox
 ///
 /// `MailboxEvent::Killed` is intercepted before the `SubstrateEvent::from`
 /// conversion (which would map it to `Exit`). When the mailbox is killed,
 /// `terminate` is called with the real exit reason and the drive loop exits
-/// immediately. This matches OTP's `gen_server` behaviour (gen_server.erl:
-/// 2377-2379: `{'EXIT',Parent,Reason} -> terminate(..., Reason, ...)`).
+/// immediately. This mirrors OTP's `gen_server`, which forwards the parent
+/// EXIT signal's reason verbatim to `terminate` rather than routing it
+/// through `handle_info`.
 ///
 /// # EXIT signals
 ///
@@ -81,9 +92,8 @@ pub trait AsyncGenServer: Send + 'static {
     /// The receive-timeout to arm immediately after a successful [`init`](Self::init),
     /// OTP's `init` return `{ok, State, Timeout}`.
     ///
-    /// Default: [`Timeout::Infinity`] (no init-time timer). Mirrors the blocking
-    /// [`GenServer::init_timeout`](erly_genserver_core::GenServer::init_timeout);
-    /// a pure decision from the initialised state, so it is **not** async.
+    /// Default: [`Timeout::Infinity`] (no init-time timer). This is a pure
+    /// decision from the initialised state, so it is **not** async.
     fn init_timeout(_state: &Self::State) -> Timeout
     where
         Self: Sized,
@@ -123,9 +133,7 @@ pub trait AsyncGenServer: Send + 'static {
     /// Handle an inbound `sys`-protocol message.
     ///
     /// Default: ignore all sys messages (the peer's `sys:` call times out).
-    /// Override to answer `sys:get_state`, `sys:get_status`, etc. Mirrors the
-    /// blocking [`GenServer::handle_sys`](erly_genserver_core::GenServer::handle_sys)
-    /// default.
+    /// Override to answer `sys:get_state`, `sys:get_status`, etc.
     fn handle_sys(
         state: Self::State,
         _message: SystemMessage,
@@ -219,13 +227,14 @@ pub async fn spawn_genserver<G: AsyncGenServer>(
 /// Async dispatch: route one [`SubstrateEvent`] through the [`AsyncGenServer`]
 /// callbacks into an [`Outcome`].
 ///
-/// Mirrors the sync `dispatch_event` in `erly-genserver-core` exactly, with
-/// `.await` on each callback. The routing decision comes from core's [`classify`]
-/// so no routing logic is duplicated here.
+/// The routing decision comes from core's [`classify`], so this function
+/// holds no routing logic of its own: it awaits each callback and packages
+/// the result via the appropriate `outcome_from_*` helper.
 ///
-/// Not part of the public API: the convenience driver is spawned internally by
-/// [`spawn_genserver`]. A BYO async loop may call this directly from within the
-/// crate.
+/// Internal to the crate: the convenience driver calls this from inside
+/// [`spawn_genserver`]'s task. A custom drive loop over the same core
+/// primitives would call [`classify`] and the `outcome_from_*` helpers
+/// directly.
 pub(crate) async fn dispatch_async<G: AsyncGenServer>(
     event: SubstrateEvent,
     state: G::State,
@@ -249,8 +258,6 @@ pub(crate) async fn dispatch_async<G: AsyncGenServer>(
 /// Feed one [`NodeEvent`] (from [`Node::pending_events_notified`] + drain)
 /// through the gen_server callbacks, routing peer lifecycle onto
 /// `SubstrateEvent::NodeUp` / `NodeDown`.
-///
-/// Symmetric to `erly-genserver-blocking::handle_node_event`:
 ///
 /// - [`NodeEvent::PeerConnected`] -> [`SubstrateEvent::NodeUp`]
 /// - [`NodeEvent::PeerDisconnected`] -> [`SubstrateEvent::NodeDown`] with
