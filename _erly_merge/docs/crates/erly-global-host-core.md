@@ -105,6 +105,15 @@ rest of the host fleet. ADR 0031 provides for `erly-<capability>-host-core`
 
 ### Out of scope
 
+#### Out of domain
+
+- **`global:send/3` with resolver**: OTP 23+ `send/3` with a custom
+  resolver is a function-dispatch indirection layer above the registry, not
+  local-registry state. Not part of this crate's concern.
+- **Thread ownership**: the host does not own or spawn threads. Thread-model
+  concerns live at the `-blocking` / `-tokio` bridge tier, not in the
+  substrate-generic core.
+
 #### Deferred (with engineering reason)
 
 - **Cluster-wide lock-set protocol**: the full OTP `global` protocol
@@ -113,15 +122,15 @@ rest of the host fleet. ADR 0031 provides for `erly-<capability>-host-core`
   name-collision resolution. Implementing this requires: (a) `NodeEvent`
   extensions to expose `GlobalProtocol` phase data to the host, (b)
   per-node name-list exchange and collision detection, (c) the lock-set
-  quorum logic (`global.erl:1148-1200`), and (d) version negotiation across
+  quorum logic (`set_lock_on_nodes` / `check_replies`,
+  `global.erl:1765-1795`), and (d) version negotiation across
   OTP 23-29 (the `global` protocol changed in OTP 23 with `Names_ext` and
-  again in OTP 25 with `data_publisher`). Engineering cost is substantial.
-  Trigger: a caller that needs cluster-wide name registration from a
-  Rust-side `global` participant.
+  again in OTP 25 with `data_publisher`). Engineering cost is substantial;
+  the four subsystems are each non-trivial and none has landed yet.
 - **`global:register_name/3` with resolve function**: OTP allows a custom
   conflict-resolution function. Not available at v0.1 (local-only, no
-  conflicts to resolve). Trigger: cluster-wide lock-set protocol lands
-  (conflict resolution is only meaningful with cluster-wide state).
+  conflicts to resolve). Blocked on the cluster-wide lock-set protocol
+  above (conflict resolution is only meaningful with cluster-wide state).
 - **`global:trans/3,4`**: the `trans` global lock primitive. Requires the
   lock-set protocol above.
 - **Monitor-based departure detection**: OTP's `global` monitors registered
@@ -132,17 +141,8 @@ rest of the host fleet. ADR 0031 provides for `erly-<capability>-host-core`
   `None` / `NotRegistered`), and `register_name` overwrites a name held by
   a dead local pid. The remaining gap versus OTP is purely the eager cleanup
   (`registered_count`/`registered_names` may include a since-dead entry
-  until it is overwritten or unregistered). Trigger: cluster-wide protocol
-  lands (brings monitoring with it).
-
-#### Out of domain
-
-- **`global:send/3` with resolver**: OTP 23+ `send/3` with a custom
-  resolver is a function-dispatch indirection layer above the registry, not
-  local-registry state. Not part of this crate's concern.
-- **Thread ownership**: the host does not own or spawn threads. Thread-model
-  concerns live at the `-blocking` / `-tokio` bridge tier, not in the
-  substrate-generic core.
+  until it is overwritten or unregistered). Blocked on the cluster-wide
+  protocol, which brings the monitoring infrastructure with it.
 
 ---
 
