@@ -3,9 +3,11 @@
 **Status:** anticipated (further out than `erly-file-host` / the
 `NodeSubstrate` seam; sequenced in the host tier of the concurrency
 buildout, after the supervisor / gen_server host primitives it composes
-exist). The mutating-lifecycle sibling of the query-only
-`erly-app-runtime` codec. Ships as `erly-app-control-{blocking,tokio}`
-per ADR 0031 / 0032; this doc covers the family.
+exist). The local application-controller host on a `NodeSubstrate`:
+owns the loaded-application table, the application-master + top
+supervisor lifecycle, dependency-ordered boot, and restart-type
+semantics. Ships as `erly-app-control-{blocking,tokio}` per ADR
+0031 / 0032; this doc covers the family.
 
 **Layer:** 8 (host tier; depends on `erly-node-substrate` at layer 6 and
 the matching Node at layer 7, per ADR 0031 + ADR 0034; composes the
@@ -26,35 +28,33 @@ supported range; `optional_applications` is OTP-24+).
 
 ## What this crate is
 
-`erly-app-runtime` is the **query-only** codec for the OTP `application`
-module (`which_applications`, `loaded_applications`, `get_all_env`,
-`get_key`, ...). Its scope doc explicitly declares the *mutating*
-lifecycle out of scope and names the future home:
+`erly-app-control` is the **local application-controller host**: it owns
+the loaded-application table, the started-application set, the per-
+application application-master + top supervisor, the dependency-ordered
+start sequencing (`ensure_all_started`), and the
+permanent/transient/temporary restart-type semantics -- the OTP
+`application_controller` / `application_master` logic, hosted on a
+`NodeSubstrate`.
 
-> **Mutating application lifecycle.** `application:load/1,2`,
-> `unload/1`, `start/1,2`, `stop/1`, `ensure_all_started/1,2,3`,
-> `ensure_started/1,2`, `takeover/2`, `permit/2`, `set_env/...`,
-> `unset_env/...` are out of scope. This is a *runtime-only-query*
-> crate; mutating the application lifecycle belongs to a
-> `erly-app-control` sibling earned by a consumer profile (deploy
-> automation, controlled restarts) that does not yet exist.
-
-That consumer profile now exists: a Rust-side BEAM node  that
-must *drive* `application:load` / `start` / `stop` to boot a real OTP
-application tree. `erly-app-control` is the **local application
-controller** host: it owns the loaded-application table, the started-
-application set, the per-application application-master + top
-supervisor, the dependency-ordered start sequencing
-(`ensure_all_started`), and the start/permanent/transient/temporary
-restart-type semantics -- the OTP `application_controller` /
-`application_master` logic, hosted on the node substrate.
+This is a **different architecture** from the remote-RPC codec, which is
+the legitimate split reason (scope-and-completeness.md, "BIF codec
+completeness"). The remote-RPC application surface -- calling
+`application:start/1` / `stop/1` / `load/1` / `set_env/...` on a *peer*
+node over dist -- belongs in the `erly-app-runtime` codec (Layer 4,
+sans-io), which carries those mutation BIFs as Known gaps in-domain. This
+crate is the *local* controller: it hosts the application-master process,
+drives the top supervisor via `erly-supervisor-host`, and runs the
+dependency-ordered boot a BYO-substrate runtime calls to bring up
+`kernel` / `stdlib` / `sasl` and then the user application. Same OTP
+module, two architectures: a Layer 4 codec for the peer-RPC case, a
+Layer 8 host for the local-controller case.
 
 Per the erly-first policy and the north-star convergence
 (`06-concurrency-direction.md` audience #2 + the pure-Rust BEAM VM
-vision): the application-controller *logic* is generic OTP semantics, so
-it converges into erly over time. the consumer's own Rust application controller
-is *temporary-pending-convergence*, not a permanent fork; this crate is
-the durable home the logic converges into.
+vision): application-controller *logic* is generic OTP semantics, so it
+converges into erly over time. A BYO-substrate runtime's own Rust
+application controller is *temporary-pending-convergence*, not a
+permanent fork; this crate is the durable home the logic converges into.
 
 ## Scope
 
@@ -78,8 +78,9 @@ the durable home the logic converges into.
   failure (the OTP `ensure_all_started` semantics). This is the
   operation a BYO-substrate runtime calls to boot `kernel` / `stdlib` / `sasl` and then
   the user app.
-- **`set_env` / `unset_env` / `get_env`-write-path** -- the mutating
-  environment surface (the query side stays in `erly-app-runtime`).
+- **`set_env` / `unset_env`** -- mutating the local controller's
+  application-env table (the query side stays in `erly-app-runtime`; the
+  remote-RPC `set_env` on a peer belongs there too, as a Known gap).
 - **Application restart types** -- `permanent` / `transient` /
   `temporary` and the node-level consequence when a `permanent`
   application's master exits (the application controller's escalation).
@@ -98,20 +99,27 @@ the durable home the logic converges into.
   `get_key`, ...) -- stays in `erly-app-runtime` (out-of-domain here;
   this crate composes it for the reads the controller needs internally,
   it does not re-implement it).
+- **Remote-RPC application mutation** (calling
+  `application:start/1` / `stop/1` / `load/1` / `set_env/...` on a
+  *peer* node over dist) -- belongs in the `erly-app-runtime` codec
+  (Layer 4, sans-io), which carries those mutation BIFs as Known gaps.
+  This crate is the *local* controller on `NodeSubstrate`; the peer-RPC
+  case is a different architecture, which is the legitimate split reason
+  (scope-and-completeness.md, "BIF codec completeness"). Out-of-domain.
 - **The `.app` *parsing*** -- `erly-app-resource` owns the
   `{application, Name, Props}` spec parse (out-of-domain). This crate
   consumes the parsed spec.
 - **The `.boot` script executor** -- driving an OTP boot script
   (`init` / kernel bootstrap via a `.boot` interpreter) is a
-  *VM-substrate* concern (the consumer owns the executor, consuming
+  *VM-substrate* concern (the caller owns the executor, consuming
   `erly-boot-script`'s parser). `erly-app-control` is the
   application-controller *logic* the boot script eventually calls into;
   the executor that sequences a `.boot` file is not this crate.
-  (Out-of-domain; see the boundary doctrine -- VM substrate is the consumer,
-  generic OTP-service logic is erly.)
+  (Out-of-domain; see the boundary doctrine -- VM substrate is the
+  caller, generic OTP-service logic is erly.)
 - **The VM-side BIF wiring** -- registering the `application:` BIFs and
-  the `application_controller` / `application_master` processes in
-  the consumer's dispatch table is the consumer's thin wrapper, not this crate.
+  the `application_controller` / `application_master` processes in the
+  caller's dispatch table is the caller's thin wrapper, not this crate.
 - **Salsa, the analysis tier** (ADR 0003 / out-of-domain).
 
 ## Design notes
@@ -123,11 +131,11 @@ to concrete `erly-node`. The application master is a process it spawns
 (`spawn_local`), the top supervisor is an `erly-supervisor-host` it
 composes (itself substrate-generic), and the controller registration /
 gen_call replies go through the substrate's `register` /
-`reply_gen_call`. A BYO-runtime  gets the whole
+`reply_gen_call`. A BYO-substrate runtime gets the whole
 application-lifecycle logic by implementing `NodeSubstrate` once. This
-is the keystone of the north-star convergence: the consumer's temporary Rust
-application controller is *replaced* by this crate on the substrate, not
-forked from it.
+is the keystone of the north-star convergence: a BYO-substrate runtime's
+temporary Rust application controller is *replaced* by this crate on the
+substrate, not forked from it.
 
 ### Composes the supervisor host, not a fork of it
 
@@ -158,7 +166,7 @@ drives, not by the controller plumbing. No benchmark earned at v0.1
 
 ## Trust model
 
-Host tier. The controller acts on `.app` specs the consumer's own
+Host tier. The controller acts on `.app` specs the caller's own
 toolchain produced and on lifecycle requests from authenticated peers /
 the local VM. Malformed specs surface as typed `AppControlError`, not
 panics. No adversarial hardening (trust-model discipline).
@@ -188,11 +196,13 @@ panics. No adversarial hardening (trust-model discipline).
    faithful shape, settled when the start/2 path is built.
 2. **`takeover` / `permit` / distributed application** -- the
    distributed-application failover surface (`takeover/2`, `permit/2`,
-   the `kernel` `distributed` config) is in-domain long-term but a
-   distinct, heavier protocol. Deferred-with-trigger: a consumer doing
-   distributed-application failover (the consumer's single-node boot does not
-   need it).
+   the `kernel` `distributed` config) is in-domain but a distinct
+   multi-node coordination protocol (failover handoff across cluster
+   peers) separate from the single-node load/start/stop lifecycle this
+   host targets at v0.1. Deferred: modeling the distributed failover
+   handshake is a larger surface than the v0.1 single-node boot
+   controller; revisit when the host models cluster-peer coordination.
 3. **Boundary with the `.boot` executor** (see Out of scope) -- the
    exact handoff between a VM's boot-script interpreter and this crate's
-   controller surface; coordinated with the the consumer-side boot-executor
+   controller surface; coordinated with the caller-side boot-executor
    design.
