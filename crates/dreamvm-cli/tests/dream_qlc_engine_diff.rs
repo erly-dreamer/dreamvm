@@ -511,18 +511,11 @@ fn dream_qlc_engine_matches_otp() {
         eprintln!("skip: dream_qlc_engine_matches_otp requires mise OTP 29.0.1");
         return;
     };
-    let dir = std::env::temp_dir().join(format!(
-        "dream-qlc-engine-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).expect("mkdir qlc temp");
+    let scratch = tempfile::tempdir().expect("create qlc tempdir");
+    let dir = scratch.path();
 
-    otp_compile_driver(&otp_root, &dir);
-    let runner = write_runner(&dir);
+    otp_compile_driver(&otp_root, dir);
+    let runner = write_runner(dir);
 
     // Sanity gate: OTP 29.0.1 must run the whole battery and emit a non-trivial
     // set of result lines. An empty / short result means the driver broke.
@@ -537,7 +530,6 @@ fn dream_qlc_engine_matches_otp() {
 
     // The contract: DREAM matches OTP line-for-line across the whole battery.
     let dream_lines = run_escript(&dream_bin(), &["escript"], &runner, &otp_root);
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM qlc engine result diverged from OTP 29.0.1 (a divergence routes \
@@ -556,15 +548,8 @@ fn dream_qlc_escript_source_compile_matches_otp() {
         eprintln!("skip: dream_qlc_escript_source_compile_matches_otp requires mise OTP 29.0.1");
         return;
     };
-    let dir = std::env::temp_dir().join(format!(
-        "dream-qlc-smoke-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).expect("mkdir qlc smoke temp");
+    let scratch = tempfile::tempdir().expect("create qlc smoke tempdir");
+    let dir = scratch.path();
     let script = dir.join("qlc_smoke.escript");
     std::fs::write(&script, SMOKE_ESCRIPT).expect("write smoke escript");
 
@@ -576,7 +561,6 @@ fn dream_qlc_escript_source_compile_matches_otp() {
     );
 
     let dream_lines = run_escript(&dream_bin(), &["escript"], &script, &otp_root);
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM qlc escript source-compile diverged from OTP 29.0.1"

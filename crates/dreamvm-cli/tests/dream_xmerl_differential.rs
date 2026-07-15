@@ -359,16 +359,9 @@ fn dream_xmerl_matches_otp() {
         eprintln!("skip: dream_xmerl_matches_otp requires mise OTP 29.0.1");
         return;
     };
-    let dir = std::env::temp_dir().join(format!(
-        "dream-xmerl-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).expect("mkdir xmerl temp");
-    let script = write_battery(&dir);
+    let scratch = tempfile::tempdir().expect("create xmerl tempdir");
+    let dir = scratch.path();
+    let script = write_battery(dir);
 
     // Sanity gate: OTP 29.0.1 must run the whole battery and emit a non-trivial
     // set of result lines. An empty / short result means the driver broke.
@@ -383,7 +376,6 @@ fn dream_xmerl_matches_otp() {
 
     // The contract: DREAM matches OTP line-for-line across the whole battery.
     let dream_lines = run_escript(&dream_bin(), &["escript"], &script, &otp_root);
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM xmerl result diverged from OTP 29.0.1 (a divergence routes into \
