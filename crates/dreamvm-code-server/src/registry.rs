@@ -52,7 +52,7 @@ use dreamvm_process::{ExitReason, ProcessTable, Signal};
 use erly_symbols::{Atom, Pid as ErlPid};
 use thiserror::Error;
 
-use crate::code_path::CodePath;
+use crate::code_path::{CodePath, ModuleReadError};
 
 // ---------------------------------------------------------------------------
 // ModuleGeneration
@@ -378,13 +378,13 @@ pub enum CodeServerError {
     #[error("no .beam file for module {0} on the code path")]
     NoFile(String),
 
-    /// Reading the resolved `.beam` file from disk failed.
-    #[error("I/O error reading .beam for module {module}: {detail}")]
-    Io {
+    /// Reading a filesystem or archive source on the code path failed.
+    #[error("source read error for module {module}: {source}")]
+    SourceRead {
         /// Module name being resolved.
         module: String,
-        /// The underlying I/O error rendered as a string.
-        detail: String,
+        /// Inspectable source, path, archive entry, and failure category.
+        source: ModuleReadError,
     },
 
     /// The resolved `.beam` bytes failed loader parsing.
@@ -880,13 +880,14 @@ impl CodeServer {
             return Ok(EnsureLoaded::AlreadyLoaded);
         }
 
-        // Resolve the module on the code path. `which` returns the path (real
-        // for regular directories, virtual for .ez archives). We then use
-        // `read_module_bytes` which handles both transparently.
-        let resolved_path = path.which(module);
-        let bytes = path
-            .read_module_bytes(module)
+        let resolved = path
+            .resolve_module(module)
+            .map_err(|source| CodeServerError::SourceRead {
+                module: module.as_str().to_string(),
+                source,
+            })?
             .ok_or_else(|| CodeServerError::NoFile(module.as_str().to_string()))?;
+        let bytes = resolved.bytes;
 
         // Phase 6.3 instrumentation: time each phase of the load.
         // Timings are gated behind a tracing::enabled! check so the
@@ -927,9 +928,7 @@ impl CodeServer {
         // Record the resolved path so `code:is_loaded/1` can return it.
         // For .ez archive entries the path is the virtual path (archive + in-archive
         // sub-path); for regular files it is the absolute on-disk path.
-        if let Some(p) = resolved_path {
-            self.set_source_path(module, p);
-        }
+        self.set_source_path(module, resolved.filename);
         Ok(EnsureLoaded::Loaded)
     }
 
@@ -1354,6 +1353,60 @@ mod tests {
             records: vec![],
         });
         (dm, repr)
+    }
+
+    #[test]
+    fn ensure_loaded_distinguishes_absence_source_failure_and_bad_beam() {
+        fn unreachable_lower(_: &ModuleRepr) -> Result<DreamModule, String> {
+            panic!("lowering must not run before a BEAM parses")
+        }
+
+        let module = make_atom("typed_load");
+
+        let empty = tempfile::tempdir().unwrap();
+        let mut server = CodeServer::new();
+        assert_eq!(
+            server.ensure_loaded(
+                &module,
+                &CodePath::from_dirs([empty.path().to_path_buf()]),
+                unreachable_lower,
+            ),
+            Err(CodeServerError::NoFile("typed_load".to_string()))
+        );
+
+        let malformed_ez = empty.path().join("broken.ez");
+        std::fs::write(&malformed_ez, b"not a zip").unwrap();
+        let error = server
+            .ensure_loaded(
+                &module,
+                &CodePath::from_dirs([malformed_ez.clone()]),
+                unreachable_lower,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            CodeServerError::SourceRead {
+                module: ref name,
+                source: ModuleReadError {
+                    source_kind: crate::ModuleSourceKind::EzArchive,
+                    path: ref source_path,
+                    kind: crate::ModuleReadErrorKind::InvalidArchive,
+                    ..
+                },
+            } if name == "typed_load" && source_path == &malformed_ez
+        ));
+
+        let beam_dir = empty.path().join("beam");
+        std::fs::create_dir(&beam_dir).unwrap();
+        std::fs::write(beam_dir.join("typed_load.beam"), b"not a BEAM").unwrap();
+        assert!(matches!(
+            server.ensure_loaded(
+                &module,
+                &CodePath::from_dirs([beam_dir]),
+                unreachable_lower,
+            ),
+            Err(CodeServerError::Parse { module, .. }) if module == "typed_load"
+        ));
     }
 
     // -----------------------------------------------------------------------

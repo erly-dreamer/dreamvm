@@ -718,8 +718,8 @@ fn load_preloaded_module_transient(
 ) -> Option<Arc<dreamvm_ir::DreamModule>> {
     let path_arc = ctx.code_path.clone()?;
     let path_guard = path_arc.read().unwrap();
-    let bytes = path_guard.read_module_bytes(module)?;
-    let repr = dreamvm_loader::parse_beam(&bytes).ok()?;
+    let resolved = path_guard.resolve_module(module).ok().flatten()?;
+    let repr = dreamvm_loader::parse_beam(&resolved.bytes).ok()?;
     let dm = dreamvm_ir::lower(&repr, &AtomTableLowerer(ctx.atom_table), bif_resolver).ok()?;
     Some(Arc::new(dm))
 }

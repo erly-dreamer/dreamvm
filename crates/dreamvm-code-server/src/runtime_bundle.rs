@@ -409,29 +409,41 @@ mod tests {
 
         let mut minimal_path = CodePath::new();
         RuntimeBundle::minimal(ApplicationBundle::empty()).install(&mut minimal_path);
-        assert!(minimal_path.read_module_bytes(&lists).is_none());
-        assert!(minimal_path.read_module_bytes(&enum_module).is_none());
+        assert!(minimal_path.resolve_module(&lists).unwrap().is_none());
+        assert!(minimal_path.resolve_module(&enum_module).unwrap().is_none());
 
         let mut otp_path = CodePath::new();
         RuntimeBundle::otp(otp_zip.clone(), ApplicationBundle::empty())
             .unwrap()
             .install(&mut otp_path);
         assert_eq!(
-            otp_path.read_module_bytes(&lists).as_deref(),
+            otp_path
+                .resolve_module(&lists)
+                .unwrap()
+                .map(|resolved| resolved.bytes)
+                .as_deref(),
             Some(b"OTP".as_slice())
         );
-        assert!(otp_path.read_module_bytes(&enum_module).is_none());
+        assert!(otp_path.resolve_module(&enum_module).unwrap().is_none());
 
         let mut elixir_path = CodePath::new();
         RuntimeBundle::elixir(otp_zip, elixir_zip, ApplicationBundle::empty())
             .unwrap()
             .install(&mut elixir_path);
         assert_eq!(
-            elixir_path.read_module_bytes(&lists).as_deref(),
+            elixir_path
+                .resolve_module(&lists)
+                .unwrap()
+                .map(|resolved| resolved.bytes)
+                .as_deref(),
             Some(b"OTP".as_slice())
         );
         assert_eq!(
-            elixir_path.read_module_bytes(&enum_module).as_deref(),
+            elixir_path
+                .resolve_module(&enum_module)
+                .unwrap()
+                .map(|resolved| resolved.bytes)
+                .as_deref(),
             Some(b"ELIXIR".as_slice())
         );
     }

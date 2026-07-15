@@ -33,6 +33,13 @@
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
+use crate::code_path::{ModuleReadError, ModuleSourceKind};
+
+pub(crate) struct ResolvedArchiveModule {
+    pub(crate) filename: PathBuf,
+    pub(crate) bytes: Vec<u8>,
+}
+
 /// The archive extension OTP uses for bundled applications.
 ///
 /// OTP: `init:archive_extension/0` returns `".ez"`.
@@ -116,49 +123,177 @@ pub(crate) fn split_at_archive(path: &Path) -> Option<(PathBuf, String)> {
     None
 }
 
-/// Attempt to resolve a module from a code-path entry that may be or contain
-/// a `.ez` archive.
-///
-/// # Cases
-///
-/// 1. `dir` ends with `.ez` and is a file: treat as an archive. Look under
-///    every top-level subdirectory's `ebin/` subdirectory for `<module>.beam`.
-///    This handles a code path entry that is the `.ez` file directly (e.g.
-///    from `code:add_patha("/lib/myapp-1.0.ez")`).
-///
-/// 2. `dir` is a path containing a `.ez/` component: split at the archive
-///    boundary and read `<in_archive_prefix>/<module>.beam` from the archive.
-///    This handles the standard OTP layout where the path looks like
-///    `/lib/myapp-1.0.ez/myapp-1.0/ebin`.
-///
-/// Returns the raw `.beam` bytes on success, `None` otherwise.
-///
-/// OTP reference: `code_server.erl::archive_extension/0`,
-/// `erl_prim_loader.erl::prim_get_file/2`.
-pub(crate) fn try_resolve_from_archive_entry(dir: &Path, module: &str) -> Option<Vec<u8>> {
+/// Resolve a module from a direct or virtual `.ez` path without collapsing
+/// archive and I/O failures into a clean miss. The result retains the concrete
+/// in-archive filename selected by a direct top-level scan.
+pub(crate) fn resolve_module_from_archive_entry(
+    dir: &Path,
+    module: &str,
+) -> Result<Option<ResolvedArchiveModule>, ModuleReadError> {
     let dir_str = dir.to_string_lossy();
 
-    // Case 1: the dir IS the .ez file directly.
-    if dir_str.ends_with(ARCHIVE_EXTENSION) && dir.is_file() {
-        return try_resolve_by_scanning_top_level(dir, module);
+    if dir_str.ends_with(ARCHIVE_EXTENSION) {
+        return resolve_by_scanning_top_level(dir, module);
     }
 
-    // Case 2: the dir contains a .ez component in it.
     if (dir_str.contains(&format!("{}/", ARCHIVE_EXTENSION))
         || dir_str.contains(&format!("{}\\", ARCHIVE_EXTENSION)))
-        && let Some((archive, prefix)) = split_at_archive(dir)
+        && let Some((archive, prefix)) = split_at_archive_syntactic(dir)
     {
-        let entry = format!("{}/{}.beam", prefix.trim_end_matches('/'), module);
-        return read_entry(&archive, &entry);
+        let prefix = prefix.trim_end_matches('/');
+        let entry = if prefix.is_empty() {
+            format!("{module}.beam")
+        } else {
+            format!("{prefix}/{module}.beam")
+        };
+        return read_entry_typed(&archive, &entry);
     }
 
+    Ok(None)
+}
+
+fn split_at_archive_syntactic(path: &Path) -> Option<(PathBuf, String)> {
+    let mut accumulated = PathBuf::new();
+    let components: Vec<std::path::Component<'_>> = path.components().collect();
+    for (index, component) in components.iter().enumerate() {
+        accumulated.push(component.as_os_str());
+        if component
+            .as_os_str()
+            .to_string_lossy()
+            .ends_with(ARCHIVE_EXTENSION)
+        {
+            let suffix = components[index + 1..]
+                .iter()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            return Some((accumulated, suffix));
+        }
+    }
     None
+}
+
+fn read_archive_bytes(
+    archive_path: &Path,
+    entry: Option<String>,
+) -> Result<Option<Vec<u8>>, ModuleReadError> {
+    match std::fs::read(archive_path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::IsADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(ModuleReadError::io(
+            ModuleSourceKind::EzArchive,
+            archive_path,
+            entry,
+            &error,
+        )),
+    }
+}
+
+fn read_entry_typed(
+    archive_path: &Path,
+    entry_path: &str,
+) -> Result<Option<ResolvedArchiveModule>, ModuleReadError> {
+    let Some(raw) = read_archive_bytes(archive_path, Some(entry_path.to_string()))? else {
+        return Ok(None);
+    };
+    let cursor = Cursor::new(raw.as_slice());
+    let mut archive = zip::ZipArchive::new(cursor).map_err(|error| {
+        ModuleReadError::archive(
+            ModuleSourceKind::EzArchive,
+            archive_path,
+            Some(entry_path.to_string()),
+            error,
+        )
+    })?;
+    let mut file = match archive.by_name(entry_path) {
+        Ok(file) => file,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(error) => {
+            return Err(ModuleReadError::archive(
+                ModuleSourceKind::EzArchive,
+                archive_path,
+                Some(entry_path.to_string()),
+                error,
+            ));
+        }
+    };
+    let mut bytes = Vec::with_capacity(file.size() as usize);
+    file.read_to_end(&mut bytes).map_err(|error| {
+        ModuleReadError::io(
+            ModuleSourceKind::EzArchive,
+            archive_path,
+            Some(entry_path.to_string()),
+            &error,
+        )
+    })?;
+    Ok(Some(ResolvedArchiveModule {
+        filename: archive_path.join(entry_path),
+        bytes,
+    }))
+}
+
+fn resolve_by_scanning_top_level(
+    archive_path: &Path,
+    module: &str,
+) -> Result<Option<ResolvedArchiveModule>, ModuleReadError> {
+    let Some(raw) = read_archive_bytes(archive_path, None)? else {
+        return Ok(None);
+    };
+    let cursor = Cursor::new(raw.as_slice());
+    let mut archive = zip::ZipArchive::new(cursor).map_err(|error| {
+        ModuleReadError::archive(ModuleSourceKind::EzArchive, archive_path, None, error)
+    })?;
+    let target_suffix = format!("/ebin/{module}.beam");
+    let entry = archive
+        .file_names()
+        .find(|name| {
+            if !name.ends_with(&target_suffix) {
+                return false;
+            }
+            let prefix = &name[..name.len() - target_suffix.len()];
+            !prefix.contains('/')
+        })
+        .map(str::to_owned);
+    let Some(entry) = entry else {
+        return Ok(None);
+    };
+    let mut file = archive.by_name(&entry).map_err(|error| {
+        ModuleReadError::archive(
+            ModuleSourceKind::EzArchive,
+            archive_path,
+            Some(entry.clone()),
+            error,
+        )
+    })?;
+    let mut bytes = Vec::with_capacity(file.size() as usize);
+    file.read_to_end(&mut bytes).map_err(|error| {
+        ModuleReadError::io(
+            ModuleSourceKind::EzArchive,
+            archive_path,
+            Some(entry.clone()),
+            &error,
+        )
+    })?;
+    Ok(Some(ResolvedArchiveModule {
+        filename: archive_path.join(entry),
+        bytes,
+    }))
 }
 
 /// Attempt to resolve an arbitrary verbatim filename from a code-path entry
 /// that may be or contain a `.ez` archive.
 ///
-/// This is the `where_is_file/1` analogue of [`try_resolve_from_archive_entry`]:
+/// This is the `where_is_file/1` analogue of
+/// [`resolve_module_from_archive_entry`]:
 /// it takes the filename exactly as given (e.g. `"myapp.app"`) rather than
 /// synthesising `<module>.beam`. The two cases mirror the module resolver:
 ///
@@ -216,48 +351,6 @@ fn scan_top_level_for_entry(archive_path: &Path, filename: &str) -> Option<Strin
             !prefix.contains('/')
         })
         .map(|n| n.to_string())
-}
-
-/// Scan the top-level directories in a `.ez` archive looking for `<module>.beam`
-/// under any `<top_dir>/ebin/` path.
-///
-/// OTP's standard layout: `<appname>-<vsn>/ebin/<module>.beam`. DREAM scans
-/// all top-level directories rather than requiring the caller to know the
-/// app-version component, matching OTP's `try_archive_subdirs/3` approach.
-fn try_resolve_by_scanning_top_level(archive_path: &Path, module: &str) -> Option<Vec<u8>> {
-    let raw = std::fs::read(archive_path).ok()?;
-    let cursor = Cursor::new(raw.as_slice());
-    let zip = zip::ZipArchive::new(cursor).ok()?;
-
-    // Collect all file names that match `<anything>/ebin/<module>.beam`.
-    let target_suffix = format!("/ebin/{}.beam", module);
-    let matching: Vec<String> = zip
-        .file_names()
-        .filter(|n| {
-            // Match `*/ebin/<module>.beam` with exactly one leading component
-            // (the app-vsn directory). We don't want nested matches.
-            let n = *n;
-            if !n.ends_with(&*target_suffix) {
-                return false;
-            }
-            // Ensure there's only one slash before `ebin` (one top-level dir).
-            let prefix = &n[..n.len() - target_suffix.len()];
-            !prefix.contains('/')
-        })
-        .map(|n| n.to_string())
-        .collect();
-
-    if let Some(entry_name) = matching.into_iter().next() {
-        // Re-open a fresh cursor (ZipArchive does not implement Copy).
-        let cursor2 = Cursor::new(raw.as_slice());
-        let mut zip2 = zip::ZipArchive::new(cursor2).ok()?;
-        let mut file = zip2.by_name(&entry_name).ok()?;
-        let mut buf = Vec::with_capacity(file.size() as usize);
-        file.read_to_end(&mut buf).ok()?;
-        return Some(buf);
-    }
-
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -322,22 +415,18 @@ pub(crate) mod tests {
         let content = b"BEAM_CONTENT";
         let ez_bytes = make_ez_bytes("myapp-2.3", "target_mod", content);
 
-        // Write to a temp file so try_resolve_by_scanning_top_level can read it.
+        // Write to a temp file so the resolver can scan its central directory.
         let tmpdir = tempfile::tempdir().expect("tempdir");
         let archive_path = tmpdir.path().join("myapp-2.3.ez");
         std::fs::write(&archive_path, &ez_bytes).expect("write archive");
 
-        let raw = std::fs::read(&archive_path).unwrap();
-        let cursor = Cursor::new(raw.as_slice());
-        let zip = zip::ZipArchive::new(cursor).unwrap();
-        let file_names: Vec<_> = zip.file_names().collect();
-        println!("entries in archive: {:?}", file_names);
-
-        let result = try_resolve_by_scanning_top_level(&archive_path, "target_mod");
+        let result = resolve_module_from_archive_entry(&archive_path, "target_mod")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.bytes, content);
         assert_eq!(
-            result.as_deref(),
-            Some(content as &[u8]),
-            "should find module under versioned top-level dir"
+            result.filename,
+            archive_path.join("myapp-2.3/ebin/target_mod.beam")
         );
     }
 
@@ -350,8 +439,14 @@ pub(crate) mod tests {
         let archive_path = tmpdir.path().join("pkg-0.1.ez");
         std::fs::write(&archive_path, &ez_bytes).expect("write archive");
 
-        let result = try_resolve_from_archive_entry(&archive_path, "pkg_module");
-        assert_eq!(result.as_deref(), Some(content as &[u8]));
+        let result = resolve_module_from_archive_entry(&archive_path, "pkg_module")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.bytes, content);
+        assert_eq!(
+            result.filename,
+            archive_path.join("pkg-0.1/ebin/pkg_module.beam")
+        );
     }
 
     #[test]
@@ -365,7 +460,13 @@ pub(crate) mod tests {
 
         // Construct a path like <tmpdir>/pkg-0.1.ez/pkg-0.1/ebin
         let virtual_dir = archive_path.join("pkg-0.1/ebin");
-        let result = try_resolve_from_archive_entry(&virtual_dir, "pkg_module");
-        assert_eq!(result.as_deref(), Some(content as &[u8]));
+        let result = resolve_module_from_archive_entry(&virtual_dir, "pkg_module")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.bytes, content);
+        assert_eq!(
+            result.filename,
+            archive_path.join("pkg-0.1/ebin/pkg_module.beam")
+        );
     }
 }

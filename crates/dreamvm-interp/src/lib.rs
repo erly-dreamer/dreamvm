@@ -5571,22 +5571,18 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             if module_is_sticky(ctx, &m) {
                 return Some(Ok(tuple(vec![atom("error"), atom("sticky_directory")])));
             }
-            // Resolve and read the .beam file from the code path.
-            let resolved_path = {
+            // OTP's prim loader logs operational file failures but exposes both
+            // those failures and a clean miss as `{error,nofile}` here.
+            let resolved = {
                 let path_arc = ctx.code_path.clone();
                 let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
                 let path = path_guard.as_deref().unwrap();
-                path.which(&m)
+                path.resolve_module(&m).ok().flatten()
             };
-            let bytes = {
-                let path_arc = ctx.code_path.clone();
-                let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
-                let path = path_guard.as_deref().unwrap();
-                path.read_module_bytes(&m)
-            };
-            let Some(bytes) = bytes else {
+            let Some(resolved) = resolved else {
                 return Some(Ok(tuple(vec![atom("error"), atom("nofile")])));
             };
+            let bytes = resolved.bytes;
             let repr = match dreamvm_loader::parse_beam(&bytes) {
                 Ok(r) => r,
                 Err(_) => return Some(Ok(tuple(vec![atom("error"), atom("badfile")]))),
@@ -5619,9 +5615,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 return Some(Ok(tuple(vec![atom("error"), atom("not_purged")])));
             }
             // Record the resolved path for is_loaded/1 and which/1.
-            if let Some(p) = resolved_path {
-                server.set_source_path(&m, p);
-            }
+            server.set_source_path(&m, resolved.filename);
             // Mirror into the dispatch table.
             let loaded = server.lookup_current(&m);
             drop(server_guard);
@@ -5841,20 +5835,13 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let path_arc = ctx.code_path.clone();
             let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let path = path_guard.as_deref().unwrap();
-            let filename = source_path.or_else(|| path.which(&m));
-            let Some(filename) = filename else {
-                return Some(Ok(atom("error")));
-            };
-            let bytes = std::fs::read(&filename)
-                .ok()
-                .or_else(|| path.read_module_bytes(&m));
-            let Some(bytes) = bytes else {
+            let Some(resolved) = read_module_for_code_api(source_path, path, &m) else {
                 return Some(Ok(atom("error")));
             };
             Some(Ok(tuple(vec![
                 Term::atom(m),
-                Term::binary(bytes),
-                charlist_from_str(&filename.to_string_lossy()),
+                Term::binary(resolved.bytes),
+                charlist_from_str(&resolved.filename.to_string_lossy()),
             ])))
         }
         // code:get_doc(Module) -> {ok, #docs_v1{}} | {error, missing | non_existing}
@@ -5908,16 +5895,10 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
             let path_arc = ctx.code_path.clone();
             let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
             let path = path_guard.as_deref().unwrap();
-            let filename = source_path.or_else(|| path.which(&m));
-            let Some(filename) = filename else {
+            let Some(resolved) = read_module_for_code_api(source_path, path, &m) else {
                 return Some(Ok(tuple(vec![atom("error"), atom("non_existing")])));
             };
-            let bytes = std::fs::read(&filename)
-                .ok()
-                .or_else(|| path.read_module_bytes(&m));
-            let Some(bytes) = bytes else {
-                return Some(Ok(tuple(vec![atom("error"), atom("non_existing")])));
-            };
+            let bytes = resolved.bytes;
             // Extract the "Docs" chunk (raw payload). Absent chunk / unparseable
             // .beam -> {error, missing}.
             let docs_bin = match erly_beam_format::ParsedBeam::parse(&bytes) {
@@ -7450,6 +7431,23 @@ fn resolve_dream_root(code_path: Option<&dreamvm_code_server::CodePath>) -> Stri
 /// filename verbatim (the `cover` tool loads via `code:load_binary(M,
 /// cover_compiled, Bin)`). A non-`cover_compiled` atom filename falls into the
 /// `preloaded`-shaped "no on-disk source" case and reports `loaded`.
+/// Read a loaded module's recorded file, falling back to the current code path.
+/// OTP's public `code` APIs intentionally normalize both a clean miss and an
+/// operational source failure, so this helper discards the typed read error at
+/// that explicit compatibility boundary.
+fn read_module_for_code_api(
+    recorded_path: Option<std::path::PathBuf>,
+    path: &dreamvm_code_server::CodePath,
+    name: &erly_symbols::Atom,
+) -> Option<dreamvm_code_server::ResolvedModule> {
+    if let Some(filename) = recorded_path
+        && let Ok(bytes) = std::fs::read(&filename)
+    {
+        return Some(dreamvm_code_server::ResolvedModule { filename, bytes });
+    }
+    path.resolve_module(name).ok().flatten()
+}
+
 fn code_module_status(
     name: &erly_symbols::Atom,
     server: &dreamvm_code_server::CodeServer,
@@ -7470,7 +7468,7 @@ fn code_module_status(
             // Rule 3: cover-compiled -- no .beam is written, so any file found
             // on the path is necessarily a different version (`modified`);
             // absent file is `removed`. OTP: `code.erl` module_status/2.
-            return match path.read_module_bytes(name) {
+            return match path.which(name) {
                 None => "removed",
                 Some(_) => "modified",
             };
@@ -7482,27 +7480,33 @@ fn code_module_status(
     if recorded_path.as_os_str().is_empty() {
         return "loaded";
     }
-    // Rule 5: look up the current .beam file on the code path.
-    match path.read_module_bytes(name) {
-        None => "removed",
-        Some(bytes) => {
+    // Rule 5: OTP first probes file metadata. A file that exists but cannot be
+    // read is `modified`, not `removed`: `beam_file_md5/2` yields `undefined`,
+    // which differs from every loaded binary MD5. Verified against pinned OTP
+    // 29.0.1 with a loaded `.beam` changed to mode 000 (the prim loader logged
+    // `eacces`; `code:module_status/1` returned `modified`).
+    if path.which(name).is_none() {
+        return "removed";
+    }
+    match path.resolve_module(name) {
+        Ok(Some(resolved)) => {
             // Compare the on-disk MD5 against the loaded generation's MD5.
             // The loaded repr carries the MD5 computed at load time; we parse
             // the disk bytes to get the current on-disk MD5.
-            let disk_md5 = dreamvm_loader::parse_beam(&bytes)
-                .map(|r| r.md5)
-                .unwrap_or([0u8; 16]);
+            let disk_md5 = dreamvm_loader::parse_beam(&resolved.bytes)
+                .ok()
+                .map(|repr| repr.md5);
             let loaded_md5 = server
                 .entry(name)
                 .and_then(|e| e.repr.as_ref())
-                .map(|r| r.md5)
-                .unwrap_or([0u8; 16]);
-            if loaded_md5 == disk_md5 {
+                .map(|repr| repr.md5);
+            if disk_md5.is_some() && loaded_md5 == disk_md5 {
                 "loaded"
             } else {
                 "modified"
             }
         }
+        Ok(None) | Err(_) => "modified",
     }
 }
 
@@ -44286,6 +44290,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn code_api_read_boundary_normalizes_source_errors_but_keeps_bad_beam_bytes() {
+        let name = erly_symbols::Atom::from_utf8(b"boundary_mod").unwrap();
+        let root = "/__dream_code_api_broken_archive__";
+        let mut broken =
+            dreamvm_code_server::CodePath::from_dirs([std::path::Path::new(root).join("app/ebin")]);
+        broken.add_embedded_archive(dreamvm_code_server::EmbeddedArchive::from_zip_bytes(
+            b"not a zip".to_vec(),
+            root,
+        ));
+
+        assert!(
+            read_module_for_code_api(None, &broken, &name).is_none(),
+            "OTP-facing code operations normalize an unreadable source to nofile/error"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let filename = dir.path().join("boundary_mod.beam");
+        std::fs::write(&filename, b"readable but not a BEAM").unwrap();
+        let path = dreamvm_code_server::CodePath::from_dirs([dir.path().to_path_buf()]);
+        let resolved = read_module_for_code_api(None, &path, &name)
+            .expect("readable bytes reach the caller's BEAM parser");
+        assert_eq!(resolved.filename, filename);
+        assert_eq!(resolved.bytes, b"readable but not a BEAM");
+    }
+
     // code_module_status: loaded module with no source_path (preloaded) -> `loaded`
     //
     // OTP rule: `{file, preloaded} -> loaded`
@@ -44389,6 +44419,54 @@ mod tests {
                 "differing MD5 must report modified"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn code_module_status_existing_but_unreadable_beam_is_modified() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let disk_repr = dreamvm_loader::parse_beam(bytes).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let beam = dir.path().join("factorial.beam");
+        std::fs::write(&beam, bytes).unwrap();
+
+        let mut server = dreamvm_code_server::CodeServer::new();
+        let (module, repr) = make_code_module("factorial", disk_repr.md5);
+        server.load_module(module, repr);
+        let name = erly_symbols::Atom::from_utf8(b"factorial").unwrap();
+        server.set_source_path(&name, beam.clone());
+        let path = dreamvm_code_server::CodePath::from_dirs([dir.path().to_path_buf()]);
+
+        std::fs::set_permissions(&beam, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let status = code_module_status(&name, &server, &path);
+        std::fs::set_permissions(&beam, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(status, "modified");
+
+        std::fs::write(&beam, b"readable but corrupt BEAM").unwrap();
+        assert_eq!(code_module_status(&name, &server, &path), "modified");
+    }
+
+    #[test]
+    fn code_module_status_unreadable_archive_without_an_entry_probe_is_removed() {
+        let name = erly_symbols::Atom::from_utf8(b"archived_mod").unwrap();
+        let (module, repr) = make_code_module("archived_mod", [3; 16]);
+        let mut server = dreamvm_code_server::CodeServer::new();
+        server.load_module(module, repr);
+        server.set_source_path(
+            &name,
+            std::path::PathBuf::from("/__dream_broken_status__/app/ebin/archived_mod.beam"),
+        );
+
+        let root = "/__dream_broken_status__";
+        let mut path =
+            dreamvm_code_server::CodePath::from_dirs([std::path::Path::new(root).join("app/ebin")]);
+        path.add_embedded_archive(dreamvm_code_server::EmbeddedArchive::from_zip_bytes(
+            b"not a zip".to_vec(),
+            root,
+        ));
+        assert_eq!(code_module_status(&name, &server, &path), "removed");
     }
 
     // -----------------------------------------------------------------------

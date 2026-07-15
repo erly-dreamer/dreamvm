@@ -27,9 +27,7 @@ pub(crate) enum BeginFlight {
 #[derive(Debug, Clone)]
 pub(crate) enum AutoloadCompletion {
     Loaded,
-    /// No bytes were returned by the current `CodePath` API. This includes a
-    /// missing module and an unreadable resolved file until that API returns a
-    /// typed read error.
+    /// Every code-path source was read successfully and the module was absent.
     NoFile,
     Failed(String),
 }

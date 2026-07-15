@@ -2123,10 +2123,14 @@ fn cmd_run(
             .unwrap_or_default();
         let module = erly_symbols::Atom::from_utf8(module_name.as_bytes())
             .expect("resolved module name is a valid atom");
-        match code_path.read_module_bytes(&module) {
-            Some(bytes) => vm.load_bytes(&bytes),
-            None => {
+        match code_path.resolve_module(&module) {
+            Ok(Some(resolved)) => vm.load_bytes(&resolved.bytes),
+            Ok(None) => {
                 eprintln!("error: bundled module {module_name:?} disappeared during load");
+                return ExitCode::from(EXIT_LOAD_ERROR);
+            }
+            Err(error) => {
+                eprintln!("error: could not read bundled module {module_name:?}: {error}");
                 return ExitCode::from(EXIT_LOAD_ERROR);
             }
         }

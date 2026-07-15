@@ -73,9 +73,12 @@ candidate check used by higher-level reload coordination.
 generation exists; otherwise it resolves `<module>.beam`, reads and parses the
 bytes, asks the caller to lower the parsed module with VM-owned atom and BIF
 state, registers the result, and records the resolved filename. A missing file
-is `CodeServerError::NoFile`, corresponding to OTP's `{error, nofile}`. Boot and
-direct `code:ensure_loaded/1` use this synchronous path. Hot scheduler paths can
-use `async_loader::load_beam_file` and commit the result separately.
+is `CodeServerError::NoFile`, while a source that exists but cannot be read is
+`CodeServerError::SourceRead` with its source kind, path, archive entry, and
+stable failure category preserved. OTP-facing `code` operations deliberately
+normalize both cases to OTP's public `nofile` or `error` result. Boot and direct
+`code:ensure_loaded/1` use this synchronous path. Hot scheduler paths can use
+`async_loader::load_beam_file` and commit the result separately.
 
 ERTS preloaded modules are current before OTP starts the code server. DREAM
 registers their loaded-state and decoded export metadata during runtime setup,
@@ -123,8 +126,11 @@ Callers can inspect or mutate the path with `get_path`, `add_patha`,
 `add_pathz`, `add_paths`, `set_path`, `replace_path`, and `del_path`. Resolution
 supports ordinary filesystem directories, direct `.ez` entries, virtual paths
 inside `.ez` archives, an escript primary archive, and registered embedded
-archives. `which`, `read_module_bytes`, and `where_is_file` use the same
-precedence. The embedded facade also exposes file reads, directory listings,
+archives. `resolve_module` returns the selected virtual or real filename and
+its bytes from one traversal. Clean misses are `Ok(None)`; operational source
+failures are retained while later entries are tried, so a later success wins
+and otherwise the first failure is reported. `which`, `resolve_module`, and
+`where_is_file` use the same precedence. The embedded facade also exposes file reads, directory listings,
 metadata, ownership checks, and VM-owned host-path materialization for
 `erl_prim_loader` and the BEAM file APIs. Materialization is lazy, concurrent
 opens of unchanged content reuse one file, and replacement content gets a new
@@ -215,9 +221,9 @@ This registry is metadata and diagnostics. The interpreter owns the actual
   an existing generation is never discarded implicitly.
 - A stale staged-module token cannot commit or abort another candidate, even
   for the same module name.
-- BEAM parsing and IR lowering failures remain distinct `CodeServerError`
-  cases. The current code-path read API still collapses missing and unreadable
-  modules into `NoFile` as described below.
+- Module absence, source-read failure, BEAM parsing, and IR lowering remain
+  distinct `CodeServerError` cases. OTP-facing operations normalize the first
+  two only where OTP's public contract requires `nofile` or `error`.
 - A failed `on_load` never leaves the candidate generation callable.
 - Bundle constructors validate before exposing installable handles. Malformed
   or contradictory embedded content fails closed.
@@ -241,10 +247,10 @@ This registry is metadata and diagnostics. The interpreter owns the actual
 - The synchronous `ensure_loaded` path is suitable for boot and eager control
   operations, not arbitrary blocking I/O in a scheduler BIF body. Use the async
   loader seam for scheduler-sensitive reads.
-- `CodePath::read_module_bytes` returns `Option`, so it cannot distinguish a
-  module that is absent from one whose resolved file could not be read. Replace
-  that with a typed read result before promising separate `nofile` and I/O
-  diagnostics at scheduler or explicit-load boundaries.
+- Typed module resolution is intentionally narrower than arbitrary resource
+  reads. The embedded and primary-archive `.app`, header, and `priv` facades
+  still use their existing optional read contracts; generalizing those APIs is
+  separate from the module-load correctness boundary.
 - The registry is not a hostile-code isolation boundary. Separate-process and
   OS sandboxing require a higher-level design, as described by the trust model.
 - Crashdump module sizes are estimates derived from IR instruction counts; the

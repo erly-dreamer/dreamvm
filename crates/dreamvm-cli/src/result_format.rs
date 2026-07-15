@@ -71,7 +71,7 @@ pub(crate) fn pretty_format_result(
     // only lazy-loads callees, never the entry. Read its bytes from the blob and
     // register it; the callees auto-load against the code path we install below.
     let io_lib = erly_symbols::Atom::from_utf8(b"io_lib").ok()?;
-    let io_lib_bytes = code_path.read_module_bytes(&io_lib)?;
+    let io_lib_bytes = code_path.resolve_module(&io_lib).ok().flatten()?.bytes;
 
     vm.configure_code_path(code_path);
     vm.load_bytes(&io_lib_bytes).ok()?;

@@ -18,10 +18,12 @@
 //! module only when it is first loaded. There is no serialized-IR cache.
 
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
+
+use crate::code_path::{ModuleReadError, ModuleReadErrorKind, ModuleSourceKind};
 
 /// The sentinel virtual OTP root for the embedded set.
 ///
@@ -130,10 +132,32 @@ pub struct EmbeddedArchive {
     /// ~0.9s on a disk OTP). Parse once here; inflate each entry on demand. The
     /// `Mutex` serializes reads (one entry inflate at a time) -- boot module
     /// loads are effectively sequential and the lock is held only for the single
-    /// `read_to_end` of one entry. `None` when the blob is malformed. Lazily
-    /// initialized so construction stays cheap and a never-read handle never
-    /// parses.
-    archive: Arc<std::sync::OnceLock<Option<std::sync::Mutex<CachedArchive>>>>,
+    /// `read_to_end` of one entry. A parse failure is cached so typed module
+    /// resolution can report it without parsing the malformed blob again.
+    /// Lazily initialized so construction stays cheap and a never-read handle
+    /// never parses.
+    archive: Arc<
+        std::sync::OnceLock<Result<std::sync::Mutex<CachedArchive>, CachedEmbeddedArchiveError>>,
+    >,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedEmbeddedArchiveError {
+    kind: ModuleReadErrorKind,
+    detail: String,
+}
+
+fn cached_archive_error(error: zip::result::ZipError) -> CachedEmbeddedArchiveError {
+    let kind = match &error {
+        zip::result::ZipError::Io(error) => ModuleReadErrorKind::Io(error.kind()),
+        zip::result::ZipError::InvalidArchive(_) => ModuleReadErrorKind::InvalidArchive,
+        zip::result::ZipError::UnsupportedArchive(_) => ModuleReadErrorKind::UnsupportedArchive,
+        zip::result::ZipError::FileNotFound => ModuleReadErrorKind::InvalidArchive,
+    };
+    CachedEmbeddedArchiveError {
+        kind,
+        detail: error.to_string(),
+    }
 }
 
 impl std::fmt::Debug for EmbeddedArchive {
@@ -193,9 +217,11 @@ impl EmbeddedArchive {
     fn with_archive<R>(&self, f: impl FnOnce(&mut CachedArchive) -> Option<R>) -> Option<R> {
         let cell = self.archive.get_or_init(|| {
             let cursor = Cursor::new(BlobBytes(Arc::clone(&self.blob)));
-            zip::ZipArchive::new(cursor).ok().map(std::sync::Mutex::new)
+            zip::ZipArchive::new(cursor)
+                .map(std::sync::Mutex::new)
+                .map_err(cached_archive_error)
         });
-        let mut guard = cell.as_ref()?.lock().ok()?;
+        let mut guard = cell.as_ref().ok()?.lock().ok()?;
         f(&mut guard)
     }
 
@@ -228,6 +254,61 @@ impl EmbeddedArchive {
     pub fn read_module_bytes(&self, dir: &Path, module: &str) -> Option<Vec<u8>> {
         let entry = self.module_entry_name(dir, module)?;
         self.read_entry(&entry)
+    }
+
+    /// Typed module read used by [`crate::CodePath::resolve_module`].
+    pub(crate) fn resolve_module_bytes(
+        &self,
+        dir: &Path,
+        module: &str,
+    ) -> Result<Option<Vec<u8>>, ModuleReadError> {
+        let Some(entry) = self.module_entry_name(dir, module) else {
+            return Ok(None);
+        };
+        let source = PathBuf::from(self.root.as_ref());
+        let cell = self.archive.get_or_init(|| {
+            let cursor = Cursor::new(BlobBytes(Arc::clone(&self.blob)));
+            zip::ZipArchive::new(cursor)
+                .map(std::sync::Mutex::new)
+                .map_err(cached_archive_error)
+        });
+        let archive = cell.as_ref().map_err(|error| ModuleReadError {
+            source_kind: ModuleSourceKind::EmbeddedArchive,
+            path: source.clone(),
+            entry: Some(entry.clone()),
+            kind: error.kind,
+            detail: error.detail.clone(),
+        })?;
+        let mut archive = archive.lock().map_err(|_| {
+            ModuleReadError::unavailable(
+                ModuleSourceKind::EmbeddedArchive,
+                source.clone(),
+                Some(entry.clone()),
+                "shared archive reader lock is poisoned",
+            )
+        })?;
+        let mut file = match archive.by_name(&entry) {
+            Ok(file) => file,
+            Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+            Err(error) => {
+                return Err(ModuleReadError::archive(
+                    ModuleSourceKind::EmbeddedArchive,
+                    source,
+                    Some(entry),
+                    error,
+                ));
+            }
+        };
+        let mut bytes = Vec::with_capacity(file.size() as usize);
+        file.read_to_end(&mut bytes).map_err(|error| {
+            ModuleReadError::io(
+                ModuleSourceKind::EmbeddedArchive,
+                source,
+                Some(entry),
+                &error,
+            )
+        })?;
+        Ok(Some(bytes))
     }
 
     /// The virtual ZIP entry name for `<dir>/<module>.beam`, or `None` if `dir`

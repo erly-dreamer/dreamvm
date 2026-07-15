@@ -224,6 +224,10 @@ pub enum TestVmError {
     )]
     ModuleNotOnCodePath(String),
 
+    /// A module source existed on the code path but could not be read.
+    #[error("could not read module source: {0}")]
+    ModuleSourceRead(#[from] dreamvm_code_server::ModuleReadError),
+
     /// An oracle entry's argument could not be parsed as a term.
     #[error("oracle entry {entry:?}: cannot parse argument {arg:?}: {msg}")]
     OracleArg {
@@ -249,7 +253,8 @@ pub struct Vm {
     inner: dreamvm::Vm,
     /// The configured code path, kept so the inline-source helpers
     /// can pull their OTP entry modules (`erl_scan`, `compile`, ...) off it.
-    /// Module bytes are resolved through `CodePath::read_module_bytes`.
+    /// Module bytes and their source filename are resolved together through
+    /// `CodePath::resolve_module`.
     code_path: CodePath,
     /// Entry modules already pre-loaded by [`Vm::ensure_entry_module`].
     entry_modules: std::collections::HashSet<String>,
@@ -695,7 +700,7 @@ impl Vm {
     /// The scheduler's lazy code-load covers CALLEES, not the entry module, so
     /// the inline-source pipeline (whose entries are `erl_scan` / `erl_parse` /
     /// `compile` / `erl_eval`) must put them in the registry itself. Bytes come
-    /// from [`CodePath::read_module_bytes`] -- the code server's own lookup, not
+    /// from [`CodePath::resolve_module`] -- the code server's own lookup, not
     /// a second discovery path.
     fn ensure_entry_module(&mut self, module: &str) -> Result<(), TestVmError> {
         if self.entry_modules.contains(module) {
@@ -704,11 +709,11 @@ impl Vm {
         let atom: erly_symbols::Atom = module
             .parse()
             .map_err(|_| TestVmError::ModuleNotOnCodePath(module.to_string()))?;
-        let bytes = self
+        let resolved = self
             .code_path
-            .read_module_bytes(&atom)
+            .resolve_module(&atom)?
             .ok_or_else(|| TestVmError::ModuleNotOnCodePath(module.to_string()))?;
-        self.inner.load_bytes(&bytes)?;
+        self.inner.load_bytes(&resolved.bytes)?;
         self.entry_modules.insert(module.to_string());
         Ok(())
     }

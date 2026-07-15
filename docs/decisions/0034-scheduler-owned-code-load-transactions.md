@@ -79,11 +79,13 @@ remaining loader authorities removes that temporary overlap.
 
 The first implementation routes interpreter `ModuleNotLoaded` results through
 this coordinator. Its parked callers resume at the original call instruction
-with a typed load completion; `nofile` and parse or lowering failures preserve
-the existing catchable `undef` behavior and diagnostics. `CodePath` still
-returns `Option` from module reads, so a missing module and a resolved file that
-could not be read currently both become `nofile`. A typed code-path read result
-is required before DREAM can report those cases separately.
+with a typed load completion; `nofile`, source-read, parse, and lowering
+failures preserve the existing catchable `undef` behavior. `CodePath` resolves
+the filename and bytes together and distinguishes a clean miss from a typed
+filesystem, `.ez`, primary-archive, or embedded-archive failure. The
+coordinator keeps that diagnostic distinction internally; explicit OTP-facing
+`code` operations still normalize source miss and read failure where OTP's
+public contract specifies `nofile` or `error`.
 
 ## Transitional authorities
 

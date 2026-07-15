@@ -45,10 +45,16 @@ fn prepare_autoload_module(
     bif_table: Arc<dreamvm_bif_erlang::BifTable>,
 ) -> Result<PreparedModule, AutoloadCompletion> {
     let erl_atom = module.atom();
-    let resolved_path = path.which(erl_atom);
-    let Some(bytes) = path.read_module_bytes(erl_atom) else {
+    let resolved = path.resolve_module(erl_atom).map_err(|error| {
+        AutoloadCompletion::Failed(format!(
+            "source read error for module {}: {error}",
+            erl_atom.as_str()
+        ))
+    })?;
+    let Some(resolved) = resolved else {
         return Err(AutoloadCompletion::NoFile);
     };
+    let bytes = resolved.bytes;
     let repr = dreamvm_loader::parse_beam(&bytes).map_err(|error| {
         AutoloadCompletion::Failed(format!(
             "BEAM parse error for module {}: {error}",
@@ -78,7 +84,7 @@ fn prepare_autoload_module(
     Ok(PreparedModule {
         candidate,
         repr: Arc::new(repr),
-        source: resolved_path.map(LoadedFilename::Path),
+        source: Some(LoadedFilename::Path(resolved.filename)),
         on_load,
     })
 }
@@ -990,6 +996,42 @@ mod tests {
             result,
             Err(AutoloadCompletion::Failed(detail))
                 if detail == "module preparation panicked for panicking_loader"
+        ));
+    }
+
+    #[test]
+    fn preparation_distinguishes_clean_miss_from_source_failure() {
+        let atom_table = Arc::new(dreamvm_atom_table::AtomTable::default());
+        let module = atom_table.intern("missing_autoload").unwrap();
+        let bif_table = Arc::new(dreamvm_bif_erlang::BifTable::new());
+
+        assert!(matches!(
+            prepare_autoload_module(
+                &module,
+                CodePath::new(),
+                Arc::clone(&atom_table),
+                Arc::clone(&bif_table),
+            ),
+            Err(AutoloadCompletion::NoFile)
+        ));
+
+        let root = "/__dream_scheduler_broken_archive__";
+        let mut path = CodePath::from_dirs([std::path::Path::new(root).join("app/ebin")]);
+        path.add_embedded_archive(dreamvm_code_server::EmbeddedArchive::from_zip_bytes(
+            b"not a zip".to_vec(),
+            root,
+        ));
+        assert!(matches!(
+            prepare_autoload_module(
+                &module,
+                path,
+                atom_table,
+                bif_table,
+            ),
+            Err(AutoloadCompletion::Failed(detail))
+                if detail.contains("source read error")
+                    && detail.contains("embedded archive")
+                    && detail.contains(root)
         ));
     }
 

@@ -76,6 +76,141 @@ use crate::ez_archive;
 /// via `code:objfile_extension/0` (`code.erl:541`).
 pub const OBJFILE_EXTENSION: &str = ".beam";
 
+/// The kind of backing source that failed while resolving a module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleSourceKind {
+    /// An ordinary file below a code-path directory.
+    Filesystem,
+    /// An OTP application archive (`.ez`).
+    EzArchive,
+    /// The ZIP payload of an escript registered as the primary archive.
+    PrimaryArchive,
+    /// An immutable archive embedded in the Rust executable.
+    EmbeddedArchive,
+}
+
+impl fmt::Display for ModuleSourceKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Filesystem => "filesystem",
+            Self::EzArchive => ".ez archive",
+            Self::PrimaryArchive => "primary archive",
+            Self::EmbeddedArchive => "embedded archive",
+        })
+    }
+}
+
+/// A stable category for a module-source read failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleReadErrorKind {
+    /// An operating-system I/O failure. The standard error kind is preserved.
+    Io(io::ErrorKind),
+    /// The source is not a valid ZIP archive.
+    InvalidArchive,
+    /// The ZIP archive uses a feature DREAM's reader does not support.
+    UnsupportedArchive,
+    /// The source could not be used because its shared reader was unavailable.
+    Unavailable,
+}
+
+/// A source failure encountered while resolving a module from the code path.
+///
+/// Absence is not an error: [`CodePath::resolve_module`] returns `Ok(None)`
+/// when every path entry is a clean miss. This type is reserved for a source
+/// that exists but cannot be read or decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleReadError {
+    /// The kind of source that failed.
+    pub source_kind: ModuleSourceKind,
+    /// The real filesystem path or embedded virtual root of the source.
+    pub path: PathBuf,
+    /// The ZIP entry being read, when the source is an archive.
+    pub entry: Option<String>,
+    /// A stable error category, including the OS error kind when available.
+    pub kind: ModuleReadErrorKind,
+    /// The underlying diagnostic for logs and developer-facing errors.
+    pub detail: String,
+}
+
+impl fmt::Display for ModuleReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "failed to read module from {} {}",
+            self.source_kind,
+            self.path.display()
+        )?;
+        if let Some(entry) = &self.entry {
+            write!(f, " (entry {entry})")?;
+        }
+        write!(f, ": {}", self.detail)
+    }
+}
+
+impl std::error::Error for ModuleReadError {}
+
+impl ModuleReadError {
+    pub(crate) fn io(
+        source_kind: ModuleSourceKind,
+        path: impl Into<PathBuf>,
+        entry: Option<String>,
+        error: &io::Error,
+    ) -> Self {
+        Self {
+            source_kind,
+            path: path.into(),
+            entry,
+            kind: ModuleReadErrorKind::Io(error.kind()),
+            detail: error.to_string(),
+        }
+    }
+
+    pub(crate) fn archive(
+        source_kind: ModuleSourceKind,
+        path: impl Into<PathBuf>,
+        entry: Option<String>,
+        error: zip::result::ZipError,
+    ) -> Self {
+        let kind = match &error {
+            zip::result::ZipError::Io(error) => ModuleReadErrorKind::Io(error.kind()),
+            zip::result::ZipError::InvalidArchive(_) => ModuleReadErrorKind::InvalidArchive,
+            zip::result::ZipError::UnsupportedArchive(_) => ModuleReadErrorKind::UnsupportedArchive,
+            zip::result::ZipError::FileNotFound => ModuleReadErrorKind::InvalidArchive,
+        };
+        Self {
+            source_kind,
+            path: path.into(),
+            entry,
+            kind,
+            detail: error.to_string(),
+        }
+    }
+
+    pub(crate) fn unavailable(
+        source_kind: ModuleSourceKind,
+        path: impl Into<PathBuf>,
+        entry: Option<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            source_kind,
+            path: path.into(),
+            entry,
+            kind: ModuleReadErrorKind::Unavailable,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// One self-consistent module resolution: the source name and bytes read from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedModule {
+    /// Real or virtual filename used to identify the loaded code.
+    pub filename: PathBuf,
+    /// Raw `.beam` bytes read from `filename`.
+    pub bytes: Vec<u8>,
+}
+
 /// Files materialized for one code path's embedded archives.
 ///
 /// OTP's non-raw `file:open/2` returns a device process backed by a host file.
@@ -448,9 +583,29 @@ impl CodePath {
         read_entry_from_zip(bytes, &entry)
     }
 
+    fn resolve_from_primary_archive(
+        &self,
+        dir: &Path,
+        module: &str,
+    ) -> Result<Option<Vec<u8>>, ModuleReadError> {
+        let Some((archive_path, bytes)) = self.primary_archive.as_ref() else {
+            return Ok(None);
+        };
+        let Ok(suffix) = dir.strip_prefix(archive_path) else {
+            return Ok(None);
+        };
+        let suffix = suffix.to_string_lossy();
+        let entry = if suffix.is_empty() {
+            format!("{module}.beam")
+        } else {
+            format!("{}/{module}.beam", suffix.trim_end_matches('/'))
+        };
+        read_entry_from_zip_typed(bytes, archive_path, &entry)
+    }
+
     /// Read an arbitrary file from the primary archive given its virtual path.
     ///
-    /// Unlike [`CodePath::read_module_bytes`], this serves *any* in-archive
+    /// Unlike [`CodePath::resolve_module`], this serves *any* in-archive
     /// entry (e.g. a `.app` resource), not just `<module>.beam`. The
     /// `virtual_path` is the value [`CodePath::where_is_file`] returns for an
     /// archive-resident file: `<archive_file>/<in_archive_entry>` (for example
@@ -594,7 +749,8 @@ impl CodePath {
     /// remainder is the in-archive prefix.  For primary-archive entries (escript
     /// ZIP), the path is a virtual path under the escript file.
     ///
-    /// To read the bytes of the resolved module, call [`CodePath::read_module_bytes`]
+    /// To read the bytes and resolved filename together, call
+    /// [`CodePath::resolve_module`]
     /// instead of `std::fs::read`, as the latter will not handle archive entries.
     ///
     /// OTP: `code:which/1` (`code.erl:1782`) -> `where_is_file/2`
@@ -605,7 +761,7 @@ impl CodePath {
             // Case 0: embedded virtual dir. A code-path entry under its
             // registered root resolves from the in-memory blob; the returned path
             // is the virtual `<dir>/<module>.beam` (callers needing bytes use
-            // `read_module_bytes`, which routes the same virtual dir back here).
+            // `resolve_module`, which routes the same virtual dir back here).
             if self
                 .embedded_archives()
                 .any(|e| e.contains_module(dir, module.as_str()))
@@ -620,12 +776,10 @@ impl CodePath {
             // Case 2: .ez archive entry (direct archive file or virtual path
             // containing an archive component). Check whether the archive exists
             // and contains the module.
-            if is_or_contains_archive(dir)
-                && ez_archive::try_resolve_from_archive_entry(dir, module.as_str()).is_some()
+            if let Ok(Some(resolved)) =
+                ez_archive::resolve_module_from_archive_entry(dir, module.as_str())
             {
-                // Return the "virtual" path: <dir>/<module>.beam.
-                // Callers that need bytes must use read_module_bytes.
-                return Some(dir.join(&filename));
+                return Some(resolved.filename);
             }
             // Case 3: primary-archive virtual path (escript ZIP).
             // The virtual path is <archive_file>/<in_archive_ebin_dir>.
@@ -654,53 +808,87 @@ impl CodePath {
         None
     }
 
-    /// Read the raw `.beam` bytes for a module resolved via [`CodePath::which`].
+    /// Resolve and read a module in one code-path traversal.
     ///
-    /// Handles both regular file paths, `.ez` archive paths, and primary-archive
-    /// virtual paths transparently.  Callers should use this rather than
-    /// `std::fs::read` on the path returned by `which`, because `which` may
-    /// return a virtual path for archive entries.
-    ///
-    /// Returns `None` if the module cannot be found on any path entry. Returns
-    /// `Some(bytes)` on success.
-    pub fn read_module_bytes(&self, module: &Atom) -> Option<Vec<u8>> {
+    /// The filename and bytes in [`ResolvedModule`] always come from the same
+    /// source. A missing file or archive entry is a clean miss. Operational
+    /// failures are remembered while later path entries are tried, matching
+    /// OTP's uncached loader fallback: a later success wins, otherwise the
+    /// first failure is returned. `Ok(None)` therefore means every source was
+    /// checked successfully and the module was absent.
+    pub fn resolve_module(&self, module: &Atom) -> Result<Option<ResolvedModule>, ModuleReadError> {
         let filename = format!("{}{}", module.as_str(), OBJFILE_EXTENSION);
+        let mut first_error = None;
         for dir in &self.dirs {
-            // Case 0: embedded virtual dir. Decompress + return the `.beam`
-            // bytes from the in-memory blob (lazy: only the referenced module is
-            // inflated). Checked first so an embedded entry never falls through
-            // to a (necessarily absent) disk read.
-            if let Some(bytes) = self
-                .embedded_archives()
-                .find_map(|e| e.read_module_bytes(dir, module.as_str()))
-            {
-                return Some(bytes);
+            // Case 0: embedded virtual dir.
+            for archive in self.embedded_archives() {
+                match archive.resolve_module_bytes(dir, module.as_str()) {
+                    Ok(Some(bytes)) => {
+                        return Ok(Some(ResolvedModule {
+                            filename: dir.join(&filename),
+                            bytes,
+                        }));
+                    }
+                    Ok(None) => {}
+                    Err(error) => remember_first_error(&mut first_error, error),
+                }
             }
+
             // Case 1: regular directory.
             let candidate = dir.join(&filename);
-            if candidate.is_file() {
-                return std::fs::read(&candidate).ok();
+            match std::fs::read(&candidate) {
+                Ok(bytes) => {
+                    return Ok(Some(ResolvedModule {
+                        filename: candidate,
+                        bytes,
+                    }));
+                }
+                Err(error) if clean_filesystem_miss(error.kind()) => {}
+                Err(error) => remember_first_error(
+                    &mut first_error,
+                    ModuleReadError::io(ModuleSourceKind::Filesystem, candidate, None, &error),
+                ),
             }
+
             // Case 2: .ez archive entry.
-            if is_or_contains_archive(dir)
-                && let Some(bytes) =
-                    ez_archive::try_resolve_from_archive_entry(dir, module.as_str())
-            {
-                return Some(bytes);
+            match ez_archive::resolve_module_from_archive_entry(dir, module.as_str()) {
+                Ok(Some(resolved)) => {
+                    return Ok(Some(ResolvedModule {
+                        filename: resolved.filename,
+                        bytes: resolved.bytes,
+                    }));
+                }
+                Ok(None) => {}
+                Err(error) => remember_first_error(&mut first_error, error),
             }
+
             // Case 3: primary-archive virtual path (escript ZIP).
-            if let Some(bytes) = self.read_from_primary_archive(dir, module.as_str()) {
-                return Some(bytes);
+            match self.resolve_from_primary_archive(dir, module.as_str()) {
+                Ok(Some(bytes)) => {
+                    return Ok(Some(ResolvedModule {
+                        filename: dir.join(&filename),
+                        bytes,
+                    }));
+                }
+                Ok(None) => {}
+                Err(error) => remember_first_error(&mut first_error, error),
             }
         }
         // Case 4: primary-archive ROOT (flat `escript:create/2` archive). See
         // the matching note in `which`.
-        if let Some((archive_path, _)) = &self.primary_archive
-            && let Some(bytes) = self.read_from_primary_archive(archive_path, module.as_str())
-        {
-            return Some(bytes);
+        if let Some((archive_path, _)) = &self.primary_archive {
+            match self.resolve_from_primary_archive(archive_path, module.as_str()) {
+                Ok(Some(bytes)) => {
+                    return Ok(Some(ResolvedModule {
+                        filename: archive_path.join(&filename),
+                        bytes,
+                    }));
+                }
+                Ok(None) => {}
+                Err(error) => remember_first_error(&mut first_error, error),
+            }
         }
-        None
+        first_error.map_or(Ok(None), Err)
     }
 
     /// Resolve an arbitrary filename on the code path, the `code:where_is_file/1`
@@ -727,7 +915,7 @@ impl CodePath {
                 return Some(candidate);
             }
             // Case 2: `.ez` archive entry (direct archive file or virtual path
-            // containing a `.ez` component). Symmetric with `which`/`read_module_bytes`
+            // containing a `.ez` component). Symmetric with `which`/`resolve_module`
             // Case 2, but for an arbitrary verbatim filename rather than
             // `<module>.beam`. Without this, an `.app` resource sibling inside a
             // `.ez` archive is unresolvable through `application:load/1`'s
@@ -753,7 +941,7 @@ impl CodePath {
         // the archive zip, not a real filesystem entry. `application:load/1`
         // calls `where_is_file(AppName ++ ".app")`; without the archive scan
         // it returns None and the app silently fails to load even though
-        // `read_module_bytes` for the same prefix resolves correctly.
+        // `resolve_module` for the same prefix resolves correctly.
         //
         // Surfaced by docs/process/fresh-eyes-v4-findings.md F8.
         //
@@ -818,7 +1006,7 @@ fn entry_app_name(entry: &Path) -> String {
 /// True if `dir` either is a `.ez` file directly or contains a `.ez` component
 /// in its path (indicating a virtual path into an archive).
 ///
-/// Used by [`CodePath::which`] and [`CodePath::read_module_bytes`] to decide
+/// Used by [`CodePath::which`] and [`CodePath::resolve_module`] to decide
 /// whether to delegate to the `ez_archive` module.
 fn is_or_contains_archive(dir: &Path) -> bool {
     let s = dir.to_string_lossy();
@@ -908,6 +1096,58 @@ fn read_entry_from_zip(bytes: &[u8], entry_path: &str) -> Option<Vec<u8>> {
     let mut buf = Vec::with_capacity(file.size() as usize);
     file.read_to_end(&mut buf).ok()?;
     Some(buf)
+}
+
+fn read_entry_from_zip_typed(
+    bytes: &[u8],
+    archive_path: &Path,
+    entry_path: &str,
+) -> Result<Option<Vec<u8>>, ModuleReadError> {
+    let start = find_zip_start(bytes).unwrap_or(0);
+    let cursor = Cursor::new(&bytes[start..]);
+    let mut archive = zip::ZipArchive::new(cursor).map_err(|error| {
+        ModuleReadError::archive(
+            ModuleSourceKind::PrimaryArchive,
+            archive_path,
+            Some(entry_path.to_string()),
+            error,
+        )
+    })?;
+    let mut file = match archive.by_name(entry_path) {
+        Ok(file) => file,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(error) => {
+            return Err(ModuleReadError::archive(
+                ModuleSourceKind::PrimaryArchive,
+                archive_path,
+                Some(entry_path.to_string()),
+                error,
+            ));
+        }
+    };
+    let mut buf = Vec::with_capacity(file.size() as usize);
+    file.read_to_end(&mut buf).map_err(|error| {
+        ModuleReadError::io(
+            ModuleSourceKind::PrimaryArchive,
+            archive_path,
+            Some(entry_path.to_string()),
+            &error,
+        )
+    })?;
+    Ok(Some(buf))
+}
+
+fn clean_filesystem_miss(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::IsADirectory
+    )
+}
+
+fn remember_first_error(slot: &mut Option<ModuleReadError>, error: ModuleReadError) {
+    if slot.is_none() {
+        *slot = Some(error);
+    }
 }
 
 /// Locate the start of the ZIP data within a byte slice.
@@ -1142,6 +1382,171 @@ mod tests {
 
         let path = CodePath::from_dirs([empty, real.clone()]);
         assert_eq!(path.which(&atom("found")), Some(real.join("found.beam")));
+    }
+
+    #[test]
+    fn resolve_module_clean_miss_is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = CodePath::from_dirs([tmp.path().to_path_buf()]);
+        assert_eq!(path.resolve_module(&atom("ghost")), Ok(None));
+    }
+
+    #[test]
+    fn resolve_module_returns_matching_filename_and_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let beam = tmp.path().join("found.beam");
+        fs::write(&beam, b"beam bytes").unwrap();
+        let path = CodePath::from_dirs([tmp.path().to_path_buf()]);
+
+        assert_eq!(
+            path.resolve_module(&atom("found")).unwrap(),
+            Some(ResolvedModule {
+                filename: beam,
+                bytes: b"beam bytes".to_vec(),
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_module_reports_filesystem_failure_when_no_source_succeeds() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let beam = tmp.path().join("looped.beam");
+        symlink("looped.beam", &beam).unwrap();
+        let path = CodePath::from_dirs([tmp.path().to_path_buf()]);
+
+        let error = path.resolve_module(&atom("looped")).unwrap_err();
+        assert_eq!(error.source_kind, ModuleSourceKind::Filesystem);
+        assert_eq!(error.path, beam);
+        assert!(matches!(error.kind, ModuleReadErrorKind::Io(_)));
+        assert_eq!(error.entry, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_module_later_success_beats_earlier_operational_failure() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let broken = tmp.path().join("broken");
+        let healthy = tmp.path().join("healthy");
+        fs::create_dir_all(&broken).unwrap();
+        fs::create_dir_all(&healthy).unwrap();
+        symlink("choice.beam", broken.join("choice.beam")).unwrap();
+        fs::write(healthy.join("choice.beam"), b"later").unwrap();
+        let path = CodePath::from_dirs([broken, healthy.clone()]);
+
+        assert_eq!(
+            path.resolve_module(&atom("choice")).unwrap(),
+            Some(ResolvedModule {
+                filename: healthy.join("choice.beam"),
+                bytes: b"later".to_vec(),
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_ez_is_a_typed_source_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("broken.ez");
+        fs::write(&archive, b"not a zip").unwrap();
+        let path = CodePath::from_dirs([archive.clone()]);
+
+        let error = path.resolve_module(&atom("missing")).unwrap_err();
+        assert_eq!(error.source_kind, ModuleSourceKind::EzArchive);
+        assert_eq!(error.path, archive);
+        assert_eq!(error.kind, ModuleReadErrorKind::InvalidArchive);
+    }
+
+    #[test]
+    fn direct_ez_resolution_reports_the_concrete_archive_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("demo.ez");
+        fs::write(
+            &archive,
+            crate::ez_archive::tests::make_ez_bytes("demo-1.0", "inside", b"archive beam"),
+        )
+        .unwrap();
+        let path = CodePath::from_dirs([archive.clone()]);
+        let filename = archive.join("demo-1.0/ebin/inside.beam");
+
+        assert_eq!(path.which(&atom("inside")), Some(filename.clone()));
+        assert_eq!(
+            path.resolve_module(&atom("inside")).unwrap(),
+            Some(ResolvedModule {
+                filename,
+                bytes: b"archive beam".to_vec(),
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_embedded_archive_is_a_typed_source_failure() {
+        let root = "/__dream_malformed_embedded__";
+        let mut path = CodePath::from_dirs([Path::new(root).join("app/ebin")]);
+        path.add_embedded_archive(crate::EmbeddedArchive::from_zip_bytes(
+            b"not a zip".to_vec(),
+            root,
+        ));
+
+        let error = path.resolve_module(&atom("missing")).unwrap_err();
+        assert_eq!(error.source_kind, ModuleSourceKind::EmbeddedArchive);
+        assert_eq!(error.path, PathBuf::from(root));
+        assert_eq!(error.entry.as_deref(), Some("app/ebin/missing.beam"));
+        assert_eq!(error.kind, ModuleReadErrorKind::InvalidArchive);
+    }
+
+    #[test]
+    fn embedded_resolution_reports_the_exact_virtual_entry() {
+        let root = "/__dream_embedded_resolution__";
+        let ebin = Path::new(root).join("demo/ebin");
+        let mut path = CodePath::from_dirs([ebin.clone()]);
+        path.add_embedded_archive(crate::EmbeddedArchive::from_zip_bytes(
+            make_zip_with_files(&[("demo/ebin/inside.beam", b"embedded beam")]),
+            root,
+        ));
+
+        assert_eq!(
+            path.resolve_module(&atom("inside")).unwrap(),
+            Some(ResolvedModule {
+                filename: ebin.join("inside.beam"),
+                bytes: b"embedded beam".to_vec(),
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_primary_archive_is_a_typed_source_failure() {
+        let archive = PathBuf::from("/__dream_malformed_escript__");
+        let mut path = CodePath::from_dirs([archive.join("app/ebin")]);
+        path.set_primary_archive(archive.clone(), b"not a zip".to_vec());
+
+        let error = path.resolve_module(&atom("missing")).unwrap_err();
+        assert_eq!(error.source_kind, ModuleSourceKind::PrimaryArchive);
+        assert_eq!(error.path, archive);
+        assert_eq!(error.entry.as_deref(), Some("app/ebin/missing.beam"));
+        assert_eq!(error.kind, ModuleReadErrorKind::InvalidArchive);
+    }
+
+    #[test]
+    fn later_filesystem_module_beats_malformed_earlier_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("broken.ez");
+        let healthy = tmp.path().join("healthy");
+        fs::write(&archive, b"not a zip").unwrap();
+        fs::create_dir_all(&healthy).unwrap();
+        fs::write(healthy.join("choice.beam"), b"healthy").unwrap();
+        let path = CodePath::from_dirs([archive, healthy.clone()]);
+
+        assert_eq!(
+            path.resolve_module(&atom("choice")).unwrap(),
+            Some(ResolvedModule {
+                filename: healthy.join("choice.beam"),
+                bytes: b"healthy".to_vec(),
+            })
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1448,7 +1853,7 @@ mod tests {
     }
 
     #[test]
-    fn set_primary_archive_enables_which_and_read_module_bytes() {
+    fn set_primary_archive_enables_which_and_resolve_module() {
         let fake_beam = b"BEAM_CONTENT_FOR_MYMOD";
         let zip_bytes = make_zip_bytes(&[("myapp", "mymod", fake_beam)]);
 
@@ -1473,12 +1878,15 @@ mod tests {
             "resolved path must contain module filename"
         );
 
-        // `read_module_bytes` must return the actual bytes.
-        let bytes = code_path.read_module_bytes(&m);
+        // `resolve_module` must return the actual bytes.
+        let resolved = code_path.resolve_module(&m).unwrap();
         assert_eq!(
-            bytes.as_deref(),
-            Some(fake_beam as &[u8]),
-            "read_module_bytes must return archive bytes"
+            resolved,
+            Some(ResolvedModule {
+                filename: archive_path.join("myapp/ebin/mymod.beam"),
+                bytes: fake_beam.to_vec(),
+            }),
+            "resolve_module must return archive bytes"
         );
     }
 
@@ -1539,10 +1947,13 @@ mod tests {
         code_path.add_pathz(archive_path.join("app/ebin"));
 
         let m = atom("mod");
-        let bytes = code_path.read_module_bytes(&m);
+        let resolved = code_path.resolve_module(&m).unwrap();
         assert_eq!(
-            bytes.as_deref(),
-            Some(fake_beam as &[u8]),
+            resolved,
+            Some(ResolvedModule {
+                filename: archive_path.join("app/ebin/mod.beam"),
+                bytes: fake_beam.to_vec(),
+            }),
             "escript preamble must be skipped when reading from primary archive"
         );
     }
