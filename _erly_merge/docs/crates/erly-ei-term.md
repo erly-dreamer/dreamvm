@@ -32,13 +32,12 @@ onto `erly-erl-term` with a mode flag would be the bidirectional
 grammar-mismatch trap. See *Notes on design choices*.
 
 The caller profile: any non-BYO-substrate Rust tool that talks to a
-BEAM node the way `erl_call` does -- splitting a `"Mod Fun Args"`
-string and parsing `Args` into a term to ship via `ei_rpc` --
+BEAM node the way `erl_call` does, splitting a `"Mod Fun Args"`
+string and parsing `Args` into a term to ship via `ei_rpc`,
 wants this primitive. It is a reusable BEAM-world leaf. The
-concrete near-term caller is a thin the caller-side `erl_call`-
-compatible CLI; the tool-builder test passes regardless (a
-third-party `ei`-style Rust client builder expects exactly this
-parser).
+concrete near-term caller is a thin `erl_call`-compatible CLI;
+the tool-builder test passes regardless (a third-party `ei`-style
+Rust client builder expects exactly this parser).
 
 This is a **format crate** in the ADR 0008 sense: it decodes a
 canonical OTP-defined text format into `erly_etf::Term` values,
@@ -65,8 +64,8 @@ longer -> LIST_EXT); `lib/erl_interface/include/ei.h`
 
 A single crate exposing `parse_term` and `parse_term_only`
 entry points, a `probe`, and a typed `ParseError`. No
-pretty-printer (the inverse direction, `ei_print_term`, is a
-deferred sibling -- see Out of scope).
+pretty-printer; the inverse direction is the standalone
+`erly-ei-print` crate.
 
 ### Entry points
 
@@ -244,19 +243,6 @@ surfaces.
 
 ### Deferred (with engineering reason)
 
-- **`ei_print_term` (the inverse direction).** `erl_call` prints
-  RPC results via `ei_print_term`, a *separate* `ei` formatter
-  (term -> human-readable text, distinct from this scanner). It
-  is the natural sibling for a complete `erl_call` CLI's output
-  path. Engineering reason to defer: it is a different code path
-  (`ei_printterm.c`), a different direction (encode-to-text, not
-  text-to-term), and a different oracle (drive `ei_print_term`
-  over a `Term` corpus). It does not fall out of this pass. The
-  trigger is the the caller-side `erl_call` CLI reaching its
-  result-printing stage; at that point add `erly-ei-print` (or
-  an `ei_print_term` module here if the surface stays small) as
-  its own scope-doc'd unit. Naming the deferral here so the
-  caller knows the output half is not yet built.
 - **`>=128`-character latin-1 atom tag selection.** `ei`'s
   `ei_encode_atom_len_as` picks `ATOM_UTF8_EXT` (118, 2-byte
   length) over `SMALL_ATOM_UTF8_EXT` (119, 1-byte length) when
@@ -367,8 +353,11 @@ preceding length/match guard.
 - **No fuzz target at v0.1.** The oracle corpus is the
   high-signal seed if a fuzz harness is added later.
 - **No round-trip property test.** This crate is parse-only;
-  the inverse (`ei_print_term`) is deferred. Round-trip lands
-  with the print sibling.
+  the inverse direction lives in `erly-ei-print`. The two `ei`
+  dialects diverge (`ei_print_term` emits `#Bin<>`, `#Pid<>`,
+  six-digit floats that the `ei_format` scanner does not
+  re-accept), so a cross-crate round-trip is not the discipline
+  here; the differential oracle against real `ei` is.
 
 ## Runtime stance
 
@@ -390,8 +379,8 @@ Load-bearing decisions:
   over-long atoms (it errors, `ei` truncates), and the
   improper-list whitespace quirk that `ei` has. A shared parser
   with a mode flag would carry two grammars in one control-flow
-  graph -- the exact shape that produced a 15,000-line disaster
-  on the a BYO-substrate runtime side. Two focused crates with two oracles is the
+  graph, the exact shape that produced a 15,000-line disaster
+  on a BYO-substrate runtime side. Two focused crates with two oracles is the
   erly toolbox shape (sibling-pair precedent: the `-blocking` /
   `-tokio` split, `erly-erl-term` / `erly-io-lib`).
 
@@ -436,12 +425,7 @@ Load-bearing decisions:
 
 ## Open questions
 
-1. **`ei_print_term` placement.** When the output half is built
-   (deferred above), does it live as a module here or as a
-   standalone `erly-ei-print`? Lean: standalone, because the
-   direction, oracle, and surface differ. Decide when the
-   `erl_call` CLI caller reaches its print stage.
-2. **Map key-order stability.** `erly-etf`'s map encoder
+1. **Map key-order stability.** `erly-etf`'s map encoder
    preserves insertion order; `ei`'s `pmap` does too (it encodes
    keys in source order). The whole oracle is structural
    (decode-both), so map ordering is not a concern at the byte
