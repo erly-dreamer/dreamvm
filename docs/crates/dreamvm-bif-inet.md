@@ -87,6 +87,8 @@ ownership transfer, active delivery, socket monitoring, and owner-exit cleanup.
 and datagram sockets are supported. `inet:info/1` reports OTP-compatible
 lifecycle states, controlling-process ownership and linkage, and live
 per-socket wire counters for listeners, TCP connections, and UDP sockets.
+`inet:getstat/1,2` exposes those same counters for both transports, including
+OTP's default key order, selected-key order and duplicates, and error shapes.
 
 TCP framing supports raw packets; 1-, 2-, and 4-byte length prefixes; line
 mode; HTTP and HTTP header parsing; ASN.1; CDR; FCGI; TPKT; and Sun RPC. Binary

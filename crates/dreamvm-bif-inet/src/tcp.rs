@@ -3843,7 +3843,9 @@ pub fn bif_getstat_1(socket_term: Term) -> Result<Term, Exception> {
 /// `What` is a list of stat-name atoms; the reply preserves their order. An
 /// unrecognised name or a closed socket yields `{error, einval}`, matching
 /// OTP's `prim_inet:getstat` (`encode_stats` -> `{error, einval}` on an unknown
-/// stat, and the closed-port `ctl_cmd` failure).
+/// stat, and the closed-port `ctl_cmd` failure). A non-list `What` or a term
+/// that is not a classic inet socket raises `function_clause`, matching the
+/// guards on `prim_inet:getstat/2`.
 ///
 /// OTP: `lib/kernel/src/inet.erl:getstat/2` -> `prim_inet:getstat/2`.
 #[dreamvm_bif_macro::bif(module = "inet", name = "getstat", arity = 2, cost = 3)]
@@ -3856,19 +3858,22 @@ pub fn bif_getstat_2(socket_term: Term, names_term: Term) -> Result<Term, Except
 fn getstat_impl(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r,
-        _ => return Err(badarg()),
+        _ => return Err(Exception::function_clause_no_interner()),
     };
 
-    // Resolve the live counters. A connected socket carries real counters; a
-    // listen socket never transfers data so reports all-zero (matching OTP). A
-    // handle absent from both tables is closed -> {error, einval}.
+    // Resolve the live counters. Connected TCP and UDP sockets carry the same
+    // shared counter model; a listener never transfers data and is all-zero.
     let snapshot = if let Some(res) = lookup_socket(rref) {
         res.with_value(|ss| ss.clone_inner().stats.snapshot())
             .map_err(|_| badarg())?
     } else if lookup_listener(rref).is_some() {
         crate::resource::StatsSnapshot::default()
-    } else {
+    } else if let Some((_, stats)) = crate::udp::try_udp_info(rref) {
+        stats
+    } else if is_closed_handle(rref) {
         return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
+    } else {
+        return Err(Exception::function_clause_no_interner());
     };
 
     // Build the reply in the requested order. Any unrecognised stat name aborts
@@ -3889,7 +3894,7 @@ fn getstat_impl(socket_term: Term, names_term: Term) -> Result<Term, Exception> 
                 pairs.push(Term::tuple(vec![cell_h.clone(), Term::from(value as i64)]));
                 current = cell_t;
             }
-            _ => return Err(badarg()),
+            _ => return Err(Exception::function_clause_no_interner()),
         }
     }
 
@@ -10216,6 +10221,11 @@ mod tests {
         Term::resource(rref)
     }
 
+    fn make_live_foreign_resource_term() -> Term {
+        let resource = Resource::new(());
+        Term::resource(resource.as_resource_ref())
+    }
+
     fn assert_inet_info_state(socket: Term, expected: &str) {
         let info = bif_inet_info_1_inner(socket).expect("known inet handle must return info");
         let ReprView::Map(entries) = info.view() else {
@@ -11216,6 +11226,43 @@ mod tests {
             r.is_err(),
             "inet:info/1 on a non-socket must raise badarg, got {r:?}"
         );
+    }
+
+    #[test]
+    fn inet_getstat_rejects_foreign_resources_and_bad_argument_shapes() {
+        for socket in [
+            make_live_foreign_resource_term(),
+            make_closed_foreign_resource_term(),
+            atom_term("not_a_socket"),
+        ] {
+            let error = bif_getstat_1_inner(socket)
+                .expect_err("a non-inet term must raise function_clause");
+            assert!(
+                matches!(error.value.view(), ReprView::Atom(atom)
+                    if atom.atom().as_str() == "function_clause"),
+                "expected error:function_clause, got {error:?}"
+            );
+        }
+
+        let rt = rt();
+        let _g = rt.enter();
+        let udp = rref_term(
+            &crate::udp::bif_udp_open_1_inner(int(0)).expect("gen_udp:open/1 must succeed"),
+        );
+
+        let error = bif_getstat_2_inner(udp.clone(), atom_term("not_a_list"))
+            .expect_err("a non-list statistics argument must raise function_clause");
+        assert!(matches!(error.value.view(), ReprView::Atom(atom)
+                if atom.atom().as_str() == "function_clause"));
+
+        let non_atom = Term::cons(int(42), nil());
+        let result = bif_getstat_2_inner(udp.clone(), non_atom)
+            .expect("a proper list with an invalid key returns an error value");
+        assert_eq!(error_reason_atom(&result), "einval");
+
+        bif_inet_close_1_inner(udp.clone()).expect("close UDP socket");
+        let result = bif_getstat_1_inner(udp).expect("closed socket returns an error value");
+        assert_eq!(error_reason_atom(&result), "einval");
     }
 
     // -----------------------------------------------------------------------

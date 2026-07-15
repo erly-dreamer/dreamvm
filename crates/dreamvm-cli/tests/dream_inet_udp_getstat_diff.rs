@@ -1,0 +1,124 @@
+//! Differential coverage for `inet:getstat/1,2` on classic UDP sockets.
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use support::{dream_bin, otp_root, tool_bin};
+
+const PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+
+caught(Fun) ->
+    try Fun() of Value -> {returned, Value}
+    catch Class:Reason:_ -> {Class, Reason}
+    end.
+
+project(Socket) ->
+    {ok, Stats} = inet:getstat(Socket),
+    Keys = [Key || {Key, _} <- Stats],
+    Values = list_to_tuple([Value || {_, Value} <- Stats]),
+    ExpectedKeys = [recv_oct, recv_cnt, recv_max, recv_avg, recv_dvi,
+                    send_oct, send_cnt, send_max, send_avg, send_pend],
+    {Keys =:= ExpectedKeys, Values}.
+
+main(_) ->
+    {ok, Receiver} = gen_udp:open(
+        0, [binary, {active, false}, {ip, {127,0,0,1}}]),
+    {ok, {_, Port}} = inet:sockname(Receiver),
+    {ok, Sender} = gen_udp:open(
+        0, [binary, {active, false}, {ip, {127,0,0,1}}]),
+    ok = gen_udp:send(Sender, {127,0,0,1}, Port, <<1,2,3,4,5>>),
+    {ok, {_, _, <<1,2,3,4,5>>}} = gen_udp:recv(Receiver, 0, 2000),
+
+    io:format("sender=~p~n", [project(Sender)]),
+    io:format("receiver=~p~n", [project(Receiver)]),
+    io:format("selected=~p~n",
+              [inet:getstat(Sender, [send_oct, recv_oct, send_oct])]),
+    io:format("empty=~p~n", [inet:getstat(Sender, [])]),
+    io:format("unknown=~p~n", [inet:getstat(Sender, [not_a_stat])]),
+    io:format("non_atom=~p~n", [inet:getstat(Sender, [42])]),
+    io:format("non_list=~p~n",
+              [caught(fun() -> inet:getstat(Sender, not_a_list) end)]),
+
+    gen_udp:close(Sender),
+    io:format("closed=~p~n", [inet:getstat(Sender)]),
+    io:format("invalid_socket=~p~n",
+              [caught(fun() -> inet:getstat(not_a_socket) end)]),
+    gen_udp:close(Receiver),
+    halt(0).
+"#;
+
+fn write_probe() -> PathBuf {
+    let mut path = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    path.push(format!(
+        "dream-inet-udp-getstat-{}-{nanos}.escript",
+        std::process::id()
+    ));
+    std::fs::write(&path, PROBE).expect("write UDP getstat probe");
+    path
+}
+
+fn run(command: &Path, args: &[&std::ffi::OsStr]) -> String {
+    let output = Command::new(command)
+        .args(args)
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("run UDP getstat probe");
+    assert!(
+        output.status.success(),
+        "UDP getstat probe failed: status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn result_lines(output: &str) -> Vec<&str> {
+    output.lines().filter(|line| line.contains('=')).collect()
+}
+
+#[test]
+fn udp_getstat_matches_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = write_probe();
+    let otp = run(
+        tool_bin(&otp_root, "escript").as_path(),
+        &[script.as_os_str()],
+    );
+    let dream = run(
+        dream_bin().as_path(),
+        &[std::ffi::OsStr::new("escript"), script.as_os_str()],
+    );
+    let _ = std::fs::remove_file(&script);
+
+    let expected = [
+        "sender={true,{0,0,0,0,0,5,1,5,5,0}}",
+        "receiver={true,{5,1,5,5,0,0,0,0,0,0}}",
+        "selected={ok,[{send_oct,5},{recv_oct,0},{send_oct,5}]}",
+        "empty={ok,[]}",
+        "unknown={error,einval}",
+        "non_atom={error,einval}",
+        "non_list={error,function_clause}",
+        "closed={error,einval}",
+        "invalid_socket={error,function_clause}",
+    ];
+    assert_eq!(
+        result_lines(&otp),
+        expected,
+        "pinned OTP UDP getstat baseline changed:\n{otp}"
+    );
+    assert_eq!(
+        result_lines(&dream),
+        result_lines(&otp),
+        "DREAM UDP getstat diverged from OTP:\nDREAM:\n{dream}\nOTP:\n{otp}"
+    );
+}
