@@ -15,6 +15,8 @@
 //! Larger qlc parse transforms are still slow under the interpreter; that is a
 //! compilation-performance issue rather than part of this runtime differential.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -38,18 +40,18 @@ fn dream_bin() -> PathBuf {
 
 /// The qlc-engine driver module. `qlc:q/1` uses the `qlc.hrl` parse transform,
 /// applied once when this module is compiled with `erlc` -- the same path a
-/// real OTP application ships. `main/0` prints exactly one `<tag>|<term>` line
+/// real OTP application ships. `main/1` prints exactly one `<tag>|<term>` line
 /// per probe; the harness compares DREAM's lines to OTP's. Every generator
 /// order that is not guaranteed (ETS / dets `set` traversal, join output) is
 /// `lists:sort`ed in the probe so no hash-bucket artifact leaks in; cursors
 /// over lists keep their (deterministic) order.
 const DRIVER: &str = r#"-module(qlc_engine_battery).
 -include_lib("stdlib/include/qlc.hrl").
--export([main/0]).
+-export([main/1]).
 -record(emp, {id, dept, name}).
 -record(dept, {id, dname}).
 
-main() ->
+main(WorkDir) ->
     application:set_env(mnesia, schema_location, ram),
     ok = mnesia:start(),
     list_gen(),
@@ -62,7 +64,7 @@ main() ->
     join_merge(),
     sort_ops(),
     sort_order_fun(),
-    sort_disk_merge(),
+    sort_disk_merge(WorkDir),
     keysort_ops(),
     fold_ops(),
     cursor_paging(),
@@ -78,8 +80,8 @@ main() ->
     ets_lookup_join(),
     ets_constrained_key(),
     info_ops(),
-    dets_gen(),
-    dets_traverse_select(),
+    dets_gen(WorkDir),
+    dets_traverse_select(WorkDir),
     mnesia_gen(),
     mnesia_join(),
     ok.
@@ -153,13 +155,13 @@ sort_order_fun() ->
 %% fully-ordered result as the in-memory sort. The input is a deterministic
 %% shuffle of 1..200 so the answer is exactly lists:seq(1,200); we assert the
 %% boolean to keep the line node-independent and short.
-sort_disk_merge() ->
+sort_disk_merge(WorkDir) ->
     Shuf = [X || {_, X} <- lists:sort([{erlang:phash2(N, 1000), N} || N <- lists:seq(1, 200)])],
     H = qlc:q([X || X <- Shuf]),
     Expected = lists:seq(1, 200),
-    p("sort_disk_size1", qlc:e(qlc:sort(H, [{size, 1}, {tmpdir, "/tmp"}])) =:= Expected),
+    p("sort_disk_size1", qlc:e(qlc:sort(H, [{size, 1}, {tmpdir, WorkDir}])) =:= Expected),
     p("sort_disk_compressed",
-      qlc:e(qlc:sort(H, [{size, 1}, {compressed, true}, {tmpdir, "/tmp"}])) =:= Expected).
+      qlc:e(qlc:sort(H, [{size, 1}, {compressed, true}, {tmpdir, WorkDir}])) =:= Expected).
 
 keysort_ops() ->
     L = [{3,a,z},{1,b,y},{2,c,x},{1,d,w}],
@@ -311,8 +313,8 @@ info_ops() ->
     HF = qlc:q([X || X <- [1,2,3,4,5], X > 2]),
     p("info_format_string", lists:flatten(qlc:info(HF, [{format, string}]))).
 
-dets_gen() ->
-    F = "/tmp/dream_qlc_dets_g_" ++ os:getpid() ++ ".dets",
+dets_gen(WorkDir) ->
+    F = filename:join(WorkDir, "generator.dets"),
     file:delete(F),
     {ok, D} = dets:open_file(qdg, [{file, F}, {type, set}]),
     [dets:insert(D, {N, N+1000}) || N <- lists:seq(1,6)],
@@ -321,8 +323,8 @@ dets_gen() ->
     dets:close(D),
     file:delete(F).
 
-dets_traverse_select() ->
-    F = "/tmp/dream_qlc_dets_s_" ++ os:getpid() ++ ".dets",
+dets_traverse_select(WorkDir) ->
+    F = filename:join(WorkDir, "traverse-select.dets"),
     file:delete(F),
     {ok, D} = dets:open_file(qds, [{file, F}, {type, set}]),
     [dets:insert(D, {N, N*3}) || N <- lists:seq(1,10)],
@@ -393,7 +395,7 @@ fn otp_compile_driver(otp_root: &Path, dir: &Path) -> &'static str {
 }
 
 /// A one-line escript runner that adds `dir` to the code path and calls
-/// `qlc_engine_battery:main/0`. Both VMs run this same runner over the same
+/// `qlc_engine_battery:main/1`. Both VMs run this same runner over the same
 /// `erlc`-produced `.beam`, so the only variable is the VM executing the
 /// already-parse-transformed bytecode.
 fn write_runner(dir: &Path) -> PathBuf {
@@ -401,10 +403,10 @@ fn write_runner(dir: &Path) -> PathBuf {
     let src = format!(
         "#!/usr/bin/env escript\n\
          %%! -mnesia schema_location ram -noshell\n\
-         main(_) ->\n\
+         main([WorkDir]) ->\n\
          \x20   code:add_path(\"{}\"),\n\
          \x20   application:set_env(mnesia, schema_location, ram),\n\
-         \x20   qlc_engine_battery:main(),\n\
+         \x20   qlc_engine_battery:main(WorkDir),\n\
          \x20   halt(0).\n",
         dir.display()
     );
@@ -417,10 +419,17 @@ fn write_runner(dir: &Path) -> PathBuf {
 /// compiler / runtime emits `%`-prefixed warnings and operator INFO lines; a
 /// result line is exactly `<tag>|<term>`, so keep only lines whose first
 /// `|`-delimited field is a non-empty lowercase/digit/underscore tag.
-fn run_escript(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<String> {
+fn run_escript(
+    bin: &Path,
+    prefix_args: &[&str],
+    script: &Path,
+    work_dir: &Path,
+    otp_root: &Path,
+) -> Vec<String> {
     let out = Command::new(bin)
         .args(prefix_args)
         .arg(script)
+        .arg(work_dir)
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
@@ -447,15 +456,25 @@ fn dream_qlc_engine_matches_otp() {
         eprintln!("skip: dream_qlc_engine_matches_otp requires mise OTP 29.0.1");
         return;
     };
-    let scratch = tempfile::tempdir().expect("create qlc tempdir");
-    let dir = scratch.path();
+    let scratch = support::tempdir("qlc-engine");
+    let dir = &*scratch;
+    let otp_work = dir.join("otp");
+    let dream_work = dir.join("dream");
+    std::fs::create_dir(&otp_work).expect("create OTP qlc workspace");
+    std::fs::create_dir(&dream_work).expect("create DREAM qlc workspace");
 
     otp_compile_driver(&otp_root, dir);
     let runner = write_runner(dir);
 
     // A short oracle result means the driver stopped before the comparison was
     // meaningful.
-    let otp_lines = run_escript(&otp_bin(&otp_root, "escript"), &[], &runner, &otp_root);
+    let otp_lines = run_escript(
+        &otp_bin(&otp_root, "escript"),
+        &[],
+        &runner,
+        &otp_work,
+        &otp_root,
+    );
     assert!(
         otp_lines.len() >= 50,
         "OTP 29.0.1 qlc battery emitted too few lines ({}):\n{}",
@@ -463,7 +482,7 @@ fn dream_qlc_engine_matches_otp() {
         otp_lines.join("\n")
     );
 
-    let dream_lines = run_escript(&dream_bin(), &["escript"], &runner, &otp_root);
+    let dream_lines = run_escript(&dream_bin(), &["escript"], &runner, &dream_work, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM qlc results differ from OTP 29.0.1"
@@ -481,19 +500,29 @@ fn dream_qlc_escript_source_compile_matches_otp() {
         eprintln!("skip: dream_qlc_escript_source_compile_matches_otp requires mise OTP 29.0.1");
         return;
     };
-    let scratch = tempfile::tempdir().expect("create qlc smoke tempdir");
-    let dir = scratch.path();
+    let scratch = support::tempdir("qlc-smoke");
+    let dir = &*scratch;
+    let otp_work = dir.join("otp");
+    let dream_work = dir.join("dream");
+    std::fs::create_dir(&otp_work).expect("create OTP qlc workspace");
+    std::fs::create_dir(&dream_work).expect("create DREAM qlc workspace");
     let script = dir.join("qlc_smoke.escript");
     std::fs::write(&script, SMOKE_ESCRIPT).expect("write smoke escript");
 
-    let otp_lines = run_escript(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_lines = run_escript(
+        &otp_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_work,
+        &otp_root,
+    );
     assert_eq!(
         otp_lines,
         vec!["smoke|[{2,b},{3,c}]".to_string()],
         "sanity: OTP qlc escript smoke output unexpected: {otp_lines:?}"
     );
 
-    let dream_lines = run_escript(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_lines = run_escript(&dream_bin(), &["escript"], &script, &dream_work, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM qlc escript source-compile diverged from OTP 29.0.1"

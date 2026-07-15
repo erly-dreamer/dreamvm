@@ -72,22 +72,21 @@ fn dream_bin() -> PathBuf {
 }
 
 /// The probe escript covering all ten surfaces. Every observable is on its own
-/// `KEY=...` line so the diff is on the contract only. `logger:i/0` and
-/// `logger:i(modules)` output is captured by sending it to a temp file and
-/// then extracting stable rows from that file -- this avoids mixing the raw
-/// `io:format` output of `logger:i` with our `KEY=...` rows on stdout.
+/// `KEY=...` line so the diff is on the contract only. The harness filters the
+/// human-readable output from `logger:i/0` and `logger:i(modules)`, keeping the
+/// stable rows emitted by the probe.
 const PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
-main(_) ->
+main([WorkDir]) ->
     get_config_shape(),
     logger_i_text(),
     logger_i_modules_text(),
-    stdh_olp_defaults(),
-    olp_config_roundtrip(),
+    stdh_olp_defaults(WorkDir),
+    olp_config_roundtrip(WorkDir),
     stdh_type_variants(),
     module_level_api(),
     proxy_config_shape(),
-    add_handlers_api(),
+    add_handlers_api(WorkDir),
     reconfigure_api(),
     halt(0).
 
@@ -103,18 +102,12 @@ get_config_shape() ->
     io:format("GC_HANDLERS_PRESENT=~w~n", [maps:is_key(handlers, Config)]),
     io:format("GC_ML_PRESENT=~w~n",       [maps:is_key(module_levels, Config)]).
 
-%% --- 2. logger:i/0 text -- extract stable rows via a temp file ---------------
-%% logger:i/0 prints to standard_io. We redirect it to a temp file using
-%% group_leader tricks, extract the deterministic lines, and print them as
-%% KEY=... rows. This avoids interleaving with our own KEY=... output.
+%% --- 2. logger:i/0 text ------------------------------------------------------
+%% logger:i/0 prints human-readable output to standard_io. The Rust harness
+%% filters that noise and retains only these deterministic KEY=... rows.
 logger_i_text() ->
     logger:set_primary_config(level, all),
-    TmpFile = "/tmp/logger_i_dump.txt",
-    %% Capture logger:i() output: group_leader trick
-    %% Use a simpler approach: logger:i(primary) etc. return ok and print.
-    %% We instead use logger:get_config() + known format to extract stable values.
-    %% logger:i/0 calls i_primary, i_handlers, i_proxy, i_modules in order.
-    %% Extract the stable structure:
+    %% Extract the stable structure before exercising the display function.
     %% Primary section: "    Level: <level>" and "    Filter Default: <fd>"
     {Lvl, FD} = begin
         Prim = logger:get_primary_config(),
@@ -130,8 +123,7 @@ logger_i_text() ->
     %% logger:i/0 function actually works (no crash / badarg):
     %% Call it to exercise the dispatch path; output goes to stdout mixed in,
     %% but the KEY=... rows we care about are extracted before + after.
-    io:format("I_CALL_OK=~w~n", [begin logger:i(), ok end]),
-    file:delete(TmpFile).
+    io:format("I_CALL_OK=~w~n", [begin logger:i(), ok end]).
 
 %% --- 3. logger:i(modules) -- extract stable rows ----------------------------
 logger_i_modules_text() ->
@@ -147,8 +139,8 @@ logger_i_modules_text() ->
     ok = logger:unset_module_level(maps).
 
 %% --- 4. logger_std_h OLP defaults from get_handler_config -------------------
-stdh_olp_defaults() ->
-    TmpFile = "/tmp/logger_olp_def.log",
+stdh_olp_defaults(WorkDir) ->
+    TmpFile = filename:join(WorkDir, "logger-olp-defaults.log"),
     ok = logger:add_handler(olpd, logger_std_h,
         #{config => #{type => {file, TmpFile}, filesync_repeat_interval => no_repeat},
           level => all}),
@@ -173,8 +165,8 @@ stdh_olp_defaults() ->
     file:delete(TmpFile).
 
 %% --- 5. OLP config round-trip ------------------------------------------------
-olp_config_roundtrip() ->
-    TmpFile = "/tmp/logger_olp_rt.log",
+olp_config_roundtrip(WorkDir) ->
+    TmpFile = filename:join(WorkDir, "logger-olp-roundtrip.log"),
     Cfg = #{config => #{type => {file, TmpFile},
                         filesync_repeat_interval => no_repeat,
                         sync_mode_qlen => 50,
@@ -270,8 +262,8 @@ proxy_config_shape() ->
     io:format("PROXY_OKRA=~w~n",  [maps:get(overload_kill_restart_after, Proxy)]).
 
 %% --- 9. logger:add_handlers/1 ------------------------------------------------
-add_handlers_api() ->
-    TmpFile = "/tmp/logger_add_h.log",
+add_handlers_api(WorkDir) ->
+    TmpFile = filename:join(WorkDir, "logger-add-handlers.log"),
     HandlerDef = [{handler, addh_t, logger_std_h,
                    #{config => #{type => {file, TmpFile},
                                  filesync_repeat_interval => no_repeat},
@@ -351,15 +343,23 @@ fn dream_logger_internals_match_otp() {
     };
 
     let script = write_probe();
+    let scratch = support::tempdir("logger-internals");
+    let otp_work = scratch.join("otp");
+    let dream_work = scratch.join("dream");
+    std::fs::create_dir(&otp_work).expect("create OTP logger workspace");
+    std::fs::create_dir(&dream_work).expect("create DREAM logger workspace");
 
     let otp = run(
-        Command::new(otp_bin(&otp_root, "escript")).arg(&script),
+        Command::new(otp_bin(&otp_root, "escript"))
+            .arg(&script)
+            .arg(&otp_work),
         "OTP escript",
     );
     let dream = run(
         Command::new(dream_bin())
             .arg("escript")
             .arg(&script)
+            .arg(&dream_work)
             .env("DREAM_LOG", "off")
             .env("RUST_LOG", "off"),
         "dreamvm escript",

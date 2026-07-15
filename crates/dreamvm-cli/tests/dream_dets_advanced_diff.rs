@@ -74,13 +74,10 @@ fn dream_bin() -> PathBuf {
 /// line via `p/2`; results that could carry a non-portable artifact are
 /// normalised inside the probe (lists `lists:sort`ed; exceptions caught to a
 /// deterministic `{caught,C,E}`; no ref/pid is ever printed). Every table opens
-/// under a fresh temp dir keyed on the OS pid so concurrent OTP/DREAM runs and
-/// repeat runs never collide.
+/// under the test-owned workspace passed as the first escript argument.
 const DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell
-main(_) ->
-    Dir = "/tmp/dream_dets_adv_diff_" ++ os:getpid(),
-    file:make_dir(Dir),
+main([Dir]) ->
     types(Dir),
     insert_new(Dir),
     update_counter(Dir),
@@ -285,10 +282,17 @@ fn write_driver() -> TempFile {
 /// return the `tag|term` result lines, in driver order. A result line is exactly
 /// `<tag>|<term>` where `<tag>` is a non-empty lowercase / digit / underscore
 /// token, which filters out any boot or compiler chatter.
-fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<String> {
+fn run_driver(
+    bin: &Path,
+    prefix_args: &[&str],
+    script: &Path,
+    work_dir: &Path,
+    otp_root: &Path,
+) -> Vec<String> {
     let out = Command::new(bin)
         .args(prefix_args)
         .arg(script)
+        .arg(work_dir)
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
@@ -325,8 +329,19 @@ fn dream_dets_advanced_matches_otp() {
         return;
     };
     let script = write_driver();
+    let scratch = support::tempdir("dets-advanced");
+    let otp_work = scratch.join("otp");
+    let dream_work = scratch.join("dream");
+    std::fs::create_dir(&otp_work).expect("create OTP dets workspace");
+    std::fs::create_dir(&dream_work).expect("create DREAM dets workspace");
 
-    let otp_lines = run_driver(&otp_bin(&otp_root, "escript"), &[], &script, &otp_root);
+    let otp_lines = run_driver(
+        &otp_bin(&otp_root, "escript"),
+        &[],
+        &script,
+        &otp_work,
+        &otp_root,
+    );
     assert!(
         otp_lines.len() >= 40,
         "sanity: OTP 29.0.1 dets driver emitted too few lines ({}); the driver \
@@ -335,7 +350,7 @@ fn dream_dets_advanced_matches_otp() {
         otp_lines.join("\n")
     );
 
-    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
+    let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &dream_work, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM dets advanced-op result diverged from OTP 29.0.1 \
