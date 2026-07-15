@@ -11,8 +11,8 @@ use dreamvm_interp::{
 };
 use dreamvm_ir::DreamModule;
 use dreamvm_node_substrate::{
-    HostMonitorTarget, HostOp, ProcessEffectAck, ProcessEffectError, ProcessEffectOutcome,
-    SendDest, SpawnReplyResponse, SubstrateQuery,
+    BreakInfoKind, HostMonitorTarget, HostOp, ProcessEffectAck, ProcessEffectError,
+    ProcessEffectOutcome, SendDest, SpawnReplyResponse, SubstrateQuery,
 };
 use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::{MonitorObject, Signal};
@@ -2307,6 +2307,20 @@ impl Scheduler {
                 };
                 let _ = reply.send(resolved);
             }
+            SubstrateQuery::BreakInfo {
+                kind: BreakInfoKind::ProcInfo,
+                reply,
+            } => {
+                if let Some(SubstrateQuery::BreakInfo { kind, reply }) = self
+                    .kernel
+                    .fanout_process_list_query(SubstrateQuery::BreakInfo {
+                        kind: BreakInfoKind::ProcInfo,
+                        reply,
+                    })
+                {
+                    let _ = reply.send(self.render_break_info(kind));
+                }
+            }
             SubstrateQuery::BreakInfo { kind, reply } => {
                 // The break-menu state dumps (`p`/`i`/`l`/`d`/`D`/`o`): the
                 // SIGINT handler cannot reach the live tables, so it round-
@@ -2321,7 +2335,17 @@ impl Scheduler {
                 // + pre-rendered info block) so it can drive the interactive
                 // `(k)ill (n)ext (r)eturn:` navigation over the tty. See
                 // `break_info.rs`.
-                let _ = reply.send(self.render_break_process_killer_entries());
+                if let Some(SubstrateQuery::ProcessKillerList { reply }) = self
+                    .kernel
+                    .fanout_process_list_query(SubstrateQuery::ProcessKillerList { reply })
+                {
+                    let mut entries = self.render_break_process_entries();
+                    entries.sort_by(|a, b| b.pid.id().cmp(&a.pid.id()));
+                    let _ = reply.send(entries);
+                }
+            }
+            SubstrateQuery::ProcessListPart { aggregation } => {
+                aggregation.contribute(self.render_break_process_entries());
             }
             SubstrateQuery::KillProcess { pid, reply } => {
                 // `k` sub-loop kill action: deliver an untrappable `kill`

@@ -25,7 +25,7 @@
 //! All renderers emit `\n` line endings; the break handler cooks them to
 //! `\r\n` for the raw tty (`prim_tty` clears `OPOST`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -155,12 +155,15 @@ impl Scheduler {
     /// the `p` (proc info) and `k` (process killer) dumps. `current_function` is
     /// resolved from the scheduler task pool (the live program counter), exactly
     /// as `fill_crashdump` does it.
-    fn render_one_process(&self, out: &mut String, s: &dreamvm_process::ProcessSnapshot) {
+    fn render_one_process(
+        &self,
+        out: &mut String,
+        pid: &erly_symbols::Pid,
+        s: &dreamvm_process::ProcessSnapshot,
+    ) {
         let current_function = self
-            .kernel.table
-            .iter_pids()
-            .find(|pid| format!("{pid}") == s.pid)
-            .and_then(|pid| self.pool.get_task(&pid))
+            .pool
+            .get_task(pid)
             .and_then(|task| {
                 let module = task
                     .interp
@@ -199,8 +202,10 @@ impl Scheduler {
     /// and prints its `print_process_info` block.
     fn render_break_proc_info(&self) -> String {
         let mut out = String::new();
-        for s in self.kernel.table.process_snapshot() {
-            self.render_one_process(&mut out, &s);
+        let mut entries = self.render_break_process_entries();
+        entries.sort_by_key(|entry| entry.pid.id());
+        for entry in entries {
+            out.push_str(&entry.info);
         }
         out
     }
@@ -286,40 +291,28 @@ impl Scheduler {
     ///
     /// DREAM cannot run that interactive read on the scheduler thread -- the
     /// keystrokes arrive on the SIGINT/break-handler thread (ADR 0014). So the
-    /// scheduler hands the break handler the whole listing here (one
-    /// [`ProcessKillEntry`] per process, newest-first, each carrying the
-    /// resolved pid and its pre-rendered info block) and the handler drives the
-    /// per-process navigation over the tty, routing a `k` back through
-    /// [`dreamvm_node_substrate::SubstrateQuery::KillProcess`]. Newest-first =
-    /// descending pid id, matching OTP's descending index walk (DREAM's pid id
-    /// is the allocation counter).
-    pub(crate) fn render_break_process_killer_entries(&self) -> Vec<ProcessKillEntry> {
-        let mut entries: Vec<(erly_symbols::Pid, ProcessKillEntry)> = self
+    /// scheduler contributes one [`ProcessKillEntry`] per owned process here,
+    /// carrying the resolved pid and its pre-rendered info block. The node-wide
+    /// query aggregate orders the records before the break handler drives the
+    /// navigation over the tty and routes a `k` back through
+    /// [`dreamvm_node_substrate::SubstrateQuery::KillProcess`].
+    pub(crate) fn render_break_process_entries(&self) -> Vec<ProcessKillEntry> {
+        let pids: HashMap<String, erly_symbols::Pid> = self
             .kernel.table
             .iter_pids()
-            .map(|pid| {
-                let pid_text = format!("{pid}");
-                let mut info = String::new();
-                if let Some(s) = self
-                    .kernel.table
-                    .process_snapshot()
-                    .into_iter()
-                    .find(|s| s.pid == pid_text)
-                {
-                    self.render_one_process(&mut info, &s);
-                }
-                (
-                    pid.clone(),
-                    ProcessKillEntry {
-                        pid: pid.clone(),
-                        info,
-                    },
-                )
-            })
+            .map(|pid| (format!("{pid}"), pid.clone()))
             .collect();
-        // Newest-first: descending pid id, OTP's descending-index walk.
-        entries.sort_by(|a, b| b.0.id().cmp(&a.0.id()));
-        entries.into_iter().map(|(_, e)| e).collect()
+        self.kernel
+            .table
+            .process_snapshot()
+            .into_iter()
+            .filter_map(|snapshot| {
+                let pid = pids.get(&snapshot.pid)?.clone();
+                let mut info = String::new();
+                self.render_one_process(&mut info, &pid, &snapshot);
+                Some(ProcessKillEntry { pid, info })
+            })
+            .collect()
     }
 
     /// Deliver a `kill` exit signal to `pid` (the `k` sub-loop's kill action).
@@ -557,13 +550,13 @@ mod tests {
         }
     }
 
-    /// `k` -- process killer listing. The AC placeholder guarantees at least one
-    /// entry, each carrying its resolved pid and the OTP `print_process_info`
-    /// block. Newest-first (descending pid id) matches OTP's descending walk.
+    /// The process-list contribution carries the typed pid beside its OTP
+    /// `print_process_info` block. Node-wide query aggregation supplies the
+    /// final ordering.
     #[test]
-    fn process_killer_entries_list_processes_newest_first() {
+    fn process_entries_carry_their_rendered_pid_blocks() {
         let sched = scheduler();
-        let entries = sched.render_break_process_killer_entries();
+        let entries = sched.render_break_process_entries();
         assert!(
             !entries.is_empty(),
             "killer listing must not be empty (AC placeholder is always live)"
@@ -581,14 +574,6 @@ mod tests {
                 e.info
             );
         }
-        // Newest-first: descending pid id.
-        let ids: Vec<u32> = entries.iter().map(|e| e.pid.id()).collect();
-        let mut sorted = ids.clone();
-        sorted.sort_by(|a, b| b.cmp(a));
-        assert_eq!(
-            ids, sorted,
-            "entries must be newest-first (descending pid id)"
-        );
     }
 
     /// `k` sub-loop kill action. Killing a live local process reports `true` and

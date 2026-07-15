@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_error::MailboxAwait;
 use dreamvm_fiber::{Desire, FiberFuture, Resume};
-#[cfg(feature = "beam")]
-use dreamvm_node_substrate::MemoryQueryAggregation;
 use dreamvm_node_substrate::{
     EvalHandle, EvalPending, HostMonitorTarget, HostOp, ProcessEffectError, ProcessEffectOutcome,
     ReplyScope, SendDest, SubstrateQuery,
 };
+#[cfg(feature = "beam")]
+use dreamvm_node_substrate::{MemoryQueryAggregation, ProcessListQueryAggregation};
 use dreamvm_process::signal_queue::{Signal, down_message_with_object};
 use dreamvm_process::{
     ExitReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef, ProcessStatus, ProcessTable,
@@ -381,6 +381,49 @@ impl ProcessKernel {
                 notify.notify_one();
             }
         }
+    }
+
+    /// Fan a node-wide process break-info or killer-list read out to every
+    /// scheduler.
+    ///
+    /// Each destination renders only records from its owned process table. The
+    /// shared aggregate orders those structured records globally after every
+    /// scheduler contributes. A closed destination aborts the aggregate so the
+    /// caller never receives a plausible but incomplete listing.
+    #[cfg(feature = "beam")]
+    pub(crate) fn fanout_process_list_query(
+        &self,
+        query: SubstrateQuery,
+    ) -> Option<SubstrateQuery> {
+        let Some(router) = &self.query_router else {
+            return Some(query);
+        };
+        let aggregation = Arc::new(match query {
+            SubstrateQuery::BreakInfo {
+                kind: dreamvm_node_substrate::BreakInfoKind::ProcInfo,
+                reply,
+            } => ProcessListQueryAggregation::proc_info(router.senders.len(), reply),
+            SubstrateQuery::ProcessKillerList { reply } => {
+                ProcessListQueryAggregation::killer_list(router.senders.len(), reply)
+            }
+            _ => unreachable!("process-list fan-out requires ProcInfo or ProcessKillerList"),
+        });
+
+        for (home, sender) in router.senders.iter().enumerate() {
+            if sender
+                .send(SubstrateQuery::ProcessListPart {
+                    aggregation: Arc::clone(&aggregation),
+                })
+                .is_err()
+            {
+                aggregation.fail();
+                return None;
+            }
+            if let Some(notify) = router.notifies.get(home) {
+                notify.notify_one();
+            }
+        }
+        None
     }
 
     /// Clone the scheduler-thread child-spawn sender.
@@ -930,6 +973,9 @@ impl ProcessKernel {
                 }
                 SubstrateQuery::ProcessKillerList { reply } => {
                     let _ = reply.send(Vec::new());
+                }
+                SubstrateQuery::ProcessListPart { aggregation } => {
+                    aggregation.contribute(Vec::new());
                 }
             }
         }

@@ -27,6 +27,107 @@ pub struct MemoryQueryAggregation {
     state: Mutex<MemoryQueryAggregationState>,
 }
 
+/// Shared completion state for a node-wide process-list query.
+///
+/// This is public only because it travels in the public [`SubstrateQuery`]
+/// enum. Scheduler runtimes create it while routing [`BreakInfoKind::ProcInfo`]
+/// and [`SubstrateQuery::ProcessKillerList`]; applications should issue the
+/// corresponding public query instead.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ProcessListQueryAggregation {
+    state: Mutex<ProcessListQueryAggregationState>,
+}
+
+#[derive(Debug)]
+struct ProcessListQueryAggregationState {
+    remaining: usize,
+    entries: Vec<ProcessKillEntry>,
+    reply: Option<ProcessListQueryReply>,
+}
+
+#[derive(Debug)]
+enum ProcessListQueryReply {
+    ProcInfo(Sender<String>),
+    KillerList(Sender<Vec<ProcessKillEntry>>),
+}
+
+impl ProcessListQueryAggregation {
+    /// Start a `p` break-info aggregation with one part per scheduler.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn proc_info(scheduler_count: usize, reply: Sender<String>) -> Self {
+        Self::new(scheduler_count, ProcessListQueryReply::ProcInfo(reply))
+    }
+
+    /// Start a `k` process-killer aggregation with one part per scheduler.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn killer_list(scheduler_count: usize, reply: Sender<Vec<ProcessKillEntry>>) -> Self {
+        Self::new(scheduler_count, ProcessListQueryReply::KillerList(reply))
+    }
+
+    fn new(scheduler_count: usize, reply: ProcessListQueryReply) -> Self {
+        debug_assert!(scheduler_count > 0);
+        Self {
+            state: Mutex::new(ProcessListQueryAggregationState {
+                remaining: scheduler_count,
+                entries: Vec::new(),
+                reply: Some(reply),
+            }),
+        }
+    }
+
+    /// Add one scheduler's rendered process records and reply after the last.
+    #[doc(hidden)]
+    pub fn contribute(&self, entries: Vec<ProcessKillEntry>) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("process-list query aggregation poisoned");
+        if state.reply.is_none() || state.remaining == 0 {
+            return;
+        }
+        state.entries.extend(entries);
+        state.remaining -= 1;
+        if state.remaining != 0 {
+            return;
+        }
+
+        let Some(reply) = state.reply.take() else {
+            return;
+        };
+        match reply {
+            ProcessListQueryReply::ProcInfo(reply) => {
+                // `break.c::process_info` walks the process table low-to-high.
+                state.entries.sort_by_key(|entry| entry.pid.id());
+                let mut rendered = String::new();
+                for entry in &state.entries {
+                    rendered.push_str(&entry.info);
+                }
+                let _ = reply.send(rendered);
+            }
+            ProcessListQueryReply::KillerList(reply) => {
+                // `break.c::process_killer` walks the process table high-to-low.
+                state.entries.sort_by(|a, b| b.pid.id().cmp(&a.pid.id()));
+                let entries = std::mem::take(&mut state.entries);
+                let _ = reply.send(entries);
+            }
+        }
+    }
+
+    /// Abort the aggregate when any scheduler can no longer accept its part.
+    /// Dropping the reply makes the waiting break handler observe shutdown.
+    #[doc(hidden)]
+    pub fn fail(&self) {
+        self.state
+            .lock()
+            .expect("process-list query aggregation poisoned")
+            .reply
+            .take();
+    }
+}
+
 #[derive(Debug)]
 struct MemoryQueryAggregationState {
     remaining: usize,
@@ -240,10 +341,11 @@ pub enum SubstrateQuery {
     ///
     /// The SIGINT/break handler (`dreamvm-cli`) issues this when the user
     /// presses an info key (`p`/`i`/`l`/`d`/`D`/`k`) at the break menu. The
-    /// scheduler walks its `ProcessTable` / code server / ETS registry under
-    /// `&mut self` and replies with the rendered text in the OTP `break.c`
-    /// layout. Unlike the liveness reads, this carries no pid/name -- the
-    /// `kind` selects which dump to render. See [`query_break_info`].
+    /// scheduler reads the requested process-table, code-server, or ETS state
+    /// and replies with text in the OTP `break.c` layout. `ProcInfo` gathers a
+    /// structured contribution from every scheduler before rendering the
+    /// node-wide result. Unlike the liveness reads, this carries no pid/name;
+    /// `kind` selects the dump. See [`query_break_info`].
     BreakInfo {
         /// Which state dump to render.
         kind: BreakInfoKind,
@@ -251,18 +353,30 @@ pub enum SubstrateQuery {
         reply: Sender<String>,
     },
 
-    /// Snapshot the receiving scheduler's live process list for the interactive
-    /// `k` killer sub-loop.
+    /// Snapshot the node's live process list for the interactive `k` killer
+    /// sub-loop.
     ///
     /// The break handler issues this once when the operator presses `k`, then
     /// drives the per-process `(k)ill (n)ext (r)eturn:` navigation itself over
     /// the tty, where it owns the keystroke stream. The scheduler replies
-    /// with one [`ProcessKillEntry`] per live process, newest-first, matching
-    /// OTP `break.c::process_killer`'s descending walk. See
+    /// with one [`ProcessKillEntry`] per live process across all schedulers,
+    /// globally newest-first, matching OTP `break.c::process_killer`'s
+    /// descending walk. See
     /// [`query_process_killer_list`].
     ProcessKillerList {
         /// The one-shot reply channel the scheduler fills with the listing.
         reply: Sender<Vec<ProcessKillEntry>>,
+    },
+
+    /// One scheduler's contribution to a node-wide process break-info or
+    /// process-killer listing.
+    ///
+    /// Scheduler routing creates this internal fan-out variant. Host code
+    /// should never construct it directly.
+    #[doc(hidden)]
+    ProcessListPart {
+        /// Shared aggregate completed by the last scheduler to contribute.
+        aggregation: Arc<ProcessListQueryAggregation>,
     },
 
     /// Deliver a `kill` exit signal to `pid` (the `k` sub-loop's kill action).
@@ -341,6 +455,7 @@ impl SubstrateQuery {
             Self::Whereis { .. }
             | Self::BreakInfo { .. }
             | Self::ProcessKillerList { .. }
+            | Self::ProcessListPart { .. }
             | Self::Registered { .. }
             | Self::Nodes { .. }
             | Self::Memory { .. }

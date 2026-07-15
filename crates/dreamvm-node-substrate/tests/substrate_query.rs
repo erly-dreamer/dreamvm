@@ -29,7 +29,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
-use dreamvm_node_substrate::{DreamSubstrateTx, SubstrateQuery, query_kill_process};
+use dreamvm_node_substrate::{BreakInfoKind, DreamSubstrateTx, SubstrateQuery, query_kill_process};
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::AtomIndex;
@@ -482,5 +482,134 @@ fn memory_query_does_not_return_a_partial_total_after_sibling_shutdown() {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         ),
         "a stopped sibling must fail the node-wide query, not return the primary table alone"
+    );
+}
+
+#[test]
+fn process_break_queries_aggregate_every_scheduler_table_in_otp_order() {
+    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let set = SchedulerSet::build_with_home_of_no_steal(
+        primary,
+        2,
+        Arc::new(|pid| pid.id() as usize % 2),
+    );
+    let mut schedulers = set.into_schedulers();
+
+    let first = schedulers[0]
+        .process_table_mut()
+        .spawn(SpawnOpts::default());
+    let second = schedulers[1]
+        .process_table_mut()
+        .spawn(SpawnOpts::default());
+
+    let (proc_reply, proc_rx) = channel();
+    schedulers[0]
+        .substrate_query_sender()
+        .send(SubstrateQuery::BreakInfo {
+            kind: BreakInfoKind::ProcInfo,
+            reply: proc_reply,
+        })
+        .expect("primary query lane remains open");
+    schedulers[0].run_one();
+    schedulers[0].run_one();
+    schedulers[1].run_one();
+
+    let proc_info = proc_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("the last scheduler contribution completes proc info");
+    let first_marker = format!("=proc:{first}");
+    let second_marker = format!("=proc:{second}");
+    let first_pos = proc_info
+        .find(&first_marker)
+        .expect("proc info includes the primary-owned process");
+    let second_pos = proc_info
+        .find(&second_marker)
+        .expect("proc info includes the sibling-owned process");
+    assert_eq!(
+        first_pos < second_pos,
+        first.id() < second.id(),
+        "proc info follows OTP's low-to-high process-table walk"
+    );
+
+    let (killer_reply, killer_rx) = channel();
+    schedulers[0]
+        .substrate_query_sender()
+        .send(SubstrateQuery::ProcessKillerList {
+            reply: killer_reply,
+        })
+        .expect("primary query lane remains open");
+    schedulers[0].run_one();
+    schedulers[0].run_one();
+    schedulers[1].run_one();
+
+    let entries = killer_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("the last scheduler contribution completes the killer list");
+    assert!(
+        entries.iter().any(|entry| entry.pid == first),
+        "killer list includes the primary-owned process"
+    );
+    assert!(
+        entries.iter().any(|entry| entry.pid == second),
+        "killer list includes the sibling-owned process"
+    );
+    assert!(
+        entries
+            .windows(2)
+            .all(|pair| pair[0].pid.id() > pair[1].pid.id()),
+        "killer list follows OTP's high-to-low process-table walk"
+    );
+    for entry in entries {
+        assert_eq!(
+            entry
+                .info
+                .lines()
+                .filter(|line| line.starts_with("State:"))
+                .count(),
+            1,
+            "each DREAM process block mirrors OTP's single State: line"
+        );
+    }
+}
+
+#[test]
+fn process_break_queries_do_not_return_partial_lists_after_sibling_shutdown() {
+    let primary = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let set = SchedulerSet::build_with_home_of_no_steal(primary, 2, Arc::new(|_| 0));
+    let mut schedulers = set.into_schedulers();
+    let stopped = schedulers.pop().expect("second scheduler");
+    drop(stopped);
+
+    let (proc_reply, proc_rx) = channel();
+    schedulers[0]
+        .substrate_query_sender()
+        .send(SubstrateQuery::BreakInfo {
+            kind: BreakInfoKind::ProcInfo,
+            reply: proc_reply,
+        })
+        .expect("primary query lane remains open");
+    schedulers[0].run_one();
+    assert!(
+        matches!(
+            proc_rx.recv_timeout(Duration::from_secs(1)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ),
+        "a stopped sibling must fail proc info instead of returning a partial render"
+    );
+
+    let (killer_reply, killer_rx) = channel();
+    schedulers[0]
+        .substrate_query_sender()
+        .send(SubstrateQuery::ProcessKillerList {
+            reply: killer_reply,
+        })
+        .expect("primary query lane remains open");
+    schedulers[0].run_one();
+    assert!(
+        matches!(
+            killer_rx.recv_timeout(Duration::from_secs(1)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ),
+        "a stopped sibling must fail the killer list instead of returning a partial list"
     );
 }

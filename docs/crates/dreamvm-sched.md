@@ -318,9 +318,11 @@ The scheduler performs the application under the target process's ownership;
 the caller waits off-thread. Authoritative process queries use the same
 request/reply shape and route to the pid's resident scheduler. Node names use
 the shared registry, and memory queries gather one contribution from every
-scheduler. Break-menu process and port listings still need the same explicit
-fan-out. A host must not take a lock around the process table or invent a
-second name, pid, or mailbox registry.
+scheduler. Break-menu process info and the process-killer list use the same
+fan-out and merge records in OTP process-table order. System-info, ETS, and
+port break views still need an ownership-aware node-wide strategy. A host must
+not take a lock around the process table or invent a second name, pid, or
+mailbox registry.
 
 Terms queued beyond a process slot must not retain pointers into that
 process's movable heap. Distribution payloads and other cross-boundary terms

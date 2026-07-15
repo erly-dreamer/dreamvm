@@ -200,12 +200,12 @@ lifecycle policy do not belong in the substrate adapter.
 
 ## Current limitations
 
-- Node-scoped queries that derive their result from a process or port table are
-  not all aggregated across sibling schedulers. Process and port break-info
-  views and `ProcessKillerList` still need explicit fan-out; routing them all to
-  the primary scheduler would miss sibling state. Memory queries already
-  aggregate every process table, names use the shared node registry, and
-  `Nodes` reads shared connection state.
+- `BreakInfoKind::SystemInfo`, `DbTables`, and `PortInfo` still render on the
+  receiving scheduler. `SystemInfo` therefore has incomplete process totals in
+  a multi-scheduler VM, while the ETS and port views still need an explicit
+  ownership-aware node-wide strategy. Process info, `ProcessKillerList`, and
+  memory already gather one contribution from every scheduler; names use the
+  shared node registry, and `Nodes` reads shared connection state.
 These are implementation limits, not reasons to weaken BEAM-visible behavior.
 
 ## Validation
