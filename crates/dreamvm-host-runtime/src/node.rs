@@ -176,7 +176,8 @@ pub enum EvalError {
     /// The reply arrived but did not decode into the requested Rust type.
     Decode(ConvError),
     /// The VM reply did not have the protocol shape required by the operation.
-    InvalidReply(String),
+    /// The complete unexpected reply is detached for inspection.
+    InvalidReply(OwnedTerm),
     /// The reply channel closed with no value: the VM shut down mid-eval, or the
     /// eval was cancelled from elsewhere.
     Closed,
@@ -204,7 +205,10 @@ impl std::fmt::Display for EvalError {
             Self::Timeout => write!(f, "eval timed out (runner cancelled)"),
             Self::Raised(exception) => write!(f, "eval raised {exception}"),
             Self::Decode(error) => write!(f, "eval reply decode failed: {error}"),
-            Self::InvalidReply(detail) => write!(f, "invalid eval reply: {detail}"),
+            Self::InvalidReply(reply) => write!(
+                f,
+                "invalid eval reply (expected a tagged eval result): {reply:?}"
+            ),
             Self::Closed => write!(f, "eval reply channel closed with no value"),
         }
     }
@@ -1769,9 +1773,9 @@ impl Node {
             })?;
         match outcome.view() {
             ReprView::Pid(pid) => Ok(pid_to_send_dest(pid.inner().clone(), self.eval.node())),
-            other => Err(ResolveError::NotPid {
+            _ => Err(ResolveError::NotPid {
                 module: module.to_owned(),
-                returned: format!("{other:?}"),
+                returned: OwnedTerm::from_raw(&outcome),
             }),
         }
     }
@@ -2695,8 +2699,8 @@ pub enum ResolveError {
     NotPid {
         /// Registry module (`global` or the requested `via` module).
         module: String,
-        /// The returned value, rendered for diagnostics.
-        returned: String,
+        /// The complete value returned by the registry.
+        returned: OwnedTerm,
     },
 }
 
@@ -2712,7 +2716,10 @@ impl std::fmt::Display for ResolveError {
             }
             #[cfg(feature = "beam")]
             Self::NotPid { module, returned } => {
-                write!(f, "{module}:whereis_name/1 returned {returned}, not a pid")
+                write!(
+                    f,
+                    "{module}:whereis_name/1 returned {returned:?}, not a pid"
+                )
             }
         }
     }
@@ -2773,8 +2780,9 @@ pub enum CallError {
     Closed,
     /// The reply did not decode into the requested reply type.
     Decode(ConvError),
-    /// The reply did not have the `{Tag, Reply}` gen-call shape.
-    InvalidReply(String),
+    /// The reply did not have the `{Tag, Reply}` gen-call shape. The complete
+    /// unexpected reply is detached for inspection.
+    InvalidReply(OwnedTerm),
     /// A destination could not be resolved to a pid. With `beam`, this also
     /// covers failed `global` and `via` lookups.
     Resolve(ResolveError),
@@ -2790,7 +2798,9 @@ impl std::fmt::Display for CallError {
             Self::ServerDown(reason) => write!(f, "call server exited: {reason:?}"),
             Self::Closed => write!(f, "call reply channel closed with no value"),
             Self::Decode(error) => write!(f, "call reply decode failed: {error}"),
-            Self::InvalidReply(detail) => write!(f, "invalid call reply: {detail}"),
+            Self::InvalidReply(reply) => {
+                write!(f, "invalid call reply (expected {{Tag, Reply}}): {reply:?}")
+            }
             Self::Resolve(error) => write!(f, "call destination resolution failed: {error}"),
             Self::Destination(e) => write!(f, "call destination invalid: {e}"),
         }
@@ -2891,11 +2901,7 @@ fn build_gen_call_envelope<R: Request>(caller: &Pid, alias: &Ref, req: R) -> Ter
 fn decode_call_reply<T: Decode>(msg: &Term) -> Result<T, CallError> {
     let reply = match msg.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
-        other => {
-            return Err(CallError::InvalidReply(format!(
-                "gen_call reply was not {{Tag, Reply}}: {other:?}"
-            )));
-        }
+        _ => return Err(CallError::InvalidReply(OwnedTerm::from_raw(msg))),
     };
     T::decode(TermRef::new(&reply)).map_err(CallError::Decode)
 }
@@ -3169,7 +3175,7 @@ fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportErr
         },
         EvalError::Closed => ImportError::Closed,
         EvalError::Decode(error) => ImportError::Decode(error),
-        EvalError::InvalidReply(detail) => ImportError::InvalidReply { detail },
+        EvalError::InvalidReply(reply) => ImportError::InvalidReply(reply),
     }
 }
 
@@ -3264,7 +3270,47 @@ fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
 
 #[cfg(feature = "beam")]
 fn invalid_eval_reply(reply: &Term) -> EvalError {
-    EvalError::InvalidReply(format!("expected tagged eval reply, got {reply:?}"))
+    EvalError::InvalidReply(OwnedTerm::from_raw(reply))
+}
+
+#[cfg(test)]
+mod error_contract_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_call_reply_retains_the_complete_term() {
+        let malformed = Term::tuple(vec![Term::int(41)]);
+
+        let error = decode_call_reply::<i64>(&malformed).expect_err("one-tuple is not a reply");
+        let CallError::InvalidReply(returned) = error else {
+            panic!("expected an invalid-reply error");
+        };
+
+        assert_eq!(returned, OwnedTerm::from_raw(&malformed));
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn malformed_eval_and_import_replies_retain_the_complete_term() {
+        let malformed = Term::atom(Atom::known("unexpected_reply"));
+        let error = outcome_of(&malformed).expect_err("an atom is not an eval envelope");
+        let EvalError::InvalidReply(returned) = error else {
+            panic!("expected an invalid eval reply");
+        };
+        assert_eq!(returned, OwnedTerm::from_raw(&malformed));
+
+        let registration = BeamImportRegistration {
+            module: "sample",
+            function: "run",
+            arity: 0,
+            inline: false,
+        };
+        let error = eval_error_to_import(EvalError::InvalidReply(returned.clone()), &registration);
+        let ImportError::InvalidReply(import_reply) = error else {
+            panic!("expected an invalid import reply");
+        };
+        assert_eq!(import_reply, returned);
+    }
 }
 
 #[cfg(test)]

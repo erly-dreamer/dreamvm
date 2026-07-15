@@ -222,6 +222,87 @@ fn native_string_contains(value: &std::ffi::OsStr, needle: u32) -> bool {
     char::from_u32(needle).is_some_and(|needle| value.to_string_lossy().contains(needle))
 }
 
+/// The deterministic set of missing targets reported by embedded VM boot.
+///
+/// Each target uses the canonical [`erly_symbols::Mfa`] identity type. Targets
+/// are sorted by module, function, and arity. Use [`Self::iter`] or
+/// [`Self::as_slice`] to build application-specific diagnostics.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeImportTargets(Vec<erly_symbols::Mfa>);
+
+impl NativeImportTargets {
+    fn from_registrations(
+        registrations: impl IntoIterator<Item = &'static dreamvm_nif::imports::BeamImportRegistration>,
+    ) -> Self {
+        let mut targets = registrations
+            .into_iter()
+            .map(|registration| {
+                erly_symbols::Mfa::new(
+                    erly_symbols::Atom::known(registration.module),
+                    erly_symbols::Atom::known(registration.function),
+                    registration.arity,
+                )
+            })
+            .collect::<Vec<_>>();
+        targets.sort_unstable();
+        targets.dedup();
+        Self(targets)
+    }
+
+    /// Borrow the missing targets in deterministic order.
+    #[must_use]
+    pub fn as_slice(&self) -> &[erly_symbols::Mfa] {
+        &self.0
+    }
+
+    /// Iterate over missing targets in deterministic order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &erly_symbols::Mfa> {
+        self.0.iter()
+    }
+
+    /// Return the number of missing targets.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Return whether no targets are missing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Display for NativeImportTargets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, target) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            target.fmt(f)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> IntoIterator for &'a NativeImportTargets {
+    type Item = &'a erly_symbols::Mfa;
+    type IntoIter = std::slice::Iter<'a, erly_symbols::Mfa>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl IntoIterator for NativeImportTargets {
+    type Item = erly_symbols::Mfa;
+    type IntoIter = std::vec::IntoIter<erly_symbols::Mfa>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
 /// Why an embedded [`Vm::start`] refused to boot.
 #[derive(Debug, thiserror::Error)]
 pub enum BootError {
@@ -240,7 +321,9 @@ pub enum BootError {
     BootPanicked,
 
     /// The selected runtime profile or an explicitly requested application
-    /// could not start through OTP's application controller.
+    /// could not start through OTP's application controller. The boot executor
+    /// currently exposes the underlying application exit reason as diagnostic
+    /// text, so this boundary cannot recover a structured BEAM value.
     #[error("DREAM could not start its embedded applications: {reason}")]
     ApplicationBoot {
         /// The application-level boot failure without scheduler internals in
@@ -252,8 +335,8 @@ pub enum BootError {
     /// declared function and arity.
     #[error("DREAM boot found missing native import targets: {targets}")]
     MissingNativeImports {
-        /// Comma-separated `module:function/arity` targets which were absent.
-        targets: String,
+        /// Missing targets in deterministic module/function/arity order.
+        targets: NativeImportTargets,
     },
 
     /// The embedding executable could not be exposed to VM-spawned child
@@ -693,13 +776,9 @@ impl Vm {
         let validation = crate::validate_native_registrations(&mut scheduler);
         if validation.imports.should_fail_boot() {
             return Err(BootError::MissingNativeImports {
-                targets: validation
-                    .imports
-                    .missing
-                    .iter()
-                    .map(|reg| format!("{}:{}/{}", reg.module, reg.function, reg.arity))
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                targets: NativeImportTargets::from_registrations(
+                    validation.imports.missing.iter().copied(),
+                ),
             });
         }
 
@@ -895,6 +974,31 @@ fn check_panic_strategy(is_abort: bool) -> Result<(), BootError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_native_import_targets_are_canonical_and_sorted() {
+        static SECOND: dreamvm_nif::imports::BeamImportRegistration =
+            dreamvm_nif::imports::BeamImportRegistration {
+                module: "sample",
+                function: "zebra",
+                arity: 1,
+                inline: false,
+            };
+        static FIRST: dreamvm_nif::imports::BeamImportRegistration =
+            dreamvm_nif::imports::BeamImportRegistration {
+                module: "sample",
+                function: "alpha",
+                arity: 2,
+                inline: false,
+            };
+
+        let targets = NativeImportTargets::from_registrations([&SECOND, &FIRST, &FIRST]);
+
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets.as_slice()[0], "sample:alpha/2".parse().unwrap());
+        assert_eq!(targets.as_slice()[1], "sample:zebra/1".parse().unwrap());
+        assert_eq!(targets.to_string(), "sample:alpha/2, sample:zebra/1");
+    }
 
     #[test]
     fn panic_strategy_check_refuses_abort_and_permits_unwind() {

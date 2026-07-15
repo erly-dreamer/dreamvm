@@ -350,8 +350,8 @@ pub mod embed {
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError,
         BootError, ChildCommandInstallError, ChildCommandPolicy, ChildCommandPolicyError,
-        EmbeddedApplication, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
-        RuntimeProfile, ShutdownOutcome, Vm, VmConfig,
+        EmbeddedApplication, NativeImportTargets, RuntimeArchiveError, RuntimeBundle,
+        RuntimeBundleError, RuntimeProfile, ShutdownOutcome, Vm, VmConfig,
     };
     #[cfg(not(feature = "beam"))]
     pub use dreamvm_host_runtime::{BootError, ShutdownOutcome, Vm, VmConfig};

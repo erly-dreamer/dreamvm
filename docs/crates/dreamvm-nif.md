@@ -129,7 +129,9 @@ source chain without exposing interpreter or ETS types in the facade.
 An import always returns `Result<T, ImportError>`. The declared return type is
 the BEAM function's success value. `Result<T, E>` declarations are rejected
 because BEAM has no universal business-error wire format; model a function's
-actual tagged reply as a decodable enum instead.
+actual tagged reply as a decodable enum instead. If the runtime returns an
+invalid transport envelope, `ImportError::InvalidReply` retains the complete
+unexpected value as an `OwnedTerm` rather than flattening it into display text.
 
 ## Dependencies and layering
 

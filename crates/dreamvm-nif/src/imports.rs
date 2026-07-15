@@ -72,11 +72,9 @@ pub enum ImportError {
     },
     /// The reply channel closed with no value because the VM stopped mid-call.
     Closed,
-    /// The runtime returned a reply with an invalid transport shape.
-    InvalidReply {
-        /// The unexpected shape, rendered for diagnostics.
-        detail: String,
-    },
+    /// The runtime returned a reply with an invalid transport shape. The
+    /// complete unexpected reply is retained for inspection.
+    InvalidReply(OwnedTerm),
 }
 
 impl std::fmt::Display for ImportError {
@@ -102,7 +100,7 @@ impl std::fmt::Display for ImportError {
             Self::Decode(e) => write!(f, "import reply decode failed: {e}"),
             Self::Dispatch { source } => write!(f, "import dispatch failed: {source}"),
             Self::Closed => f.write_str("import reply channel closed with no value"),
-            Self::InvalidReply { detail } => write!(f, "invalid import reply: {detail}"),
+            Self::InvalidReply(reply) => write!(f, "invalid import reply: {reply:?}"),
         }
     }
 }

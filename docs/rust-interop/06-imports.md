@@ -334,7 +334,8 @@ The variants are:
 - `Decode`: the success term did not decode as the declared Rust type;
 - `Dispatch`: the call could not be submitted to the VM;
 - `Closed`: the VM stopped before replying; and
-- `InvalidReply`: the runtime returned an invalid transport envelope.
+- `InvalidReply`: the runtime returned an invalid transport envelope and the
+  variant retains that complete reply as an `OwnedTerm`.
 
 `Timeout` is returned by the async, `_blocking`, and `_fiber` wrappers when
 their supplied deadline elapses. Inline wrappers have no timeout because they
@@ -354,7 +355,8 @@ those registrations against its own code server:
 
 - At boot, an import whose module is already loaded but whose export is missing
   causes `Vm::start` to return `BootError::MissingNativeImports`. The error
-  lists every missing target found in that pass.
+  exposes every missing target as a typed module, function, and arity record in
+  deterministic order.
 - A module not loaded at boot is allowed. DREAM checks its imports when the
   module is loaded later.
 - A normal reload that removes an imported export is accepted, matching BEAM

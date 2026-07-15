@@ -201,8 +201,8 @@ pub use dreamvm_node_substrate::EvalDispatchError;
 #[cfg(feature = "beam")]
 pub use embed::{
     ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError, BootError,
-    EmbeddedApplication, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
-    Vm, VmConfig,
+    EmbeddedApplication, NativeImportTargets, RuntimeArchiveError, RuntimeBundle,
+    RuntimeBundleError, RuntimeProfile, Vm, VmConfig,
 };
 #[cfg(not(feature = "beam"))]
 pub use embed::{BootError, Vm, VmConfig};

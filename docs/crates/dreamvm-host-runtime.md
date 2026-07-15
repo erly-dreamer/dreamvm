@@ -76,6 +76,12 @@ Callers that already hold the canonical `erly_symbols::Mfa` use the matching
 `*_mfa` methods. Those methods reuse the target atoms and reject an argument
 count that does not match its arity before dispatch.
 
+Malformed call and eval envelopes remain inspectable:
+`CallError::InvalidReply` and `EvalError::InvalidReply` carry the complete
+detached reply. Likewise, `ResolveError::NotPid` retains a registry's
+non-pid `whereis_name/1` result. Display implementations summarize these terms,
+but application code can decode the original `OwnedTerm` without parsing text.
+
 `Node::multi_call` and `multi_call_blocking` return one `MultiCallOutcome` per
 input destination, in input order. Each outcome keeps either the decoded reply
 or the complete `CallError`; partial success never reduces resolution,
@@ -142,6 +148,9 @@ The `beam` configuration additionally owns:
 - a VM-local BEAM environment;
 - an optional child-command policy for bundled language tools; and
 - native import validation policy.
+
+Boot-time native import failures expose their missing targets as sorted typed
+module/function/arity values rather than one comma-separated diagnostic.
 
 These settings belong to one `Vm`; they are not process-global. Filesystem
 code paths are load-only unless `VmConfig::start_application` names an

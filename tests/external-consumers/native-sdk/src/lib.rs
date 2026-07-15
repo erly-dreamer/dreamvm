@@ -6,7 +6,7 @@ use sdk::embed::{
     ApplicationBundle, ApplicationBundleError, BeamEnvironment, BeamEnvironmentError, BootError,
     ChildCommandInstallError, ChildCommandPolicyError, EmbeddedApplication, EpmdStrategy,
     LocalClusterConfig, LocalClusterStartError, NamedNodeBootError, NamedNodeConfig,
-    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, VmConfigNodeExt,
+    NativeImportTargets, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, VmConfigNodeExt,
 };
 use sdk::imports::{EnvImportHost, ImportError, beam_module};
 use sdk::interception::register_nif_interception;
@@ -540,6 +540,47 @@ pub fn invalid_fiber_eval_target(error: &FiberEvalError) -> bool {
     )
 }
 
+/// Prove unexpected BEAM values remain available through the SDK facade.
+pub fn invalid_eval_reply(error: &EvalError) -> Option<&OwnedTerm> {
+    match error {
+        EvalError::InvalidReply(reply) => Some(reply),
+        _ => None,
+    }
+}
+
+pub fn invalid_call_reply(error: &CallError) -> Option<&OwnedTerm> {
+    match error {
+        CallError::InvalidReply(reply) => Some(reply),
+        _ => None,
+    }
+}
+
+pub fn invalid_import_reply(error: &ImportError) -> Option<&OwnedTerm> {
+    match error {
+        ImportError::InvalidReply(reply) => Some(reply),
+        _ => None,
+    }
+}
+
+pub fn non_pid_resolver_reply(error: &ResolveError) -> Option<&OwnedTerm> {
+    match error {
+        ResolveError::NotPid { returned, .. } => Some(returned),
+        _ => None,
+    }
+}
+
+/// Prove boot validation exposes a typed, inspectable target collection.
+pub fn missing_native_imports(error: &BootError) -> Option<&NativeImportTargets> {
+    match error {
+        BootError::MissingNativeImports { targets } => Some(targets),
+        _ => None,
+    }
+}
+
+pub fn first_missing_native_import(error: &BootError) -> Option<&Mfa> {
+    missing_native_imports(error)?.iter().next()
+}
+
 /// Prove the facade exposes the matchable embedded-shutdown outcome.
 pub fn shutdown_completed(outcome: ShutdownOutcome) -> bool {
     matches!(outcome, ShutdownOutcome::Drained)
@@ -744,6 +785,28 @@ mod tests {
 
     #[test]
     fn public_errors_preserve_available_sources() {
+        let unexpected = OwnedTerm::encode(&(Atom::known("unexpected"), 42_i64));
+        let invalid_eval = EvalError::InvalidReply(unexpected.clone());
+        assert_eq!(crate::invalid_eval_reply(&invalid_eval), Some(&unexpected));
+
+        let invalid_call = CallError::InvalidReply(unexpected.clone());
+        assert_eq!(crate::invalid_call_reply(&invalid_call), Some(&unexpected));
+
+        let invalid_import = ImportError::InvalidReply(unexpected.clone());
+        assert_eq!(
+            crate::invalid_import_reply(&invalid_import),
+            Some(&unexpected)
+        );
+
+        let not_pid = ResolveError::NotPid {
+            module: "global".to_owned(),
+            returned: unexpected.clone(),
+        };
+        assert_eq!(
+            crate::non_pid_resolver_reply(&not_pid),
+            Some(&unexpected)
+        );
+
         let runtime = RuntimeBundle::otp(
             b"not a ZIP".as_slice(),
             ApplicationBundle::empty(),

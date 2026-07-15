@@ -94,11 +94,18 @@ actually raises.
 ## Calls are message protocols
 
 `Node::call` sends a gen_call message and waits for a typed reply. A malformed
-reply becomes `CallError::Decode` or `CallError::InvalidReply`. A timeout
-becomes `CallError::Timeout`. Local calls monitor the resolved server before
-request delivery. An absent pid or name returns
+success value becomes `CallError::Decode`. An invalid gen-call envelope becomes
+`CallError::InvalidReply`, which retains the complete reply as an `OwnedTerm`.
+A timeout becomes `CallError::Timeout`. Local calls monitor the resolved server
+before request delivery. An absent pid or name returns
 `CallError::ServerDown(noproc)`; a server that exits mid-call returns
 `CallError::ServerDown(reason)` with the exact BEAM reason as an `OwnedTerm`.
+
+Eval and typed-import transport errors follow the same rule:
+`EvalError::InvalidReply` and `ImportError::InvalidReply` retain the unexpected
+detached term. Registry resolution also keeps a non-pid `whereis_name/1` result
+in `ResolveError::NotPid.returned`. Match those variants and inspect or decode
+the term; display text is only a human-readable summary.
 
 `Node::multi_call` sends one cloned request to several destinations under one
 shared deadline. It returns one `MultiCallOutcome` per input, in the same order:
