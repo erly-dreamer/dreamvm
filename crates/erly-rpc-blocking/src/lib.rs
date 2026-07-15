@@ -63,7 +63,7 @@
 //! ## Background
 //!
 //! This crate fills the same slot for [`erly_rpc`] that
-//! `erly-erldist-blocking` fills for [`erly_erldist`]: a sans-io state
+//! [`erly_erldist_blocking`] fills for [`erly_erldist`]: a sans-io state
 //! machine on one layer, the synchronous loop that pumps it on the next.
 //! [`erly_rpc::Rpc`] encodes call envelopes, ingests dist events, and
 //! tracks the status of each pending call, but performs no I/O.

@@ -36,7 +36,7 @@ where
 
 /// Drive a single pending RPC to completion over a blocking [`Adapter`].
 ///
-/// Repeats the loop every blocking RPC client needs: poll the adapter for
+/// Runs the loop common to every blocking RPC client: poll the adapter for
 /// inbound events (bounded by the remaining budget and an internal slice),
 /// feed them to the [`Rpc`], drain and send whatever the `Rpc` queued in
 /// response, then check the pending slot. Returns the reply [`Term`] on

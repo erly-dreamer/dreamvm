@@ -66,7 +66,7 @@ pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// Holds the dist-control-plane adapter, the [`Rpc`] correlation state
 /// machine, the validated peer identity, and the per-call timeout, and
-/// drives one request/reply round-trip per [`run_rpc`](BlockingClient::run_rpc)
+/// drives one request/reply round-trip per [`BlockingClient::run_rpc`]
 /// call. A wrapper crate composes this as
 /// `XClient<A>(BlockingClient<A, XClientError>)`, delegating the lifecycle
 /// methods and calling `run_rpc` from each typed query method.
@@ -151,8 +151,8 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
     }
 
     /// Set the per-call RPC timeout. Applies to every subsequent
-    /// [`run_rpc`](BlockingClient::run_rpc) (but not calls that pass their own
-    /// timeout via [`run_rpc_with_timeout`](BlockingClient::run_rpc_with_timeout)).
+    /// [`BlockingClient::run_rpc`] (but not calls that pass their own timeout
+    /// via [`BlockingClient::run_rpc_with_timeout`]).
     pub fn set_rpc_timeout(&mut self, timeout: Duration) {
         self.rpc_timeout = timeout;
     }
@@ -175,7 +175,7 @@ impl<A: Adapter, E: BlockingError> BlockingClient<A, E> {
     }
 
     /// Drive one RPC round-trip with the client's configured
-    /// [`rpc_timeout`](BlockingClient::rpc_timeout). Returns the raw reply
+    /// [`BlockingClient::rpc_timeout`]. Returns the raw reply
     /// [`Term`]; the caller decodes it into a typed value.
     pub fn run_rpc(&mut self, env: RpcEnvelope) -> Result<Term, E> {
         self.run_rpc_observing_send(env)
