@@ -189,11 +189,7 @@ fn elixir_stdlib_battery_matches_otp() {
     // line-based flag parser (an erly-layer launcher concern), which treats
     // embedded newlines as flag lines. A `.exs` file is the realistic Elixir
     // path for multi-statement scripts regardless.
-    let script_path = std::env::temp_dir().join(format!(
-        "dream_elixir_stdlib_battery_{}.exs",
-        std::process::id()
-    ));
-    std::fs::write(&script_path, BATTERY).expect("write battery .exs");
+    let script_path = support::tempfile("elixir-stdlib", ".exs", BATTERY);
 
     // Reference: pinned OTP + Elixir.
     let mut sys = Command::new(elixir_root.join("bin").join("elixir"));
@@ -218,7 +214,6 @@ fn elixir_stdlib_battery_matches_otp() {
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
     let actual = run_bounded(dream, Duration::from_secs(40));
-    let _ = std::fs::remove_file(&script_path);
 
     assert!(
         !actual.timed_out,

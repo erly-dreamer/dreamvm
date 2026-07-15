@@ -55,6 +55,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod support;
+
 /// The `mise`-pinned OTP install root. `None` when not installed (CI without
 /// `mise install` skips rather than fails).
 fn mise_otp_root() -> Option<PathBuf> {
@@ -111,11 +113,7 @@ fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
 /// Write `body` as a `-noshell` escript, run it on OTP's `escript` and on
 /// DREAM's `escript` subcommand, and assert byte-identical stdout + exit code.
 fn assert_escript_matches(otp_root: &Path, label: &str, body: &str) {
-    let script = std::env::temp_dir().join(format!(
-        "dream_port_lifecycle_{label}_{}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&script, body).expect("write escript");
+    let script = support::tempfile(&format!("port-lifecycle-{label}"), ".escript", body);
 
     let mut otp_cmd = Command::new(otp_root.join("bin").join("escript"));
     otp_cmd.arg(&script);
@@ -128,8 +126,6 @@ fn assert_escript_matches(otp_root: &Path, label: &str, body: &str) {
         .env("DREAM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
     let dream = run_bounded(dream_cmd, Duration::from_secs(40));
-
-    let _ = std::fs::remove_file(&script);
 
     assert!(!otp.timed_out, "[{label}] OTP escript timed out");
     assert!(

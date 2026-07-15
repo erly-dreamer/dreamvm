@@ -543,12 +543,8 @@ FormatterBattery.run()
 "#;
 
 fn run_differential(battery: &str, battery_name: &str, elixir_root: &Path, otp_root: &Path) {
-    let script_path = std::env::temp_dir().join(format!(
-        "dream_inspect_algebra_{}_{}.exs",
-        battery_name,
-        std::process::id()
-    ));
-    std::fs::write(&script_path, battery).expect("write battery .exs");
+    let script_path =
+        support::tempfile(&format!("inspect-algebra-{battery_name}"), ".exs", battery);
 
     // Reference: pinned OTP + Elixir.
     let mut sys = Command::new(elixir_root.join("bin").join("elixir"));
@@ -580,7 +576,6 @@ fn run_differential(battery: &str, battery_name: &str, elixir_root: &Path, otp_r
     // env-fragile cap class -- still under the 180s harness default, so no
     // nextest override is needed. See .config/nextest.toml.
     let actual = run_bounded(dream, Duration::from_secs(120));
-    let _ = std::fs::remove_file(&script_path);
 
     assert!(
         !actual.timed_out,

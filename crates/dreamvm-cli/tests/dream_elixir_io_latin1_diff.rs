@@ -118,9 +118,7 @@ fn elixir_io_latin1_downcoding_matches_otp() {
         return;
     };
 
-    let script_path =
-        std::env::temp_dir().join(format!("dream_elixir_io_latin1_{}.exs", std::process::id()));
-    std::fs::write(&script_path, CORPUS).expect("write corpus .exs");
+    let script_path = support::tempfile("elixir-io-latin1", ".exs", CORPUS);
 
     // Reference: pinned OTP + Elixir.
     let mut sys = Command::new(elixir_root.join("bin").join("elixir"));
@@ -145,7 +143,6 @@ fn elixir_io_latin1_downcoding_matches_otp() {
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
     let actual = run_bounded(dream, Duration::from_secs(40));
-    let _ = std::fs::remove_file(&script_path);
 
     assert!(
         !actual.timed_out,

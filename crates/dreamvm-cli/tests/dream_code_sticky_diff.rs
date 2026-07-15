@@ -43,6 +43,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod support;
+
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
@@ -205,9 +207,7 @@ fn code_sticky_matches_otp() {
         return;
     };
 
-    let script_path =
-        std::env::temp_dir().join(format!("dream_code_sticky_{}.escript", std::process::id()));
-    std::fs::write(&script_path, BATTERY).expect("write sticky .escript");
+    let script_path = support::tempfile("code-sticky", ".escript", BATTERY);
 
     // Reference: pinned OTP escript. The sticky-dir ERROR REPORTs OTP emits to
     // stderr are not part of the return-value contract; only stdout is compared.
@@ -229,7 +229,6 @@ fn code_sticky_matches_otp() {
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let actual = run_bounded(dream, Duration::from_secs(40));
-    let _ = std::fs::remove_file(&script_path);
 
     assert!(
         !actual.timed_out,

@@ -376,11 +376,7 @@ fn elixir_metaprogramming_battery_matches_otp() {
         return;
     };
 
-    let script_path = std::env::temp_dir().join(format!(
-        "dream_elixir_metaprogramming_battery_{}.exs",
-        std::process::id()
-    ));
-    std::fs::write(&script_path, BATTERY).expect("write battery .exs");
+    let script_path = support::tempfile("elixir-metaprogramming", ".exs", BATTERY);
 
     // Reference: pinned OTP + Elixir.
     let mut sys = Command::new(elixir_root.join("bin").join("elixir"));
@@ -409,7 +405,6 @@ fn elixir_metaprogramming_battery_matches_otp() {
     // isolation per the env-fragile cap class; the scoped nextest override keeps
     // the harness cap above this bound. See .config/nextest.toml.
     let actual = run_bounded(dream, Duration::from_secs(300));
-    let _ = std::fs::remove_file(&script_path);
 
     assert!(
         !actual.timed_out,

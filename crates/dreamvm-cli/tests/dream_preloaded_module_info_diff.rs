@@ -133,11 +133,7 @@ fn preloaded_get_module_info_matches_otp() {
         return;
     };
 
-    let script_path = std::env::temp_dir().join(format!(
-        "dream_preloaded_module_info_{}.escript",
-        std::process::id()
-    ));
-    std::fs::write(&script_path, BATTERY).expect("write preloaded-module-info .escript");
+    let script_path = support::tempfile("preloaded-module-info", ".escript", BATTERY);
 
     // Reference: pinned OTP escript.
     let mut sys = Command::new(otp_root.join("bin").join("escript"));
@@ -158,7 +154,6 @@ fn preloaded_get_module_info_matches_otp() {
         .env("DREAM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let actual = run_bounded(dream, Duration::from_secs(40));
-    let _ = std::fs::remove_file(&script_path);
 
     assert!(
         !actual.timed_out,
