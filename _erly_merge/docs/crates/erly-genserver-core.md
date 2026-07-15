@@ -12,11 +12,11 @@ caller  links directly; `erly-genserver-blocking` and
 node runtimes.
 
 The crate is **sans-io and generic over the [`NodeSubstrate`] seam**
-(ADR 0034). All gen_server dispatch logic -- event routing, the
+(ADR 0034). All gen_server dispatch logic (event routing, the
 `{'$gen_cast', _}` / `'$gen_call'` / `sys:` classification, the
 synthesised `{'EXIT',_,_}` / `{'DOWN',_,_,_,_}` / `{nodeup,_}` /
 `{nodedown,_}` info-message shapes, the reply-to-outcome mapping, and the
-reply I/O -- lives here, driven through the seam's `SubstrateEvent` and
+reply I/O) lives here, driven through the seam's `SubstrateEvent` and
 substrate-op surface. The runtime bridges add only the wait loop
 (`Mailbox::recv` blocking / `AsyncMailbox::recv` tokio) and, for tokio,
 the async callback trait.
@@ -39,24 +39,24 @@ sync/async split forces them to:
 
 - **Shared (this crate):**
   - The reply enums `CallReply<S>`, `CastReply<S>`, `InfoReply<S>`,
-    `SysReply<S>` -- pure data, returned by both the sync and async
+    `SysReply<S>`: pure data, returned by both the sync and async
     callback traits.
-  - `Outcome<S>` and `ApplyResult<S>` -- the dispatch product and the
+  - `Outcome<S>` and `ApplyResult<S>`: the dispatch product and the
     apply result.
-  - `GenServerError<E>` -- generic over the substrate error `E`
+  - `GenServerError<E>`: generic over the substrate error `E`
     (`NodeSubstrate::Error`); the typed source is preserved, not
     stringified.
-  - `classify(SubstrateEvent) -> Dispatch` -- the **routing decision**:
+  - `classify(SubstrateEvent) -> Dispatch`: the **routing decision**:
     which callback an event drives and with what argument. It performs
     the cast/call detection and builds the synthesised info-message
     terms (`{'EXIT',From,Reason}`, the canonical
     `{'DOWN',Ref,process,Object,Reason}`, `{nodeup,Node}`,
     `{nodedown,Node}`). Pure; no I/O, no callback invocation.
   - `outcome_from_call_reply` / `outcome_from_cast_reply` /
-    `outcome_from_info_reply` / `outcome_from_sys_reply` -- the
+    `outcome_from_info_reply` / `outcome_from_sys_reply`: the
     **reply-to-outcome** mappers. Pure.
   - `apply_outcome<St, S: NodeSubstrate>(&mut S, Outcome<St>) ->
-    ApplyResult<St>` -- performs the reply I/O an outcome carries
+    ApplyResult<St>`: performs the reply I/O an outcome carries
     (`NodeSubstrate::reply_gen_call`, fire-and-forget) and reports loop
     continuation. **Generic over the state type `St`, not over a
     callback trait**, so both runtimes call it.
@@ -64,11 +64,11 @@ sync/async split forces them to:
     init+spawn sequence inspired by OTP's `gen_server:init_it/6` over the
     substrate, with `init` kept synchronous on the caller's thread and
     `init` return collapsed to `Result<State, Term>`), and the sync
-    `dispatch_event<G>(SubstrateEvent, G::State) -> Outcome` -- the
+    `dispatch_event<G>(SubstrateEvent, G::State) -> Outcome`: the
     ready-made sync surface a synchronous BYO runtime drives directly.
   - The **receive-timeout** leg (`Timeout`, `TimeoutTimer`,
     `GenServer::init_timeout`, the `…Timeout` reply / `Outcome` /
-    `ApplyResult` variants) -- OTP's `{noreply, State, Timeout}` /
+    `ApplyResult` variants): OTP's `{noreply, State, Timeout}` /
     `{reply, Reply, State, Timeout}` / `{ok, State, Timeout}` expressed over
     the substrate `start_timer` / `cancel_timer` ops. A drive loop threads
     each inbound event through `TimeoutTimer::intercept` (arbitrate live /
@@ -94,7 +94,7 @@ sync/async split forces them to:
 The reply-to-outcome mapping and the event-routing decision encode OTP
 gen_server semantics. Inlining them in each runtime's `dispatch_event`
 duplicates ~70 lines of semantic logic across the sync and async
-siblings -- and a sibling differential catches *drift* but the
+siblings, and a sibling differential catches *drift* but the
 `cross_substrate` test only exercises the sync surface, so async-vs-sync
 mapping drift would go untested. Extracting them is not premature
 abstraction: there is a real second caller (tokio), a third on the way
@@ -173,47 +173,56 @@ pub use erly_node_substrate::SystemMessage;
 
 ### Out of domain
 
-- **The concrete drive loops** (`run_drive_loop`) -- the runtime-specific
+- **The concrete drive loops** (`run_drive_loop`): the runtime-specific
   wait loop is irreducibly runtime-bound and lives in the bridge crates.
-- **The async `AsyncGenServer` trait** -- the sync/async split is
+- **The async `AsyncGenServer` trait**: the sync/async split is
   irreducible; the async trait lives in `erly-genserver-tokio`.
-- **A `supervisor` behaviour** -- that is `erly-supervisor-host-*`. The
+- **A `supervisor` behaviour**: that is `erly-supervisor-host-*`. The
   gen_server / supervisor scope boundary is unchanged by this extraction.
+
+### Known gaps (in-domain, not yet implemented)
+
+- **Callback reply types cannot request a continue.** The core ships
+  `handle_continue`, `init_continue`, `ContinueReply`, and
+  `dispatch_continue`, but none of `CallReply`, `CastReply`, or
+  `InfoReply` have a `{noreply, State, {continue, _}}` variant. In OTP,
+  every callback can return the continue action
+  (`gen_server.erl` action type, lines 738-744). Without these variants,
+  the only continue entry point is `init_continue`, which
+  `spawn_genserver` does not compute or thread to the caller's
+  `thread_fn` (it passes `init_timeout` only). A tool builder porting a
+  gen_server that uses `handle_continue` from any callback other than
+  init will find the mechanism unreachable. In tension with
+  `Status: ready`.
+- **Extended `init` return shapes (stop vs error).** OTP's
+  `gen_server:init/1` can return `{ok, State}`, `{ok, State, Action}`,
+  `{stop, Reason}`, `ignore`, or `{error, Reason}`
+  (`gen_server.erl:315-320`). The timeout action is covered
+  ([`GenServer::init_timeout`] supplies the `{ok, State, Timeout}`
+  timeout), but `Err(reason)` folds `{stop, Reason}` and
+  `{error, Reason}` into one branch, and the distinction matters for
+  supervisor restart accounting (`{stop, _}` triggers a restart for
+  transient children; `{error, _}` does not). `ignore` (OTP returns
+  `ignore` to signal "do not restart") is also absent. No engineering
+  blocker; widening the init return type is a pre-1.0 signature change.
+  In tension with `Status: ready`.
 
 ### Deferred (with engineering reason)
 
-- **Node-event delivery from the convenience drivers.** The seam's
-  `SubstrateEvent::NodeUp` / `NodeDown` arms are handled by
-  `classify`/`dispatch_event` (so a BYO loop feeding node events works),
-  but the shipped convenience drivers wait on the mailbox only and do not
-  pump node events. A proper fix needs the tokio awaitable node-event
-  primitive (a node-tier change); tracked in `backlog.md` (latent bugs
-  #1/#2).
-
 - **Named-timeout actions (`{timeout, T, Msg}`).**
-  The **integer receive-timeout** leg (`{noreply, State, Timeout}` /
-  `{reply, Reply, State, Timeout}` / init `{ok, State, Timeout}`, delivering
-  the atom `timeout` to `handle_info`) **landed**: the `…Timeout` reply
-  variants, [`Timeout`], and [`TimeoutTimer`] express it over the substrate
-  `start_timer` / `cancel_timer` ops (arm a wrapped self-timer on return,
-  cancel on the next delivered message, drop a stale fire by ref;
-  gen_server.erl:2328-2334, :2373-2388). What remains deferred is the rest of
-  OTP's action type (`gen_server.erl:678-744`): the **named** timeout
-  `{timeout, T, Msg}` (a custom message rather than the
-  atom `timeout`, plus the `{abs, Bool}` option). Trigger: a caller needing
-  a named/absolute timeout distinct from the plain receive-timeout.
-
-- **Extended `init` return shapes (stop vs error).** OTP's
-  `gen_server:init/1` can return `{ok, State}`, `{ok, State, Action}`, `{stop,
-  Reason}`, `{stop, Reason, State}`, or `{error, Reason}`
-  (`gen_server.erl:394-400`). The **timeout** action is now covered:
-  [`GenServer::init_timeout`] supplies the `{ok, State, Timeout}` timeout
-  (defaulting to `Timeout::Infinity`, so the common `Ok(State)` init stays a
-  bare `Result<State, Term>`). What remains collapsed is the failure side:
-  `Err(reason)` still folds `{stop, Reason}` and `{error, Reason}` into one
-  branch, and the distinction matters for supervisor restart accounting.
-  Trigger: a caller needing to distinguish init-time stop from init-time
-  error for correct supervisor restart semantics.
+  The integer receive-timeout leg (`{noreply, State, Timeout}` /
+  `{reply, Reply, State, Timeout}` / init `{ok, State, Timeout}`,
+  delivering the atom `timeout` to `handle_info`) landed: the
+  `…Timeout` reply variants, [`Timeout`], and [`TimeoutTimer`] express
+  it over the substrate `start_timer` / `cancel_timer` ops (arm a
+  wrapped self-timer on return, cancel on the next delivered message,
+  drop a stale fire by ref; gen_server.erl:2328-2334, :2373-2388). What
+  remains deferred is the rest of OTP's action type
+  (`gen_server.erl:738-744`): the named timeout `{timeout, T, Msg}` (a
+  custom message rather than the atom `timeout`, plus the `{abs, Bool}`
+  option). Blocked on the substrate timer carrying a custom message
+  rather than the fixed `timeout` atom, which is an upstream
+  `erly-node-substrate` change.
 
 ## ADR-0008 oracle posture
 
@@ -225,7 +234,7 @@ outcomes, and applies outcomes through the substrate seam. The
 `'$gen_call'` / `sys:` wire decoding lives in `erly-node-substrate`
 (which carries the ADR 0008 discipline at its tier). There is no remote
 OTP `gen_server` component to differential against at the callback-
-routing layer in isolation -- the `gen_server.erl` reference
+routing layer in isolation; the `gen_server.erl` reference
 implementation lives in the concrete node, not in a standalone codec or
 state-machine that a peer calls into.
 
@@ -245,7 +254,7 @@ nodes.
 
 Cold-path / "don't be embarrassing": the dispatch surface allocates only
 the synthesised info-message tuples and clones the gen_call envelope to
-retain the reply tag (one clone per inbound call, unavoidable -- the
+retain the reply tag (one clone per inbound call, unavoidable: the
 callback consumes the request, the reply path needs the tag). No
 per-message heap churn beyond that. No benchmark gate at v0.1; the work
 is bounded by term size, set by the peer.
@@ -276,7 +285,7 @@ this crate; neither requires that this crate know about their runtimes.
       `StopNoReply` and `Defer`.
 - [x] Dispatch-internals unit tests (`tests/dispatch_internals.rs`,
       14 tests): direct coverage of `outcome_from_*` mappers and
-      `classify` -- each `SubstrateEvent` variant mapped to the
+      `classify`: each `SubstrateEvent` variant mapped to the
       expected `Dispatch`, each reply variant mapped to the expected
       `Outcome`.
 - [x] The receive-timeout leg (`Timeout` / `TimeoutTimer`): the `…Timeout`
