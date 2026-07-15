@@ -46,7 +46,8 @@ that can cycle with another holder.
 ## NIF resource lifecycle
 
 `NifResource` supplies a registered type name and live-allocation counter.
-`#[resource]` implements that mechanical contract and submits
+`#[resource]` implements that mechanical contract, and `Resource::new` creates
+the ordinary registered handle. The macro also submits
 `ResourceTypeInfo` through link-time inventory. `dreamvm:resource_info` reads
 the inventory, including registered types with zero live instances.
 

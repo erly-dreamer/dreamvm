@@ -25,7 +25,7 @@ use dreamvm_term::Pid;
 /// and an `inventory::submit!` of a [`ResourceTypeInfo`] so the type appears in
 /// `dreamvm:resource_info/0` even with zero live instances.
 ///
-/// The counter is bumped by [`Resource::new_nif`](crate::Resource::new_nif) /
+/// The counter is bumped by [`Resource::new`](crate::Resource::new) or
 /// [`Resource::new_owned`](crate::Resource::new_owned) at construction and
 /// decremented when the last handle drops, so it reads as *live allocations of
 /// this type*.

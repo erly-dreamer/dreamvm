@@ -599,8 +599,9 @@ pub mod resources {
     //!
     //! **Stability: experimental.** Resource ergonomics are still evolving.
     //!
-    //! A [`Resource`] wraps `Send + Sync + 'static` state. The
-    //! [`macro@resource`] attribute implements [`NifResource`], and
+    //! A [`Resource`] wraps `Send + Sync + 'static` state. Add
+    //! [`macro@resource`] to the state type, then construct it with
+    //! [`Resource::new`]. The attribute implements [`NifResource`], and
     //! [`OnOwnerDown`] is the cleanup hook that fires when the owning process
     //! exits. [`ResourceRef`] is the type-erased handle stored in a BEAM term;
     //! [`ResourceError`] reports closed, poisoned, and mismatched handles.

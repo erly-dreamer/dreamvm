@@ -6,7 +6,7 @@
 //
 //   create_drop/plain      -- `Resource::new` + drop: the pre-NIF-3 baseline
 //                             (one Arc alloc, no counter, no registry).
-//   create_drop/counted    -- `Resource::new_nif` + drop: adds one relaxed
+//   create_drop/counted    -- `Resource::new` + drop: adds one relaxed
 //                             atomic increment (construct) + decrement (drop).
 //                             The gap vs `plain` is the resource_info counting
 //                             overhead. Should be ~noise (a relaxed atomic).
@@ -81,19 +81,19 @@ fn pid(n: u32) -> Pid {
 fn bench_resource(c: &mut Criterion) {
     c.bench_function("create_drop/plain", |b| {
         b.iter(|| {
-            let r = Resource::new(black_box(0u64));
+            let r = Resource::new_unregistered(black_box(0u64));
             black_box(&r);
         });
     });
 
     c.bench_function("create_drop/counted", |b| {
         b.iter(|| {
-            let r = Resource::new_nif(black_box(Bench));
+            let r = Resource::new(black_box(Bench));
             black_box(&r);
         });
     });
 
-    let res = Resource::new_nif(Bench);
+    let res = Resource::new(Bench);
     c.bench_function("with_value", |b| {
         b.iter(|| {
             let _ = res.with_value(|_| black_box(1u64));
@@ -122,7 +122,7 @@ fn bench_resource(c: &mut Criterion) {
                             // Each thread creates + registers a batch of resources.
                             let batch: Vec<_> = (0..256)
                                 .map(|_| {
-                                    let r = Resource::new_nif(Bench);
+                                    let r = Resource::new(Bench);
                                     r.track_owner(pid(t as u32));
                                     r
                                 })
@@ -145,7 +145,7 @@ fn bench_resource(c: &mut Criterion) {
                 resource_registry::set_current_registry(Arc::clone(&reg));
                 let batch: Vec<_> = (0..256)
                     .map(|_| {
-                        let r = Resource::new_nif(Bench);
+                        let r = Resource::new(Bench);
                         r.track_owner(pid(1));
                         r
                     })

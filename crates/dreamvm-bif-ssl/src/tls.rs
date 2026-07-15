@@ -2718,7 +2718,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
         }),
         None => listener_state,
     };
-    let state = Resource::new(listener_state);
+    let state = Resource::new_unregistered(listener_state);
     let (_key, rref) = register_tls_listener(state);
     Ok(ok_tuple(Term::resource(rref)))
 }
@@ -3095,7 +3095,8 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<NativeOutcome, Exce
                 if listen_active.is_active() {
                     state.set_pending_active(listen_active);
                 }
-                let (_key, rref) = register_tls_socket(&tls_registry, Resource::new(state));
+                let (_key, rref) =
+                    register_tls_socket(&tls_registry, Resource::new_unregistered(state));
                 ok_tuple(Term::resource(rref))
             }
             // A handshake-phase failure (e.g. the client's cert is rejected
@@ -3332,7 +3333,8 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
                 if listen_active.is_active() {
                     state.set_pending_active(listen_active);
                 }
-                let (_key, rref) = register_tls_socket(&tls_registry, Resource::new(state));
+                let (_key, rref) =
+                    register_tls_socket(&tls_registry, Resource::new_unregistered(state));
                 ok_tuple(Term::resource(rref))
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
@@ -4155,7 +4157,8 @@ fn bif_connect_inner(
             inner_state.set_pending_active(mode);
         }
 
-        let (_key, rref) = register_tls_socket(&tls_registry, Resource::new(inner_state));
+        let (_key, rref) =
+            register_tls_socket(&tls_registry, Resource::new_unregistered(inner_state));
         ok_tuple(Term::resource(rref))
     })
 }
@@ -11042,7 +11045,7 @@ mod tests {
         // `Passive`: this helper's tests drive accept + explicit setopts, so the
         // accepted sockets stay passive until the test arms them (the listener
         // active-inheritance path is exercised by the differential suite).
-        let state = Resource::new(TlsListenerState::new(
+        let state = Resource::new_unregistered(TlsListenerState::new(
             listener,
             acceptor,
             Some(owner),

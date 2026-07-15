@@ -31,7 +31,7 @@ fn loaded_vm() -> Vm {
 fn resource_term_round_trips_through_bytecode_and_decodes_typed() {
     let vm = loaded_vm();
 
-    let ticket = Resource::new_nif(Ticket { seat: 42 });
+    let ticket = Resource::new(Ticket { seat: 42 });
     let term = ticket.clone().to_term();
     assert!(term.is_resource(), "encoded to a resource term");
 
@@ -59,7 +59,7 @@ fn wrong_typed_decode_of_resource_term_fails() {
     struct Other;
 
     let vm = loaded_vm();
-    let res = Resource::new_nif(Ticket { seat: 1 });
+    let res = Resource::new(Ticket { seat: 1 });
     let echoed = vm
         .call("nif_resource_fixture", "echo", &[res.to_term()])
         .expect("echo/1");
@@ -79,7 +79,7 @@ fn dream_resource_info_dispatches_and_reflects_live_count() {
     let vm = loaded_vm();
 
     // Hold a live Ticket so its count is >= 1 while we query.
-    let _held = Resource::new_nif(Ticket { seat: 7 });
+    let _held = Resource::new(Ticket { seat: 7 });
 
     let info = vm
         .call("nif_resource_fixture", "resource_info", &[])
@@ -105,7 +105,7 @@ fn dream_resource_info_dispatches_and_reflects_live_count() {
 #[test]
 fn dream_resource_info_by_name() {
     let vm = loaded_vm();
-    let _held = Resource::new_nif(Ticket { seat: 9 });
+    let _held = Resource::new(Ticket { seat: 9 });
 
     let name = Term::atom(erly_symbols::Atom::known("test_ticket"));
     let count = vm

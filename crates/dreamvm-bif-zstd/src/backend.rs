@@ -807,7 +807,7 @@ mod tests {
         assert_eq!(cdict_id(&cdict), ddict_id(&ddict));
         assert_eq!(cdict_id(&cdict), dict_id_from_dict(&dict_bytes));
 
-        let cdict_res = Resource::new_nif(cdict);
+        let cdict_res = Resource::new(cdict);
         let mut cctx = CompressCtx::new(None);
         cctx.ref_cdict(&cdict_res).expect("ref cdict");
         cctx.set_pledged_src_size(data.len() as u64).unwrap();
@@ -816,7 +816,7 @@ mod tests {
         // The frame's embedded dictID matches the dictionary used.
         assert_eq!(dict_id_from_frame(&frame), cdict_id_res(&cdict_res));
 
-        let ddict_res = Resource::new_nif(ddict);
+        let ddict_res = Resource::new(ddict);
         let mut dctx = DecompressCtx::new(None);
         dctx.ref_ddict(&ddict_res).expect("ref ddict");
         assert_eq!(drive_stream(|d, dir| dctx.stream(d, dir), &frame), data);

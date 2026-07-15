@@ -46,7 +46,7 @@ impl Drop for Droppable {
 
 fn make_droppable() -> (Resource<Droppable>, Arc<Mutex<u32>>) {
     let counter = Arc::new(Mutex::new(0u32));
-    let resource = Resource::new(Droppable {
+    let resource = Resource::new_unregistered(Droppable {
         drop_counter: Arc::clone(&counter),
     });
     (resource, counter)
@@ -62,13 +62,13 @@ fn drop_count(counter: &Arc<Mutex<u32>>) -> u32 {
 
 #[test]
 fn new_strong_count_is_one() {
-    let r = Resource::new(PlainValue(42));
+    let r = Resource::new_unregistered(PlainValue(42));
     assert_eq!(r.strong_count(), 1);
 }
 
 #[test]
 fn new_resource_is_not_closed() {
-    let r = Resource::new(PlainValue(1));
+    let r = Resource::new_unregistered(PlainValue(1));
     assert!(!r.is_closed());
 }
 
@@ -78,7 +78,7 @@ fn new_resource_is_not_closed() {
 
 #[test]
 fn clone_increments_strong_count() {
-    let r1 = Resource::new(PlainValue(7));
+    let r1 = Resource::new_unregistered(PlainValue(7));
     let r2 = r1.clone();
     assert_eq!(r1.strong_count(), 2);
     assert_eq!(r2.strong_count(), 2);
@@ -86,7 +86,7 @@ fn clone_increments_strong_count() {
 
 #[test]
 fn dropping_clone_decrements_strong_count() {
-    let r1 = Resource::new(PlainValue(7));
+    let r1 = Resource::new_unregistered(PlainValue(7));
     {
         let r2 = r1.clone();
         assert_eq!(r1.strong_count(), 2);
@@ -101,14 +101,14 @@ fn dropping_clone_decrements_strong_count() {
 
 #[test]
 fn with_value_returns_wrapped_value() {
-    let r = Resource::new(PlainValue(99));
+    let r = Resource::new_unregistered(PlainValue(99));
     let result = r.with_value(|v| v.0);
     assert_eq!(result, Ok(99));
 }
 
 #[test]
 fn with_value_sees_same_data_across_clones() {
-    let r1 = Resource::new(PlainValue(123));
+    let r1 = Resource::new_unregistered(PlainValue(123));
     let r2 = r1.clone();
     assert_eq!(r1.with_value(|v| v.0), Ok(123));
     assert_eq!(r2.with_value(|v| v.0), Ok(123));
@@ -154,7 +154,7 @@ fn drop_runs_only_when_last_clone_drops() {
 
 #[test]
 fn close_marks_resource_closed() {
-    let r1 = Resource::new(PlainValue(0));
+    let r1 = Resource::new_unregistered(PlainValue(0));
     let r2 = r1.clone(); // keep another clone to observe state
     r1.close();
     assert!(
@@ -197,7 +197,7 @@ fn close_is_idempotent_drop_runs_once() {
 
 #[test]
 fn with_value_after_close_returns_already_closed() {
-    let r1 = Resource::new(PlainValue(5));
+    let r1 = Resource::new_unregistered(PlainValue(5));
     let r2 = r1.clone();
     r1.close();
     assert_eq!(
@@ -213,7 +213,7 @@ fn with_value_after_close_returns_already_closed() {
 
 #[test]
 fn as_resource_ref_increments_strong_count() {
-    let r = Resource::new(PlainValue(3));
+    let r = Resource::new_unregistered(PlainValue(3));
     assert_eq!(r.strong_count(), 1);
     let rref = r.as_resource_ref();
     assert_eq!(r.strong_count(), 2);
@@ -222,7 +222,7 @@ fn as_resource_ref_increments_strong_count() {
 
 #[test]
 fn resource_ref_is_closed_reflects_resource_state() {
-    let r = Resource::new(PlainValue(0));
+    let r = Resource::new_unregistered(PlainValue(0));
     let rref = r.as_resource_ref();
     assert!(!rref.is_closed());
     r.close();
@@ -231,7 +231,7 @@ fn resource_ref_is_closed_reflects_resource_state() {
 
 #[test]
 fn resource_ref_close_marks_resource_closed() {
-    let r = Resource::new(PlainValue(0));
+    let r = Resource::new_unregistered(PlainValue(0));
     let rref = r.as_resource_ref();
     rref.close();
     assert!(
@@ -283,7 +283,7 @@ fn resource_ref_close_is_idempotent() {
 
 #[test]
 fn resource_ref_type_name_round_trips() {
-    let r = Resource::new(PlainValue(0));
+    let r = Resource::new_unregistered(PlainValue(0));
     let rref = r.as_resource_ref();
     // type_name() returns the std::any::type_name of PlainValue.
     // We only care it's non-empty and matches the resource's own type_name.
@@ -298,7 +298,7 @@ fn resource_ref_type_mismatch_error_shape() {
     // from dreamvm-resources). Construct the error directly; this tests the
     // same shape. The real BIF-level convenience helper will live in a
     // BIF-facing crate at B2 when typed-downcast BIFs land.
-    let r = Resource::new(PlainValue(0));
+    let r = Resource::new_unregistered(PlainValue(0));
     let rref = r.as_resource_ref();
     let err = ResourceError::TypeMismatch {
         expected: "SomeOtherType",
@@ -333,7 +333,7 @@ fn concurrent_close_drop_runs_exactly_once() {
     }
 
     let drop_counter = Arc::new(AtomicUsize::new(0));
-    let r1 = Resource::new(DroppableAtomic {
+    let r1 = Resource::new_unregistered(DroppableAtomic {
         drop_counter: Arc::clone(&drop_counter),
     });
     let r2 = r1.clone();
@@ -363,7 +363,7 @@ fn with_value_safe_during_concurrent_close() {
         value: i32,
     }
 
-    let r1 = Resource::new(Observed { value: 42 });
+    let r1 = Resource::new_unregistered(Observed { value: 42 });
     let r2 = r1.clone();
 
     let reader = thread::spawn(move || {
@@ -394,7 +394,7 @@ fn with_value_safe_during_concurrent_close() {
 /// as a design inconsistency in the scope doc's Open questions -- now resolved).
 #[test]
 fn poisoning_is_closed_true_with_value_returns_poisoned() {
-    let r1 = Resource::new(PlainValue(7));
+    let r1 = Resource::new_unregistered(PlainValue(7));
     let r2 = r1.clone();
 
     // Spawn a thread that panics inside `with_value`, poisoning the Mutex.
@@ -474,7 +474,7 @@ impl Drop for PanicOnDrop {
 #[test]
 fn panicking_drop_is_caught_on_explicit_close() {
     let dropped = Arc::new(AtomicUsize::new(0));
-    let r = Resource::new(PanicOnDrop {
+    let r = Resource::new_unregistered(PanicOnDrop {
         dropped: Arc::clone(&dropped),
     });
 
@@ -493,7 +493,7 @@ fn panicking_drop_is_caught_on_explicit_close() {
 #[test]
 fn panicking_drop_is_caught_on_natural_drop() {
     let dropped = Arc::new(AtomicUsize::new(0));
-    let r = Resource::new(PanicOnDrop {
+    let r = Resource::new_unregistered(PanicOnDrop {
         dropped: Arc::clone(&dropped),
     });
 

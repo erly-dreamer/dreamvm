@@ -849,7 +849,7 @@ fn bind_and_register_udp_socket(
     // Clone before moving into UdpSocketState, so we still have it for the
     // active-mode arm below.
     let owner_clone = owner.clone();
-    let state = Resource::new(UdpSocketState::with_mode(
+    let state = Resource::new_unregistered(UdpSocketState::with_mode(
         tokio_socket,
         owner,
         o.binary_mode,
@@ -3181,7 +3181,7 @@ mod tests {
             let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
             std_sock.set_nonblocking(true).unwrap();
             let tok_sock = tokio::net::UdpSocket::from_std(std_sock).unwrap();
-            Resource::new(UdpSocketState::with_mode(
+            Resource::new_unregistered(UdpSocketState::with_mode(
                 tok_sock,
                 None,
                 false,

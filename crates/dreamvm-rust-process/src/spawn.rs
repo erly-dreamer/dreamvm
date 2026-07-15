@@ -103,7 +103,7 @@ pub fn spawn_rust_process<T: RustProcess>(
     // Wrap the impl in a Resource<T> so the GC can fire the drop hook when
     // the process exits. At v0.4 the Resource wraps the impl directly; a
     // future milestone may wrap a richer per-process state struct.
-    let resource = Resource::new(impl_value);
+    let resource = Resource::new_unregistered(impl_value);
     let host = RustProcessHost::new(pid.clone(), resource);
     (pid, host)
 }

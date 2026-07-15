@@ -31,7 +31,7 @@ fn app_env_exception(error: AppEnvError) -> Exception {
 /// and passed to the other functions in this module.
 #[bif(module = "native_extension", name = "new", arity = 1, cost = 5)]
 fn new_counter(initial: u64) -> Resource<Counter> {
-    Resource::new_nif(Counter { value: initial })
+    Resource::new(Counter { value: initial })
 }
 
 /// Add `units * increment_scale` and return the new value.

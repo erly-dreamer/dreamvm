@@ -758,7 +758,7 @@ fn register_and_arm_connected_socket(
     if active.notify_passive {
         state.set_pending_passive();
     }
-    let (_key, rref) = register_socket_on(registry, Resource::new(state));
+    let (_key, rref) = register_socket_on(registry, Resource::new_unregistered(state));
     ok_tuple(Term::resource(rref))
 }
 
@@ -896,7 +896,7 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
             // (`inet.erl:3187`, "cannot be changed" at :65), so accepted sockets
             // deliver `{tcp, S, _}` unprompted like OTP.
             ls.set_listen_active(active.mode);
-            let state = Resource::new(ls);
+            let state = Resource::new_unregistered(ls);
             let (_key, rref) = register_listener(state);
             let socket_term = Term::resource(rref);
             if active.notify_passive
@@ -978,7 +978,7 @@ pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
                 if listen_active.is_active() {
                     state.set_pending_active(listen_active);
                 }
-                let (_key, rref) = register_socket_on(&registry, Resource::new(state));
+                let (_key, rref) = register_socket_on(&registry, Resource::new_unregistered(state));
                 ok_tuple(Term::resource(rref))
             }
             Err(e) => error_tuple(io_error_term(&e)),
@@ -1056,7 +1056,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
                 if listen_active.is_active() {
                     state.set_pending_active(listen_active);
                 }
-                let (_key, rref) = register_socket_on(&registry, Resource::new(state));
+                let (_key, rref) = register_socket_on(&registry, Resource::new_unregistered(state));
                 ok_tuple(Term::resource(rref))
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
@@ -1264,7 +1264,8 @@ pub fn bif_prim_inet_async_accept_2(
             Ok((stream, _peer)) => {
                 let state = SocketState::new(stream, owner, io_accounting);
                 state.set_soft_opts(soft_opts);
-                let (_key, accepted_rref) = register_socket_on(&registry, Resource::new(state));
+                let (_key, accepted_rref) =
+                    register_socket_on(&registry, Resource::new_unregistered(state));
                 ok_tuple(Term::resource(accepted_rref))
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
@@ -2469,7 +2470,7 @@ pub fn test_register_listener_owned(registry: &TcpRegistry, owner: dreamvm_term:
             .await
         })
         .expect("bind ephemeral listener");
-    let state = Resource::new(ListenerState::new(
+    let state = Resource::new_unregistered(ListenerState::new(
         listener,
         Some(owner),
         crate::resource::SoftOpts::default(),
@@ -4934,7 +4935,7 @@ mod tests {
             .expect("set_nonblocking must succeed");
         let tokio_stream =
             tokio::net::TcpStream::from_std(std_stream).expect("from_std must succeed");
-        let state = Resource::new(SocketState::new(
+        let state = Resource::new_unregistered(SocketState::new(
             tokio_stream,
             None,
             dreamvm_resources::io_accounting::current_or_standalone(),
@@ -7696,7 +7697,7 @@ mod tests {
             })
             .expect("bind ephemeral listener");
         let port = listener.local_addr().expect("local_addr").port();
-        let state = Resource::new(ListenerState::new(
+        let state = Resource::new_unregistered(ListenerState::new(
             listener,
             Some(owner),
             crate::resource::SoftOpts::default(),
@@ -10280,7 +10281,7 @@ mod tests {
             std::net::TcpListener::bind("127.0.0.1:0").expect("bind throwaway listener");
         std_listener.set_nonblocking(true).expect("set_nonblocking");
         let listener = TcpListener::from_std(std_listener).expect("from_std");
-        let state = Resource::new(ListenerState::new(
+        let state = Resource::new_unregistered(ListenerState::new(
             listener,
             None,
             crate::resource::SoftOpts::default(),
@@ -10292,14 +10293,14 @@ mod tests {
     /// A closed resource allocation whose concrete type has no relationship to
     /// inet. This exercises provenance independently of the generic closed bit.
     fn make_closed_foreign_resource_term() -> Term {
-        let resource = Resource::new(());
+        let resource = Resource::new_unregistered(());
         let rref = resource.as_resource_ref();
         rref.close();
         Term::resource(rref)
     }
 
     fn make_live_foreign_resource_term() -> Term {
-        let resource = Resource::new(());
+        let resource = Resource::new_unregistered(());
         Term::resource(resource.as_resource_ref())
     }
 

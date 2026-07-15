@@ -265,7 +265,7 @@ fn codec_term(outcome: CodecOutcome) -> Term {
 #[bif(module = "zstd", name = "init_compress_nif", arity = 0, cost = 20)]
 fn init_compress_nif() -> Result<Term, Exception> {
     let ctx = CompressCtx::new(owning_pid_attribution());
-    Ok(Resource::new_nif(ctx).to_term())
+    Ok(Resource::new(ctx).to_term())
 }
 
 #[bif(module = "zstd", name = "compress_stream_nif", arity = 3, cost = 100)]
@@ -403,7 +403,7 @@ fn compress_close_nif(ctx: Term) -> Result<Term, Exception> {
 #[bif(module = "zstd", name = "init_decompress_nif", arity = 0, cost = 20)]
 fn init_decompress_nif() -> Result<Term, Exception> {
     let ctx = DecompressCtx::new(owning_pid_attribution());
-    Ok(Resource::new_nif(ctx).to_term())
+    Ok(Resource::new(ctx).to_term())
 }
 
 #[bif(module = "zstd", name = "decompress_stream_nif", arity = 3, cost = 100)]
@@ -521,7 +521,7 @@ fn create_cdict_nif(dict: Term, level: Term) -> Result<Term, Exception> {
     let level: i64 = decode(&level)?;
     let level = i32::try_from(level).map_err(|_| badarg())?;
     match backend::create_cdict(&dict, level) {
-        Some(cdict) => Ok(Resource::new_nif(cdict).to_term()),
+        Some(cdict) => Ok(Resource::new(cdict).to_term()),
         // The (rare) null return; the beam wraps the nif result, so this value
         // surfaces as `{ok, {cdict, {error, invalid_compress_dict}}}` -- matching
         // OTP's `create_cdict_nif` returning the same tuple.
@@ -536,7 +536,7 @@ fn create_cdict_nif(dict: Term, level: Term) -> Result<Term, Exception> {
 fn create_ddict_nif(dict: Term) -> Result<Term, Exception> {
     let dict: Bytes = decode(&dict)?; // owned binary (was Vec<u8>-as-binary; now the Bytes newtype, v0.8 B2)
     match backend::create_ddict(&dict) {
-        Some(ddict) => Ok(Resource::new_nif(ddict).to_term()),
+        Some(ddict) => Ok(Resource::new(ddict).to_term()),
         None => Ok(Term::tuple(vec![
             atom("error"),
             atom("invalid_decompress_dict"),

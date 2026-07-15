@@ -236,7 +236,7 @@ fn force_close_resource_drop_hook_gates_on_last_reference() {
         dropped: Arc::clone(&dropped),
     };
 
-    let resource = Resource::new(notifier); // strong_count 1
+    let resource = Resource::new_unregistered(notifier); // strong_count 1
     let term = Term::resource(resource.as_resource_ref()); // strong_count 2
     let hook = ForceCloseResourceDropHook;
 

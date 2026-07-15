@@ -49,7 +49,8 @@ pub(crate) struct ResourceInner<T: ResourceState> {
     /// Rust type name of `T`, stored for `ResourceError::TypeMismatch` messages.
     type_name: &'static str,
     /// Live-instance counter for `dreamvm:resource_info`, or `None` for a
-    /// plain (non-NIF) resource created via [`Resource::new`]. When `Some`, it
+    /// internal resource created via [`Resource::new_unregistered`]. When
+    /// `Some`, it
     /// was incremented at construction and is decremented exactly once when this
     /// allocation is dropped -- so it tracks *live allocations*, not open-ness
     /// (a force-closed but still-referenced resource still counts until its last
@@ -71,7 +72,7 @@ impl<T: ResourceState> ResourceInner<T> {
     }
 
     /// Construct a counted inner: bump `count` now, store it for the matching
-    /// decrement in `Drop`. Used by the NIF constructors (`new_nif`/`new_owned`).
+    /// decrement in `Drop`. Used by the registered resource constructors.
     fn new_counted(value: T, count: &'static AtomicUsize) -> Self {
         count.fetch_add(1, Ordering::Relaxed);
         Self {
@@ -211,11 +212,14 @@ impl<T: ResourceState> Clone for Resource<T> {
 }
 
 impl<T: ResourceState> Resource<T> {
-    /// Wrap `value` in a new resource handle.
+    /// Wrap `value` in an unregistered runtime-internal resource handle.
     ///
-    /// The returned `Resource<T>` is the sole owner of `value`. The
-    /// `strong_count` is 1.
-    pub fn new(value: T) -> Self {
+    /// Application resource types should derive `#[resource]` and use
+    /// [`Resource::new`]. This lower-level constructor exists for DREAM's
+    /// internal handles that are not exposed through the registered native
+    /// resource API.
+    #[doc(hidden)]
+    pub fn new_unregistered(value: T) -> Self {
         Self {
             inner: Arc::new(ResourceInner::new(value)),
         }
@@ -378,14 +382,13 @@ impl<T: ResourceState> Resource<T> {
 }
 
 impl<T: NifResource> Resource<T> {
-    /// Create a NIF resource that participates in `dreamvm:resource_info` live
-    /// counts, without owner-down tracking.
+    /// Create a registered resource without owner-down tracking.
     ///
-    /// Use this for resources that need no owner-exit cleanup (pure in-memory
-    /// state: hash contexts, counters, buffers). For a resource that must run a
-    /// hook when its owning process dies, implement [`OnOwnerDown`] and use
-    /// [`Resource::new_owned`].
-    pub fn new_nif(value: T) -> Self {
+    /// This is the ordinary constructor for a type that derives `#[resource]`.
+    /// The allocation participates in `dreamvm:resource_info` live counts. For
+    /// a resource that must run a hook when its owning process dies, implement
+    /// [`OnOwnerDown`] and use [`Resource::new_owned`].
+    pub fn new(value: T) -> Self {
         Self {
             inner: Arc::new(ResourceInner::new_counted(value, T::live_count())),
         }

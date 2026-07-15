@@ -83,7 +83,7 @@ dreamvm_resources::inventory::submit! {
 
 #[test]
 fn poisoned_resource_access_returns_poisoned_not_torn_state() {
-    let res = Resource::new(0u64);
+    let res = Resource::new_unregistered(0u64);
     let handle = res.clone();
 
     // Poison the inner lock: panic while holding the guard inside with_value_mut.
@@ -116,7 +116,7 @@ fn explicit_close_drops_a_poisoned_value_before_the_last_handle() {
     }
 
     let drops = Arc::new(AtomicUsize::new(0));
-    let res = Resource::new(DropProbe(Arc::clone(&drops)));
+    let res = Resource::new_unregistered(DropProbe(Arc::clone(&drops)));
     let survivor = res.clone();
 
     let poisoned = catch_unwind(AssertUnwindSafe(|| {
@@ -152,7 +152,7 @@ impl Drop for PanicOnDrop {
 
 #[test]
 fn panicking_drop_is_caught_on_explicit_close() {
-    let res = Resource::new(PanicOnDrop);
+    let res = Resource::new_unregistered(PanicOnDrop);
     // force_close drops the value; the panic must be contained. If it
     // escaped, this test would unwind and fail.
     res.close();
@@ -160,7 +160,7 @@ fn panicking_drop_is_caught_on_explicit_close() {
 
 #[test]
 fn panicking_drop_is_caught_on_natural_drop() {
-    let res = Resource::new(PanicOnDrop);
+    let res = Resource::new_unregistered(PanicOnDrop);
     // Last handle drops -> ResourceInner::drop -> caught T::drop.
     drop(res);
 }
@@ -176,7 +176,7 @@ fn owner_down_fires_once_before_close_and_is_idempotent() {
 
     let owner_downs = Arc::new(AtomicUsize::new(0));
     let drops = Arc::new(AtomicUsize::new(0));
-    let res = Resource::new_nif(Widget {
+    let res = Resource::new(Widget {
         owner_downs: Arc::clone(&owner_downs),
         drops: Arc::clone(&drops),
     });
@@ -217,7 +217,7 @@ fn tracking_the_same_owner_twice_registers_one_hook() {
     resource_registry::set_current_registry(Arc::clone(&reg));
 
     let owner_downs = Arc::new(AtomicUsize::new(0));
-    let res = Resource::new_nif(Widget {
+    let res = Resource::new(Widget {
         owner_downs: Arc::clone(&owner_downs),
         drops: Arc::new(AtomicUsize::new(0)),
     });
@@ -238,7 +238,7 @@ fn tracking_a_new_owner_replaces_the_old_registration() {
     resource_registry::set_current_registry(Arc::clone(&reg));
 
     let owner_downs = Arc::new(AtomicUsize::new(0));
-    let res = Resource::new_nif(Widget {
+    let res = Resource::new(Widget {
         owner_downs: Arc::clone(&owner_downs),
         drops: Arc::new(AtomicUsize::new(0)),
     });
@@ -260,7 +260,7 @@ fn tracking_a_new_owner_replaces_the_old_registration() {
 fn concurrent_owner_updates_leave_one_registration() {
     let reg = Arc::new(ResourceOwnerRegistry::new());
     let owner_downs = Arc::new(AtomicUsize::new(0));
-    let res = Resource::new_nif(Widget {
+    let res = Resource::new(Widget {
         owner_downs: Arc::clone(&owner_downs),
         drops: Arc::new(AtomicUsize::new(0)),
     });
@@ -300,7 +300,7 @@ fn dropping_a_resource_deregisters_before_owner_down() {
 
     let owner_downs = Arc::new(AtomicUsize::new(0));
     let drops = Arc::new(AtomicUsize::new(0));
-    let res = Resource::new_nif(Widget {
+    let res = Resource::new(Widget {
         owner_downs: Arc::clone(&owner_downs),
         drops: Arc::clone(&drops),
     });
@@ -328,7 +328,7 @@ fn dropped_resources_do_not_accumulate_under_a_long_lived_owner() {
     let owner = pid(22);
 
     for _ in 0..1_000 {
-        let res = Resource::new_nif(Widget {
+        let res = Resource::new(Widget {
             owner_downs: Arc::new(AtomicUsize::new(0)),
             drops: Arc::new(AtomicUsize::new(0)),
         });
@@ -346,7 +346,7 @@ fn tracking_in_a_new_vm_registry_removes_the_old_vm_registration() {
     let old_reg = Arc::new(ResourceOwnerRegistry::new());
     let new_reg = Arc::new(ResourceOwnerRegistry::new());
     let owner_downs = Arc::new(AtomicUsize::new(0));
-    let res = Resource::new_nif(Widget {
+    let res = Resource::new(Widget {
         owner_downs: Arc::clone(&owner_downs),
         drops: Arc::new(AtomicUsize::new(0)),
     });
@@ -372,7 +372,7 @@ fn tracking_in_a_new_vm_registry_removes_the_old_vm_registration() {
 fn a_closed_resource_cannot_acquire_an_owner_registration() {
     let reg = Arc::new(ResourceOwnerRegistry::new());
     resource_registry::set_current_registry(Arc::clone(&reg));
-    let res = Resource::new_nif(Widget {
+    let res = Resource::new(Widget {
         owner_downs: Arc::new(AtomicUsize::new(0)),
         drops: Arc::new(AtomicUsize::new(0)),
     });
@@ -409,7 +409,7 @@ fn owner_down_hook_panic_is_contained() {
     let reg = Arc::new(ResourceOwnerRegistry::new());
     resource_registry::set_current_registry(Arc::clone(&reg));
 
-    let res = Resource::new_nif(PanicHook);
+    let res = Resource::new(PanicHook);
     res.track_owner(pid(3));
     // A panicking hook must not unwind into the exit sweep. fire returns
     // normally; this test reaching its end proves containment.
@@ -426,8 +426,8 @@ fn owner_down_hook_panic_is_contained() {
 fn resource_info_counts_live_instances() {
     let base = resource_info_one("count_probe").expect("count_probe registered");
 
-    let a = Resource::new_nif(CountProbe);
-    let b = Resource::new_nif(CountProbe);
+    let a = Resource::new(CountProbe);
+    let b = Resource::new(CountProbe);
     assert_eq!(
         resource_info_one("count_probe"),
         Some(base + 2),
@@ -453,7 +453,7 @@ fn resource_info_unknown_type_is_none() {
 fn typed_downcast_round_trips_the_concrete_type() {
     let owner_downs = Arc::new(AtomicUsize::new(0));
     let drops = Arc::new(AtomicUsize::new(0));
-    let res = Resource::new_nif(Widget {
+    let res = Resource::new(Widget {
         owner_downs,
         drops: Arc::clone(&drops),
     });
@@ -479,7 +479,7 @@ impl NifResource for MismatchProbe {
 
 #[test]
 fn typed_downcast_wrong_type_is_type_mismatch() {
-    let res = Resource::new_nif(MismatchProbe);
+    let res = Resource::new(MismatchProbe);
     let rref = res.as_resource_ref();
     let err = Resource::<Widget>::from_resource_ref(&rref).unwrap_err();
     assert!(

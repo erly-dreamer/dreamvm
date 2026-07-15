@@ -265,13 +265,13 @@ fn increment(counter: &Resource<SharedCounter>) -> Result<u64, ResourceError> {
 }
 
 fn make_counter_term() -> OwnedTerm {
-    let counter = Resource::new_nif(SharedCounter(AtomicU64::new(0)));
+    let counter = Resource::new(SharedCounter(AtomicU64::new(0)));
     OwnedTerm::encode(&counter)
 }
 ```
 
 `#[resource]` implements the type registration and live-instance counter.
-Create a registered resource with `Resource::new_nif`. Use `Resource::new_owned`
+Create a registered resource with `Resource::new`. Use `Resource::new_owned`
 when the type implements `OnOwnerDown` and needs a hook as its owning process
 exits. Owner attribution is available when construction runs in a scheduler
 context; outside one, the resource is still counted and collected but has no

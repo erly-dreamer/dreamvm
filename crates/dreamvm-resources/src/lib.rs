@@ -18,7 +18,8 @@
 //! typed and erased clones observe a closed tombstone; typed access through
 //! [`Resource::with_value`] returns [`ResourceError::AlreadyClosed`].
 //!
-//! [`NifResource`] adds registered per-type live counts. [`OnOwnerDown`] is a
+//! [`NifResource`] adds registered per-type live counts. [`Resource::new`] is
+//! the ordinary constructor for a registered resource. [`OnOwnerDown`] is a
 //! separate opt-in lifecycle callback fired by the scheduler through
 //! [`ResourceOwnerRegistry`]. The registry holds weak handles so tracking an
 //! owner never pins a resource against collection or retains its VM. Closing a
