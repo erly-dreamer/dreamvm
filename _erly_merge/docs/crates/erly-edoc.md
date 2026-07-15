@@ -159,9 +159,10 @@ unknown tag name surfaces as `TagName::Unknown(..)`; a tag with no
 body surfaces as `EdocTag { body: "", .. }`). EDoc itself does not
 fail on these either (it warns and continues).
 
-No public error type at v0.1. If a `parse_bytes(&[u8])` entry point
-is added in a future release (to match the format-crate pattern), an
-`EdocError::NotUtf8` variant earns its place then.
+No public error type at v0.1. A speculative `parse_bytes(&[u8])`
+entry point (to match the format-crate pattern) would bring an
+`EdocError::NotUtf8` variant with it; no caller reads raw file
+bytes through this crate today.
 
 ### Behavioural guarantees
 
@@ -213,9 +214,11 @@ is added in a future release (to match the format-crate pattern), an
   Bodies surface with the macro-call text intact.
 - **`@spec` / `@type` body grammar.** EDoc has its own
   spec mini-grammar (loosely based on the Erlang type
-  syntax but not identical to the abstract format).
-  v0.1 surfaces the body as raw text; typed parsing
-  earns its place when a caller needs it.
+  syntax but not identical to the abstract format),
+  implemented as a separate yecc parser
+  (`edoc_parser.yrl`). This crate is a scanner that
+  surfaces raw tag text; typed body parsing is a
+  separate parser domain that belongs in its own crate.
 - **Form correlation.** Matching `function`-level tag
   blocks with their adjacent function form is line-
   number proximity work the caller does via
@@ -224,31 +227,22 @@ is added in a future release (to match the format-crate pattern), an
 - **`@docfile` / `@headerfile` resolution.** Following
   these references to load external content is
   filesystem work outside this crate's mandate.
-- **OTP 27+ `-doc` attributes.** A separate
-  `erly-doc-attribute` crate covers them when
-  earned. The wire shape is different (an attribute
-  carrying a binary or markdown atom, not a comment
-  block).
+- **OTP 27+ `-doc` attributes.** The wire shape is
+  different (an attribute carrying a binary or markdown
+  atom, not a comment block). A separate
+  `erly-doc-attribute` crate is the natural home; this
+  crate's domain is the legacy `%% @<tag>` format.
 - **Salsa, async, logging.** Sans-io per ADR 0002.
 
 ### Deferred (with engineering reason)
 
-- **Typed `@spec` / `@type` body parsing.** EDoc's
-  spec grammar is a real grammar (see
-  `edoc_parser.yrl`) but distinct from the abstract
-  format. *Engineering reason:* a separate parser
-  earns its scope doc; not v0.1 work. Surfaces as
-  body text today; caller pattern-matches if needed.
-- **`@param` / `@returns` body splitting.** EDoc's
-  `@param Name body` convention has a name-then-body
-  shape. v0.1 surfaces the whole body as `String`
-  with the leading name word inline. *Engineering
-  reason:* the split rule has edge cases (multi-word
-  names, parens, etc.); the typed `(Name, Body)` shape
-  earns its place when a caller wants it.
-- **OTP 27+ `-moduledoc` / `-doc` attribute reader.**
-  Sibling crate `erly-doc-attribute`. Earns its
-  place when a caller wants both formats unified.
+- **`@param` / `@returns` body splitting (speculative
+  ergonomics).** EDoc's `@param Name body` convention
+  has a name-then-body shape. v0.1 surfaces the whole
+  body as `String` with the leading name word inline.
+  The first whitespace-delimited token is the name;
+  callers split in one line. A typed `(Name, Body)`
+  shape is sugar on an already-complete surface.
 
 ## Definition of done for v0.1
 
@@ -367,21 +361,24 @@ Std-only; no erly-* dependencies.
    to `-doc(...)` attributes is real. A `erly-doc-
    attribute` crate over `Form::WildAttribute { name:
    "doc" / "moduledoc", value, .. }` from
-   `erly-erl-ast` is the obvious next step. Earns
-   its place when a tool builder surfaces the need
-   for unified-doc reading across both formats.
+   `erly-erl-ast` is the obvious next step. A tool
+   builder wanting unified-doc reading across both
+   legacy `%%` and OTP 27+ `-doc` formats would reach
+   for this sibling.
 2. **Form correlation helper.** A future
    `correlate_docs(module: &Module, sections:
    &DocSections) -> HashMap<FunRef, &DocSection>`
    would do the line-proximity matching callers
    currently DIY. v0.1 leaves it to callers; the
-   helper earns its place when two callers
+   caller-side line-number match is two lines of code.
+   Speculative ergonomics until multiple callers
    independently implement it.
 3. **EDoc spec / type grammar parser.** Bodies of
    `@spec` and `@type` tags carry typed shapes
-   distinct from the abstract format. A separate
-   parser is in-domain for a future release;
-   surfaces today as raw text.
+   distinct from the abstract format. Recorded as
+   out-of-domain above: a separate parser
+   (`edoc_parser.yrl` is the grammar) belongs in its
+   own crate, not in this scanner.
 
 ## Notes on design choices
 
