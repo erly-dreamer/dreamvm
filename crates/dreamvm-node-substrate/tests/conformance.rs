@@ -336,6 +336,29 @@ impl DreamConformance {
     fn is_alive(&self, pid: &ErlPid) -> bool {
         !self.dead.contains(pid) && self.sched.process_table().is_alive(pid)
     }
+
+    /// Record taskless processes the production scheduler reaped while it
+    /// drained an exit signal.
+    ///
+    /// `run_one` now services lifecycle-only processes itself. That is the
+    /// production behavior this harness should exercise, but it means the
+    /// harness's later signal pump no longer sees the fatal signal from which
+    /// it used to synthesize `Observed::Killed`. The initiating exit supplies
+    /// the one reason shared by its link cascade, so reconcile only processes
+    /// that were live before the operation and disappeared during the pump.
+    fn record_taskless_deaths(&mut self, live_before: &HashSet<ErlPid>, reason: EtfTerm) {
+        for pid in live_before {
+            if !self.dead.contains(pid) && !self.sched.process_table().is_alive(pid) {
+                self.record(
+                    pid,
+                    Observed::Killed {
+                        reason: reason.clone(),
+                    },
+                );
+                self.dead.insert(pid.clone());
+            }
+        }
+    }
 }
 
 /// The subject's error: the OTP `register/2` rejection set the battery probes,
@@ -456,8 +479,20 @@ impl NodeSubstrate for DreamConformance {
     }
 
     fn exit(&mut self, to: ErlPid, reason: EtfTerm) -> Result<(), Self::Error> {
+        let live_before = self
+            .sinks
+            .keys()
+            .filter(|pid| self.is_alive(pid))
+            .cloned()
+            .collect();
+        let observed_reason = if reason == EtfTerm::Atom(Atom::known("kill")) {
+            EtfTerm::Atom(Atom::known("killed"))
+        } else {
+            reason.clone()
+        };
         self.tx.exit(to, reason).map_err(SubjectError::Tx)?;
         self.pump();
+        self.record_taskless_deaths(&live_before, observed_reason);
         Ok(())
     }
 
