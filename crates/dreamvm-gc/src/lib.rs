@@ -39,30 +39,43 @@ pub use heap::{
     next_bin_vheap_size,
 };
 
-/// Clear the calling thread's current process arena.
+/// Restores process-arena and allocation-pressure thread-local state on drop.
 ///
-/// The scheduler calls this when it swaps a process off its slot, after the
-/// dispatcher returns, so a `Term::cons` outside a process slot uses
-/// heap-independent storage. Paired with
-/// [`ProcessHeap::install_arena`] on context-IN.
+/// Created by the unsafe arena collector's `ProcessHeap::install_arena` seam.
+/// The guard is thread-bound by its term-layer arena guard. Heap teardown also
+/// carries a liveness token so leaked and nested contexts fail closed instead
+/// of restoring a reclaimed region.
+#[cfg(feature = "unsafe-arena")]
+#[must_use = "dropping the guard ends the installed process-arena scope"]
+pub struct ProcessArenaGuard {
+    _arena: dreamvm_term::CurrentArenaGuard,
+}
+
+#[cfg(feature = "unsafe-arena")]
+impl ProcessArenaGuard {
+    pub(crate) fn new(arena: dreamvm_term::CurrentArenaGuard) -> Self {
+        Self { _arena: arena }
+    }
+}
+
+/// Clear the calling thread's young-generation allocation-pressure state.
 ///
-/// Without `unsafe-arena` this only resets allocation-pressure bookkeeping.
+/// Arena context-out is owned by the guard returned from the arena collector's
+/// `ProcessHeap::install_arena`, which restores the previous cap together with
+/// the previous arena.
+/// This function remains available for focused pressure-trigger tests and for
+/// callers that arm the mechanism without installing a process arena.
 #[inline]
-pub fn exit_arena() {
-    #[cfg(feature = "unsafe-arena")]
-    dreamvm_term::clear_current_arena();
-    // Drop the young soft cap when the process leaves its
-    // slot so a `Term::cons` outside any slot cannot trip the pressure flag.
-    // Feature-agnostic: under the snapshot build `set_young_alloc_cap` is never
-    // armed, so this clear is a cheap no-op-shaped reset.
+pub fn clear_alloc_pressure_cap() {
     dreamvm_term::clear_young_alloc_cap();
 }
 
 /// Arm the current process's young-generation allocation-pressure soft cap.
 ///
-/// The scheduler calls this when a process enters a slot. Arena cons allocation
-/// trips [`young_alloc_pressure`] at the cap so the interpreter can yield and
-/// let the scheduler collect at the slot boundary.
+/// Arena context-in installs the initial cap. The scheduler calls this again
+/// after a collection changes the current heap's occupancy or limit. Arena cons
+/// allocation trips [`young_alloc_pressure`] at the cap so the interpreter can
+/// yield and let the scheduler collect at the slot boundary.
 ///
 /// Without `unsafe-arena`, cons allocation does not advance this counter and
 /// the pressure flag remains clear.

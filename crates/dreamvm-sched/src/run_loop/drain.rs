@@ -3951,6 +3951,7 @@ impl Scheduler {
     /// signal drain in OTP). DREAM-faithful: a spurious DOWN arriving in this
     /// window is silently ignored by the local monitor-resolve logic (unknown
     /// ref -> drop). Confirmed BEAM-compat.
+    #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     pub fn apply_dist_events(&mut self, events: Vec<DistEvent>) {
         use dreamvm_process::signal_queue::Signal;
 
@@ -4890,19 +4891,15 @@ impl Scheduler {
             // the message into the same region -- a bounded, reclaimable
             // transient, exactly as the trap-resume path does.
             #[cfg(feature = "unsafe-arena")]
-            let region_ptr = self
-                .kernel.table
-                .get_mut(&owner)
-                .map(|p| p.heap.young_region_ptr());
-            #[cfg(feature = "unsafe-arena")]
-            if let Some(ptr) = region_ptr {
-                dreamvm_term::set_current_arena(ptr);
-            }
+            #[allow(unsafe_code)]
+            let arena_guard = self.kernel.table.get_mut(&owner).map(|process| {
+                // SAFETY: the parked owner remains table-owned through this
+                // message build and the guard drops before delivery can exit it.
+                unsafe { process.heap.install_arena() }
+            });
             let msg = socket_delivery::message_term(&delivery, |name| self.intern_atom(name));
             #[cfg(feature = "unsafe-arena")]
-            if region_ptr.is_some() {
-                dreamvm_term::clear_current_arena();
-            }
+            drop(arena_guard);
             self.deliver_to_mailbox(&owner, msg);
             if delivery.emit_passive {
                 let passive =
@@ -4983,19 +4980,15 @@ impl Scheduler {
                         // The owner is parked (we hold its table), so the bump is
                         // race-free; cleared right after the build.
                         #[cfg(feature = "unsafe-arena")]
-                        let region_ptr = self
-                            .kernel.table
-                            .get_mut(&owner_pid)
-                            .map(|p| p.heap.young_region_ptr());
-                        #[cfg(feature = "unsafe-arena")]
-                        if let Some(ptr) = region_ptr {
-                            dreamvm_term::set_current_arena(ptr);
-                        }
+                        #[allow(unsafe_code)]
+                        let arena_guard = self.kernel.table.get_mut(&owner_pid).map(|process| {
+                            // SAFETY: the parked owner remains table-owned
+                            // through this message build.
+                            unsafe { process.heap.install_arena() }
+                        });
                         let msg_term = self.port_message_term(&port_term, &other, binary_mode);
                         #[cfg(feature = "unsafe-arena")]
-                        if region_ptr.is_some() {
-                            dreamvm_term::clear_current_arena();
-                        }
+                        drop(arena_guard);
                         self.deliver_to_mailbox(&owner_pid, msg_term);
                     }
                 }
@@ -5140,6 +5133,7 @@ impl Scheduler {
     /// OTP analogue: a trapped BIF's continuation is scheduled when its async
     /// dependency is ready (`erts_resume` / the I/O readiness path), placing the
     /// result in the process's argument registers before it runs again.
+    #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     pub(super) fn resume_completed_traps(&mut self) {
         let noop_waker = futures_util::task::noop_waker_ref();
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
@@ -5198,18 +5192,18 @@ impl Scheduler {
             // stable `Region` struct (not a slab), so it stays valid across a
             // mid-poll slab growth. Read before borrowing `pending_trap`.
             #[cfg(feature = "unsafe-arena")]
-            let region_ptr = proc.heap.young_region_ptr();
+            // SAFETY: the parked process remains exclusively table-owned
+            // through this poll; the guard drops before lifecycle changes.
+            let arena_guard = unsafe { proc.heap.install_arena() };
 
             let Some(fut) = proc.pending_trap.as_mut() else {
                 continue;
             };
             // `TrapFuture = Pin<Box<dyn Future>>`. `as_mut()` gives
             // `Pin<&mut dyn Future>`, which implements `Future::poll`.
-            #[cfg(feature = "unsafe-arena")]
-            dreamvm_term::set_current_arena(region_ptr);
             let poll_result = fut.as_mut().poll(&mut noop_cx);
             #[cfg(feature = "unsafe-arena")]
-            dreamvm_term::clear_current_arena();
+            drop(arena_guard);
             match poll_result {
                 std::task::Poll::Pending => {
                     self.kernel.table.publish_pending_trap(&pid);
@@ -5237,6 +5231,7 @@ impl Scheduler {
     /// body), and either apply its next park desire to `Process` state
     /// (`Pending`) or resolve the completed body through the shared trap tail
     /// (`Ready`), exactly as an I/O trap would.
+    #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn poll_fiber_trap(&mut self, pid: &ErlPid) {
         let resume = match self.resolve_fiber_wake(pid) {
             Some(resume) => resume,
@@ -5259,7 +5254,9 @@ impl Scheduler {
             // builds its result term during THIS poll cons-allocates into the
             // resuming process's young region, not off-slot.
             #[cfg(feature = "unsafe-arena")]
-            let region_ptr = proc.heap.young_region_ptr();
+            // SAFETY: the parked process remains exclusively table-owned
+            // through this poll.
+            let arena_guard = unsafe { proc.heap.install_arena() };
             let Some(fut) = proc.pending_trap.as_mut() else {
                 return;
             };
@@ -5268,13 +5265,11 @@ impl Scheduler {
             // fiber's next park DESIRE travels OUT. The future never touches
             // the `Process`.
             dreamvm_fiber::channel::install_scoped(resume, reply_scope);
-            #[cfg(feature = "unsafe-arena")]
-            dreamvm_term::set_current_arena(region_ptr);
             let noop_waker = futures_util::task::noop_waker_ref();
             let mut noop_cx = std::task::Context::from_waker(noop_waker);
             let poll_result = fut.as_mut().poll(&mut noop_cx);
             #[cfg(feature = "unsafe-arena")]
-            dreamvm_term::clear_current_arena();
+            drop(arena_guard);
             // Tear the channel down in a matched pair with `install`.
             // `FiberFuture::poll` catches body panics (returning `Ready(Err)`),
             // so the poll always returns normally and this always runs.
@@ -5303,6 +5298,7 @@ impl Scheduler {
     /// parked (its mailbox or timer event republishes it later). On the FIRST
     /// poll (no `fiber_park` yet) returns `Resume::Start`. `None` also covers a
     /// vanished process.
+    #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn resolve_fiber_wake(&mut self, pid: &ErlPid) -> Option<Resume> {
         let park = match self.kernel.table.get_mut(pid)?.take_fiber_park() {
             None => return Some(Resume::Start),
@@ -5354,12 +5350,12 @@ impl Scheduler {
                 // bare reply its contract names.
                 let proc = self.kernel.table.get_mut(pid)?;
                 #[cfg(feature = "unsafe-arena")]
-                let region_ptr = proc.heap.young_region_ptr();
-                #[cfg(feature = "unsafe-arena")]
-                dreamvm_term::set_current_arena(region_ptr);
+                // SAFETY: the parked process remains table-owned while its
+                // mailbox-await state is resolved.
+                let arena_guard = unsafe { proc.heap.install_arena() };
                 let resolution = proc.resolve_mailbox_await();
                 #[cfg(feature = "unsafe-arena")]
-                dreamvm_term::clear_current_arena();
+                drop(arena_guard);
                 match resolution {
                     Some(MailboxAwaitResolution::Matched {
                         reply,
@@ -5393,12 +5389,12 @@ impl Scheduler {
                 let resolution = {
                     let proc = self.kernel.table.get_mut(pid)?;
                     #[cfg(feature = "unsafe-arena")]
-                    let region_ptr = proc.heap.young_region_ptr();
-                    #[cfg(feature = "unsafe-arena")]
-                    dreamvm_term::set_current_arena(region_ptr);
+                    // SAFETY: the parked process remains table-owned while its
+                    // mailbox-await state is resolved.
+                    let arena_guard = unsafe { proc.heap.install_arena() };
                     let resolution = proc.resolve_mailbox_await();
                     #[cfg(feature = "unsafe-arena")]
-                    dreamvm_term::clear_current_arena();
+                    drop(arena_guard);
                     resolution
                 };
                 match resolution {
@@ -5519,12 +5515,12 @@ impl Scheduler {
                 let resolution = {
                     let proc = self.kernel.table.get_mut(pid)?;
                     #[cfg(feature = "unsafe-arena")]
-                    let region_ptr = proc.heap.young_region_ptr();
-                    #[cfg(feature = "unsafe-arena")]
-                    dreamvm_term::set_current_arena(region_ptr);
+                    // SAFETY: the parked process remains table-owned while its
+                    // mailbox-await state is resolved.
+                    let arena_guard = unsafe { proc.heap.install_arena() };
                     let resolution = proc.resolve_mailbox_await();
                     #[cfg(feature = "unsafe-arena")]
-                    dreamvm_term::clear_current_arena();
+                    drop(arena_guard);
                     resolution
                 };
                 let mut consumed_match = false;
@@ -6245,6 +6241,7 @@ impl Scheduler {
     /// decides terminate-vs-message (A.15). `Term::tuple`/`Term::atom` build
     /// heap-independent `Box`-RAII terms, so the abandon result is safe to hand
     /// to the resuming process under the C4 flip without an arena copy.
+    #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     pub(crate) fn interrupt_trap_with_exit_signal(&mut self, pid: &ErlPid) {
         // BEAM-COMPAT (the non-negotiable axis): a FATAL signal -- a direct
         // `exit(Pid, kill)` (unconditional, untrappable) or an abnormal exit to
@@ -6365,12 +6362,12 @@ impl Scheduler {
             };
             if proc.mailbox_await.is_some() {
                 #[cfg(feature = "unsafe-arena")]
-                let region_ptr = proc.heap.young_region_ptr();
-                #[cfg(feature = "unsafe-arena")]
-                dreamvm_term::set_current_arena(region_ptr);
+                // SAFETY: the parked process remains table-owned while its
+                // mailbox-await state is resolved.
+                let arena_guard = unsafe { proc.heap.install_arena() };
                 let resolution = proc.resolve_mailbox_await();
                 #[cfg(feature = "unsafe-arena")]
-                dreamvm_term::clear_current_arena();
+                drop(arena_guard);
                 resolution
             } else {
                 None
@@ -6456,20 +6453,19 @@ impl Scheduler {
         // builds its result term during THIS poll, so it must cons-allocate
         // into the resuming process's young region, not off-slot.
         #[cfg(feature = "unsafe-arena")]
-        let region_ptr = proc.heap.young_region_ptr();
+        // SAFETY: the parked process remains exclusively table-owned through
+        // this poll; the guard drops before lifecycle changes.
+        let arena_guard = unsafe { proc.heap.install_arena() };
         let poll_result = if let Some(fut) = proc.pending_trap.as_mut() {
-            #[cfg(feature = "unsafe-arena")]
-            dreamvm_term::set_current_arena(region_ptr);
-            let poll_result = fut.as_mut().poll(&mut noop_cx);
-            #[cfg(feature = "unsafe-arena")]
-            dreamvm_term::clear_current_arena();
-            poll_result
+            fut.as_mut().poll(&mut noop_cx)
         } else {
             // No trap installed (a `TrapWaiting` park owned by the apply_fun
             // seam): nothing to poll; take the abandon arm below, which
             // resumes the process exactly as before A2.
             std::task::Poll::Pending
         };
+        #[cfg(feature = "unsafe-arena")]
+        drop(arena_guard);
 
         if let std::task::Poll::Ready(outcome) = poll_result {
             tracing::trace!(

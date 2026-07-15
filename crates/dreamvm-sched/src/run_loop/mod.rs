@@ -771,6 +771,7 @@ impl Scheduler {
         VmGlobalGuard
     }
 
+    #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn run_one_with_same_process_continuation(
         &mut self,
         allow_same_process_continuation: bool,
@@ -1336,25 +1337,25 @@ impl Scheduler {
 
             // Install the running process's young cons Region as this scheduler
             // thread's current arena. Every Term::cons built during the slot then
-            // belongs to that process. Install before proc_ctx borrows the table
-            // and clear after dispatch releases it, mirroring the current-pid
-            // context. This is a no-op when the arena collector is disabled.
+            // belongs to that process. The unbound guard is an explicitly unsafe
+            // scheduler capability: a lexical heap borrow cannot span the slot
+            // because BIFs must look this process up through the table again. Its
+            // Drop still guarantees context-out on early return or unwind.
+            #[cfg(feature = "unsafe-arena")]
+            let mut arena_guard = None;
+            #[cfg(feature = "unsafe-arena")]
             if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
-                proc.heap.install_arena();
-                // K3 alloc-pressure: arm the young-generation soft cap for this slot
-                // so a process that allocates a large list/binary within one slot
-                // trips the pressure flag at `young_limit` cells and forces an early
-                // yield -> slot-boundary GC, bounding the young gen mid-slot (the
-                // DREAM analogue of C BEAM's GC-on-overflow at `test_heap`/`HAlloc`).
-                // Feature-agnostic: a no-op-shaped reset under the snapshot build,
-                // where cons does not bump the arena (the young gen is already
-                // bounded by the per-boundary rootset snapshot there).
-                dreamvm_gc::arm_alloc_pressure_cap(proc.heap.young_limit());
+                // SAFETY: this scheduler owns the process exclusively for the
+                // slot. `arena_guard` drops before any exit/migration arm can
+                // reclaim the heap, and every live term is in the process root
+                // set at collection boundaries.
+                arena_guard = Some(unsafe { proc.heap.install_arena() });
+                // Arena context-in also publishes this heap's allocation-
+                // pressure cap. The guard restores both pieces of TLS together.
                 // C9 cross-process leak diagnostic: register this process's live
                 // region ranges so a per-op foreign-pointer check can attribute a
                 // dangling cons pointer to the producing process. Gated behind the
                 // poison env so the live VM is byte-identical when it is unset.
-                #[cfg(feature = "unsafe-arena")]
                 if dreamvm_term::leak_poison_enabled() {
                     let owner = ((erl_pid.id() as u64) << 32) | erl_pid.serial() as u64;
                     proc.heap.record_region_ranges(owner);
@@ -1558,12 +1559,6 @@ impl Scheduler {
                 (post_slot_trace_flags & SCHED_TRACE_FLAGS != 0).then(|| Arc::clone(&task.module));
             let post_long_schedule_module = long_schedule_timing_on
                 .then(|| Arc::clone(task.interp.dispatch_module.as_ref().unwrap_or(&task.module)));
-            // Clear the process arena after dispatch releases its table borrow.
-            // The installed Region pointer is valid only while this process owns
-            // the scheduler slot. ProcessHeap boxes the Region so a mid-slot
-            // process-table rehash cannot move it; the regression test lives in
-            // dreamvm-process. See `docs/crates/dreamvm-gc.md` under Arena access.
-            dreamvm_gc::exit_arena();
             // A module reloaded THIS slot wins over a delete this slot, so register
             // the loads first, then remove only the deleted modules that were not
             // reloaded. This keeps a same-slot `code:delete(M)` + auto-reload (the
@@ -2748,9 +2743,10 @@ impl Scheduler {
                     // K3 alloc-pressure: the boundary GC just reset the young region
                     // (and may have grown `young_limit`). Re-arm the soft cap against
                     // the fresh region so the next slot's in-slot cons allocations
-                    // count from zero against the current limit. (`gc_minor_arena`
-                    // re-installs the arena pointer; this re-installs the matching
-                    // cap.) Inert under the snapshot build.
+                    // count from zero against the current limit. The arena guard
+                    // remains installed across collection; only the independent
+                    // cap needs re-arming. Inert under the snapshot build.
+                    #[cfg(feature = "unsafe-arena")]
                     if did_gc_cell.get() {
                         dreamvm_gc::arm_alloc_pressure_cap(proc.heap.young_limit());
                     }
@@ -3052,17 +3048,12 @@ impl Scheduler {
                 }
             }
 
-            // A slot-boundary collection re-installs current_arena after swapping
-            // regions, so it can undo the earlier context-out clear.
-            // No BEAM code runs after this point in the slot, so a live arena here is
-            // pure hazard: the exit arms below (`match result`) free this process's
-            // `Region` via `exit_process`, leaving `current_arena` dangling at freed
-            // memory -- a UAF the next out-of-slot `Term::cons` (test harness, next
-            // process before its own context-IN install) trips by bumping a freed
-            // `Region`. Re-clear here so the slot always ends arena-null regardless of
-            // whether the GC re-installed. Idempotent when no GC ran (line ~768
-            // already cleared). This is a no-op when the feature is disabled.
-            dreamvm_gc::exit_arena();
+            // End the arena scope before any result arm may exit or migrate the
+            // process. Region replacement during GC keeps the young field's
+            // address stable, so the original guard remains authoritative; no
+            // collection path re-installs thread-local state behind its back.
+            #[cfg(feature = "unsafe-arena")]
+            drop(arena_guard);
 
             // Drain spawn intents: create Tasks for all newly-spawned processes.
             self.drain_spawn_intents();

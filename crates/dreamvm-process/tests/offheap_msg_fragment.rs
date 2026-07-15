@@ -109,20 +109,13 @@ mod arena {
     use super::*;
 
     /// Drive a minor GC over exactly the scheduler's mailbox rootset (the
-    /// on-heap messages; off-heap fragments are excluded by `roots_mut`), then
-    /// clear the thread-local arena.
-    ///
-    /// The collector re-installs this process's fresh young `Region` as the
-    /// thread-local `current_arena` on completion (SE-3); a standalone test
-    /// harness must clear it afterward -- the context-OUT step the live
-    /// scheduler runs -- or a later allocation (or the next process) would read
-    /// this process's region after it drops. This mirrors `install_arena` /
-    /// `exit_arena` bracketing a real scheduler slot.
+    /// on-heap messages; off-heap fragments are excluded by `roots_mut`). A
+    /// collection no longer mutates thread-local arena context; the scheduler's
+    /// context-in guard remains the sole owner of that dynamic scope.
     fn minor_gc(p: &mut Process) {
         let mut roots = dreamvm_gc::Rootset::with_capacity(4);
         roots.extend(p.inbox.roots_mut());
         p.heap.gc_minor_roots(&mut roots, None);
-        dreamvm_term::clear_current_arena();
     }
 
     /// Storage + rootset: an `off_heap` message does NOT grow the receiver's

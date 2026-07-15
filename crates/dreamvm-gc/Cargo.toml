@@ -30,8 +30,8 @@ harness = false
 # A crate cannot both inherit `[lints] workspace = true` and override
 # `unsafe_code`, so the workspace rust lints are inlined here with `unsafe_code
 # = "deny"` (the audited-kernel posture established by ADRs 0009 and 0013).
-# The collector module and `ProcessHeap::young_arena`
-# boundary are the only locally allowed unsafe code. Keep in sync with
+# The collector module and `ProcessHeap::{young_arena, install_arena}`
+# boundaries are the only locally allowed unsafe code. Keep in sync with
 # `[workspace.lints.rust]` in the root Cargo.toml.
 [lints.rust]
 unsafe_code = "deny"

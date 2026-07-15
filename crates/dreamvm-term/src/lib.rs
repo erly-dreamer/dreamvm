@@ -116,9 +116,11 @@ pub mod fixnum {
 }
 
 pub use arena::{
-    Arena, OffHeapScope, clear_current_arena, clear_young_alloc_cap, current_arena_ptr,
-    set_current_arena, set_young_alloc_cap, young_alloc_pressure,
+    Arena, OffHeapScope, clear_young_alloc_cap, current_arena_ptr, set_young_alloc_cap,
+    young_alloc_pressure,
 };
+#[cfg(feature = "unsafe-arena")]
+pub use arena::{ArenaOwner, CurrentArenaGuard, enter_current_arena, invalidate_current_arena};
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 pub use arena::{
     FREED_OWNER, addr_foreign_owner, clear_freeing_owner, leak_poison_enabled, record_freed_range,

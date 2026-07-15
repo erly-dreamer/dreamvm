@@ -101,20 +101,33 @@ interrupt one Rust BIF while it builds a large result.
 
 ## Arena boundary
 
-`ProcessHeap::install_arena`, `young_region_ptr`, and `exit_arena` form a raw
-scheduler protocol. The installed region must remain alive and exclusively
-owned until context-out. They are runtime integration details, not application
-allocation APIs.
+`ProcessHeap::install_arena` is the feature-gated scheduler context-in seam. It
+is explicitly unsafe and returns a guard that restores the prior thread-local
+arena on drop, including during unwinding. The scheduler holds that guard
+through dispatch and slot-boundary collection, then drops it before any exit or
+migration path can reclaim the process heap. Collection replaces the value in
+the move-stable young-region field; it does not install or clear thread-local
+state independently. Arena and allocation-pressure state are one nested RAII
+context: context-out restores both pieces of the previous live context.
+
+The operation cannot be a sound safe borrowing guard in the current runtime.
+Its lexical `&mut ProcessHeap` borrow would prevent BIFs from looking the running
+process up through `ProcessTable`, while a guard without that borrow cannot
+prove the heap remains alive. `Term` also carries no region lifetime. The unsafe
+contract therefore names the real obligations: exclusive scheduler ownership,
+same-thread guard drop before heap reclamation, and complete GC rooting for
+terms allocated during the scope. Guards must be nested and dropped in reverse
+order; forgetting one violates the unsafe contract. Each heap also owns a
+liveness token. Heap teardown invalidates a leaked current pointer, and a nested
+guard refuses to restore a previous heap whose token has died. These checks fail
+closed after an integration bug; they do not replace the unsafe obligations.
+Safe callers cannot enter the raw arena.
 
 Code that must copy into a process heap may use `ProcessHeap::young_arena`. It
 is unsafe because a returned `Term` carries no region lifetime. The caller must
 place every copy into the same process's complete root set before collection and
 must not inspect it across collection unless the collector traced and rewrote
 it.
-
-The raw thread-local protocol is easy for a safe caller to misuse by dropping a
-heap before context-out. Replacing it with a guard or another API
-that represents the slot lifetime is tracked in the backlog.
 
 ## Resource cleanup
 

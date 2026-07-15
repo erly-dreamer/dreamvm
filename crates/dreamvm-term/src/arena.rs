@@ -14,8 +14,12 @@
 //! previous destination, including during unwinding.
 
 use std::cell::Cell;
+#[cfg(feature = "unsafe-arena")]
+use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+#[cfg(feature = "unsafe-arena")]
+use std::sync::{Arc, Weak};
 
 use crate::term::Term;
 
@@ -142,6 +146,12 @@ thread_local! {
     /// See the scheduler arena contract in `docs/crates/dreamvm-gc.md`.
     static CURRENT_ARENA: Cell<*mut ()> = const { Cell::new(std::ptr::null_mut()) };
 
+    /// Weak liveness token for the process heap named by `CURRENT_ARENA`.
+    /// Context entry/drop and heap teardown consult this cold-path companion;
+    /// cons allocation keeps its single `Cell` read.
+    #[cfg(feature = "unsafe-arena")]
+    static CURRENT_ARENA_OWNER: RefCell<Option<Weak<()>>> = const { RefCell::new(None) };
+
     /// Allocation-pressure soft cap on the running process's young cons
     /// `Region`, in cells (K3 alloc-pressure trigger). The scheduler publishes
     /// the running process's `young_limit` here at context-IN
@@ -170,13 +180,37 @@ thread_local! {
     static ALLOC_PRESSURE: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Liveness identity for one process arena.
+///
+/// A process heap owns the sole strong token. Installed contexts retain weak
+/// tokens so heap teardown can invalidate forgotten or nested arena guards
+/// without keeping the region alive behind the heap owner's back.
+#[cfg(feature = "unsafe-arena")]
+#[derive(Debug)]
+pub struct ArenaOwner(Arc<()>);
+
+#[cfg(feature = "unsafe-arena")]
+impl ArenaOwner {
+    /// Create a liveness identity for a new process heap.
+    pub fn new() -> Self {
+        Self(Arc::new(()))
+    }
+}
+
+#[cfg(feature = "unsafe-arena")]
+impl Default for ArenaOwner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Publish the running process's young-generation soft cap (in cons cells) for
 /// the mid-slot allocation-pressure trigger, resetting the per-slot bump count
 /// and clearing any stale pressure flag (K3 alloc-pressure).
 ///
-/// The scheduler calls this at context-IN (and the GC re-arms it after a
-/// collection) with `ProcessHeap::young_limit()`. With the cap installed, the
-/// arena `cons_alloc` path counts in-slot cons allocations and trips
+/// Arena context-in installs this from `ProcessHeap::young_limit()`, and the
+/// scheduler re-arms it after a collection. With the cap installed, the arena
+/// `cons_alloc` path counts in-slot cons allocations and trips
 /// [`young_alloc_pressure`] once the count reaches the cap. Passing `0`
 /// disables the trip (no process slot, or the snapshot collector where cons
 /// does not bump the arena).
@@ -196,6 +230,33 @@ pub fn clear_young_alloc_cap() {
     YOUNG_ALLOC_CAP.with(|c| c.set(0));
     YOUNG_ALLOC_COUNT.with(|c| c.set(0));
     ALLOC_PRESSURE.with(|c| c.set(false));
+}
+
+#[cfg(feature = "unsafe-arena")]
+#[derive(Clone, Copy)]
+struct YoungAllocState {
+    cap: usize,
+    count: usize,
+    pressure: bool,
+}
+
+#[cfg(feature = "unsafe-arena")]
+impl YoungAllocState {
+    #[inline]
+    fn capture() -> Self {
+        Self {
+            cap: YOUNG_ALLOC_CAP.with(Cell::get),
+            count: YOUNG_ALLOC_COUNT.with(Cell::get),
+            pressure: ALLOC_PRESSURE.with(Cell::get),
+        }
+    }
+
+    #[inline]
+    fn restore(self) {
+        YOUNG_ALLOC_CAP.with(|cell| cell.set(self.cap));
+        YOUNG_ALLOC_COUNT.with(|cell| cell.set(self.count));
+        ALLOC_PRESSURE.with(|cell| cell.set(self.pressure));
+    }
 }
 
 /// Account one in-slot arena cons allocation against the young soft cap,
@@ -243,42 +304,115 @@ pub(crate) fn copy_into_sentinel() -> *mut () {
     NonNull::<()>::dangling().as_ptr()
 }
 
-/// Install `arena` as the calling scheduler thread's current process arena.
+/// Restores the calling thread's previous process arena when dropped.
 ///
-/// Called by the scheduler at context-in (`dreamvm-sched`'s run loop) with the
-/// running process's young `Region` pointer, so that every `Term::cons` during
-/// the slot lands in that process's arena. Paired with
-/// [`clear_current_arena`] at context-out. The call is inert when the arena
-/// collector feature is disabled.
-///
-/// # Pointer discipline
-///
-/// `arena` is a type-erased pointer to a `Region` the *caller* owns for the
-/// duration of the slot (it lives on the process's `ProcessHeap`, borrowed
-/// `&mut` exclusively by this scheduler thread -- `ProcessHeap` is `Send +
-/// !Sync`). The thread-local borrows it for the slot; the scheduler MUST
-/// [`clear_current_arena`] before the borrow ends. Allocation dereferences the
-/// pointer only on the same thread and while that exclusive slot ownership is
-/// active.
-#[inline]
-pub fn set_current_arena(arena: *mut ()) {
-    CURRENT_ARENA.with(|c| c.set(arena));
+/// This guard is the context-out half of [`enter_current_arena`]. Keeping the
+/// restoration in `Drop` makes early returns and unwinding clear the installed
+/// pointer instead of leaving thread-local state aimed at a dead process heap.
+#[must_use = "dropping the guard ends the installed arena scope"]
+#[cfg(feature = "unsafe-arena")]
+pub struct CurrentArenaGuard {
+    prev: *mut (),
+    prev_owner: Option<Weak<()>>,
+    prev_alloc: YoungAllocState,
+    // Thread-local state must be restored on the thread where it was changed.
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
-/// Clear the calling scheduler thread's current process arena (context-OUT).
+#[cfg(feature = "unsafe-arena")]
+impl Drop for CurrentArenaGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let prev_owner = self.prev_owner.take();
+        let previous_is_live = prev_owner
+            .as_ref()
+            .is_none_or(|owner| owner.strong_count() != 0);
+        CURRENT_ARENA.with(|c| {
+            c.set(if previous_is_live {
+                self.prev
+            } else {
+                std::ptr::null_mut()
+            })
+        });
+        CURRENT_ARENA_OWNER.with(|current| {
+            *current.borrow_mut() = if previous_is_live { prev_owner } else { None };
+        });
+        if previous_is_live {
+            self.prev_alloc.restore();
+        } else {
+            clear_young_alloc_cap();
+        }
+    }
+}
+
+/// Install `arena` as the calling thread's current process arena until the
+/// returned guard drops.
 ///
-/// Restores the null / no-arena state so a `Term::cons` outside a process slot
-/// (BIF setup, loader literals, and test harnesses) uses heap-independent
-/// storage. This is inert when the arena collector feature is disabled.
+/// The scheduler uses this at context-in so every [`Term::cons`] constructed
+/// during the guarded scope lands in the running process's young region. The
+/// previous arena and allocation-pressure state are restored on normal return,
+/// early return, or unwinding. Each heap supplies a liveness token: if a nested
+/// guard's previous heap has already dropped, context-out restores the null
+/// fallback instead of its stale pointer.
+///
+/// # Safety
+///
+/// `arena` must point to the live, exclusively owned `arena_kernel::Region`
+/// identified by `owner` for the guard's entire lifetime. Guards must be
+/// strictly nested and dropped in reverse order on this thread; they must not
+/// be forgotten. The owner must outlive its guard. Every term allocated while
+/// the guard is active must also obey the process collector's rooting and
+/// reclamation contract. Rust cannot attach the region lifetime to `Term`, so
+/// scheduler ownership—not a nominal safe wrapper—must discharge these
+/// obligations. Owner invalidation is a fail-closed teardown backstop, not a
+/// substitute for this protocol.
 #[inline]
-pub fn clear_current_arena() {
-    CURRENT_ARENA.with(|c| c.set(std::ptr::null_mut()));
+#[cfg(feature = "unsafe-arena")]
+#[allow(unsafe_code)]
+pub unsafe fn enter_current_arena(
+    arena: *mut (),
+    owner: &ArenaOwner,
+    young_alloc_cap: usize,
+) -> CurrentArenaGuard {
+    let prev_alloc = YoungAllocState::capture();
+    set_young_alloc_cap(young_alloc_cap);
+    let prev = CURRENT_ARENA.with(|c| c.replace(arena));
+    let prev_owner =
+        CURRENT_ARENA_OWNER.with(|current| current.borrow_mut().replace(Arc::downgrade(&owner.0)));
+    CurrentArenaGuard {
+        prev,
+        prev_owner,
+        prev_alloc,
+        _thread_bound: PhantomData,
+    }
+}
+
+/// Invalidate an installed context owned by a process heap that is dropping.
+///
+/// This is a teardown backstop for an unsafe caller that leaked its guard. It
+/// also lets a nested guard notice that its previous heap died and restore null
+/// instead of a stale pointer.
+#[cfg(feature = "unsafe-arena")]
+pub fn invalidate_current_arena(owner: &ArenaOwner) -> bool {
+    let owner = Arc::downgrade(&owner.0);
+    let is_current = CURRENT_ARENA_OWNER.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .is_some_and(|installed| Weak::ptr_eq(installed, &owner))
+    });
+    if is_current {
+        CURRENT_ARENA.with(|current| current.set(std::ptr::null_mut()));
+        CURRENT_ARENA_OWNER.with(|current| *current.borrow_mut() = None);
+        clear_young_alloc_cap();
+    }
+    is_current
 }
 
 /// The calling thread's current process arena pointer, or null if none is set.
 ///
 /// Exposed for scheduler integration tests and for `cons_alloc` to consult.
-/// Returns the exact pointer [`set_current_arena`]
+/// Returns the exact pointer [`enter_current_arena`]
 /// installed (or the copy-into sentinel inside a `copy_into` scope, or null).
 #[inline]
 pub fn current_arena_ptr() -> *mut () {
@@ -476,6 +610,10 @@ pub fn leak_poison_enabled() -> bool {
 /// (`erts_garbage_collect_literals`) behaviour.
 pub struct OffHeapScope {
     prev: *mut (),
+    #[cfg(feature = "unsafe-arena")]
+    prev_owner: Option<Weak<()>>,
+    #[cfg(feature = "unsafe-arena")]
+    prev_alloc: YoungAllocState,
     /// arc A: previous atomic-box mode, restored on drop.
     prev_atomic: bool,
 }
@@ -489,15 +627,48 @@ impl OffHeapScope {
     #[inline]
     pub fn enter() -> OffHeapScope {
         let prev = CURRENT_ARENA.with(|c| c.replace(copy_into_sentinel()));
+        #[cfg(feature = "unsafe-arena")]
+        let prev_owner = CURRENT_ARENA_OWNER.with(|owner| owner.borrow_mut().take());
+        #[cfg(feature = "unsafe-arena")]
+        let prev_alloc = YoungAllocState::capture();
+        #[cfg(feature = "unsafe-arena")]
+        clear_young_alloc_cap();
         let prev_atomic = crate::tagged::set_alloc_atomic(true);
-        OffHeapScope { prev, prev_atomic }
+        OffHeapScope {
+            prev,
+            #[cfg(feature = "unsafe-arena")]
+            prev_owner,
+            #[cfg(feature = "unsafe-arena")]
+            prev_alloc,
+            prev_atomic,
+        }
     }
 }
 
 impl Drop for OffHeapScope {
     #[inline]
     fn drop(&mut self) {
+        #[cfg(feature = "unsafe-arena")]
+        let previous_is_live = self
+            .prev_owner
+            .as_ref()
+            .is_none_or(|owner| owner.strong_count() != 0);
         CURRENT_ARENA.with(|c| c.set(self.prev));
+        #[cfg(feature = "unsafe-arena")]
+        CURRENT_ARENA_OWNER.with(|owner| {
+            *owner.borrow_mut() = if previous_is_live {
+                self.prev_owner.take()
+            } else {
+                None
+            };
+        });
+        #[cfg(feature = "unsafe-arena")]
+        if previous_is_live {
+            self.prev_alloc.restore();
+        } else {
+            CURRENT_ARENA.with(|arena| arena.set(std::ptr::null_mut()));
+            clear_young_alloc_cap();
+        }
         crate::tagged::set_alloc_atomic(self.prev_atomic);
     }
 }
@@ -508,6 +679,10 @@ impl Drop for OffHeapScope {
 /// -- compose correctly.
 struct CurrentArena {
     prev: *mut (),
+    #[cfg(feature = "unsafe-arena")]
+    prev_owner: Option<Weak<()>>,
+    #[cfg(feature = "unsafe-arena")]
+    prev_alloc: YoungAllocState,
 }
 
 impl CurrentArena {
@@ -542,14 +717,62 @@ impl CurrentArena {
             dest.dest
         };
         let prev = CURRENT_ARENA.with(|c| c.replace(to_install));
-        CurrentArena { prev }
+        #[cfg(feature = "unsafe-arena")]
+        let prev_owner = CURRENT_ARENA_OWNER.with(|owner| {
+            let mut owner = owner.borrow_mut();
+            if dest.dest.is_null() {
+                owner.clone()
+            } else {
+                owner.take()
+            }
+        });
+        #[cfg(feature = "unsafe-arena")]
+        let prev_alloc = YoungAllocState::capture();
+        #[cfg(feature = "unsafe-arena")]
+        if !dest.dest.is_null() {
+            clear_young_alloc_cap();
+        }
+        CurrentArena {
+            prev,
+            #[cfg(feature = "unsafe-arena")]
+            prev_owner,
+            #[cfg(feature = "unsafe-arena")]
+            prev_alloc,
+        }
     }
 }
 
 impl Drop for CurrentArena {
     #[inline]
     fn drop(&mut self) {
-        CURRENT_ARENA.with(|c| c.set(self.prev));
+        #[cfg(feature = "unsafe-arena")]
+        let previous_is_live = self
+            .prev_owner
+            .as_ref()
+            .is_none_or(|owner| owner.strong_count() != 0);
+        #[cfg(not(feature = "unsafe-arena"))]
+        let previous_is_live = true;
+        CURRENT_ARENA.with(|arena| {
+            arena.set(if previous_is_live {
+                self.prev
+            } else {
+                std::ptr::null_mut()
+            })
+        });
+        #[cfg(feature = "unsafe-arena")]
+        CURRENT_ARENA_OWNER.with(|owner| {
+            *owner.borrow_mut() = if previous_is_live {
+                self.prev_owner.take()
+            } else {
+                None
+            };
+        });
+        #[cfg(feature = "unsafe-arena")]
+        if previous_is_live {
+            self.prev_alloc.restore();
+        } else {
+            clear_young_alloc_cap();
+        }
     }
 }
 
@@ -686,48 +909,57 @@ mod tests {
         assert_eq!(outer_copy, outer_list);
     }
 
-    /// `set_current_arena` installs a pointer
-    /// that `current_arena_ptr` reads back, and `clear_current_arena` restores
-    /// the no-arena (null) state. This is the context-IN / context-OUT contract
-    /// the scheduler relies on. The pointer is opaque and never dereferenced
-    /// here, so this feature-off test can use a dangling sentinel as an opaque
-    /// stand-in for a real `Region` address.
+    /// The arena guard installs a pointer that `current_arena_ptr` reads back
+    /// and restores the no-arena state when dropped.
+    #[cfg(feature = "unsafe-arena")]
     #[test]
-    fn set_and_clear_current_arena_round_trips() {
+    #[allow(unsafe_code)]
+    fn current_arena_guard_round_trips() {
+        use crate::arena_kernel::Region;
+
         // No arena to start.
         assert!(current_arena_ptr().is_null());
 
-        // Context-IN: install a (stand-in) arena pointer.
-        let fake_arena = NonNull::<()>::dangling().as_ptr();
-        set_current_arena(fake_arena);
-        assert_eq!(current_arena_ptr(), fake_arena);
+        let mut region = Box::new(Region::new());
+        let owner = ArenaOwner::new();
+        let region_ptr = (&raw mut *region) as *mut ();
+        // SAFETY: `region` outlives the guard.
+        let guard = unsafe { enter_current_arena(region_ptr, &owner, usize::MAX) };
+        assert_eq!(current_arena_ptr(), region_ptr);
 
-        // Context-OUT: cleared back to null.
-        clear_current_arena();
+        // Context-OUT: dropping restores null.
+        drop(guard);
         assert!(current_arena_ptr().is_null());
+        region.bulk_reclaim();
     }
 
     /// A `copy_into` nested inside a scheduler slot restores the slot's arena
     /// on exit -- the context arena survives a copy-into scope.
     ///
-    /// In the feature-off configuration a dangling stand-in is safe because
-    /// cons allocation never dereferences it. The scope must still restore the
-    /// installed pointer on exit.
-    #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+    /// The feature-unified safe-cons path does not dereference the arena, but it
+    /// must preserve the same nested-scope restoration contract.
+    #[cfg(all(feature = "safe-cons-box", feature = "unsafe-arena"))]
     #[test]
+    #[allow(unsafe_code)]
     fn copy_into_restores_scheduler_arena() {
-        let fake_arena = NonNull::<()>::dangling().as_ptr();
-        set_current_arena(fake_arena);
+        use crate::arena_kernel::Region;
+
+        let mut region = Box::new(Region::new());
+        let owner = ArenaOwner::new();
+        let region_ptr = (&raw mut *region) as *mut ();
+        // SAFETY: `region` outlives the guard.
+        let guard = unsafe { enter_current_arena(region_ptr, &owner, usize::MAX) };
 
         let list = Term::cons(Term::int(1), Term::nil());
         let mut dest = Arena::current();
         let _ = list.copy_into(&mut dest);
 
         // The copy-into scope restored the scheduler's arena, not null.
-        assert_eq!(current_arena_ptr(), fake_arena);
+        assert_eq!(current_arena_ptr(), region_ptr);
 
-        clear_current_arena();
+        drop(guard);
         assert!(current_arena_ptr().is_null());
+        region.bulk_reclaim();
     }
 
     /// Arena-collector counterpart: a real young `Region` is installed as the slot
@@ -743,11 +975,14 @@ mod tests {
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     #[cfg_attr(miri, ignore)]
     #[test]
+    #[allow(unsafe_code)]
     fn copy_into_restores_scheduler_arena() {
         use crate::arena_kernel::Region;
         let mut region = Box::new(Region::new());
+        let owner = ArenaOwner::new();
         let region_ptr = (&raw mut *region) as *mut ();
-        set_current_arena(region_ptr);
+        // SAFETY: `region` outlives the guard and is reclaimed after it drops.
+        let guard = unsafe { enter_current_arena(region_ptr, &owner, usize::MAX) };
 
         let list = Term::cons(Term::int(1), Term::nil());
         let mut dest = Arena::current();
@@ -760,7 +995,7 @@ mod tests {
         // The cons cells (the original `list`'s two cells: it was built with the
         // arena installed, so they are arena-resident) live in `region`; forget
         // the terms so their no-op Drop is irrelevant and the region owns them.
-        clear_current_arena();
+        drop(guard);
         std::mem::forget(list);
         std::mem::forget(copy);
         region.bulk_reclaim();
@@ -786,7 +1021,10 @@ mod tests {
 
         // "Sender" arena: build `{1, [5]}` with the sender region installed.
         let mut sender = Box::new(Region::new());
-        set_current_arena((&raw mut *sender) as *mut ());
+        let owner = ArenaOwner::new();
+        // SAFETY: `sender` outlives the guard and is reclaimed after it drops.
+        let guard =
+            unsafe { enter_current_arena((&raw mut *sender) as *mut (), &owner, usize::MAX) };
         let inner = Term::cons(Term::int(5), Term::nil());
         let tup = Term::tuple(vec![Term::int(1), inner]);
 
@@ -800,7 +1038,7 @@ mod tests {
         // Drop the sender region's cells out from under the original (simulate
         // the sender process exiting / GCing): reclaim the sender region. The
         // receiver copy MUST stay intact (independent).
-        clear_current_arena();
+        drop(guard);
         std::mem::forget(tup);
         let dead_sender = std::mem::replace(&mut sender, Box::new(Region::new()));
         dead_sender.bulk_reclaim();

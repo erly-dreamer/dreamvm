@@ -381,9 +381,15 @@ exist because violating this rule is a use-after-free, not merely bad output.
 
 GC runs at a scheduler boundary with the interpreter registers, stack,
 dictionary, caught stacktrace, inbox, and outstanding boundary terms rooted.
-The current arena is installed only while code or GC may use it and is cleared
-again after collection; leaving a thread-local arena pointer installed after a
-process exits creates a dangling pointer.
+Under `unsafe-arena`, context-in is one audited unsafe call that returns a
+restoration guard. The scheduler holds the guard through dispatch and
+slot-boundary collection, then drops it before any exit or migration arm can
+reclaim the heap. Guard drop also restores the prior context during unwinding;
+arena and allocation-pressure state are restored together, and collection
+never installs thread-local arena state independently. The heap's liveness
+token clears a leaked current pointer before region teardown and prevents a
+nested context from restoring a dead heap, but scheduler call sites still
+observe the guard's unsafe lifetime and strict nesting contract.
 
 A lifecycle-only process has no interpreter root set. Its owner scheduler
 serves system GC from the ordinary native signal drain, rooting its inbox,

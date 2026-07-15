@@ -1575,7 +1575,12 @@ mod tests {
 
         // Registry empty (no poison): the poison-gated path cannot flag anything.
         let mut region = Box::new(Region::new());
-        crate::arena::set_current_arena((&raw mut *region) as *mut ());
+        let owner = crate::arena::ArenaOwner::new();
+        // SAFETY: `region` outlives the guard and is reclaimed only after the
+        // guard drops below.
+        let arena = unsafe {
+            crate::arena::enter_current_arena((&raw mut *region) as *mut (), &owner, usize::MAX)
+        };
 
         // Built in-arena -> its cells live in `region`'s young slabs.
         let list = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));
@@ -1599,7 +1604,7 @@ mod tests {
 
         // Cleanup: clear the arena and reclaim before the region drops so the
         // global thread-local does not leak a dangling pointer into other tests.
-        crate::arena::clear_current_arena();
+        drop(arena);
         std::mem::forget(list);
         std::mem::forget(off);
         region.bulk_reclaim();
@@ -1617,14 +1622,17 @@ mod tests {
         use crate::arena_kernel::Region;
 
         let mut region = Box::new(Region::new());
-        crate::arena::set_current_arena((&raw mut *region) as *mut ());
+        let owner = crate::arena::ArenaOwner::new();
+        // SAFETY: the guard unwinds before `region`, clearing the thread-local
+        // pointer even though the assertion below intentionally panics.
+        let _arena = unsafe {
+            crate::arena::enter_current_arena((&raw mut *region) as *mut (), &owner, usize::MAX)
+        };
         let list = Term::cons(Term::int(1), Term::nil());
         // This is the forgotten-detach shape: storing an in-arena term without
         // copy_into(off_heap). The guard must panic here in a debug build.
         list.debug_assert_off_heap("forgotten detach repro");
-        // Unreachable; if it somehow returns, clean up so we fail on the assert
-        // rather than leaking the thread-local.
-        crate::arena::clear_current_arena();
+        // Unreachable; the arena guard still clears the thread-local on unwind.
         std::mem::forget(list);
         region.bulk_reclaim();
     }
@@ -1728,7 +1736,16 @@ mod tests {
         // Build one value in a process arena. Promotion to a HAMT must detach it
         // before the source region can be reclaimed.
         let mut source_region = Box::new(Region::new());
-        crate::arena::set_current_arena((&raw mut *source_region) as *mut ());
+        let owner = crate::arena::ArenaOwner::new();
+        // SAFETY: `source_region` outlives the guard and is reclaimed after it
+        // drops.
+        let arena = unsafe {
+            crate::arena::enter_current_arena(
+                (&raw mut *source_region) as *mut (),
+                &owner,
+                usize::MAX,
+            )
+        };
         let resident = Term::cons(Term::int(17), Term::nil());
         assert!(resident.first_arena_resident().is_some());
         let source = Term::map_from_pairs(
@@ -1743,7 +1760,7 @@ mod tests {
                 })
                 .collect(),
         );
-        crate::arena::clear_current_arena();
+        drop(arena);
         std::mem::forget(resident);
         source_region.bulk_reclaim();
         source.debug_assert_off_heap("promoted HAMT source");

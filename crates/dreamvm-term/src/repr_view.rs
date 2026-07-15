@@ -445,17 +445,22 @@ mod tests {
 
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     #[cfg_attr(miri, ignore)]
+    #[allow(unsafe_code)]
     #[test]
     fn owned_hamt_reconstruction_detaches_publicly_supplied_entries() {
         use crate::arena_kernel::Region;
 
         let mut region = Box::new(Region::new());
-        crate::arena::set_current_arena((&raw mut *region) as *mut ());
+        let owner = crate::arena::ArenaOwner::new();
+        // SAFETY: `region` outlives the guard and is reclaimed after it drops.
+        let arena = unsafe {
+            crate::arena::enter_current_arena((&raw mut *region) as *mut (), &owner, usize::MAX)
+        };
         let list = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));
         assert!(list.first_arena_resident().is_some());
 
         let owned = ReprOwned::HamtMap([(atom("numbers"), list)].into_iter().collect());
-        crate::arena::clear_current_arena();
+        drop(arena);
 
         let rebuilt = Term::from_repr_owned(owned);
         assert!(

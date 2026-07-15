@@ -31,7 +31,7 @@
 //! `erts/emulator/beam/erl_gc.c::erts_garbage_collect` (the GC-on-overflow
 //! entry) + `erts/emulator/beam/beam_common.c` `test_heap` need-check.
 
-use dreamvm_gc::{arm_alloc_pressure_cap, exit_arena, young_alloc_pressure};
+use dreamvm_gc::{arm_alloc_pressure_cap, clear_alloc_pressure_cap, young_alloc_pressure};
 
 /// The flag starts low and the cap arms cleanly: arming resets the count and
 /// clears any stale pressure. Holds under both feature legs (no allocation
@@ -43,7 +43,7 @@ fn arming_the_cap_clears_pressure() {
         !young_alloc_pressure(),
         "a freshly armed cap must start with no pressure"
     );
-    exit_arena();
+    clear_alloc_pressure_cap();
     assert!(
         !young_alloc_pressure(),
         "clearing the cap (context-OUT) must leave no pressure"
@@ -56,6 +56,7 @@ fn arming_the_cap_clears_pressure() {
 /// region) drops it back -- the bound C BEAM enforces at `test_heap`/`HAlloc`.
 #[cfg(feature = "unsafe-arena")]
 #[test]
+#[allow(unsafe_code)]
 fn alloc_past_the_cap_trips_pressure_then_gc_bounds_it() {
     use dreamvm_gc::{ProcessHeap, Rootset};
     use dreamvm_term::Term;
@@ -64,9 +65,10 @@ fn alloc_past_the_cap_trips_pressure_then_gc_bounds_it() {
     const CAP: usize = 8;
 
     let mut heap = ProcessHeap::with_capacity(CAP);
-    heap.install_arena();
-    // The scheduler arms the cap at context-IN with `young_limit`.
-    arm_alloc_pressure_cap(heap.young_limit());
+    // SAFETY: `heap` outlives the guard, which remains in scope through the
+    // collection and drops before the heap.
+    let arena = unsafe { heap.install_arena() };
+    // Arena context-in arms the cap with this heap's `young_limit`.
 
     // Build a list one cons at a time into the young region (the in-slot
     // allocation C BEAM would test_heap-check). No pressure until the cap.
@@ -104,7 +106,6 @@ fn alloc_past_the_cap_trips_pressure_then_gc_bounds_it() {
     // slot-boundary GC and re-arms the cap over the fresh young region. Here we
     // run it directly (the `list` is the sole root) and re-arm as the scheduler
     // does after the boundary GC.
-    exit_arena();
     {
         let mut roots = Rootset::with_capacity(1);
         roots.push(&mut list);
@@ -131,6 +132,8 @@ fn alloc_past_the_cap_trips_pressure_then_gc_bounds_it() {
         CAP * 2,
         "every consed element must survive the bounding collection"
     );
+    drop(arena);
+    clear_alloc_pressure_cap();
 }
 
 /// Under the snapshot collector (`--no-default-features`), cons does not bump
@@ -155,5 +158,5 @@ fn snapshot_collector_never_trips_pressure() {
         "the snapshot collector does not bump the arena, so allocation must \
          never trip the pressure flag"
     );
-    exit_arena();
+    clear_alloc_pressure_cap();
 }

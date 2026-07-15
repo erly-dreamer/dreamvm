@@ -249,6 +249,9 @@ pub struct ProcessHeap {
 struct HeapRegions {
     young: Region,
     old: Region,
+    /// Liveness identity for the scheduler TLS pointer. Keeping it beside the
+    /// boxed regions preserves the hot `ProcessHeap` record's size.
+    arena_owner: dreamvm_term::ArenaOwner,
 }
 
 #[cfg(feature = "unsafe-arena")]
@@ -257,7 +260,18 @@ impl HeapRegions {
         Self {
             young: Region::new(),
             old: Region::new(),
+            arena_owner: dreamvm_term::ArenaOwner::new(),
         }
+    }
+}
+
+#[cfg(feature = "unsafe-arena")]
+impl Drop for ProcessHeap {
+    fn drop(&mut self) {
+        // Fail closed if an unsafe caller leaked the context guard: clear TLS
+        // before `regions` is reclaimed. A nested context owned by another heap
+        // is left alone; its guard will refuse to restore this dead owner.
+        dreamvm_term::invalidate_current_arena(&self.regions.arena_owner);
     }
 }
 
@@ -317,10 +331,8 @@ impl ProcessHeap {
     /// The address of this process's young cons [`Region`], type-erased to
     /// `*mut ()` for the scheduler arena seam.
     ///
-    /// The scheduler calls this on context-IN and passes the result to
-    /// [`dreamvm_term::set_current_arena`] so that every `Term::cons` during the
-    /// process's slot bumps this region. Paired with
-    /// [`dreamvm_term::clear_current_arena`] on context-OUT.
+    /// [`Self::install_arena`] passes this pointer to the term allocator so every
+    /// `Term::cons` during the guarded process slot bumps this region.
     ///
     /// # Slot-stable by construction
     ///
@@ -368,20 +380,53 @@ impl ProcessHeap {
         unsafe { dreamvm_term::Arena::for_region(&mut self.regions.young) }
     }
 
-    /// Install this process's young cons `Region` as the calling scheduler
-    /// thread's current arena. The scheduler calls this
-    /// when it swaps the process onto a slot, before driving the dispatcher, so
-    /// the process's arena is in scope for the whole slot. Paired with
-    /// [`crate::exit_arena`] on context-OUT.
+    /// Install this process's young cons `Region` as the calling thread's
+    /// current arena until the returned guard drops. Arena context and its
+    /// allocation-pressure counters move together; nested guards restore both.
     ///
-    /// Feature-gated and feature-agnostic for callers: with `unsafe-arena` OFF
-    /// (the default build) the per-process region does not exist and this is a
-    /// no-op, so the scheduler wiring is unconditional and the default build is
-    /// byte-identical.
+    /// This is the scheduler context-in seam. Context-out is RAII: dropping the
+    /// guard restores the previous arena even during unwinding.
+    ///
+    /// Safe Rust cannot express the full contract. Holding a lexical `&mut
+    /// ProcessHeap` borrow for the slot would prevent the scheduler from
+    /// looking the running process up through `ProcessTable`, while omitting
+    /// that borrow would let a nominally safe caller drop the heap first.
+    /// Moreover, `Term` does not carry a region lifetime. The operation is
+    /// therefore explicitly unsafe rather than presenting a guard whose type
+    /// cannot enforce its promise.
+    ///
+    /// Safe code cannot install the raw process arena:
+    ///
+    /// ```compile_fail
+    /// use dreamvm_gc::ProcessHeap;
+    ///
+    /// let mut heap = ProcessHeap::new();
+    /// let _installed = heap.install_arena();
+    /// ```
+    ///
+    /// # Safety
+    ///
+    /// The owning `ProcessHeap` must remain alive and exclusively scheduler-
+    /// owned until the guard drops on this thread. Guards must be strictly
+    /// nested, dropped in reverse order, and never forgotten. The guard must
+    /// drop before process exit, migration, or any other operation that can
+    /// reclaim the region. Terms allocated during the scope must remain in
+    /// this process's complete GC root set until collection rewrites or
+    /// reclaims them. Heap teardown invalidates a leaked TLS pointer as a
+    /// fail-closed backstop, but does not make violating these obligations
+    /// sound.
+    #[cfg(feature = "unsafe-arena")]
     #[inline]
-    pub fn install_arena(&mut self) {
-        #[cfg(feature = "unsafe-arena")]
-        dreamvm_term::set_current_arena(self.young_region_ptr());
+    #[allow(unsafe_code)]
+    pub unsafe fn install_arena(&mut self) -> crate::ProcessArenaGuard {
+        let region = self.young_region_ptr();
+        let young_limit = self.young_limit();
+        // SAFETY: the caller accepts the heap-liveness, thread, and rooting
+        // obligations above; the pointer names this heap's move-stable boxed
+        // young Region.
+        crate::ProcessArenaGuard::new(unsafe {
+            dreamvm_term::enter_current_arena(region, &self.regions.arena_owner, young_limit)
+        })
     }
 
     /// Register this process's region ranges for foreign-pointer diagnostics.
@@ -618,12 +663,11 @@ impl ProcessHeap {
         debug_assert_eq!(scan_words.forwarded_words[1], 0);
 
         // Reset the young region to a fresh, empty value (bulk-discard
-        // from-space) and re-install it as the current arena. The boxed pair
-        // keeps the field address stable, but the arena TLS should name the
-        // freshly reset region value before the next allocation.
+        // from-space). The installed arena points at the move-stable field in
+        // the boxed pair, so replacing the field's value does not invalidate or
+        // require re-installing that pointer.
         let dead = std::mem::replace(&mut regions.young, Region::new());
         dead.bulk_reclaim();
-        self.install_arena();
 
         // Shared OTP-faithful sizing (see `size_limits_after_minor`): young to
         // the survivors, old fixed between fullsweeps. `survivors` is the arena
@@ -798,15 +842,15 @@ impl ProcessHeap {
         let old_dropped = old_before.saturating_mul(2).saturating_sub(old_kept);
 
         // DISCARD the old heap, OTP `major_collection` (erl_gc.c:1819): the
-        // compacted survivors become the new YOUNG region, the old region is freed
-        // outright. Install the survivor region as the current arena (cons
-        // now bumps ABOVE the mature survivors, OTP's post-fullsweep single-heap
-        // shape) and bulk-discard both from-spaces.
+        // compacted survivors become the new YOUNG region and the old region is
+        // freed outright. The guarded thread-local pointer addresses the young
+        // field itself, so it now observes the survivor region without a manual
+        // re-install. Cons allocation therefore bumps above the mature
+        // survivors, matching OTP's post-fullsweep single-heap shape.
         let dead_old = std::mem::replace(&mut regions.old, Region::new());
         let dead_young = std::mem::replace(&mut regions.young, to_space);
         dead_old.bulk_reclaim();
         dead_young.bulk_reclaim();
-        self.install_arena();
 
         // Old heap freed (`OLD_HEAP == NULL`): `old_heap_block_size == 0`. Size the
         // young (new) heap to the survivors -- shared with the snapshot major path.
@@ -1199,6 +1243,14 @@ mod tests {
         Term::from(n)
     }
 
+    #[cfg(feature = "unsafe-arena")]
+    #[allow(unsafe_code)]
+    fn install_for_test(heap: &mut ProcessHeap) -> crate::ProcessArenaGuard {
+        // SAFETY: each caller keeps `heap` alive until it drops the returned
+        // guard and keeps every arena term inside that test's explicit roots.
+        unsafe { heap.install_arena() }
+    }
+
     // ------------------------------------------------------------------
     // Allocation
     // ------------------------------------------------------------------
@@ -1574,12 +1626,11 @@ mod tests {
     #[cfg(feature = "unsafe-arena")]
     fn gc_major_arena_discards_old_heap_like_otp() {
         let mut heap = ProcessHeap::new();
-        heap.install_arena();
+        let arena = install_for_test(&mut heap);
 
         // Tenure two survivors into old via a minor GC.
         let mut a = Term::cons(int(1), Term::nil());
         let mut b = Term::cons(int(2), Term::nil());
-        crate::exit_arena();
         {
             let mut roots = Rootset::with_capacity(2);
             roots.push(&mut a);
@@ -1590,7 +1641,6 @@ mod tests {
 
         // Young garbage, then a major keeping only `a`.
         let _garbage = Term::cons(int(3), Term::nil());
-        crate::exit_arena();
         {
             let mut roots = Rootset::with_capacity(1);
             roots.push(&mut a);
@@ -1613,7 +1663,7 @@ mod tests {
             "the survivor becomes the young region, OTP's single post-sweep heap"
         );
 
-        crate::exit_arena();
+        drop(arena);
         std::mem::forget(a);
         std::mem::forget(b);
     }
@@ -1628,11 +1678,10 @@ mod tests {
         }
 
         let mut heap = ProcessHeap::new();
-        heap.install_arena();
+        let arena = install_for_test(&mut heap);
 
         let mut old_live = list(10, 1);
         let mut old_dead = list(20, 3);
-        crate::exit_arena();
         {
             let mut roots = Rootset::with_capacity(2);
             roots.push(&mut old_live);
@@ -1642,7 +1691,6 @@ mod tests {
 
         let mut young_live = list(30, 4);
         let young_dead = list(40, 2);
-        crate::exit_arena();
         let stats = {
             let mut roots = Rootset::with_capacity(2);
             roots.push(&mut old_live);
@@ -1655,7 +1703,7 @@ mod tests {
         assert_eq!(stats.young_kept, 8, "four young cons cells survived");
         assert_eq!(stats.young_dropped, 4, "two young cons cells died");
 
-        crate::exit_arena();
+        drop(arena);
         std::mem::forget(old_live);
         std::mem::forget(old_dead);
         std::mem::forget(young_live);
@@ -1666,7 +1714,7 @@ mod tests {
     #[cfg(feature = "unsafe-arena")]
     fn arena_stats_count_cons_and_representable_boxed_words() {
         let mut heap = ProcessHeap::new();
-        heap.install_arena();
+        let arena = install_for_test(&mut heap);
 
         let mut live = Term::cons(
             Term::tuple(vec![int(1), int(2)]),
@@ -1677,7 +1725,6 @@ mod tests {
             Term::cons(Term::binary(vec![4, 5, 6]), Term::nil()),
         );
 
-        crate::exit_arena();
         let stats = {
             let mut roots = Rootset::with_capacity(1);
             roots.push(&mut live);
@@ -1693,7 +1740,7 @@ mod tests {
         assert_eq!(stats.total_kept(), 10);
         assert_eq!(stats.total_dropped(), 10);
 
-        crate::exit_arena();
+        drop(arena);
         std::mem::forget(live);
         std::mem::forget(dead);
     }
@@ -1881,7 +1928,7 @@ mod tests {
     fn arena_long_running_garbage_allocator_has_bounded_old_gen() {
         fn run(slots: usize) -> usize {
             let mut heap = ProcessHeap::new();
-            heap.install_arena();
+            let arena = install_for_test(&mut heap);
 
             // The long-lived keeper: a small spine, rooted across every slot.
             let mut keep = Term::cons(int(7_000_001), Term::cons(int(7_000_002), Term::nil()));
@@ -1895,7 +1942,6 @@ mod tests {
                     Term::cons(int(slot as i64 + 1), Term::nil()),
                 );
 
-                crate::exit_arena();
                 {
                     let mut roots = Rootset::with_capacity(2);
                     roots.push(&mut keep);
@@ -1916,7 +1962,7 @@ mod tests {
             let (h2, _) = tl.as_cons().expect("keeper spine intact");
             assert_eq!(h2.as_int(), Some(7_000_002), "keeper tail survived");
 
-            crate::exit_arena();
+            drop(arena);
             std::mem::forget(keep);
             max_old_seen
         }
@@ -2498,7 +2544,7 @@ mod tests {
         // Force minor GCs to stay minor for a long run (no early major escalation),
         // then exercise a major at the end too.
         heap.set_max_minor_gcs(1000);
-        heap.install_arena();
+        let arena = install_for_test(&mut heap);
 
         // The long-lived survivor: a list whose cells are arena-resident and whose
         // every element is itself a boxed churn term. It is kept rooted across
@@ -2525,9 +2571,9 @@ mod tests {
 
             // The GC point: root the survivor + the transient (the real rootset
             // shape -- a long-lived accumulator plus the live register). The arena
-            // must be cleared while we borrow the heap field, then re-installed by
-            // the GC itself.
-            crate::exit_arena();
+            // remains installed while collection mutably borrows the heap. The
+            // pointer addresses the move-stable young field and follows its
+            // replacement value without re-installation.
             {
                 let mut roots = Rootset::with_capacity(2);
                 roots.push(&mut survivor);
@@ -2536,15 +2582,11 @@ mod tests {
             }
             // After each GC the survivor + transient must be intact (deref tripwire).
             assert_churn_intact(&transient, n);
-            // Re-install for the next iteration's allocations (gc_minor_arena
-            // already re-installed, but exit_arena above cleared a borrow window;
-            // gc_minor_arena's install stands -- assert it).
         }
 
         // A final MAJOR GC over the accumulated old survivors + the live young:
         // both from-spaces are reclaimed and reused. The survivor (every third
         // churn) must still be fully intact afterward.
-        crate::exit_arena();
         {
             let mut roots = Rootset::with_capacity(2);
             roots.push(&mut survivor);
@@ -2564,7 +2606,7 @@ mod tests {
         }
         assert!(cur.is_nil(), "survivor spine terminates in nil");
 
-        crate::exit_arena();
+        drop(arena);
         std::mem::forget(survivor);
         std::mem::forget(transient);
     }
@@ -2591,7 +2633,7 @@ mod tests {
             INITIAL_HEAP_SIZE,
             "start at the default"
         );
-        heap.install_arena();
+        let arena = install_for_test(&mut heap);
 
         // One big list `[0, 1, ..., LIVE-1]` built in a single slot: ~4x the
         // young default, jumping several table entries (233 -> 376 -> 610 ->
@@ -2608,7 +2650,6 @@ mod tests {
         );
 
         // GC with the whole spine rooted: every cell survives, promoted to old.
-        crate::exit_arena();
         {
             let mut roots = Rootset::with_capacity(1);
             roots.push(&mut list);
@@ -2638,7 +2679,7 @@ mod tests {
             heap.young_limit()
         );
 
-        crate::exit_arena();
+        drop(arena);
         std::mem::forget(list);
     }
 
@@ -2661,38 +2702,123 @@ mod tests {
     // C4 copying-collector S3a -- the scheduler arena seam
     // ------------------------------------------------------------------
 
-    /// `install_arena` sets the calling thread's `current_arena` to THIS
-    /// process's young `Region` (the exact pointer `young_region_ptr` returns),
-    /// and `exit_arena` clears it. This is the context-IN / context-OUT contract
-    /// the scheduler relies on; with the flip OFF it is inert (`cons_alloc`
-    /// ignores the arena), but the pointer plumbing must be exactly right so the
-    /// S3b flip lands on a correctly-installed arena.
+    /// `install_arena` sets the calling thread's `current_arena` to this
+    /// process's young `Region`; dropping its guard restores the prior context.
     #[cfg(feature = "unsafe-arena")]
     #[test]
-    fn install_arena_installs_this_process_region_and_exit_clears() {
+    fn install_arena_guard_restores_previous_context() {
         use dreamvm_term::current_arena_ptr;
 
         // No arena to start.
-        dreamvm_term::clear_current_arena();
         assert!(current_arena_ptr().is_null());
 
         let mut heap = ProcessHeap::new();
         let expected = heap.young_region_ptr();
 
         // Context-IN: the installed arena is exactly this heap's region.
-        heap.install_arena();
+        let arena = install_for_test(&mut heap);
         assert_eq!(
             current_arena_ptr(),
             expected,
             "install_arena must install this process's own young Region"
         );
 
-        // Context-OUT: cleared back to the no-arena state.
-        crate::exit_arena();
+        // Context-OUT: dropping restores the no-arena state.
+        drop(arena);
         assert!(
             current_arena_ptr().is_null(),
-            "exit_arena must restore the no-arena (Box-RAII fallback) state"
+            "the guard must restore the no-arena fallback state"
         );
+    }
+
+    #[cfg(feature = "unsafe-arena")]
+    #[test]
+    fn install_arena_guard_clears_context_during_unwind() {
+        use dreamvm_term::current_arena_ptr;
+
+        assert!(current_arena_ptr().is_null());
+        let mut heap = ProcessHeap::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _arena = install_for_test(&mut heap);
+            assert!(!current_arena_ptr().is_null());
+            panic!("exercise context-out during unwind");
+        }));
+
+        assert!(result.is_err());
+        assert!(
+            current_arena_ptr().is_null(),
+            "unwinding must not leave a dangling process arena installed"
+        );
+    }
+
+    #[cfg(feature = "unsafe-arena")]
+    #[test]
+    fn dropping_heap_invalidates_a_forgotten_arena_guard() {
+        use dreamvm_term::current_arena_ptr;
+
+        assert!(current_arena_ptr().is_null());
+        let mut heap = ProcessHeap::new();
+        let arena = install_for_test(&mut heap);
+        assert!(!current_arena_ptr().is_null());
+
+        // Model an unsafe integration bug. Heap teardown must clear TLS before
+        // reclaiming the region even when context-out never runs.
+        std::mem::forget(arena);
+        drop(heap);
+        assert!(current_arena_ptr().is_null());
+        assert!(!crate::young_alloc_pressure());
+
+        // A later out-of-slot allocation must take the independent fallback,
+        // not dereference the reclaimed process region.
+        let fallback = Term::cons(int(1), Term::nil());
+        assert_eq!(fallback, Term::cons(int(1), Term::nil()));
+    }
+
+    #[cfg(feature = "unsafe-arena")]
+    #[test]
+    fn nested_arena_guards_restore_a_live_previous_heap() {
+        use dreamvm_term::current_arena_ptr;
+
+        let mut a = ProcessHeap::with_capacity(1);
+        let mut b = ProcessHeap::new();
+        let ptr_a = a.young_region_ptr();
+        let ptr_b = b.young_region_ptr();
+
+        let arena_a = install_for_test(&mut a);
+        let resident = Term::cons(int(7), Term::nil());
+        assert!(crate::young_alloc_pressure());
+        let arena_b = install_for_test(&mut b);
+        assert_eq!(current_arena_ptr(), ptr_b);
+        assert!(!crate::young_alloc_pressure());
+        drop(arena_b);
+        assert_eq!(current_arena_ptr(), ptr_a);
+        assert!(crate::young_alloc_pressure());
+        drop(arena_a);
+        assert!(current_arena_ptr().is_null());
+        assert!(!crate::young_alloc_pressure());
+        std::mem::forget(resident);
+    }
+
+    #[cfg(feature = "unsafe-arena")]
+    #[test]
+    fn nested_arena_guard_refuses_to_restore_a_dropped_heap() {
+        use dreamvm_term::current_arena_ptr;
+
+        let mut a = ProcessHeap::new();
+        let mut b = ProcessHeap::new();
+        let arena_a = install_for_test(&mut a);
+        let arena_b = install_for_test(&mut b);
+
+        // Model teardown of the hidden outer context. The inner guard retains
+        // only a weak liveness token, so it must fail closed at context-out.
+        drop(a);
+        drop(arena_b);
+        assert!(current_arena_ptr().is_null());
+        assert!(!crate::young_alloc_pressure());
+
+        // The already-invalid outer guard is harmless when it eventually drops.
+        drop(arena_a);
+        assert!(current_arena_ptr().is_null());
     }
 
     /// Two processes installing their arenas in sequence (the scheduler running
@@ -2710,13 +2836,13 @@ mod tests {
         let ptr_b = b.young_region_ptr();
         assert_ne!(ptr_a, ptr_b, "distinct heaps have distinct regions");
 
-        a.install_arena();
+        let arena_a = install_for_test(&mut a);
         assert_eq!(current_arena_ptr(), ptr_a);
-        crate::exit_arena();
+        drop(arena_a);
 
-        b.install_arena();
+        let arena_b = install_for_test(&mut b);
         assert_eq!(current_arena_ptr(), ptr_b);
-        crate::exit_arena();
+        drop(arena_b);
     }
 
     /// C4 flip (C2): with the arena installed, a `Term::cons` BUMPS the
@@ -2727,14 +2853,14 @@ mod tests {
     #[test]
     fn installed_arena_bumps_the_region_under_the_flip() {
         let mut heap = ProcessHeap::new();
-        heap.install_arena();
+        let arena = install_for_test(&mut heap);
 
         // Allocate a two-cell cons spine while the arena is installed.
         let list = Term::cons(int(1), Term::cons(int(2), Term::nil()));
 
         // The young Region was bumped: two cells (the flip routes cons into the
-        // arena). Clear the arena before re-borrowing the heap field.
-        crate::exit_arena();
+        // arena). End the context before inspecting the heap.
+        drop(arena);
         assert_eq!(
             heap.regions.young.len(),
             2,
@@ -2772,13 +2898,12 @@ mod tests {
         const K: u16 = 3;
         let mut heap = ProcessHeap::new();
         heap.set_max_minor_gcs(K);
-        heap.install_arena();
+        let arena = install_for_test(&mut heap);
 
         // K minor GCs: each one stays minor and bumps the counter.
         for expected in 1..=K {
             // A fresh young allocation each pass so the minor scan has real work.
             let mut transient = Term::cons(int(i64::from(expected)), Term::nil());
-            crate::exit_arena();
             {
                 let mut roots = Rootset::with_capacity(1);
                 roots.push(&mut transient);
@@ -2788,14 +2913,12 @@ mod tests {
                 heap.minor_gc_count, expected,
                 "the {expected}th minor GC must stay minor (counter climbs)"
             );
-            crate::exit_arena();
             std::mem::forget(transient);
         }
 
         // The (K+1)th call: counter == K >= max == K, so it escalates to a
         // fullsweep, which resets the counter to 0.
         let mut transient = Term::cons(int(99), Term::nil());
-        crate::exit_arena();
         {
             let mut roots = Rootset::with_capacity(1);
             roots.push(&mut transient);
@@ -2805,7 +2928,7 @@ mod tests {
             heap.minor_gc_count, 0,
             "the (K+1)th collection must be promoted to a fullsweep and reset the counter"
         );
-        crate::exit_arena();
+        drop(arena);
         std::mem::forget(transient);
     }
 
@@ -2818,11 +2941,10 @@ mod tests {
     fn arena_fullsweep_after_zero_makes_every_gc_a_fullsweep() {
         let mut heap = ProcessHeap::new();
         heap.set_max_minor_gcs(0);
-        heap.install_arena();
+        let arena = install_for_test(&mut heap);
 
         for _ in 0..3 {
             let mut transient = Term::cons(int(7), Term::nil());
-            crate::exit_arena();
             {
                 let mut roots = Rootset::with_capacity(1);
                 roots.push(&mut transient);
@@ -2832,9 +2954,9 @@ mod tests {
                 heap.minor_gc_count, 0,
                 "with fullsweep_after=0 every collection is a fullsweep; counter never climbs"
             );
-            crate::exit_arena();
             std::mem::forget(transient);
         }
+        drop(arena);
     }
 
     /// `fullsweep_after = 0` snapshot-collector counterpart: the reference

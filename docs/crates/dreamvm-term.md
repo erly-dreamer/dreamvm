@@ -105,6 +105,16 @@ The caller keeps every escaped term in the owning process's GC root set until
 collection rewrites it, and never reads a term after its region is reclaimed.
 Application code does not use this constructor.
 
+`enter_current_arena` is the lower-level dynamic-scope counterpart used by the
+GC and scheduler integration. It is unsafe because a raw `Term` cannot carry
+the installed region's lifetime. Its required guard restores the previous
+thread-local arena and allocation-pressure state on drop or unwind, but the
+caller must still keep the region alive and exclusively owned until then. A
+weak heap-liveness token makes teardown fail closed if an unsafe caller leaks a
+guard or a nested context's previous heap dies; it does not make leaking the
+guard sound. The scheduler's feature-gated callsite discharges that contract;
+safe application code cannot install a process arena.
+
 The low-level `Term(u64)` type is deliberately `!Send + !Sync`. A raw term may
 point into a process-owned region or use non-atomic ownership, so Rust must not
 allow it to cross or be shared across scheduler threads. Runtime code detaches

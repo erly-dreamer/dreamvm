@@ -913,7 +913,7 @@ impl RegionScanCursor {
 /// type-erased `current_arena` pointer addresses, returning the freshly-written
 /// [`ConsPtr`]. The S3b flip's `cons_alloc` calls this for every in-slot cons
 /// allocation: the deref of the opaque `current_arena` pointer (installed by
-/// `ProcessHeap::young_region_ptr` -> `set_current_arena`) lives HERE, in the
+/// `ProcessHeap::young_region_ptr` -> `enter_current_arena`) lives HERE, in the
 /// crate that owns `Region`, so `tagged.rs` never names a layer-6 type and the
 /// raw cast stays inside this module.
 ///
@@ -939,7 +939,7 @@ pub unsafe fn region_bump(arena: *mut (), head_word: u64, tail_word: u64) -> Con
 }
 
 /// Recover a `&Region` from the type-erased `*mut ()` the scheduler arena seam
-/// installs (`ProcessHeap::young_region_ptr` -> `set_current_arena`), and report
+/// installs (`ProcessHeap::young_region_ptr` -> `enter_current_arena`), and report
 /// whether it has handed out no cells.
 ///
 /// The pointer's concrete type is recovered in this crate because this crate
