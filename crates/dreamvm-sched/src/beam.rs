@@ -7113,8 +7113,6 @@ mod tests {
     #[test]
     fn host_op_terminate_with_reason_propagates_rust_panic_to_peers() {
         use dreamvm_node_substrate::HostOp;
-        use dreamvm_process::ExitReason;
-        use dreamvm_process::signal_queue::Signal;
         use dreamvm_term::ReprView;
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
@@ -7124,6 +7122,10 @@ mod tests {
         let linked = spawn_waiting_pid(&mut sched);
         let monitor = spawn_waiting_pid(&mut sched);
 
+        dreamvm_process::SignalDispatch::process_flag_trap_exit(
+            sched.process_table_mut().get_mut(&linked).unwrap(),
+            true,
+        );
         sched.process_table_mut().link(&host, &linked);
         let mref = make_erl_ref_sched(4242);
         sched
@@ -7143,13 +7145,10 @@ mod tests {
 
         let _ = sched.run_one();
 
-        // `exit_process` ENQUEUES an abnormal exit/down SIGNAL into each peer's
-        // unified inbox (trap_exit is read later, at the peer's next LoopRec --
-        // the messages are only materialised when the peer runs). A table-only
-        // peer never runs, so we assert on the enqueued signals: the link EXIT
-        // carries `Abnormal({rust_panic, Msg})` and the monitor DOWN the same
-        // reason term. A nested `fn` (not a closure) so it is generic over the
-        // view lifetime and usable against both peers' distinct borrows.
+        // `run_one` applies the host operation, wakes the peers, and runs the
+        // first woken process in the same slot. The linked process therefore
+        // materializes its trapped EXIT as a mailbox message; the monitoring
+        // process still has its ordered DOWN signal queued behind it.
         fn assert_rust_panic_reason(reason: ReprView<'_>, ctx: &str) {
             match reason {
                 ReprView::Tuple(elems) => {
@@ -7168,33 +7167,53 @@ mod tests {
             }
         }
 
-        // The linked peer: an abnormal, link-propagated Exit carrying the
-        // rust_panic reason.
+        // The linked peer observes the abnormal exit as {'EXIT', Host, Reason}.
         let linked_proc = sched.process_table_mut().get_mut(&linked).unwrap();
-        let sig = linked_proc
-            .next_signal()
-            .expect("the linked peer must receive an Exit signal");
-        match sig {
-            Signal::Exit {
-                reason: ExitReason::Abnormal(term),
-                link_exit: true,
-                ..
-            } => assert_rust_panic_reason(term.view(), "linked EXIT reason"),
-            other => panic!("linked: expected an abnormal link Exit, got {other:?}"),
-        }
+        let messages = linked_proc.inbox.peek_all();
+        let [message] = messages.as_slice() else {
+            panic!("linked: expected one trapped EXIT message, got {messages:?}");
+        };
+        let ReprView::Tuple(parts) = message.view() else {
+            panic!("linked: expected an EXIT tuple, got {message:?}");
+        };
+        assert_eq!(parts.len(), 3, "linked EXIT tuple arity");
+        assert!(
+            matches!(parts[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT"),
+            "linked EXIT tag"
+        );
+        assert!(
+            matches!(parts[1].view(), ReprView::Pid(pid) if pid.inner() == &host),
+            "linked EXIT sender"
+        );
+        assert_rust_panic_reason(parts[2].view(), "linked EXIT reason");
 
-        // The monitoring peer: a Down carrying the same reason, keyed on its ref.
+        // The monitoring peer observes {'DOWN', Ref, process, Host, Reason}.
         let monitor_proc = sched.process_table_mut().get_mut(&monitor).unwrap();
-        let sig = monitor_proc
-            .next_signal()
-            .expect("the monitoring peer must receive a Down signal");
-        match sig {
-            Signal::Down { ref_id, reason, .. } => {
-                assert_eq!(ref_id, mref, "the DOWN carries the monitor ref");
-                assert_rust_panic_reason(reason.view(), "monitor DOWN reason");
-            }
-            other => panic!("monitor: expected a Down signal, got {other:?}"),
-        }
+        let messages = monitor_proc.inbox.peek_all();
+        let [message] = messages.as_slice() else {
+            panic!("monitor: expected one DOWN message, got {messages:?}");
+        };
+        let ReprView::Tuple(parts) = message.view() else {
+            panic!("monitor: expected a DOWN tuple, got {message:?}");
+        };
+        assert_eq!(parts.len(), 5, "monitor DOWN tuple arity");
+        assert!(
+            matches!(parts[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN"),
+            "monitor DOWN tag"
+        );
+        assert!(
+            matches!(parts[1].view(), ReprView::Ref(ref_) if ref_.inner() == &mref),
+            "monitor DOWN reference"
+        );
+        assert!(
+            matches!(parts[2].view(), ReprView::Atom(a) if a.atom().as_str() == "process"),
+            "monitor DOWN type"
+        );
+        assert!(
+            matches!(parts[3].view(), ReprView::Pid(pid) if pid.inner() == &host),
+            "monitor DOWN object"
+        );
+        assert_rust_panic_reason(parts[4].view(), "monitor DOWN reason");
     }
 
     /// A `HostOp::TerminateLocal` with `reason: None` exits the pid NORMALLY --
@@ -7205,7 +7224,6 @@ mod tests {
     #[test]
     fn host_op_terminate_without_reason_is_a_normal_exit() {
         use dreamvm_node_substrate::HostOp;
-        use dreamvm_process::signal_queue::Signal;
 
         let mut sched = make_scheduler_with_atom_table(AtomTable::default());
 
@@ -7222,31 +7240,15 @@ mod tests {
 
         let _ = sched.run_one();
 
-        // The link-propagated Exit carries a NORMAL reason: byte-identical to the
-        // pre-A1 `exit_process(_, Normal)` teardown. (A trap_exit receiver would
-        // see `{'EXIT', Host, normal}`; a non-trapping one absorbs it -- the
-        // absorb/deliver decision is the receiver's, at its next LoopRec. Here we
-        // assert the reason the peer was handed, which is what differs from the
-        // abnormal path.)
+        // A non-trapping peer consumes a normal linked exit without a message
+        // or process death. Assert the public outcome after the scheduler has
+        // applied and processed the operation, not the transient signal queue.
         let linked_proc = sched
             .process_table_mut()
             .get_mut(&linked)
             .expect("the peer survives a normal-exit link");
-        let sig = linked_proc
-            .next_signal()
-            .expect("a link Exit signal is enqueued for the peer");
-        match sig {
-            Signal::Exit {
-                reason, link_exit, ..
-            } => {
-                assert!(link_exit, "a link-propagated exit carries link_exit=true");
-                assert!(
-                    reason.is_normal(),
-                    "a None-reason TerminateLocal is a Normal exit; got {reason:?}"
-                );
-            }
-            other => panic!("expected a link Exit signal, got {other:?}"),
-        }
+        assert!(!linked_proc.has_pending_signals());
+        assert!(linked_proc.inbox.peek_all().is_empty());
     }
 
     /// An empty `HostOp` channel does not change a fresh scheduler's result.
