@@ -9,13 +9,11 @@
 //!
 //! # Design
 //!
-//! `EtsRegistry` holds `Arc<Table>` entries. The `Table` carries its mutable
+//! `EtsRegistry` holds `Arc<Table>` entries. A `Table` carries its mutable
 //! state in interior-mutable cells (`access` atomic, `owner`/`name`/`heir`/
 //! `tid_ref` `RwLock`s) and its storage in per-variant locks, so callers deref
-//! the `Arc` directly -- there is NO outer table-wide `RwLock`. That outer lock
-//! was the read-scaling cap (profiling under multi-scheduler load: ~21%
-//! `RwLock::read_contended` on the outer lock alone); dropping it lets reads
-//! take only the per-shard storage lock.
+//! the `Arc` directly; there is no outer table-wide `RwLock`. Reads therefore
+//! take only the relevant storage lock after resolving the table.
 //!
 //! OTP source: `erts/emulator/beam/erl_db.c` -- `erts_db_table_alloc` (new),
 //! `erts_db_table_get` (lookup), `erts_db_table_free` (delete).
@@ -109,22 +107,17 @@ pub struct EtsTableSnapshot {
 
 /// An opaque ETS table identifier.
 ///
-/// Assigned by `EtsRegistry::new_table` as a monotonically increasing integer.
-/// Encoded as a `Term::Int` when returned to Erlang code; the VM never creates
-/// a `TableId` from an untrusted integer at v0.3 (single-tenant trust model).
-///
-/// OTP source: `erts/emulator/beam/erl_db.c` -- `make_tid` produces a small
-/// integer tagged as a reference; DREAM v0.3 uses a plain integer for
-/// simplicity.
+/// Assigned by [`EtsRegistry::new_table`] as a monotonically increasing
+/// integer and used only by Rust-side registry callers. BEAM code receives an
+/// Erlang reference for an anonymous table, matching OTP's `make_tid` result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TableId(pub u64);
 
 impl TableId {
-    /// Convert to the `Term` representation returned to Erlang.
+    /// Convert to the integer term accepted by internal registry callers.
     ///
-    /// OTP encodes the TID as an Erlang reference at v0.3+ (OTP 27+). DREAM
-    /// v0.3 encodes it as a plain integer for implementation simplicity; this
-    /// is an internal representation and does not affect ETS correctness.
+    /// This is not the public BEAM table identifier. Use the registry's minted
+    /// reference when returning a table identity to BEAM code.
     pub fn to_term(self) -> Term {
         Term::int(self.0 as i64)
     }
@@ -168,9 +161,10 @@ fn mint_local_ref() -> ErlRef {
 
 /// The per-VM ETS table registry.
 ///
-/// All ETS operations go through here. At v0.3 this is not thread-safe at
-/// the registry level (no concurrent scheduler); the table-level `RwLock`
-/// is the concurrency primitive for table operations within a scheduler slot.
+/// All ETS operations go through here. The scheduler owns the registry behind
+/// an `RwLock`: directory changes require exclusive access, while data
+/// operations resolve an `Arc<Table>` through shared access and then use the
+/// table's interior locks.
 pub struct EtsRegistry {
     /// All live tables, keyed by `TableId`.
     tables: HashMap<TableId, Arc<Table>>,
@@ -738,10 +732,11 @@ impl EtsRegistry {
         };
 
         let t = &*arc;
-        // Pre-scan: reject only if any key already exists IN THE TABLE. Done
-        // under the same read lock that subsequently insert_one acquires under
-        // its own write lock; at v0.5 single-scheduler that's atomic-enough (a
-        // multi-scheduler design will need a single write-lock pass).
+        // Pre-scan: reject only if any key already exists in the table.
+        //
+        // NOTE: the membership checks and inserts currently take separate
+        // backend locks. That leaves an atomicity gap when concurrent writers
+        // target the same key; see the fix-now ETS entry in process/backlog.md.
         //
         // OTP does NOT reject in-batch duplicate keys: `ets_insert_new_2_list_
         // has_member` (erl_db.c) only calls `db_member` against the table for
@@ -1074,9 +1069,9 @@ impl EtsRegistry {
 
     /// Run a compiled match spec over the table.
     ///
-    /// Compiles the match spec on the fly (no pre-compilation at v0.3; that
-    /// lands with `ets:match_spec_compile/1` in v0.4), applies it to each
-    /// object, and returns a BEAM list of results.
+    /// Uses the match-spec cache, applies the compiled spec to each candidate,
+    /// and returns a BEAM list of results. A bound key or ordered key range can
+    /// narrow the candidate set before evaluation.
     ///
     /// OTP source: `erl_db.c::ets_select_2`; per-backend
     /// `db_select_hash` / `db_select_tree`.
@@ -1130,7 +1125,7 @@ impl EtsRegistry {
     /// results through the continuation. This is sound because OTP explicitly
     /// leaves concurrent modification during a `select` traversal unspecified
     /// (objects must be fixated via `safe_fixtable` for a stable view), and
-    /// DREAM is single-scheduler: the snapshot is the stable view. The
+    /// the snapshot supplies a stable view without retaining a table lock. The
     /// observable batching contract is identical to OTP's.
     ///
     /// OTP source: `erl_db.c::ets_select_3`; per-backend `db_select_chunk`.
@@ -2040,18 +2035,13 @@ impl EtsRegistry {
 
     /// Fix or unfix a table for safe traversal.
     ///
-    /// In DREAM's single-scheduler model the traversal is already safe without
-    /// fixation (the snapshot-based iteration in `select/3` and `foldl/3` is
-    /// internally atomic).  This BIF is therefore a no-op that accepts and
-    /// ignores the `Fix` boolean, returning the atom `true` on success and
-    /// raising `error:badarg` on invalid input.
+    /// DREAM's snapshot-based traversals are already stable without storage
+    /// fixation. This method nevertheless tracks each process's logical fix
+    /// count and the first-fix timestamps because `ets:info/2` exposes that
+    /// state. It returns `true` on success.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_safe_fixtable_2`
-    /// (line 1136).  DREAM's no-op matches the single-tenant trust model
-    /// (docs/stewardship/trust-model.md): the fixation mechanism is only
-    /// meaningful in the presence of concurrent mutation, which requires a
-    /// multi-scheduler substrate (v0.6 Chain S).  When that substrate lands,
-    /// this stub will need a real implementation.
+    /// (line 1136).
     ///
     /// `Fix` must be the atom `true` or `false`; any other value raises
     /// `error:badarg` matching OTP (`ets_safe_fixtable_2` line 1162:
@@ -2096,8 +2086,8 @@ impl EtsRegistry {
     /// - `{protection, public | protected | private}` -- change access mode.
     ///
     /// `{read_concurrency, bool}` and `{write_concurrency, bool}` are accepted
-    /// and stored (matching what `ets:info/2` would return) but have no
-    /// structural effect in DREAM's single-scheduler model.
+    /// and stored for `ets:info/2`. Changing them after creation does not
+    /// rebuild the table's storage backend.
     ///
     /// `Opts` may be a single option tuple or a list of option tuples.
     /// Returns atom `true` on success.
@@ -2422,8 +2412,8 @@ impl Default for EtsRegistry {
 /// Fold `objects` (already snapshotted in iteration order) calling
 /// `fun_term` as `Fun(Object, Acc)` for each, threading the accumulator.
 ///
-/// (#54 chunk 5) When running inside a real interpreter, tries the
-/// trap+resume path: calls `setup_closure_entry` for the first object and
+/// When running inside a real interpreter, it uses the trap-and-resume path:
+/// calls `setup_closure_entry` for the first object and
 /// returns `NativeOutcome::ApplyFunCall { cont: EtsFold { ... } }` so the
 /// scheduler can park the process and resume after the closure returns.
 /// On stub processes (unit tests), `setup_closure_entry` returns `None` and
@@ -2491,7 +2481,7 @@ pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
     Ok(NativeOutcome::Return(acc))
 }
 
-/// Resume hook for `ets:foldl/3` and `ets:foldr/3` (#54 chunk 5).
+/// Resume hook for `ets:foldl/3` and `ets:foldr/3`.
 ///
 /// Called by the sentinel handler in the interp when the closure returns
 /// normally. Threads `closure_result` into the accumulator and either sets up
@@ -2500,9 +2490,9 @@ pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
 ///
 /// Returns `NativeOutcome::Return(acc)` when all objects are exhausted, or
 /// `NativeOutcome::ApplyFunCall { cont }` when there are more objects to fold.
-/// Returns `Err` (as `Option<NativeOutcome>` = `None`) when `setup_closure_entry`
-/// falls back to `None` (external fun); the caller should invoke
-/// `apply_fun` synchronously in that case (deferred; treated as no-op error).
+/// If the process adapter cannot enter the closure, the current accumulator is
+/// returned. The interpreter adapter handles ordinary local and external funs;
+/// lightweight test adapters can use the fallback.
 #[allow(clippy::too_many_arguments)]
 pub fn resume_ets_fold<P: BifProcess + ?Sized>(
     proc: &mut P,
@@ -3084,9 +3074,9 @@ pub fn parse_table_options(opts_term: &Term) -> Result<TableOptions, EtsError> {
                         opts.write_concurrency = parse_write_concurrency_opt(&elems[1])?;
                     }
                     "decentralized_counters" => {
-                        // OTP: `{decentralized_counters, boolean()}` -- per-scheduler
-                        // size/memory counters.  DREAM has no multi-scheduler at v0.6;
-                        // stored for honest read-back only (no structural effect).
+                        // OTP: `{decentralized_counters, boolean()}` selects
+                        // per-scheduler size/memory counters. DREAM stores it
+                        // for read-back but still uses one exact counter.
                         // Non-bool values raise badarg.
                         // OTP source: `erl_db.c::ets_new_2` `am_decentralized_counters`.
                         opts.decentralized_counters = parse_bool_opt(&elems[1])?;
@@ -3162,8 +3152,8 @@ fn parse_bool_opt(t: &Term) -> Result<bool, EtsError> {
 /// `{debug_hash_fixed_number_of_locks, N}`; every other term breaks the option
 /// loop and raises `badarg` (`erl_db.c::ets_new_2` `am_write_concurrency` arm,
 /// lines 2619-2657). `auto` and the debug tuple both imply fine-grained
-/// locking; DREAM stores a single boolean (no sharding at v0.6), so all three
-/// enabling forms collapse to `true`.
+/// locking; DREAM stores a single compatibility flag, so all three enabling
+/// forms collapse to `true`.
 fn parse_write_concurrency_opt(t: &Term) -> Result<bool, EtsError> {
     match t.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -3172,7 +3162,7 @@ fn parse_write_concurrency_opt(t: &Term) -> Result<bool, EtsError> {
             _ => Err(EtsError::BadArg),
         },
         // `{debug_hash_fixed_number_of_locks, N}` enables fine-grained locking
-        // in OTP. DREAM has no sharding, so it maps to `true` for read-back.
+        // in OTP. DREAM maps it to `true` for read-back.
         ReprView::Tuple(stp)
             if stp.len() == 2
                 && matches!(stp[0].view(), ReprView::Atom(a)
@@ -5758,8 +5748,8 @@ mod tests {
     // ets:safe_fixtable/2
     //
     // OTP source: erts/emulator/beam/erl_db.c::ets_safe_fixtable_2 (line 1136).
-    // DREAM: no-op (snapshot-based traversal requires no fixation in the
-    // single-scheduler model).  Always returns `true`; rejects non-boolean Fix.
+    // DREAM tracks the observable logical fixation state; snapshot-based
+    // traversal does not need storage pinning. Rejects a non-boolean Fix.
     // -----------------------------------------------------------------------
 
     /// `safe_fixtable/2` with `true` returns `true`.

@@ -877,6 +877,14 @@ divergences (OTP itself non-portable / VM-internal values, degenerate races,
 ops/packaging tooling). Anything "OTP succeeds, DREAM notsup/badarg/stub"
 is a fix-now bug under the standing parity bar, never a CONTINGENT entry.
 
+- **[Fix now/ETS]** `ets:insert_new/2` does its membership pre-scan and
+  inserts under separate backend lock acquisitions. Two scheduler threads can
+  therefore both observe an absent key and both report success, violating OTP's
+  atomic insert guarantee. Move the batch check and insertion into one
+  table-backend transaction, including sharded tables and OTP's rule that
+  duplicate keys inside the submitted batch are not themselves a conflict.
+  Add a barrier-driven concurrent regression test and a pinned-OTP semantic
+  test for the batch-duplicate rule. Source: `erl_db.c::ets_insert_new_2`.
 - **[Term]** Narrow-`Term` N4 (bignum/float boxing perf guard, ADR 0013) -- gate on the perf bar and re-read ADR 0013 before changing the representation.
 - **[Term]** `erts_debug:flat_size/1` large-map (>32-key): atom-keyed HAMT geometry is non-reproducible (OTP hashes the raw tagged Eterm = an atom-table index, which differs from DREAM's). Returns a faithful flatmap-shaped lower-bound; documented limitation in `erts_debug.rs`. If a consumer ever needs closer values, OTP's own `HASHMAP_ESTIMATED_HEAP_SIZE` (~3.8*N) is the approximation; value-typed-key maps ARE reproducible but only via a ~500-line `make_internal_hash` port -- disproportionate for a debug BIF.
 - **[Dist]** `erts_link_dist_insert` failure window: OTP sends `link_exit_noconnection` if the dist-link insert fails on a mid-spawn disconnect; DREAM's `dist_links.insert` cannot fail. Degenerate race, note-only.

@@ -1,42 +1,37 @@
-//! `dreamvm-ets` -- Erlang Term Storage for DREAM.
+//! Erlang Term Storage for DREAM.
 //!
 //! # What this crate is
 //!
-//! DREAM's implementation of ETS: an in-memory database of `Term`-keyed tables
-//! scoped to the VM node. Provides the four OTP logical table types (`set`,
-//! `ordered_set`, `bag`, `duplicate_bag`) backed by a `HashMap` for set/bag
-//! variants and a `BTreeMap` for `ordered_set`. Each table carries a table-level
-//! `RwLock`. Also implements the match-spec compiler and evaluator, the
-//! heir/give_away protocol, and owner-exit signaling.
+//! This crate implements VM-scoped ETS tables, ownership and heir behavior,
+//! match specifications, snapshot I/O, and the context-bearing BIF dispatch
+//! tables consumed by the interpreter. [`EtsRegistry`] is the node-local table
+//! directory; it shares live tables as `Arc<Table>`, while each [`Table`]
+//! synchronizes its own metadata and storage.
+//!
+//! Objects cross an explicit ownership boundary. Writes detach terms into
+//! table-owned off-heap storage, and object-returning reads copy terms into the
+//! caller's current arena. This prevents process collection from invalidating
+//! table data and prevents later table mutation from changing an earlier read.
+//!
+//! `{read_concurrency, true}` selects sharded storage. The
+//! `write_concurrency` and `decentralized_counters` options are preserved and
+//! reported but do not yet select distinct implementations.
 //!
 //! # OTP compatibility
 //!
-//! Table semantics are modelled on OTP's ETS implementation:
+//! Table semantics follow the pinned OTP release. The primary sources are:
+//!
 //! - Top-level dispatch: `erts/emulator/beam/erl_db.c`
 //! - Hash backend: `erts/emulator/beam/erl_db_hash.c`
-//! - AVL/Tree backend: `erts/emulator/beam/erl_db_tree.c`
+//! - Ordered backend: `erts/emulator/beam/erl_db_tree.c`
+//! - Match specifications: `erts/emulator/beam/erl_db_util.c`
 //! - User-facing module: `lib/stdlib/src/ets.erl`
 //!
 //! # Layer
 //!
-//! Layer 7. Depends on `dreamvm-process` (layer 6), `dreamvm-term` (layer 4),
-//! `dreamvm-error` (layer 5), `dreamvm-bif-traits` (layer 5),
-//! `dreamvm-atom-table` (layer 5), and `erly-symbols` (external). See ADR 0001.
-//!
-//! # v0.4 deferrals
-//!
-//! - **CATree backend**: requires per-key sharding + lock-free reads; v0.5
-//!   optimisation once benchmarks surface contention. Neither `crossbeam-skiplist`
-//!   nor `parking_lot` is in workspace deps; the existing `BTreeMap` + RwLock
-//!   is correct for v0.4 single-scheduler operation.
-//! - **Match-spec compiled-to-native**: v0.5 alongside Cranelift JIT.
-//! - **`read_concurrency`/`write_concurrency` sharding**: v0.5 alongside
-//!   concurrent scheduler; flags are accepted and stored but have no
-//!   structural effect.
-//! - **`decentralized_counters`**: counters scoped to multi-scheduler
-//!   concurrency; v0.5+.
-//! - **`#[bif]` dispatch shims for `ets:*/N` MFAs**: `EtsRegistry` API is
-//!   complete; shims in `dreamvm-bif-erlang` land in a coordinated v0.4 chunk.
+//! Layer 7. The interpreter consumes this crate's dispatch tables; the
+//! scheduler owns the registry and invokes [`EtsOwnerExitHook`] when a process
+//! exits. This crate does not depend upward on either layer.
 //!
 //! # Scope doc
 //!

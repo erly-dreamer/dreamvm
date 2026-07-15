@@ -5,7 +5,7 @@
 //! `ProcessBifTable` for process BIFs). The dispatch function type carries
 //! a `&mut EtsRegistry` so BIFs can mutate ETS state at call time.
 //!
-//! # Why not pure BifTable?
+//! # Why this table carries context
 //!
 //! ETS operations require mutable access to the per-VM `EtsRegistry`. The
 //! pure `BifFn = fn(&[Term]) -> Result<Term, Exception>` type does not carry
@@ -15,28 +15,10 @@
 //!
 //! # MFA surface
 //!
-//! Covers the OTP `ets:*` BIFs exercised by OTP behaviours and Phoenix:
-//! `new/2`, `insert/2`, `insert_new/2`, `all/0`, `lookup/2`,
-//! `delete/1`, `delete/2`, `delete_object/2`, `member/2`,
-//! `tab2list/1`, `first/1`, `next/2`, `last/1`, `prev/2`,
-//! `info/1`, `info/2`, `select/1`, `select/2`, `select/3`,
-//! `select_count/2`, `select_delete/2`, `select_replace/2`,
-//! `select_reverse/1`, `select_reverse/2`, `select_reverse/3`,
-//! `slot/2`,
-//! `match/1`, `match/2`, `match/3`, `match_object/1`, `match_object/2`,
-//! `match_object/3`,
-//! `match_delete/2`, `match_spec_compile/1`, `is_compiled_ms/1`,
-//! `match_spec_run/2`,
-//! `lookup_element/3`, `lookup_element/4`, `give_away/3`,
-//! `update_element/3`, `update_counter/3`, `whereis/1`,
-//! `rename/2`, `take/2`, `safe_fixtable/2`, `setopts/2`,
-//! `repair_continuation/2`, `tab2file/2`, `file2tab/1`.
-//!
-//! The `select/1,3` + `select_delete/2` + `match_delete/2` family unblocks
-//! Phoenix.Tracker.State's CRDT (join/leave/list use `select/3` batched folds,
-//! `select_delete/2`, and `match_delete/2` on every presence change).
-//!
-//! OTP source for each BIF is cited in `dreamvm-ets::registry`.
+//! [`ETS_BIF_REGISTRY`] and [`ETS_HO_BIF_REGISTRY`] are the exact static
+//! inventories. The compatibility matrix checks them against the declared OTP
+//! surface, avoiding a second hand-maintained list in rustdoc. Individual
+//! implementations cite their OTP source in `registry`.
 //!
 //! # Layer
 //!
@@ -103,19 +85,13 @@ fn trace_ets_pg(op: &str, table_arg: &Term, key_arg: &Term, result_summary: Opti
 /// reference to the `RwLock`-wrapped VM `EtsRegistry`.
 ///
 /// Each BIF acquires the appropriate lock internally:
-/// - Data BIFs (insert, lookup, delete_key, select, …) — `ets.read()`; the
-///   per-table `Arc<RwLock<Table>>` provides the per-object lock. The
-///   registry read lock is held only for the directory lookup, then dropped
-///   before the per-table lock is acquired (as the `EtsRegistry` docs
-///   require).
-/// - Directory-mutating BIFs (new/2, delete/1, rename/2) — `ets.write()`;
+/// - Data BIFs (insert, lookup, delete by key, select, and similar operations)
+///   take `ets.read()`. The resolved `Arc<Table>` provides interior metadata
+///   and storage locks.
+/// - Directory-mutating BIFs (`new/2`, `delete/1`, and `rename/2`) take
+///   `ets.write()`;
 ///   these modify `tables`, `named`, or `next_id` and need exclusive access
 ///   to the directory.
-///
-/// This is the Chunk 3 lock discipline from
-/// `docs/design/scheduler-environment-decomposition.md`: registry data ops
-/// are already `&self`; only the directory needs a lock, and it is held
-/// per-operation, not per-slot.
 pub type EtsBifFn =
     fn(caller: &ErlPid, args: &[Term], ets: &RwLock<EtsRegistry>) -> Result<Term, Exception>;
 
@@ -989,7 +965,7 @@ fn shim_repair_continuation_2(
 }
 
 // ---------------------------------------------------------------------------
-// ets:tab2file/2,3  (v0.6-IN, OTP-faithful disk_log halt-log writer)
+// ets:tab2file/2,3 -- disk_log halt-log writer
 // ---------------------------------------------------------------------------
 //
 // Writes the OTP `ets:tab2file/2,3` on-disk format via the erly-owned
@@ -1269,7 +1245,7 @@ fn undefined_atom() -> erly_symbols::Atom {
 }
 
 // ---------------------------------------------------------------------------
-// ets:file2tab/1  (v0.6-IN, OTP-faithful disk_log halt-log reader)
+// ets:file2tab/1 -- disk_log halt-log reader
 // ---------------------------------------------------------------------------
 //
 // Reads a file written by OTP's `ets:tab2file/2,3` (disk_log halt-log format)
@@ -2094,11 +2070,9 @@ impl EtsHoBifTable {
     /// Generic over `P` (not `dyn`) because naming `P::Ctx<'_>` requires the
     /// concrete process type; the `#[bif]` dispatch path monomorphizes this
     /// at the interp call site where `P` is known.
-    /// Fold a pre-computed object snapshot, calling `Fun(Object, Acc)`.
-    ///
-    /// (#54 chunk 5) Returns `NativeOutcome::ApplyFunCall { cont }` when running
+    /// Returns `NativeOutcome::ApplyFunCall { cont }` when running
     /// inside a real interpreter (trap+resume path), or `NativeOutcome::Return(acc)`
-    /// when all objects have been processed synchronously (stub processes).
+    /// when all objects have been processed synchronously by a test adapter.
     ///
     /// `args` is the original `[Fun, Acc0, TableId]` slice; `objects` is the
     /// pre-ordered snapshot; `fold_kind` is the traversal direction (from the

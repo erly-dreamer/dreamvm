@@ -26,15 +26,14 @@
 //! OTP source: `erl_db.c::is_tab_prot_lock_allowed` and the protection
 //! constants `DB_PROTECTED`, `DB_PUBLIC`, `DB_PRIVATE`.
 //!
-//! # Backend
+//! # Storage
 //!
-//! v0.3 uses:
+//! The current backends are:
 //! - `HashMap<Term, Vec<Term>>` for `set` (Vec always has 0 or 1 entries),
 //!   `bag`, and `duplicate_bag`.
 //! - `BTreeMap<Term, Vec<Term>>` for `ordered_set` (Vec always has 0 or 1
-//!   entries; `BTreeMap` provides sorted-by-key iteration matching OTP's
-//!   `erl_db_tree.c` AVL backend without the implementation cost of a custom
-//!   AVL tree).
+//!   entries; `BTreeMap` provides sorted-by-key iteration matching the
+//!   observable behavior of OTP's `erl_db_tree.c` backend).
 //!
 //! The `Vec<Term>` for set/ordered_set is bounded to 1 element by the insert
 //! logic. Using the same `Vec<Term>` container across table types simplifies
@@ -42,11 +41,12 @@
 //!
 //! # Concurrency
 //!
-//! Each `Table` carries a `RwLock` guard. `read_concurrency` and
-//! `write_concurrency` options are accepted and stored as flags but have no
-//! structural effect at v0.3 (no shard split). Engineering reason: shard
-//! implementation requires per-key sharding + lock-free reads; deferred to
-//! v0.4 alongside the concurrent scheduler.
+//! A table keeps metadata and storage in separate interior locks rather than
+//! placing one lock around the entire table. `{read_concurrency, true}` selects
+//! 16-shard hash or ordered storage, allowing keyed operations on different
+//! shards to proceed independently. `write_concurrency` and
+//! `decentralized_counters` are retained for compatibility and introspection
+//! but do not yet select different implementations.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasherDefault;
@@ -310,17 +310,15 @@ pub struct TableOptions {
     ///
     /// OTP: `{keypos, Pos}` option. `Pos` must be >= 1.
     pub keypos: usize,
-    /// Whether to optimise for concurrent reads (accepted but not yet structurally
-    /// effective at v0.3; stored for `info/2` introspection).
+    /// Whether to use the sharded backend for concurrent keyed reads.
     ///
     /// OTP: `{read_concurrency, boolean()}`.
-    /// Deferred: shard implementation requires v0.4 concurrent scheduler.
     pub read_concurrency: bool,
-    /// Whether to optimise for concurrent writes (accepted but not yet structurally
-    /// effective at v0.3; stored for `info/2` introspection).
+    /// The requested concurrent-write optimization hint.
     ///
     /// OTP: `{write_concurrency, boolean() | auto}`.
-    /// Deferred: shard implementation requires v0.4 concurrent scheduler.
+    /// Stored and reported for OTP compatibility; it does not currently select
+    /// a different write implementation.
     pub write_concurrency: bool,
     /// Heir configuration.
     ///
@@ -328,7 +326,7 @@ pub struct TableOptions {
     pub heir: HeirConfig,
     /// Whether to use compressed storage.
     ///
-    /// Accepted and stored but not structurally effective at v0.3.
+    /// Stored and reported but not currently used to compress table objects.
     /// OTP: `compressed` option.
     pub compressed: bool,
 
@@ -343,9 +341,6 @@ pub struct TableOptions {
     /// DREAM keeps a single exact table object counter. This option has no
     /// structural effect yet, but it is stored for honest read-back via
     /// `ets:info/2`.
-    ///
-    /// v0.7-CONTINGENT: real sharded counters require the multi-scheduler
-    /// substrate.
     ///
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_new_2` around
     /// `am_decentralized_counters`; `erl_db.c::ets_info_2` at line 5512.
@@ -380,7 +375,7 @@ impl Default for TableOptions {
 /// OTP source: `erl_db_hash.c` (Hash backend) and `erl_db_tree.c`
 /// (AVL/BTreeMap backend for `ordered_set`).
 ///
-/// # v0.3 key type
+/// # Key type
 ///
 /// Keys are `Term` values. `Term` implements `Ord` (BEAM term ordering),
 /// `Eq`, and `Hash`, so it can be used directly in both `HashMap` and
@@ -535,11 +530,11 @@ pub(crate) enum TableBackend {
     /// `ordered_set` backed by a single `BTreeMap` under one `RwLock`. Selected
     /// when `ordered_set` is created WITHOUT `{read_concurrency, true}`.
     ///
-    /// OTP: `DbTableTree` in `erl_db_tree.h` (AVL backend). At v0.3 DREAM
+    /// OTP: `DbTableTree` in `erl_db_tree.h` (AVL backend). DREAM
     /// uses `BTreeMap` (Rust's B-tree) instead of a custom AVL tree because
     /// the correctness semantics are identical (both provide O(log n) lookup
-    /// and sorted-key iteration). CATree (OTP's contention-adapting tree
-    /// extension) is a v0.4 optimisation.
+    /// and sorted-key iteration). A contention-adapting tree remains a
+    /// benchmark-driven optimization rather than part of the semantic contract.
     ///
     /// The single table-wide read lock serialises concurrent keyed readers on
     /// its reader-count word (profiled ~5.6x wall rise from 1 to 32 readers in
@@ -560,8 +555,7 @@ pub(crate) enum TableBackend {
     ///
     /// A keyed op routes to one shard via [`route_hash`] (numeric-tie-safe) and
     /// locks ONLY it, so concurrent keyed reads on different keys take
-    /// different locks and scale across schedulers (the wave-2 win for
-    /// multi-scheduler `ordered_set` reads, the mnesia / range-query backend).
+    /// different locks and scale across schedulers.
     /// Ordered iteration (`first`/`next`/`last`/`prev`, key-range `select`,
     /// `tab2list`, `slot`) consults every shard and merges in key order; those
     /// are the rarer paths, so the per-shard-lock scaling on keyed reads is the
@@ -1036,13 +1030,9 @@ impl Ord for OrderedKey {
 /// An ETS table.
 ///
 /// The table holds its mutable state in interior-mutable cells so the registry
-/// can share it as `Arc<Table>` (no outer table-wide lock): reads take ONLY the
-/// per-shard/map storage lock (plus a brief, low-contention `access` atomic
-/// read for the permission check), not a table-wide `RwLock` that would
-/// serialise every reader on its reader-count word. The pre-read_concurrency
-/// design wrapped the whole `Table` in `Arc<RwLock<Table>>`; profiling showed
-/// that outer lock alone at ~21% `RwLock::read_contended` under 32-reader
-/// load, capping read scaling even after the inner storage lock was sharded.
+/// can share it as `Arc<Table>` without an outer table-wide lock. Reads take
+/// the relevant storage lock plus a brief access-mode atomic read, so sharded
+/// keyed operations do not contend on one table-wide reader count.
 ///
 /// # Concurrency
 ///
@@ -2640,9 +2630,7 @@ impl Table {
 ///
 /// Uses `erly_symbols::Atom::from_utf8` for name-based atom identity.
 pub(crate) fn atom_term(s: &'static str) -> Term {
-    // Table info is called infrequently; simple match on known atoms.
-    // Full atom table integration (with AtomIndex) is a v0.4 item when ETS
-    // info is called on the hot path.
+    // These are fixed protocol atoms rather than dynamically interned input.
     let atom = erly_symbols::Atom::from_utf8(s.as_bytes()).expect("known ASCII atom");
     Term::atom(atom)
 }

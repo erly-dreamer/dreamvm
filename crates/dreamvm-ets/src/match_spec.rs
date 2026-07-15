@@ -280,8 +280,8 @@ pub enum Guard {
     /// byte-aligned subset. DREAM's `Repr::Binary` is byte-granular only, so
     /// `is_bitstring` and `is_binary` agree on every term DREAM can build
     /// today. When sub-byte bitstrings land, this arm must widen to include
-    /// them while `is_binary` stays byte-aligned (see dreamvm-ets.md deferred
-    /// note). Probed on OTP 29.0.1: `{is_bitstring,'$1'}` selects `<<1,2>>`
+    /// them while `is_binary` stays byte-aligned. Probed on OTP 29.0.1:
+    /// `{is_bitstring,'$1'}` selects `<<1,2>>`
     /// and `<<>>`, excludes atoms and lists.
     IsBitstring(Expr),
     /// `{'is_float', E}`.
@@ -802,7 +802,7 @@ pub struct TraceActions {
 
 /// One `{enable_trace, _}` / `{disable_trace, _}` action's raw operands.
 ///
-/// The match-spec engine records the EVALUATED operand terms here (the flag
+/// The match-spec engine records the evaluated operand terms here (the flag
 /// atom and the optional target process spec) without interpreting them; the
 /// interpreter resolves the flag atom to a `trace_flags` bit (via the canonical
 /// flag table) and applies the set/clear to the target PCB. This keeps
@@ -1026,9 +1026,8 @@ impl MatchSpec {
 ///
 /// `node/1` extracts the node atom from its OWN argument (a pid/port/ref term),
 /// so it needs no env. When the match runs with no process context
-/// ([`MatchEnv::detached`]), `self/0` and `node/0` guard-fail (an honest gap
-/// rather than a fabricated pid): probed paths that need them are select-family
-/// only, which always have a caller.
+/// ([`MatchEnv::detached`]), `self/0` and `node/0` guard-fail because no process
+/// identity is available. BEAM-facing select paths provide a caller.
 #[derive(Debug, Clone, Default)]
 pub struct MatchEnv {
     /// The pid of the process running the match, as a `Term`. `None` when the
@@ -1036,7 +1035,7 @@ pub struct MatchEnv {
     caller_pid: Option<Term>,
     /// The `{M, F, Arity}` of the function that CALLED the traced function, or
     /// the atom `undefined` -- pre-resolved by the interpreter at the trace
-    /// dispatch site for the `{caller}` trace action (O4e). `None` here means
+    /// dispatch site for the `{caller}` trace action. `None` here means
     /// "no trace context" (an ETS `select`, a detached run): `{caller}` then
     /// guard-fails, but `{caller}` is a trace-dialect-only form so it never
     /// reaches an ETS run.
@@ -1048,7 +1047,7 @@ pub struct MatchEnv {
     /// caller MFA term in-hand and threads it here -- a pre-resolved value,
     /// exactly as `caller_pid` is pre-resolved for `self/0`.
     caller_mfa: Option<Term>,
-    /// The text backtrace binary for the `{process_dump}` trace action (O4e),
+    /// The text backtrace binary for the `{process_dump}` trace action,
     /// pre-built by the interpreter from the running process's live call stack
     /// via the same builder `process_info(P, backtrace)` uses (O4b). `None`
     /// when there is no trace context.
@@ -1077,7 +1076,7 @@ impl MatchEnv {
     }
 
     /// Attach the trace-only context the `{caller}` / `{process_dump}` actions
-    /// read (O4e). The interpreter pre-resolves both terms off the running
+    /// read. The interpreter pre-resolves both terms from the running
     /// process's live call stack at the trace dispatch site and threads them
     /// here, because `dreamvm-ets` cannot reach the interpreter's call stack
     /// across the layer boundary.
@@ -1113,14 +1112,14 @@ impl MatchEnv {
     }
 
     /// The caller frame's `{M, F, Arity}` (or atom `undefined`) for the
-    /// `{caller}` trace action (O4e). `None` when no trace context was
+    /// `{caller}` trace action. `None` when no trace context was
     /// attached -- the action then guard-fails, but `{caller}` is a
     /// trace-dialect-only form so it never reaches a non-trace run.
     fn caller_mfa(&self) -> Option<Term> {
         self.caller_mfa.clone()
     }
 
-    /// The text backtrace binary for the `{process_dump}` trace action (O4e).
+    /// The text backtrace binary for the `{process_dump}` trace action.
     /// `None` when no trace context was attached.
     fn process_dump(&self) -> Option<Term> {
         self.process_dump.clone()
@@ -2022,12 +2021,12 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
             disable: Box::new(compile_expr(&args[1])?),
             enable: Box::new(compile_expr(&args[2])?),
         }),
-        // `{caller}` -- the caller frame's `{M, F, Arity}` (O4e). Zero-arg
+        // `{caller}` -- the caller frame's `{M, F, Arity}`. Zero-arg
         // value-producing form, trace dialect only.
         // OTP: `dmc_caller` (`erl_db_util.c:5327`) requires exactly the 1-tuple
         // `{caller}` (`p[0] != make_arityval(1)` errors, `:5341`).
         ("caller", 0) if trace_dialect() => Ok(Expr::Caller),
-        // `{process_dump}` -- the text backtrace binary (O4e). Zero-arg
+        // `{process_dump}` -- the text backtrace binary. Zero-arg
         // value-producing form, trace dialect only.
         // OTP: `dmc_process_dump` (`erl_db_util.c:5133`) requires exactly the
         // 1-tuple `{process_dump}` (`p[0] != make_arityval(1)` errors, `:5146`).
@@ -2955,15 +2954,15 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         // when detached. OTP: dmc_self / matchSelf (erl_db_util.c:2747).
         Expr::SelfPid => env.self_pid(),
         // `{caller}` -- the caller frame's `{M, F, Arity}` (or `undefined`),
-        // pre-resolved by the interpreter and threaded via the env (O4e). None
+        // pre-resolved by the interpreter and threaded via the env. None
         // (guard-fail) when no trace context is attached -- `{caller}` is a
         // trace-only form so this only happens in a misuse path.
         // OTP: matchCaller reads `c_p->stop[0]` live (erl_db_util.c:2879);
         // DREAM threads the resolved term instead (layer boundary).
         Expr::Caller => env.caller_mfa(),
         // `{process_dump}` -- the text backtrace binary, pre-built by the
-        // interpreter via the O4b backtrace builder and threaded via the env
-        // (O4e). None (guard-fail) when no trace context is attached.
+        // interpreter's backtrace builder and threaded via the env. None
+        // (guard-fail) when no trace context is attached.
         // OTP: matchProcessDump dumps `c_p` itself (erl_db_util.c:2756).
         Expr::ProcessDump => env.process_dump(),
         // `{min, A, B}` -- `CMP_GT(A,B) ? B : A` (returns A on tie / A < B).
@@ -4983,8 +4982,7 @@ mod tests {
     // is_boolean.
     //
     // OTP: guard_tab[] entries in erl_db_util.c (line 572). These were
-    // deferred in the original match_spec.rs; added as part of the
-    // eval_expr -> Option<Term> refactor.
+    // These share the ordinary expression evaluation path.
     // -----------------------------------------------------------------------
 
     #[test]
@@ -6182,18 +6180,13 @@ mod tests {
         assert_eq!(spec.run(&obj), Some(obj));
     }
 
-    /// KNOWN DIVERGENCE (documented, not silent): a runtime failure in body
-    /// position currently excludes the row in DREAM; OTP substitutes the
-    /// body `[{is_record,'$1',42,3}]` with non-atom tag substitutes 'EXIT'.
-    ///
-    /// OTP matchCatch semantics: any body sub-expression failure produces
-    /// 'EXIT' (not a dropped row). This was previously tracked as a divergence;
-    /// it is now fixed.
+    /// OTP matchCatch semantics: a runtime failure in a body sub-expression
+    /// produces `'EXIT'` rather than dropping the row.
     ///
     /// OTP 29.0.1 probe: `[{'$1', [], [{is_record,'$1',42,3}]}]` over
     /// `{foo,1,2}` -> `['EXIT']`.
     #[test]
-    fn body_runtime_failure_currently_excludes_row_otp_returns_exit() {
+    fn body_runtime_failure_substitutes_exit() {
         let body = list(vec![tuple(vec![
             atom("is_record"),
             atom("$1"),
@@ -6220,9 +6213,9 @@ mod tests {
         );
     }
 
-    // --- O4e: {caller} / {process_dump} trace actions -----------------------
+    // --- {caller} / {process_dump} trace actions ----------------------------
 
-    /// `{caller}` (O4e) returns the caller MFA the interpreter pre-resolved into
+    /// `{caller}` returns the caller MFA the interpreter pre-resolved into
     /// the trace context. The body `[{message, {caller}}]` yields the caller MFA
     /// as the pam_result; with a trace context attached, that is the threaded
     /// `{m, f, 0}`.
@@ -6244,7 +6237,7 @@ mod tests {
         assert_eq!(res.message, Some(caller_mfa));
     }
 
-    /// `{process_dump}` (O4e) returns the backtrace binary the interpreter
+    /// `{process_dump}` returns the backtrace binary the interpreter
     /// pre-built into the trace context.
     #[test]
     fn body_process_dump_returns_threaded_binary() {
@@ -6647,7 +6640,7 @@ mod tests {
     ///
     /// OTP 29.0.1 probe: body `[{'and',true,5}]` -> `['EXIT' x4]`.
     #[test]
-    fn body_strict_and_failure_currently_excludes_row_otp_returns_exit() {
+    fn body_strict_and_failure_substitutes_exit() {
         let and_body = tuple(vec![atom("and"), atom("true"), int(5)]);
         assert_eq!(run_kv_body(and_body, int(0)), Some(atom("EXIT")));
 
@@ -6657,8 +6650,8 @@ mod tests {
     }
 
     // =======================================================================
-    // Remaining guard_tab[] entries (this chunk). Every expected value below
-    // was probed live against OTP 29.0.1 via ets:match_spec_run.
+    // Additional guard_tab[] entries. Every expected value below was probed
+    // live against OTP 29.0.1 via ets:match_spec_run.
     // =======================================================================
 
     fn binary(bytes: &[u8]) -> Term {
@@ -6810,7 +6803,7 @@ mod tests {
 
     #[test]
     fn body_node0_guardfails_when_detached() {
-        // No process context -> node/0 returns None internally (honest gap).
+        // No process context -> node/0 returns None internally.
         // Under body matchCatch semantics, this substitutes 'EXIT' rather than
         // dropping the row. In OTP, ets:select always has a calling process so
         // node/0 can't fail there; DREAM's detached mode (used for match_delete
