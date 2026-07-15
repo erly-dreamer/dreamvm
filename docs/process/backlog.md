@@ -230,6 +230,15 @@ Current quality-of-life candidates:
   the aggregates once and account that one walk. For each remaining family,
   distinguish a baseline-only OTP operation from one that reports work or
   yields; do not substitute the cost of a registered fallback stub.
+- **Trap continuations for bulk BIFs.** Several OTP-trapping operations now
+  charge proportional reductions in DREAM, but the Rust body still completes
+  in one scheduler turn before that reduction debt takes effect. This keeps
+  cumulative accounting and later sibling progress useful while leaving a
+  larger single-turn latency bound than OTP for very large inputs. Introduce
+  resumable slices for the operations whose pinned OTP implementation traps,
+  starting with a differential latency/interleaving case that distinguishes a
+  continuation from post-return charging. Keep each continuation's owned state
+  explicit and charge only the work completed in that slice.
 - **GC boxed-word accounting residual.** `GcStats`, reduction charging, and
   `statistics(garbage_collection)` now use machine words in both collectors;
   arena cons cells count as two words and major forwarding marks retain exact
