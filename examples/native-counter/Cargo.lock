@@ -328,6 +328,7 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "loom",
+ "num-bigint",
 ]
 
 [[package]]

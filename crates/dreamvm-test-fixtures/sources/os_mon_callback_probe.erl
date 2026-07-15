@@ -38,6 +38,25 @@
 -export([run/0]).
 
 run() ->
+    %% Configuration is application-owned even though collection is native.
+    %% Set non-default values before startup so this probe catches a backend
+    %% that merely hard-codes OTP's defaults.
+    ok = application:set_env(os_mon, memory_check_interval, 3),
+    ok = application:set_env(os_mon, memsup_helper_timeout, 8),
+    ok = application:set_env(os_mon, system_memory_high_watermark, 0.42),
+    ok = application:set_env(os_mon, process_memory_high_watermark, 0.13),
+    ok = application:set_env(os_mon, memsup_system_only, false),
+    ok = application:set_env(os_mon, disk_space_check_interval, {second, 9}),
+    ok = application:set_env(os_mon, disk_almost_full_threshold, 0.27),
+
+    %% OTP validates setters before discovering that the service is stopped,
+    %% then returns `ok` without retaining the value. Getters still read the
+    %% application environment through os_mon:dummy_reply/2.
+    ok = memsup:set_check_interval(9),
+    ok = disksup:set_check_interval(9),
+    180000 = memsup:get_check_interval(),
+    9000 = disksup:get_check_interval(),
+
     %% ----- Step 1: the :os_mon application starts cleanly -----
     %% ensure_all_started returns {ok, Started} where Started lists every
     %% application started in dependency order (os_mon has no app deps beyond
@@ -111,19 +130,37 @@ run() ->
     Wordsize = memsup:get_os_wordsize(),
     true = (Wordsize =:= 32 orelse Wordsize =:= 64),
 
-    %% memsup:get_check_interval/0 -> minutes_to_ms(memory_check_interval),
-    %% default 1 minute = 60000 ms. NOT intercepted: it runs OTP's real
-    %% memsup.erl, whose get_check_interval/0 does os_mon:call(memsup, ...).
-    %% Since DREAM's no-op os_mon supervisor starts no memsup gen_server, that
-    %% call raises {noproc,...}, which os_mon:call/3 catches and answers from
-    %% memsup:dummy_reply(get_check_interval) = minutes_to_ms(1) = 60000. So
-    %% the OTP fallthrough already yields the BEAM-faithful value -- verified
-    %% against the live OTP 29.0.1 oracle (memsup:get_check_interval => 60000).
-    60000 = memsup:get_check_interval(),
+    %% Startup reads the os_mon application environment. Public setters update
+    %% the running service and getters expose OTP's documented units.
+    180000 = memsup:get_check_interval(),
+    8 = memsup:get_helper_timeout(),
+    42 = memsup:get_sysmem_high_watermark(),
+    13 = memsup:get_procmem_high_watermark(),
+    9000 = disksup:get_check_interval(),
+    27 = disksup:get_almost_full_threshold(),
 
-    %% disksup config getters -> the OTP default-config integers.
-    1800000 = disksup:get_check_interval(),
-    80 = disksup:get_almost_full_threshold(),
+    ok = memsup:set_check_interval(2),
+    120000 = memsup:get_check_interval(),
+    ok = memsup:set_helper_timeout(7),
+    7 = memsup:get_helper_timeout(),
+    ok = memsup:set_sysmem_high_watermark(0.371),
+    37 = memsup:get_sysmem_high_watermark(),
+    ok = memsup:set_procmem_high_watermark(0),
+    0 = memsup:get_procmem_high_watermark(),
+
+    ok = disksup:set_check_interval({second, 7}),
+    7000 = disksup:get_check_interval(),
+    ok = disksup:set_check_interval({2, 3}),
+    1500 = disksup:get_check_interval(),
+    ok = disksup:set_almost_full_threshold(0.374),
+    37 = disksup:get_almost_full_threshold(),
+
+    ok = expect_badarg(fun() -> memsup:set_check_interval(0) end),
+    ok = expect_badarg(fun() -> memsup:set_helper_timeout(0) end),
+    ok = expect_badarg(fun() -> memsup:set_sysmem_high_watermark(1.1) end),
+    ok = expect_badarg(fun() -> memsup:set_procmem_high_watermark(-0.1) end),
+    ok = expect_badarg(fun() -> disksup:set_check_interval({second, 0}) end),
+    ok = expect_badarg(fun() -> disksup:set_almost_full_threshold(no) end),
 
     %% disksup:get_disk_info/0 -> [{Id, KiBTotal, KiBAvail, Capacity}] (OTP 26+);
     %% get_disk_info/1 -> the single-mount slice for a path.
@@ -134,20 +171,6 @@ run() ->
     RootInfo = disksup:get_disk_info("/"),
     true = is_list(RootInfo),
     ok = check_disk_info(RootInfo),
-
-    %% memsup watermark + helper-timeout getters. These route through OTP's
-    %% os_mon:call(memsup, ...). Unlike disksup's config getters, os_mon's
-    %% default env has start_memsup=true, so a missing memsup gen_server makes
-    %% os_mon:call/3 RE-RAISE {noproc,...} (the `startp -> true` branch) instead
-    %% of falling to dummy_reply. DREAM therefore intercepts each natively and
-    %% serves the OTP default-config integer (the value the booted gen_server
-    %% would have returned). Pinned exactly against the live OTP 29.0.1 oracle:
-    %%   get_sysmem_high_watermark  => 80  (trunc(100 * 0.80))
-    %%   get_procmem_high_watermark => 5   (trunc(100 * 0.05))
-    %%   get_helper_timeout         => 30  (memsup_helper_timeout default)
-    80 = memsup:get_sysmem_high_watermark(),
-    5 = memsup:get_procmem_high_watermark(),
-    30 = memsup:get_helper_timeout(),
 
     %% Assemble the exact map LiveDashboard's os_mon_callback/0 returns, so a
     %% shape regression in any field fails the build map construction.
@@ -161,6 +184,12 @@ run() ->
         system_mem => SystemMem
     },
     ok.
+
+expect_badarg(Fun) ->
+    case catch Fun() of
+        {'EXIT', {badarg, _}} -> ok;
+        Other -> {expected_badarg, Other}
+    end.
 
 %% disksup:get_disk_info/0,1 entries are {Id::string(), KiBTotal::int,
 %% KiBAvail::int, Cap::int} with 0 =< Cap =< 100 (OTP 26+). KiBTotal/KiBAvail

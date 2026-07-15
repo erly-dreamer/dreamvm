@@ -7,6 +7,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use num_bigint::BigInt;
+
 /// One CPU's monotonically increasing host counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuCounters {
@@ -30,10 +32,54 @@ pub struct CpuCounters {
     pub steal: u64,
 }
 
-/// Mutable CPU-sampling baseline belonging to one VM.
+/// The mutable `memsup` and `disksup` settings owned by one VM.
+///
+/// Interval values use arbitrary-size integers because OTP accepts and returns
+/// them without narrowing. The public setters perform validation and unit
+/// conversion before values reach this foundation-layer state.
+#[derive(Debug, Clone)]
+pub struct OsMonitorConfig {
+    /// `memsup:get_check_interval/0`, in milliseconds.
+    pub memsup_check_interval_ms: BigInt,
+    /// `memsup:get_sysmem_high_watermark/0`'s underlying ratio.
+    pub sysmem_high_watermark: f64,
+    /// `memsup:get_procmem_high_watermark/0`'s underlying ratio.
+    pub procmem_high_watermark: f64,
+    /// `memsup:get_helper_timeout/0`, in seconds.
+    pub memsup_helper_timeout_seconds: BigInt,
+    /// Whether `memsup:get_memory_data/0` omits the worst-process scan.
+    pub memsup_system_only: bool,
+    /// `disksup:get_check_interval/0`, in milliseconds.
+    pub disksup_check_interval_ms: BigInt,
+    /// `disksup:get_almost_full_threshold/0`, as an integer percent.
+    pub disksup_almost_full_percent: i64,
+}
+
+impl Default for OsMonitorConfig {
+    fn default() -> Self {
+        Self {
+            memsup_check_interval_ms: BigInt::from(60_000_i64),
+            sysmem_high_watermark: 0.80,
+            procmem_high_watermark: 0.05,
+            memsup_helper_timeout_seconds: BigInt::from(30_i64),
+            memsup_system_only: false,
+            disksup_check_interval_ms: BigInt::from(30 * 60_000_i64),
+            disksup_almost_full_percent: 80,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConfigState {
+    values: OsMonitorConfig,
+    running: bool,
+}
+
+/// Mutable OS-monitor state belonging to one VM.
 #[derive(Default)]
 pub struct OsMonitorState {
     previous_cpu_snapshot: Mutex<Arc<[CpuCounters]>>,
+    config: Mutex<ConfigState>,
 }
 
 impl OsMonitorState {
@@ -44,5 +90,133 @@ impl OsMonitorState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::mem::replace(&mut *previous, snapshot)
+    }
+
+    /// Install application-environment settings and mark `os_mon` running.
+    pub fn start_config(&self, config: OsMonitorConfig) {
+        let mut state = self.config_state();
+        state.values = config;
+        state.running = true;
+    }
+
+    /// Cache settings used by OTP's pre-start getter fallback.
+    ///
+    /// Setters remain no-ops while this state is not running, matching
+    /// `os_mon:call/3`'s dummy-service behavior.
+    pub fn cache_stopped_config(&self, config: OsMonitorConfig) {
+        let mut state = self.config_state();
+        state.values = config;
+        state.running = false;
+    }
+
+    /// Mark the service stopped. A later getter refreshes values from the
+    /// application environment before returning them.
+    pub fn stop_config(&self) {
+        self.config_state().running = false;
+    }
+
+    /// Whether the native configuration service has been initialized.
+    #[must_use]
+    pub fn config_is_running(&self) -> bool {
+        self.config_state().running
+    }
+
+    /// Current memsup check interval, in milliseconds.
+    #[must_use]
+    pub fn memsup_check_interval_ms(&self) -> BigInt {
+        self.config_state().values.memsup_check_interval_ms.clone()
+    }
+
+    /// Update memsup's check interval if the application is running.
+    pub fn set_memsup_check_interval_ms(&self, value: BigInt) {
+        let mut state = self.config_state();
+        if state.running {
+            state.values.memsup_check_interval_ms = value;
+        }
+    }
+
+    /// Current system-memory high-watermark percentage.
+    #[must_use]
+    pub fn sysmem_high_watermark_percent(&self) -> i64 {
+        (self.config_state().values.sysmem_high_watermark * 100.0).trunc() as i64
+    }
+
+    /// Update memsup's system-memory high-watermark ratio when running.
+    pub fn set_sysmem_high_watermark(&self, value: f64) {
+        let mut state = self.config_state();
+        if state.running {
+            state.values.sysmem_high_watermark = value;
+        }
+    }
+
+    /// Current per-process memory high-watermark percentage.
+    #[must_use]
+    pub fn procmem_high_watermark_percent(&self) -> i64 {
+        (self.config_state().values.procmem_high_watermark * 100.0).trunc() as i64
+    }
+
+    /// Update memsup's per-process high-watermark ratio when running.
+    pub fn set_procmem_high_watermark(&self, value: f64) {
+        let mut state = self.config_state();
+        if state.running {
+            state.values.procmem_high_watermark = value;
+        }
+    }
+
+    /// Current memsup helper timeout, in seconds.
+    #[must_use]
+    pub fn memsup_helper_timeout_seconds(&self) -> BigInt {
+        self.config_state()
+            .values
+            .memsup_helper_timeout_seconds
+            .clone()
+    }
+
+    /// Update memsup's helper timeout when running.
+    pub fn set_memsup_helper_timeout_seconds(&self, value: BigInt) {
+        let mut state = self.config_state();
+        if state.running {
+            state.values.memsup_helper_timeout_seconds = value;
+        }
+    }
+
+    /// Whether memory data should omit the worst-process scan.
+    #[must_use]
+    pub fn memsup_system_only(&self) -> bool {
+        self.config_state().values.memsup_system_only
+    }
+
+    /// Current disksup check interval, in milliseconds.
+    #[must_use]
+    pub fn disksup_check_interval_ms(&self) -> BigInt {
+        self.config_state().values.disksup_check_interval_ms.clone()
+    }
+
+    /// Update disksup's check interval when running.
+    pub fn set_disksup_check_interval_ms(&self, value: BigInt) {
+        let mut state = self.config_state();
+        if state.running {
+            state.values.disksup_check_interval_ms = value;
+        }
+    }
+
+    /// Current disksup almost-full threshold, as an integer percent.
+    #[must_use]
+    pub fn disksup_almost_full_percent(&self) -> i64 {
+        self.config_state().values.disksup_almost_full_percent
+    }
+
+    /// Update disksup's almost-full threshold when running.
+    pub fn set_disksup_almost_full_percent(&self, value: i64) {
+        let mut state = self.config_state();
+        if state.running {
+            state.values.disksup_almost_full_percent = value;
+        }
+    }
+
+    fn config_state(&self) -> std::sync::MutexGuard<'_, ConfigState> {
+        self.config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }

@@ -1,7 +1,7 @@
 //! os_mon application no-op + Phoenix LiveDashboard callback probe
 //! (observability O-6).
 //!
-//! Proves two things end-to-end through DREAM's REAL dispatch surface (loader
+//! Proves three things end-to-end through DREAM's real dispatch surface (loader
 //! -> IR -> interp -> `try_intercept_os_mon`), not the dispatch-table-only
 //! path the `dreamvm-bif-os-mon` unit tests cover:
 //!
@@ -17,6 +17,10 @@
 //!      against `phoenix_live_dashboard/lib/phoenix/live_dashboard/system_info.ex::os_mon_callback/0`:
 //!      `cpu_sup:util([detailed, per_cpu])`, `disksup:get_disk_data/0`,
 //!      `cpu_sup:avg1/avg5/avg15/nprocs`, `memsup:get_system_memory_data/0`.
+//!
+//!   3. `memsup` and `disksup` configuration reads application environment,
+//!      mutates through the public setters, validates bad arguments, and keeps
+//!      pre-start setter calls non-persistent.
 //!
 //! The Erlang driver (`os_mon_callback_probe:run/0`) is the definitive
 //! expression of the chain; every step is a pattern match / guard that crashes
@@ -192,7 +196,7 @@ fn os_mon_app_starts_and_livedashboard_callback_returns_real_data() {
              cpu_sup:avg1/avg5/avg15/nprocs / memsup:get_system_memory_data / \
              memsup:get_memory_data/get_os_wordsize/get_check_interval / \
              disksup:get_disk_info/0,1 + get_check_interval + \
-             get_almost_full_threshold\n\
+             get_almost_full_threshold / configuration setters\n\
              First failure:\n  {e}\n\n\
              Hint: run with DREAMVM_TRACE_DISPATCH=1 for a full dispatch trace."
         );

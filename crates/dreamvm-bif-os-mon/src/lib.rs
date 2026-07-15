@@ -24,8 +24,9 @@
 //!   `{Total, Allocated, undefined}`; `memsup:get_os_wordsize/0` -> 64.
 //! - `disksup:get_disk_data/0` -> `[{Id, KiBTotal, Capacity}]`;
 //!   `disksup:get_disk_info/0,1` (OTP 26+) -> `[{Id, KiBTotal, KiBAvailable,
-//!   Capacity}]`; `get_check_interval/0`, `get_almost_full_threshold/0` ->
-//!   the config-default integers. Sizes via `/proc/mounts` + `statvfs(2)`
+//!   Capacity}]`; the memsup/disksup configuration getters and setters use
+//!   VM-owned state initialized from the `os_mon` application environment.
+//!   Sizes via `/proc/mounts` + `statvfs(2)`
 //!   over local mounts (`crate::disksup`).
 //!
 //! Authored with the `#[bif]` macro (ADR 0003, `crate::nif`), registered in a
@@ -56,7 +57,7 @@ pub use disksup::{
     usage_from_statvfs,
 };
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, OS_MON_MODULES};
-pub use nif::memsup_memory_data_tuple;
+pub use nif::{OsMonitorEnv, config_from_env, memsup_memory_data_tuple};
 pub use proc::{
     CpuStat, LoadAvg, MemInfo, parse_loadavg, parse_meminfo, parse_proc_stat, read_loadavg,
     read_meminfo, read_proc_stat, sunify,

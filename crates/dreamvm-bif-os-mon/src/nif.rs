@@ -27,8 +27,11 @@
 //! See `docs/crates/dreamvm-bif-os-mon.md` + `docs/design/os-mon.md`.
 
 use dreamvm_error::Exception;
+use dreamvm_resources::os_monitor::OsMonitorConfig;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
+use num_bigint::BigInt;
+use num_traits::{One, Zero};
 
 use crate::disksup::{self, DiskUsage};
 use crate::proc;
@@ -97,6 +100,143 @@ fn list_of(elems: Vec<Term>) -> Term {
         .into_iter()
         .rev()
         .fold(Term::nil(), |acc, e| Term::cons(e, acc))
+}
+
+fn ok() -> Term {
+    atom("ok")
+}
+
+fn integer(term: &Term) -> Option<BigInt> {
+    match term.view() {
+        ReprView::Int(value) => Some(BigInt::from(value)),
+        ReprView::BigInt(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn positive_integer_scaled(term: &Term, scale: i64) -> Option<BigInt> {
+    let value = integer(term)?;
+    if value <= BigInt::zero() {
+        return None;
+    }
+    Some(value * scale)
+}
+
+fn ratio(term: &Term) -> Option<f64> {
+    let value = match term.view() {
+        ReprView::Int(value) => value as f64,
+        ReprView::BigInt(value) if value.is_zero() => 0.0,
+        ReprView::BigInt(value) if value.is_one() => 1.0,
+        ReprView::BigInt(_) => return None,
+        ReprView::Float(value) => value,
+        _ => return None,
+    };
+    value
+        .is_finite()
+        .then_some(value)
+        .filter(|v| (0.0..=1.0).contains(v))
+}
+
+fn time_unit_hz(unit: &Term) -> Option<BigInt> {
+    match unit.view() {
+        ReprView::Atom(atom) => match atom.atom().as_str() {
+            "native" | "perf_counter" => Some(BigInt::from(1_000_000_000_i64)),
+            "second" | "seconds" => Some(BigInt::one()),
+            "millisecond" | "milli_seconds" => Some(BigInt::from(1_000_i64)),
+            "microsecond" | "micro_seconds" => Some(BigInt::from(1_000_000_i64)),
+            "nanosecond" | "nano_seconds" => Some(BigInt::from(1_000_000_000_i64)),
+            _ => None,
+        },
+        _ => integer(unit).filter(|value| value > &BigInt::zero()),
+    }
+}
+
+/// Convert a `disk_space_check_interval` value to the milliseconds returned by
+/// `disksup:get_check_interval/0`.
+fn disksup_interval_ms(term: &Term) -> Option<BigInt> {
+    if matches!(term.view(), ReprView::Int(_) | ReprView::BigInt(_)) {
+        return positive_integer_scaled(term, 60_000);
+    }
+    let ReprView::Tuple(items) = term.view() else {
+        return None;
+    };
+    let [unit, time] = items else {
+        return None;
+    };
+    let time = integer(time)?;
+    let hz = time_unit_hz(unit)?;
+    let milliseconds = (time * 1_000_i64) / hz;
+    if milliseconds <= BigInt::zero() {
+        return None;
+    }
+    Some(milliseconds)
+}
+
+fn boolean(term: &Term) -> Option<bool> {
+    match term.view() {
+        ReprView::Atom(atom) if atom.atom().as_str() == "true" => Some(true),
+        ReprView::Atom(atom) if atom.atom().as_str() == "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Raw `os_mon` application-environment values visible to the native service.
+#[derive(Default)]
+pub struct OsMonitorEnv {
+    /// `memory_check_interval` application value.
+    pub memory_check_interval: Option<Term>,
+    /// `memsup_helper_timeout` application value.
+    pub memsup_helper_timeout: Option<Term>,
+    /// `system_memory_high_watermark` application value.
+    pub system_memory_high_watermark: Option<Term>,
+    /// `process_memory_high_watermark` application value.
+    pub process_memory_high_watermark: Option<Term>,
+    /// `memsup_system_only` application value.
+    pub memsup_system_only: Option<Term>,
+    /// `disk_space_check_interval` application value.
+    pub disk_space_check_interval: Option<Term>,
+    /// `disk_almost_full_threshold` application value.
+    pub disk_almost_full_threshold: Option<Term>,
+}
+
+/// Validate application environment with OTP's per-key fallback behavior.
+/// Invalid values are ignored in favor of that key's default.
+pub fn config_from_env(env: OsMonitorEnv) -> OsMonitorConfig {
+    let mut config = OsMonitorConfig::default();
+    if let Some(value) = env
+        .memory_check_interval
+        .as_ref()
+        .and_then(|value| positive_integer_scaled(value, 60_000))
+    {
+        config.memsup_check_interval_ms = value;
+    }
+    if let Some(value) = env
+        .memsup_helper_timeout
+        .as_ref()
+        .and_then(|value| positive_integer_scaled(value, 1))
+    {
+        config.memsup_helper_timeout_seconds = value;
+    }
+    if let Some(value) = env.system_memory_high_watermark.as_ref().and_then(ratio) {
+        config.sysmem_high_watermark = value;
+    }
+    if let Some(value) = env.process_memory_high_watermark.as_ref().and_then(ratio) {
+        config.procmem_high_watermark = value;
+    }
+    if let Some(value) = env.memsup_system_only.as_ref().and_then(boolean) {
+        config.memsup_system_only = value;
+    }
+    if let Some(value) = env
+        .disk_space_check_interval
+        .as_ref()
+        .and_then(disksup_interval_ms)
+    {
+        config.disksup_check_interval_ms = value;
+    }
+    if let Some(value) = env.disk_almost_full_threshold.as_ref().and_then(ratio) {
+        config.disksup_almost_full_percent = (value * 100.0).round() as i64;
+    }
+    config
 }
 
 // ===========================================================================
@@ -226,8 +366,8 @@ fn memory_total_alloc_bytes() -> Option<(i64, i64)> {
 ///
 /// OTP's `Worst` is `{WorstPid, Bytes}` -- the live process holding the most
 /// memory -- unless `memsup_system_only=true`, when it is the atom `undefined`.
-/// DREAM has no `memsup_system_only` config path; the interp supplies the real
-/// worst process from the scheduler's process table.
+/// The interpreter supplies either value after consulting this VM's config and
+/// scheduler process table.
 pub fn memsup_memory_data_tuple(worst: Term) -> Term {
     match memory_total_alloc_bytes() {
         Some((total, alloc)) => Term::tuple(vec![Term::int(total), Term::int(alloc), worst]),
@@ -257,9 +397,9 @@ pub fn bif_memsup_get_os_wordsize_0() -> Result<Term, Exception> {
     Ok(Term::int((usize::BITS) as i64))
 }
 
-/// `memsup:get_check_interval() -> Milliseconds`. The OTP default
-/// `memory_check_interval = 1` minute -> `minutes_to_ms(1)` = `60_000` ms
-/// (`memsup.erl::param_default/1` + `minutes_to_ms/1`).
+/// `memsup:get_check_interval() -> Milliseconds`. The value initializes from
+/// `memory_check_interval` in the `os_mon` application environment; its OTP
+/// default is one minute (`60_000` ms).
 ///
 /// This intercept is load-bearing, not cosmetic. Unlike disksup's two config
 /// getters (whose OTP bodies are plain `os_mon:call`s that resolve to
@@ -277,7 +417,22 @@ pub fn bif_memsup_get_os_wordsize_0() -> Result<Term, Exception> {
 /// booted memsup gen_server would have returned) restores BEAM fidelity.
 #[dreamvm_bif_macro::bif(module = "memsup", name = "get_check_interval", arity = 0, cost = 1)]
 pub fn bif_memsup_get_check_interval_0() -> Result<Term, Exception> {
-    Ok(Term::int(60_000))
+    Ok(Term::bigint_or_int(
+        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+            state.memsup_check_interval_ms()
+        }),
+    ))
+}
+
+/// `memsup:set_check_interval(Minutes) -> ok`.
+#[dreamvm_bif_macro::bif(module = "memsup", name = "set_check_interval", arity = 1, cost = 1)]
+pub fn bif_memsup_set_check_interval_1(minutes: Term) -> Result<Term, Exception> {
+    let milliseconds =
+        positive_integer_scaled(&minutes, 60_000).ok_or_else(Exception::badarg_no_interner)?;
+    dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+        state.set_memsup_check_interval_ms(milliseconds);
+    });
+    Ok(ok())
 }
 
 /// `memsup:get_sysmem_high_watermark() -> integer()` -- the system-memory high
@@ -294,9 +449,8 @@ pub fn bif_memsup_get_check_interval_0() -> Result<Term, Exception> {
 /// gen_server is absent, `os_mon:call/3`'s `noproc` handler **re-raises**
 /// `exit({noproc, ...})` rather than falling to `dummy_reply` (the `startp ->
 /// true` branch in `os_mon.erl::call/3`). Without this intercept DREAM crashes
-/// where OTP returns `80`. Serving the default config value natively (what the
-/// booted memsup gen_server would have returned under the default config)
-/// restores BEAM fidelity.
+/// where OTP returns a configured percentage. VM-owned native state replaces
+/// that absent process.
 #[dreamvm_bif_macro::bif(
     module = "memsup",
     name = "get_sysmem_high_watermark",
@@ -304,7 +458,26 @@ pub fn bif_memsup_get_check_interval_0() -> Result<Term, Exception> {
     cost = 1
 )]
 pub fn bif_memsup_get_sysmem_high_watermark_0() -> Result<Term, Exception> {
-    Ok(Term::int(80))
+    Ok(Term::int(
+        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+            state.sysmem_high_watermark_percent()
+        }),
+    ))
+}
+
+/// `memsup:set_sysmem_high_watermark(Ratio) -> ok`.
+#[dreamvm_bif_macro::bif(
+    module = "memsup",
+    name = "set_sysmem_high_watermark",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_memsup_set_sysmem_high_watermark_1(value: Term) -> Result<Term, Exception> {
+    let value = ratio(&value).ok_or_else(Exception::badarg_no_interner)?;
+    dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+        state.set_sysmem_high_watermark(value);
+    });
+    Ok(ok())
 }
 
 /// `memsup:get_procmem_high_watermark() -> integer()` -- the per-process memory
@@ -321,18 +494,51 @@ pub fn bif_memsup_get_sysmem_high_watermark_0() -> Result<Term, Exception> {
     cost = 1
 )]
 pub fn bif_memsup_get_procmem_high_watermark_0() -> Result<Term, Exception> {
-    Ok(Term::int(5))
+    Ok(Term::int(
+        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+            state.procmem_high_watermark_percent()
+        }),
+    ))
 }
 
-/// `memsup:get_helper_timeout() -> integer()` -- the memsup helper timeout in
-/// seconds. The memsup gen_server returns `memsup_helper_timeout`; the default
+/// `memsup:set_procmem_high_watermark(Ratio) -> ok`.
+#[dreamvm_bif_macro::bif(
+    module = "memsup",
+    name = "set_procmem_high_watermark",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_memsup_set_procmem_high_watermark_1(value: Term) -> Result<Term, Exception> {
+    let value = ratio(&value).ok_or_else(Exception::badarg_no_interner)?;
+    dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+        state.set_procmem_high_watermark(value);
+    });
+    Ok(ok())
+}
+
+/// `memsup:get_helper_timeout() -> integer()` -- the configured memsup helper
+/// timeout in seconds. The default
 /// is `30` (`memsup.erl::param_default(memsup_helper_timeout) -> 30`). Verified
 /// against the live OTP 29.0.1 oracle (`memsup:get_helper_timeout => 30`).
 /// Intercepted for the same `start_memsup = true` re-raise reason as
 /// `get_sysmem_high_watermark/0`.
 #[dreamvm_bif_macro::bif(module = "memsup", name = "get_helper_timeout", arity = 0, cost = 1)]
 pub fn bif_memsup_get_helper_timeout_0() -> Result<Term, Exception> {
-    Ok(Term::int(30))
+    Ok(Term::bigint_or_int(
+        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+            state.memsup_helper_timeout_seconds()
+        }),
+    ))
+}
+
+/// `memsup:set_helper_timeout(Seconds) -> ok`.
+#[dreamvm_bif_macro::bif(module = "memsup", name = "set_helper_timeout", arity = 1, cost = 1)]
+pub fn bif_memsup_set_helper_timeout_1(seconds: Term) -> Result<Term, Exception> {
+    let seconds = positive_integer_scaled(&seconds, 1).ok_or_else(Exception::badarg_no_interner)?;
+    dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+        state.set_memsup_helper_timeout_seconds(seconds);
+    });
+    Ok(ok())
 }
 
 // ===========================================================================
@@ -380,6 +586,13 @@ pub fn bif_os_mon_init_1(_init_arg: Term) -> Result<Term, Exception> {
         atom("ok"),
         Term::tuple(vec![sup_flags, child_specs]),
     ]))
+}
+
+/// `os_mon:stop/1` marks the native configuration service inactive.
+#[dreamvm_bif_macro::bif(module = "os_mon", name = "stop", arity = 1, cost = 1)]
+pub fn bif_os_mon_stop_1(_state: Term) -> Result<Term, Exception> {
+    dreamvm_resources::vm_settings::with_current_os_monitor(|state| state.stop_config());
+    Ok(ok())
 }
 
 /// Read the host `/proc/meminfo`, or `None` if non-Linux / unreadable.
@@ -577,7 +790,21 @@ pub fn bif_disksup_get_disk_info_1(path: Term) -> Result<Term, Exception> {
 /// `minutes_to_ms/1`).
 #[dreamvm_bif_macro::bif(module = "disksup", name = "get_check_interval", arity = 0, cost = 1)]
 pub fn bif_disksup_get_check_interval_0() -> Result<Term, Exception> {
-    Ok(Term::int(30 * 60_000))
+    Ok(Term::bigint_or_int(
+        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+            state.disksup_check_interval_ms()
+        }),
+    ))
+}
+
+/// `disksup:set_check_interval(Minutes | {TimeUnit, Time}) -> ok`.
+#[dreamvm_bif_macro::bif(module = "disksup", name = "set_check_interval", arity = 1, cost = 1)]
+pub fn bif_disksup_set_check_interval_1(value: Term) -> Result<Term, Exception> {
+    let milliseconds = disksup_interval_ms(&value).ok_or_else(Exception::badarg_no_interner)?;
+    dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+        state.set_disksup_check_interval_ms(milliseconds);
+    });
+    Ok(ok())
 }
 
 /// `disksup:get_almost_full_threshold() -> Percent::integer()`
@@ -591,7 +818,26 @@ pub fn bif_disksup_get_check_interval_0() -> Result<Term, Exception> {
     cost = 1
 )]
 pub fn bif_disksup_get_almost_full_threshold_0() -> Result<Term, Exception> {
-    Ok(Term::int(80))
+    Ok(Term::int(
+        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+            state.disksup_almost_full_percent()
+        }),
+    ))
+}
+
+/// `disksup:set_almost_full_threshold(Ratio) -> ok`.
+#[dreamvm_bif_macro::bif(
+    module = "disksup",
+    name = "set_almost_full_threshold",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_disksup_set_almost_full_threshold_1(value: Term) -> Result<Term, Exception> {
+    let value = ratio(&value).ok_or_else(Exception::badarg_no_interner)?;
+    dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+        state.set_disksup_almost_full_percent((value * 100.0).round() as i64);
+    });
+    Ok(ok())
 }
 
 #[cfg(test)]
@@ -719,5 +965,45 @@ mod tests {
             ReprView::Int(n) => assert!(n == 64 || n == 32, "wordsize is 32 or 64, got {n}"),
             o => panic!("wordsize must be an integer, got {o:?}"),
         }
+    }
+
+    #[test]
+    fn application_environment_config_uses_otp_units_and_rounding() {
+        let config = config_from_env(OsMonitorEnv {
+            memory_check_interval: Some(Term::int(3)),
+            memsup_helper_timeout: Some(Term::int(8)),
+            system_memory_high_watermark: Some(Term::float(0.429)),
+            process_memory_high_watermark: Some(Term::float(0.139)),
+            memsup_system_only: Some(atom("true")),
+            disk_space_check_interval: Some(Term::tuple(vec![atom("second"), Term::int(9)])),
+            disk_almost_full_threshold: Some(Term::float(0.275)),
+        });
+        assert_eq!(config.memsup_check_interval_ms.to_string(), "180000");
+        assert_eq!(config.memsup_helper_timeout_seconds.to_string(), "8");
+        assert_eq!(config.sysmem_high_watermark, 0.429);
+        assert_eq!(config.procmem_high_watermark, 0.139);
+        assert!(config.memsup_system_only);
+        assert_eq!(config.disksup_check_interval_ms.to_string(), "9000");
+        assert_eq!(config.disksup_almost_full_percent, 28);
+    }
+
+    #[test]
+    fn invalid_application_environment_values_fall_back_per_key() {
+        let config = config_from_env(OsMonitorEnv {
+            memory_check_interval: Some(Term::int(0)),
+            memsup_helper_timeout: Some(Term::float(3.0)),
+            system_memory_high_watermark: Some(Term::float(1.1)),
+            process_memory_high_watermark: Some(atom("no")),
+            memsup_system_only: Some(atom("sometimes")),
+            disk_space_check_interval: Some(Term::tuple(vec![atom("second"), Term::int(0)])),
+            disk_almost_full_threshold: Some(Term::int(-1)),
+        });
+        assert_eq!(config.memsup_check_interval_ms.to_string(), "60000");
+        assert_eq!(config.memsup_helper_timeout_seconds.to_string(), "30");
+        assert_eq!(config.sysmem_high_watermark, 0.80);
+        assert_eq!(config.procmem_high_watermark, 0.05);
+        assert!(!config.memsup_system_only);
+        assert_eq!(config.disksup_check_interval_ms.to_string(), "1800000");
+        assert_eq!(config.disksup_almost_full_percent, 80);
     }
 }

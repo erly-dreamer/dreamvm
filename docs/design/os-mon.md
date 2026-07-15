@@ -8,8 +8,7 @@ not ship OTP's C port programs or depend on a host `df` command.
 
 The implementation is intended for ordinary monitoring integrations, including
 the CPU, memory, and disk reads used by Phoenix LiveDashboard. It is not yet a
-complete implementation of every `os_mon` process, configuration, and alarm
-behavior.
+complete implementation of every `os_mon` process and alarm behavior.
 
 ## How calls are served
 
@@ -82,10 +81,12 @@ share a sampling window.
 | `memsup:get_system_memory_data/0` | Returns the Linux memory proplist in bytes |
 | `memsup:get_memory_data/0` | Returns `{Total, Allocated, Worst}` |
 | `memsup:get_os_wordsize/0` | Returns the host pointer width |
-| `memsup:get_check_interval/0` | Returns the OTP default, `60000` ms |
-| `memsup:get_sysmem_high_watermark/0` | Returns the OTP default, `80` percent |
-| `memsup:get_procmem_high_watermark/0` | Returns the OTP default, `5` percent |
-| `memsup:get_helper_timeout/0` | Returns the OTP default, `30` seconds |
+| `memsup:get_check_interval/0` | Returns the configured interval in milliseconds |
+| `memsup:set_check_interval/1` | Accepts a positive integer number of minutes |
+| `memsup:get_sysmem_high_watermark/0`, `get_procmem_high_watermark/0` | Return configured integer percentages |
+| `memsup:set_sysmem_high_watermark/1`, `set_procmem_high_watermark/1` | Accept a number from `0` through `1` |
+| `memsup:get_helper_timeout/0` | Returns the configured timeout in seconds |
+| `memsup:set_helper_timeout/1` | Accepts a positive integer number of seconds |
 
 `get_system_memory_data/0` follows the tag mapping built by
 `memsup.erl`'s `init/1` and the Linux fields read by `memsup.c`'s
@@ -110,7 +111,8 @@ free memory as the fallback when `MemAvailable` is absent. On the interpreter
 path, `Worst` is the `{Pid, Bytes}` pair for the live DREAM process with the
 largest `process_info(Pid, memory)` estimate. The lower-level BIF table cannot
 see the scheduler's process table and uses `undefined`; BEAM execution goes
-through the interpreter path.
+through the interpreter path. Setting `memsup_system_only` to `true` in the
+application environment also returns `undefined`, as OTP does.
 
 ### Disk metrics
 
@@ -119,8 +121,10 @@ through the interpreter path.
 | `disksup:get_disk_data/0` | Returns `[{Mount, TotalKiB, CapacityPercent}]` |
 | `disksup:get_disk_info/0` | Adds available KiB to each local mount row |
 | `disksup:get_disk_info/1` | Returns the row for the requested path, or a zeroed row when it cannot be read |
-| `disksup:get_check_interval/0` | Returns the OTP default, `1800000` ms |
-| `disksup:get_almost_full_threshold/0` | Returns the OTP default, `80` percent |
+| `disksup:get_check_interval/0` | Returns the configured interval in milliseconds |
+| `disksup:set_check_interval/1` | Accepts positive minutes or `{TimeUnit, Time}` |
+| `disksup:get_almost_full_threshold/0` | Returns the configured integer percentage |
+| `disksup:set_almost_full_threshold/1` | Accepts a number from `0` through `1` |
 
 DREAM enumerates `/proc/mounts` and reads sizes through Rustix's safe
 `statvfs(2)` wrapper. Sizes remain in KiB, matching the `df -k` output parsed by
@@ -151,9 +155,16 @@ readers use those fallbacks on non-Linux hosts; platform-independent values
 such as the pointer width and default configuration getters remain available.
 There is no native metrics backend for another operating system.
 
-The CPU sampling baseline lives in `VmRegistries::os_monitor`. It is discarded
-with the VM, and a newly created VM begins with a fresh first sample. No metric
-state is shared between independently embedded VMs.
+The CPU sampling baseline and mutable service configuration live in
+`VmRegistries::os_monitor`. Both are discarded with the VM, so independently
+embedded VMs do not share sampling windows or settings.
+
+Configuration starts from the `os_mon` application environment. Invalid values
+fall back per key to OTP's defaults. Setters validate even before the
+application starts, but—as with OTP's dummy service—successful pre-start calls
+do not persist. Once `os_mon` starts, setters update that VM's native state.
+The interval getters use milliseconds; memsup watermarks truncate to an integer
+percentage, while disksup's threshold rounds.
 
 ## Current limitations
 
@@ -161,9 +172,6 @@ state is shared between independently embedded VMs.
 - The empty supervisor does not register the OTP service processes or run their
   periodic checks. Code that observes those processes differs from OTP.
 - Memory and disk alarms are not sent to `alarm_handler`.
-- The configuration getters return OTP defaults. Application environment
-  overrides and the corresponding setter functions are not implemented by the
-  native backend.
 - Linux is the only metrics backend. Other hosts receive dummy values.
 - `statvfs(2)` is synchronous and can stall on a filesystem that does not
   respond, even though known network filesystem types are skipped.
@@ -179,7 +187,7 @@ The main ownership points are:
   performs interpreter interception and supplies the largest-process result for
   `memsup:get_memory_data/0`.
 - [`VmRegistries::os_monitor`](../../crates/dreamvm-bif-erlang/src/vm_registries.rs)
-  owns the per-VM CPU baseline, whose typed storage lives in
+  owns the per-VM CPU baseline and service settings, whose typed storage lives in
   [`dreamvm-resources`](../../crates/dreamvm-resources/src/os_monitor.rs).
 - [`os_mon_callback_probe.rs`](../../crates/dreamvm/tests/os_mon_callback_probe.rs)
   starts the application and drives the monitoring call sequence used by

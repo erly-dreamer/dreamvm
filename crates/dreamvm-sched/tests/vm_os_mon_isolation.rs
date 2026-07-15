@@ -3,6 +3,7 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_bif_os_mon::{CpuStat, UtilResult, UtilValue, parse_proc_stat, sample_util_snapshot};
+use dreamvm_resources::os_monitor::OsMonitorConfig;
 use dreamvm_sched::Scheduler;
 use std::sync::Arc;
 
@@ -43,6 +44,18 @@ fn two_vms_keep_independent_cpu_util_baselines_and_recreation_is_fresh() {
         !Arc::ptr_eq(&a_state, &b_state),
         "independent VMs must not share an OS-monitor state handle"
     );
+
+    let a_config = OsMonitorConfig {
+        memsup_check_interval_ms: 120_000_i64.into(),
+        disksup_almost_full_percent: 37,
+        ..OsMonitorConfig::default()
+    };
+    a_state.start_config(a_config);
+    b_state.start_config(OsMonitorConfig::default());
+    assert_eq!(a_state.memsup_check_interval_ms().to_string(), "120000");
+    assert_eq!(b_state.memsup_check_interval_ms().to_string(), "60000");
+    assert_eq!(a_state.disksup_almost_full_percent(), 37);
+    assert_eq!(b_state.disksup_almost_full_percent(), 80);
 
     dreamvm_bif_erlang::set_current_vm(a.vm_registries());
     assert_pct(

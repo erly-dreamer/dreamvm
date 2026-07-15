@@ -313,12 +313,13 @@ this cache. Direct synchronous-BIF tests that do not construct a scheduler use
 a per-thread standalone cache; production runtimes always use the installed
 VM-owned handle.
 
-## `os_monitor` -- typed per-VM counter baseline
+## `os_monitor` -- typed per-VM monitoring state
 
-`OsMonitorState` owns the previous CPU-counter snapshot used for delta
-sampling. `CpuCounters` is the sans-I/O data model shared with the OS-monitor
-BIF crate. Host reads, parsing, and OTP percentage policy stay above this
-foundation layer. `VmRegistries` owns an `Arc` to the state and carries it
+`OsMonitorState` owns the previous CPU-counter snapshot used for delta sampling
+and the mutable memsup/disksup configuration. `CpuCounters` and
+`OsMonitorConfig` are the sans-I/O data models shared with the OS-monitor BIF
+crate. Host reads, parsing, validation, and OTP percentage policy stay above
+this foundation layer. `VmRegistries` owns an `Arc` to the state and carries it
 through the existing typed current-VM context, providing isolation without
 another thread-local registry or a type-erased service-locator slot.
 Direct no-scheduler tests use a thread-local standalone state; production BIFs

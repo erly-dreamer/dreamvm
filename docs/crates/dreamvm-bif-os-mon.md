@@ -1,6 +1,6 @@
 # dreamvm-bif-os-mon
 
-Status: ready (O-1..O-6 landed; os_mon CLOSED)
+Status: implemented for the documented native surface
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 OTP reference: 29.0.1 (per `mise.toml`)
 Authority for all OTP-behaviour + return-shape claims:
@@ -127,26 +127,13 @@ Landed (O-2..O-5):
   `Worst = undefined`.
 - `memsup:get_os_wordsize/0` -> `64` on x86_64/aarch64
   (`memsup.erl::get_os_wordsize_with_uname/0`).
-- `memsup:get_check_interval/0` -> `60_000` (the `memory_check_interval
-  = 1` minute default -> `minutes_to_ms(1)`; `memsup.erl::param_default/1`).
-  Intercepted for the same reason as disksup's config getters, but with a
-  sharper edge: os_mon's default app env sets `start_memsup = true`
-  (`os_mon.app.src`), so `startp(memsup)` is true and `os_mon:call/3`'s
-  `noproc` handler **re-raises** `exit({noproc, ...})` rather than falling
-  to `dummy_reply` when the (never-started) memsup gen_server is absent.
-  Without the intercept DREAM crashes where OTP returns `60_000`; the
-  `os_mon_callback_probe` end-to-end test pins that divergence.
-- `memsup:get_sysmem_high_watermark/0` -> `80`,
-  `memsup:get_procmem_high_watermark/0` -> `5`, and
-  `memsup:get_helper_timeout/0` -> `30` -- the memsup default-config
-  integers (`memsup.erl::param_default/1`: `system_memory_high_watermark
-  = 0.80` -> `trunc(80.0)`; `process_memory_high_watermark = 0.05` ->
-  `trunc(5.0)`; `memsup_helper_timeout = 30`). Each routes through
-  `os_mon:call(memsup, ...)` exactly like `get_check_interval/0`, so the
-  same `start_memsup = true` re-raise applies: without the intercept
-  DREAM crashes with `{noproc, {gen_server, call, [memsup, ...]}}` where
-  OTP returns the integer. Verified against the live OTP 29.0.1 oracle
-  (80 / 5 / 30) and pinned by the `os_mon_callback_probe` end-to-end test.
+- The memsup configuration getters and setters are native:
+  `get_check_interval/0`, `set_check_interval/1`, the system and process
+  high-watermark getter/setter pairs, and the helper-timeout getter/setter
+  pair. They use OTP's units, validation, percentage truncation, application
+  environment defaults, and pre-start no-op setter behavior. Configuration is
+  owned per VM. `memsup_system_only` is also read at application startup and
+  makes `get_memory_data/0` return `undefined` for its worst-process element.
 - `disksup:get_disk_data/0` -> `[{Id::string(), KiBTotal, Capacity}]`
   per local mount (`disksup.erl::check_disks_solaris/2`).
   `disksup:get_disk_info/0,1` (OTP 26+) ->
@@ -162,9 +149,10 @@ Landed (O-2..O-5):
   lists them, and zero-block pseudo mounts (`proc`/`sysfs`/...) drop out
   via the `KiBTotal > 0` filter -- exactly as `df` hides zero-block
   filesystems (verified against `df -lk -x squashfs` on the host).
-  `disksup:get_check_interval/0` -> `1_800_000` (30-minute default ms)
-  and `get_almost_full_threshold/0` -> `80` (0.80 default percent)
-  return the config-default integers (`disksup.erl::param_default/1`).
+  The configuration getter/setter pairs support integer-minute and
+  `{TimeUnit, Time}` intervals, arbitrary-size integers, and OTP's rounded
+  almost-full percentage. Values initialize from the `os_mon` application
+  environment and remain isolated per VM.
 
 Landed (O-6 -- the `:os_mon` application no-op):
 
@@ -182,10 +170,9 @@ Landed (O-6 -- the `:os_mon` application no-op):
   unix `SupFlags` (`os_mon.erl::init/1`, non-win32 clause) with an EMPTY
   child list makes `os_mon_sup` start cleanly with zero children; the
   gen_servers' public API is served by the native intercepts above, so the
-  children are not needed for data. `os_mon` is therefore in `OS_MON_MODULES`
-  *only* for `init/1`; `os_mon:start/2`, `call/3`, `get_env/2`,
-  `open_port/2` are NOT in the registry and run as real beam (the intercept
-  falls through). Proven end-to-end by
+  children are not needed for data. `os_mon:stop/1` is also intercepted to
+  clear the native running state. `os_mon:start/2`, `call/3`, `get_env/2`,
+  and `open_port/2` run as real BEAM bytecode. Proven end-to-end by
   `crates/dreamvm/tests/os_mon_callback_probe.rs`.
 
 ## Dispatch-level interception

@@ -18,6 +18,8 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 # reference is macro-generated, so a plain source grep will not surface it.
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
+num-bigint = { workspace = true }
+num-traits = { workspace = true }
 # rustix: safe statvfs(2) for disksup local-disk usage (no `unsafe`). The same
 # workspace dep dreamvm-bif-file uses; the "fs" feature carries statvfs.
 rustix = { workspace = true }

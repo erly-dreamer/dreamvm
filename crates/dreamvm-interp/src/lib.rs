@@ -11561,6 +11561,21 @@ pub fn fast_resume_scheduler_quiet() -> bool {
     FAST_RESUME_PROBE.with(|cell| cell.get().is_some_and(|p| p.scheduler_quiet()))
 }
 
+/// Whether an intercepted MFA needs the native config cache refreshed while
+/// the `os_mon` application is stopped.
+fn is_os_mon_config_getter(module: &str, function: &str, arity: u32) -> bool {
+    arity == 0
+        && matches!(
+            (module, function),
+            ("memsup", "get_check_interval")
+                | ("memsup", "get_sysmem_high_watermark")
+                | ("memsup", "get_procmem_high_watermark")
+                | ("memsup", "get_helper_timeout")
+                | ("disksup", "get_check_interval")
+                | ("disksup", "get_almost_full_threshold")
+        )
+}
+
 /// One scheduler slot's worth of bytecode dispatch over a single process.
 ///
 /// Borrows the running `ProcessImpl`, the current module, the BIF table, and
@@ -16678,6 +16693,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !dreamvm_bif_os_mon::OS_MON_MODULES.contains(&module_name) {
             return None;
         }
+
+        // The native service owns the same application-config lifecycle as
+        // OTP's memsup/disksup gen_servers. `init/1` snapshots validated app
+        // env into this VM. Before startup, getters read current app env while
+        // setters validate and return `ok` without retaining their value.
+        if module_name == "os_mon" && func_name == "init" && dest_arity == 1 {
+            self.refresh_os_mon_config(true);
+        } else if is_os_mon_config_getter(module_name, func_name, dest_arity)
+            && !dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+                state.config_is_running()
+            })
+        {
+            self.refresh_os_mon_config(false);
+        }
+
         let bif_table = self.bif_table;
         // Recognised native MFA -> route to the /proc backend (synchronous;
         // /proc reads never Trap). Unrecognised function -> fall through.
@@ -16694,11 +16724,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // backend, which owns the `{Total, Alloc, Worst}` shape. Without a table
         // (direct-dispatch tests) fall through: the bare BIF yields `undefined`.
         // OTP source: `memsup.erl::get_worst_memory_user/0`.
-        if module_name == "memsup"
-            && func_name == "get_memory_data"
-            && dest_arity == 0
-            && let Some(worst) = self.memsup_worst_process_term()
-        {
+        if module_name == "memsup" && func_name == "get_memory_data" && dest_arity == 0 {
+            let system_only = dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+                state.memsup_system_only()
+            });
+            let worst = if system_only {
+                Term::atom(
+                    erly_symbols::Atom::from_utf8(b"undefined")
+                        .expect("static os_mon atom is valid"),
+                )
+            } else if let Some(worst) = self.memsup_worst_process_term() {
+                worst
+            } else {
+                // The bare BIF owns the no-process-table fallback.
+                return Some(match self.dispatch_bif(bif_ref, &args) {
+                    NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
+                    NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
+                    _ => unreachable!("os_mon memory-data BIF is synchronous"),
+                });
+            };
             let result = dreamvm_bif_os_mon::memsup_memory_data_tuple(worst);
             return Some(self.finish_intercept_value(result, is_tail));
         }
@@ -16716,6 +16760,40 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
         })
+    }
+
+    fn refresh_os_mon_config(&self, running: bool) {
+        let env = self.proc_ctx.as_ref().and_then(|ctx| {
+            let registry = ctx.ets_registry.as_ref()?;
+            let get = |key: &'static str| {
+                application_env_value(
+                    ctx.atom_table,
+                    registry,
+                    self.process.pid.inner(),
+                    "os_mon",
+                    key,
+                )
+                .ok()
+                .flatten()
+            };
+            Some(dreamvm_bif_os_mon::OsMonitorEnv {
+                memory_check_interval: get("memory_check_interval"),
+                memsup_helper_timeout: get("memsup_helper_timeout"),
+                system_memory_high_watermark: get("system_memory_high_watermark"),
+                process_memory_high_watermark: get("process_memory_high_watermark"),
+                memsup_system_only: get("memsup_system_only"),
+                disk_space_check_interval: get("disk_space_check_interval"),
+                disk_almost_full_threshold: get("disk_almost_full_threshold"),
+            })
+        });
+        let config = dreamvm_bif_os_mon::config_from_env(env.unwrap_or_default());
+        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+            if running {
+                state.start_config(config);
+            } else {
+                state.cache_stopped_config(config);
+            }
+        });
     }
 
     /// The `{WorstPid, Bytes}` tuple for `memsup:get_memory_data/0` -- the live

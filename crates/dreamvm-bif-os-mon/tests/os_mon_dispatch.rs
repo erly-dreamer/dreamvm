@@ -10,7 +10,13 @@
 
 use dreamvm_bif_os_mon::{BifTable, read_loadavg, sunify};
 use dreamvm_error::NativeOutcome;
+use dreamvm_resources::os_monitor::OsMonitorConfig;
 use dreamvm_term::{ReprView, Term};
+use erly_symbols::Atom;
+
+fn atom_term(name: &str) -> Term {
+    Term::atom(Atom::from_utf8(name.as_bytes()).expect("ASCII atom"))
+}
 
 /// Dispatch an os_mon MFA through the registered table with the given args.
 fn call(table: &BifTable, module: &str, function: &str, args: &[Term]) -> Term {
@@ -64,6 +70,13 @@ fn as_int(t: &Term) -> i64 {
     match t.view() {
         ReprView::Int(n) => n,
         other => panic!("expected integer, got {other:?}"),
+    }
+}
+
+fn as_atom(t: &Term) -> &str {
+    match t.view() {
+        ReprView::Atom(atom) => atom.atom().as_str(),
+        other => panic!("expected atom, got {other:?}"),
     }
 }
 
@@ -559,4 +572,70 @@ fn memsup_get_check_interval_returns_otp_default() {
         as_int(&call0(&table, "memsup", "get_check_interval")),
         60_000
     );
+}
+
+#[test]
+fn running_service_configuration_is_mutable_and_validated() {
+    dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+        state.start_config(OsMonitorConfig::default());
+    });
+    let table = BifTable::new();
+
+    assert_eq!(
+        as_atom(&call(
+            &table,
+            "memsup",
+            "set_check_interval",
+            &[Term::int(2)],
+        )),
+        "ok"
+    );
+    assert_eq!(
+        as_int(&call0(&table, "memsup", "get_check_interval")),
+        120_000
+    );
+    assert_eq!(
+        as_atom(&call(
+            &table,
+            "memsup",
+            "set_sysmem_high_watermark",
+            &[Term::float(0.371)],
+        )),
+        "ok"
+    );
+    assert_eq!(
+        as_int(&call0(&table, "memsup", "get_sysmem_high_watermark")),
+        37
+    );
+    assert_eq!(
+        as_atom(&call(
+            &table,
+            "disksup",
+            "set_check_interval",
+            &[Term::tuple(vec![atom_term("second"), Term::int(7)])],
+        )),
+        "ok"
+    );
+    assert_eq!(
+        as_int(&call0(&table, "disksup", "get_check_interval")),
+        7_000
+    );
+    assert_eq!(
+        as_atom(&call(
+            &table,
+            "disksup",
+            "set_almost_full_threshold",
+            &[Term::float(0.374)],
+        )),
+        "ok"
+    );
+    assert_eq!(
+        as_int(&call0(&table, "disksup", "get_almost_full_threshold")),
+        37
+    );
+
+    let invalid = table
+        .lookup("memsup", "set_check_interval", 1)
+        .expect("setter registered");
+    assert!(table.dispatch(invalid, &[Term::int(0)]).is_err());
 }
