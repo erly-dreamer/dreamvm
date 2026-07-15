@@ -1,27 +1,68 @@
-//! Build-time helpers for applications that embed BEAM code in a Rust binary.
+//! Package a compiled BEAM application for inclusion in a Rust executable.
 //!
-//! [`pack_application`] turns an already-built OTP application directory into
-//! the same deterministic archive used by `dreamvm build`. The directory must
-//! contain `ebin/<name>.app`, its compiled `.beam` modules, and optionally a
-//! `priv` tree. The resulting bytes can be included in the executable and
-//! passed to `dreamvm_native::EmbeddedApplication::from_zip_bytes`.
+//! Add `dreamvm-build` to `[build-dependencies]`, then call
+//! [`pack_application`] after `erlc`, Mix, rebar3, Gleam, or another tool has
+//! produced an OTP application directory. The archive uses the same format as
+//! `dreamvm build` and is checked with DREAM's runtime validator.
 //!
-//! This crate packages build output; it does not choose or run an Erlang,
-//! Elixir, or Gleam compiler. Keeping compilation separate lets Cargo projects
-//! use `erlc`, rebar3, Mix, Gleam, or another producer without teaching DREAM a
-//! second project model.
+//! # Package the application in `build.rs`
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use std::path::{Path, PathBuf};
+//!
+//! println!("cargo:rerun-if-changed=beam");
+//!
+//! // Compile the language project before this step. The selected directory is
+//! // the application root: it contains ebin/my_app.app and optional priv/.
+//! let application_root = Path::new("target/beam/my_app");
 //! let archive = dreamvm_build::pack_application(
 //!     "my_app",
 //!     "1.2.3",
-//!     "target/beam/my_app",
+//!     application_root,
 //! )?;
-//! std::fs::write(std::path::Path::new(&std::env::var("OUT_DIR")?).join("my_app.zip"), archive)?;
+//! let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR is not set")?);
+//! std::fs::write(out_dir.join("my_app.zip"), archive)?;
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! At runtime, include that file and validate it through the `dreamvm-native`
+//! facade:
+//!
+//! ```rust,ignore
+//! use dreamvm_native::prelude::*;
+//!
+//! let application = EmbeddedApplication::from_zip_bytes(
+//!     "my_app",
+//!     "1.2.3",
+//!     include_bytes!(concat!(env!("OUT_DIR"), "/my_app.zip")).as_slice(),
+//! )?;
+//! let applications = ApplicationBundle::new([application])?;
+//! ```
+//!
+//! Pass the bundle to `RuntimeBundle::minimal`, `RuntimeBundle::otp`, or
+//! `RuntimeBundle::elixir` according to the application's dependencies.
+//! `minimal` is suitable only when the complete application graph needs no OTP
+//! or Elixir library modules.
+//!
+//! `root` is the application subdirectory produced by the language tool, not
+//! necessarily the project root. It must contain `ebin/<name>.app`; files below
+//! `ebin` and an optional `priv` directory are included recursively. A Mix or
+//! rebar3 build commonly places that shape below `_build/<profile>/lib/<name>`;
+//! Gleam produces the same OTP layout below its Erlang build directory.
+//!
+//! One call packages one application. It does not discover the applications
+//! named in the `.app` dependency list. Package each dependency and add every
+//! archive to the [`ApplicationBundle`](https://docs.rs/dreamvm-native/latest/dreamvm_native/embed/struct.ApplicationBundle.html),
+//! or use `dreamvm build` when manifest-driven compilation and dependency
+//! discovery are a better fit. Compiler tools are build-time inputs; the
+//! resulting archive does not need them at runtime.
+//!
+//! This crate has no Cargo features. Native libraries and executable port
+//! resources may be copied as files, but packaging alone does not make them
+//! runnable. See the repository's `examples/embedded-rules` project for a
+//! checked build script and clean-copy runtime test.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -65,10 +106,16 @@ pub enum PackApplicationError {
 
 /// Package one built OTP application into DREAM's deterministic archive format.
 ///
-/// `root` contains `ebin/` and may contain `priv/`. Only regular files are
-/// accepted. The `.app` resource, generated index, paths, sizes, and declared
-/// identity are checked with the same validator used when a VM installs the
-/// archive.
+/// `root` is one application directory, not a release or project directory. It
+/// contains `ebin/<name>.app` and may contain `priv/`. Files under those two
+/// trees are included recursively; sibling directories such as `src`,
+/// `include`, and project build metadata are not included. Only regular files
+/// are accepted.
+///
+/// This function does not invoke a language compiler or follow application
+/// dependencies. The `.app` resource, generated index, paths, sizes, and
+/// declared identity are checked with the same validator used when a VM
+/// installs the archive.
 ///
 /// The returned bytes are stable when the file contents are unchanged; host
 /// timestamps and permissions do not enter the archive.
@@ -334,6 +381,30 @@ mod tests {
         let second = pack_application("probe", "1.0.0", root.path()).unwrap();
         assert_eq!(first, second);
         EmbeddedApplication::from_zip_bytes("probe", "1.0.0", first).unwrap();
+    }
+
+    #[test]
+    fn only_ebin_and_priv_are_packaged() {
+        let root = application_tree();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/probe.erl"), b"not embedded").unwrap();
+        std::fs::write(root.path().join("README.md"), b"not embedded").unwrap();
+
+        let bytes = pack_application("probe", "1.0.0", root.path()).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let paths = (0..archive.len())
+            .map(|index| archive.by_index(index).unwrap().name().to_owned())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            paths,
+            [
+                ".dreamvm/index",
+                "ebin/probe.app",
+                "ebin/probe.beam",
+                "priv/message.txt",
+            ]
+        );
     }
 
     #[test]

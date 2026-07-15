@@ -15,15 +15,30 @@ own `build.rs`. The application chooses how to produce its BEAM files: direct
 tree. Runtime code consumes the bytes through
 `dreamvm_native::EmbeddedApplication` and `ApplicationBundle`.
 
-For a manifest-driven application or a complete OTP/Elixir runtime, use
-`dreamvm build`. The CLI calls this packer after it compiles language projects
-and applies runtime-profile dependency checks. This crate deliberately does
-not duplicate those project or runtime policies.
+The input is the application subdirectory containing `ebin/<name>.app`, not
+necessarily the language project's root. Mix and rebar3 commonly place this
+shape below `_build/<profile>/lib/<name>`; Gleam produces the same OTP layout
+below its Erlang build directory. A direct `erlc` build can create the shape in
+Cargo's `OUT_DIR` and copy its `.app` resource alongside the compiled modules.
+
+One call packages one application. It does not follow the applications named
+in the `.app` dependency list. A hand-written build script packages every
+application separately and constructs one runtime `ApplicationBundle` from
+the resulting archives.
+
+This crate does not build OTP or Elixir runtime archives. A Rust embedder
+selects those separately through `RuntimeBundle`. For a manifest-driven build,
+use `dreamvm build`; the CLI calls this packer after it compiles language
+projects, discovers application output, and applies runtime-profile dependency
+checks. The crate deliberately does not duplicate those project or runtime
+policies.
 
 ## Archive contract
 
 - The root contains `ebin/<name>.app`, compiled modules, and optional `priv`
   files.
+- Only the `ebin` and `priv` trees enter the archive. Source, include, project
+  configuration, and other siblings are left out.
 - Inputs must be regular files and directories with UTF-8 paths. Symlinks and
   other filesystem objects are rejected.
 - Paths, file counts, individual sizes, and aggregate size use the limits in
@@ -33,6 +48,8 @@ not duplicate those project or runtime policies.
 - Output order, timestamps, modes, and compression settings are deterministic.
 - Native libraries and executable port resources are not made runnable by
   packaging them. Their target-aware materialization remains CLI backlog work.
+- The crate has no Cargo features and does not invoke compiler tools. Those are
+  chosen and run by the application's build script.
 
 ## Verification
 
