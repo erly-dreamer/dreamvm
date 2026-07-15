@@ -67,14 +67,15 @@ the current path, then copy each module:
 mise exec -- erl -noshell -eval 'io:put_chars(code:which(gen_server)), halt().'
 ```
 
-### 3. Oracle TOML files (intentional diff = OTP behaviour change)
+### 3. Oracle artifacts (intentional diff = OTP behaviour change)
 
-Nineteen crates have committed oracle files under `tests/oracles/`:
+The following crates have committed oracle artifacts:
 
 - `dreamvm-bif-erlang` -- `bif_oracle.toml`, `zlib_oracle.toml`
 - `dreamvm-interp` -- `interp_oracle.toml`
 - `dreamvm-process` -- `process_oracle.toml`
 - `dreamvm-mailbox` -- `mailbox_oracle.toml`
+- `dreamvm-messaging` -- `tests/fixtures/messaging_oracle.etf`
 - `dreamvm-sched` -- `gc_stress_oracle.toml`
 - `dreamvm-bif-lists` -- `lists_oracle.toml`
 - `dreamvm-bif-maps` -- `maps_oracle.toml`
@@ -93,6 +94,12 @@ Nineteen crates have committed oracle files under `tests/oracles/`:
 Run `cargo xtask gen-all-oracles` after updating the pin.  Each
 generator drives the real OTP toolchain and compares against the
 committed oracle; divergences are printed.
+
+Regenerate the messaging ETF transcript with `cargo xtask
+gen-messaging-oracle`, then update its `tests/fixtures/.provenance.toml` OTP
+version. Review the stable protocol projection with `cargo xtask
+gen-messaging-oracle --verify`; raw pids, refs, node names, and connection ids
+are expected to change.
 
 For spot-check oracles (most of the above): the generators report
 pass/fail but do not rewrite the oracle file.  If an oracle diverges

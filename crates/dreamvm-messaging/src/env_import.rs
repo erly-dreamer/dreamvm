@@ -210,6 +210,8 @@ fn atom(name: &str) -> erly_symbols::Atom {
 mod tests {
     use super::*;
 
+    const OTP_TRANSCRIPT: &[u8] = include_bytes!("../tests/fixtures/messaging_oracle.etf");
+
     const WEIGHT: BeamImportRegistration = BeamImportRegistration {
         module: "Elixir.Tokenboard.Rules",
         function: "weight",
@@ -230,6 +232,31 @@ mod tests {
         ]);
         let mut exception = Exception::undef_no_interner();
         exception.captured_stack = Some(Box::new(Term::cons(frame, Term::nil())));
+        exception
+    }
+
+    fn otp_undef_exception() -> Exception {
+        let transcript = dreamvm_etf::binary_to_term(OTP_TRANSCRIPT)
+            .expect("decode the committed OTP messaging transcript");
+        let mut cursor = &transcript;
+        let undef = loop {
+            let ReprView::Cons(entry, tail) = cursor.view() else {
+                panic!("OTP messaging transcript must contain an undef entry");
+            };
+            let ReprView::Tuple(fields) = entry.view() else {
+                panic!("OTP messaging transcript entries must be tuples");
+            };
+            if fields[0].as_atom().map(|atom| atom.atom().as_str()) == Some("undef") {
+                break &fields[1];
+            }
+            cursor = tail;
+        };
+        let ReprView::Tuple(fields) = undef.view() else {
+            panic!("OTP undef capture must be {{Class, Reason, Stacktrace}}");
+        };
+        assert!(is_atom(&fields[0], "error"));
+        let mut exception = Exception::error(fields[1].clone());
+        exception.captured_stack = Some(Box::new(fields[2].clone()));
         exception
     }
 
@@ -315,6 +342,26 @@ mod tests {
             classify(&exception, &WEIGHT),
             ImportError::Undef { .. }
         ));
+    }
+
+    /// OTP reports the missing target as the first stack frame, with the
+    /// argument list in position three. The import boundary uses that exact
+    /// frame to distinguish a stale target from an undef raised deeper inside
+    /// a valid callee.
+    #[test]
+    fn otp_undef_stack_names_the_missing_import_target() {
+        match classify(&otp_undef_exception(), &WEIGHT) {
+            ImportError::Undef {
+                module,
+                function,
+                arity,
+            } => {
+                assert_eq!(module, WEIGHT.module);
+                assert_eq!(function, WEIGHT.function);
+                assert_eq!(arity, WEIGHT.arity);
+            }
+            other => panic!("OTP's missing-MFA stack must classify as Undef, got {other:?}"),
+        }
     }
 
     #[test]

@@ -93,6 +93,10 @@ Oracle generation + verification (ADR 0008):
     `gen-distribution-oracle`, `gen-zlib-oracle`, `gen-jiffy-oracle`
     (conditionally live; builds jiffy from source, skips gracefully when
     the build env is absent; reads its input set from the committed TOML).
+  - `gen-messaging-oracle` captures the actual OTP mailbox messages used by
+    the `dreamvm-messaging` differential as one ETF transcript. Its `--verify`
+    mode compares a stable protocol projection because runtime pids, refs,
+    node names, and connection ids are intentionally opaque.
   - `gen-maps-oracle` is the next conversion target but is blocked: its
     inputs are not in the TOML (`args = []`) -- the consuming test builds
     each map keyed by an `oracle_tag`, so a TOML-only regenerator cannot

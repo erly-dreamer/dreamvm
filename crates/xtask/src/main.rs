@@ -227,6 +227,13 @@ fn main() {
         Some("gen-interp-oracle") => exit_on_err(oracle::gen_interp_oracle()),
         Some("gen-process-oracle") => exit_on_err(oracle::gen_process_oracle()),
         Some("gen-mailbox-oracle") => exit_on_err(oracle::gen_mailbox_oracle()),
+        Some("gen-messaging-oracle") => {
+            if args.any(|arg| arg == "--verify") {
+                exit_on_err(oracle::verify_messaging_oracle())
+            } else {
+                exit_on_err(oracle::gen_messaging_oracle())
+            }
+        }
         Some("gen-gc-oracle") => exit_on_err(oracle::gen_gc_oracle()),
         Some("gen-lists-oracle") => exit_on_err(oracle::gen_lists_oracle()),
         Some("gen-maps-oracle") => exit_on_err(oracle::gen_maps_oracle()),
@@ -306,6 +313,9 @@ fn usage() {
     eprintln!("  gen-interp-oracle  regenerate the interp oracle from pinned OTP (full)");
     eprintln!("  gen-process-oracle spot-check the process-lifecycle oracle against pinned OTP");
     eprintln!("  gen-mailbox-oracle regenerate the mailbox oracle from pinned OTP (full)");
+    eprintln!(
+        "  gen-messaging-oracle capture OTP mailbox protocol messages as ETF; --verify checks drift"
+    );
     eprintln!(
         "  gen-gc-oracle      regenerate gc_stress oracle from pinned OTP (full; gc_accounting curated)"
     );

@@ -34,7 +34,7 @@ in higher layers.
 
 `classify` accepts all three `gen:reply_tag()` forms used by OTP:
 
-- `{FromPid, Ref}`, used by the local call path without a timeout; and
+- `{FromPid, Ref}`, used by the local call path without a timeout;
 - `{FromPid, [alias | Ref]}`, used by timeout-aware and remote call paths;
 - `{FromPid, [[alias | Ref] | Extra]}`, used by `gen_server:multi_call/4`.
 
@@ -110,3 +110,18 @@ Unit tests cover envelope classification, preservation of foreign terms,
 destination conversion, reply wire shapes, and kernel-event gating. The
 `tests/tribunal.rs` trybuild suite checks the `Request` derive and the owned
 delivery guarantees at compile time.
+
+`tests/oracle.rs` reads a committed ETF transcript captured from OTP 29.0.1.
+It passes the messages emitted by `gen:call`, `gen:send_request`,
+`gen_server:multi_call/4`, `pg:monitor/1`, and `net_kernel:monitor_nodes/2`
+directly to the classifier. The test checks reply routing and tag preservation,
+pg subscription identity, and the map form of node topology info. The inline
+import tests also classify the transcript's real `error:undef` stack, including
+its top MFA and argument-list form.
+
+Regenerate the transcript with `cargo xtask gen-messaging-oracle`. Because pids,
+refs, connection ids, and generated escript module names vary between runs,
+`cargo xtask gen-messaging-oracle --verify` compares a stable structural
+projection against a fresh OTP capture. Malformed node-info messages cannot be
+emitted by `net_kernel`; constructed unit tests cover that defensive input
+boundary and verify that malformed messages fall through as foreign terms.

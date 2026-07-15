@@ -23,6 +23,8 @@ dreamvm-nif-derive = { path = "../dreamvm-nif-derive" }
 [dev-dependencies]
 # Compile-pass and compile-fail coverage for the derive and ownership contract.
 trybuild = { workspace = true }
+# Decode the committed OTP transcript into the same terms the mailbox sees.
+dreamvm-etf = { path = "../dreamvm-etf" }
 
 [lints]
 workspace = true

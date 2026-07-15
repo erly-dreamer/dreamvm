@@ -1,0 +1,8 @@
+otp_version = "29.0.1"
+generator = "cargo xtask gen-messaging-oracle"
+source = "messaging_oracle.escript"
+output = "messaging_oracle.etf"
+
+# The transcript contains real OTP-emitted messages. Its pids, refs, node name,
+# connection id, and escript frame names vary between runs. The generator's
+# verify mode compares their stable protocol projection instead of bytes.

@@ -685,12 +685,6 @@ means isolation is incomplete).
 
 ## 6. Test-suite work
 
-- **[BEAM-compat]** Add a focused messaging differential for OTP-owned wire
-  shapes. Cover all three `gen:reply_tag()` forms (including
-  `gen_server:multi_call/4`'s nested alias tag), malformed and valid
-  `net_kernel:monitor_nodes/2` info, and `pg` subscription deltas. The Rust
-  classifier has source-backed structural tests, but these public mailbox
-  contracts should also run against the pinned OTP producer.
 - **[BEAM-compat]** Add the `dreamvm-loader` differential oracle required by
   ADR 0008: generate a stable, reviewable projection of
   `beam_disasm:file/1` for curated real fixtures with the pinned OTP, then
