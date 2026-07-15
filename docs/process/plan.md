@@ -18,23 +18,20 @@ characteristics while pre-1.0 changes are still inexpensive. Packaging beyond
 the representative checked workflows follows those contracts and the VM
 performance program.
 
-The working restart kit and omission list live in
-`~/dreamvm-v0.8-finish-line/`. They are session memory, not an authoritative
-specification. The code, tests, ADRs, and maintained documentation in this
-repository remain authoritative.
-
 ## Baseline
 
 v0.7.0 is tagged. The normal `just gate` now includes an external consumer
 workspace that verifies the one-dependency SDK facade. Canonical process
 identities compose across spawn, messaging, codecs, `Node`, and `Fiber`, and
 public SDK errors use standard Rust error contracts with inspectable sources.
-The default prelude is application-facing: typed services and raw ETF
-`GenServer` callbacks start through `Node`, while scheduler-level spawn
+The SDK surface is application-facing. Reusable Rust services use
+`ServiceSpec`, one already-constructed typed value can use `ServiceStart`, and
+raw ETF callbacks stay on the named process surface; scheduler-level spawn
 plumbing stays in its owning runtime crate. `OwnedTerm` keeps arbitrary detached
 BEAM values nameable without exposing the VM's packed term word, including
 heterogeneous async and blocking eval calls. Host-side process handles are
-scoped to the VM that created them, and multiple `Vm` instances may run
+scoped to the VM that created them and can await an exact BEAM monitor reason
+without becoming owning join handles. Multiple `Vm` instances may run
 concurrently with independent lifecycle and VM state.
 
 `dreamvm build` selects explicit minimal, OTP, or Elixir runtime contents and

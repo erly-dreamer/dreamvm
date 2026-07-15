@@ -226,14 +226,15 @@ Current quality-of-life candidates:
   distinguish a baseline-only OTP operation from one that reports work or
   yields; do not substitute the cost of a registered fallback stub.
 - **Bulk-BIF continuation residuals.** The process-owned CPU continuation seam
-  and `jiffy:encode/{1,2}` are complete: each slice charges completed work,
-  retained terms are GC roots, and a real-BEAM interleaving test distinguishes
-  yielding from post-return debt. `jiffy:decode/{1,2}` still validates
-  `{bytes_per_red, N}` and `{bytes_per_iter, N}` without making parsing
-  incremental. Preserve its exact value and error-position differentials while
-  making the parser and error locator resumable. Audit other operations whose
-  pinned OTP implementation traps and migrate only those needing a tighter
-  single-turn bound.
+  and `jiffy:encode/{1,2}` and `jiffy:decode/{1,2}` are complete: slices charge
+  completed work, retained terms are GC roots, and real-BEAM interleaving tests
+  distinguish yielding from post-return debt. Decode keeps explicit parser,
+  iolist, token, and term-construction state instead of rescanning its prefix.
+  Completed numeric conversion, one `dedupe_keys` key hash/copy, and canonical
+  `return_maps` construction remain indivisible operations; the jiffy crate
+  scope names their bounds. Audit other operations whose pinned OTP
+  implementation traps and migrate only those needing a tighter single-turn
+  bound.
 - **Async BIFs as `spawn(M, F, A)` targets.** The spawn-target shortcut now
   carries CPU-yielding BIFs through the normal continuation path. It still
   treats an async `Trap`, mailbox await, or higher-order outcome as a normal
@@ -404,12 +405,13 @@ steward directive; executions land v0.8-parallel / v0.9). The shelf:
   charlist build at trap resume (~2.7x -> ~1.7x; conditional
   provably-safe skip on the cross-process copy seam; task #66,
   route with #59).
-- jiffy residual (2.09x ins / 2.81x cyc after the borrow-encode +
-  Term-native decode landed): the structural remainder is (a) the
-  term-build ARENA seam below, (b) a hand-written Term-native JSON
-  parser retiring serde_json's arbitrary_precision token dispatch
-  (~10-12%; risk to the {Pos,Atom} error taxonomy -- design-first),
-  (c) a fast decode path for the return_maps option shape.
+- jiffy residual: the hand-written Term-native JSON parser has replaced
+  serde_json's arbitrary-precision decode path while preserving the pinned
+  `{Pos, Atom}` differential. The earlier 2.09x-instruction / 2.81x-cycle
+  measurement predates that change and must be remeasured before selecting a
+  new lever. The known structural candidates are the term-build arena below
+  and the final canonical `return_maps` construction; do not optimize from the
+  stale ratio.
 - **Term-build arena (the converged structural seam; task #59).**
   Three lanes now point at per-node boxed_alloc where OTP bump-heap
   builds: jiffy profile (21.6% boxed_alloc), msgcopy decomposition

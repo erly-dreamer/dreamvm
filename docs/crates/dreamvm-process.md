@@ -175,9 +175,9 @@ existing processes, while a later relaxation cannot erase a process's own
 tighter choice. `ProcessSummary` reports both current pending counts and these
 effective limits. Bytecode processes, fibers, Rust process hosts, and the
 native-only kernel all enforce the same lookup. When both VM defaults are
-unbounded and no resident process has local constraints, a table-local key set
-keeps the scheduler check on its constant-time fast path. When defaults are
-unbounded but local constraints exist, enforcement visits only those processes.
+unbounded and no resident process has local constraints, the scheduler skips
+the process lookup. When defaults are unbounded but local constraints exist,
+enforcement visits only those processes.
 
 Same-scheduler delivery must ingest older staged entries before appending a new
 direct entry. This prevents migration from reordering two sends from the same

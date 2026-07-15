@@ -427,9 +427,9 @@ bounds:
 
 A zero queue cap disables the DREAM-specific bound. Sibling schedulers share
 the VM defaults, and process-local constraints compose by taking the tighter
-finite value. Caps apply to
-bytecode processes and every native home, including native-only VMs; complete
-pending counts remain process-owned across host bridge channels. Enforcement
+finite value. Caps apply to bytecode processes and every native home, including
+native-only VMs; complete pending counts remain process-owned across host
+bridge channels. Enforcement
 never silently drops or reorders messages or signals. Termination follows the
 normal exit cascade so links, monitors, resource ownership, and reporting
 remain consistent.
