@@ -31,6 +31,10 @@ use crate::types::{
 /// Reply is a list of `{Name, Description, Vsn}` 3-tuples. `Description` and
 /// `Vsn` arrive as charlists or binaries.
 ///
+/// Returns `Err(AppRuntimeError::BadRpc)` for a `{badrpc, Reason}` envelope.
+/// Returns `Err(AppRuntimeError::DecodeKey)` for a malformed entry tuple
+/// (wrong arity, non-atom name, or undecodable string).
+///
 /// Reference: `lib/kernel/src/application.erl::which_applications/0` spec,
 /// lines 710-716.
 pub fn parse_which_applications_reply(
@@ -93,6 +97,10 @@ pub fn parse_loaded_applications_reply(
 /// Reply is a list of `{atom(), term()}` 2-tuples. Returns `[]` for
 /// unknown / unloaded applications; the BIF does not distinguish.
 ///
+/// Returns `Err(AppRuntimeError::BadRpc)` for a `{badrpc, Reason}` envelope.
+/// Returns `Err(AppRuntimeError::DecodeKey)` for a malformed proplist pair
+/// (non-2-tuple or non-atom key).
+///
 /// Reference: `lib/kernel/src/application.erl::get_all_env/1` spec,
 /// lines 948-953.
 pub fn parse_get_all_env_reply(
@@ -129,6 +137,13 @@ pub fn parse_get_all_env_reply(
 ///
 /// `undefined` -> `Ok(None)`.
 /// `{ok, [{Key, Val},...]}` -> `Ok(Some(AppKeys))`.
+///
+/// Returns `Err(AppRuntimeError::BadRpc)` for a `{badrpc, Reason}` envelope.
+/// Returns `Err(AppRuntimeError::DecodeKey)` with `GetAllKeyShape` when the
+/// outer `{ok, [...]}` envelope is malformed, or with `GetAllKey(key)` when a
+/// specific spec key's value does not decode. Unknown keys (vendor-specific,
+/// OTP-version drift) are preserved in [`AppKeys::other`] rather than
+/// rejected.
 ///
 /// Reference: `lib/kernel/src/application.erl::get_all_key/1` spec,
 /// lines 996-1002.
@@ -307,6 +322,11 @@ pub fn parse_get_all_key_reply(
 /// `undefined` -> `Ok(None)`.
 /// `{ok, Name}` -> `Ok(Some(Name))`.
 ///
+/// Returns `Err(AppRuntimeError::BadRpc)` for a `{badrpc, Reason}` envelope.
+/// Returns `Err(AppRuntimeError::UnexpectedReply)` when the shape is neither
+/// `undefined` nor `{ok, Atom}`. Returns `Err(AppRuntimeError::DecodeKey)`
+/// when the value is not an atom.
+///
 /// Reference: `lib/kernel/src/application.erl::get_application/1` spec,
 /// lines 1017-1024.
 pub fn parse_get_application_reply(
@@ -355,6 +375,11 @@ pub fn parse_get_application_reply(
 ///
 /// `undefined` -> `Ok(None)`.
 /// `{ok, Value}` -> `Ok(Some(ApplicationKeyValue))` decoded per key.
+///
+/// Returns `Err(AppRuntimeError::BadRpc)` for a `{badrpc, Reason}` envelope.
+/// Returns `Err(AppRuntimeError::UnexpectedReply)` when the shape is neither
+/// `undefined` nor `{ok, Value}`. Returns `Err(AppRuntimeError::DecodeKey)`
+/// when the value does not match the declared shape for `key`.
 ///
 /// Reference: `lib/kernel/src/application.erl::get_key/2` spec,
 /// lines 972-978.

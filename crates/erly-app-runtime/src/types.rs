@@ -211,7 +211,8 @@ pub struct AppKeys {
     pub registered: Option<Vec<Atom>>,
     /// `included_applications`: `[atom()]`.
     pub included_applications: Option<Vec<Atom>>,
-    /// `optional_applications`: `[atom()]` (OTP-24+).
+    /// `optional_applications`: `[atom()]` (OTP-26+; absent on older peers
+    /// surfaces as a missing key, not an error).
     pub optional_applications: Option<Vec<Atom>>,
     /// `applications`: `[atom()]`.
     pub applications: Option<Vec<Atom>>,

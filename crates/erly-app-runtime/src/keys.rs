@@ -38,8 +38,9 @@ pub enum ApplicationKey {
     /// `maxP`: `integer() | infinity`. Maximum processes (deprecated;
     /// the BIF still accepts the key but the value is ignored).
     MaxP,
-    /// `maxT`: `integer() | infinity`. Maximum time the application is
-    /// allowed to spend stopping (milliseconds).
+    /// `maxT`: `integer() | infinity`. Maximum time, in milliseconds, that
+    /// the application is allowed to run. After the specified time, the
+    /// application terminates automatically.
     MaxT,
     /// `registered`: `[atom()]`. Registered names.
     Registered,
