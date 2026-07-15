@@ -104,7 +104,7 @@ request delivery. An absent pid or name returns
 shared deadline. It returns one `MultiCallOutcome` per input, in the same order:
 
 ```rust
-for outcome in node.multi_call(destinations, request, timeout).await {
+for outcome in node.multi_call(&destinations, request, timeout).await {
     let (destination, result) = outcome.into_parts();
     match result {
         Ok(reply) => use_reply(destination, reply),
@@ -112,6 +112,11 @@ for outcome in node.multi_call(destinations, request, timeout).await {
     }
 }
 ```
+
+`multi_call` accepts any iterator of destinations. Borrowed `NodeDest` values,
+process handles, local names, and `{name, node}` pairs are converted for you,
+so sharing an existing collection does not require a second allocation or a
+manual clone loop.
 
 The result keeps the full `CallError`, including resolution, dispatch, timeout,
 closed-channel, invalid-reply, and decode failures. `multi_call_blocking` has

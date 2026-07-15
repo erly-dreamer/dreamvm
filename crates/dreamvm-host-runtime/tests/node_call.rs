@@ -12,8 +12,8 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    CallError, MultiCallOutcome, Node, NodeDest, SchedulerRuntime, SpawnError, ThreadTierPool,
-    spawn_gen_server,
+    CallError, IntoNodeDest, MultiCallOutcome, Node, NodeDest, SchedulerRuntime, SpawnError,
+    ThreadTierPool, spawn_gen_server,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::Request;
@@ -54,6 +54,35 @@ fn int_of(t: &EtfTerm) -> i64 {
         EtfTerm::Integer(n) => i64::from(*n),
         other => panic!("expected an integer, got {other:?}"),
     }
+}
+
+#[test]
+fn borrowed_destinations_convert_without_manual_cloning() {
+    let name = atom("service");
+    let node_name = atom("dream@host");
+
+    assert!(matches!(
+        (&name).into_node_dest(),
+        NodeDest::Name(converted) if converted == name
+    ));
+    assert!(matches!(
+        (&name, &node_name).into_node_dest(),
+        NodeDest::NameOnNode(converted_name, converted_node)
+            if converted_name == name && converted_node == node_name
+    ));
+
+    let pair = (name.clone(), node_name.clone());
+    assert!(matches!(
+        (&pair).into_node_dest(),
+        NodeDest::NameOnNode(converted_name, converted_node)
+            if converted_name == name && converted_node == node_name
+    ));
+
+    let destination = NodeDest::Name(name.clone());
+    assert!(matches!(
+        (&destination).into_node_dest(),
+        NodeDest::Name(converted) if converted == name
+    ));
 }
 
 /// A multi-thread runtime so the gen_server drive task makes progress while the
@@ -292,7 +321,7 @@ async fn multi_call_scatters_and_gathers_partial_results() {
     ];
     let outcomes: Vec<MultiCallOutcome<i64>> = node
         .multi_call(
-            dests,
+            &dests,
             SumReq { a: 20, b: 22 },
             std::time::Duration::from_millis(250),
         )

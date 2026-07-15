@@ -703,21 +703,9 @@ impl IntoNodeDest for ProcessHandle {
     }
 }
 
-impl IntoNodeDest for &ProcessHandle {
-    fn into_node_dest(self) -> NodeDest {
-        NodeDest::Process(self.clone())
-    }
-}
-
 impl IntoNodeDest for SupervisorHandle {
     fn into_node_dest(self) -> NodeDest {
         NodeDest::Process(self.process)
-    }
-}
-
-impl IntoNodeDest for &SupervisorHandle {
-    fn into_node_dest(self) -> NodeDest {
-        NodeDest::Process(self.process.clone())
     }
 }
 
@@ -727,10 +715,26 @@ impl IntoNodeDest for Atom {
     }
 }
 
+impl<T> IntoNodeDest for &T
+where
+    T: IntoNodeDest + Clone,
+{
+    fn into_node_dest(self) -> NodeDest {
+        (*self).clone().into_node_dest()
+    }
+}
+
 #[cfg(feature = "beam")]
 impl IntoNodeDest for (Atom, Atom) {
     fn into_node_dest(self) -> NodeDest {
         NodeDest::NameOnNode(self.0, self.1)
+    }
+}
+
+#[cfg(feature = "beam")]
+impl IntoNodeDest for (&Atom, &Atom) {
+    fn into_node_dest(self) -> NodeDest {
+        NodeDest::NameOnNode(self.0.clone(), self.1.clone())
     }
 }
 
@@ -1505,7 +1509,10 @@ impl Node {
     /// completion order. Every failure retains the same [`CallError`] that
     /// an individual [`Self::call`] would return.
     ///
-    /// `req` is cloned once per dest, so `R: Clone`.
+    /// `dests` may be any iterator of values accepted by [`IntoNodeDest`]. This
+    /// includes borrowed process handles, names, and `NodeDest` values; callers
+    /// do not need to allocate a `Vec<NodeDest>` first. `req` is cloned once
+    /// per dest, so `R: Clone`.
     ///
     /// # Cancellation
     ///
@@ -1513,12 +1520,13 @@ impl Node {
     /// any later replies.
     pub async fn multi_call<R: Request + Clone>(
         &self,
-        dests: Vec<NodeDest>,
+        dests: impl IntoIterator<Item = impl IntoNodeDest>,
         req: R,
         timeout: Duration,
     ) -> Vec<MultiCallOutcome<R::Reply>> {
         let deadline = AsyncDeadline::new(timeout);
         let calls = dests.into_iter().map(|dest| {
+            let dest = dest.into_node_dest();
             let req = req.clone();
             async move {
                 let remaining = deadline.remaining();
@@ -1545,7 +1553,7 @@ impl Node {
     /// reply aliases finish normally and are not cancelled.
     pub fn multi_call_blocking<R: Request + Clone>(
         &self,
-        dests: Vec<NodeDest>,
+        dests: impl IntoIterator<Item = impl IntoNodeDest>,
         req: R,
         timeout: Duration,
     ) -> Vec<MultiCallOutcome<R::Reply>> {
@@ -1555,7 +1563,7 @@ impl Node {
         let mut outcomes: Vec<MultiCallSlot<R::Reply>> = dests
             .into_iter()
             .map(|destination| MultiCallSlot {
-                destination,
+                destination: destination.into_node_dest(),
                 result: None,
             })
             .collect();
