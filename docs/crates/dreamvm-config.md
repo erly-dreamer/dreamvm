@@ -1,49 +1,37 @@
 # dreamvm-config
 
-Status: ready (Z1 wired the pending consumer: `dreamvm daemon` drives
-`resolve` + the env tuple-collectors (`collect_env_tuples_from_sys_config` /
-`collect_env_tuples_from_app`) + `CliOverrides::from_vm_args` at boot order, and
-turns the `[dist]` TLS material into a `dreamvm_distribution::DistTlsConfig`.
-ADR 0012 retired `dreamvm-application`; env seeding now writes
-`{{env, App, Key}, Val}` ETS objects (via the boot script) into the `ac_tab`
-that the real OTP `application_controller.beam` owns. Release-readiness walk
-per ADR 0005 clean -- see the bottom-of-doc note.)
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
 
 DREAM's configuration surface. Two distinct concerns share this crate because
-they share the same precedence machinery and CLI wiring:
+they use the same precedence machinery and CLI wiring:
 
-1. **VM configuration (`dream.toml` -> `VmConfig`).** DREAM's own runtime knobs
-   (node name, cookie, scheduler/pool settings, code-path directories,
-   logging/crashdump defaults, dist port range). Parsed from `dream.toml`,
-   layered with CLI flags and environment variables.
-2. **OTP application-environment ingestion.** Turning parsed `sys.config` and
-   `.app` resources into `{{env, App, Key}, Val}` ETS objects seeded into the
-   application-environment table (`ac_tab`) at boot order, before the OTP boot
-   script starts each `application:start`. Post-ADR 0012 the real OTP
-   `application_controller.beam` runs in the interpreter and owns `ac_tab`
-   itself; this crate emits the env as tuples the boot path inserts after the
-   controller has created the table (see the ingestion note below).
+- **VM configuration (`dream.toml` -> `VmConfig`).** DREAM's own runtime knobs
+  (node name, cookie, scheduler/pool settings, code-path directories,
+  logging/crashdump defaults, dist port range). Parsed from `dream.toml`,
+  layered with CLI flags and environment variables.
+- **OTP application-environment ingestion.** Turning parsed `sys.config` and
+  `.app` resources into `{{env, App, Key}, Val}` ETS objects seeded into the
+  application-environment table (`ac_tab`) at boot order, before the OTP boot
+  script starts each `application:start`. The real OTP
+  `application_controller.beam` runs in the interpreter and owns `ac_tab`;
+  this crate emits tuples that the boot path inserts after the controller has
+  created the table.
 
-These are deliberately kept separate in semantics even though they live in one
-crate: `dream.toml` configures *the VM*; `sys.config` configures *the
-applications running on the VM*. Conflating them is a known footgun (a user
-expecting `dream.toml` to set `:phoenix` endpoint config would be wrong --
-that belongs in `sys.config` / the app's `.app` env).
+These remain separate in meaning even though they live in one crate:
+`dream.toml` configures the VM, while `sys.config` configures applications
+running on it. Phoenix endpoint configuration, for example, belongs in
+`sys.config` or the application's `.app` environment rather than `dream.toml`.
 
-### The env get/set surface is the OTP controller's, not a B2 BIF set
+### Application environment ownership
 
-An early draft of this scope had B2 owning the
-`application:get_env/set_env/unset_env/get_all_env/get_key` BIFs as a `#[bif]`
-set. **ADR 0012 (Rust-AC sunset) settled it the other way:** the real OTP
-`application_controller.beam` runs directly in the interpreter and manages
-`ac_tab` itself, so `application:get_env/...` resolve through the genuine OTP
-controller gen_server -- no DREAM-side BIF and no `dreamvm-application` crate.
-B2 defines no env BIF. B2's job at the env table is *ingestion only*: emit the
+The real OTP `application_controller.beam` runs in the interpreter and manages
+`ac_tab`, so `application:get_env/...` resolve through the OTP controller
+gen_server. This crate defines no application-environment BIFs. Its job at the
+environment table is ingestion: emit the
 operator's `sys.config` / `.app` env as `{{env, App, Key}, Val}` tuples that the
-boot path inserts into `ac_tab` **after** the controller's `init/2` has created
+boot path inserts into `ac_tab` after the controller's `init/2` has created
 the table, so the controller finds the seeded env on first read. The
 differential coverage for the env BIFs (the `get_env/3` default path, the
 `get_key` vs `get_env` distinction) lives with the controller's end-to-end
@@ -72,7 +60,7 @@ remain supported for OTP-release compatibility and are parsed here too.
 
 ## Scope
 
-- **Cgroup v2 memory-limit detection (#cg-1, v0.6).** `cgroup` module
+- **Cgroup v2 memory-limit detection.** The `cgroup` module
   (`src/cgroup.rs`) reads `/proc/self/cgroup`, resolves the container's
   cgroup v2 path, reads `memory.max`, and parses the limit. Public API:
   `read_memory_limit() -> Option<MemoryLimit>`,
@@ -90,8 +78,8 @@ remain supported for OTP-release compatibility and are parsed here too.
   `ResilienceTable` parses it; the resolver normalises `0`/absent -> `None`
   (OFF) and any `N > 0` -> `Some(N)` onto `SchedulerConfig.max_message_queue_len`.
   File rung only (no CLI/env/vm.args analogue -- OTP has no mailbox cap). Default
-  OFF keeps the mailbox path byte-for-byte C BEAM; the daemon wires the resolved
-  value into the scheduler at boot. Design + OTP citations:
+  When it is off, the daemon applies no DREAM-specific mailbox cap. The daemon
+  wires the resolved value into the scheduler at boot. Design and OTP citations:
   `docs/design/mailbox-oom-resilience.md`.
 - **`[logging]` table -> `LoggingConfig`.** `level`, `ring_capacity`, `format`,
   plus the file target and its rotation:
@@ -216,9 +204,8 @@ remain supported for OTP-release compatibility and are parsed here too.
   directly when it drives the boot wait loop. The boot-path wait loop (blocking
   until mandatory nodes connect, or aborting if they don't within `timeout_ms`)
   is the daemon's; this crate provides the read-and-extract minimum.
-- The env BIF surface and its differential oracle coverage live with the OTP
-  controller (see the get/set-surface note above) -- B2 owns ingestion, not the
-  get/set BIFs.
+- The environment BIF surface and its differential coverage live with the OTP
+  controller. This crate owns ingestion, not the getter and setter functions.
 
 ## Out of scope
 
@@ -233,24 +220,19 @@ remain supported for OTP-release compatibility and are parsed here too.
   BIFs.
 - **Code-path resolution.** `dream.toml [code] paths` is parsed here into
   `VmConfig`, but resolving a module to a `.beam` on disk and the `-pa`/`-pz`/
-  `ERL_LIBS` precedence is `dreamvm-code-server`'s job (chunk D1, the new
-  code-path ADR). This crate only carries the parsed path list forward.
+  `ERL_LIBS` precedence is `dreamvm-code-server`'s job under ADR 0010. This
+  crate only carries the parsed path list forward.
 - **Boot-script interpretation.** `dreamvm-code-server` owns `.boot`/`.script`.
 
-### Deferred (with engineering reason)
+### Deferred
 
-- **Live config reload (`config_change/3` callbacks).** Engineering reason:
-  OTP's `application:config_change/3` re-runs on a release config swap; the v0.5
-  acceptance uses `code:load_file`-style reload (chunk D2), not config-driven
-  release upgrades, so there is no exercised path and the callback dispatch
-  would be untested dead code.
+- **Live config reload (`config_change/3` callbacks).** OTP invokes
+  `application:config_change/3` during a release configuration change. DREAM's
+  current reload path replaces code without orchestrating that configuration
+  transition. Add the callback path with release/config orchestration and an
+  end-to-end differential rather than exposing an unexercised callback.
 
-(`sys.config` include chaining, formerly deferred here, now ships: the public
-`load_sys_config` recursively expands `{config, "other.config"}` and OTP-style
-bare-string includes with cycle and depth-limit detection. See the
-`sys.config` ingestion scope bullet and `sys_config_include.rs`.)
-
-## Dependencies (v0.5, as built)
+## Dependencies
 
 - `dreamvm-term` (workspace, layer 4) -- `Term`, `AtomIndex`, `Repr`.
 - `dreamvm-atom-table` (workspace, layer 5) -- interning the seeded keys/atoms.
@@ -271,81 +253,11 @@ bare-string includes with cycle and depth-limit detection. See the
 - `tracing` (workspace) -- structured logging for parse/resolve warnings (e.g.
   unrecognised `vm.args` flags).
 
-ADR 0012 retired `dreamvm-application`; this crate no longer depends on it. No
-`dreamvm-bif-traits` / `dreamvm-bif-macro`: B2 defines no `#[bif]` (the env
-get/set surface is the OTP controller's). No `dreamvm-code-server` /
-`dreamvm-logging` dep: B2 only carries the parsed code-path list and a level
-string forward; the CLI/boot path (a layer-9/consumer) wires them into the
-code-server resolver and `dreamvm_logging::configure`.
-
-## Definition of done
-
-- [x] `dream.toml` -> `VmConfig` parse (`DreamToml::parse`, `serde` +
-      `toml`, `deny_unknown_fields` so a typo'd knob is a loud error).
-- [x] Precedence resolution CLI > env > file > defaults, documented and tested
-      (`resolve`; per-field first-`Some` fold; tests prove each field resolves
-      from its own highest source independently).
-- [x] CLI flag-to-config mapping wired for `dreamvm-cli` (`CliOverrides` seam;
-      `--config`/`--log-level` flags + `dream.toml [code] paths` -> the code
-      resolver; integration tests drive the real binary). Z1 added the
-      `daemon` consumer (`--name`/`--cookie`/`--log-level` + the boot path).
-- [x] `[dist]` TLS material in `dream.toml` (Z1/C5): `tls_cert`/`tls_key`/
-      `tls_ca` + `tls_verify` (`mutual`/`server`) parse into `DistTlsParams`
-      carried on `VmConfig::dist.tls`. All-or-nothing validation + the
-      verify-posture string are checked at `DreamToml::parse` (loud
-      `IncompleteTls` / `BadTlsVerify`). B2 stays out of `dreamvm-distribution`
-      (the same out-of-domain stance as `[code] paths`): the daemon builds the
-      transport `DistTlsConfig` from this plain data. Unit-tested.
-- [N/A] `application:get_env/...` BIFs -- subsumed by the OTP controller running
-      in the interpreter (post-ADR 0012). B2 defines no env BIF.
-- [x] `sys.config` + `.app` env ingestion into `ac_tab` at boot order, with the
-      `set_env > sys.config > .app env` precedence. The production path collects
-      `{{env, App, Key}, Val}` tuples (`collect_env_tuples_from_sys_config` /
-      `collect_env_tuples_from_app`) that the daemon emits as boot-script
-      `ets:insert(ac_tab, ...)` directives after the OTP
-      `application_controller` has created the table. The unit tests assert the
-      seeded ETS shape directly through `seed_sys_config` / `seed_app_env` + a
-      direct `ac_tab` lookup helper (an internal-shape check, not an end-to-end
-      `application:get_env` proof; the live `get_env` read path is the OTP
-      controller's and is covered by the acceptance tier). Z1's
-      `dreamvm daemon` is the production consumer: it reads the
-      `--sys-config` / `--boot-app` files and threads the collected tuples into
-      the boot script at boot order, before the node idles/serves.
-- [x] `vm.args` parsing feeding the precedence chain
-      (`CliOverrides::from_vm_args` + `vm_arg_value`) -- the daemon's
-      `--vm-args` file and the trailing OTP `erl`-style forward-compat flags
-      both project through `from_vm_args` at the CLI rung (explicit flag wins
-      via `merge_over`).
-- [N/A] Differential oracle entries for the env BIFs -- with the OTP controller
-      (it owns the BIF surface and its end-to-end + acceptance oracle coverage).
-      B2's sys.config-seeding correctness is asserted via the direct-ETS-shape
-      unit tests over the seeding helpers.
-- [x] `dream.toml` vs `sys.config` distinction documented for users (the
-      "What this crate is" footgun note + crate-level rustdoc).
-- [x] `[boot]` table parsed into `VmConfig::boot` (`start_apps` -> the OTP
-      applications to `ensure_all_started` after the `.boot` script; `boot_mode`
-      from the `-mode interactive | embedded | minimal` flag). ADR 0012 removed
-      the `controller = "otp" | "rust"` knob; the OTP boot path is the canonical
-      and only path, so there is no `BootController`. Unit-tested.
-- [x] `${VAR}` substitution in node-name sources (#co-1). `substitute_env_vars`
-      applied at `DREAM_NODE`, `dream.toml [node]`, and `-name`/`-sname` in
-      `vm.args`. Unknown vars stay literal. Unit-tested.
-- [x] `~/.hosts.erlang` parsing (#co-2). `parse_hosts_erlang` + `read_hosts_erlang`
-      in `hosts_erlang.rs`; `VmConfig::erlang_hosts` cached at `resolve()` time.
-      Unit-tested. `net_adm:host_file/0` (pure Erlang) works via file BIFs.
-- [x] `kernel sync_nodes_*` key extraction (#co-3). `SyncNodesConfig` +
-      `extract_kernel_sync_nodes`. `resolve()` leaves `VmConfig::sync_nodes`
-      empty; the daemon re-parses `sys.config` and calls
-      `extract_kernel_sync_nodes` directly when driving the boot wait loop (the
-      wait loop itself is the daemon's). Unit-tested.
-- [x] `sys.config` include chaining (`load_sys_config`): recursive
-      `{config, "..."}` and bare-string include expansion with cycle and
-      depth-limit detection. Unit-tested.
-- [x] All workspace gates green (fmt, clippy, build, test, check-layers,
-      verify-fixtures).
-- [x] Scope doc flipped to `Status: ready`; ADR-0005 release-readiness walk
-      clean (scope precise, out-of-domain vs deferred distinguished, the
-      OTP-controller env-surface boundary recorded).
+ADR 0012 retired `dreamvm-application`; this crate no longer depends on it.
+There is no `dreamvm-bif-traits` or `dreamvm-bif-macro` dependency because the
+OTP controller owns environment reads and writes. There is likewise no
+`dreamvm-code-server` or `dreamvm-logging` dependency: this crate emits parsed
+configuration, and the CLI/boot layer passes it to those consumers.
 
 ## Performance budget
 
@@ -388,14 +300,3 @@ include-loader file I/O are synchronous, single-shot boot-time operations. No
 async, no tokio dependency, no scheduler interaction. The crate emits plain
 data (`VmConfig`, env tuples) the daemon consumes; it performs no network or
 long-lived I/O. Inherits the foundation-tier no-tokio posture (ADR 0002).
-
-## Open questions (resolved in B2)
-
-- *Whether `vm.args` `-pa`/`-pz` should be resolved here or passed straight to
-  `dreamvm-code-server`'s path resolver (D1).* **Resolved: resolved there.**
-  D1 already projects `vm.args` `-pa`/`-pz` to code dirs and owns the one path
-  resolver; B2 does not re-handle them. `dream.toml [code] paths` is the
-  file-level rung B2 parses and carries forward into
-  `CodePathSources::dream_toml_paths` (ADR-0010 rung 3), so every path source
-  lands in one resolver in the documented order:
-  `-pa` > `ERL_LIBS` > `dream.toml [code] paths` > `.boot {path}`.
