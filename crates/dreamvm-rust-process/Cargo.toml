@@ -22,10 +22,9 @@ dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang", optional = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 erly-symbols = { workspace = true }
-# Structured logging for the drive-site panic-isolation line: a caught
-# `handle_message` panic exits the process with a `{rust_panic, Msg}` reason
-# (P4), and the full (untruncated) panic payload is also surfaced via
-# `tracing::error!` rather than lost.
+# A caught `handle_message` panic exits the process with a bounded
+# `{rust_panic, Msg}` reason. Structured logging retains the full payload for
+# diagnosis.
 tracing = { workspace = true }
 
 [lints]

@@ -75,8 +75,7 @@ impl RustProcess for DropNotifier {
 }
 
 // ---------------------------------------------------------------------------
-// Panicker: blows up inside handle_message. Models a native process body that
-// hits an unexpected invariant -- the P1 hazard the drive site must contain.
+// Panicker: blows up inside handle_message to exercise drive-site containment.
 // ---------------------------------------------------------------------------
 
 struct Panicker;
@@ -241,18 +240,17 @@ fn drop_notifier_fires_on_exit() {
     host.exit(&mut table);
     assert!(
         dropped.load(Ordering::SeqCst),
-        "DropNotifier must fire on exit -- post-mortem #9 drop-hook coverage"
+        "DropNotifier must fire on exit"
     );
 }
 
 #[test]
 fn force_close_resource_drop_hook_gates_on_last_reference() {
     // Exercises ForceCloseResourceDropHook::on_term_dropped against the real
-    // Resource / ResourceRef types (not a gc-crate test double). Task #61 gates
-    // the force-close on strong_count == 1: the destructor runs only when the
-    // dropped term is the LAST reference, matching OTP enif_release_resource.
-    // This test covers BOTH arms of that gate and fails against the pre-#61
-    // unconditional-close behaviour (which would close at strong_count == 2).
+    // Resource / ResourceRef types rather than a GC test double. Force-close is
+    // gated on strong_count == 1: the destructor runs only when the
+    // dropped term is the last reference, matching OTP
+    // `enif_release_resource`. Both sides of that gate are covered here.
     use dreamvm_gc::{ForceCloseResourceDropHook, ResourceDropHook};
     use dreamvm_resources::Resource;
     use dreamvm_term::ReprView;
@@ -307,12 +305,9 @@ fn force_close_hook_ignores_non_resource_terms() {
 
 #[test]
 fn drive_contains_a_handle_message_panic_as_abnormal_exit() {
-    // P1: a panic inside a RustProcess body must NOT unwind into the driving
-    // (scheduler) thread and take the VM down. The drive site catches it and
-    // converts it to a BEAM-faithful abnormal process exit, so a monitoring
-    // process observes a DOWN carrying `{rust_panic, Msg}` (P4) -- the
-    // native-process tier's message-carrying form of the `#[bif]` macro's bare
-    // `rust_panic` reason.
+    // A callback panic must not unwind into the driving scheduler thread. The
+    // drive site catches it and converts it to a BEAM-shaped abnormal process
+    // exit, so a monitoring process observes `{rust_panic, Msg}` in its DOWN.
     let mut table = make_table();
 
     // A plain observer process monitors the native process.
@@ -323,8 +318,8 @@ fn drive_contains_a_handle_message_panic_as_abnormal_exit() {
         .monitor(&observer, &target, mref)
         .expect("monitor must record while both processes are live");
 
-    // Deliver a message and drive. Pre-fix this panics through the driving
-    // thread; post-fix `drive` returns normally (the VM survives).
+    // Deliver a message and drive. The call returns normally and the VM stays
+    // alive.
     table.send(&target, Term::from(1_i64));
     let replies = host.drive(&mut table);
     assert!(
@@ -342,9 +337,8 @@ fn drive_contains_a_handle_message_panic_as_abnormal_exit() {
         "the panic-exit path must force-close the process resource"
     );
 
-    // The observer saw a DOWN carrying the `{rust_panic, Msg}` reason (P4): a
-    // 2-tuple of the `rust_panic` atom and the panic message as a binary,
-    // hard-capped at MAX_PANIC_MSG_BYTES.
+    // The DOWN carries a 2-tuple of the `rust_panic` atom and the panic message
+    // as a binary, capped at MAX_PANIC_MSG_BYTES.
     let obs_proc = table.get_mut(&observer).expect("observer is still live");
     let sig = obs_proc
         .next_signal()

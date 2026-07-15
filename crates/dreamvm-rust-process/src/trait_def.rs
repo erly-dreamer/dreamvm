@@ -1,5 +1,4 @@
-//! `RustProcess` trait -- the interface a Rust struct must implement to act
-//! as a BEAM process.
+//! The synchronous callback implemented by a Rust-backed DREAM process.
 
 use dreamvm_term::Term;
 
@@ -30,12 +29,12 @@ use dreamvm_term::Term;
 ///   held by multiple processes can coexist safely.
 /// - `'static`: no borrows from the call stack.
 ///
-/// ## v0.4 scope
+/// ## Scope
 ///
-/// The trait surface is intentionally minimal. Process linking, monitoring,
-/// and message sending from within the trait body are deferred to the
-/// milestone that requires them (G1). At v0.4 the impl receives a message,
-/// may mutate its state, and returns terms that become reply messages.
+/// The trait deliberately exposes no scheduler handle or peer-send operation.
+/// It receives a message, may mutate its state, and returns terms to its
+/// driver. Higher-level process homes provide async waits, timers, links,
+/// monitors, and typed messaging through a context object.
 pub trait RustProcess: Send + Sync + 'static {
     /// Called once per message delivered to this process's mailbox.
     ///

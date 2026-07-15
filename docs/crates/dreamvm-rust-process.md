@@ -2,135 +2,109 @@
 
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
-## What this crate is
+## Purpose
 
-Lets a Rust value participate in DREAM's process model. A
-`RustProcess` receives messages from a normal process-table mailbox and exits
-through the same lifecycle path that propagates linked exits and monitor
-`DOWN`s. `RustProcessHost` wraps the value in a resource so teardown closes the
-Rust state deterministically. `spawn_rust_process` uses the guarded process
-table admission path and returns `SpawnLimitError` without allocating a pid or
-host resource when the configured process-count limit is full.
+This crate hosts Rust values as DREAM processes. A `RustProcess` receives terms
+from an ordinary process-table mailbox and has the same pid, registration,
+link, monitor, trace-token, and exit lifecycle as a bytecode process.
+`RustProcessHost` keeps the Rust value in a resource so process teardown closes
+the value deterministically.
 
-The default `beam` feature emits the ordinary BEAM receive and sequential-trace
-events while consuming a native mailbox entry. A `native-processes` build keeps
-the same message and trace-token state transitions but omits the Erlang BIF
-implementation crate. `dreamvm-sched` selects the appropriate feature and
-drives heterogeneous hosts through the object-safe `DriveRustProcess` surface.
+Most application code should use the process and service APIs in
+`dreamvm-native`. This crate owns the lower scheduler adapter used by those
+APIs and by DREAM's Rust implementations of OTP services.
 
-## Scope (v0.4 deliverable)
+## Owned surface
 
-Per plan.md B2: Rust-as-process; first real consumer of
-`dreamvm-resources` per post-mortem #9.
+- `RustProcess` is the synchronous message callback. It may update its state,
+  return zero or more terms to its driver, and observe a fatal VM-side exit
+  through `handle_exit`.
+- `spawn_rust_process` admits a native process to a `ProcessTable`, assigns a
+  canonical `erly_symbols::Pid`, and returns its typed host. It returns
+  `SpawnLimitError` without allocating a pid or resource when the configured
+  process limit is full.
+- `RustProcessHost` drives one concrete implementation. Its direct `drive`
+  method is useful for lower-level composition with a bare `ProcessTable`.
+- `DriveRustProcess` is the object-safe scheduler view used to store and drive
+  heterogeneous native hosts.
+- `take_native_message` is the shared mailbox-consumption seam. It applies the
+  same sequential-trace token transition as bytecode `remove_message`.
 
-### v0.4 deliverable
+## Runtime contract
 
-- `RustProcess` trait: message dispatch through
-  `handle_message(&mut self, msg: Term) -> Vec<Term>` and an optional
-  `handle_exit(&mut self, reason: Term)` lifecycle callback for the exact
-  fatal VM-side exit reason.
-- Spawn integration: a `RustProcess` impl is spawned via
-  `spawn_rust_process`, receiving a `Pid` and appearing in the process table.
-  Admission respects the same configured process-count limit as BEAM spawn.
-- `Resource<T>` wrapping of process state: GC drop hook fires on
-  process exit.
-- Mailbox integration: messages sent to the process's `Pid` arrive via
-  `handle_message`.
-- Unit tests exercising the spawn + message + exit lifecycle.
-- **Replace `dreamvm_gc::NoopResourceDropHook` with a real
-  `ResourceDropHook` impl** that releases the `Resource<T>`'s typed
-  state when the GC collects a `Repr::Resource(_)` term. P1 wired
-  `NoopResourceDropHook` at every `gc_minor` / `gc_major` /
-  `hibernate` site in `dreamvm-sched` + `dreamvm-process` as a stub;
-  B2 is the first chunk with a real Resource consumer, so it owns
-  swapping the noop for a hook that actually drops typed state.
-  Sites to update: `crates/dreamvm-sched/src/lib.rs` (around the
-  `gc_minor` slot call) and `crates/dreamvm-process/src/signals.rs`
-  (the `hibernate` call). The noop remains only for test fixtures
-  that have no real Resource consumers.
+Native processes use the same pid generator and process table as bytecode
+processes. Messages sent to their pid enter a normal DREAM mailbox. The
+scheduler drives each registered host, charges one reduction for each message
+removed from that mailbox, and owns the complete exit cleanup across process,
+port, ETS, native-route, and resource-owner state.
 
-### Deferred from v0.4 scope
+`RustProcess::handle_message` runs synchronously on its driver. It must not
+block a scheduler thread. Application work that waits on I/O or performs
+blocking calls belongs in the async, thread, or fiber process homes exposed by
+`dreamvm-native`, not in this callback.
 
-- **Process linking and monitoring.** The basic `RustProcess` trait
-  does not require linking at v0.4; that lands when the OTP behaviour
-  end-to-end (G1) needs cross-process monitoring.
+Every native process forces `message_queue_data = off_heap`. Native hosts do
+not execute bytecode and therefore have no ordinary interpreter GC boundary;
+keeping mailbox terms outside their BEAM heap prevents uncollected mailbox
+copies. It also makes a term safe to forward to a host task that may consume it
+after the scheduler turn ends.
 
-## Out of scope
+### Exit and panic behavior
 
-### Out of domain
+A normal direct exit propagates linked exits and monitor `DOWN` messages,
+removes the process-table entry, and closes the resource. Scheduler-owned
+composition performs the wider VM cleanup before removal. Dropping a host
+without an explicit exit still closes the Rust resource, but cannot remove the
+process-table entry because `Drop` has no table access.
 
-- BEAM bytecode execution. `RustProcess` is the native-Rust alternative
-  to bytecode processes; bytecode execution lives in `dreamvm-interp`.
+A panic from `handle_message` is caught at the drive boundary. The host closes
+the resource and reports an abnormal `{rust_panic, Message}` exit; the
+scheduler then applies ordinary lifecycle propagation. The exit message is
+bounded, while the full panic payload is sent to structured logging. Panics
+from VM invariants outside the callback remain fail-fast.
 
-## Test strategy
+### Replies
 
-- Unit tests: spawn a `RustProcess`, send it a message via
-  `ProcessTable::send`, drive the host, and assert `handle_message`
-  saw the message (delivery and arrival order).
-- Reply test: `handle_message` returns reply terms; `host.drive`
-  surfaces them to the caller. (At v0.4 replies are returned to the
-  driving caller, not routed into a second process's mailbox -- the
-  trait body cannot send to peers yet; that lands with G1 linking.)
-- Drop-hook test: verify the `ResourceDropHook` fires when the process
-  exits (addresses post-mortem #5 + #9).
+The low-level callback returns a `Vec<Term>` to its driver. Direct callers
+receive that vector and decide where to send it. Scheduler-hosted OTP services
+reply through their scheduler-owned host-effect channel, so the object-safe
+driver discards inline return terms and retains only the work count and fatal
+exit outcome.
 
-## Runtime stance
+## Feature flags
 
-Synchronous at v0.4: the `RustProcessHost` is driven directly by the
-caller via `host.drive(&mut table)`, which flushes pending mailbox
-messages through `handle_message`. The crate does not depend on
-`tokio` or `dreamvm-sched` (see the manifest); full `Scheduler` run-
-queue integration is deferred to the milestone that needs it. The
-`RustProcess` trait body must not block the driving thread (see the
-`handle_message` contract in `trait_def.rs`).
+- `beam` is the default. It enables ordinary BEAM receive and sequential-trace
+  events and includes `native-processes`.
+- `native-processes` keeps mailbox and trace-token state transitions without
+  depending on the Erlang BIF implementation crate. This is the mode used by
+  the native-only SDK build.
 
-**Panic containment.** A panic in a `RustProcess` body is caught at the
-drive site (`RustProcessHost::drive` wraps each `handle_message` call in
-`catch_unwind`); it never unwinds into the driving scheduler thread or
-takes the VM down. The panicking process instead exits abnormally with
-reason `rust_panic` -- the same reason atom the `#[bif]` macro raises for
-a BIF-body panic. The object-safe scheduler surface returns a `DriveOutcome`
-with that fatal reason; the scheduler then runs its complete lifecycle cleanup
-before link and monitor propagation. A caller using `RustProcessHost` directly
-with a bare `ProcessTable` gets the smaller table-only lifecycle. The panic
-payload is logged so the fault is not lost behind the reason atom.
+The feature choice does not change pid, mailbox, admission, or lifecycle
+semantics.
 
-## Dependencies
+## Verification
 
-- `dreamvm-term` (path dep). `Term`, `Repr`, `ResourceRef`.
-- `dreamvm-resources` (path dep). `Resource<T>` typed wrapper.
-- `dreamvm-gc` (path dep). `ForceCloseResourceDropHook` -- the non-noop
-  hook re-exported from here that replaces the P1-installed
-  `NoopResourceDropHook` at the two production call sites.
-- `dreamvm-process` (path dep). `ProcessTable`, `SpawnOpts`,
-  `ExitReason`.
-- `dreamvm-mailbox` (path dep). `RecvResult` (mailbox drain).
-- `dreamvm-atom-table` (path dep). `AtomTable` for constructing a
-  `ProcessTable` (load-bearing in spawn/tests).
-- `erly-symbols` (workspace dep). Canonical `Pid` (ADR 0004 -- identity
-  types live in `erly-symbols`; this crate does not wrap them).
+The crate tests cover:
 
-## Definition of done (v0.4 B2)
+- guarded spawn, process-limit rejection, and capacity recovery after exit;
+- mailbox arrival order and reply collection;
+- normal exit, link propagation, monitor delivery, and resource closure;
+- contained callback panics and bounded exit reasons;
+- receive and sequential-trace behavior in BEAM-capable builds;
+- the object-safe scheduler drive contract.
 
-- [x] `RustProcess` trait implemented and unit-tested.
-- [x] Spawn + message + exit lifecycle covered by 14 unit tests +
-  1 doctest.
-- [x] Drop-hook fires on process exit (addresses post-mortem #5 + #9);
-  `force_close_resource_drop_hook_gates_on_last_reference` test verifies
-  the GC hook path directly.
-- [x] `NoopResourceDropHook` replaced at the two P1-stubbed sites
-  (`dreamvm-sched` `gc_minor`, `dreamvm-process` `hibernate`);
-  `ForceCloseResourceDropHook` is the production hook.
-- [x] `Resource::with_value_mut` added to `dreamvm-resources` (B2
-  also owns this small extension -- first consumer is the host).
-- [x] Scope doc at `Status: ready`.
-- [x] All five preflight gates green.
+The workspace SDK checks exercise the higher-level native process homes and
+hosted services that use this adapter.
 
-## Open questions
+## Dependencies and boundaries
 
-- **Process identity.** *(resolved at B2)* `spawn_rust_process` calls
-  `ProcessTable::try_spawn()`, which uses the same `PidGenerator` as BEAM
-  processes. `RustProcess` PIDs share the same monotonic counter and
-  address space as bytecode-process PIDs. This is consistent with BEAM's
-  model: NIF-scheduled processes also share the PID space with normal
-  processes. No separate range is needed at v0.4.
+- `dreamvm-process` owns process records, mailboxes, admission, and lifecycle.
+- `dreamvm-term` and `erly-symbols` supply terms and canonical pid identity.
+- `dreamvm-resources` owns the typed resource wrapper and panic-dispatch guard.
+- `dreamvm-gc` owns `ForceCloseResourceDropHook`.
+- `dreamvm-bif-erlang` supplies BEAM receive-trace behavior when the `beam`
+  feature is enabled.
+
+This crate does not execute BEAM bytecode, schedule Tokio tasks, or define the
+application-facing native SDK. Those responsibilities belong to
+`dreamvm-interp`, `dreamvm-host-runtime`, and `dreamvm-native`, respectively.

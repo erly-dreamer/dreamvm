@@ -61,7 +61,7 @@ pub fn take_native_message(table: &mut ProcessTable, pid: &ErlPid) -> Option<Ter
 ///
 /// Call `exit(&mut table)` to mark the process as `Exited`, force-close the
 /// resource (dropping `T` immediately), and remove the process from the table.
-/// This fires the drop hook by construction -- post-mortem #9.
+/// Closing is idempotent, so the `Drop` safety net can repeat it harmlessly.
 ///
 /// ## Process identity
 ///
@@ -73,13 +73,9 @@ pub struct RustProcessHost<T: RustProcess> {
     pid: ErlPid,
     /// The `RustProcess` impl wrapped in a `Resource<T>` for GC-hook tracking.
     ///
-    /// `Resource<T>` holds the impl inside a `Mutex<Option<T>>`. Message
-    /// dispatch uses `Resource::with_value_mut` (added at B2) to obtain a
-    /// `&mut T` borrow for calling `handle_message`. The Mutex is uncontended
-    /// at v0.4 because no clones of this resource circulate on the term heap
-    /// (no BIF yet creates `Repr::Resource` terms pointing at a `RustProcess`
-    /// impl; the resource is used purely for GC-hook coverage per post-mortem
-    /// #9).
+    /// `Resource<T>` holds the implementation inside a `Mutex<Option<T>>`.
+    /// Message dispatch borrows `&mut T` through `Resource::with_value_mut` for
+    /// the duration of `handle_message`.
     resource: Resource<T>,
 }
 
@@ -113,30 +109,19 @@ impl<T: RustProcess> Drop for RustProcessHost<T> {
 /// the scheduler holds `Box<dyn DriveRustProcess>` and calls [`Self::drive`]
 /// once per slot to flush each host's mailbox through `handle_message`.
 ///
-/// The mailbox forwarding is the missing half of the ADR 0015 host seam: a
-/// DREAM caller's `gen_server:call(file_server_2, Req)` enqueues a
-/// `'$gen_call'` envelope into the supervised host's `ProcessTable` mailbox,
-/// and this drive call is what hands that envelope to the host (the
-/// `SupervisedFileHost` forwards it to its tokio drive task). Without a
-/// per-slot driver the envelope sits in the mailbox forever and the caller
-/// hangs -- which is why nothing booted `file_server_2` end-to-end before this
-/// seam landed.
+/// A call to a hosted OTP service first enters its ordinary process-table
+/// mailbox. Driving this trait hands that envelope to the concrete host, which
+/// may then forward it to its Tokio task. See ADR 0015 for the host boundary.
 pub trait DriveRustProcess: Send {
     /// The canonical PID of the supervised process.
     fn pid(&self) -> &ErlPid;
 
     /// A stable key naming the concrete `RustProcess` type this host drives.
     ///
-    /// The scheduler's R3 drive instrumentation attributes timing and
-    /// reductions PER TYPE, and the observability tier's future watchdog names
-    /// a native TYPE (not just a pid) on a long schedule
-    /// (`docs/rust-interop/08-observability.md`, `native_info`'s `type` key).
-    /// Erasing to `Box<dyn DriveRustProcess>` throws away the concrete `T`, so
-    /// this method is how the drive path recovers it: the impl returns
-    /// [`std::any::type_name::<T>()`], a `&'static str` that is stable for the
-    /// process's lifetime and costs nothing to produce (a compile-time
-    /// constant). It is a diagnostic key, not a human-facing atom -- the E3
-    /// surfaces refine the presentation.
+    /// Erasing to `Box<dyn DriveRustProcess>` hides the concrete `T`. This
+    /// method recovers [`std::any::type_name::<T>()`] so scheduler metrics can
+    /// attribute time and reductions to the implementation type. It is a
+    /// diagnostic key, not a stable application identifier.
     fn type_name(&self) -> &'static str;
 
     /// Flush all pending mailbox messages through the process's
@@ -145,8 +130,8 @@ pub trait DriveRustProcess: Send {
     ///
     /// The count is the native process's *reduction work* for this drive pass:
     /// one mailbox-message dispatch is the native analog of the interpreter's
-    /// per-reduction unit, so the scheduler charges it against the R3 drive
-    /// ledger (feeding the later in-slot yield decision). Any reply terms a
+    /// per-reduction unit, so the scheduler charges it to the native drive
+    /// ledger. Any reply terms a
     /// host returns inline are discarded: supervised erly hosts reply via the
     /// `HostOp::Reply` channel the scheduler drains separately, never via an
     /// inline `handle_message` return.
@@ -278,7 +263,7 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// Like [`Self::drive`], but also reports the number of mailbox messages
     /// dispatched through `handle_message` this pass.
     ///
-    /// The count is the native process's reduction work for the R3 drive
+    /// The count is the native process's reduction work for the scheduler
     /// ledger: the scheduler charges one reduction per dispatched message (the
     /// native analog of an interpreter reduction). A message is counted the
     /// moment it is pulled from the mailbox, so a message whose `handle_message`
@@ -301,10 +286,8 @@ impl<T: RustProcess> RustProcessHost<T> {
             // that panics below still did this message's work.
             messages = messages.saturating_add(1);
 
-            // Dispatch to the RustProcess impl via the Mutex borrow.
-            // `with_value_mut` was added to Resource<T> at B2 to support
-            // mutable dispatch; it holds the Mutex only for the closure
-            // duration (uncontended at v0.4).
+            // Dispatch through the resource's mutable borrow. The mutex is
+            // held only for the callback.
             //
             // The dispatch is wrapped in `catch_unwind`: a panicking body must
             // not unwind past the drive into the scheduler thread. `AssertUnwindSafe`
@@ -312,10 +295,9 @@ impl<T: RustProcess> RustProcessHost<T> {
             // resource is force-closed below), so no observer ever sees `T` in
             // the torn state a panic left behind.
             //
-            // P6: hold a `CaughtDispatch` guard across the catch. The daemon
-            // panic hook runs on this thread before the stack unwinds; the guard
-            // tells it this panic is being isolated, so it skips the crash dump /
-            // stderr banner meant for a genuine VM crash.
+            // The daemon panic hook runs before this stack unwinds. Mark the
+            // callback as an isolated dispatch so the hook does not emit the
+            // crash dump and stderr banner reserved for a VM crash.
             let outcome = {
                 let _caught = dreamvm_resources::CaughtDispatch::new();
                 std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -379,10 +361,8 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// - The process entry has been removed from the table.
     /// - The resource is force-closed (`T::drop` runs immediately).
     ///
-    /// This satisfies the drop-hook test requirement (post-mortem #5 / #9):
-    /// the resource closes at a well-defined point, exercising the same
-    /// explicit-close path that `ForceCloseResourceDropHook::on_term_dropped`
-    /// calls when the GC collects a `Repr::Resource` term.
+    /// The resource closes at a well-defined point through the same explicit
+    /// close path used when GC collects a `Repr::Resource` term.
     pub fn exit(self, table: &mut ProcessTable) {
         // Full BEAM-faithful exit: propagates to links, delivers DOWN to
         // monitors, and removes the process from the table.

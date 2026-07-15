@@ -19,10 +19,8 @@ mod trait_def;
 #[cfg(test)]
 mod tests;
 
-// Re-export the real ResourceDropHook under the name callers expect from B2.
-// ForceCloseResourceDropHook lives in dreamvm-gc (layer 6) so that the two
-// production call sites in dreamvm-process (layer 6) and dreamvm-sched (layer 7)
-// can import it without a layer violation.
+// The hook lives in dreamvm-gc so both dreamvm-process and dreamvm-sched can
+// use it without introducing an upward dependency on this host adapter.
 pub use dreamvm_gc::ForceCloseResourceDropHook;
 
 pub use host::{DriveOutcome, DriveRustProcess, RustProcessHost, take_native_message};
