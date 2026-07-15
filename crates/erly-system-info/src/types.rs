@@ -129,9 +129,8 @@ pub enum DynamicTrace {
     DTrace,
     /// SystemTap backend.
     SystemTap,
-    /// LTTng backend (USE_LTTNG, per
-    /// `~/github/erlang/otp/erts/emulator/beam/erl_bif_info.c:3458-3460`).
-    /// Built when OTP is configured with `--with-dynamic-trace=lttng`.
+    /// LTTng backend. Available when OTP is configured with
+    /// `--with-dynamic-trace=lttng`.
     Lttng,
 }
 
