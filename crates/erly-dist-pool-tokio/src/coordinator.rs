@@ -11,7 +11,7 @@
 //! - Runs until the pool drops its `new_peer_tx` (i.e. on `shutdown()`),
 //!   then drains any remaining peer futures and exits.
 //! - Per-peer panics are captured at the peer-future boundary
-//!   (see [`crate::pool::wrap_peer_future`]); a panicking peer surfaces a
+//!   (see [`crate::pool::build_peer_body`]); a panicking peer surfaces a
 //!   [`PoolEvent::PeerDown`](erly_dist_pool_types::PoolEvent::PeerDown)
 //!   with reason `Panicked` and does NOT affect other peers sharing the
 //!   coordinator.

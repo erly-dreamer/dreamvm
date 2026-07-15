@@ -302,9 +302,6 @@ impl<A: AsyncAdapter + Send + 'static> Drop for Inner<A> {
 ///
 /// Cheaply cloneable via internal `Arc`; clones share the same peer set and
 /// event channel.
-///
-/// See `docs/crates/erly-dist-pool-tokio.md` for scope, layouts, and
-/// performance budget.
 pub struct Pool<A: AsyncAdapter + Send + 'static> {
     inner: Arc<Mutex<Inner<A>>>,
     events_rx: Arc<Mutex<mpsc::Receiver<PoolEvent>>>,
@@ -372,9 +369,9 @@ where
     /// `Multiplexed`). Use [`PoolLayout::default()`] for `TaskPerPeer`.
     ///
     /// The `connector` is called each time a peer needs to be (re)connected.
-    /// It must return an already-live `AsyncAdapter` (handshake complete). See
-    /// `docs/crates/erly-dist-pool-tokio.md` for the "must return a live
-    /// connection" contract and liveness-probe guidance.
+    /// It must return an already-live `AsyncAdapter` with the handshake
+    /// complete; the pool begins driving it immediately and never performs the
+    /// handshake itself.
     pub fn with_connector<F, Fut>(
         config: PoolConfig,
         local_caller: LocalCaller,

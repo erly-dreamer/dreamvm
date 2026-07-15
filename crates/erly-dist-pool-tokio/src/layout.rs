@@ -4,10 +4,10 @@ use std::num::NonZeroUsize;
 
 /// Governs how the pool hosts peer actors.
 ///
-/// The default ([`TaskPerPeer`](PoolLayout::TaskPerPeer)) is the right answer
-/// for medium peer counts (low thousands). [`Multiplexed`](PoolLayout::Multiplexed)
-/// reduces per-peer task-header overhead at very high peer counts (>>10K) by
-/// sharing one coordinator task across a group of peers.
+/// The default ([`TaskPerPeer`](PoolLayout::TaskPerPeer)) suits medium peer
+/// counts (low thousands). [`Multiplexed`](PoolLayout::Multiplexed) reduces
+/// per-peer task-header overhead at very high peer counts (>>10K) by sharing
+/// one coordinator task across a group of peers.
 ///
 /// Both layouts catch per-peer panics and surface them as
 /// [`PeerDownReason::Panicked`](erly_dist_pool_types::PeerDownReason::Panicked)
