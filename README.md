@@ -61,12 +61,13 @@ cargo test
 The generated project carries the exact SDK sources bundled with the `dreamvm`
 executable while DREAM's crates remain unpublished.
 
-For a new application that keeps Erlang or Elixir beside its Rust code, choose
-that language explicitly:
+For a new application that keeps Erlang, Elixir, or Gleam beside its Rust code,
+choose that language explicitly:
 
 ```console
 dreamvm new --erlang my-erlang-app
 dreamvm new --elixir my-elixir-app
+dreamvm new --gleam my-gleam-app
 ```
 
 These starters include the language project, a typed Rust service, and the

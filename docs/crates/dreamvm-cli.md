@@ -56,7 +56,7 @@ behavior change.
 | `erlc`, `escript`, `ct_run`, `dialyzer`, `typer` | Run the corresponding Erlang modules on DREAM. |
 | `elixir`, `elixirc`, `iex`, `mix` | Run the corresponding Elixir modules on DREAM. |
 | `link` | Create compatibility command entries for the current executable. |
-| `new --native`, `--erlang`, `--elixir` | Create a copyable Rust-only or mixed-language project. |
+| `new --native`, `--erlang`, `--elixir`, `--gleam` | Create a copyable Rust-only or mixed-language project. |
 | `build` | Assemble selected Rust and BEAM projects into an application-specific executable. |
 | `lint` | Scan native Rust source for DREAM-specific mistakes. |
 
@@ -77,7 +77,7 @@ This crate owns:
   distribution work;
 - language-tool launcher prefixes and their CLI compatibility behavior;
 - the project starters and assembly driver that emit copyable Rust-only,
-  rebar3, and Mix projects;
+  rebar3, Mix, and Gleam projects;
 - invocation of Cargo and configured BEAM build tools during assembly; and
 - the native-source lint command and the warn-only lint pass used by
   `dreamvm build`.

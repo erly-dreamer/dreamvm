@@ -19,10 +19,12 @@ fn help_describes_each_explicit_project_kind() {
     assert!(help.contains("--native"));
     assert!(help.contains("--erlang"));
     assert!(help.contains("--elixir"));
+    assert!(help.contains("--gleam"));
     assert!(help.contains("--name <NAME>"));
     assert!(help.contains("Rust only"));
     assert!(help.contains("rebar3 application"));
     assert!(help.contains("Mix application"));
+    assert!(help.contains("Gleam application"));
 }
 
 #[test]

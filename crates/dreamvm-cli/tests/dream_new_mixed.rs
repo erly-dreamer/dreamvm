@@ -57,6 +57,21 @@ fn elixir_starter_is_an_ordinary_mix_and_rust_project() {
 }
 
 #[test]
+fn gleam_starter_is_an_ordinary_gleam_and_rust_project() {
+    let (_temp, project) = generate("--gleam", "sample-service");
+
+    assert_contains(&project.join("dream.build.toml"), "kind = \"gleam\"");
+    assert_contains(&project.join("dream.build.toml"), "profile = \"otp\"");
+    assert_contains(&project.join("gleam.toml"), "name = \"sample_service\"");
+    assert_contains(
+        &project.join("src/sample_service.gleam"),
+        "spawn_native(DreamvmCounter",
+    );
+    assert!(project.join("manifest.toml").is_file());
+    assert!(project.join("native/service/src/lib.rs").is_file());
+}
+
+#[test]
 fn mixed_modes_are_mutually_exclusive() {
     let temp = tempfile::TempDir::new().expect("create starter temp directory");
     let output = Command::new(dream_bin())
@@ -93,7 +108,17 @@ fn elixir_starter_builds_and_runs_outside_its_source_tree() {
 #[test]
 #[ignore = "builds a complete application executable"]
 fn erlang_starter_builds_and_runs_outside_its_source_tree() {
-    let (_temp, project) = generate("--erlang", "sample-service");
+    erlang_runtime_starter_builds_and_runs("--erlang");
+}
+
+#[test]
+#[ignore = "builds a complete application executable"]
+fn gleam_starter_builds_and_runs_outside_its_source_tree() {
+    erlang_runtime_starter_builds_and_runs("--gleam");
+}
+
+fn erlang_runtime_starter_builds_and_runs(kind: &str) {
+    let (_temp, project) = generate(kind, "sample-service");
     let deployed = assemble_and_deploy(&project);
     let clean = deployed.parent().expect("deployed binary has a parent");
     let output = Command::new(&deployed)
