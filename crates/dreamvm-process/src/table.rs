@@ -1553,13 +1553,16 @@ pub struct ProcessTable {
     /// below: a pure counter is not runtime state, so ADR 0014's
     /// by-value-table rule is unaffected.
     pid_gen: Arc<PidGenerator>,
-    /// Wire-visible name adopted after processes were minted on an unnamed VM.
+    /// Wire-visible name for a VM whose process identities were minted before
+    /// distribution established its public identity.
     ///
     /// Dynamic distribution names the node during its first handshake. Existing
     /// local pids keep the internal `nonode@nohost` sentinel, mirroring OTP's
     /// node-less internal pid representation, while peers address those pids by
-    /// the assigned wire name. Lookup treats this atom as an alias for the
-    /// generator's local node. Static nodes leave it `None`.
+    /// the assigned wire name. Statically configured embedded nodes have the
+    /// same split because their scheduler is also constructed before the named
+    /// distribution service starts. Lookup treats this atom as an alias for the
+    /// generator's local node.
     wire_node_alias: Option<erly_symbols::Atom>,
     /// Shared atom table (needed for EXIT/DOWN message construction).
     ///
@@ -2548,10 +2551,11 @@ impl ProcessTable {
 
     /// Whether the channel alias is still live.
     pub fn has_channel_alias(&self, alias: &ErlRef) -> bool {
+        let alias = self.localize_ref_for_lookup(alias);
         self.alias_table
             .read()
             .expect("alias registry poisoned")
-            .contains_channel(alias)
+            .contains_channel(alias.as_ref())
     }
 
     /// Mark a remote channel monitor established on its connection.
@@ -3424,24 +3428,13 @@ impl ProcessTable {
                 let inner = r.inner().clone();
                 // Check whether this is a local alias or a remote one.
                 //
-                // A locally-minted ref carries the boot sentinel
-                // `nonode@nohost` (NOT the live node name), even after the node
-                // is distributed: DREAM mints every local ref with the sentinel
-                // and the distribution send path substitutes the live node +
-                // creation only at wire-encode time -- mirroring OTP's
-                // `erts_this_node` substitution in `enc_term` (`external.c`
-                // `REF_DEF` arm). See the "Node-atom substitution contract"
-                // block comment on `nonode_atom` in `dreamvm-bif-erlang`'s
-                // `process` module.
-                //
-                // So "is this alias local?" is NOT `inner.node() ==
-                // local_node()` -- on a distributed node `local_node()` is the
-                // live EPMD name (e.g. `n@host`) while a local alias ref still
-                // says `nonode@nohost`. The discriminator is: a ref whose node
-                // is the boot sentinel was minted locally and resolves against
-                // this node's `alias_table`; only a ref bearing a DIFFERENT,
-                // concrete peer node name is a genuine remote alias that routes
-                // via DOP_ALIAS_SEND.
+                // A dynamic node mints local refs with the boot sentinel and
+                // substitutes its assigned node name at wire encode. A static
+                // named node mints refs with that public name directly. Both
+                // forms are local: `is_local_node` recognizes the configured
+                // wire alias, while the sentinel remains the pre-name local
+                // identity. Only a ref bearing a different concrete peer name
+                // routes via DOP_ALIAS_SEND.
                 //
                 // Without this, a `gen_server:call` reply (an alias-ref send to
                 // the caller's `[alias|Ref]` tag, OTP 24+) was misrouted to the
@@ -3807,15 +3800,13 @@ impl ProcessTable {
 
     /// The local node atom for this table's PID generator.
     ///
-    /// `bif_send` consults this to distinguish local vs remote targets: a
-    /// `Repr::Pid(p)` with `p.inner().node() != local_node()` is a remote
-    /// pid and routes via the dist queue instead of the in-table
-    /// HashMap.
+    /// Locality helpers compare targets with this identity and the optional
+    /// wire alias before choosing the resident table or distribution path.
     pub fn local_node(&self) -> &erly_symbols::Atom {
         self.pid_gen.node()
     }
 
-    /// Set the wire-visible alias assigned to an initially unnamed VM.
+    /// Set the wire-visible alias for this table's boot-time local identity.
     ///
     /// This does not rewrite existing pids. It only teaches local lookup that a
     /// creation-stripped inbound pid addressed to `node` names the same local
@@ -3824,7 +3815,7 @@ impl ProcessTable {
         self.wire_node_alias = Some(node);
     }
 
-    /// The wire-visible alias assigned to this VM, if it booted unnamed.
+    /// The wire-visible alias assigned to this VM after scheduler construction.
     ///
     /// Sibling scheduler construction copies this identity so every local
     /// ownership check in a multi-scheduler VM classifies the same pid alike.
@@ -3832,7 +3823,7 @@ impl ProcessTable {
         self.wire_node_alias.as_ref()
     }
 
-    /// Whether `node` names this process table, including a dynamic wire alias.
+    /// Whether `node` names this process table, including its wire alias.
     pub fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
         node == self.local_node() || self.wire_node_alias.as_ref() == Some(node)
     }
@@ -7949,6 +7940,7 @@ impl ProcessTable {
     /// (K-A chunk 5e). Called by `erlang:alias/0,1` and the `monitor/3
     /// {alias,_}` path. Visible immediately to every sibling scheduler.
     pub fn insert_alias(&mut self, alias: ErlRef, owner: ErlPid) {
+        let alias = self.localize_ref_for_lookup(&alias).into_owned();
         self.alias_table
             .write()
             .expect("alias registry poisoned")
@@ -7959,6 +7951,7 @@ impl ProcessTable {
     /// alias table. Off-VM calls, evals, and waits use these routes instead of a
     /// process mailbox. Channel aliases are never BEAM-visible.
     pub fn insert_channel_alias(&mut self, alias: ErlRef, sender: CompletionSender) {
+        let alias = self.localize_ref_for_lookup(&alias).into_owned();
         self.alias_table
             .write()
             .expect("alias registry poisoned")
@@ -7978,6 +7971,7 @@ impl ProcessTable {
         target: ErlPid,
         sender: CompletionSender,
     ) -> Result<(), CompletionSender> {
+        let alias = self.localize_ref_for_lookup(&alias).into_owned();
         let mut aliases = self.alias_table.write().expect("alias registry poisoned");
         if !self.live_set.contains(&target) {
             return Err(sender);
@@ -8037,6 +8031,7 @@ impl ProcessTable {
     /// (EEP-76, `erlang:alias([priority])`). A `send(alias, Msg, [priority])`
     /// to it inserts the message ahead of ordinary mailbox traffic.
     pub fn insert_priority_alias(&mut self, alias: ErlRef, owner: ErlPid) {
+        let alias = self.localize_ref_for_lookup(&alias).into_owned();
         self.alias_table
             .write()
             .expect("alias registry poisoned")
@@ -11901,6 +11896,44 @@ mod tests {
             t.take_pending_dist_sends().is_empty(),
             "an assigned dynamic alias must not be mistaken for a remote ref"
         );
+    }
+
+    #[test]
+    fn static_wire_named_refs_use_canonical_alias_registry_keys() {
+        let mut t = table();
+        let owner = t.spawn(SpawnOpts::default());
+        let local_node = t.local_node().clone();
+        let wire_node = "static@host".parse::<Atom>().expect("valid node atom");
+        t.set_wire_node_alias(wire_node.clone());
+
+        let local_ref = |id| ErlRef::new(local_node.clone(), 0, &[id]).expect("valid local ref");
+        let wire_ref = |id| ErlRef::new(wire_node.clone(), 0, &[id]).expect("valid wire ref");
+
+        let plain = wire_ref(20);
+        t.insert_alias(plain.clone(), owner.clone());
+        assert_eq!(t.resolve_alias(&plain), Some(owner.clone()));
+        assert_eq!(t.resolve_alias(&local_ref(20)), Some(owner.clone()));
+
+        let priority = wire_ref(21);
+        t.insert_priority_alias(priority.clone(), owner.clone());
+        assert_eq!(t.resolve_alias(&priority), Some(owner.clone()));
+        assert!(t.is_priority_alias(&priority));
+        assert!(t.is_priority_alias(&local_ref(21)));
+
+        let channel = wire_ref(22);
+        t.insert_channel_alias(channel.clone(), CompletionSender::new(|_| {}));
+        assert!(t.has_channel_alias(&channel));
+        assert!(t.has_channel_alias(&local_ref(22)));
+
+        let monitored_channel = wire_ref(23);
+        t.insert_monitored_channel_alias(
+            monitored_channel.clone(),
+            owner,
+            CompletionSender::new_monitored(|_| {}),
+        )
+        .expect("live target accepts the monitored channel alias");
+        assert!(t.has_channel_alias(&monitored_channel));
+        assert!(t.has_channel_alias(&local_ref(23)));
     }
 
     #[test]

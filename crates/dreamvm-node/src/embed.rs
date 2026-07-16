@@ -267,11 +267,11 @@ fn build_named_node(
         dreamvm_bif_erlang::lifecycle::seed_node_creation(&registries, node.node_creation());
         scheduler.assign_live_node(node_name.clone());
         // The VM booted before distribution selected its public node name, so
-        // local pids and refs remain keyed under the internal nonode identity.
-        // Teach every process-table lookup boundary that the configured name is
-        // this same node. Replies and monitor exits that round-trip over the
-        // wire can then resolve their stamped pid/ref back to the existing local
-        // process or channel alias.
+        // local pids remain keyed under the internal nonode identity. Refs
+        // minted after static naming already carry the public name, while refs
+        // minted before naming acquire it only on the wire. Teach process-table
+        // identity boundaries that both forms name this VM; local registries
+        // can then use one internal key without changing the BEAM-visible ref.
         scheduler
             .process_table_mut()
             .set_wire_node_alias(node_name.clone());

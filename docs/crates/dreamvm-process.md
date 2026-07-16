@@ -262,6 +262,14 @@ The latter carry a type-erased, non-blocking completion sender so a native
 operation can resolve through the same alias-shaped protocol without adding an
 async-runtime dependency to this crate.
 
+Alias keys use the VM's internal local-reference identity. A statically named
+VM can mint a reference that already carries its public node name, while a
+dynamically named VM can receive that same public identity only after a wire
+round trip. `ProcessTable` canonicalizes both forms when an alias enters the
+shared registry and at lookup boundaries. The reference exposed to BEAM code
+and distribution keeps its public node identity; only the registry key is
+normalized.
+
 `LiveSet` is a read-heavy, sharded view used when a caller needs to distinguish
 a live local pid from a stale or remote one without borrowing every sibling
 table. It is updated at lifecycle boundaries and is not a second owner of a

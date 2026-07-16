@@ -1,8 +1,32 @@
 -module(named_boot_probe).
 -behaviour(application).
 
--export([connected_nodes/0, identity/0, net_ticktime/0, put_state/1, start/2,
-         state/0, stop/1]).
+-export([alias_roundtrip/0, connected_nodes/0, identity/0, net_ticktime/0,
+         put_state/1, start/2, state/0, stop/1]).
+
+alias_roundtrip() ->
+    Plain = erlang:alias(),
+    Plain ! plain_alias,
+    PlainDelivery = receive
+        plain_alias -> delivered
+    after 0 ->
+        missing
+    end,
+    PlainNode = node(Plain),
+    PlainUnalias = erlang:unalias(Plain),
+
+    Monitor = erlang:monitor(process, self(), [{alias, explicit_unalias}]),
+    Monitor ! monitor_alias,
+    MonitorDelivery = receive
+        monitor_alias -> delivered
+    after 0 ->
+        missing
+    end,
+    MonitorNode = node(Monitor),
+    MonitorDemonitor = erlang:demonitor(Monitor, [flush]),
+
+    {PlainNode, PlainDelivery, PlainUnalias,
+     MonitorNode, MonitorDelivery, MonitorDemonitor}.
 
 connected_nodes() ->
     nodes().

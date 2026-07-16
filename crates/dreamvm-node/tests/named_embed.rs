@@ -181,6 +181,44 @@ fn owned_and_lent_vm_boot_with_vm_local_node_identity() {
 }
 
 #[test]
+fn static_named_vm_routes_plain_and_monitor_aliases() {
+    let _serial = serial_test();
+    let fixture = FixtureLibrary::named_boot_probe();
+    let node_name = "alias_embed@127.0.0.1";
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(fixture.root())
+            .named_node(private_node(node_name, unused_address())),
+    )
+    .expect("static named VM boots");
+
+    let (
+        plain_node,
+        plain_delivery,
+        plain_unalias,
+        monitor_node,
+        monitor_delivery,
+        monitor_demonitor,
+    ): (Atom, Atom, bool, Atom, Atom, bool) = vm
+        .node()
+        .eval_blocking(
+            "named_boot_probe",
+            "alias_roundtrip",
+            &[] as &[i64],
+            Duration::from_secs(2),
+        )
+        .expect("plain and monitor aliases route inside the named VM");
+
+    assert_eq!(plain_node.as_str(), node_name);
+    assert_eq!(plain_delivery.as_str(), "delivered");
+    assert!(plain_unalias);
+    assert_eq!(monitor_node.as_str(), node_name);
+    assert_eq!(monitor_delivery.as_str(), "delivered");
+    assert!(monitor_demonitor);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
 fn same_named_vms_on_private_epmds_stop_independently() {
     let _serial = serial_test();
     let runtime = tokio::runtime::Builder::new_multi_thread()
