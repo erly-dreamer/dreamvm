@@ -250,7 +250,7 @@ fn timer_dest_to_term(from: &ErlPid, dest: impl IntoDest) -> Result<Term, Proces
 /// Zero remains immediate. A nonzero fractional millisecond rounds up so a
 /// timer cannot fire earlier than the duration its caller requested. Durations
 /// beyond the scheduler's representation saturate.
-fn duration_to_relative_ms(duration: Duration) -> u64 {
+pub(crate) fn duration_to_relative_ms(duration: Duration) -> u64 {
     if duration.is_zero() {
         return 0;
     }

@@ -41,7 +41,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::SubstrateWiring;
 use crate::gen_supervisor_host::StartedChild;
 use crate::hibernate::{Hibernate, HibernateAfter};
-use crate::process_tier::InitAck;
+use crate::process_tier::{InitAck, duration_to_relative_ms};
 use crate::raw_gen_server::{self as raw, GenServer as RawGenServer};
 
 /// The `RustProcess` that supervises a hosted gen_server's drive task.
@@ -1187,7 +1187,7 @@ impl ReceiveTimeout {
 
     pub(crate) fn arm(&mut self, tx: &mut DreamSubstrateTx, owner: &ErlPid, after: Duration) {
         self.cancel(tx, owner);
-        let after_ms = duration_millis(after);
+        let after_ms = duration_to_relative_ms(after);
         match tx.start_timer(
             owner.clone(),
             owner.clone(),
@@ -1210,15 +1210,6 @@ impl ReceiveTimeout {
             let _ = tx.cancel_timer(owner.clone(), &timer);
         }
     }
-}
-
-fn duration_millis(duration: Duration) -> u64 {
-    if duration.is_zero() {
-        return 0;
-    }
-    u64::try_from(duration.as_millis())
-        .unwrap_or(u64::MAX)
-        .max(1)
 }
 
 fn decode_timeout_fire(term: &DreamTerm) -> Option<ErlRef> {
