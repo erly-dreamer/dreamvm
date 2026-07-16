@@ -41,7 +41,15 @@ A single sans-io crate exposing:
 
 - `format(format: &str, args: &[Term]) -> Result<String, IoLibError>`
   -- the `io_lib:format/2` / `fwrite/2` entry point. Interprets
-  the full control-sequence set against the argument list.
+  the full control-sequence set against the argument list. Uses
+  the default host printable range `Latin1` (mirrors `+pc latin1`).
+- `format_with_printable_range(format, args, range)` -- as
+  `format`, but the caller supplies the host `PrintableRange`
+  (`io:printable_range/0`, set by the `+pc` emulator flag) that
+  the `t`-modified `~tp`/`~tP` controls consult.
+- `PrintableRange` -- enum (`Latin1` / `Unicode`) mirroring
+  `io:printable_range/0`. The default is `Latin1`; `Unicode` is
+  only reachable when the host VM was started with `+pc unicode`.
 - `write(term: &Term) -> String` -- `io_lib:write/1`: the
   canonical non-pretty term rendering (`~w` form), no depth limit.
 - `write_limited(term: &Term, depth: i32) -> String` --
@@ -70,10 +78,15 @@ printable-binary detection); `~w`/`~W` are the non-pretty form.
 The `t` modifier affects `~c` (no latin1 byte-masking: codepoints
 > 255 are rendered as the full Unicode character) and `~s` (a UTF-8
 binary argument is decoded as UTF-8 rather than latin1 bytes). Both
-behaviors are oracle-covered. The `t` modifier on `~p`/`~tp` only
-changes printability detection when a `chars_limit` (`T`) is set;
-since `chars_limit` is out of scope here, `~tp` behaves identically
-to `~p` in this crate's output.
+behaviors are oracle-covered. The `t` modifier on `~p`/`~P` selects
+the `unicode` encoding route in `io_lib_pretty`, which consults
+`io:printable_range/0` to pick the printable-list predicate. Under
+`PrintableRange::Unicode`, `~tp` treats a wider codepoint set as
+printable (e.g. CJK) and renders such lists as `"..."`; under
+`PrintableRange::Latin1` (the default), `~tp` is identical to `~p`.
+The `chars_limit` half of the `t`-routing (the `T` option's character
+budget) is out of scope; the printability-range half is implemented
+via `format_with_printable_range`.
 
 ### Pretty-print (`~p`/`~P`) layout
 
@@ -98,32 +111,64 @@ no quadratic blowups. Benchmark deferred with trigger per ADR
   `search_depth` / `expand`) to break a term across lines at the
   `line_length` column (default 80) with hanging indentation.
   The single-line form (term fits on one line) is fully faithful
-  and is what `io:format` output text needs in practice. The
+  and produces byte-identical output to OTP's multi-line path
+  whenever the rendered term fits within `line_length`. The
   multi-line break algorithm is a self-contained ~400-line
-  sub-problem; reproducing it byte-for-byte is deferred with a
-  concrete reason (disproportionate to the rest of the directive
-  set) rather than out-of-domain. When a caller needs wrapped
-  output, the layout machine is the forcing function. The oracle
-  corpus is curated to single-line-fitting `~p` cases so the
-  committed fixtures stay green; wrapping cases are tracked, not
-  silently passed.
+  sub-problem in `io_lib_pretty.erl`; porting it faithfully
+  requires the depth-fitting search plus oracle curation for
+  wrapping cases. Disproportionate to the rest of the directive
+  set for the rendering surface this crate targets (terms that
+  fit on one line). The oracle corpus is curated to
+  single-line-fitting `~p` cases so the committed fixtures stay
+  green; wrapping cases are tracked, not silently passed.
 - **Binary `fwrite_bin` / `bwrite` variants** (out-of-domain for
   the rendering surface; the crate returns `String`, callers
   encode). The latin1/unicode encoding-on-output distinction is
   handled inside `format`/`write` via the `t` modifier where it
   affects rendering (e.g. `~tc`).
-- **`chars_limit` soft truncation** (deferred). OTP's
-  `build_limited` distributes a character budget across `~p`/`~s`
-  fields and inserts `...`. Tied to the same pretty-layout
-  machinery; deferred with it. `write_limited`'s *depth* limit
-  (the common case) is implemented.
-- **`maps_order` `K` comparator modifier** (deferred). Requires a
-  comparator-fun argument; `Term::Map` carries entries in decode
-  order, which is what the default (`undefined`) renders. Lowercase
-  `k` is accepted as the ordered/default no-op.
+- **`chars_limit` soft truncation** (deferred,
+  engineering-bounded). OTP's `build_limited`
+  (`io_lib_format.erl::build_limited/5`) is a parallel code path
+  to the unlimited `build_small`: it distributes a character
+  budget across the `~p`/`~P`/`~s`/`~W` fields of a single
+  format call, calling `control_limited` and `chars_length` to
+  apportion and truncate with `...`. It is independent of the
+  multi-line pretty-layout (it truncates single-line output
+  too). Honest cost: a separate ~150-line sub-problem with its
+  own `control_limited` clauses, the `chars_length` accounting,
+  and a fresh oracle curve covering the budget boundaries.
+  `write_limited`'s *depth* limit (the common case) is
+  implemented.
+- **`maps_order` `K` comparator modifier** (deferred,
+  engineering-bounded). The `K` control consumes a
+  comparator-fun argument that the sans-io renderer cannot
+  evaluate (Term carries no Rust closure). The lowercase `k`
+  modifier sets `maps_order => ordered` in OTP, which sorts map
+  entries ascending by key; the current renderer parses `k`
+  without error but does not reorder `Term::Map` entries, so
+  `~kp` matches OTP only when the decoded map was already in
+  sorted key order. See Known gaps.
 - **Record pretty-printing via a `RecDefFun`** (out-of-domain;
   no record-definition source is available to a sans-io renderer;
   `Term::NativeRecord` renders structurally).
+- **`fread` (text-to-term input parsing)** (out-of-domain). OTP's
+  `io_lib:fread/2,3` is the inverse direction of `format/2`:
+  parse a textual input against a control string into typed
+  values, with a continuation-passing variant for stream
+  scenarios. Different problem shape (input scanner, not output
+  renderer); lives in a different crate when it lands.
+
+## Known gaps
+
+- **`~k` modifier is parsed but not honoured.** OTP's `k` sets
+  `maps_order => ordered`, which sorts `Term::Map` entries
+  ascending by key before rendering. The current renderer
+  accepts the modifier without error and renders the map in
+  decode order. Output matches OTP only when the decoded map
+  happens to already be in sorted key order; an unsorted map
+  renders divergently. Flagged for library-side resolution
+  (either implement the sort, or reject `k` until sorting
+  ships).
 
 ## Definition of done
 
