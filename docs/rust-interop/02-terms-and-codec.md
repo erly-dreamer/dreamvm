@@ -231,6 +231,21 @@ struct Header<'a> {
 }
 ```
 
+`TermRef<'a>` itself implements `DecodeRef<'a>`, so a borrowed protocol can
+keep one field open without exposing DREAM's internal term representation:
+
+```rust
+#[derive(DecodeRef)]
+struct Routed<'a> {
+    route: &'a str,
+    payload: TermRef<'a>,
+}
+```
+
+The open field is still a borrow of the input term. It cannot outlive that
+backing or cross a suspension or thread boundary; call `to_owned()` when either
+is required.
+
 Small scalars, tuples, and `Option<T>` implement `DecodeRef` when their contents
 do. Owned collections (`Vec`, `HashMap`, and `BTreeMap`), `String`, `Bytes`,
 `BigInt`, resources, and iodata use `Decode` instead. In particular, there is

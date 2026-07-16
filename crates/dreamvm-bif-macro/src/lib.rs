@@ -563,22 +563,23 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
 
     // Dirty type discipline: the Erlang argument parameters must be owned. The
     // closure captures them and moves them to the blocking pool, so a borrowed
-    // parameter (`&[u8]`, `&str`, `&T`) -- which aliases the input `Term`'s heap
-    // backing -- cannot cross the thread boundary (not `Send + 'static`, and a
-    // UAF risk once the killed process's heap reclaims). Reject references here
-    // with a clear, spanned error rather than let it surface as an opaque
-    // "closure is not Send" failure deep in the generated code. The trailing
-    // `token: CancelToken` parameter is exempt (it is owned).
+    // parameter (`&[u8]`, `&str`, `&T`, or `TermRef<'_>`) -- which aliases the
+    // input `Term`'s heap backing -- cannot cross the thread boundary (not
+    // `Send + 'static`, and a UAF risk once the killed process's heap reclaims).
+    // Reject borrowed views here with a clear, spanned error rather than let it
+    // surface as an opaque "closure is not Send" failure deep in the generated
+    // code. The trailing `token: CancelToken` parameter is exempt (it is owned).
     if args.schedule.is_dirty() {
         let erlang_arg_count = args.arity as usize;
         for input in user_fn.sig.inputs.iter().take(erlang_arg_count) {
             if let FnArg::Typed(pat_type) = input
-                && matches!(pat_type.ty.as_ref(), Type::Reference(_))
+                && (matches!(pat_type.ty.as_ref(), Type::Reference(_))
+                    || is_term_ref_type(&pat_type.ty))
             {
                 return Err(syn::Error::new_spanned(
                     &pat_type.ty,
-                    "a dirty BIF argument must be owned, such as `Bytes`, `String`, or `i64`; \
-                     the decoded value moves to the blocking pool and cannot borrow the input term",
+                    "a dirty BIF argument must be owned, such as `OwnedTerm`, `Bytes`, `String`, or `i64`; \
+                     `TermRef` and Rust references borrow the input term and cannot move to the blocking pool",
                 ));
             }
         }
@@ -1033,7 +1034,7 @@ fn build_sync_arg_decodes(
             if matches!(ty, Type::Reference(reference) if is_raw_term_type(&reference.elem)) {
                 return quote! { let #name: #ty = &args[#index]; };
             }
-            let decode = if matches!(ty, Type::Reference(_)) {
+            let decode = if matches!(ty, Type::Reference(_)) || is_term_ref_type(ty) {
                 quote! {
                     ::dreamvm_nif::DecodeRef::decode_ref(
                         ::dreamvm_nif::TermRef::new(&args[#index]),
@@ -1998,6 +1999,25 @@ fn is_raw_term_type(ty: &Type) -> bool {
             .is_some_and(|segment| segment.ident == "Term"),
         Type::Group(group) => is_raw_term_type(&group.elem),
         Type::Paren(paren) => is_raw_term_type(&paren.elem),
+        _ => false,
+    }
+}
+
+/// Whether a declared type is the public borrowed arbitrary-term view.
+///
+/// The macro runs before type resolution, so recognize the final path segment.
+/// This covers `TermRef`, `dreamvm_native::codec::TermRef`, and a renamed SDK
+/// dependency such as `sdk::codec::TermRef` without coupling expansion to one
+/// import spelling.
+fn is_term_ref_type(ty: &Type) -> bool {
+    match ty {
+        Type::Path(path) => path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "TermRef"),
+        Type::Group(group) => is_term_ref_type(&group.elem),
+        Type::Paren(paren) => is_term_ref_type(&paren.elem),
         _ => false,
     }
 }

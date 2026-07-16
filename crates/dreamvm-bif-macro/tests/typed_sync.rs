@@ -3,7 +3,7 @@
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::{BifProcess, EnvOps, SchedulingPolicy};
 use dreamvm_error::{BifDeclaration, Exception, NativeOutcome};
-use dreamvm_nif::ByteList;
+use dreamvm_nif::{ByteList, OwnedTerm, TermRef};
 use dreamvm_term::Term;
 
 #[bif(module = "typed_sync_test", name = "add", arity = 2, cost = 1)]
@@ -49,6 +49,11 @@ fn raw_echo(value: Term) -> Term {
 #[bif(module = "typed_sync_test", name = "raw_borrow", arity = 1, cost = 1)]
 fn raw_borrow(value: &Term) -> Term {
     value.clone()
+}
+
+#[bif(module = "typed_sync_test", name = "term_view", arity = 1, cost = 1)]
+fn typed_term_view(value: TermRef<'_>) -> OwnedTerm {
+    value.to_owned()
 }
 
 #[bif(
@@ -132,6 +137,12 @@ fn shim_decodes_owned_and_borrowed_arguments_and_encodes_returns() {
     assert_eq!(unit.as_tuple(), Some([].as_slice()));
     let fallible_unit = returned(typed_fallible_noop_shim(&[]));
     assert_eq!(fallible_unit.as_tuple(), Some([].as_slice()));
+
+    let arbitrary = Term::tuple(vec![Term::int(7), Term::int(42)]);
+    assert_eq!(
+        returned(typed_term_view_shim(std::slice::from_ref(&arbitrary))),
+        arbitrary
+    );
 }
 
 #[test]

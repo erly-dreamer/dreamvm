@@ -429,6 +429,23 @@ pub struct BorrowedLabel<'a> {
     pub label: &'a str,
 }
 
+/// An open term may remain borrowed inside a derived facade-only view.
+#[derive(Debug, DecodeRef)]
+pub struct BorrowedOpenEnvelope<'a> {
+    /// An application-defined field whose BEAM shape remains open.
+    pub value: TermRef<'a>,
+}
+
+/// Decode an envelope while keeping its open field borrowed from `term`.
+pub fn borrow_open_envelope<'a>(term: TermRef<'a>) -> Result<TermRef<'a>, ConvError> {
+    Ok(BorrowedOpenEnvelope::decode_ref(term)?.value)
+}
+
+#[bif(module = "native_sdk_consumer", name = "detach_open_term", arity = 1, cost = 1)]
+fn detach_open_term(term: sdk::codec::TermRef<'_>) -> OwnedTerm {
+    term.to_owned()
+}
+
 /// Generic protocol types receive their codec bounds from the facade derives.
 #[derive(Debug, Decode, Encode)]
 pub struct Envelope<T> {
@@ -1150,8 +1167,8 @@ mod tests {
     use std::time::Duration;
 
     use crate::{
-        ByteShapes, NestedNumbers, Ping, Pong, RawAdd, binary_wrapper_contract,
-        is_first_row_value, unique_terms,
+        ByteShapes, Envelope, NestedNumbers, Ping, Pong, RawAdd, binary_wrapper_contract,
+        borrow_open_envelope, is_first_row_value, unique_terms,
     };
     use sdk::prelude::*;
     use sdk::bif::Term;
@@ -1200,6 +1217,14 @@ mod tests {
                 byte_list: source,
             })
         );
+    }
+
+    #[test]
+    fn open_term_views_compose_through_the_renamed_facade() {
+        let encoded = OwnedTerm::encode_owned(Envelope { value: 42_i64 });
+        let value = borrow_open_envelope(encoded.borrow()).expect("borrowed open field");
+
+        assert_eq!(value.decode::<i64>(), Ok(42));
     }
 
     #[test]

@@ -50,7 +50,11 @@ The macro rejects incompatible combinations and parameter-count mismatches.
 
 A normal synchronous BIF has one Rust parameter for each BEAM argument. Owned
 parameters implement `Decode`; immutable borrowed parameters implement
-`DecodeRef`. Common borrowed forms include `&str` and `&[u8]`.
+`DecodeRef`. Common borrowed forms include `&str`, `&[u8]`, and the opaque
+`TermRef<'_>` view for an argument whose application shape is intentionally
+open. Qualified facade paths such as `sdk::codec::TermRef<'_>` are recognized
+the same way. The view is valid only for the synchronous call; convert it to
+`OwnedTerm` before retaining it or crossing a suspension boundary.
 
 Successful returns may be an owned `Encode` value or
 `Result<T, Exception>`. An omitted return type is Rust's unit value and encodes
@@ -122,11 +126,12 @@ raw `Term`, or either form wrapped in `Result<_, Exception>`:
 fn name(<owned arguments>, cancel: CancelToken) -> Result<T, Exception>
 ```
 
-Borrowed arguments are rejected because the body may cross a thread boundary.
-Borrowed returns are rejected for the same reason. A typed result is encoded on
-the blocking worker, then its term is detached before the scheduler receives
-it. This preserves the owned buffer handoff and keeps VM heap borrows out of
-the cross-thread path.
+Borrowed arguments, including `TermRef`, are rejected because the body may
+cross a thread boundary. Use `OwnedTerm` when the argument's application shape
+is open. Borrowed returns are rejected for the same reason. A typed result is
+encoded on the blocking worker, then its term is detached before the scheduler
+receives it. This preserves the owned buffer handoff and keeps VM heap borrows
+out of the cross-thread path.
 On a multithreaded Tokio runtime under an attributed scheduler slot, the shim
 runs the body with `spawn_blocking` and returns `NativeOutcome::Trap`. Dropping
 the trap cancels the token. In drive modes without a usable blocking pool, the

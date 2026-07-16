@@ -179,6 +179,13 @@ impl std::fmt::Debug for TermRef<'_> {
     }
 }
 
+impl<'a> DecodeRef<'a> for TermRef<'a> {
+    #[inline]
+    fn decode_ref(term: TermRef<'a>) -> Result<Self, ConvError> {
+        Ok(term)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // OwnedTerm -- the detached public owner
 // ---------------------------------------------------------------------------

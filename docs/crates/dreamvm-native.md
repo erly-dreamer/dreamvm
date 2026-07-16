@@ -107,6 +107,8 @@ consumer; it is not a requirement that every public item be glob-importable.
 - `codec` converts Rust values to and from BEAM terms. It owns the `Encode`,
   `Decode`, and `DecodeRef` facade paths and their derive macros. Derived
   `Vec<u8>` fields require `#[term(byte_list)]`; binary fields use `Bytes`.
+  `TermRef<'a>` composes inside borrowed derives for an intentionally open
+  field, while `OwnedTerm` is the retention and cross-suspension form.
 - `messaging` defines typed requests, deliveries, destinations, and reply
   capabilities. Arbitrary foreign values, exit reasons, pg groups, registry
   names, and unknown node-down reasons use the same `OwnedTerm` exposed by
@@ -123,9 +125,11 @@ consumer; it is not a requirement that every public item be glob-importable.
 
 Synchronous `#[bif]` signatures use the same typed codec as the rest of the
 facade. An author can accept or return `Resource<T>`, integers, strings,
-tuples, and derived protocol types directly. `Term` remains the raw escape
-hatch; `decode_arg` and `encode_return` support dynamic conversion when a body
-intentionally chooses that lower-level form.
+tuples, derived protocol types, and a borrowed `TermRef<'_>` directly. A
+`TermRef` cannot cross suspension or dirty-thread handoff; detach it into
+`OwnedTerm` first. `Term` remains the raw escape hatch; `decode_arg` and
+`encode_return` support dynamic conversion when a body intentionally chooses
+that lower-level form.
 
 Module docs label each group as `candidate` or `experimental`. Both may change
 before 1.0; candidate APIs have a more settled shape.

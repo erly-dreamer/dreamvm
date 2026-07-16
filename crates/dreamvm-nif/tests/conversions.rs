@@ -40,6 +40,12 @@ struct BorrowedPair<'left, 'right> {
     right: &'right [u8],
 }
 
+#[derive(Debug, DecodeRef)]
+#[term(tuple)]
+struct BorrowedTermEnvelope<'a> {
+    value: TermRef<'a>,
+}
+
 struct WireOnly<T>(PhantomData<fn() -> T>);
 
 impl<T> WireOnly<T> {
@@ -156,6 +162,20 @@ fn generic_derives_add_their_own_codec_bounds() {
     .into_term();
     let borrowed = BorrowedEnvelope::<&str>::decode_ref(TermRef::new(&encoded));
     assert_eq!(borrowed, Ok(BorrowedEnvelope { value: "hello" }));
+}
+
+#[test]
+fn arbitrary_term_views_compose_inside_borrowed_derives_without_detaching() {
+    let encoded = Term::tuple(vec![
+        Term::atom(erly_symbols::Atom::known("borrowed_term_envelope")),
+        Term::int(42),
+    ]);
+    let input = TermRef::new(&encoded);
+    let envelope = BorrowedTermEnvelope::decode_ref(input).expect("borrowed term envelope");
+    let field = &input.raw().as_tuple().expect("tuple envelope")[1];
+
+    assert!(std::ptr::eq(field, envelope.value.raw()));
+    assert_eq!(envelope.value.decode::<i64>(), Ok(42));
 }
 
 #[test]

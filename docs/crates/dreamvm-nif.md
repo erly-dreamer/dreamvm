@@ -64,7 +64,10 @@ author API.
 
 `TermRef<'a>` is the only public borrowed view. Its lifetime is tied to the
 object that owns the term: a native call, a received delivery, or detached
-storage. It is deliberately neither `Send` nor `Sync`.
+storage. It implements `DecodeRef<'a>` and may therefore appear as an open
+field inside a derived borrowed view without copying or exposing the packed
+term word. It is deliberately neither `Send` nor `Sync`; detach it to
+`OwnedTerm` before suspension, thread handoff, or retention beyond its backing.
 
 The VM's packed `dreamvm_term::Term` type must not appear in author-facing
 signatures. `OwnedTerm` is the detached representation for values that cross a
