@@ -1313,6 +1313,8 @@ register_native_fiber!(native_sdk_watcher, Watcher);
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use crate::{
@@ -1333,6 +1335,37 @@ mod tests {
         AtomError, AtomInternError, AtomTableError, CallError, EvalError, FiberCallError,
         FiberEvalError, NodeDest, NodeDestError, ProcessEffectError, ResolveError, SpawnError,
     };
+
+    struct TestWorkspace(PathBuf);
+
+    impl TestWorkspace {
+        fn new(label: &str) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+            loop {
+                let path = std::env::temp_dir().join(format!(
+                    "dreamvm-native-sdk-{label}-{}-{}",
+                    std::process::id(),
+                    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("create external-consumer test workspace: {error}"),
+                }
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestWorkspace {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn test_facade_is_reachable() {
@@ -1449,14 +1482,8 @@ mod tests {
 
     #[test]
     fn test_facade_accepts_explicit_elixir_toolchain_roots() {
-        let workspace = std::env::temp_dir().join(format!(
-            "dreamvm-test-roots-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system clock after epoch")
-                .as_nanos()
-        ));
+        let workspace = TestWorkspace::new("explicit-roots");
+        let workspace = workspace.path();
         let otp = workspace.join("otp");
         let elixir = workspace.join("elixir");
         std::fs::create_dir_all(otp.join("lib/kernel-0/ebin"))
@@ -1479,8 +1506,6 @@ mod tests {
             error,
             dreamvm_test::TestVmError::EmptyElixirRoot(root) if root == missing
         ));
-
-        std::fs::remove_dir_all(workspace).expect("remove explicit-root fixture");
     }
 
     #[test]
@@ -1577,10 +1602,8 @@ mod tests {
 
     #[test]
     fn renamed_facade_registers_and_runs_a_raw_beam_started_gen_server() {
-        let scratch = std::env::temp_dir().join(format!(
-            "dreamvm-native-sdk-raw-registration-{}",
-            std::process::id()
-        ));
+        let scratch = TestWorkspace::new("raw-registration");
+        let scratch = scratch.path();
         let ebin = scratch.join("native_sdk_fixture-0.0.0/ebin");
         std::fs::create_dir_all(&ebin).expect("create fixture code path");
         std::fs::copy(
@@ -1614,7 +1637,6 @@ mod tests {
             42
         );
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
-        std::fs::remove_dir_all(scratch).expect("remove staged fixture");
     }
 
     #[test]
