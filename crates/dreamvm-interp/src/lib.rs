@@ -655,6 +655,9 @@ pub struct RunningSlotContext {
     /// Whether this process had parked cross-process introspection work at
     /// schedule-in.
     pub pending_introspect: bool,
+    /// Whether this process had system-task code checks waiting for its
+    /// interpreter-owned execution state at schedule-in.
+    pub pending_system_code_checks: bool,
     /// Whether this process was resuming a parked `code:purge` / `soft_purge`
     /// live-frame scan at schedule-in.
     pub pending_purge_scan: bool,
@@ -664,7 +667,7 @@ impl RunningSlotContext {
     /// Whether any scheduler-entry rare work is pending for this slot.
     #[inline]
     pub fn has_rare_entry_work(self) -> bool {
-        self.pending_introspect || self.pending_purge_scan
+        self.pending_introspect || self.pending_system_code_checks || self.pending_purge_scan
     }
 }
 
@@ -15450,6 +15453,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(ctx) = self.proc_ctx.as_deref() else {
             return false;
         };
+        if let Some(running) = ctx.running_slot {
+            return running.pending_system_code_checks;
+        }
         ctx.table
             .get(self.process.pid.inner())
             .is_some_and(|p| p.has_pending_system_code_checks())

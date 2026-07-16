@@ -725,7 +725,10 @@ impl Scheduler {
             && proc.pending_introspect_is_empty()
             && proc
                 .rare_opt()
-                .is_none_or(|rare| rare.pending_purge_scan.is_none())
+                .is_none_or(|rare| {
+                    rare.pending_system_code_checks.is_empty()
+                        && rare.pending_purge_scan.is_none()
+                })
     }
 
     /// Picks the highest-priority runnable process, runs it for one
@@ -1250,6 +1253,8 @@ impl Scheduler {
                         sigq_over_cap = (signal_queue_len as u64) >= sig_cap;
                     }
                     running_slot.pending_introspect = !proc.pending_introspect_is_empty();
+                    running_slot.pending_system_code_checks =
+                        proc.has_pending_system_code_checks();
                     running_slot.pending_purge_scan = proc
                         .rare_opt()
                         .is_some_and(|rare| rare.pending_purge_scan.is_some());
