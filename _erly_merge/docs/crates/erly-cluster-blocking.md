@@ -10,7 +10,7 @@ Peer-OTP: inherits from `erly-cluster`
 ## What this crate is
 
 The blocking client half of an ADR-0017-style sans-io / -blocking pair for the
-read-only BEAM-cluster introspection toolkit. Pairs with `erly-cluster`
+BEAM-cluster introspection toolkit. Pairs with `erly-cluster`
 (the sans-io aggregator at layer 6, which itself composes codec siblings
 per ADR 0017); this crate owns the connection-driving wrapper:
 
@@ -22,13 +22,11 @@ per ADR 0017); this crate owns the connection-driving wrapper:
   fabricates a `self_pid`.
 - **Node-bound construction** lives on the host crate as
   [`Node::start_cluster_blocking`](erly-node-blocking.md), per ADR 0025. The
-  Node-bound entry point cannot live on `ClusterClient` itself without
-  violating the layer rule (`erly-node-blocking` is layer 7, this crate is
-  layer 5); `Node::start_cluster_blocking` borrows a real local pid from
-  the Node's `ProcessRegistry`, wires this client to the Node-owned
-  adapter, and returns `(ClusterClient, Pid)` so the caller can
-  `recv` on the mailbox. Anticipated; lands when the first
-  Node-hosted caller materialises.
+  Node-bound entry point belongs on the Node crate, not on
+  `ClusterClient`: it borrows a real local pid from the Node's
+  `ProcessRegistry` and wires this client to the Node-owned adapter,
+  returning `(ClusterClient, Pid)` so the caller can `recv` on the
+  mailbox. See Out of scope.
 - `ClusterClient::probe()` -- a zero-side-effect liveness check
   (`erlang:node/0`), matching the convention adopted across the
   `-blocking` family. Used as the sentinel for
@@ -187,9 +185,12 @@ observed in the same poll batch.
 
 ### Out of domain
 
-- **Mutation operations.** Inherited from `erly-cluster`. `cluster::Session`
-  is read-only at v0.1; `ClusterClient` reflects that. `erly-cluster-mutate-blocking`
-  is its sibling for the mutating side once `erly-cluster-mutate` lands.
+- **Mutation operations.** Inherited from `erly-cluster`. The sans-io
+  mutation surface lives in the ready sibling `erly-cluster-mutate`; a
+  `ClusterClient`-shaped blocking client for mutation (`erly-cluster-mutate-blocking`)
+  follows that codec when the tokio/blocking capability sweep reaches it.
+  `system_flag` stays in scope here (inherited from `erly-cluster`, which
+  delegates it to the `erly-system-info` codec sibling).
 - **Multi-node fan-out.** `erly-cluster-fanout` handles N-peer composition.
   `ClusterClient` is single-peer; callers wanting fan-out use
   `erly-dist-pool-blocking` + `erly-cluster-fanout` over `ClusterClient`-shaped
@@ -198,19 +199,25 @@ observed in the same poll batch.
   not in scope here.
 - **Salsa / incremental layers.** `erly-cluster-salsa` would compose
   over `ClusterClient` (or `Session`) when it lands.
+- **`Node::start_cluster_blocking` constructor.** Per ADR 0025, the
+  Node-bound entry point lives on `erly-node-blocking`, not on
+  `ClusterClient`. The Node owns the adapter and `ProcessRegistry`;
+  the constructor borrows a real local pid from the Node and wires
+  the client to the Node-owned adapter. This is a permanent
+  ownership cut, not a deferral: the entry point never moves to
+  this crate.
+- **Tokio runtime.** This crate is blocking-only by design (ADR 0028).
+  The tokio sibling is `erly-cluster-tokio`.
 
 ### Deferred (with engineering reason)
 
-- **Tokio runtime -- handled by the sibling crate `erly-cluster-tokio` per
-  ADR 0028. This crate is blocking-only.**
-- **`Node::start_cluster_blocking` constructor.** Per ADR 0025, the
-  Node-bound entry point lives on `erly-node-blocking` rather than
-  `ClusterClient`. Lands with the first Node-hosted caller (likely
-  alongside `erly-node-blocking`'s Wave-4 buildout).
-- **Per-call timeout overrides.** v0.1 carries a single client-wide
-  default plus the explicit `set_timeout` mutator. Per-call overrides
-  on each method (`process_list_with_timeout(...)`) are mechanical
-  but multiply the surface; lands if a caller surfaces the need.
+- **Per-call timeout overrides.** Speculative ergonomics, not a
+  domain gap: v0.1 carries a single client-wide default plus the
+  explicit `set_timeout` mutator, so a caller can already vary the
+  budget per call by setting the timeout before the call and
+  resetting after. Per-call overrides on each method
+  (`process_list_with_timeout(...)`) are mechanical but double the
+  method count; a consumer pattern justifying the surface earns it.
 
 ## Definition of done for v0.1
 
