@@ -275,6 +275,10 @@ registry. This is the raw counterpart to
 `register_native_typed_gen_server!`; ordinary Rust-started services do not
 need either registration macro.
 
+Async and thread process homes expose `recv_timeout` with the shared
+`RecvTimeout` result. A timeout leaves the mailbox ready for a later receive;
+`Closed` means the VM removed the process and the body should return promptly.
+
 Each `ProcessSpec` home exposes `resource_owner()` on its context. The
 capability binds the live process to its VM and passes directly to
 `Resource::new_owned` or `track_owner`. A clone retained by detached work is

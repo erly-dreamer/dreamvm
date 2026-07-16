@@ -100,9 +100,8 @@ let worker = node.spawn_process_blocking(spec)?;
 ```
 
 Mailbox receive is an ordinary await and does not occupy the VM scheduler.
-Use the async `Node` methods from this home. Compose receive deadlines with
-`tokio::time::timeout`, and use `AsyncCtx::try_recv` to inspect queued work
-without waiting.
+Use the async `Node` methods from this home. `AsyncCtx::recv_timeout` adds a
+deadline, and `try_recv` inspects queued work without waiting.
 
 If the body performs initialization before its first receive, call
 `ctx.ready()` when initialization succeeds. Otherwise the first receive

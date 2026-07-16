@@ -339,8 +339,8 @@ let delivery = fiber.recv_refs::<Message>(&pending_refs, Duration::from_millis(5
 Prefer `Fiber::call` for a single typed request; it owns the request ref,
 monitor, timeout, and reply decoding. `recv_refs` is useful for protocols that
 already expose several refs and need to wait for whichever completes first.
-Async code composes `tokio::time::timeout` with `AsyncCtx::recv`. Thread code
-uses `ThreadCtx::recv_timeout`.
+Async and thread process homes use `recv_timeout`. Both distinguish an empty
+deadline from a closed process mailbox through `RecvTimeout`.
 
 Async and thread contexts also provide `try_recv` for a nonblocking mailbox
 poll. It returns `TryRecvError::Empty` when nothing is queued and

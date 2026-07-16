@@ -1,9 +1,4 @@
-//! End-to-end proofs of the async process tier (v0.8 D1, Home 3): a
-//! `ProcessSpec::async_task` task that IS a pid, spawned off-VM through the `Node`,
-//! answering a `Node::call` through its process context, plus the init-handshake matrix
-//! (P3). The full seam, nothing mocked: a real `SchedulerRuntime` scheduler thread, a
-//! real spawn through the C1 `SpawnChildRequest` seam, a real tokio drive task,
-//! and the alias-form gen_call reply routing back through the channel alias.
+//! End-to-end tests for async Rust processes on a real scheduler runtime.
 
 use std::time::Duration;
 
@@ -12,8 +7,8 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    ExitReason, ExitReasonExt, PendingWorkLimit, PendingWorkLimits, ProcessSpec, SchedulerRuntime,
-    SpawnError, TryRecvError,
+    ExitReason, ExitReasonExt, PendingWorkLimit, PendingWorkLimits, ProcessSpec, RecvTimeout,
+    SchedulerRuntime, SpawnError, TryRecvError,
 };
 use dreamvm_messaging::{Delivery, ProcessEffectError, Request};
 use dreamvm_nif::{Bytes, Decode, Encode};
@@ -121,6 +116,40 @@ fn process_summary_keeps_forwarded_async_messages_pending_until_receive() {
     }
 
     release_tx.send(()).expect("release process body");
+}
+
+#[test]
+fn async_receive_timeout_leaves_the_mailbox_ready_for_the_next_message() {
+    let vm = booted_vm();
+    let (timed_out_tx, timed_out_rx) = std::sync::mpsc::channel();
+    let (received_tx, received_rx) = std::sync::mpsc::channel();
+    let process = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+            assert!(matches!(
+                ctx.recv_timeout::<u64>(Duration::from_millis(20)).await,
+                Err(RecvTimeout::Timeout)
+            ));
+            timed_out_tx.send(()).expect("report timeout");
+            let delivery = ctx
+                .recv_timeout::<u64>(Duration::from_secs(2))
+                .await
+                .expect("receive after timeout");
+            received_tx.send(delivery).expect("report delivery");
+            Ok(())
+        }))
+        .expect("spawn async process");
+
+    timed_out_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first receive times out");
+    process.send_blocking(42_u64).expect("send after timeout");
+    assert!(matches!(
+        received_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second receive completes"),
+        Delivery::Info(42)
+    ));
 }
 
 #[test]

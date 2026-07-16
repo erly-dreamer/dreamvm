@@ -808,6 +808,14 @@ pub async fn schedule_async_tick(
     ctx.send_after(ctx.self_pid(), delay, ()).await
 }
 
+/// Receive with one SDK-owned async mailbox deadline.
+pub async fn receive_async_with_timeout<T: Decode>(
+    ctx: &mut AsyncCtx,
+    timeout: std::time::Duration,
+) -> Result<Delivery<T>, RecvTimeout> {
+    ctx.recv_timeout(timeout).await
+}
+
 /// Arm the thread process home's scheduler timer through the renamed facade.
 pub fn schedule_thread_tick(
     ctx: &mut ThreadCtx,

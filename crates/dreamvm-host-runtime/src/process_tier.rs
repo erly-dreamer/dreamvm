@@ -1180,10 +1180,6 @@ impl AsyncCtx {
     /// call acknowledges successful initialization. Returns `None` when the mailbox channel
     /// closes -- the pid was torn down VM-side (a non-trapping exit, or VM
     /// shutdown); the body must return promptly.
-    ///
-    /// There is no `recv_for`: compose a receive-timeout with
-    /// `tokio::time::timeout(dur, ctx.recv())` (the async idiom; the thread tier
-    /// composes [`ThreadCtx::recv_timeout`]).
     pub async fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
         let raw = self.inbound.recv().await?.into_inner();
@@ -1192,6 +1188,26 @@ impl AsyncCtx {
             self.kernel_mask,
             self.host_op_tx.reply_scope(),
         ))
+    }
+
+    /// Wait for at most `timeout` for the next message.
+    ///
+    /// The first call acknowledges successful initialization. A timeout leaves
+    /// the mailbox unchanged; a later receive can consume the next message.
+    pub async fn recv_timeout<T: Decode>(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Delivery<T>, RecvTimeout> {
+        self.ack.fire(InitAck::Ready);
+        match tokio::time::timeout(timeout, self.inbound.recv()).await {
+            Ok(Some(raw)) => Ok(classify_with_kernel_scoped::<T>(
+                OwnedTerm::from_off_heap(raw.into_inner()),
+                self.kernel_mask,
+                self.host_op_tx.reply_scope(),
+            )),
+            Ok(None) => Err(RecvTimeout::Closed),
+            Err(_) => Err(RecvTimeout::Timeout),
+        }
     }
 
     /// Take the next queued message without waiting for a new one.
@@ -1218,13 +1234,14 @@ impl AsyncCtx {
 // The thread ctx
 // ---------------------------------------------------------------------------
 
-/// Why a [`ThreadCtx::recv_timeout`] returned no message.
+/// Why an async or thread process receive deadline returned no message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecvTimeout {
     /// The deadline elapsed with the mailbox empty.
     Timeout,
     /// The mailbox channel closed -- the pid was torn down VM-side. The body
-    /// must return promptly (the same signal as [`ThreadCtx::recv`] -> `None`).
+    /// must return promptly (the same signal as an unbounded receive returning
+    /// `None`).
     Closed,
 }
 
@@ -1561,10 +1578,8 @@ impl ThreadCtx {
         }
     }
 
-    /// Block for at most `timeout` for the next message (the thread-tier
-    /// receive-timeout operation. The async home composes
-    /// `tokio::time::timeout` around `recv` instead. The first call acknowledges
-    /// successful initialization.
+    /// Block for at most `timeout` for the next message. The first call
+    /// acknowledges successful initialization.
     pub fn recv_timeout<T: Decode>(
         &mut self,
         timeout: Duration,
