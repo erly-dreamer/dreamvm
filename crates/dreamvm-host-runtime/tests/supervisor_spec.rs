@@ -168,7 +168,7 @@ fn wait_for_starts(counter: &AtomicUsize, expected: usize, label: &str) {
 
 #[test]
 fn node_start_preserves_the_gen_server_init_error_source() {
-    let vm = SchedulerRuntime::spawn(scheduler());
+    let vm = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
     let error = vm
         .node()
         .spawn_supervisor_blocking(SupervisorSpec::new().child(raw_service::<FailingWorker>(
@@ -199,7 +199,7 @@ fn node_start_preserves_the_gen_server_init_error_source() {
 
 #[test]
 fn user_system_limit_init_reason_is_not_process_admission() {
-    let vm = SchedulerRuntime::spawn(scheduler());
+    let vm = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
     let error = vm
         .node()
         .spawn_service_blocking(ServiceSpec::gen_server::<FailingWorker>(EtfTerm::Atom(
@@ -219,7 +219,7 @@ fn supervisor_start_reports_process_limit_and_releases_its_own_slot() {
     let mut sched = scheduler();
     let baseline = u32::try_from(sched.process_table().len()).expect("test process count fits u32");
     sched.process_table_mut().set_max_processes(baseline + 1);
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let error = vm
         .node()
         .spawn_supervisor_blocking(
@@ -250,7 +250,7 @@ fn supervisor_start_reports_process_limit_and_releases_its_own_slot() {
 
 #[test]
 fn nested_initial_failure_reaches_the_top_level_start_call() {
-    let vm = SchedulerRuntime::spawn(scheduler());
+    let vm = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
     let nested = SupervisorSpec::new()
         .named(atom("nested_supervisor"))
         .child(registered_raw_service::<Worker>(
@@ -311,7 +311,7 @@ fn nested_initial_failure_reaches_the_top_level_start_call() {
 
 #[test]
 fn running_supervisor_manages_dynamic_children_through_their_full_lifecycle() {
-    let vm = SchedulerRuntime::spawn(scheduler());
+    let vm = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
     let supervisor = vm
         .node()
         .spawn_supervisor_blocking(SupervisorSpec::new().named(atom("dynamic_supervisor")))
@@ -444,7 +444,7 @@ fn running_supervisor_manages_dynamic_children_through_their_full_lifecycle() {
 fn mixed_tree_starts_native_and_nested_children_and_restarts_both() {
     TOP_WORKER_STARTS.store(0, Ordering::SeqCst);
     SUB_WORKER_STARTS.store(0, Ordering::SeqCst);
-    let vm = SchedulerRuntime::spawn(scheduler());
+    let vm = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
     let node = vm.node();
 
     // A one_for_one top supervisor owns a native gen_server and a nested
@@ -505,7 +505,7 @@ fn supervised_restart_reuses_capacity_at_the_process_limit() {
     let mut sched = scheduler();
     let baseline = u32::try_from(sched.process_table().len()).expect("test process count fits u32");
     sched.process_table_mut().set_max_processes(baseline + 2);
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let starts = Arc::new(AtomicUsize::new(0));
     let factory_starts = Arc::clone(&starts);
 
@@ -538,7 +538,7 @@ fn supervised_restart_reuses_capacity_at_the_process_limit() {
 
 #[test]
 fn supervised_restart_starts_with_fresh_pending_message_accounting() {
-    let vm = SchedulerRuntime::spawn(scheduler());
+    let vm = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
     let starts = Arc::new(AtomicUsize::new(0));
     let release_first = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let factory_starts = Arc::clone(&starts);
@@ -701,7 +701,7 @@ fn fractional_restart_period_is_rejected() {
 
 #[test]
 fn zero_shutdown_timeout_validates_and_starts() {
-    let vm = SchedulerRuntime::spawn(scheduler());
+    let vm = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
     let child = raw_service::<Worker>(atom("zero_shutdown"), EtfTerm::Nil)
         .shutdown(Shutdown::Timeout(Duration::ZERO));
 
@@ -856,7 +856,7 @@ fn nested_bad_combination_fails_the_whole_tree() {
 fn start_rejects_an_invalid_tree_without_spawning() {
     // Node startup runs validation first: an invalid tree returns the SpecError
     // rather than spawning a half-built supervisor.
-    let vm = SchedulerRuntime::spawn(scheduler());
+    let vm = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
     let err = vm
         .node()
         .spawn_supervisor_blocking(

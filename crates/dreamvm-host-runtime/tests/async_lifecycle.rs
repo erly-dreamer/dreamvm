@@ -119,7 +119,10 @@ async fn cancelling_fiber_initialization_reaps_the_child_before_shutdown() {
         "an initializing child's retained owner must be revoked by Reap"
     );
 
-    assert_eq!(vm.stop().await, ShutdownOutcome::Drained);
+    assert_eq!(
+        vm.stop().await.expect("shutdown task completes"),
+        ShutdownOutcome::Drained
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -165,5 +168,8 @@ async fn cancelling_supervisor_initialization_reaps_the_in_flight_child() {
 
     wait_until_reaped(node.assume_pid_scope(pid)).await;
 
-    assert_eq!(vm.stop().await, ShutdownOutcome::Drained);
+    assert_eq!(
+        vm.stop().await.expect("shutdown task completes"),
+        ShutdownOutcome::Drained
+    );
 }

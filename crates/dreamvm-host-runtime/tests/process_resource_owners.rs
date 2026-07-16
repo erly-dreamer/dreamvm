@@ -51,7 +51,7 @@ fn booted_scheduler() -> Scheduler {
 }
 
 fn booted_vm() -> SchedulerRuntime {
-    SchedulerRuntime::spawn(booted_scheduler())
+    SchedulerRuntime::spawn(booted_scheduler()).expect("scheduler runtime starts")
 }
 
 fn fail_body_construction() {
@@ -202,7 +202,7 @@ fn async_constructor_panic_revokes_the_owner_and_releases_the_name() {
 fn fatal_kill_of_a_parked_fiber_revokes_its_owner_exactly_once() {
     let scheduler = booted_scheduler();
     let query_tx = scheduler.substrate_query_sender();
-    let vm = SchedulerRuntime::spawn(scheduler);
+    let vm = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
     let node = vm.node().clone();
     let (created_tx, created_rx) = mpsc::channel();
     let (down_tx, down_rx) = mpsc::channel();

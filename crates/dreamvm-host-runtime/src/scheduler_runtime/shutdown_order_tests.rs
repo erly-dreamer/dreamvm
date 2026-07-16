@@ -118,7 +118,7 @@ fn shutdown_settles_runnable_work_before_beginning_service_teardown() {
     let scheduler = Scheduler::new(atoms, bifs);
     let (spawned_tx, spawned_rx) = std::sync::mpsc::sync_channel(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-    let mut runtime = SchedulerRuntime::try_spawn_with_service(scheduler, move |_, _| {
+    let mut runtime = SchedulerRuntime::spawn_with_service(scheduler, move |_, _| {
         Ok::<_, std::convert::Infallible>(BlockingSpawnService {
             module: Some(module),
             function,

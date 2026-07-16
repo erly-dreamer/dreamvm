@@ -34,7 +34,7 @@ fn booted_vm() -> SchedulerRuntime {
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let sched = Scheduler::new();
-    SchedulerRuntime::spawn(sched)
+    SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
 }
 
 fn vm_with_process_limit(limit: u32) -> SchedulerRuntime {
@@ -46,7 +46,7 @@ fn vm_with_process_limit(limit: u32) -> SchedulerRuntime {
     sched
         .process_table_mut()
         .set_max_processes(baseline + limit);
-    SchedulerRuntime::spawn(sched)
+    SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
 }
 
 #[test]

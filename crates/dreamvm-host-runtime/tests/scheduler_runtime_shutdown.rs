@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::NativeOutcome;
-use dreamvm_host_runtime::{SchedulerRuntime, SchedulerRuntimeService, ShutdownOutcome};
+use dreamvm_host_runtime::{
+    SchedulerRuntime, SchedulerRuntimeError, SchedulerRuntimeService, SchedulerRuntimeStartError,
+    ShutdownOutcome,
+};
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::Term;
@@ -90,7 +93,7 @@ fn explicit_shutdown_runs_the_kernel_hook_before_joining() {
         )
         .unwrap();
 
-    let vm = SchedulerRuntime::spawn(scheduler);
+    let vm = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
     assert_eq!(vm.shutdown(), ShutdownOutcome::Drained);
     assert!(
         SHUTDOWN_HOOK_RAN.load(Ordering::Acquire),
@@ -131,7 +134,7 @@ impl SchedulerRuntimeService for RecordingService {
 fn scheduler_service_brackets_graceful_drain_and_aborts_on_drop() {
     let graceful_events = Arc::new(Mutex::new(Vec::new()));
     let service_events = Arc::clone(&graceful_events);
-    let runtime = SchedulerRuntime::try_spawn_with_service(
+    let runtime = SchedulerRuntime::spawn_with_service(
         Scheduler::new(AtomTable::default(), BifTable::new()),
         move |_, _| {
             Ok::<_, std::convert::Infallible>(RecordingService {
@@ -164,7 +167,7 @@ fn scheduler_service_brackets_graceful_drain_and_aborts_on_drop() {
 
     let abort_events = Arc::new(Mutex::new(Vec::new()));
     let service_events = Arc::clone(&abort_events);
-    let runtime = SchedulerRuntime::try_spawn_with_service(
+    let runtime = SchedulerRuntime::spawn_with_service(
         Scheduler::new(AtomTable::default(), BifTable::new()),
         move |_, _| {
             Ok::<_, std::convert::Infallible>(RecordingService {
@@ -178,4 +181,25 @@ fn scheduler_service_brackets_graceful_drain_and_aborts_on_drop() {
         abort_events.lock().expect("events lock").last(),
         Some(&"abort")
     );
+}
+
+#[test]
+fn scheduler_service_boot_panic_is_a_typed_runtime_error() {
+    let error = match SchedulerRuntime::spawn_with_service(
+        Scheduler::new(AtomTable::default(), BifTable::new()),
+        |_, _| -> Result<RecordingService, std::convert::Infallible> {
+            panic!("injected scheduler service boot panic")
+        },
+    ) {
+        Ok(runtime) => {
+            drop(runtime);
+            panic!("a panicking service factory unexpectedly started")
+        }
+        Err(error) => error,
+    };
+
+    assert!(matches!(
+        error,
+        SchedulerRuntimeStartError::Runtime(SchedulerRuntimeError::SchedulerBootPanicked)
+    ));
 }

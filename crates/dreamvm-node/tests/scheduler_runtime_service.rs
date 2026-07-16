@@ -1,6 +1,7 @@
 //! Distribution composed as a VM-local `SchedulerRuntime` service.
 
 use std::error::Error;
+use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -18,6 +19,25 @@ const NODE_NAME: &str = "embedded_service@127.0.0.1";
 const COOKIE: &str = "scheduler_runtime_service_cookie";
 
 type TestError = Box<dyn Error + Send + Sync>;
+
+#[derive(Debug)]
+struct ServiceError(TestError);
+
+impl fmt::Display for ServiceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl Error for ServiceError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+fn service_error(error: impl Error + Send + Sync + 'static) -> ServiceError {
+    ServiceError(Box::new(error))
+}
 
 #[derive(Clone, Copy)]
 struct Endpoint {
@@ -71,9 +91,9 @@ async fn scheduler_services_keep_same_named_embedded_nodes_isolated() -> Result<
 fn start_distributed_vm() -> Result<(SchedulerRuntime, Endpoint), TestError> {
     let scheduler = dreamvm_sched::Scheduler::new(AtomTable::default(), BifTable::new());
     let (endpoint_tx, endpoint_rx) = mpsc::sync_channel(1);
-    let runtime = SchedulerRuntime::try_spawn_with_service(
+    let runtime = SchedulerRuntime::spawn_with_service(
         scheduler,
-        move |scheduler, runtime| -> Result<DistributionRuntime, TestError> {
+        move |scheduler, runtime| -> Result<DistributionRuntime, ServiceError> {
             let atoms = scheduler.arc_atom_table();
             let io_accounting = scheduler.io_accounting();
             runtime.block_on(async move {
@@ -81,14 +101,17 @@ fn start_distributed_vm() -> Result<(SchedulerRuntime, Endpoint), TestError> {
                     EpmdStrategy::Embedded,
                     SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
                 )
-                .await?;
+                .await
+                .map_err(service_error)?;
                 let epmd_address = epmd.address();
-                let mut node = DreamNode::with_epmd(NODE_NAME, COOKIE, atoms, epmd_address)?
+                let mut node = DreamNode::with_epmd(NODE_NAME, COOKIE, atoms, epmd_address)
+                    .map_err(service_error)?
                     .with_visibility(true)
                     .with_io_accounting(io_accounting);
                 let dist_port = node
                     .listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-                    .await?;
+                    .await
+                    .map_err(service_error)?;
                 endpoint_tx
                     .send(Endpoint {
                         epmd: epmd_address,

@@ -293,7 +293,8 @@ fn real_beam_calls_spawn_native_and_observes_exact_typed_failures() {
     install_native_spawner(&mut sched, rt.handle());
     load_fixture(&mut sched, "native_spawn_contract");
 
-    let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone());
+    let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone())
+        .expect("scheduler runtime starts");
     let result: OwnedTerm = vm
         .node()
         .eval_blocking(

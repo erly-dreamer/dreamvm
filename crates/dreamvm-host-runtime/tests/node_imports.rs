@@ -56,7 +56,7 @@ fn boot() -> SchedulerRuntime {
         lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
     sched.register_module(Arc::new(module));
 
-    SchedulerRuntime::spawn(sched)
+    SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
 }
 
 #[test]

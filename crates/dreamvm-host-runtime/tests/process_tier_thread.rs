@@ -33,7 +33,7 @@ fn vm_with_ceiling(ceiling: usize) -> SchedulerRuntime {
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let sched = Scheduler::new();
-    SchedulerRuntime::spawn_with_thread_ceiling(sched, ceiling)
+    SchedulerRuntime::spawn_with_thread_ceiling(sched, ceiling).expect("scheduler runtime starts")
 }
 
 #[derive(Encode, Decode, Request, Clone)]

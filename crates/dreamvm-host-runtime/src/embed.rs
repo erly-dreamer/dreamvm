@@ -58,7 +58,10 @@ use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child
 use crate::node::Node;
 use crate::process_tier::DEFAULT_THREAD_CEILING;
 pub use crate::scheduler_runtime::ShutdownOutcome;
-use crate::scheduler_runtime::{RuntimeService, SchedulerRuntime, SchedulerRuntimeService};
+use crate::scheduler_runtime::{
+    RuntimeService, SchedulerRuntime, SchedulerRuntimeError, SchedulerRuntimeService,
+    SchedulerRuntimeStartError,
+};
 
 /// An immutable set of already-built OTP applications for one embedded VM.
 pub use dreamvm_code_server::ApplicationBundle;
@@ -332,6 +335,14 @@ pub enum BootError {
     /// typed error rather than propagating the panic from `Vm::start`.
     #[error("DREAM boot panicked before the VM came up")]
     BootPanicked,
+
+    /// The scheduler's Tokio runtime or owning thread could not start.
+    #[error("DREAM could not start its scheduler runtime: {source}")]
+    Runtime {
+        /// The runtime infrastructure failure.
+        #[source]
+        source: SchedulerRuntimeError,
+    },
 
     /// The selected runtime profile or an explicitly requested application
     /// could not start through OTP's application controller.
@@ -654,12 +665,15 @@ impl VmConfig {
         self
     }
 
-    /// Bound the graceful work performed by [`Vm::stop`].
+    /// Set the cooperative deadline for graceful work performed by
+    /// [`Vm::stop`].
     ///
     /// Without an explicit value, DREAM honors a positive kernel
     /// `shutdown_timeout` setting and otherwise uses five seconds. A zero
     /// duration requests immediate teardown and returns
     /// [`ShutdownOutcome::TimedOut`].
+    /// The deadline cannot preempt Rust code which blocks the scheduler thread;
+    /// shutdown still waits for that thread to join.
     #[must_use]
     pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_timeout = Some(timeout);
@@ -725,6 +739,8 @@ impl Vm {
     ///   that is absent from the installed code.
     /// - [`BootError::RuntimeService`] if a higher runtime layer cannot acquire
     ///   its VM-local resources.
+    /// - [`BootError::Runtime`] if the scheduler's runtime or thread cannot be
+    ///   created.
     /// - [`BootError::BootPanicked`] if runtime construction panics before the
     ///   scheduler starts.
     ///
@@ -861,7 +877,11 @@ impl Vm {
                 config.thread_ceiling,
                 boot,
             ),
-        }?;
+        }
+        .map_err(|error| match error {
+            SchedulerRuntimeStartError::Runtime(source) => BootError::Runtime { source },
+            SchedulerRuntimeStartError::Service { source } => source,
+        })?;
         Ok((runtime, child_commands))
     }
 
@@ -877,10 +897,12 @@ impl Vm {
     /// The scheduler first settles work which is already runnable, then applies
     /// the kernel `shutdown_func` and `shutdown_timeout` hooks. It sends
     /// `shutdown` to registered application masters and drives the teardown
-    /// until it quiesces or the deadline expires. [`ShutdownOutcome::TimedOut`]
-    /// means remaining work was abandoned. This is an application-master drain,
-    /// not a promise that every detached or unsupervised process ran a
-    /// termination callback.
+    /// until it quiesces or the cooperative deadline expires.
+    /// [`ShutdownOutcome::TimedOut`] means remaining work was abandoned. The
+    /// deadline cannot preempt Rust code which blocks the scheduler thread, and
+    /// this method still waits for that thread to join. This is an
+    /// application-master drain, not a promise that every detached or
+    /// unsupervised process ran a termination callback.
     ///
     /// Consuming `self` makes the graceful shutdown point explicit in the
     /// host's `main`. In contrast, [`Drop`] performs immediate teardown without
@@ -890,10 +912,15 @@ impl Vm {
     ///
     /// Once polled, shutdown continues to own and stop the VM even if the
     /// awaiting task is cancelled.
-    pub async fn stop(self) -> ShutdownOutcome {
-        tokio::task::spawn_blocking(move || self.stop_blocking())
-            .await
-            .unwrap_or(ShutdownOutcome::SchedulerStopped)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ShutdownError`] if Tokio cancels the blocking shutdown
+    /// task or that task panics before returning a scheduler outcome.
+    pub async fn stop(self) -> Result<ShutdownOutcome, crate::ShutdownError> {
+        crate::scheduler_runtime::finish_async_shutdown(
+            tokio::task::spawn_blocking(move || self.stop_blocking()).await,
+        )
     }
 
     /// Perform the same bounded drain as [`Self::stop`] and block until the

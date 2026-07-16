@@ -59,6 +59,7 @@ fn scheduler_with_trace_fixture() -> Scheduler {
 
 fn booted_vm() -> SchedulerRuntime {
     SchedulerRuntime::spawn_with_thread_ceiling(scheduler_with_trace_fixture(), 4)
+        .expect("scheduler runtime starts")
 }
 
 #[derive(Clone, Decode, Encode, Request)]
@@ -331,7 +332,8 @@ fn native_gen_server_emits_receive_events_in_enqueue_order() {
         runtime.handle(),
     )
     .expect("spawn native gen_server");
-    let vm = SchedulerRuntime::spawn_with_handle(scheduler, runtime.handle().clone());
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, runtime.handle().clone())
+        .expect("scheduler runtime starts");
     let node = vm.node().clone();
     let target = node.assume_pid_scope(target);
     let (tracer, trace_rx) = spawn_trace_sink(&node);

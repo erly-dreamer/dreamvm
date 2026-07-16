@@ -57,7 +57,8 @@ fn scheduler_with_eval_probe() -> Scheduler {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(feature = "beam")]
 async fn dropping_pending_owned_term_eval_reclaims_its_alias_and_runner() {
-    let vm = SchedulerRuntime::spawn(scheduler_with_eval_probe());
+    let vm =
+        SchedulerRuntime::spawn(scheduler_with_eval_probe()).expect("scheduler runtime starts");
     let node = vm.node().clone();
     let baseline = vm.quiesce_state().expect("scheduler running");
 
@@ -373,7 +374,8 @@ fn scheduler() -> Scheduler {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_pending_process_wait_reclaims_its_alias_and_monitor() {
-    let vm = SchedulerRuntime::spawn_with_handle(scheduler(), tokio::runtime::Handle::current());
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler(), tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
     let process = vm
         .node()
         .spawn_process(ProcessSpec::async_task(|mut ctx| async move {
@@ -415,7 +417,8 @@ async fn dropping_pending_process_wait_reclaims_its_alias_and_monitor() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn absent_local_call_reports_noproc_without_consuming_the_deadline() {
-    let vm = SchedulerRuntime::spawn_with_handle(scheduler(), tokio::runtime::Handle::current());
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler(), tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
     let baseline = vm.quiesce_state().expect("scheduler running");
     let started = std::time::Instant::now();
 
@@ -445,7 +448,8 @@ async fn server_exit_completes_call_with_the_exact_reason() {
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn exiting server");
-    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
     let baseline = vm.quiesce_state().expect("scheduler running");
     let handle = vm.node().assume_pid_scope(pid);
 
@@ -483,7 +487,8 @@ async fn reply_wins_when_the_server_exits_after_sending_it() {
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn reply-then-exit server");
-    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
     let baseline = vm.quiesce_state().expect("scheduler running");
 
     let reply: i64 = vm
@@ -524,7 +529,8 @@ async fn vm_shutdown_closes_a_pending_monitored_call() {
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn shutdown-deferred server");
-    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
     let node = vm.node().clone();
     let mut call = Box::pin(node.call(atom("shutdown_deferred"), Hold, Duration::from_secs(60)));
     assert!(futures_util::poll!(call.as_mut()).is_pending());
@@ -568,7 +574,8 @@ async fn blocking_multi_call_timeout_reclaims_pending_alias_and_drops_late_reply
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn immediate server");
-    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
     let baseline = vm.quiesce_state().expect("scheduler running");
     let node = vm.node().clone();
 
@@ -653,7 +660,8 @@ async fn blocking_multi_call_preserves_input_order_after_out_of_order_replies() 
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn ordered immediate server");
-    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
     let node = vm.node().clone();
 
     let calls = tokio::task::spawn_blocking(move || {
@@ -712,7 +720,8 @@ async fn blocking_multi_call_reports_vm_stop_while_a_reply_is_pending() {
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn shutdown multi-call server");
-    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
     let node = vm.node().clone();
 
     let calls = tokio::task::spawn_blocking(move || {
@@ -756,7 +765,8 @@ async fn dropping_pending_call_reclaims_alias_and_drops_a_late_reply() {
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn deferred server");
-    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current());
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler, tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
     let node = vm.node().clone();
     let baseline = vm.quiesce_state().expect("scheduler running");
 

@@ -218,7 +218,10 @@ on different filesystems or hard links are unavailable.
 `dreamvm-test`. It drives a compile-selected `Scheduler` on a dedicated OS
 thread, keeps the owned or borrowed Tokio runtime available to native hosts,
 constructs the `Node` ingress handles, and joins the scheduler during teardown.
-It is runtime plumbing rather than the application facade.
+Its constructors return `SchedulerRuntimeError` for Tokio runtime and
+scheduler-thread failures; service constructors retain the factory error in
+`SchedulerRuntimeStartError`. It is runtime plumbing rather than the
+application facade, whose `BootError::Runtime` preserves the same source.
 
 `SchedulerRuntimeService` is the cycle-breaking extension seam for a higher
 runtime layer that needs the live scheduler and its Tokio runtime. Its factory
@@ -535,10 +538,12 @@ application controller to stop applications in controller order. The bounded
 drain keeps timers and I/O moving while a managed stop callback is in progress;
 an empty run queue by itself does not end that drain. It then joins the
 scheduler thread and reports `Drained`, `TimedOut`, or `SchedulerStopped`.
+Async shutdown wraps that outcome in `Result` and returns `ShutdownError` when
+Tokio cancels or panics the blocking task which performs the join.
 When a controller is running, it owns the kernel `shutdown_func`: the hook runs
 once before the first application stop callback. A `VmConfig` shutdown
-deadline bounds that controller-owned work as well as the surrounding runtime
-drain, and expiry is reported as `TimedOut`.
+deadline bounds cooperative controller work and the surrounding runtime drain;
+expiry is reported as `TimedOut`.
 Detached and unsupervised processes do not hold graceful shutdown open.
 Dropping without an explicit stop still stops and joins the scheduler, but
 callers that care about graceful drain should inspect `Vm::stop`'s outcome.
@@ -547,6 +552,11 @@ runtime remains the embedder's responsibility.
 
 ## Current limitations
 
+- Shutdown deadlines do not preempt Rust code running on the scheduler thread.
+  A blocking fiber, BIF, or runtime-service callback can delay both deadline
+  observation and the final thread join. A hard wall-clock shutdown bound
+  requires a separate process boundary; the in-process runtime cannot safely
+  kill an arbitrary Rust stack.
 - Pending-work limits have VM defaults and per-process overrides. Rust-owned
   memory and off-scheduler work remain outside BEAM heap and reduction
   accounting and need separate attribution and preemption designs.

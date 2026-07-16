@@ -182,7 +182,7 @@ impl LiveVm {
         // host-operation channel.
         let host_op_tx = scheduler.host_op_sender();
 
-        let vm = SchedulerRuntime::spawn(scheduler);
+        let vm = SchedulerRuntime::spawn(scheduler).expect("test scheduler runtime starts");
         Self {
             vm,
             sink_rx,

@@ -669,7 +669,7 @@ fn default_foreign_call_stops_with_the_exact_bad_call_request() {
         rt.handle(),
     )
     .expect("spawn default-policy service");
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     let result = vm.node().call_blocking(
         atom("default_foreign_policy"),
@@ -707,7 +707,7 @@ fn owned_binary_keeps_one_arc_backing_across_the_typed_call_path() {
         rt.handle(),
     )
     .expect("spawn owned-term echo");
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     let request = OwnedTerm::from_raw(&DreamTerm::binary(vec![0x5a; 256 * 1024]));
     let request_bytes = request
@@ -784,7 +784,7 @@ fn native_node_call_speaks_the_same_protocol() {
     )
     .expect("spawn calc");
 
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     // The off-VM caller builds `Add` (the same type `Calc::Call` decodes) and
     // gets back the typed `(i64, i64)` reply.
@@ -916,7 +916,8 @@ fn dreamvm_native_get_state_returns_the_rendered_state() {
     )
     .expect("spawn session");
 
-    let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone());
+    let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone())
+        .expect("scheduler runtime starts");
     let process = vm.node().assume_pid_scope(pid);
     let state: dreamvm_nif::OwnedTerm = vm
         .node()
@@ -951,7 +952,8 @@ fn dreamvm_native_get_state_softens_timeout_to_busy() {
     let mut sched = Scheduler::with_node(AtomTable::default(), bifs, Some(NODE));
     load_get_state_probe(&mut sched);
     let silent = sched.process_table_mut().spawn(SpawnOpts::default());
-    let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone());
+    let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone())
+        .expect("scheduler runtime starts");
     let process = vm.node().assume_pid_scope(silent);
 
     let result: Atom = vm
@@ -976,7 +978,8 @@ fn dreamvm_native_get_state_returns_undefined_for_a_dead_process() {
     sched
         .process_table_mut()
         .exit_process(&dead, dreamvm_process::ExitReason::Normal);
-    let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone());
+    let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone())
+        .expect("scheduler runtime starts");
     let process = vm.node().assume_pid_scope(dead);
 
     let result: Atom = vm

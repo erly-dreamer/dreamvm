@@ -44,7 +44,7 @@ fn scheduler() -> Scheduler {
 }
 
 fn boot() -> SchedulerRuntime {
-    SchedulerRuntime::spawn(scheduler())
+    SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts")
 }
 
 /// Build a public `Node` without starting the scheduler and fill its bounded
@@ -431,7 +431,7 @@ fn eval_blocking_waits_for_ingress_capacity_without_an_async_runtime() {
     let starter = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(25));
         runtime_tx
-            .send(SchedulerRuntime::spawn(sched))
+            .send(SchedulerRuntime::spawn(sched).expect("scheduler runtime starts"))
             .expect("test retains the started VM");
     });
 

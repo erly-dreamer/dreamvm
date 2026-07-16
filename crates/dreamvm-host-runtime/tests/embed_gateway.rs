@@ -222,7 +222,10 @@ fn current_thread_runtime_uses_async_lifecycle_instead_of_blocking_directly() {
         let vm = Vm::start(VmConfig::new().tokio_handle(tokio::runtime::Handle::current()))
             .await
             .expect("async boot uses Tokio's blocking pool");
-        assert_eq!(vm.stop().await, ShutdownOutcome::Drained);
+        assert_eq!(
+            vm.stop().await.expect("shutdown task completes"),
+            ShutdownOutcome::Drained
+        );
     });
 }
 

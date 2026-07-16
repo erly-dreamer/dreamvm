@@ -45,7 +45,7 @@ fn booted_vm() -> SchedulerRuntime {
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
     #[cfg(not(feature = "beam"))]
     let sched = Scheduler::new();
-    SchedulerRuntime::spawn(sched)
+    SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
 }
 
 fn vm_with_message_cap(cap: u64) -> SchedulerRuntime {
@@ -54,7 +54,7 @@ fn vm_with_message_cap(cap: u64) -> SchedulerRuntime {
     #[cfg(not(feature = "beam"))]
     let sched = Scheduler::new();
     sched.set_max_message_queue_len(cap).unwrap();
-    SchedulerRuntime::spawn(sched)
+    SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
 }
 
 #[test]
@@ -279,7 +279,7 @@ fn fiber_global_and_via_destinations_run_beam_resolvers_then_resume() {
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
     install_resolver_fixture(&mut sched, "global");
     install_resolver_fixture(&mut sched, "fiber_via_registry");
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let node = vm.node().clone();
     let (events_tx, events_rx) = channel();
 

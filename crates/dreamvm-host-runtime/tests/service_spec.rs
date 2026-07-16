@@ -41,7 +41,7 @@ fn runtime() -> SchedulerRuntime {
     let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
     #[cfg(not(feature = "beam"))]
     let scheduler = Scheduler::new();
-    SchedulerRuntime::spawn(scheduler)
+    SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts")
 }
 
 fn limits(messages: u64, signals: u64) -> PendingWorkLimits {
@@ -172,7 +172,7 @@ fn raw_immediate_reply_atom_cap_exits_with_system_limit() {
             .expect("fill atom table to its last slot");
         suffix += 1;
     }
-    let vm = SchedulerRuntime::spawn(scheduler);
+    let vm = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
     let service = vm
         .node()
         .spawn_service_blocking(

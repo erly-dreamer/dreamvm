@@ -358,7 +358,7 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
     assert!(
         outcomes
             .iter()
-            .all(|(_, outcome)| *outcome == ShutdownOutcome::Drained)
+            .all(|(_, outcome)| matches!(outcome, Ok(ShutdownOutcome::Drained)))
     );
 }
 
@@ -445,7 +445,7 @@ async fn remote_process_waits_preserve_down_reasons_and_cancel_with_demonitor() 
     assert!(
         outcomes
             .iter()
-            .all(|(_, outcome)| *outcome == ShutdownOutcome::Drained)
+            .all(|(_, outcome)| matches!(outcome, Ok(ShutdownOutcome::Drained)))
     );
 }
 
@@ -537,6 +537,6 @@ async fn async_context_links_and_monitors_across_embedded_named_vms() {
     assert!(
         outcomes
             .iter()
-            .all(|(_, outcome)| *outcome == ShutdownOutcome::Drained)
+            .all(|(_, outcome)| matches!(outcome, Ok(ShutdownOutcome::Drained)))
     );
 }

@@ -161,7 +161,7 @@ fn cluster_can_borrow_a_runtime_without_owning_its_shutdown() -> Result<(), Box<
     assert!(
         outcomes
             .iter()
-            .all(|(_, outcome)| *outcome == ShutdownOutcome::Drained)
+            .all(|(_, outcome)| matches!(outcome, Ok(ShutdownOutcome::Drained)))
     );
     assert_eq!(
         runtime.block_on(async { tokio::spawn(async { 42 }).await.unwrap() }),

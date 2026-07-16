@@ -20,7 +20,7 @@ fn runtime_boot_evals_real_mfas_through_the_node_and_persists() {
     vm.load_bytes(fixture_bytes("arith")).expect("load arith");
 
     let scheduler = vm.build_persistent_scheduler();
-    let runtime = SchedulerRuntime::spawn(scheduler);
+    let runtime = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
 
     // arith:add(20, 22) == 42, evaluated off-VM and decoded into an i64.
     let sum: i64 = runtime

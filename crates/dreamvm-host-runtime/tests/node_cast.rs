@@ -89,7 +89,7 @@ fn runtime() -> SchedulerRuntime {
     let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
     #[cfg(not(feature = "beam"))]
     let scheduler = Scheduler::new();
-    SchedulerRuntime::spawn(scheduler)
+    SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

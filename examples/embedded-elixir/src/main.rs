@@ -199,7 +199,7 @@ async fn run_lent() -> Result<RunReport, Error> {
     Ok(RunReport {
         before_reload,
         after_reload,
-        shutdown: vm.stop().await,
+        shutdown: vm.stop().await?,
     })
 }
 

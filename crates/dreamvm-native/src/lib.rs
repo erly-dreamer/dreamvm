@@ -358,11 +358,13 @@ pub mod embed {
         AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
         BeamEnvironmentError, BootError, BootExecError, BootScriptError, ChildCommandInstallError,
         ChildCommandPolicy, ChildCommandPolicyError, EmbeddedApplication, NativeImportTargets,
-        RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile, ShutdownOutcome,
-        Vm, VmConfig,
+        RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+        SchedulerRuntimeError, ShutdownError, ShutdownOutcome, Vm, VmConfig,
     };
     #[cfg(not(feature = "beam"))]
-    pub use dreamvm_host_runtime::{BootError, ShutdownOutcome, Vm, VmConfig};
+    pub use dreamvm_host_runtime::{
+        BootError, SchedulerRuntimeError, ShutdownError, ShutdownOutcome, Vm, VmConfig,
+    };
     #[cfg(feature = "beam")]
     pub use dreamvm_node::{
         EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterStartError, NamedNodeBootError,
@@ -695,7 +697,7 @@ pub mod introspection {
 /// [`resources`], and the other named modules.
 pub mod prelude {
     pub use crate::codec::{ByteList, Bytes, Decode, DecodeRef, Encode, OwnedTerm, TermRef};
-    pub use crate::embed::{ShutdownOutcome, Vm, VmConfig};
+    pub use crate::embed::{ShutdownError, ShutdownOutcome, Vm, VmConfig};
     pub use crate::messaging::{Delivery, Request};
     pub use crate::process::{
         Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, PendingWorkLimits, Pid,

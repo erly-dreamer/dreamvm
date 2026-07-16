@@ -244,7 +244,7 @@ fn call_blocking_reaches_a_supervised_gen_server_over_the_alias_wire() {
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
     spawn_gen_server::<Sum>(&mut sched, atom("sum"), EtfTerm::Nil, rt.handle()).expect("spawn sum");
 
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     // The off-VM caller gen_calls the server by name and decodes the i64 reply,
     // which routed back through the channel alias.
@@ -277,7 +277,7 @@ fn call_blocking_reaches_a_supervised_gen_server_over_the_alias_wire() {
 fn call_blocking_to_an_absent_name_returns_noproc_promptly() {
     let rt = runtime();
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let started = std::time::Instant::now();
 
     let result: Result<i64, CallError> = vm.node().call_blocking(
@@ -321,7 +321,7 @@ async fn multi_call_scatters_and_gathers_partial_results() {
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn wrong-reply server");
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let node = vm.node().clone();
 
     let dests = vec![
@@ -400,7 +400,7 @@ fn multi_call_blocking_preserves_input_order_across_mixed_outcomes() {
     spawn_gen_server::<Sum>(&mut sched, atom("msum"), EtfTerm::Nil, rt.handle()).expect("spawn");
     spawn_gen_server::<WrongReply>(&mut sched, atom("mwrong_reply"), EtfTerm::Nil, rt.handle())
         .expect("spawn wrong-reply server");
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     let encodes = Arc::new(AtomicUsize::new(0));
     let outcomes: Vec<MultiCallOutcome<i64>> = vm.node().multi_call_blocking(
@@ -491,7 +491,7 @@ async fn send_reaches_a_gen_server_as_handle_info() {
         &tokio::runtime::Handle::current(),
     )
     .expect("spawn info counter");
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let node = vm.node().clone();
 
     // Three bare sends -> three handle_info bumps. FIFO on the bounded lane and in
@@ -518,7 +518,7 @@ fn send_blocking_reaches_a_gen_server_from_an_os_thread() {
     let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
     spawn_gen_server::<InfoCounter>(&mut sched, atom("blocking_ic"), EtfTerm::Nil, rt.handle())
         .expect("spawn info counter");
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     for _ in 0..3 {
         vm.node()
@@ -554,7 +554,8 @@ async fn embedded_runtime_borrows_the_host_runtime() {
     .expect("spawn sum_lent");
 
     // Lend the test's own runtime -- no runtime is owned by the VM.
-    let vm = SchedulerRuntime::spawn_with_handle(sched, tokio::runtime::Handle::current());
+    let vm = SchedulerRuntime::spawn_with_handle(sched, tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
 
     let reply: i64 = vm
         .node()
@@ -578,7 +579,7 @@ fn spawn_gen_server_through_the_node_then_call_it() {
     // OFF-VM through the Node (its drive task rides the VM's own runtime), and
     // call it -- the whole service lifecycle driven from outside the VM.
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     let pid = vm
         .node()
@@ -606,7 +607,7 @@ fn spawn_gen_server_through_the_node_then_call_it() {
 #[test]
 fn node_spawn_preserves_the_gen_server_init_reason() {
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     let result = vm
         .node()
@@ -628,7 +629,7 @@ fn raw_service_collision_reports_a_registered_port_owner() {
         .process_table_mut()
         .register_port(AtomIndex::pack(name.clone(), 0, 0), port.clone())
         .expect("register port fixture");
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     let error = vm
         .node()
@@ -647,7 +648,7 @@ fn raw_service_collision_reports_a_registered_port_owner() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn async_and_blocking_service_spawns_report_the_same_collision() {
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let node = vm.node().clone();
     let name = atom("one_service_owner");
     let first = node
@@ -696,7 +697,7 @@ async fn call_resolves_a_via_dest_through_whereis_name() {
     )
     .expect("spawn sum_svc");
 
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     // The non-pid name forces the registry callback to run. It returns the
     // target pid, and the original call resumes against that process.
@@ -794,7 +795,7 @@ fn call_blocking_reports_vm_stop_while_waiting_for_ingress() {
 fn blocking_call_to_an_unresolved_global_dest_is_a_typed_resolve_error() {
     let rt = runtime();
     let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     // Blocking calls run the same resolver as async calls and retain its typed
     // error rather than rejecting the destination form.

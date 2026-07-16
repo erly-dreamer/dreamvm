@@ -56,7 +56,7 @@ async fn run() -> Result<RunReport, Error> {
         .await?;
 
     // DREAM leaves the borrowed Tokio runtime running after the VM drains.
-    let shutdown = vm.stop().await;
+    let shutdown = vm.stop().await?;
 
     Ok(RunReport { product, shutdown })
 }

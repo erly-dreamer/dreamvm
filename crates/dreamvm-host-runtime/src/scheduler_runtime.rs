@@ -22,7 +22,7 @@ use crate::process_tier::{DEFAULT_THREAD_CEILING, ThreadTierPool};
 /// Blocking-pool ceiling configured on DREAM-owned embedded runtimes.
 const OWNED_BLOCKING_POOL_SIZE: usize = 512;
 
-/// Default upper bound for an explicit embedded shutdown drain.
+/// Default cooperative deadline for an explicit embedded shutdown drain.
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How an explicit embedded shutdown finished.
@@ -31,11 +31,92 @@ pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum ShutdownOutcome {
     /// Kernel shutdown hooks ran and the scheduler reached a quiescent state.
     Drained,
-    /// The configured deadline elapsed; remaining work was abandoned before
-    /// the scheduler thread was joined.
+    /// The configured cooperative deadline elapsed; remaining work was
+    /// abandoned before the scheduler thread was joined.
     TimedOut,
     /// The scheduler thread stopped before it could acknowledge the request.
     SchedulerStopped,
+}
+
+/// Failure of the Tokio task which runs an asynchronous VM shutdown.
+#[derive(Debug, thiserror::Error)]
+pub enum ShutdownError {
+    /// Tokio cancelled the blocking task before it returned a shutdown outcome.
+    #[error("Tokio cancelled DREAM's shutdown task")]
+    HostTaskCancelled {
+        /// The original Tokio task failure.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+    /// The blocking shutdown task panicked.
+    #[error("DREAM's shutdown task panicked")]
+    HostTaskPanicked {
+        /// The original Tokio task failure.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+}
+
+pub(crate) fn finish_async_shutdown(
+    result: Result<ShutdownOutcome, tokio::task::JoinError>,
+) -> Result<ShutdownOutcome, ShutdownError> {
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(source) if source.is_cancelled() => Err(ShutdownError::HostTaskCancelled { source }),
+        Err(source) => Err(ShutdownError::HostTaskPanicked { source }),
+    }
+}
+
+/// Infrastructure failure while starting a scheduler runtime.
+#[derive(Debug, thiserror::Error)]
+pub enum SchedulerRuntimeError {
+    /// DREAM could not build the Tokio runtime used by scheduler services.
+    #[error("DREAM could not build its scheduler Tokio runtime: {source}")]
+    TokioRuntime {
+        /// The runtime builder's operating-system error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// DREAM could not create the scheduler's owning thread.
+    #[error("DREAM could not start its scheduler thread: {source}")]
+    SchedulerThread {
+        /// The thread builder's operating-system error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The scheduler thread panicked while running its boot callback.
+    #[error("DREAM's scheduler thread panicked during boot")]
+    SchedulerBootPanicked,
+    /// The scheduler thread ended without reporting whether boot succeeded.
+    #[error("DREAM's scheduler thread stopped before reporting its boot outcome")]
+    SchedulerBootStopped,
+}
+
+/// Failure while starting a scheduler runtime with a higher-layer service.
+#[derive(Debug, thiserror::Error)]
+pub enum SchedulerRuntimeStartError<E>
+where
+    E: std::error::Error + 'static,
+{
+    /// Runtime infrastructure could not start.
+    #[error(transparent)]
+    Runtime(#[from] SchedulerRuntimeError),
+    /// The service factory rejected startup.
+    #[error("DREAM's scheduler service could not start: {source}")]
+    Service {
+        /// The factory's original error.
+        #[source]
+        source: E,
+    },
+}
+
+fn runtime_error_from_infallible(
+    error: SchedulerRuntimeStartError<std::convert::Infallible>,
+) -> SchedulerRuntimeError {
+    match error {
+        SchedulerRuntimeStartError::Runtime(error) => error,
+        SchedulerRuntimeStartError::Service { source } => match source {},
+    }
 }
 
 /// A VM-local service driven on the scheduler's owning thread.
@@ -130,7 +211,12 @@ impl SchedulerRuntime {
     ///
     /// The `Node` senders are cloned before the scheduler moves onto its owning
     /// thread.
-    pub fn spawn(scheduler: Scheduler) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerRuntimeError`] when the Tokio runtime or scheduler
+    /// thread cannot start, or the scheduler ends during boot.
+    pub fn spawn(scheduler: Scheduler) -> Result<Self, SchedulerRuntimeError> {
         Self::spawn_with_thread_ceiling(scheduler, DEFAULT_THREAD_CEILING)
     }
 
@@ -139,36 +225,27 @@ impl SchedulerRuntime {
     /// The ceiling is the maximum number of concurrent
     /// [`Node::spawn_process`](crate::Node) OS-thread processes. Further spawns
     /// return `ThreadPoolSaturated`. [`spawn`](Self::spawn) uses `128`.
-    pub fn spawn_with_thread_ceiling(scheduler: Scheduler, thread_ceiling: usize) -> Self {
-        Self::try_spawn_with_thread_ceiling(scheduler, thread_ceiling, |_, _| {
-            Ok::<(), std::convert::Infallible>(())
-        })
-        .expect("infallible scheduler boot")
-    }
-
-    pub(crate) fn try_spawn_with_thread_ceiling<E, F>(
+    ///
+    /// # Errors
+    ///
+    /// Returns the same infrastructure errors as [`Self::spawn`].
+    pub fn spawn_with_thread_ceiling(
         scheduler: Scheduler,
         thread_ceiling: usize,
-        boot: F,
-    ) -> Result<Self, E>
-    where
-        E: Send + 'static,
-        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<(), E> + Send + 'static,
-    {
-        Self::try_spawn_with_thread_ceiling_and_service(
-            scheduler,
-            thread_ceiling,
-            move |scheduler, runtime| boot(scheduler, runtime).map(|()| None),
-        )
+    ) -> Result<Self, SchedulerRuntimeError> {
+        Self::try_spawn_with_thread_ceiling_and_service(scheduler, thread_ceiling, |_, _| {
+            Ok::<_, std::convert::Infallible>(None)
+        })
+        .map_err(runtime_error_from_infallible)
     }
 
     pub(crate) fn try_spawn_with_thread_ceiling_and_service<E, F>(
         scheduler: Scheduler,
         thread_ceiling: usize,
         boot: F,
-    ) -> Result<Self, E>
+    ) -> Result<Self, SchedulerRuntimeStartError<E>>
     where
-        E: Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
         F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<Option<RuntimeService>, E>
             + Send
             + 'static,
@@ -180,7 +257,7 @@ impl SchedulerRuntime {
             .max_blocking_threads(OWNED_BLOCKING_POOL_SIZE)
             .enable_all()
             .build()
-            .expect("scheduler tokio runtime builds");
+            .map_err(|source| SchedulerRuntimeError::TokioRuntime { source })?;
         let handle = runtime.handle().clone();
         scheduler.configure_blocking_pool_size(Some(OWNED_BLOCKING_POOL_SIZE));
         Self::try_spawn_inner(scheduler, handle, Some(runtime), thread_ceiling, boot)
@@ -195,11 +272,15 @@ impl SchedulerRuntime {
     ///
     /// # Errors
     ///
-    /// Returns the factory error after joining the failed boot thread and
-    /// releasing the newly-created Tokio runtime.
-    pub fn try_spawn_with_service<E, F, S>(scheduler: Scheduler, factory: F) -> Result<Self, E>
+    /// Distinguishes runtime infrastructure failure from the factory's original
+    /// error. Either path joins a started scheduler thread and releases the
+    /// newly-created Tokio runtime before returning.
+    pub fn spawn_with_service<E, F, S>(
+        scheduler: Scheduler,
+        factory: F,
+    ) -> Result<Self, SchedulerRuntimeStartError<E>>
     where
-        E: Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
         F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<S, E> + Send + 'static,
         S: SchedulerRuntimeService,
     {
@@ -214,7 +295,15 @@ impl SchedulerRuntime {
 
     /// Run a seeded scheduler on a dedicated thread using the host's Tokio
     /// runtime. The host runtime must outlive this value.
-    pub fn spawn_with_handle(scheduler: Scheduler, handle: tokio::runtime::Handle) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerRuntimeError`] when the scheduler thread cannot start
+    /// or ends during boot.
+    pub fn spawn_with_handle(
+        scheduler: Scheduler,
+        handle: tokio::runtime::Handle,
+    ) -> Result<Self, SchedulerRuntimeError> {
         Self::spawn_with_handle_and_thread_ceiling(scheduler, handle, DEFAULT_THREAD_CEILING)
     }
 
@@ -222,29 +311,14 @@ impl SchedulerRuntime {
         scheduler: Scheduler,
         handle: tokio::runtime::Handle,
         thread_ceiling: usize,
-    ) -> Self {
-        Self::try_spawn_with_handle_and_thread_ceiling(scheduler, handle, thread_ceiling, |_, _| {
-            Ok::<(), std::convert::Infallible>(())
-        })
-        .expect("infallible scheduler boot")
-    }
-
-    pub(crate) fn try_spawn_with_handle_and_thread_ceiling<E, F>(
-        scheduler: Scheduler,
-        handle: tokio::runtime::Handle,
-        thread_ceiling: usize,
-        boot: F,
-    ) -> Result<Self, E>
-    where
-        E: Send + 'static,
-        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<(), E> + Send + 'static,
-    {
+    ) -> Result<Self, SchedulerRuntimeError> {
         Self::try_spawn_with_handle_and_thread_ceiling_and_service(
             scheduler,
             handle,
             thread_ceiling,
-            move |scheduler, runtime| boot(scheduler, runtime).map(|()| None),
+            |_, _| Ok::<_, std::convert::Infallible>(None),
         )
+        .map_err(runtime_error_from_infallible)
     }
 
     pub(crate) fn try_spawn_with_handle_and_thread_ceiling_and_service<E, F>(
@@ -252,9 +326,9 @@ impl SchedulerRuntime {
         handle: tokio::runtime::Handle,
         thread_ceiling: usize,
         boot: F,
-    ) -> Result<Self, E>
+    ) -> Result<Self, SchedulerRuntimeStartError<E>>
     where
-        E: Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
         F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<Option<RuntimeService>, E>
             + Send
             + 'static,
@@ -263,17 +337,22 @@ impl SchedulerRuntime {
         Self::try_spawn_inner(scheduler, handle, None, thread_ceiling, boot)
     }
 
-    /// [`try_spawn_with_service`](Self::try_spawn_with_service) using a
+    /// [`spawn_with_service`](Self::spawn_with_service) using a
     /// host-owned Tokio runtime.
     ///
     /// The host runtime must outlive the returned scheduler runtime.
-    pub fn try_spawn_with_handle_and_service<E, F, S>(
+    ///
+    /// # Errors
+    ///
+    /// Distinguishes scheduler-thread startup failure from the factory's
+    /// original error.
+    pub fn spawn_with_handle_and_service<E, F, S>(
         scheduler: Scheduler,
         handle: tokio::runtime::Handle,
         factory: F,
-    ) -> Result<Self, E>
+    ) -> Result<Self, SchedulerRuntimeStartError<E>>
     where
-        E: Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
         F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<S, E> + Send + 'static,
         S: SchedulerRuntimeService,
     {
@@ -296,9 +375,9 @@ impl SchedulerRuntime {
         owned_runtime: Option<tokio::runtime::Runtime>,
         thread_ceiling: usize,
         boot: F,
-    ) -> Result<Self, E>
+    ) -> Result<Self, SchedulerRuntimeStartError<E>>
     where
-        E: Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
         F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<Option<RuntimeService>, E>
             + Send
             + 'static,
@@ -332,7 +411,8 @@ impl SchedulerRuntime {
             idle_park_tx,
             |_, _| Ok::<_, std::convert::Infallible>(None),
         )
-        .expect("infallible scheduler boot")
+        .map_err(runtime_error_from_infallible)
+        .expect("injected scheduler runtime starts")
     }
 
     fn try_spawn_inner_with_idle_park<E, F>(
@@ -343,9 +423,9 @@ impl SchedulerRuntime {
         idle_park_ms: u64,
         idle_park_tx: Option<std::sync::mpsc::Sender<()>>,
         boot: F,
-    ) -> Result<Self, E>
+    ) -> Result<Self, SchedulerRuntimeStartError<E>>
     where
-        E: Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
         F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<Option<RuntimeService>, E>
             + Send
             + 'static,
@@ -374,13 +454,22 @@ impl SchedulerRuntime {
                 let _guard = drive_handle.enter();
                 #[cfg(feature = "beam")]
                 scheduler.claim_fiber_home_thread();
-                let mut service = match boot(&mut scheduler, &drive_handle) {
-                    Ok(service) => {
+                let boot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    boot(&mut scheduler, &drive_handle)
+                }));
+                let mut service = match boot {
+                    Ok(Ok(service)) => {
                         let _ = boot_tx.send(Ok(()));
                         service
                     }
-                    Err(error) => {
-                        let _ = boot_tx.send(Err(error));
+                    Ok(Err(source)) => {
+                        let _ = boot_tx.send(Err(SchedulerRuntimeStartError::Service { source }));
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = boot_tx.send(Err(SchedulerRuntimeStartError::Runtime(
+                            SchedulerRuntimeError::SchedulerBootPanicked,
+                        )));
                         return;
                     }
                 };
@@ -432,18 +521,37 @@ impl SchedulerRuntime {
                 if let Some(service) = service.take() {
                     service.abort(&mut scheduler, &drive_handle);
                 }
-            })
-            .expect("spawn scheduler thread");
-
-        if let Err(error) = boot_rx
-            .recv()
-            .expect("scheduler boot thread stopped without reporting an outcome")
-        {
-            let _ = thread.join();
-            if let Some(runtime) = owned_runtime.take() {
-                runtime.shutdown_background();
+            });
+        let thread = match thread {
+            Ok(thread) => thread,
+            Err(source) => {
+                if let Some(runtime) = owned_runtime.take() {
+                    runtime.shutdown_background();
+                }
+                return Err(SchedulerRuntimeError::SchedulerThread { source }.into());
             }
-            return Err(error);
+        };
+
+        match boot_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                if let Some(runtime) = owned_runtime.take() {
+                    runtime.shutdown_background();
+                }
+                return Err(error);
+            }
+            Err(_) => {
+                let error = if thread.join().is_err() {
+                    SchedulerRuntimeError::SchedulerBootPanicked
+                } else {
+                    SchedulerRuntimeError::SchedulerBootStopped
+                };
+                if let Some(runtime) = owned_runtime.take() {
+                    runtime.shutdown_background();
+                }
+                return Err(error.into());
+            }
         }
 
         Ok(Self {
@@ -714,6 +822,27 @@ fn run_is_terminal(result: RunResult) -> bool {
 impl Drop for SchedulerRuntime {
     fn drop(&mut self) {
         self.stop_and_join();
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_error_tests {
+    use super::{ShutdownError, ShutdownOutcome, finish_async_shutdown};
+
+    #[tokio::test]
+    async fn async_shutdown_distinguishes_cancelled_and_panicked_host_tasks() {
+        let cancelled = tokio::spawn(std::future::pending::<ShutdownOutcome>());
+        cancelled.abort();
+        assert!(matches!(
+            finish_async_shutdown(cancelled.await),
+            Err(ShutdownError::HostTaskCancelled { .. })
+        ));
+
+        let panicked = tokio::spawn(async { panic!("injected shutdown task panic") });
+        assert!(matches!(
+            finish_async_shutdown(panicked.await),
+            Err(ShutdownError::HostTaskPanicked { .. })
+        ));
     }
 }
 

@@ -20,7 +20,7 @@ fn scheduler() -> Scheduler {
 fn node_reads_process_and_memory_state_without_raw_terms() {
     let mut scheduler = scheduler();
     let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
-    let vm = SchedulerRuntime::spawn(scheduler);
+    let vm = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
     let process = vm.node().assume_pid_scope(pid.clone());
 
     let summary = process
@@ -44,9 +44,9 @@ fn node_reads_process_and_memory_state_without_raw_terms() {
 fn process_handle_reads_from_its_originating_vm() {
     let mut first = scheduler();
     let first_pid = first.process_table_mut().spawn(SpawnOpts::default());
-    let first = SchedulerRuntime::spawn(first);
+    let first = SchedulerRuntime::spawn(first).expect("scheduler runtime starts");
 
-    let _second = SchedulerRuntime::spawn(scheduler());
+    let _second = SchedulerRuntime::spawn(scheduler()).expect("scheduler runtime starts");
     let process = first.node().assume_pid_scope(first_pid.clone());
 
     let summary = process
@@ -60,7 +60,7 @@ fn process_handle_reads_from_its_originating_vm() {
 fn introspection_has_async_defaults_and_guarded_blocking_twins() {
     let mut scheduler = scheduler();
     let pid = scheduler.process_table_mut().spawn(SpawnOpts::default());
-    let vm = SchedulerRuntime::spawn(scheduler);
+    let vm = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
     let process = vm.node().assume_pid_scope(pid);
 
     let current_thread = tokio::runtime::Builder::new_current_thread()

@@ -33,7 +33,7 @@ fn bench_eval_roundtrip(c: &mut Criterion) {
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("arith"))
         .expect("arith.beam must load");
     let scheduler = vm.build_persistent_scheduler();
-    let runtime = SchedulerRuntime::spawn(scheduler);
+    let runtime = SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts");
     let node = runtime.node().clone();
 
     c.bench_function("eval_roundtrip/arith_add", |b| {

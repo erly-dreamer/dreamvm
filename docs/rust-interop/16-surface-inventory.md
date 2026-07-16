@@ -43,17 +43,17 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (175 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (177 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 28 common-path items.
+`use dreamvm_native::prelude::*` names 29 common-path items.
 The named modules below remain the complete facade. The inventory check
 requires every prelude item to have a tiered named-module owner.
 
-### Curated prelude (28 items)
+### Curated prelude (29 items)
 
 - `Atom`
 - `ByteList`
@@ -74,6 +74,7 @@ requires every prelude item to have a tiered named-module owner.
 - `ProcessSpec`
 - `Request`
 - `ServiceSpec`
+- `ShutdownError`
 - `ShutdownOutcome`
 - `TermRef`
 - `TypedAction`
@@ -150,7 +151,7 @@ requires every prelude item to have a tiered named-module owner.
 | `decode_arg` | `dreamvm-nif` |
 | `encode_return` | `dreamvm-nif` |
 
-### `dreamvm_native::embed` -- tier `experimental` (27 items)
+### `dreamvm_native::embed` -- tier `experimental` (29 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -177,6 +178,8 @@ requires every prelude item to have a tiered named-module owner.
 | `RuntimeBundle` | `dreamvm-host-runtime` |
 | `RuntimeBundleError` | `dreamvm-host-runtime` |
 | `RuntimeProfile` | `dreamvm-host-runtime` |
+| `SchedulerRuntimeError` | `dreamvm-host-runtime` |
+| `ShutdownError` | `dreamvm-host-runtime` |
 | `ShutdownOutcome` | `dreamvm-host-runtime` |
 | `Vm` | `dreamvm-host-runtime` |
 | `VmConfig` | `dreamvm-host-runtime` |

@@ -265,7 +265,8 @@ Current quality-of-life candidates:
   effects. Continue auditing new surface area for scheduler state leaking into
   host tasks. The daemon boots on the scheduler's final thread, and internal
   `AwaitMailbox` specialists can resume one short continuation before bytecode
-  continues.
+  continues. The host-runtime scope records why in-process shutdown deadlines
+  remain cooperative; hard preemption belongs at a separate process boundary.
 - **Resource-budget follow-ups.** Leave Rust-owned memory and scheduling
   budgets out until each process home has real attribution and preemption
   semantics; a BEAM heap or reduction count is not a Tokio or OS-thread budget.

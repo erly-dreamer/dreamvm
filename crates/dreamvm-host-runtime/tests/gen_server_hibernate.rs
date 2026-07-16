@@ -410,7 +410,7 @@ fn typed_reply_hibernates_immediately_and_wakes_on_the_next_call() {
     RESUMES.store(0, Ordering::SeqCst);
 
     let sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let server = vm
         .node()
         .spawn_service_blocking(ServiceSpec::hibernating_typed(
@@ -456,7 +456,7 @@ fn typed_reply_hibernates_immediately_and_wakes_on_the_next_call() {
 fn named_hibernating_typed_service_is_reachable_through_the_registry() {
     let _counters = exclusive_counters();
     let sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
 
     vm.node()
         .spawn_service_blocking(
@@ -489,7 +489,7 @@ fn raw_hibernating_services_start_through_node() {
     RESUMES.store(0, Ordering::SeqCst);
 
     let sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let anonymous = vm
         .node()
         .spawn_service_blocking(ServiceSpec::hibernating_gen_server::<Cached>(
@@ -530,7 +530,7 @@ fn raw_hibernating_services_start_through_node() {
 #[test]
 fn typed_resume_failure_preserves_its_owned_exit_reason() {
     let sched = Scheduler::new(AtomTable::default(), BifTable::new());
-    let vm = SchedulerRuntime::spawn(sched);
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
     let server = vm
         .node()
         .spawn_service_blocking(ServiceSpec::hibernating_typed(

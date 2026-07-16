@@ -23,7 +23,7 @@ fn runtime() -> SchedulerRuntime {
     );
     #[cfg(not(feature = "beam"))]
     let scheduler = Scheduler::new();
-    SchedulerRuntime::spawn(scheduler)
+    SchedulerRuntime::spawn(scheduler).expect("scheduler runtime starts")
 }
 
 fn async_runtime() -> tokio::runtime::Runtime {

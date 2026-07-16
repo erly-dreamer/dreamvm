@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use dreamvm_host_runtime::{BootError, Node, ShutdownOutcome, Vm, VmConfig};
+use dreamvm_host_runtime::{BootError, Node, ShutdownError, ShutdownOutcome, Vm, VmConfig};
 use erly_symbols::NodeName;
 
 use crate::NamedNodeConfig;
@@ -398,8 +398,9 @@ impl LocalCluster {
         })
     }
 
-    /// Async twin of [`Self::stop_blocking`].
-    pub async fn stop(mut self) -> Vec<(String, ShutdownOutcome)> {
+    /// Async twin of [`Self::stop_blocking`]. Each member retains a Tokio task
+    /// failure separately from its scheduler shutdown outcome.
+    pub async fn stop(mut self) -> Vec<(String, Result<ShutdownOutcome, ShutdownError>)> {
         let mut outcomes = Vec::with_capacity(self.members.len());
         while let Some((name, vm)) = self.members.pop() {
             self.controls.pop();

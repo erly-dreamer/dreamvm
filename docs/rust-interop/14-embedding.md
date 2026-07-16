@@ -79,6 +79,9 @@ slots and fibers reject blocking calls and use their scheduler-aware methods.
 
 `BootError` identifies the stage that stopped startup. Missing or invalid
 `kernel.app` metadata and invalid application names have dedicated variants.
+`Runtime` retains a typed `SchedulerRuntimeError` when Tokio runtime or
+scheduler-thread creation fails. Unexpected construction panics remain
+`BootPanicked` rather than unwinding through the embedding boundary.
 When the live boot driver fails, `ApplicationBoot` retains the complete
 `BootExecError`. BEAM failures keep their detached reason term:
 
@@ -396,7 +399,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Async Node spawn, call, and send operations can be awaited directly.
     drop(node);
 
-    let outcome = vm.stop().await;
+    let outcome = vm.stop().await?;
     assert_eq!(outcome, ShutdownOutcome::Drained);
     Ok(())
 }
@@ -510,9 +513,9 @@ Detached and unsupervised processes are outside that application-master
 contract. Both methods return an outcome that must be inspected; a joined
 scheduler does not necessarily mean application shutdown drained cleanly.
 
-The default deadline is five seconds. A positive kernel `shutdown_timeout` is
-used when the host did not set a deadline. An embedder can own the overall
-budget directly:
+The default cooperative deadline is five seconds. A positive kernel
+`shutdown_timeout` is used when the host did not set a deadline. An embedder can
+choose that drain budget directly:
 
 ```rust
 use std::time::Duration;
@@ -528,7 +531,15 @@ assert_eq!(outcome, ShutdownOutcome::Drained);
 
 `ShutdownOutcome::Drained` means the bounded scheduler work completed.
 `TimedOut` means remaining work was abandoned. `SchedulerStopped` means the
-scheduler ended before acknowledging the request.
+scheduler ended before acknowledging the request. Async shutdown returns
+`Result<ShutdownOutcome, ShutdownError>` so a cancelled or panicked Tokio
+blocking task remains distinct from the scheduler's drain outcome.
+
+The deadline bounds cooperative scheduler work; it is not preemption. A Rust
+fiber, BIF, or runtime-service callback which blocks the scheduler thread can
+also prevent it from observing the deadline. `stop` still waits for the
+scheduler thread to join. Use a separate OS process when shutdown itself needs
+a hard wall-clock bound against untrusted or potentially wedged code.
 
 Dropping `Vm` joins the scheduler thread but skips the graceful kernel and
 application-master drain. The final binary must use `panic = "unwind"`;
