@@ -94,7 +94,7 @@ fn is_cross_sched_delivery(signal: &CrossSchedSignal) -> bool {
             | CrossSchedSignal::SystemTask { .. }
     )
 }
-use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, ReprView, Term};
 use dreamvm_timer::TimerWheel;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
@@ -1368,6 +1368,13 @@ struct PendingWorkIndex {
     traps: PendingPidIndex,
 }
 
+struct PreparedNativeTimer {
+    dest: OffHeapTerm,
+    msg: OffHeapTerm,
+    deadline: u64,
+    kind: dreamvm_timer::DeliveryKind,
+}
+
 /// The process registry and lifecycle coordinator for one scheduler.
 ///
 /// Resident records are keyed by a packed local pid key. Node-wide identity and
@@ -1381,6 +1388,12 @@ pub struct ProcessTable {
     /// This preserves the unbounded-default O(1) scheduler fast path without
     /// copying VM defaults into every process.
     pending_work_limited_processes: HashSet<LocalPidKey>,
+    /// Validated async process-home timers awaiting ownership transfer.
+    ///
+    /// These stay off the timer wheel until the arm future queues its commit
+    /// immediately before returning the ref. Its drop guard removes an
+    /// abandoned preparation through the ordinary cancel operation.
+    prepared_native_timers: HashMap<ErlRef, PreparedNativeTimer>,
     /// PID generator for this node.
     ///
     /// Held as `Arc<PidGenerator>` so an in-process erly host (the
@@ -1914,6 +1927,7 @@ impl ProcessTable {
         Self {
             processes: LocalPidMap::new(),
             pending_work_limited_processes: HashSet::new(),
+            prepared_native_timers: HashMap::new(),
             pid_gen: Arc::new(PidGenerator::local()),
             wire_node_alias: None,
             atom_table,
@@ -2024,6 +2038,7 @@ impl ProcessTable {
         Self {
             processes: LocalPidMap::new(),
             pending_work_limited_processes: HashSet::new(),
+            prepared_native_timers: HashMap::new(),
             pid_gen,
             wire_node_alias: None,
             atom_table,
@@ -7615,6 +7630,60 @@ impl ProcessTable {
         Ok(())
     }
 
+    /// Validate and retain a caller-keyed timer without making it live.
+    ///
+    /// Async process homes use this as the prepare half of handle ownership
+    /// transfer. [`Self::commit_prepared_native_timer`] publishes it only after
+    /// the caller resumes and is ready to return the ref.
+    #[doc(hidden)]
+    pub fn prepare_native_timer_with_ref(
+        &mut self,
+        timer_ref: ErlRef,
+        dest: &Term,
+        delay_ms: u64,
+        msg: Term,
+        wrapped: bool,
+    ) -> Result<(), SendError> {
+        match dest.view() {
+            ReprView::Pid(p) if self.is_local_node(p.inner().node()) => {}
+            ReprView::Atom(_) => {}
+            _ => return Err(SendError::BadTarget),
+        }
+        let kind = if wrapped {
+            dreamvm_timer::DeliveryKind::Wrapped
+        } else {
+            dreamvm_timer::DeliveryKind::Bare
+        };
+        self.prepared_native_timers.insert(
+            timer_ref,
+            PreparedNativeTimer {
+                dest: OffHeapTerm::detach(dest),
+                msg: OffHeapTerm::detach(&msg),
+                deadline: dreamvm_timer::now_ms().saturating_add(delay_ms),
+                kind,
+            },
+        );
+        Ok(())
+    }
+
+    /// Publish a prepared async timer to the live wheel.
+    #[doc(hidden)]
+    pub fn commit_prepared_native_timer(&mut self, timer_ref: &ErlRef) -> bool {
+        let Some(prepared) = self.prepared_native_timers.remove(timer_ref) else {
+            return false;
+        };
+        let now = dreamvm_timer::now_ms();
+        self.timers.start_with_ref(
+            timer_ref.clone(),
+            now,
+            prepared.deadline.saturating_sub(now),
+            prepared.dest,
+            prepared.msg,
+            prepared.kind,
+        );
+        true
+    }
+
     /// Cancel (`cancel = true`) or read (`cancel = false`) a native timer armed
     /// by [`Self::arm_native_timer`] or [`Self::arm_native_timer_with_ref`] in
     /// this scheduler's wheel. Returns the
@@ -7633,6 +7702,9 @@ impl ProcessTable {
     pub fn access_native_timer(&mut self, timer_ref: &ErlRef, cancel: bool) -> Option<u64> {
         let now = dreamvm_timer::now_ms();
         if cancel {
+            if let Some(prepared) = self.prepared_native_timers.remove(timer_ref) {
+                return Some(prepared.deadline.saturating_sub(now));
+            }
             self.timers.cancel(timer_ref, now)
         } else {
             self.timers.read(timer_ref, now)
@@ -11146,6 +11218,43 @@ mod tests {
             t.get(&pid).expect("pid").inbox.peek_all(),
             vec![msg],
             "send_after delivers the bare message, unwrapped"
+        );
+    }
+
+    #[test]
+    fn prepared_async_timer_cannot_fire_before_commit() {
+        let (mut t, _at) = table_with_atoms();
+        let pid = t.spawn(SpawnOpts::default());
+        let dest = Term::pid(t.get(&pid).expect("pid").pid.clone());
+        let timer_ref = ErlRef::new(pid.node().clone(), 0, &[7, 8, 0]).expect("valid timer ref");
+
+        t.prepare_native_timer_with_ref(timer_ref.clone(), &dest, 0, Term::from(99_i64), false)
+            .expect("a local pid is a valid timer dest");
+
+        t.expire_timers(due_now());
+        assert!(
+            t.get(&pid).expect("pid").inbox.message_is_empty(),
+            "a prepared timer is not visible before ownership commits"
+        );
+        assert!(t.access_native_timer(&timer_ref, true).is_some());
+        assert!(t.prepared_native_timers.is_empty());
+    }
+
+    #[test]
+    fn committed_async_timer_preserves_original_deadline() {
+        let (mut t, _at) = table_with_atoms();
+        let pid = t.spawn(SpawnOpts::default());
+        let dest = Term::pid(t.get(&pid).expect("pid").pid.clone());
+        let timer_ref = ErlRef::new(pid.node().clone(), 0, &[9, 10, 0]).expect("valid timer ref");
+
+        t.prepare_native_timer_with_ref(timer_ref.clone(), &dest, 0, Term::from(101_i64), false)
+            .expect("a local pid is a valid timer dest");
+        assert!(t.commit_prepared_native_timer(&timer_ref));
+        t.expire_timers(due_now());
+
+        assert_eq!(
+            t.get(&pid).expect("pid").inbox.peek_all(),
+            vec![Term::from(101_i64)]
         );
     }
 

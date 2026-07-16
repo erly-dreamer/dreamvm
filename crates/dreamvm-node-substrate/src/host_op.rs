@@ -698,10 +698,12 @@ pub enum HostOp {
 
     /// Arm a Rust process-home timer under a caller-minted reference.
     ///
-    /// The async and blocking process-home APIs acknowledge the scheduler arm
-    /// before returning `ref_`. `wrapped` selects `{timeout, Ref, Msg}` or the
-    /// bare message. The synchronous erly substrate contract uses
-    /// [`Self::ArmSubstrateTimer`] because its scheduler must mint the ref.
+    /// Blocking process homes acknowledge the scheduler arm before returning
+    /// `ref_`. Async homes prepare the validated timer off-wheel, then queue
+    /// [`Self::CommitNativeTimer`] immediately before returning it. `wrapped`
+    /// selects `{timeout, Ref, Msg}` or the bare message. The synchronous erly
+    /// substrate contract uses [`Self::ArmSubstrateTimer`] because its
+    /// scheduler must mint the ref.
     ArmNativeTimer {
         /// The host-minted timer ref the wheel is keyed by (the ref the host
         /// already returned to its caller, so [`Self::CancelNativeTimer`] by the
@@ -715,8 +717,20 @@ pub enum HostOp {
         msg: OffHeapTerm,
         /// `true` -> `{timeout, Ref, Msg}`; `false` -> bare `Msg`.
         wrapped: bool,
+        /// Hold the validated timer off-wheel until [`Self::CommitNativeTimer`].
+        deferred: bool,
         /// Optional result channel for a public process-home call.
         ack: Option<ProcessEffectAck>,
+    },
+
+    /// Publish a validated deferred timer to its scheduler-owned wheel.
+    ///
+    /// The async arm future queues this immediately before returning the timer
+    /// ref. Its cancel-on-drop guard queues [`Self::CancelNativeTimer`] at every
+    /// earlier cancellation point, so an abandoned arm never reaches the wheel.
+    CommitNativeTimer {
+        /// Reference identifying the scheduler-owned prepared timer.
+        ref_: Ref,
     },
 
     /// Arm an erly `NodeSubstrate` timer on `owner`'s scheduler.

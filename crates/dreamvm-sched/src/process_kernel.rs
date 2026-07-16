@@ -1214,16 +1214,34 @@ impl ProcessKernel {
                 after_ms,
                 msg,
                 wrapped,
+                deferred,
                 ack,
             } => {
-                let outcome = self
-                    .table
-                    .arm_native_timer_with_ref(ref_, &dest, after_ms, msg.into_term(), wrapped)
-                    .map(|()| ProcessEffectOutcome::Done)
-                    .map_err(|_| ProcessEffectError::UnroutableDestination);
+                let outcome = if deferred {
+                    self.table.prepare_native_timer_with_ref(
+                        ref_,
+                        &dest,
+                        after_ms,
+                        msg.into_term(),
+                        wrapped,
+                    )
+                } else {
+                    self.table.arm_native_timer_with_ref(
+                        ref_,
+                        &dest,
+                        after_ms,
+                        msg.into_term(),
+                        wrapped,
+                    )
+                }
+                .map(|()| ProcessEffectOutcome::Done)
+                .map_err(|_| ProcessEffectError::UnroutableDestination);
                 if let Some(ack) = ack {
                     ack.complete(outcome);
                 }
+            }
+            HostOp::CommitNativeTimer { ref_ } => {
+                self.table.commit_prepared_native_timer(&ref_);
             }
             HostOp::ArmSubstrateTimer {
                 owner: _,

@@ -258,6 +258,41 @@ fn duration_to_relative_ms(duration: Duration) -> u64 {
     u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
+/// Cancel-on-drop ownership for one async timer arm.
+///
+/// The scheduler keeps the prepared timer off-wheel while this guard is armed.
+/// Normal completion queues commit and disarms immediately before returning
+/// the reference; every earlier drop queues cancellation instead.
+struct TimerArmCancellationGuard {
+    host_op_tx: HostOpSender,
+    reference: Option<ErlRef>,
+}
+
+impl TimerArmCancellationGuard {
+    fn new(host_op_tx: HostOpSender, reference: ErlRef) -> Self {
+        Self {
+            host_op_tx,
+            reference: Some(reference),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.reference.take();
+    }
+}
+
+impl Drop for TimerArmCancellationGuard {
+    fn drop(&mut self) {
+        let Some(reference) = self.reference.take() else {
+            return;
+        };
+        let _ = self.host_op_tx.send(HostOp::CancelNativeTimer {
+            ref_: reference,
+            ack: None,
+        });
+    }
+}
+
 #[cfg(test)]
 mod timer_duration_tests {
     use super::duration_to_relative_ms;
@@ -276,6 +311,107 @@ mod timer_duration_tests {
         assert_eq!(
             duration_to_relative_ms(Duration::new(u64::MAX, 999_999_999)),
             u64::MAX
+        );
+    }
+}
+
+#[cfg(test)]
+mod async_timer_cancellation_tests {
+    use super::*;
+    use dreamvm_resources::ResourceOwnerRegistry;
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn dropping_acknowledged_timer_arm_cancels_before_commit() {
+        let node = Atom::from_utf8(b"cancel@localhost").expect("valid node atom");
+        let pid = ErlPid::new(node, 1, 0, 0);
+        let (_inbound_tx, inbound) = unbounded_channel();
+        let (init_tx, _init_rx) = std::sync::mpsc::channel();
+        let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
+        let host_op_tx = HostOpSender::without_wake(host_op_tx);
+        let registry = Arc::new(ResourceOwnerRegistry::new());
+        let resource_owner = registry.capture_live_process(DreamPid::new(pid.clone()));
+        let mut ctx = AsyncCtx {
+            pid: pid.clone(),
+            inbound,
+            ack: AckLatch::new(init_tx),
+            host_op_tx,
+            kernel_mask: KernelMask::EMPTY,
+            resource_owner,
+        };
+
+        let mut arm = Box::pin(ctx.send_after(pid, Duration::ZERO, 42_u64));
+        let mut task_context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            arm.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        let (reference, ack) = match host_op_rx.recv().expect("queued timer prepare") {
+            HostOp::ArmNativeTimer {
+                ref_,
+                deferred: true,
+                ack: Some(ack),
+                ..
+            } => (ref_, ack),
+            other => panic!("expected timer prepare, got {other:?}"),
+        };
+        ack.complete(Ok(ProcessEffectOutcome::Done));
+        drop(arm);
+
+        match host_op_rx.recv().expect("queued timer compensation") {
+            HostOp::CancelNativeTimer { ref_, ack: None } => assert_eq!(ref_, reference),
+            other => panic!("expected timer cancellation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn completed_timer_arm_commits_without_compensation() {
+        let node = Atom::from_utf8(b"commit@localhost").expect("valid node atom");
+        let pid = ErlPid::new(node, 1, 0, 0);
+        let (_inbound_tx, inbound) = unbounded_channel();
+        let (init_tx, _init_rx) = std::sync::mpsc::channel();
+        let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
+        let host_op_tx = HostOpSender::without_wake(host_op_tx);
+        let registry = Arc::new(ResourceOwnerRegistry::new());
+        let resource_owner = registry.capture_live_process(DreamPid::new(pid.clone()));
+        let mut ctx = AsyncCtx {
+            pid: pid.clone(),
+            inbound,
+            ack: AckLatch::new(init_tx),
+            host_op_tx,
+            kernel_mask: KernelMask::EMPTY,
+            resource_owner,
+        };
+
+        let mut arm = Box::pin(ctx.send_after(pid, Duration::ZERO, 42_u64));
+        let mut task_context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            arm.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        let (reference, ack) = match host_op_rx.recv().expect("queued timer prepare") {
+            HostOp::ArmNativeTimer {
+                ref_,
+                deferred: true,
+                ack: Some(ack),
+                ..
+            } => (ref_, ack),
+            other => panic!("expected timer prepare, got {other:?}"),
+        };
+        ack.complete(Ok(ProcessEffectOutcome::Done));
+
+        assert!(matches!(
+            arm.as_mut().poll(&mut task_context),
+            Poll::Ready(Ok(ref_)) if ref_ == reference
+        ));
+        drop(arm);
+        match host_op_rx.recv().expect("queued timer commit") {
+            HostOp::CommitNativeTimer { ref_ } => assert_eq!(ref_, reference),
+            other => panic!("expected timer commit, got {other:?}"),
+        }
+        assert!(
+            host_op_rx.try_recv().is_err(),
+            "completed arms do not queue cancellation"
         );
     }
 }
@@ -449,11 +585,22 @@ impl AsyncCtx {
                 after_ms: duration_to_relative_ms(delay),
                 msg: OffHeapTerm::detach(&encode_owned_to_term(msg)),
                 wrapped,
+                deferred: true,
                 ack: Some(ack),
             })
             .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+        let mut cancellation_guard =
+            TimerArmCancellationGuard::new(self.host_op_tx.clone(), reference.clone());
         match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
-            ProcessEffectOutcome::Done => Ok(reference),
+            ProcessEffectOutcome::Done => {
+                self.host_op_tx
+                    .send(HostOp::CommitNativeTimer {
+                        ref_: reference.clone(),
+                    })
+                    .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+                cancellation_guard.disarm();
+                Ok(reference)
+            }
             other => unreachable!("arm timer returned {other:?}"),
         }
     }
@@ -788,6 +935,7 @@ impl ThreadCtx {
                 after_ms: duration_to_relative_ms(delay),
                 msg: OffHeapTerm::detach(&encode_owned_to_term(msg)),
                 wrapped,
+                deferred: false,
                 ack: Some(ack),
             })
             .map_err(|_| ProcessEffectError::RuntimeStopped)?;

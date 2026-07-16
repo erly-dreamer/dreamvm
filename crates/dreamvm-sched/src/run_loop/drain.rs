@@ -2977,22 +2977,35 @@ impl Scheduler {
                 after_ms,
                 msg,
                 wrapped,
+                deferred,
                 ack,
             } => {
-                let outcome = self
-                    .kernel.table
-                    .arm_native_timer_with_ref(
+                let outcome = if deferred {
+                    self.kernel.table.prepare_native_timer_with_ref(
                         ref_,
                         dest.as_term(),
                         after_ms,
                         msg.into_term(),
                         wrapped,
                     )
+                } else {
+                    self.kernel.table.arm_native_timer_with_ref(
+                        ref_,
+                        dest.as_term(),
+                        after_ms,
+                        msg.into_term(),
+                        wrapped,
+                    )
+                }
                     .map(|()| ProcessEffectOutcome::Done)
                     .map_err(|_| ProcessEffectError::UnroutableDestination);
                 if let Some(ack) = ack {
                     ack.complete(outcome);
                 }
+            }
+
+            HostOp::CommitNativeTimer { ref_ } => {
+                self.kernel.table.commit_prepared_native_timer(&ref_);
             }
 
             HostOp::ArmSubstrateTimer {
