@@ -2,7 +2,8 @@
 
 use sdk::prelude::*;
 use sdk::process::{
-    AsyncProcessSpec, Child, FiberProcessSpec, ServiceStart, ThreadProcessSpec,
+    AsyncProcessSpec, CallError, Child, EvalError, FiberProcessSpec, NodeDest, ResolveError,
+    SendError, ServiceStart, ThreadProcessSpec,
 };
 
 /// Build a native-only configuration through the renamed public facade.
@@ -12,6 +13,45 @@ pub fn config() -> VmConfig {
             .try_with_pending_messages(1_024)
             .expect("valid SDK limit"),
     )
+}
+
+/// Classify every call failure without depending on which additive SDK
+/// features another package enables.
+pub fn classify_call_error(error: &CallError) -> &'static str {
+    match error {
+        CallError::VmStopped => "vm_stopped",
+        CallError::Timeout => "timeout",
+        CallError::ServerDown(_) => "server_down",
+        CallError::Decode(_) => "decode",
+        CallError::InvalidReply(_) => "invalid_reply",
+        CallError::Resolve(_) => "resolve",
+        CallError::Destination(_) => "destination",
+    }
+}
+
+/// Classify every send failure against the same feature-invariant contract.
+pub fn classify_send_error(error: &SendError) -> &'static str {
+    match error {
+        SendError::VmStopped => "vm_stopped",
+        SendError::Resolve(_) => "resolve",
+        SendError::Destination(_) => "destination",
+    }
+}
+
+/// Retain the concrete eval source behind a destination-resolution failure.
+pub fn resolve_eval_source(error: &ResolveError) -> Option<&EvalError> {
+    match error {
+        ResolveError::Eval { source, .. } => Some(source),
+        ResolveError::NotPid { .. } => None,
+    }
+}
+
+/// Inspect the native destination forms without matching a feature-dependent
+/// representation.
+pub fn inspect_native_destination(
+    destination: &NodeDest,
+) -> (Option<&ProcessHandle>, Option<&Atom>) {
+    (destination.as_process(), destination.as_local_name())
 }
 
 #[derive(Clone, Debug, Decode, Encode, Request)]
@@ -552,6 +592,17 @@ mod tests {
                 existing: RegisteredNameOwner::Pid(pid),
             } if name == atom("echo") && pid == *second_echo.pid()
         ));
+
+        let process_destination = NodeDest::process(first_echo.clone());
+        let (process, local_name) = inspect_native_destination(&process_destination);
+        assert_eq!(process, Some(&first_echo));
+        assert_eq!(local_name, None);
+
+        let echo_name = atom("echo");
+        let local_destination = NodeDest::local_name(echo_name.clone());
+        let (process, local_name) = inspect_native_destination(&local_destination);
+        assert_eq!(process, None);
+        assert_eq!(local_name, Some(&echo_name));
 
         assert_eq!(first_echo.pid(), second_echo.pid());
         assert_eq!(

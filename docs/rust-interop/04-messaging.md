@@ -260,6 +260,12 @@ Off-VM `Node` operations accept `IntoNodeDest`. The common inputs are:
 - `NodeDest::global(name)`; and
 - `NodeDest::via(module, name)`.
 
+`NodeDest` is an opaque address value rather than a public enum. Inspect a
+destination returned by `MultiCallOutcome` with `as_process` or
+`as_local_name`. BEAM-capable builds also provide `as_name_on_node`,
+`as_global`, and `as_via`. This keeps native Rust source valid when another
+dependency enables DREAM's additive `beam` feature in the same Cargo graph.
+
 A `ProcessHandle` combines a canonical BEAM pid with private VM scope. DREAM
 can run more than one independent local VM, and those VMs can mint equal pid
 values. Passing a handle to a different VM's `Node` therefore returns

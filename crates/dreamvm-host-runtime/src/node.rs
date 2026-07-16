@@ -53,13 +53,11 @@ use std::time::Duration;
 use dreamvm_messaging::runtime::{ReplyTarget, into_scoped_reply_parts};
 use dreamvm_messaging::{ReplyScopeError, ReplyTo, Request};
 #[cfg(feature = "beam")]
-use dreamvm_nif::BeamException;
-#[cfg(feature = "beam")]
 use dreamvm_nif::imports::{
     AsyncImportHost, BeamImportRegistration, BlockingImportHost, ImportError, raised_import_error,
 };
 use dreamvm_nif::{
-    ConvError, Decode, Encode, OwnedTerm, TermBuilder, TermRef, encode_owned_to_term,
+    BeamException, ConvError, Decode, Encode, OwnedTerm, TermBuilder, TermRef, encode_owned_to_term,
 };
 #[cfg(feature = "beam")]
 use dreamvm_nif::{ExceptionClass, encode_to_term};
@@ -73,9 +71,7 @@ use dreamvm_sched::{
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_genserver_core::GenServerError;
 use erly_supervisor_host_core::{ChildStatus, ChildType, Modules};
-use erly_symbols::{Atom, Pid, Ref};
-#[cfg(feature = "beam")]
-use erly_symbols::{AtomError, Mfa};
+use erly_symbols::{Atom, AtomError, Mfa, Pid, Ref};
 
 use crate::gen_supervisor_host::{StartedChild, StartedSupervisor, SupervisorControl};
 use crate::home;
@@ -182,8 +178,12 @@ impl BlockingDeadline {
     }
 }
 
-/// Why an [`Node::eval`] did not produce a decoded value.
-#[cfg(feature = "beam")]
+/// Why a BEAM evaluation did not produce a decoded value.
+///
+/// The error vocabulary remains available in native-only builds so
+/// [`ResolveError`], [`CallError`], and [`SendError`] keep one public shape
+/// when Cargo unifies the additive `beam` feature elsewhere in a dependency
+/// graph. Native-only runtimes do not produce this error.
 #[derive(Debug)]
 pub enum EvalError {
     /// The module name could not be represented as a BEAM atom.
@@ -222,7 +222,6 @@ pub enum EvalError {
     InvalidReply(OwnedTerm),
 }
 
-#[cfg(feature = "beam")]
 impl std::fmt::Display for EvalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -252,7 +251,6 @@ impl std::fmt::Display for EvalError {
     }
 }
 
-#[cfg(feature = "beam")]
 impl std::error::Error for EvalError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -876,40 +874,113 @@ impl Encode for ProcessHandle {
     }
 }
 
-/// Destinations accepted by off-VM [`Node`] calls and sends.
+/// A destination accepted by off-VM [`Node`] calls and sends.
 ///
-/// This mirrors the useful registered/global/via BEAM addressing forms while
-/// requiring local or remote pids to arrive through a VM-scoped
-/// [`ProcessHandle`]. It intentionally does not implement conversion from a raw
-/// [`Pid`] or from `dreamvm_messaging::Dest`.
+/// Process destinations retain their VM-scoped [`ProcessHandle`], while local
+/// names retain their canonical [`Atom`]. BEAM-capable builds add named-node,
+/// `global`, and `via` constructors and matching inspection accessors. The
+/// representation is private so enabling an additive Cargo feature cannot
+/// invalidate an application's exhaustive match.
+///
+/// A raw canonical [`Pid`] and `dreamvm_messaging::Dest` deliberately do not
+/// convert into this type because neither carries the VM scope required for
+/// safe host-side routing.
 #[derive(Clone, Debug)]
-pub enum NodeDest {
-    /// A process bound to a specific VM handle.
+pub struct NodeDest(NodeDestRepr);
+
+#[derive(Clone, Debug)]
+enum NodeDestRepr {
     Process(ProcessHandle),
-    /// A locally registered name.
-    Name(Atom),
-    /// A registered name on a specific node.
+    LocalName(Atom),
     #[cfg(feature = "beam")]
     NameOnNode(Atom, Atom),
-    /// A name resolved through `global:whereis_name/1`.
     #[cfg(feature = "beam")]
     Global(OwnedTerm),
-    /// A name resolved through `Module:whereis_name/1`.
     #[cfg(feature = "beam")]
     Via(Atom, OwnedTerm),
 }
 
 impl NodeDest {
+    /// Address a process through the VM scope retained by its handle.
+    #[must_use]
+    pub fn process(process: ProcessHandle) -> Self {
+        Self(NodeDestRepr::Process(process))
+    }
+
+    /// Address a process through a name registered on this VM.
+    #[must_use]
+    pub fn local_name(name: Atom) -> Self {
+        Self(NodeDestRepr::LocalName(name))
+    }
+
+    /// Address a registered name on one named node.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn name_on_node(name: Atom, node: Atom) -> Self {
+        Self(NodeDestRepr::NameOnNode(name, node))
+    }
+
     /// Address a process through `global:whereis_name/1`.
     #[cfg(feature = "beam")]
+    #[must_use]
     pub fn global(name: impl Encode) -> Self {
-        Self::Global(OwnedTerm::encode_owned(name))
+        Self(NodeDestRepr::Global(OwnedTerm::encode_owned(name)))
     }
 
     /// Address a process through `module:whereis_name/1`.
     #[cfg(feature = "beam")]
+    #[must_use]
     pub fn via(module: Atom, name: impl Encode) -> Self {
-        Self::Via(module, OwnedTerm::encode_owned(name))
+        Self(NodeDestRepr::Via(module, OwnedTerm::encode_owned(name)))
+    }
+
+    /// Borrow the VM-scoped process handle, when this is a process address.
+    #[must_use]
+    pub fn as_process(&self) -> Option<&ProcessHandle> {
+        match &self.0 {
+            NodeDestRepr::Process(process) => Some(process),
+            _ => None,
+        }
+    }
+
+    /// Borrow the registered name, when this is a local-name address.
+    #[must_use]
+    pub fn as_local_name(&self) -> Option<&Atom> {
+        match &self.0 {
+            NodeDestRepr::LocalName(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Borrow the registered name and node, when this is a named-node address.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn as_name_on_node(&self) -> Option<(&Atom, &Atom)> {
+        match &self.0 {
+            NodeDestRepr::NameOnNode(name, node) => Some((name, node)),
+            _ => None,
+        }
+    }
+
+    /// Borrow the encoded name, when this is a `global` address.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn as_global(&self) -> Option<&OwnedTerm> {
+        match &self.0 {
+            NodeDestRepr::Global(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Borrow the registry module and encoded name, when this is a `via`
+    /// address.
+    #[cfg(feature = "beam")]
+    #[must_use]
+    pub fn as_via(&self) -> Option<(&Atom, &OwnedTerm)> {
+        match &self.0 {
+            NodeDestRepr::Via(module, name) => Some((module, name)),
+            _ => None,
+        }
     }
 }
 
@@ -982,19 +1053,19 @@ impl IntoNodeDest for NodeDest {
 
 impl IntoNodeDest for ProcessHandle {
     fn into_node_dest(self) -> NodeDest {
-        NodeDest::Process(self)
+        NodeDest::process(self)
     }
 }
 
 impl IntoNodeDest for SupervisorHandle {
     fn into_node_dest(self) -> NodeDest {
-        NodeDest::Process(self.process)
+        NodeDest::process(self.process)
     }
 }
 
 impl IntoNodeDest for Atom {
     fn into_node_dest(self) -> NodeDest {
-        NodeDest::Name(self)
+        NodeDest::local_name(self)
     }
 }
 
@@ -1010,14 +1081,14 @@ where
 #[cfg(feature = "beam")]
 impl IntoNodeDest for (Atom, Atom) {
     fn into_node_dest(self) -> NodeDest {
-        NodeDest::NameOnNode(self.0, self.1)
+        NodeDest::name_on_node(self.0, self.1)
     }
 }
 
 #[cfg(feature = "beam")]
 impl IntoNodeDest for (&Atom, &Atom) {
     fn into_node_dest(self) -> NodeDest {
-        NodeDest::NameOnNode(self.0.clone(), self.1.clone())
+        NodeDest::name_on_node(self.0.clone(), self.1.clone())
     }
 }
 
@@ -2170,8 +2241,8 @@ impl Node {
     ) -> Result<SendDest, ResolveDestError> {
         #[cfg(not(feature = "beam"))]
         let _ = timeout;
-        match dest {
-            NodeDest::Process(handle) => {
+        match dest.0 {
+            NodeDestRepr::Process(handle) => {
                 if !handle.belongs_to(self) {
                     return Err(ResolveDestError::Destination(
                         NodeDestError::ForeignProcessHandle {
@@ -2181,13 +2252,15 @@ impl Node {
                 }
                 Ok(pid_to_send_dest(handle.into_pid(), self.eval.node()))
             }
-            NodeDest::Name(name) => Ok(SendDest::LocalName(name)),
+            NodeDestRepr::LocalName(name) => Ok(SendDest::LocalName(name)),
             #[cfg(feature = "beam")]
-            NodeDest::NameOnNode(name, node) => Ok(name_to_send_dest(name, node, self.eval.node())),
+            NodeDestRepr::NameOnNode(name, node) => {
+                Ok(name_to_send_dest(name, node, self.eval.node()))
+            }
             #[cfg(feature = "beam")]
-            NodeDest::Global(name) => self.resolve_whereis("global", &name, timeout).await,
+            NodeDestRepr::Global(name) => self.resolve_whereis("global", &name, timeout).await,
             #[cfg(feature = "beam")]
-            NodeDest::Via(module, name) => {
+            NodeDestRepr::Via(module, name) => {
                 self.resolve_whereis(module.as_str(), &name, timeout).await
             }
         }
@@ -2198,8 +2271,8 @@ impl Node {
         dest: NodeDest,
         _deadline: BlockingDeadline,
     ) -> Result<SendDest, ResolveDestError> {
-        match dest {
-            NodeDest::Process(handle) => {
+        match dest.0 {
+            NodeDestRepr::Process(handle) => {
                 if !handle.belongs_to(self) {
                     return Err(ResolveDestError::Destination(
                         NodeDestError::ForeignProcessHandle {
@@ -2209,15 +2282,19 @@ impl Node {
                 }
                 Ok(pid_to_send_dest(handle.into_pid(), self.eval.node()))
             }
-            NodeDest::Name(name) => Ok(SendDest::LocalName(name)),
+            NodeDestRepr::LocalName(name) => Ok(SendDest::LocalName(name)),
             #[cfg(feature = "beam")]
-            NodeDest::NameOnNode(name, node) => Ok(name_to_send_dest(name, node, self.eval.node())),
+            NodeDestRepr::NameOnNode(name, node) => {
+                Ok(name_to_send_dest(name, node, self.eval.node()))
+            }
             #[cfg(feature = "beam")]
-            NodeDest::Global(name) => {
+            NodeDestRepr::Global(name) => {
                 self.resolve_whereis_blocking(Atom::known("global"), &name, _deadline)
             }
             #[cfg(feature = "beam")]
-            NodeDest::Via(module, name) => self.resolve_whereis_blocking(module, &name, _deadline),
+            NodeDestRepr::Via(module, name) => {
+                self.resolve_whereis_blocking(module, &name, _deadline)
+            }
         }
     }
 
@@ -3146,7 +3223,10 @@ impl std::error::Error for SpawnError {
 }
 
 /// Why a `{global, _}` or `{via, _, _}` destination could not be resolved.
-#[cfg(feature = "beam")]
+///
+/// Native-only runtimes do not perform these lookups, but the type remains
+/// available so call and send error matching is unchanged when Cargo unifies
+/// the additive `beam` feature.
 #[derive(Debug)]
 pub enum ResolveError {
     /// Calling the destination registry's `whereis_name/1` failed.
@@ -3165,7 +3245,6 @@ pub enum ResolveError {
     },
 }
 
-#[cfg(feature = "beam")]
 impl std::fmt::Display for ResolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -3182,7 +3261,6 @@ impl std::fmt::Display for ResolveError {
     }
 }
 
-#[cfg(feature = "beam")]
 impl std::error::Error for ResolveError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -3291,9 +3369,10 @@ pub enum CallError {
     /// The reply did not have the `{Tag, Reply}` gen-call shape. The complete
     /// unexpected reply is detached for inspection.
     InvalidReply(OwnedTerm),
-    /// A destination could not be resolved to a pid. With `beam`, this also
-    /// covers failed `global` and `via` lookups.
-    #[cfg(feature = "beam")]
+    /// A `global` or `via` destination could not be resolved to a pid.
+    /// Native-only runtimes do not produce this variant; it remains part of
+    /// the public shape so additive Cargo feature unification cannot break an
+    /// exhaustive match.
     Resolve(ResolveError),
     /// The process handle belongs to another VM, or the blocking path was
     /// given a destination that requires asynchronous resolution.
@@ -3310,7 +3389,6 @@ impl std::fmt::Display for CallError {
             Self::InvalidReply(reply) => {
                 write!(f, "invalid call reply (expected {{Tag, Reply}}): {reply:?}")
             }
-            #[cfg(feature = "beam")]
             Self::Resolve(error) => write!(f, "call destination resolution failed: {error}"),
             Self::Destination(e) => write!(f, "call destination invalid: {e}"),
         }
@@ -3321,7 +3399,6 @@ impl std::error::Error for CallError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Decode(error) => Some(error),
-            #[cfg(feature = "beam")]
             Self::Resolve(error) => Some(error),
             Self::Destination(error) => Some(error),
             _ => None,
@@ -3362,8 +3439,10 @@ impl std::error::Error for DetachedReplyError {
 pub enum SendError {
     /// The VM stopped before the operation was queued.
     VmStopped,
-    /// A destination could not be resolved to a pid.
-    #[cfg(feature = "beam")]
+    /// A `global` or `via` destination could not be resolved to a pid.
+    /// Native-only runtimes do not produce this variant; it remains part of
+    /// the public shape so additive Cargo feature unification cannot break an
+    /// exhaustive match.
     Resolve(ResolveError),
     /// The process handle belongs to another VM, or the blocking path was
     /// given a destination that requires asynchronous resolution.
@@ -3374,7 +3453,6 @@ impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::VmStopped => f.write_str("VM stopped before send was queued"),
-            #[cfg(feature = "beam")]
             Self::Resolve(error) => write!(f, "send destination resolution failed: {error}"),
             Self::Destination(error) => write!(f, "send destination invalid: {error}"),
         }
@@ -3384,7 +3462,6 @@ impl std::fmt::Display for SendError {
 impl std::error::Error for SendError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            #[cfg(feature = "beam")]
             Self::Resolve(error) => Some(error),
             Self::Destination(error) => Some(error),
             Self::VmStopped => None,

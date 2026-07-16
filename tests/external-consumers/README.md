@@ -5,7 +5,9 @@ workspace. They cannot accidentally use DREAM's own direct dependencies.
 
 - `native-sdk` exercises the documented one-dependency SDK path.
 - `native-capability-requester` independently compiles and runs the renamed
-  facade with only `native-processes`, including concurrent VM isolation.
+  facade with only `native-processes`, including concurrent VM isolation and
+  exhaustive call/send error handling that stays valid when another package
+  enables `beam`.
 - `beam-capability-requester` enables the additive `beam` capability in the
   same workspace, proving that Cargo feature unification remains valid.
 - `nif-component` keeps the lower-level `dreamvm-nif` path honest for authors

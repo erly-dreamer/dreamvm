@@ -95,8 +95,13 @@ BEAM runner under that same deadline, so both forms accept the same destination
 set and retain lookup failures as `CallError::Resolve`.
 
 `NodeDest::global` and `NodeDest::via` encode arbitrary Rust names into
-`OwnedTerm` once. The matching enum fields remain inspectable through the
-public codec without exposing the runtime's detached-storage type.
+`OwnedTerm` once. `NodeDest` keeps its representation private and exposes
+typed `as_*` accessors for process, local-name, named-node, global, and via
+forms. This lets Cargo add the BEAM destination forms without changing the
+shape native callers compile against. `CallError`, `SendError`, `ResolveError`,
+and `EvalError` remain definition-available in both feature modes for the same
+reason; a native-only runtime does not produce their resolution/evaluation
+arms and still avoids the BEAM dependency graph.
 
 `ProcessHandle` pairs a canonical pid with the `Node` that created it. This
 prevents equal pid values from independent local VMs being routed through the
@@ -485,6 +490,8 @@ at the callback boundary that declares `erly_etf::Term`.
   drain, while its resource release follows that drain.
 - Terms crossing a task, thread, or channel boundary are detached or converted
   to an owned representation. Heap words do not outlive their process heap.
+- Public destination and call/send error contracts do not change when Cargo
+  unifies the additive `beam` feature into a native-only requester.
 - Atoms, pids, refs, and node names use the canonical erly identity types.
   DREAM wrappers add VM packing without redefining identity.
 - Registered names are bound to the mailbox-backed pid before a public spawn

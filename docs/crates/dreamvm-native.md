@@ -158,6 +158,12 @@ terminates the target.
 fan-out and return an ordered `Vec<MultiCallOutcome<_>>`. Each outcome retains
 its `NodeDest` and either the decoded reply or its `CallError`, so callers can
 handle partial success without losing why an individual destination failed.
+Use `NodeDest::as_process` and `as_local_name` to inspect the common forms;
+BEAM-capable builds add `as_name_on_node`, `as_global`, and `as_via`. The
+destination's private representation can grow with an additive feature without
+changing native source. `CallError` and `SendError` likewise keep one variant
+set in both capability modes; native-only runtimes simply never produce the
+`Resolve` arm.
 The blocking form resolves `global` and `via` destinations through the same
 registry callback as the async form. Lookup failures retain their
 `CallError::Resolve` context instead of becoming generic non-repliers.
@@ -264,6 +270,8 @@ them into a second set of startup variants.
 - Public macros generate dependency paths through the facade's hidden
   `__private` module. A consumer does not need direct dependencies on the
   implementation crates, even when it renames `dreamvm-native`.
+- Public destination and call/send error shapes remain valid when Cargo
+  unifies `beam` into a crate that requested only `native-processes`.
 - The prelude is a curated subset of the public facade. Every prelude item has
   one named-module home; the surface inventory rejects unowned entries and
   lists both the curated prelude and complete module surface.

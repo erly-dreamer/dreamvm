@@ -613,8 +613,8 @@ async fn blocking_multi_call_timeout_reclaims_pending_alias_and_drops_late_reply
     let outcomes = tokio::task::spawn_blocking(move || {
         node.multi_call_blocking::<Hold>(
             vec![
-                NodeDest::Name(atom("blocking_deferred")),
-                NodeDest::Name(atom("immediate")),
+                NodeDest::local_name(atom("blocking_deferred")),
+                NodeDest::local_name(atom("immediate")),
             ],
             Hold,
             Duration::from_millis(250),
@@ -624,12 +624,14 @@ async fn blocking_multi_call_timeout_reclaims_pending_alias_and_drops_late_reply
     .expect("blocking multi-call task");
 
     assert_eq!(outcomes.len(), 2);
-    assert!(
-        matches!(outcomes[0].destination(), NodeDest::Name(name) if name.as_str() == "blocking_deferred")
+    assert_eq!(
+        outcomes[0].destination().as_local_name().map(Atom::as_str),
+        Some("blocking_deferred")
     );
     assert!(matches!(outcomes[0].result(), Err(CallError::Timeout)));
-    assert!(
-        matches!(outcomes[1].destination(), NodeDest::Name(name) if name.as_str() == "immediate")
+    assert_eq!(
+        outcomes[1].destination().as_local_name().map(Atom::as_str),
+        Some("immediate")
     );
     assert!(matches!(outcomes[1].result(), Ok(reply) if *reply == 7));
 
@@ -698,8 +700,8 @@ async fn blocking_multi_call_preserves_input_order_after_out_of_order_replies() 
     let calls = tokio::task::spawn_blocking(move || {
         node.multi_call_blocking::<Hold>(
             vec![
-                NodeDest::Name(atom("ordered_deferred")),
-                NodeDest::Name(atom("ordered_immediate")),
+                NodeDest::local_name(atom("ordered_deferred")),
+                NodeDest::local_name(atom("ordered_immediate")),
             ],
             Hold,
             Duration::from_secs(5),
@@ -757,7 +759,7 @@ async fn blocking_multi_call_reports_vm_stop_while_a_reply_is_pending() {
 
     let calls = tokio::task::spawn_blocking(move || {
         node.multi_call_blocking::<Hold>(
-            vec![NodeDest::Name(atom("shutdown_multi_call"))],
+            vec![NodeDest::local_name(atom("shutdown_multi_call"))],
             Hold,
             Duration::from_secs(60),
         )

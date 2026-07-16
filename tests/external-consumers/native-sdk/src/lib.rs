@@ -802,10 +802,9 @@ pub fn destination_name(destination: &Dest) -> Option<&OwnedTerm> {
 }
 
 pub fn node_destination_name(destination: &NodeDest) -> Option<&OwnedTerm> {
-    match destination {
-        NodeDest::Global(name) | NodeDest::Via(_, name) => Some(name),
-        _ => None,
-    }
+    destination
+        .as_global()
+        .or_else(|| destination.as_via().map(|(_, name)| name))
 }
 
 pub fn unknown_node_down_reason(info: &NodeInfo) -> Option<&OwnedTerm> {

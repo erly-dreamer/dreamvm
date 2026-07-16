@@ -406,7 +406,12 @@ pub mod process {
     //! [`Node::multi_call`] and [`Node::multi_call_blocking`] return one
     //! ordered [`MultiCallOutcome`] per destination. Each outcome keeps the
     //! decoded reply or its full [`CallError`], so partial failure does not
-    //! discard the reason.
+    //! discard the reason. Inspect the returned [`NodeDest`] with
+    //! [`NodeDest::as_process`] or [`NodeDest::as_local_name`]; BEAM-capable
+    //! builds add accessors for named-node, `global`, and `via` addresses.
+    //! The destination representation is private, and the [`CallError`] and
+    //! [`SendError`] variant sets are feature-invariant, so another dependency
+    //! enabling `beam` cannot invalidate native application source.
     //!
     //! Lifecycle waits use BEAM monitor semantics. Async code can compose a
     //! deadline around [`ProcessHandle::wait`]; an ordinary host thread can
@@ -581,15 +586,16 @@ pub mod process {
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::register_native_typed_gen_server;
     pub use dreamvm_host_runtime::{
-        AsyncCtx, AutoShutdown, CallError, Child, ChildType, DetachedReplyError, ExitReason,
-        ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage, Node,
-        NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits,
+        AsyncCtx, AutoShutdown, CallError, Child, ChildType, DetachedReplyError, EvalError,
+        ExitReason, ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage,
+        Node, NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits,
         ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec, RecvTimeout,
-        RegisteredNameOwner, RestartType, SendError, ServiceSpec, ServiceStart, Shutdown,
-        SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
-        SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
-        SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
-        TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, WaitError, calls,
+        RegisteredNameOwner, ResolveError, RestartType, SendError, ServiceSpec, ServiceStart,
+        Shutdown, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
+        SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
+        SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
+        ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer,
+        TypedHibernate, WaitError, calls,
     };
 
     /// A reusable specification for a process hosted on a Tokio task.
@@ -604,7 +610,7 @@ pub mod process {
     pub type FiberProcessSpec =
         dreamvm_host_runtime::ProcessSpec<dreamvm_host_runtime::home::Fiber>;
     #[cfg(feature = "beam")]
-    pub use dreamvm_host_runtime::{CompileError, EvalError, ResolveError};
+    pub use dreamvm_host_runtime::CompileError;
     // The fiber timeout is re-exported under a distinct name. The thread
     // context's channel-backed timeout also carries `Closed`, while a fiber
     // mailbox does not close.

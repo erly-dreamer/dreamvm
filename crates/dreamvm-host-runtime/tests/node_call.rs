@@ -49,7 +49,7 @@ fn via_dest(module: &str, target: &erly_symbols::Pid) -> NodeDest {
         Term::pid(dreamvm_term::Pid::new(target.clone())),
         Term::atom_indexed(AtomIndex::pack(atom("resolver_probe"), 0, 0)),
     ]));
-    NodeDest::Via(atom(module), name_term)
+    NodeDest::via(atom(module), name_term)
 }
 
 fn int_of(t: &EtfTerm) -> i64 {
@@ -65,28 +65,16 @@ fn borrowed_destinations_convert_without_manual_cloning() {
     let name = atom("service");
     let node_name = atom("dream@host");
 
-    assert!(matches!(
-        (&name).into_node_dest(),
-        NodeDest::Name(converted) if converted == name
-    ));
-    assert!(matches!(
-        (&name, &node_name).into_node_dest(),
-        NodeDest::NameOnNode(converted_name, converted_node)
-            if converted_name == name && converted_node == node_name
-    ));
+    assert_eq!((&name).into_node_dest().as_local_name(), Some(&name));
+    let borrowed_pair = (&name, &node_name).into_node_dest();
+    assert_eq!(borrowed_pair.as_name_on_node(), Some((&name, &node_name)));
 
     let pair = (name.clone(), node_name.clone());
-    assert!(matches!(
-        (&pair).into_node_dest(),
-        NodeDest::NameOnNode(converted_name, converted_node)
-            if converted_name == name && converted_node == node_name
-    ));
+    let converted_pair = (&pair).into_node_dest();
+    assert_eq!(converted_pair.as_name_on_node(), Some((&name, &node_name)));
 
-    let destination = NodeDest::Name(name.clone());
-    assert!(matches!(
-        (&destination).into_node_dest(),
-        NodeDest::Name(converted) if converted == name
-    ));
+    let destination = NodeDest::local_name(name.clone());
+    assert_eq!((&destination).into_node_dest().as_local_name(), Some(&name));
 }
 
 /// A multi-thread runtime so the gen_server drive task makes progress while the
@@ -325,9 +313,9 @@ async fn multi_call_scatters_and_gathers_partial_results() {
     let node = vm.node().clone();
 
     let dests = vec![
-        NodeDest::Name(atom("nonexistent")),
-        NodeDest::Name(atom("sum_a")),
-        NodeDest::Name(atom("wrong_reply")),
+        NodeDest::local_name(atom("nonexistent")),
+        NodeDest::local_name(atom("sum_a")),
+        NodeDest::local_name(atom("wrong_reply")),
         NodeDest::via(atom("missing_registry"), atom("key")),
     ];
     let encodes = Arc::new(AtomicUsize::new(0));
@@ -345,22 +333,31 @@ async fn multi_call_scatters_and_gathers_partial_results() {
 
     assert_eq!(encodes.load(Ordering::SeqCst), 1);
     assert_eq!(outcomes.len(), 4);
-    assert!(
-        matches!(outcomes[0].destination(), NodeDest::Name(name) if name.as_str() == "nonexistent")
+    assert_eq!(
+        outcomes[0].destination().as_local_name().map(Atom::as_str),
+        Some("nonexistent")
     );
     assert!(matches!(
         outcomes[0].result(),
         Err(CallError::ServerDown(reason))
             if reason.decode::<Atom>().is_ok_and(|reason| reason.as_str() == "noproc")
     ));
-    assert!(matches!(outcomes[1].destination(), NodeDest::Name(name) if name.as_str() == "sum_a"));
+    assert_eq!(
+        outcomes[1].destination().as_local_name().map(Atom::as_str),
+        Some("sum_a")
+    );
     assert!(matches!(outcomes[1].result(), Ok(reply) if *reply == 42));
-    assert!(
-        matches!(outcomes[2].destination(), NodeDest::Name(name) if name.as_str() == "wrong_reply")
+    assert_eq!(
+        outcomes[2].destination().as_local_name().map(Atom::as_str),
+        Some("wrong_reply")
     );
     assert!(matches!(outcomes[2].result(), Err(CallError::Decode(_))));
-    assert!(
-        matches!(outcomes[3].destination(), NodeDest::Via(module, _) if module.as_str() == "missing_registry")
+    assert_eq!(
+        outcomes[3]
+            .destination()
+            .as_via()
+            .map(|(module, _)| module.as_str()),
+        Some("missing_registry")
     );
     assert!(matches!(outcomes[3].result(), Err(CallError::Resolve(_))));
 
@@ -381,7 +378,7 @@ async fn multi_call_reports_a_stopped_vm() {
 
     let outcomes = node
         .multi_call(
-            vec![NodeDest::Name(atom("stopped_vm"))],
+            vec![NodeDest::local_name(atom("stopped_vm"))],
             SumReq { a: 20, b: 22 },
             std::time::Duration::from_secs(1),
         )
@@ -405,9 +402,9 @@ fn multi_call_blocking_preserves_input_order_across_mixed_outcomes() {
     let encodes = Arc::new(AtomicUsize::new(0));
     let outcomes: Vec<MultiCallOutcome<i64>> = vm.node().multi_call_blocking(
         vec![
-            NodeDest::Name(atom("gone")),
-            NodeDest::Name(atom("msum")),
-            NodeDest::Name(atom("mwrong_reply")),
+            NodeDest::local_name(atom("gone")),
+            NodeDest::local_name(atom("msum")),
+            NodeDest::local_name(atom("mwrong_reply")),
             NodeDest::global(atom("global_service")),
         ],
         CountedSumReq {
@@ -420,19 +417,26 @@ fn multi_call_blocking_preserves_input_order_across_mixed_outcomes() {
 
     assert_eq!(encodes.load(Ordering::SeqCst), 1);
     assert_eq!(outcomes.len(), 4);
-    assert!(matches!(outcomes[0].destination(), NodeDest::Name(name) if name.as_str() == "gone"));
+    assert_eq!(
+        outcomes[0].destination().as_local_name().map(Atom::as_str),
+        Some("gone")
+    );
     assert!(matches!(
         outcomes[0].result(),
         Err(CallError::ServerDown(reason))
             if reason.decode::<Atom>().is_ok_and(|reason| reason.as_str() == "noproc")
     ));
-    assert!(matches!(outcomes[1].destination(), NodeDest::Name(name) if name.as_str() == "msum"));
+    assert_eq!(
+        outcomes[1].destination().as_local_name().map(Atom::as_str),
+        Some("msum")
+    );
     assert!(matches!(outcomes[1].result(), Ok(reply) if *reply == 42));
-    assert!(
-        matches!(outcomes[2].destination(), NodeDest::Name(name) if name.as_str() == "mwrong_reply")
+    assert_eq!(
+        outcomes[2].destination().as_local_name().map(Atom::as_str),
+        Some("mwrong_reply")
     );
     assert!(matches!(outcomes[2].result(), Err(CallError::Decode(_))));
-    assert!(matches!(outcomes[3].destination(), NodeDest::Global(_)));
+    assert!(outcomes[3].destination().as_global().is_some());
     assert!(matches!(outcomes[3].result(), Err(CallError::Resolve(_))));
 
     drop(vm);

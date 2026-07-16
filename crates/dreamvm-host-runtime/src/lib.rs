@@ -222,14 +222,14 @@ pub use embed::{
 pub use embed::{BootError, Vm, VmConfig};
 #[cfg(feature = "beam")]
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
-pub use node::{
-    CallError, DetachedReplyError, IntoNodeDest, IntrospectionError, MultiCallOutcome, Node,
-    NodeDest, NodeDestError, ProcessHandle, ProcessHome, RegisteredNameOwner, SendError,
-    SpawnError, SupervisorChild, SupervisorChildCounts, SupervisorChildStatus, SupervisorHandle,
-    WaitError,
-};
 #[cfg(feature = "beam")]
-pub use node::{CompileError, EvalError, ResolveError};
+pub use node::CompileError;
+pub use node::{
+    CallError, DetachedReplyError, EvalError, IntoNodeDest, IntrospectionError, MultiCallOutcome,
+    Node, NodeDest, NodeDestError, ProcessHandle, ProcessHome, RegisteredNameOwner, ResolveError,
+    SendError, SpawnError, SupervisorChild, SupervisorChildCounts, SupervisorChildStatus,
+    SupervisorHandle, WaitError,
+};
 // Async and bounded-thread process homes.
 pub use process_tier::{
     AsyncCtx, DEFAULT_THREAD_CEILING, ExitReasonExt, ProcessSpec, RecvTimeout,
