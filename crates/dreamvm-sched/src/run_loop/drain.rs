@@ -7245,10 +7245,6 @@ impl Scheduler {
     /// field set. For each such process, creates a `Task<P>` with the
     /// resolved entry IP and enqueues it at Normal priority.
     ///
-    /// The single loaded `DreamModule` is the only module available at v0.2.
-    /// The scheduler cannot dispatch by module name; it finds the function by
-    /// atom index + arity in `module`. This is the v0.2 single-module limit.
-    ///
     /// Called after each `run_one` slot and on `Drained` to ensure no orphaned
     /// spawn intents remain.
     pub(super) fn drain_spawn_intents(&mut self) {
@@ -7287,15 +7283,11 @@ impl Scheduler {
                     function: intent_function,
                     args: intent_args,
                 } => {
-                    // Resolve the target module. Two fallbacks in order:
-                    // 1. `self.module_table` -- the authoritative cross-module
-                    //    dispatch table. The slot-end `loaded_modules` drain
-                    //    (in `run_one`) registers same-slot loads here BEFORE
-                    //    `drain_spawn_intents` runs, so a
-                    //    `code:ensure_loaded(M) + spawn(M, F, A)` in the same
-                    //    slot is fully resolved by this lookup.
-                    // 2. `pool.any_module()` -- single-module-test fallback
-                    //    (v0.2 legacy).
+                    // The shared module table is authoritative. Same-slot loads
+                    // enter it before this drain. A task-local lookup remains as
+                    // a fallback for low-level schedulers whose callers supplied
+                    // a module directly without registering it; that lookup must
+                    // match the requested module name.
                     let arity = intent_args.len() as u32;
 
                     // Spawn-target IS a native BIF (e.g. `spawn(erlang, node, [])`
@@ -7373,23 +7365,34 @@ impl Scheduler {
                         .unwrap()
                         .get(&intent_module)
                         .map(Arc::clone);
-                    let module: Arc<DreamModule> = if let Some(m) = module_arc_opt {
-                        m
+                    let native_continuation = yielding_spawn_bif.is_some()
+                        || trapping_spawn_bif.is_some()
+                        || awaiting_spawn_bif.is_some();
+                    let module: Arc<DreamModule> = if let Some(module) = module_arc_opt {
+                        module
+                    } else if let Some(module) = self.pool.module_named(&intent_module) {
+                        Arc::clone(module)
+                    } else if native_continuation {
+                        // A native continuation needs a Task code anchor even
+                        // though it never enters bytecode. Use DREAM's synthetic
+                        // trampoline module rather than attributing it to an
+                        // arbitrary application task.
+                        crate::fiber::installed_fiber_module(self)
                     } else {
-                        match self.pool.any_module() {
-                            // `any_module()` now returns `&Arc<DreamModule>`;
-                            // clone the Arc (cheap refcount bump) rather than
-                            // deep-copying the module.
-                            Some(m) => Arc::clone(m),
-                            None => continue, // No tasks yet; will retry.
-                        }
+                        let undef_reason = self.build_undef_reason(
+                            &intent_module,
+                            &intent_function,
+                            &intent_args,
+                        );
+                        self.terminate_process_immediately(
+                            &pid,
+                            ExitReason::Abnormal(undef_reason),
+                        );
+                        continue;
                     };
 
                     // Resolve the entry IP by function name + arity.
-                    let entry_ip = if yielding_spawn_bif.is_some()
-                        || trapping_spawn_bif.is_some()
-                        || awaiting_spawn_bif.is_some()
-                    {
+                    let entry_ip = if native_continuation {
                         // A native continuation resumes in the slot-entry
                         // prelude and either parks, yields again, or terminates
                         // the child. It never enters the native module's

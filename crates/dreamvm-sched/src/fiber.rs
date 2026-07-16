@@ -182,7 +182,7 @@ impl Scheduler {
 /// registry it was registered into at construction ([`install_fiber_module`],
 /// called from `Scheduler::build`). Panics if it is absent -- the fiber tier is
 /// baked into every scheduler, so its absence is a construction-wiring bug.
-fn installed_fiber_module(sched: &Scheduler) -> std::sync::Arc<DreamModule> {
+pub(crate) fn installed_fiber_module(sched: &Scheduler) -> std::sync::Arc<DreamModule> {
     let mod_idx = sched
         .atom_table()
         .intern(FIBER_MODULE)

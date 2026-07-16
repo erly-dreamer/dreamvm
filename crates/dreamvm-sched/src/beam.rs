@@ -8612,6 +8612,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn spawn_intent_does_not_borrow_code_from_an_unrelated_task() {
+        let atom_table = AtomTable::default();
+        let (resident_module, resident_run) = trivial_module(&atom_table, "resident", 0);
+        let missing_module = atom_table.intern("missing_target").unwrap();
+
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+        sched.set_boot_mode(BootMode::Embedded);
+
+        // Direct low-level spawns do not register their module in the shared
+        // code table. Keep one such task resident so the fallback lookup is
+        // exercised when the child names a different, unavailable module.
+        let resident = sched.spawn(
+            resident_module,
+            EntryPoint {
+                function: resident_run.clone(),
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        let child = sched.process_table_mut().spawn(SpawnOpts::default());
+        assert!(sched.process_table_mut().set_spawn_intent(
+            &child,
+            dreamvm_process::SpawnIntent::Mfa {
+                module: missing_module,
+                function: resident_run,
+                args: vec![],
+            },
+        ));
+
+        let result = sched.run_one();
+        assert!(
+            matches!(result, RunResult::Exited(ref pid, ExitReason::Normal, _) if pid == &resident),
+            "the resident task must run first; got {result:?}"
+        );
+        assert!(
+            !sched.process_table().contains(&child),
+            "an unavailable spawn target must exit undef instead of running a matching function from another module"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Regression (fresh-eyes-v2 F3): enqueue_front batch priority-inversion
     //

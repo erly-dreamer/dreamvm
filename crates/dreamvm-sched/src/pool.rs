@@ -442,16 +442,21 @@ impl<P: SchedulingPolicy> Pool<P> {
         self.tasks.contains_key(&pool_key(pid))
     }
 
-    /// Get any module currently loaded into the pool's tasks.
+    /// Find a module already held by one of this pool's tasks.
     ///
-    /// v0.2 single-module limitation: there is only one `DreamModule` in
-    /// scope at a time (cross-module spawn is v0.3 with the code server).
-    /// This returns the first task's module Arc so the scheduler can build new
-    /// Tasks for spawn-intent pids without needing the caller to thread
-    /// the module reference through. Returns `&Arc<DreamModule>` so the
-    /// caller can clone the Arc cheaply rather than deep-copying the module.
-    pub fn any_module(&self) -> Option<&std::sync::Arc<dreamvm_ir::DreamModule>> {
-        self.tasks.values().next().map(|t| &t.module)
+    /// The shared module table is authoritative. This lookup supports low-level
+    /// schedulers that create tasks directly without registering their modules.
+    /// Matching by module name is required: using an arbitrary task's module can
+    /// dispatch an unavailable `M:F/A` to an unrelated module with the same
+    /// function name and arity.
+    pub fn module_named(
+        &self,
+        name: &dreamvm_term::AtomIndex,
+    ) -> Option<&std::sync::Arc<dreamvm_ir::DreamModule>> {
+        self.tasks
+            .values()
+            .find(|task| &task.module.name == name)
+            .map(|task| &task.module)
     }
 
     /// Whether the pool has no tasks at all.
