@@ -111,8 +111,11 @@ wrong process table. `Node::assume_pid_scope` explicitly asserts that a raw pid
 should be routed through this node; it does not check locality, liveness, or
 reachability. Equality and hashing use both the pid and the identity of that
 private VM scope, so clones are the same key while colliding pids from separate
-VMs remain distinct. Calls, casts, bare sends, and lifecycle waits are available
-through the handle. `ProcessHandle::wait` returns the exact BEAM monitor reason;
+VMs remain distinct. A VM can acquire its public distribution name after local
+handles were minted under `nonode@nohost`; destination routing recognizes both
+that internal identity and the live public name as local to the same VM. Calls,
+casts, bare sends, and lifecycle waits are available through the handle.
+`ProcessHandle::wait` returns the exact BEAM monitor reason;
 ordinary host threads can wait indefinitely or apply one deadline to monitor
 registration and exit observation. The handle is an address rather than an
 owning join handle: dropping it does not stop the process, and waiting after the
