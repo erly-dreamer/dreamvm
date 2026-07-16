@@ -4830,6 +4830,152 @@ fn link_exit_outbound_uses_plain_exit_when_dflag_unset() {
 }
 
 // ---------------------------------------------------------------------------
+// Dflag-aware direct exit/2 outbound (EXIT2 family)
+// ---------------------------------------------------------------------------
+//
+// `Node::exit(RemotePid, Reason)` models `erlang:exit/2` -- the explicit
+// exit signal, which OTP sends via `erts_dsig_send_exit2`
+// (dist.c:1786-1802). That path chooses the outbound op by the peer's
+// negotiated DFlag::ExitPayload, exactly like the link-broken EXIT family:
+//   - peer HAS ExitPayload  -> DistMessage::PayloadExit2 (DOP_PAYLOAD_EXIT2, op 26)
+//   - peer lacks ExitPayload -> DistMessage::Exit2 (DOP_EXIT2, op 8)
+//
+// This mirrors `propagate_exit_from_kill`'s dflag-aware dispatch on the EXIT
+// family (op 24 vs 3); the EXIT2 family is the exit/2 counterpart.
+
+/// F-DFLAG-EXIT2-1: when the peer negotiated DFlag::ExitPayload, a direct
+/// `Node::exit` to a remote pid must produce DistMessage::PayloadExit2
+/// (op 26) on the wire.
+#[test]
+fn direct_exit2_outbound_uses_payload_exit2_when_dflag_set() {
+    let cookie = "exit2_payload_cookie";
+    let node_name_str = "exit2_payload_node@127.0.0.1";
+    let peer_name_str = "exit2_payload_peer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+
+    // Peer with ExitPayload set (DFlags::default() already includes it).
+    let mut peer_conn = connect_peer_with_dflags(
+        &mut node,
+        peer_name_str,
+        node_name_str,
+        cookie,
+        DFlags::default().clear(DFlag::Published),
+    );
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let remote_pid = make_pid_for_peer(peer_name_str, 99);
+    node.exit(remote_pid.clone(), Term::Atom(Atom::known("shutdown")))
+        .expect("exit");
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut got_payload_exit2 = false;
+    while std::time::Instant::now() < deadline {
+        let _ = node.poll(Duration::from_millis(5));
+        let events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        for ev in events {
+            if let erly_erldist::DistEvent::Message(boxed) = ev {
+                match *boxed {
+                    DistMessage::PayloadExit2 { to, .. } if to == remote_pid => {
+                        got_payload_exit2 = true;
+                    }
+                    DistMessage::Exit2 { to, .. } if to == remote_pid => {
+                        panic!(
+                            "expected PayloadExit2 (op 26) for ExitPayload peer; \
+                             got legacy Exit2 (op 8)"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if got_payload_exit2 {
+            break;
+        }
+    }
+
+    assert!(
+        got_payload_exit2,
+        "peer with DFlag::ExitPayload must receive DistMessage::PayloadExit2 (op 26)"
+    );
+
+    node.shutdown().unwrap();
+}
+
+/// F-DFLAG-EXIT2-2: when the peer did NOT negotiate DFlag::ExitPayload, a
+/// direct `Node::exit` to a remote pid must produce legacy DistMessage::Exit2
+/// (op 8) on the wire.
+#[test]
+fn direct_exit2_outbound_uses_legacy_exit2_when_dflag_unset() {
+    let cookie = "exit2_legacy_cookie";
+    let node_name_str = "exit2_legacy_node@127.0.0.1";
+    let peer_name_str = "exit2_legacy_peer@127.0.0.1";
+
+    let mut node = Node::start_no_epmd(make_config_named(node_name_str, 1, cookie)).expect("start");
+
+    // Peer WITHOUT ExitPayload.
+    let mut peer_conn = connect_peer_with_dflags(
+        &mut node,
+        peer_name_str,
+        node_name_str,
+        cookie,
+        DFlags::default()
+            .clear(DFlag::Published)
+            .clear(DFlag::ExitPayload),
+    );
+
+    let _ = drain_until_or_timeout(
+        &mut node,
+        &mut peer_conn,
+        |e| matches!(e, NodeEvent::PeerConnected { .. }),
+        500,
+    );
+
+    let remote_pid = make_pid_for_peer(peer_name_str, 99);
+    node.exit(remote_pid.clone(), Term::Atom(Atom::known("shutdown")))
+        .expect("exit");
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut got_legacy_exit2 = false;
+    while std::time::Instant::now() < deadline {
+        let _ = node.poll(Duration::from_millis(5));
+        let events = peer_conn.poll(Duration::from_millis(5)).unwrap_or_default();
+        for ev in events {
+            if let erly_erldist::DistEvent::Message(boxed) = ev {
+                match *boxed {
+                    DistMessage::Exit2 { to, .. } if to == remote_pid => {
+                        got_legacy_exit2 = true;
+                    }
+                    DistMessage::PayloadExit2 { to, .. } if to == remote_pid => {
+                        panic!(
+                            "expected legacy Exit2 (op 8) for non-ExitPayload peer; \
+                             got PayloadExit2 (op 26)"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if got_legacy_exit2 {
+            break;
+        }
+    }
+
+    assert!(
+        got_legacy_exit2,
+        "peer without DFlag::ExitPayload must receive DistMessage::Exit2 (op 8)"
+    );
+
+    node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // net_kernel:get_state/0 classification and reply shape
 //
 // OTP: net_kernel:get_state/0 calls gen_server:call(net_kernel, get_state)

@@ -804,7 +804,9 @@ impl Node {
     /// `MailboxEvent::Exit`; otherwise dead-letter the subscription and
     /// propagate EXIT to all linked peers.
     ///
-    /// For a remote pid: sends `DistMessage::Exit2` (the trappable signal).
+    /// For a remote pid: sends the EXIT2 signal -- `DistMessage::PayloadExit2`
+    /// when the peer negotiated `DFLAG_EXIT_PAYLOAD`, otherwise the legacy
+    /// `DistMessage::Exit2`.
     pub fn exit(&mut self, to: Pid, reason: Term) -> Result<(), NodeError> {
         self.core.borrow_mut().exit(to, reason)
     }
@@ -1302,11 +1304,26 @@ impl NodeCore {
             && let Some(entry) = self.peer_registry.get_mut(&node)
         {
             let synthetic_from = self.process_registry.peek_or_synthetic_pid(&self.name);
-            let msg = DistMessage::Exit2 {
-                from: synthetic_from,
-                to,
-                reason,
-                trace_token: None,
+            // Mirror `propagate_exit_from_kill` (and OTP `erts_dsig_send_exit2`,
+            // dist.c:1786-1802): send the payload variant `DOP_PAYLOAD_EXIT2`
+            // (op 26) when the peer negotiated `DFLAG_EXIT_PAYLOAD`, otherwise
+            // the legacy `DOP_EXIT2` (op 8). This is the EXIT2 family (exit/2
+            // explicit signal), distinct from the EXIT family used on the
+            // link-broken path.
+            let msg = if entry.dflags.contains(DFlag::ExitPayload) {
+                DistMessage::PayloadExit2 {
+                    from: synthetic_from,
+                    to,
+                    reason,
+                    trace_token: None,
+                }
+            } else {
+                DistMessage::Exit2 {
+                    from: synthetic_from,
+                    to,
+                    reason,
+                    trace_token: None,
+                }
             };
             entry
                 .connection

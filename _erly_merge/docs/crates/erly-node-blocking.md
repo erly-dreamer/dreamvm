@@ -1767,18 +1767,17 @@ or not):
   exit signals. erly-node-blocking advertises and accepts all
   four inbound forms (`DOP_EXIT` / `DOP_EXIT2` /
   `DOP_PAYLOAD_EXIT` / `DOP_PAYLOAD_EXIT2`). Outbound emission
-  is mixed: the link-death propagation path
-  (`propagate_exit_from_kill`) emits `DOP_PAYLOAD_EXIT` (op 24)
-  when the peer negotiated the flag, falling back to legacy
-  `DOP_EXIT` (op 3); the direct `Node::exit`-to-remote path
-  emits legacy `DOP_EXIT2` (op 4) unconditionally, and the
-  `noproc`-back path (inbound `DOP_LINK` to a dead local pid)
-  emits legacy `DOP_EXIT` (op 3). `DOP_PAYLOAD_EXIT2` (op 25)
-  is never emitted. OTP accepts the legacy variants
+  honours the flag on both exit-signal families: the link-death
+  propagation path (`propagate_exit_from_kill`) emits
+  `DOP_PAYLOAD_EXIT` (op 24) when the peer negotiated the flag,
+  falling back to legacy `DOP_EXIT` (op 3); the direct
+  `Node::exit`-to-remote path (`erlang:exit/2` analogue) emits
+  `DOP_PAYLOAD_EXIT2` (op 26) when the peer negotiated the flag,
+  falling back to legacy `DOP_EXIT2` (op 8) -- matching OTP's
+  `erts_dsig_send_exit2` (dist.c:1786-1802). The `noproc`-back
+  path (inbound `DOP_LINK` to a dead local pid) still emits
+  legacy `DOP_EXIT` (op 3); OTP accepts the legacy variant
   unconditionally so this is not a wire-protocol violation.
-  Making the direct-exit path honour the flag is a known gap
-  with no engineering blocker -- filed as the
-  *Payload-vs-control exit framing* deferral below.
 - `DFLAG_SEND_SENDER` (16#80000) -- `DOP_SEND_SENDER`
   variant for sends that carry an explicit sender pid.
   erly-node-blocking advertises and accepts both inbound variants;
@@ -2114,21 +2113,6 @@ deferred for concrete engineering reasons.
   sub-cases share this deferral reason; Pid-targeted and
   Name-targeted sub-cases of op 37 are now handled (they
   do not require an alias registry).
-- **Payload-vs-control exit framing on the direct-exit
-  path.** v0.1 emits `DOP_PAYLOAD_EXIT` (op 24) on the
-  link-death propagation path (`propagate_exit_from_kill`)
-  when `DFLAG_EXIT_PAYLOAD` was negotiated, and accepts all
-  four exit forms inbound. The direct `Node::exit`-to-remote
-  path, however, always emits the legacy `DOP_EXIT2` (op 4)
-  and never the payload `DOP_PAYLOAD_EXIT2` (op 25).
-  *Engineering reason:* no technical blocker -- there is no
-  articulated workload at v0.1, and the OTP 26+ peer floor
-  accepts the legacy op 4 unconditionally, so no peer is
-  broken. Threading the negotiated-flag check into the
-  direct-exit encoder closes it. Trigger: a caller surfaces a
-  workload where the payload variant on the direct-exit path
-  matters (e.g. an exit reason large enough that the
-  control-message copy is worth avoiding).
 - **Per-pid fairness in `Backpressure` mode.** v0.1 pauses
   reads at the connection level, which affects every pid
   whose messages share that TCP socket with the high-water
