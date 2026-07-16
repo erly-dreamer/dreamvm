@@ -540,6 +540,9 @@ an empty run queue by itself does not end that drain. It then joins the
 scheduler thread and reports `Drained`, `TimedOut`, or `SchedulerStopped`.
 Async shutdown wraps that outcome in `Result` and returns `ShutdownError` when
 Tokio cancels or panics the blocking task which performs the join.
+Async startup makes the same host-task distinction in `BootError`; runtime
+construction panics caught inside DREAM remain the separate `BootPanicked`
+variant. Both host-task variants preserve Tokio's `JoinError` as their source.
 When a controller is running, it owns the kernel `shutdown_func`: the hook runs
 once before the first application stop callback. A `VmConfig` shutdown
 deadline bounds cooperative controller work and the surrounding runtime drain;

@@ -9,7 +9,8 @@ use sdk::embed::{
     BeamEnvironmentError, BootError, BootExecError, BootScriptError, ChildCommandInstallError,
     ChildCommandPolicyError, EmbeddedApplication, EpmdStrategy, LocalClusterConfig,
     LocalClusterStartError, NamedNodeBootError, NamedNodeConfig, NativeImportTargets,
-    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, VmConfigNodeExt,
+    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, SchedulerRuntimeError,
+    VmConfigNodeExt,
 };
 use sdk::imports::{EnvImportHost, ImportError, beam_module};
 use sdk::interception::register_nif_interception;
@@ -798,7 +799,9 @@ pub fn assert_public_error_contracts() {
     assert_error::<ResourceError>();
     assert_error::<RuntimeArchiveError>();
     assert_error::<RuntimeBundleError>();
+    assert_error::<SchedulerRuntimeError>();
     assert_error::<SendError>();
+    assert_error::<ShutdownError>();
     assert_error::<SpawnError>();
     assert_error::<SpecError>();
     assert_error::<SupervisorChildStartError>();
@@ -908,6 +911,34 @@ pub fn invalid_application_name_source(error: &BootError) -> Option<(&str, &Atom
     match error {
         BootError::InvalidApplicationName { name, source } => Some((name, source)),
         _ => None,
+    }
+}
+
+/// Recover the scheduler infrastructure failure through the one-crate facade.
+pub fn runtime_boot_source(error: &BootError) -> Option<&SchedulerRuntimeError> {
+    match error {
+        BootError::Runtime { source } => Some(source),
+        _ => None,
+    }
+}
+
+/// Inspect an async startup task failure without naming Tokio as a dependency.
+pub fn boot_host_task_source(
+    error: &BootError,
+) -> Option<&(dyn std::error::Error + 'static)> {
+    match error {
+        BootError::HostTaskCancelled { source } | BootError::HostTaskPanicked { source } => {
+            Some(source)
+        }
+        _ => None,
+    }
+}
+
+/// Inspect an async shutdown task failure without naming Tokio as a dependency.
+pub fn shutdown_task_source(error: &ShutdownError) -> &(dyn std::error::Error + 'static) {
+    match error {
+        ShutdownError::HostTaskCancelled { source }
+        | ShutdownError::HostTaskPanicked { source } => source,
     }
 }
 
@@ -1047,7 +1078,9 @@ mod tests {
     use sdk::bif::Term;
     use sdk::codec::ConvError;
     use sdk::config::{AppEnvError, AppEnvLookupError};
-    use sdk::embed::{ApplicationBundle, RuntimeArchiveError, RuntimeBundle};
+    use sdk::embed::{
+        ApplicationBundle, BootError, RuntimeArchiveError, RuntimeBundle, SchedulerRuntimeError,
+    };
     use sdk::imports::ImportError;
     use sdk::messaging::{Dest, NodeDownReason, NodeInfo};
     use sdk::process::{
@@ -1307,6 +1340,18 @@ mod tests {
         );
 
         assert!(EvalError::VmStopped.source().is_none());
+
+        let boot = BootError::Runtime {
+            source: SchedulerRuntimeError::SchedulerBootStopped,
+        };
+        assert!(matches!(
+            crate::runtime_boot_source(&boot),
+            Some(SchedulerRuntimeError::SchedulerBootStopped)
+        ));
+        assert!(
+            boot.source()
+                .is_some_and(|error| error.is::<SchedulerRuntimeError>())
+        );
 
         let invalid_name = FiberEvalError::InvalidFunctionName {
             name: "f".repeat(256),

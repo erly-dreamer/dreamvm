@@ -350,9 +350,13 @@ pub mod embed {
     //! bundles and library directories add BEAM code explicitly.
     //!
     //! [`BootError`] keeps startup stages distinct. With `beam` enabled,
-    //! [`BootError::ApplicationBoot`] carries the matching [`BootExecError`];
+    //! `BootError::ApplicationBoot` carries the matching `BootExecError`;
     //! caught BEAM failures expose their reason as an
     //! [`OwnedTerm`](crate::codec::OwnedTerm) instead of diagnostic text.
+    //! [`BootError::Runtime`] retains the scheduler infrastructure error, while
+    //! async startup and shutdown keep cancelled and panicked Tokio host tasks
+    //! distinct in [`BootError`] and [`ShutdownError`]. Nested failures are
+    //! available through `std::error::Error::source`.
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{
         AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
@@ -513,7 +517,7 @@ pub mod process {
     //! does not decode as the constructor's input type.
     //!
     //! A raw [`raw::GenServer`] can opt into the same BEAM-started path with
-    //! [`raw::register_native_gen_server!`]. Its ordinary [`raw::GenServer::init`]
+    //! `raw::register_native_gen_server!`. Its ordinary [`raw::GenServer::init`]
     //! callback receives the `InitArgs` term and controls the raw ETF reply
     //! protocol. Link-time registration is unnecessary when Rust starts the
     //! service through [`ServiceSpec::gen_server`].

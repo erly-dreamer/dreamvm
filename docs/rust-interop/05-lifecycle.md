@@ -12,6 +12,8 @@ selection and supervision setup, see [Where Rust code runs](01-tiers.md).
 
 | Boundary | Success | Failure seen by the caller |
 | --- | --- | --- |
+| `Vm::start` | Running `Vm` | `BootError`, including distinct cancelled and panicked async host tasks |
+| `Vm::stop` | `ShutdownOutcome` | `ShutdownError` if the async host task is cancelled or panics |
 | `TermRef::decode` | Rust value | `ConvError` |
 | Native BIF | BEAM term | BEAM exception |
 | `Node::eval` or `Node::eval_terms` | Decoded Rust value or `OwnedTerm` | `EvalError` |

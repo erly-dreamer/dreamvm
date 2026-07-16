@@ -336,6 +336,22 @@ pub enum BootError {
     #[error("DREAM boot panicked before the VM came up")]
     BootPanicked,
 
+    /// Tokio cancelled the blocking task which was constructing the VM.
+    #[error("Tokio cancelled DREAM's startup task")]
+    HostTaskCancelled {
+        /// The original Tokio task failure.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+
+    /// The blocking startup task panicked outside DREAM's boot boundary.
+    #[error("DREAM's startup task panicked")]
+    HostTaskPanicked {
+        /// The original Tokio task failure.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+
     /// The scheduler's Tokio runtime or owning thread could not start.
     #[error("DREAM could not start its scheduler runtime: {source}")]
     Runtime {
@@ -743,6 +759,8 @@ impl Vm {
     ///   created.
     /// - [`BootError::BootPanicked`] if runtime construction panics before the
     ///   scheduler starts.
+    /// - [`BootError::HostTaskCancelled`] or [`BootError::HostTaskPanicked`] if
+    ///   Tokio cannot return the blocking startup task's result.
     ///
     /// # Cancellation
     ///
@@ -751,7 +769,7 @@ impl Vm {
     pub async fn start(config: VmConfig) -> Result<Self, BootError> {
         tokio::task::spawn_blocking(move || Self::start_blocking(config))
             .await
-            .map_err(|_| BootError::BootPanicked)?
+            .map_err(classify_start_task_error)?
     }
 
     /// Start an embedded VM and block until its scheduler is ready.
@@ -935,6 +953,14 @@ impl Vm {
     }
 }
 
+fn classify_start_task_error(source: tokio::task::JoinError) -> BootError {
+    if source.is_cancelled() {
+        BootError::HostTaskCancelled { source }
+    } else {
+        BootError::HostTaskPanicked { source }
+    }
+}
+
 fn boot_applications(
     scheduler: &mut dreamvm_sched::Scheduler,
     profile: RuntimeProfile,
@@ -1039,6 +1065,22 @@ fn check_panic_strategy(is_abort: bool) -> Result<(), BootError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn async_start_distinguishes_cancelled_and_panicked_host_tasks() {
+        let cancelled = tokio::spawn(std::future::pending::<()>());
+        cancelled.abort();
+        assert!(matches!(
+            classify_start_task_error(cancelled.await.unwrap_err()),
+            BootError::HostTaskCancelled { source } if source.is_cancelled()
+        ));
+
+        let panicked = tokio::spawn(async { panic!("injected startup task panic") });
+        assert!(matches!(
+            classify_start_task_error(panicked.await.unwrap_err()),
+            BootError::HostTaskPanicked { source } if source.is_panic()
+        ));
+    }
 
     #[test]
     fn missing_native_import_targets_are_canonical_and_sorted() {

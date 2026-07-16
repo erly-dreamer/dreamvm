@@ -81,13 +81,22 @@ slots and fibers reject blocking calls and use their scheduler-aware methods.
 `kernel.app` metadata and invalid application names have dedicated variants.
 `Runtime` retains a typed `SchedulerRuntimeError` when Tokio runtime or
 scheduler-thread creation fails. Unexpected construction panics remain
-`BootPanicked` rather than unwinding through the embedding boundary.
+`BootPanicked` rather than unwinding through the embedding boundary. If Tokio
+cannot return the async startup task, `HostTaskCancelled` and
+`HostTaskPanicked` preserve its `JoinError` separately.
 When the live boot driver fails, `ApplicationBoot` retains the complete
 `BootExecError`. BEAM failures keep their detached reason term:
 
 ```rust
 use dreamvm_native::codec::OwnedTerm;
-use dreamvm_native::embed::{BootError, BootExecError};
+use dreamvm_native::embed::{BootError, BootExecError, SchedulerRuntimeError};
+
+fn scheduler_start_error(error: &BootError) -> Option<&SchedulerRuntimeError> {
+    match error {
+        BootError::Runtime { source } => Some(source),
+        _ => None,
+    }
+}
 
 fn beam_boot_reason(error: &BootError) -> Option<&OwnedTerm> {
     match error {
@@ -533,7 +542,22 @@ assert_eq!(outcome, ShutdownOutcome::Drained);
 `TimedOut` means remaining work was abandoned. `SchedulerStopped` means the
 scheduler ended before acknowledging the request. Async shutdown returns
 `Result<ShutdownOutcome, ShutdownError>` so a cancelled or panicked Tokio
-blocking task remains distinct from the scheduler's drain outcome.
+blocking task remains distinct from the scheduler's drain outcome. Both
+variants retain the original task failure without requiring the application to
+name Tokio's error type:
+
+```rust
+use dreamvm_native::embed::ShutdownError;
+
+fn shutdown_task_source(
+    error: &ShutdownError,
+) -> &(dyn std::error::Error + 'static) {
+    match error {
+        ShutdownError::HostTaskCancelled { source }
+        | ShutdownError::HostTaskPanicked { source } => source,
+    }
+}
+```
 
 The deadline bounds cooperative scheduler work; it is not preemption. A Rust
 fiber, BIF, or runtime-service callback which blocks the scheduler thread can
