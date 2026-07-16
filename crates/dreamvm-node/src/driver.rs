@@ -18,6 +18,39 @@ use dreamvm_term::{Pid as DreamPid, Term};
 
 use crate::{DreamNode, NodeCoordError};
 
+/// Scheduler-independent form of one outbound send.
+///
+/// `PendingDistSend` keeps its seq-trace token as ordinary process-local
+/// terms. This form detaches that token as well as the message, making the
+/// complete operation safe to move to the distribution coordinator thread.
+pub(crate) struct DetachedDistSend {
+    target: dreamvm_process::DistSendTarget,
+    from: erly_symbols::Pid,
+    msg: dreamvm_term::OffHeapTerm,
+    trace_token: Option<dreamvm_term::OffHeapTerm>,
+}
+
+pub(crate) fn detach_dist_sends(
+    pending: Vec<dreamvm_process::PendingDistSend>,
+) -> Vec<DetachedDistSend> {
+    pending
+        .into_iter()
+        .map(|send| {
+            let from = DreamPid::new(send.from.clone());
+            let trace_token = send
+                .trace_token
+                .as_ref()
+                .map(|token| dreamvm_term::OffHeapTerm::detach(&token.to_token_tuple(&from)));
+            DetachedDistSend {
+                target: send.target,
+                from: send.from,
+                msg: send.msg,
+                trace_token,
+            }
+        })
+        .collect()
+}
+
 impl DreamNode {
     /// Drive one scheduler-facing distribution cycle.
     ///
@@ -315,14 +348,28 @@ async fn flush_pending_off_vm_remote_channel_demonitors(
 /// failures are dropped for the same reason (a `{Name, Node}` target
 /// whose atoms are not in the table cannot identify a real peer).
 async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    use dreamvm_process::DistSendTarget;
-    use dreamvm_term::Pid as DreamPid;
-
     let pending = scheduler.process_table_mut().take_pending_dist_sends();
     if pending.is_empty() {
         return;
     }
     let atom_table = scheduler.arc_atom_table();
+    flush_dist_sends(node, detach_dist_sends(pending), &atom_table).await;
+}
+
+/// Send a detached batch collected from any scheduler worker.
+///
+/// `PendingDistSend` owns its message off-heap, so moving the batch between
+/// scheduler threads does not retain a process heap. The distribution runtime
+/// uses this entry point to serialize every worker's outbound sends through
+/// its one peer-pool owner.
+pub(crate) async fn flush_dist_sends(
+    node: &mut DreamNode,
+    pending: Vec<DetachedDistSend>,
+    atom_table: &dreamvm_atom_table::AtomTable,
+) {
+    use dreamvm_process::DistSendTarget;
+    use dreamvm_term::Pid as DreamPid;
+
     for send in pending {
         let from = DreamPid::new(send.from);
         match send.target {
@@ -334,12 +381,8 @@ async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Schedule
                     from = from.inner().id(),
                     "dist_send",
                 );
-                let trace_token = send
-                    .trace_token
-                    .as_ref()
-                    .map(|token| dreamvm_term::OffHeapTerm::detach(&token.to_token_tuple(&from)));
                 let res = node
-                    .send(&target, &send.msg, Some(&from), trace_token.as_ref())
+                    .send(&target, &send.msg, Some(&from), send.trace_token.as_ref())
                     .await;
                 if let Err(ref e) = res {
                     tracing::trace!(
@@ -430,6 +473,37 @@ async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Schedule
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod detached_send_tests {
+    use dreamvm_process::{DistSendTarget, PendingDistSend, SeqTraceToken};
+    use dreamvm_term::{OffHeapTerm, Term};
+    use erly_symbols::Pid;
+
+    use super::detach_dist_sends;
+
+    #[test]
+    fn detached_batch_can_cross_from_a_scheduler_to_the_coordinator() {
+        let from = Pid::new("nonode@nohost".parse().unwrap(), 7, 0, 0);
+        let target = Pid::new("peer@127.0.0.1".parse().unwrap(), 11, 0, 1);
+        let token = SeqTraceToken {
+            label: Term::tuple(vec![Term::int(1), Term::int(2)]),
+            sender: Some(dreamvm_term::Pid::new(from.clone())),
+            ..SeqTraceToken::default()
+        };
+        let batch = detach_dist_sends(vec![PendingDistSend {
+            target: DistSendTarget::Pid(target),
+            from,
+            msg: OffHeapTerm::detach(&Term::int(42)),
+            trace_token: Some(token),
+        }]);
+
+        let len = std::thread::spawn(move || batch.len())
+            .join()
+            .expect("detached distribution batch crosses a thread boundary");
+        assert_eq!(len, 1);
     }
 }
 

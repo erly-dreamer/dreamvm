@@ -278,7 +278,7 @@ fn build_named_node(
 
         install_net_kernel_host(
             scheduler,
-            node_name,
+            node_name.clone(),
             net_ticktime,
             config.longnames,
             runtime,
@@ -288,10 +288,210 @@ fn build_named_node(
         let _ = scheduler.run_one();
 
         let mut distribution = DistributionRuntime::new(node, Some(epmd));
+        distribution.set_coordinator_notify(scheduler.scheduler_inbox_notify());
+        distribution.set_worker_node_alias(node_name);
         if let Some(publisher) = config.control {
             let control = distribution.enable_control();
             let _ = publisher.send(control);
         }
         Ok(distribution)
     })
+}
+
+#[cfg(test)]
+mod multi_scheduler_tests {
+    use std::convert::Infallible;
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    use std::time::Duration;
+
+    use dreamvm_host_runtime::{
+        SchedulerRuntimeService, SchedulerTopology, ShutdownOutcome, Vm, VmConfig, runtime_assembly,
+    };
+    use dreamvm_sched::Scheduler;
+    use dreamvm_term::{Pid as DreamPid, Term};
+    use erly_erldist_tokio::{ConnectOptions, DistEvent, DistMessage, connect};
+    use erly_etf::Term as EtfTerm;
+    use erly_symbols::{NodeName, Pid};
+
+    use super::{NamedNodeConfig, build_named_node};
+    use crate::EpmdStrategy;
+
+    const NODE: &str = "multi_send_embed@127.0.0.1";
+    const PEER: &str = "multi_send_peer@127.0.0.1";
+    const COOKIE: &str = "multi_scheduler_send_cookie";
+
+    struct SendProducer {
+        trigger: Arc<AtomicBool>,
+        target: Pid,
+        source: mpsc::Sender<u32>,
+        worker: bool,
+        sent: bool,
+    }
+
+    impl SchedulerRuntimeService for SendProducer {
+        fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+            Some(Box::new(Self {
+                trigger: Arc::clone(&self.trigger),
+                target: self.target.clone(),
+                source: self.source.clone(),
+                worker: true,
+                sent: false,
+            }))
+        }
+
+        fn drive(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+            if !self.worker || self.sent || !self.trigger.load(Ordering::Acquire) {
+                return;
+            }
+            self.sent = true;
+            let from = Pid::new("nonode@nohost".parse().unwrap(), 17, 0, 0);
+            assert_eq!(
+                scheduler
+                    .process_table()
+                    .wire_node_alias()
+                    .map(|node| node.as_str()),
+                Some(NODE),
+                "the named runtime installs its static identity on every worker"
+            );
+            scheduler
+                .process_table_mut()
+                .deliver_send(
+                    &from,
+                    &Term::pid(DreamPid::new(self.target.clone())),
+                    &Term::int(4242),
+                    false,
+                )
+                .expect("ordinary BEAM send resolution queues the remote target");
+            self.source
+                .send(scheduler.scheduler_id().get())
+                .expect("test still awaits the producing scheduler id");
+        }
+
+        fn begin_shutdown(
+            &mut self,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+
+        fn finish_shutdown(
+            self: Box<Self>,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+    }
+
+    fn unused_address() -> SocketAddr {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("reserve an ephemeral address");
+        listener.local_addr().expect("read ephemeral address")
+    }
+
+    #[test]
+    fn named_runtime_serializes_non_primary_scheduler_sends_through_its_peer_pool() {
+        let epmd_address = unused_address();
+        let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
+        let target = Pid::new(PEER.parse().unwrap(), 99, 0, 1);
+        let trigger = Arc::new(AtomicBool::new(false));
+        let (source_tx, source_rx) = mpsc::channel();
+        let producer_trigger = Arc::clone(&trigger);
+        let producer_target = target.clone();
+        let config = runtime_assembly::attach_runtime_service(
+            VmConfig::new().scheduler_topology(topology),
+            move |_, _| {
+                Ok::<_, Infallible>(SendProducer {
+                    trigger: Arc::clone(&producer_trigger),
+                    target: producer_target.clone(),
+                    source: source_tx.clone(),
+                    worker: false,
+                    sent: false,
+                })
+            },
+        );
+
+        // Exercise the in-progress multi-worker service internally while the
+        // public `named_node` preflight remains conservative until every
+        // distribution operation has equivalent coverage.
+        let (control_tx, control_rx) = mpsc::sync_channel(1);
+        let named = NamedNodeConfig::new(NODE, COOKIE)
+            .epmd(EpmdStrategy::Embedded, epmd_address)
+            .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .publish_control(control_tx);
+        let config = runtime_assembly::attach_runtime_service(config, move |scheduler, runtime| {
+            build_named_node(named.clone(), scheduler, runtime)
+        });
+        let vm = Vm::start_blocking(config).expect("internal two-worker named VM boots");
+        let control = control_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("named runtime publishes its control handle");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("peer runtime");
+        let mut peer = runtime.block_on(async {
+            connect(
+                &dreamvm_test_epmd::initiator_identity(PEER),
+                &NodeName::parse(NODE).unwrap(),
+                COOKIE,
+                &ConnectOptions {
+                    epmd_address,
+                    ..ConnectOptions::default()
+                },
+            )
+            .await
+            .expect("real distribution peer connects")
+        });
+
+        let mut registered = false;
+        for _ in 0..50 {
+            if control
+                .connected_nodes(Duration::from_millis(100))
+                .is_ok_and(|nodes| nodes.iter().any(|node| node == PEER))
+            {
+                registered = true;
+                break;
+            }
+        }
+        assert!(registered, "coordinator registers the real inbound peer");
+
+        trigger.store(true, Ordering::Release);
+        assert_eq!(
+            source_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("a scheduler publishes the outbound send"),
+            2,
+            "the outbound queue belongs to the non-primary scheduler"
+        );
+
+        let payload = runtime.block_on(async {
+            for _ in 0..100 {
+                let events = peer
+                    .poll_with_timeout(Duration::from_millis(50))
+                    .await
+                    .expect("real peer poll succeeds");
+                for event in events {
+                    if let DistEvent::Message(message) = event {
+                        match *message {
+                            DistMessage::Send { message, .. }
+                            | DistMessage::SendSender { message, .. } => return Some(message),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            None
+        });
+        assert_eq!(payload, Some(EtfTerm::Integer(4242)));
+
+        runtime.block_on(peer.close()).ok();
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
 }

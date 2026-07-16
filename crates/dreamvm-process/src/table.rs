@@ -554,9 +554,10 @@ pub struct PendingDistSend {
 }
 
 impl PendingDistSend {
-    /// This pending send owns a detached message and therefore has no process-GC
-    /// roots. The wrapper makes that property structural: the queue may cross a
-    /// scheduler-thread boundary without exposing a process-local term.
+    /// This pending send owns a detached message and therefore has no
+    /// message-shaped process-GC roots. Its seq-trace token can still contain
+    /// an ordinary `Term` label, so a cross-scheduler consumer must detach the
+    /// token before moving the operation to another thread.
     ///
     /// EXHAUSTIVE DESTRUCTURE (the rootset safety property, mirroring
     /// `Signal::detach_terms`): the

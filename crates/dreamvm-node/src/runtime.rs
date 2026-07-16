@@ -1,11 +1,15 @@
 //! Runtime ownership for one distributed node's network lifecycle.
 
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use dreamvm_host_runtime::SchedulerRuntimeService;
 use dreamvm_sched::Scheduler;
 
+use crate::driver::DetachedDistSend;
 use crate::{DreamNode, EpmdLease, EpmdOwnership, InboundListenerEvent, InboundListenerTask};
+
+const WORKER_SEND_BATCHES_PER_DRIVE: usize = 64;
 
 /// Owns the network-side lifecycle of one distributed DREAM node.
 ///
@@ -27,6 +31,17 @@ pub struct DistributionRuntime {
     epmd: Option<EpmdLease>,
     accepting: bool,
     control: Option<tokio::sync::mpsc::UnboundedReceiver<DistributionControlRequest>>,
+    worker_sends_tx: mpsc::Sender<Vec<DetachedDistSend>>,
+    worker_sends_rx: mpsc::Receiver<Vec<DetachedDistSend>>,
+    coordinator_notify: Option<Arc<tokio::sync::Notify>>,
+    worker_node_alias: Option<erly_symbols::Atom>,
+}
+
+struct DistributionWorkerRuntime {
+    sends: mpsc::Sender<Vec<DetachedDistSend>>,
+    coordinator_notify: Option<Arc<tokio::sync::Notify>>,
+    node_alias: Option<erly_symbols::Atom>,
+    identity_installed: bool,
 }
 
 enum DistributionControlRequest {
@@ -98,13 +113,33 @@ impl DistributionRuntime {
     /// lease's [`EpmdLease::address`]. The node may already be listening; this
     /// constructor performs no I/O and starts no task.
     pub fn new(node: DreamNode, epmd: Option<EpmdLease>) -> Self {
+        let (worker_sends_tx, worker_sends_rx) = mpsc::channel();
         Self {
             node,
             listener: InboundListenerTask::new(),
             epmd,
             accepting: true,
             control: None,
+            worker_sends_tx,
+            worker_sends_rx,
+            coordinator_notify: None,
+            worker_node_alias: None,
         }
+    }
+
+    /// Bind the wake signal for the scheduler which owns this coordinator.
+    ///
+    /// Named embedded composition installs this before worker services are
+    /// created. The signal avoids waiting for the scheduler's idle backstop
+    /// when a sibling publishes outbound distribution work.
+    pub(crate) fn set_coordinator_notify(&mut self, notify: Arc<tokio::sync::Notify>) {
+        self.coordinator_notify = Some(notify);
+    }
+
+    /// Publish the static node identity which sibling process tables inherit
+    /// when their service instances begin driving.
+    pub(crate) fn set_worker_node_alias(&mut self, node: erly_symbols::Atom) {
+        self.worker_node_alias = Some(node);
     }
 
     pub(crate) fn enable_control(&mut self) -> DistributionControl {
@@ -200,10 +235,21 @@ impl DistributionRuntime {
 }
 
 impl SchedulerRuntimeService for DistributionRuntime {
+    fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+        Some(Box::new(DistributionWorkerRuntime {
+            sends: self.worker_sends_tx.clone(),
+            coordinator_notify: self.coordinator_notify.clone(),
+            node_alias: self.worker_node_alias.clone(),
+            identity_installed: false,
+        }))
+    }
+
     fn drive(&mut self, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
         runtime.block_on(async {
             trace_listener_event(self.service_listener().await);
             let peer_queries = self.drive_control().await;
+            self.flush_worker_sends(scheduler, WORKER_SEND_BATCHES_PER_DRIVE)
+                .await;
             if let Err(error) = self.node.drive_scheduler_once(scheduler).await {
                 tracing::debug!(%error, "embedded distribution drive failed");
             }
@@ -220,10 +266,17 @@ impl SchedulerRuntimeService for DistributionRuntime {
 
     fn finish_shutdown(
         self: Box<Self>,
-        _scheduler: &mut Scheduler,
+        scheduler: &mut Scheduler,
         runtime: &tokio::runtime::Handle,
     ) {
-        runtime.block_on(DistributionRuntime::finish_shutdown(*self));
+        let mut distribution = *self;
+        runtime.block_on(async {
+            // Worker services have finished before the primary service reaches
+            // this point. Flush their final detached batches while the peer
+            // pool and registered node identity are still alive.
+            distribution.flush_worker_sends(scheduler, usize::MAX).await;
+            distribution.finish_shutdown().await;
+        });
     }
 
     fn abort(self: Box<Self>, _scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
@@ -234,6 +287,16 @@ impl SchedulerRuntimeService for DistributionRuntime {
 }
 
 impl DistributionRuntime {
+    async fn flush_worker_sends(&mut self, scheduler: &Scheduler, limit: usize) {
+        let atom_table = scheduler.arc_atom_table();
+        for _ in 0..limit {
+            let Ok(batch) = self.worker_sends_rx.try_recv() else {
+                break;
+            };
+            crate::driver::flush_dist_sends(&mut self.node, batch, &atom_table).await;
+        }
+    }
+
     async fn drive_control(&mut self) -> Vec<std::sync::mpsc::SyncSender<Vec<String>>> {
         let mut peer_queries = Vec::new();
         let Some(control) = self.control.as_mut() else {
@@ -258,6 +321,48 @@ impl DistributionRuntime {
             }
         }
         peer_queries
+    }
+}
+
+impl DistributionWorkerRuntime {
+    fn publish_sends(&mut self, scheduler: &mut Scheduler) {
+        if !self.identity_installed {
+            if let Some(node) = &self.node_alias {
+                scheduler.assign_live_node(node.clone());
+                scheduler
+                    .process_table_mut()
+                    .set_wire_node_alias(node.clone());
+            }
+            self.identity_installed = true;
+        }
+        let pending = scheduler.process_table_mut().take_pending_dist_sends();
+        if pending.is_empty() {
+            return;
+        }
+        let pending = crate::driver::detach_dist_sends(pending);
+        if self.sends.send(pending).is_ok()
+            && let Some(notify) = &self.coordinator_notify
+        {
+            notify.notify_one();
+        }
+    }
+}
+
+impl SchedulerRuntimeService for DistributionWorkerRuntime {
+    fn drive(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        self.publish_sends(scheduler);
+    }
+
+    fn begin_shutdown(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        self.publish_sends(scheduler);
+    }
+
+    fn finish_shutdown(
+        mut self: Box<Self>,
+        scheduler: &mut Scheduler,
+        _runtime: &tokio::runtime::Handle,
+    ) {
+        self.publish_sends(scheduler);
     }
 }
 

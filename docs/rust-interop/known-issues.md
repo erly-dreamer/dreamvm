@@ -13,23 +13,29 @@ not keep resolved items.
 ### Named embedded distribution is limited to one scheduler
 
 Local BEAM-capable `Vm` instances can own and drive a checked multi-scheduler
-topology. Named distribution cannot yet join that topology because its node
-coordinator drains outbound queues and inbound events through the primary
-scheduler only. `Vm::start` rejects the combination with
+topology. Named distribution cannot yet join that topology because most
+outbound queues and inbound events still pass through the primary scheduler.
+`Vm::start` rejects the combination with
 `NamedNodeBootError::MultiSchedulerUnsupported` before it constructs a runtime
 or acquires EPMD and listener resources.
 
-The runtime service can now create and drive one service instance on every
-scheduler worker, with ordered coordinator/worker teardown. Use that seam to
-drain every scheduler's outbound distribution queues while serializing the one
-peer pool. Route pid-targeted inbound work through the migration-stable process
-producer, not pid modulo or a one-time home lookup; registered-name events must
-resolve through the VM-wide registry before taking the same path. Fan node-wide
-disconnect cleanup across scheduler-owned state while applying off-VM channel
-completion once. Then cover inbound messages, links, monitors, spawn replies,
-outbound work from a non-primary owner, disconnect cleanup, and shutdown in a
-real two-worker named-node integration before removing the typed rejection. The
-public `SchedulerTopology` shape does not need to change.
+The runtime service drives a lightweight instance on every worker and keeps one
+primary coordinator alive until those workers finish. Ordinary remote sends
+now use that seam: each worker detaches its message and seq-trace token, stages
+a batch, and wakes the primary service, which alone mutates the peer pool. A
+real two-worker named-node test proves a non-primary queue reaches a real peer.
+
+Extend the same ownership shape to links, monitors, demonitors, exits, spawn
+requests and replies, name-monitor binding, connect requests, and relationship
+cleanup. Some of those operations need a typed completion routed back to the
+originating process owner rather than a send-only batch. Route pid-targeted
+inbound work through the migration-stable process producer, not pid modulo or a
+one-time home lookup; registered-name events must resolve through the VM-wide
+registry before taking the same path. Fan node-wide disconnect cleanup across
+scheduler-owned state while applying off-VM channel completion once. Keep the
+typed rejection until the full send/name/link/monitor/demonitor/spawn-reply/
+node-down/shutdown battery passes in a real two-worker named node. The public
+`SchedulerTopology` shape does not need to change.
 
 Native-only `Vm` deliberately has no scheduler-topology builder. Its
 `ProcessKernel` has no sibling ownership or work-distribution mechanism, while

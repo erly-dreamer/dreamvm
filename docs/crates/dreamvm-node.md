@@ -85,7 +85,11 @@ Named distribution currently accepts only a single-worker
 `SchedulerTopology`. A larger topology returns the typed
 `NamedNodeBootError::MultiSchedulerUnsupported` before DREAM constructs the
 runtime or acquires EPMD and listener resources. Local unnamed VMs can use
-multiple scheduler workers; named nodes need inbound distribution fanout first.
+multiple scheduler workers. The internal service already moves ordinary remote
+sends from sibling schedulers to the primary distribution coordinator without
+sharing the peer pool; inbound routing and the remaining relationship and
+lifecycle queues still need the full two-worker compatibility battery before
+the public guard can be removed.
 
 `NamedNodeConfig` is deliberately an infallible value builder. Validation and
 resource acquisition happen together at `Vm::start`, so embedders have one
