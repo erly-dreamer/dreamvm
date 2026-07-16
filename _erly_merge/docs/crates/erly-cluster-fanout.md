@@ -384,11 +384,15 @@ Permanent scope cuts. A future release of this crate does not
 pick these up; either a different focused crate does, or no
 crate does.
 
-- **Cluster-wide mutation.** v0.1 is read-only by design,
-  mirroring `erly-cluster`. Fleet-wide `application:stop/1`,
-  `code:purge/1`, `erlang:exit/2` belong to a sibling
-  `erly-cluster-fanout-mutate` if it earns its place; that
-  crate's scope doc lands when a tool builder reaches for it.
+- **Cluster-wide mutation.** This crate composes pool dispatch
+  with `erly-cluster`'s read-side verbs. Fleet-wide mutation
+  (`application:stop/1`, `code:purge/1`, `erlang:exit/2`) would
+  compose the same pool dispatch with `erly-cluster-mutate`'s
+  verbs, but the `fan_out` primitive hands the closure an
+  `erly_cluster::Session` (read-side), not the raw
+  `(adapter, rpc)` needed to build a `MutateSession`. A mutation
+  fan-out needs its own primitive design; that belongs in a
+  focused follow-on, not bolted onto the read-side surface.
 - **Peer discovery.** Knowing which `NodeName`s to add to the
   pool is `erly-cluster-strategy`'s job. `FleetSession`
   consumes whatever peers the pool currently has registered.
@@ -427,45 +431,38 @@ crate does.
   `Stream`-shaped abstraction that does not fit the
   collect-all `FleetResult` shape; designing the
   yield-on-completion shape without entangling the caller's
-  threading or runtime is non-trivial. Lands when a caller
-  surfaces a need to act on partial results.
+  threading or runtime is non-trivial.
 - **Per-query peer filter (`fan_out_to`).** Tool-builder test:
   a targeted debugging session wants to run a query against
-  three specific nodes, not the whole fleet. Engineering
-  reason for deferral: trivially expressible today via a
-  closure that returns `Ok(skip)` for peers outside the set,
-  with the surface "looks like a regular fan-out but skipped
-  most peers." A first-class `fan_out_to(peers: &[NodeName],
-  op, timeout)` helper that drops the closure boilerplate is
-  a thin convenience method earning its place when a caller
-  surfaces the pattern. The cluster verbs built on `fan_out`
-  would all grow `_to` variants symmetrically; deferring the
-  full set until one is asked for keeps the v0.1 surface
-  small.
+  three specific nodes, not the whole fleet. The `fan_out`
+  closure returns `Result<R, SessionError>`; there is no
+  skip path from inside the closure, so per-query filtering is
+  genuinely not available today (a closure that returns `Err`
+  for excluded peers lands them in `failures`, not `skipped`).
+  In-domain with no engineering blocker: the pool already knows
+  which peers are `Up`, and a `fan_out_to(peers, op, timeout)`
+  variant filters the snapshot before dispatch. Known gap to
+  close; the cluster verbs would grow `_to` variants
+  symmetrically once the primitive lands.
 - **Aggregation helpers (`FleetResult::sum`, `max`,
-  `aggregate_with`).** Tool-builder test: a dashboard
-  computing "total process count across the fleet" or "max
-  memory of any node" iterates `FleetResult::successes`
-  manually today. Engineering reason for deferral: the iter
-  is one line for each common pattern; encoding the helper
-  set requires picking which combinators land first (sum,
-  max, min, fold, average?) and which numeric type they
-  return. Lands when a recurring aggregation pattern surfaces
-  across two or more caller tools (the "3rd use earns
-  consideration" bar). The `FleetResult` value already
-  exposes `successes: Vec<(NodeName, T)>` so caller code is
-  not blocked.
-- **TTL-cache on `FleetSession`.** Tool-builder test: a
-  refresh-driven UI at 1Hz pulls health fingerprints from a
-  10-second-stale background sweep rather than re-survey on
-  every refresh. Engineering reason for deferral: the
-  cache-invalidation story across reconnects, partition
-  events, and per-peer state changes is non-trivial; getting
-  it wrong means stale data outliving its peer. v0.1 leaves
-  caching to the caller (a 10-line wrapper that holds the
-  last `FleetResult` plus an `Instant` is straightforward to
-  build externally). Lands when a caller surfaces a clear
-  staleness contract.
+  `aggregate_with`).** Speculative ergonomics, not a domain
+  gap: a dashboard computing "total process count across the
+  fleet" or "max memory of any node" iterates
+  `FleetResult::successes` manually today (one line for each
+  common pattern). Encoding the helper set requires picking
+  which combinators land first (sum, max, min, fold, average?)
+  and which numeric type they return; the `FleetResult` value
+  already exposes `successes: Vec<(NodeName, T)>` so caller
+  code is not blocked.
+- **TTL-cache on `FleetSession`.** Speculative ergonomics: a
+  refresh-driven UI at 1Hz might pull health fingerprints from
+  a 10-second-stale background sweep rather than re-survey on
+  every refresh. Engineering reason: the cache-invalidation
+  story across reconnects, partition events, and per-peer
+  state changes is non-trivial; getting it wrong means stale
+  data outliving its peer. v0.1 leaves caching to the caller
+  (a 10-line wrapper that holds the last `FleetResult` plus an
+  `Instant` is straightforward to build externally).
 
 ## Definition of done for v0.1
 
@@ -638,10 +635,9 @@ typical case (one tool, one event loop) needs neither.
    verb.
 6. **Per-query peer-set filter (`fan_out_to`).** Useful for
    targeted debugging ("run this only on these three nodes").
-   Expressible today via a closure that skips peers outside
-   the set; the helper surface is a convenience method.
-   Trigger: a caller asks for it. See the matching
-   Deferred entry above.
+   Not expressible today: the `fan_out` closure has no skip
+   path (it returns `Result<R, SessionError>`, both arms land
+   in result buckets). See the matching Deferred entry above.
 7. **Realotp coverage of an actually-healthy multi-peer
    cluster.** The current `partition_view_detects_isolated_peers`
    realotp test exercises three isolated OTP peers behind one
@@ -700,5 +696,6 @@ Reference: `lib/kernel/src/rpc.erl::multicall/4`,
 `lib/kernel/src/erlang.erl::nodes/0`. The
 `partition_view` consensus shape borrows from the
 `global_group` and `net_kernel` posture without adopting
-either's membership semantics; this crate is read-only and
-treats the pool's currently-`Up` set as the ground truth.
+either's membership semantics; this crate does not manage
+cluster membership and treats the pool's currently-`Up` set
+as the ground truth.
