@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_process::{DistSpawnLinkOutcome, ProcessTable};
+use dreamvm_process::{DistSpawnLinkOutcome, DistSpawnReplyAction, ProcessTable};
 // `DreamDistEvent` = the DREAM-internal event type from `dreamvm-resources`.
 // `DistEvent` from `erly_erldist_tokio` is the wire-level event (Message / Closed / Tick).
 use dreamvm_resources::{
@@ -44,8 +44,8 @@ use crate::dist_out_queue::DistOutQueue;
 use crate::error::DistError;
 use crate::local_identity::LocalNodeIdentity;
 use crate::router::{
-    DistSpawnReplyAction, RouteOutcome, apply_events_to_table, collect_dist_events_for_recipient,
-    normalize_inbound_pid, normalize_inbound_ref, route_message,
+    RouteOutcome, apply_events_to_table, collect_dist_events_for_recipient, normalize_inbound_pid,
+    normalize_inbound_ref, route_message,
 };
 use crate::term_conv::dream_to_etf;
 use crate::tls_config::DistTlsConfig;

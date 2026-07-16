@@ -30,9 +30,9 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{
-    DistSpawnLinkOutcome, DistSpawnOutcome, ExitReason, MonitorNodesOpts, MonitorObject,
-    PendingDistDemonitor, PendingDistRelationshipNoproc, PendingDistSpawnLink, ProcessTable,
-    RegName, SeqTraceToken, signal_queue::Signal,
+    DistSpawnOutcome, DistSpawnReplyAction, DistSpawnReplyInput, ExitReason, MonitorNodesOpts,
+    MonitorObject, PendingDistRelationshipNoproc, ProcessTable, RegName, SeqTraceToken,
+    signal_queue::Signal,
 };
 use dreamvm_resources::{
     DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject, DistMonitorRecipient,
@@ -1576,15 +1576,6 @@ pub struct ApplyOutcome {
     pub spawn_reply_actions: Vec<DistSpawnReplyAction>,
 }
 
-/// Connection work produced while applying an initiator-side spawn reply.
-#[derive(Debug)]
-pub enum DistSpawnReplyAction {
-    /// Tear down a monitor confirmed after its requester abandoned or exited.
-    Demonitor(PendingDistDemonitor),
-    /// Bind or reject a link confirmed by the reply.
-    Link(PendingDistSpawnLink),
-}
-
 /// Apply a batch of [`DistEvent`]s to the local `ProcessTable`.
 ///
 /// This is the receiving half of `collect_dist_events`: it performs the
@@ -2154,147 +2145,17 @@ pub fn apply_events_to_table(
                 link,
                 monitor,
             } => {
-                let wire_key = to.into_inner();
-                let key = table
-                    .canonical_local_pid(&wire_key)
-                    .map(std::borrow::Cow::into_owned)
-                    .unwrap_or(wire_key);
-                let request_id = table
-                    .localize_ref_for_lookup(request_id.inner())
-                    .into_owned();
-
-                let reply_state = table.take_dist_spawn_reply_state(&key, &request_id);
-                if reply_state.is_none() {
-                    let Some(cleanup) = table.take_dist_spawn_cleanup(&key, &request_id) else {
-                        continue;
-                    };
-                    if ok && monitor && cleanup.monitor {
-                        outcome
-                            .spawn_reply_actions
-                            .push(DistSpawnReplyAction::Demonitor(PendingDistDemonitor {
-                                target_node: cleanup.peer_node.clone(),
-                                watcher: key.clone(),
-                                target: pid.inner().clone(),
-                                ref_: request_id.clone(),
-                                watched_name: None,
-                            }));
-                    }
-                    if ok && link && cleanup.link {
-                        let reason = if cleanup.abandoned {
-                            Term::atom(
-                                ErlAtom::from_utf8(b"abandoned")
-                                    .expect("abandoned is a valid atom"),
-                            )
-                        } else {
-                            cleanup
-                                .exit_reason
-                                .expect("requester-exit cleanup carries its exit reason")
-                                .into_term()
-                        };
-                        outcome.spawn_reply_actions.push(DistSpawnReplyAction::Link(
-                            PendingDistSpawnLink {
-                                peer_node: cleanup.peer_node,
-                                requester: key,
-                                child: pid.into_inner(),
-                                outcome: DistSpawnLinkOutcome::Exit(reason),
-                            },
-                        ));
-                    }
-                    continue;
-                }
-                let reply_state = reply_state.expect("checked above");
-
-                // Install the confirmed local link half before the reply
-                // message. The daemon consumes the queued outcome to bind the
-                // connection-side half.
-                if ok
-                    && link
-                    && reply_state.link
-                    && let Some(proc) = table.get_mut(&key)
-                {
-                    proc.rare_mut().links.insert(pid.inner().clone());
-                    outcome.spawn_reply_actions.push(DistSpawnReplyAction::Link(
-                        PendingDistSpawnLink {
-                            peer_node: reply_state.peer_node.clone(),
-                            requester: key.clone(),
-                            child: pid.inner().clone(),
-                            outcome: DistSpawnLinkOutcome::Bind,
-                        },
-                    ));
-                }
-
-                // Install the initiator's local origin monitor on a successful
-                // spawn whose reply confirmed the monitor (mirrors the live
-                // `apply_dist_events` path in `dreamvm-sched`): the reverse
-                // `DOP_MONITOR_P_EXIT` Down is gated on `monitors_out` holding
-                // the spawn ref, but the initiating BIF does not record it.
-                // OTP records it optimistically at request time (`dist.c:6107`);
-                // DREAM installs it on the confirming reply. See the sched path.
-                if ok
-                    && monitor
-                    && reply_state.monitor
-                    && let Some(proc) = table.get_mut(&key)
-                {
-                    proc.rare_mut()
-                        .monitors_out
-                        .insert(request_id.clone(), pid.inner().clone());
-                }
-
-                // `{monitor, [{tag, T}]}` custom DOWN tag: record it keyed by the
-                // spawn ref so the reverse `DOP_MONITOR_P_EXIT` Down renames
-                // `'DOWN'` -> `T`. Only on a confirmed monitored success.
-                if ok
-                    && monitor
-                    && reply_state.monitor
-                    && let Some(tag) = reply_state.monitor_tag.clone()
-                {
-                    table.monitor_tags.insert(request_id.clone(), tag);
-                }
-
-                // Honour `{reply, Mode}`: suppress the success message under
-                // `SPAWN_NO_SMSG` (error_only/no), the error message under
-                // `SPAWN_NO_EMSG` (success_only/no).
-                let suppressed = if ok {
-                    reply_state.no_smsg
-                } else {
-                    reply_state.no_emsg
-                };
-                if suppressed {
-                    continue;
-                }
-
-                // Build {Tag, Ref, ok|error, Pid|Reason} with the tag recorded by
-                // the initiating BIF.
-                let reply_tag = reply_state.reply_tag.into_term();
-                let (Ok(ok_idx), Ok(error_idx)) =
-                    (atom_table.intern("ok"), atom_table.intern("error"))
-                else {
-                    continue; // atom table full -- drop (shouldn't happen)
-                };
-
-                let msg = if ok {
-                    // {Tag, Ref, ok, Pid}
-                    Term::tuple(vec![
-                        reply_tag,
-                        Term::reference(DreamRef::new(request_id)),
-                        Term::atom_indexed(ok_idx),
-                        Term::pid(DreamPid::new(pid.into_inner())),
-                    ])
-                } else {
-                    let reason = match atom_table.intern(&error_reason) {
-                        Ok(idx) => Term::atom_indexed(idx),
-                        Err(_) => Term::atom_indexed(error_idx.clone()),
-                    };
-                    // {Tag, Ref, error, Reason}
-                    Term::tuple(vec![
-                        reply_tag,
-                        Term::reference(DreamRef::new(request_id)),
-                        Term::atom_indexed(error_idx),
-                        reason,
-                    ])
-                };
-
-                if table.deliver_external(&key, msg) {
+                let reply = table.apply_dist_spawn_reply(DistSpawnReplyInput {
+                    wire_requester: to.into_inner(),
+                    wire_request_ref: request_id.into_inner(),
+                    ok,
+                    child: pid.into_inner(),
+                    error_reason,
+                    link_confirmed: link,
+                    monitor_confirmed: monitor,
+                });
+                outcome.spawn_reply_actions.extend(reply.actions);
+                if reply.delivered_to.is_some() {
                     outcome.delivered += 1;
                 }
             }

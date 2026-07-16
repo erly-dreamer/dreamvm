@@ -96,7 +96,7 @@ fn is_cross_sched_delivery(signal: &CrossSchedSignal) -> bool {
 }
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Ref as DreamRef, ReprView, Term};
 use dreamvm_timer::TimerWheel;
-use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
+use erly_symbols::{Atom as ErlAtom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
 use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
 use crate::live_set::SharedLiveSet;
@@ -1178,6 +1178,43 @@ pub enum DistSpawnLinkOutcome {
     /// Reject the confirmed link with an ordinary link exit carrying this
     /// reason (`abandoned`, or the requester's actual process-exit reason).
     Exit(Term),
+}
+
+/// Connection work produced by an initiator-side distributed-spawn reply.
+#[derive(Debug, Clone)]
+pub enum DistSpawnReplyAction {
+    /// Tear down a monitor confirmed after its requester abandoned or exited.
+    Demonitor(PendingDistDemonitor),
+    /// Bind or reject a link confirmed by the reply.
+    Link(PendingDistSpawnLink),
+}
+
+/// One initiator-side distributed-spawn reply to apply to local process state.
+#[derive(Debug)]
+pub struct DistSpawnReplyInput {
+    /// Requester identity as it appeared on the distribution wire.
+    pub wire_requester: ErlPid,
+    /// Spawn request reference as it appeared on the distribution wire.
+    pub wire_request_ref: ErlRef,
+    /// Whether the remote spawn succeeded.
+    pub ok: bool,
+    /// Child identity carried by a successful reply.
+    pub child: ErlPid,
+    /// Remote error reason carried by a failed reply.
+    pub error_reason: String,
+    /// Whether the peer confirms that it installed the requested link.
+    pub link_confirmed: bool,
+    /// Whether the peer confirms that it installed the requested monitor.
+    pub monitor_confirmed: bool,
+}
+
+/// Process-owned result of applying one distributed-spawn reply.
+#[derive(Debug, Default)]
+pub struct DistSpawnReplyOutcome {
+    /// Requester that received a visible reply message, if any.
+    pub delivered_to: Option<ErlPid>,
+    /// Connection work that the scheduler or direct peer driver must execute.
+    pub actions: Vec<DistSpawnReplyAction>,
 }
 
 impl PendingDistSpawnLink {
@@ -2780,6 +2817,141 @@ impl ProcessTable {
             .lock()
             .expect("distributed-spawn cleanup registry poisoned")
             .remove(&(requester.clone(), request_ref.clone()))
+    }
+
+    /// Apply one initiator-side distributed-spawn reply.
+    ///
+    /// This is the single owner of pending-state consumption, local
+    /// link/monitor installation, late requester cleanup, reply policy, and
+    /// wire-to-internal identity normalization. It performs no connection I/O;
+    /// the caller executes the returned actions on the peer that supplied the
+    /// reply.
+    pub fn apply_dist_spawn_reply(&mut self, reply: DistSpawnReplyInput) -> DistSpawnReplyOutcome {
+        let DistSpawnReplyInput {
+            wire_requester,
+            wire_request_ref,
+            ok,
+            child,
+            error_reason,
+            link_confirmed,
+            monitor_confirmed,
+        } = reply;
+        let requester = self
+            .canonical_local_pid(&wire_requester)
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or(wire_requester);
+        let request_ref = self.localize_ref_for_lookup(&wire_request_ref).into_owned();
+        let mut outcome = DistSpawnReplyOutcome::default();
+
+        let Some(reply_state) = self.take_dist_spawn_reply_state(&requester, &request_ref) else {
+            let Some(cleanup) = self.take_dist_spawn_cleanup(&requester, &request_ref) else {
+                return outcome;
+            };
+            if ok && monitor_confirmed && cleanup.monitor {
+                outcome
+                    .actions
+                    .push(DistSpawnReplyAction::Demonitor(PendingDistDemonitor {
+                        target_node: cleanup.peer_node.clone(),
+                        watcher: requester.clone(),
+                        target: child.clone(),
+                        ref_: request_ref.clone(),
+                        watched_name: None,
+                    }));
+            }
+            if ok && link_confirmed && cleanup.link {
+                let reason = if cleanup.abandoned {
+                    Term::atom(ErlAtom::from_utf8(b"abandoned").expect("abandoned is a valid atom"))
+                } else {
+                    cleanup
+                        .exit_reason
+                        .expect("requester-exit cleanup carries its exit reason")
+                        .into_term()
+                };
+                outcome
+                    .actions
+                    .push(DistSpawnReplyAction::Link(PendingDistSpawnLink {
+                        peer_node: cleanup.peer_node,
+                        requester,
+                        child,
+                        outcome: DistSpawnLinkOutcome::Exit(reason),
+                    }));
+            }
+            return outcome;
+        };
+
+        if ok
+            && link_confirmed
+            && reply_state.link
+            && let Some(process) = self.get_mut(&requester)
+        {
+            process.rare_mut().links.insert(child.clone());
+            outcome
+                .actions
+                .push(DistSpawnReplyAction::Link(PendingDistSpawnLink {
+                    peer_node: reply_state.peer_node.clone(),
+                    requester: requester.clone(),
+                    child: child.clone(),
+                    outcome: DistSpawnLinkOutcome::Bind,
+                }));
+        }
+
+        if ok
+            && monitor_confirmed
+            && reply_state.monitor
+            && let Some(process) = self.get_mut(&requester)
+        {
+            process
+                .rare_mut()
+                .monitors_out
+                .insert(request_ref.clone(), child.clone());
+        }
+        if ok
+            && monitor_confirmed
+            && reply_state.monitor
+            && let Some(tag) = reply_state.monitor_tag
+        {
+            self.monitor_tags.insert(request_ref.clone(), tag);
+        }
+
+        let suppressed = if ok {
+            reply_state.no_smsg
+        } else {
+            reply_state.no_emsg
+        };
+        if suppressed {
+            return outcome;
+        }
+
+        let (Ok(ok_atom), Ok(error_atom)) = (
+            self.atom_table.intern("ok"),
+            self.atom_table.intern("error"),
+        ) else {
+            return outcome;
+        };
+        let reply_tag = reply_state.reply_tag.into_term();
+        let message = if ok {
+            Term::tuple(vec![
+                reply_tag,
+                Term::reference(DreamRef::new(request_ref)),
+                Term::atom_indexed(ok_atom),
+                Term::pid(Pid::new(child)),
+            ])
+        } else {
+            let reason = self
+                .atom_table
+                .intern(&error_reason)
+                .unwrap_or_else(|_| error_atom.clone());
+            Term::tuple(vec![
+                reply_tag,
+                Term::reference(DreamRef::new(request_ref)),
+                Term::atom_indexed(error_atom),
+                Term::atom_indexed(reason),
+            ])
+        };
+        if self.deliver_external(&requester, message) {
+            outcome.delivered_to = Some(requester);
+        }
+        outcome
     }
 
     /// Retire cleanup owned by a connection that went down before replying.

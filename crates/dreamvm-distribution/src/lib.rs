@@ -46,10 +46,11 @@ pub use dist_link_table::{
     DistMonitorTable,
 };
 pub use dist_out_queue::{DEFAULT_DIST_BUF_BUSY_LIMIT, DistOutQueue, DistOutQueueShared};
+pub use dreamvm_process::DistSpawnReplyAction;
 pub use error::DistError;
 pub use local_identity::LocalNodeIdentity;
 pub use router::{
-    ApplyOutcome, DistSpawnReplyAction, RouteOutcome, apply_events_to_table, collect_dist_events,
+    ApplyOutcome, RouteOutcome, apply_events_to_table, collect_dist_events,
     collect_dist_events_for_recipient, route_message,
 };
 pub use server::DistServer;
