@@ -67,6 +67,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
@@ -2515,8 +2516,16 @@ fn socket_option(level: &str, name: &str) -> Term {
 }
 
 const SUPPORTED_PROTOCOLS: &[&str] = &["ip", "tcp", "udp"];
-const SUPPORTED_SOCKET_OPTIONS: &[&str] =
-    &["broadcast", "keepalive", "protocol", "reuseaddr", "type"];
+const SUPPORTED_SOCKET_OPTIONS: &[&str] = &[
+    "broadcast",
+    "keepalive",
+    "linger",
+    "protocol",
+    "rcvbuf",
+    "reuseaddr",
+    "sndbuf",
+    "type",
+];
 const SUPPORTED_TCP_OPTIONS: &[&str] = &["nodelay"];
 
 fn supported_options() -> Term {
@@ -2841,12 +2850,59 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
 // prim_socket:setopt/3, getopt/2
 // ---------------------------------------------------------------------------
 
+fn socket_option_int(value: &Term) -> Option<i32> {
+    match value.view() {
+        ReprView::Int(value) => i32::try_from(value).ok(),
+        _ => None,
+    }
+}
+
+fn socket_option_buffer_size(value: i32) -> usize {
+    // OTP passes an Erlang integer through a C `int` to setsockopt. Preserve
+    // that two's-complement bit pattern when socket2's safe API asks for a
+    // `usize`; socket2 casts it back to `c_int` at the syscall boundary. This
+    // matters on Linux, where -1 requests the host maximum.
+    value as u32 as usize
+}
+
+fn socket_option_linger(value: &Term) -> Option<Option<Duration>> {
+    if atom_name(value) == Some("abort") {
+        return Some(Some(Duration::ZERO));
+    }
+    if !matches!(value.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
+        return None;
+    }
+    let onoff = match map_get(value, "onoff").as_ref().and_then(atom_name) {
+        Some("true") => true,
+        Some("false") => false,
+        _ => return None,
+    };
+    let seconds = map_get(value, "linger")
+        .as_ref()
+        .and_then(socket_option_int)
+        .filter(|seconds| *seconds >= 0)?;
+    Some(onoff.then(|| Duration::from_secs(seconds as u64)))
+}
+
+fn socket_option_linger_term(value: Option<Duration>) -> Term {
+    Term::map_from_pairs(vec![
+        (
+            atom("onoff"),
+            atom(if value.is_some() { "true" } else { "false" }),
+        ),
+        (
+            atom("linger"),
+            Term::from(value.map_or(0, |duration| duration.as_secs() as i64)),
+        ),
+    ])
+}
+
 /// `prim_socket:setopt(SockRef, Option, Value) -> ok | {error, _}`
 ///
-/// `Option` arrives raw as `{Level, Name}`. The supported boolean options are
-/// applied to the live host descriptor. Unknown, read-only, and unmodelled
-/// options return the same structured `invalid` errors as `prim_socket.erl`;
-/// an `ok` result therefore means the option took effect.
+/// `Option` arrives raw as `{Level, Name}`. Supported options are applied to
+/// the live host descriptor. Unknown, read-only, and unmodelled options return
+/// the same structured `invalid` errors as `prim_socket.erl`; an `ok` result
+/// therefore means the option took effect.
 ///
 /// OTP: `prim_socket.erl` `setopt/3` (via `enc_sockopt` + `nif_setopt/5`).
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "setopt", arity = 3, cost = 5)]
@@ -2916,6 +2972,33 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
                 Err(e) => io_err(&e),
             })
         }
+        (Some("socket"), Some("rcvbuf" | "sndbuf")) => {
+            let Some(value) = socket_option_int(&value) else {
+                return returned(invalid_value());
+            };
+            let size = socket_option_buffer_size(value);
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| match name.as_deref() {
+                Some("rcvbuf") => socket.set_recv_buffer_size(size),
+                Some("sndbuf") => socket.set_send_buffer_size(size),
+                _ => unreachable!("guarded by outer match"),
+            });
+            returned(match result {
+                Ok(()) => ok(),
+                Err(e) => io_err(&e),
+            })
+        }
+        (Some("socket"), Some("linger")) => {
+            let Some(linger) = socket_option_linger(&value) else {
+                return returned(invalid_value());
+            };
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| socket.set_linger(linger));
+            returned(match result {
+                Ok(()) => ok(),
+                Err(e) => io_err(&e),
+            })
+        }
         (Some(_), Some(_)) => returned(err_invalid(Term::tuple(vec![
             atom("socket_option"),
             option,
@@ -2929,7 +3012,7 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
 
 /// `prim_socket:getopt(SockRef, Option) -> {ok, Value} | {error, _}`
 ///
-/// Handles descriptor metadata plus the boolean host options accepted by
+/// Handles descriptor metadata plus the host options accepted by
 /// [`bif_ps_setopt_3`]. Other options report
 /// `{error, {invalid, {socket_option, Option}}}`.
 ///
@@ -2994,6 +3077,26 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
                 });
             Ok(match result {
                 Ok(value) => ok_tuple(atom(if value { "true" } else { "false" })),
+                Err(e) => io_err(&e),
+            })
+        }
+        (Some("socket"), Some("rcvbuf" | "sndbuf")) => {
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| match name.as_deref() {
+                Some("rcvbuf") => socket.recv_buffer_size(),
+                Some("sndbuf") => socket.send_buffer_size(),
+                _ => unreachable!("guarded by outer match"),
+            });
+            Ok(match result {
+                Ok(value) => ok_tuple(Term::from(value as i64)),
+                Err(e) => io_err(&e),
+            })
+        }
+        (Some("socket"), Some("linger")) => {
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| socket.linger());
+            Ok(match result {
+                Ok(value) => ok_tuple(socket_option_linger_term(value)),
                 Err(e) => io_err(&e),
             })
         }
@@ -3067,6 +3170,17 @@ mod tests {
         match result.view() {
             ReprView::Tuple(elements) if elements.len() == 2 => elements[1].clone(),
             _ => panic!("expected {{ok, Ref}}, got {result:?}"),
+        }
+    }
+
+    fn ok_value(result: &Term) -> Term {
+        match result.view() {
+            ReprView::Tuple(elements)
+                if elements.len() == 2 && atom_name(&elements[0]) == Some("ok") =>
+            {
+                elements[1].clone()
+            }
+            _ => panic!("expected {{ok, Value}}, got {result:?}"),
         }
     }
 
@@ -4578,6 +4692,153 @@ mod tests {
         clear_current_prim_socket_registry();
     }
 
+    #[test]
+    fn modern_socket_buffer_and_linger_options_reach_the_host_descriptor() {
+        let registry = Arc::new(PrimSocketRegistry::new());
+        set_current_prim_socket_registry(registry);
+        let socket = opened_ref(
+            &open_for_test(
+                atom("inet"),
+                atom("stream"),
+                atom("tcp"),
+                Term::map_from_pairs(Vec::new()),
+            )
+            .expect("open TCP socket"),
+        );
+
+        for option in [
+            socket_option("socket", "rcvbuf"),
+            socket_option("socket", "sndbuf"),
+        ] {
+            assert_eq!(
+                returned_term(bif_ps_setopt_3_inner(
+                    socket.clone(),
+                    option.clone(),
+                    Term::from(4_096i64),
+                )),
+                ok()
+            );
+            let readback =
+                bif_ps_getopt_2_inner(socket.clone(), option).expect("read buffer option");
+            assert!(
+                matches!(ok_value(&readback).view(), ReprView::Int(size) if size >= 4_096),
+                "the host may normalize the requested buffer upward: {readback:?}"
+            );
+        }
+
+        let linger = socket_option("socket", "linger");
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                socket.clone(),
+                linger.clone(),
+                atom("abort"),
+            )),
+            ok()
+        );
+        assert_eq!(
+            bif_ps_getopt_2_inner(socket.clone(), linger.clone()).expect("read abort linger"),
+            ok_tuple(socket_option_linger_term(Some(Duration::ZERO)))
+        );
+        let disabled = Term::map_from_pairs(vec![
+            (atom("onoff"), atom("false")),
+            (atom("linger"), Term::from(7i64)),
+        ]);
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                socket.clone(),
+                linger.clone(),
+                disabled,
+            )),
+            ok()
+        );
+        assert_eq!(
+            bif_ps_getopt_2_inner(socket.clone(), linger.clone()).expect("read disabled linger"),
+            ok_tuple(socket_option_linger_term(None))
+        );
+
+        for value in [atom("bad"), Term::from(i64::MAX)] {
+            let option = socket_option("socket", "rcvbuf");
+            assert_eq!(
+                returned_term(bif_ps_setopt_3_inner(
+                    socket.clone(),
+                    option.clone(),
+                    value.clone(),
+                )),
+                err_invalid(Term::tuple(vec![atom("socket_option"), option, value,]))
+            );
+        }
+        let bad_linger = Term::map_from_pairs(vec![
+            (atom("onoff"), atom("true")),
+            (atom("linger"), Term::from(-1i64)),
+        ]);
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                socket.clone(),
+                linger.clone(),
+                bad_linger.clone(),
+            )),
+            err_invalid(Term::tuple(vec![
+                atom("socket_option"),
+                linger.clone(),
+                bad_linger,
+            ]))
+        );
+
+        assert_eq!(returned_term(bif_ps_close_1_inner(socket.clone())), ok());
+        assert_eq!(
+            bif_ps_getopt_2_inner(socket.clone(), linger).expect("closed get"),
+            err_atom("closed")
+        );
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                socket,
+                socket_option("socket", "sndbuf"),
+                Term::from(1_024i64),
+            )),
+            err_atom("closed")
+        );
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn modern_socket_options_stay_in_their_vm_registry() {
+        let first = Arc::new(PrimSocketRegistry::new());
+        let second = Arc::new(PrimSocketRegistry::new());
+        set_current_prim_socket_registry(Arc::clone(&first));
+        let socket = opened_ref(
+            &open_for_test(
+                atom("inet"),
+                atom("dgram"),
+                atom("udp"),
+                Term::map_from_pairs(Vec::new()),
+            )
+            .expect("open UDP socket"),
+        );
+        let option = socket_option("socket", "rcvbuf");
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                socket.clone(),
+                option.clone(),
+                Term::from(4_096i64),
+            )),
+            ok()
+        );
+
+        set_current_prim_socket_registry(second);
+        assert_eq!(
+            bif_ps_getopt_2_inner(socket.clone(), option.clone()).expect("foreign VM get"),
+            err_atom("closed")
+        );
+        set_current_prim_socket_registry(first);
+        assert!(matches!(
+            ok_value(&bif_ps_getopt_2_inner(socket.clone(), option).expect("origin VM get")).view(),
+            ReprView::Int(size) if size >= 4_096
+        ));
+
+        let _ = bif_ps_close_1_inner(socket);
+        clear_current_prim_socket_registry();
+    }
+
     /// OTP 29.0.1 returns these structured `invalid` values. In particular,
     /// an atom-pair is not sufficient reason for `setopt` to report `ok`.
     #[test]
@@ -4675,6 +4936,9 @@ mod tests {
             socket_option("socket", "reuseaddr"),
             socket_option("socket", "keepalive"),
             socket_option("socket", "broadcast"),
+            socket_option("socket", "linger"),
+            socket_option("socket", "rcvbuf"),
+            socket_option("socket", "sndbuf"),
             socket_option("tcp", "nodelay"),
             socket_option("socket", "type"),
             socket_option("socket", "protocol"),

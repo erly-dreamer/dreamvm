@@ -755,6 +755,110 @@ main(_) ->
     halt(0).
 "#;
 
+/// Common descriptor-backed socket options. Buffer readback is normalized to
+/// relations because Linux doubles requested sizes and applies host minima and
+/// maxima. Linger values and all error shapes remain exact.
+const HOST_OPTIONS_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Buffer =
+        fun(Socket, Option, Requested) ->
+            Set = socket:setopt(Socket, Option, Requested),
+            Read =
+                case socket:getopt(Socket, Option) of
+                    {ok, Value} ->
+                        {ok, is_integer(Value), Value > 0,
+                         (Requested =< 0) orelse (Value >= Requested)};
+                    Error -> Error
+                end,
+            {Set, Read}
+        end,
+    {ok, Tcp} = socket:open(
+                  inet, stream, tcp, #{use_registry => false}),
+    {ok, Udp} = socket:open(
+                  inet, dgram, udp, #{use_registry => false}),
+    Buffers =
+        {Buffer(Tcp, {socket, rcvbuf}, 4096),
+         Buffer(Tcp, {socket, sndbuf}, 4096),
+         Buffer(Udp, {socket, rcvbuf}, 1),
+         Buffer(Udp, {socket, sndbuf}, 0),
+         Buffer(Udp, {socket, rcvbuf}, -1)},
+
+    Linger =
+        {socket:setopt(Tcp, {socket, linger}, abort),
+         socket:getopt(Tcp, {socket, linger}),
+         socket:setopt(
+           Tcp, {socket, linger}, #{onoff => false, linger => 7}),
+         socket:getopt(Tcp, {socket, linger}),
+         socket:setopt(
+           Tcp, {socket, linger}, #{onoff => true, linger => 2}),
+         socket:getopt(Tcp, {socket, linger}),
+         socket:setopt(Udp, {socket, linger}, abort),
+         socket:getopt(Udp, {socket, linger})},
+    Invalid =
+        {socket:setopt(Tcp, {socket, rcvbuf}, bad),
+         socket:setopt(Tcp, {socket, sndbuf}, 999999999999999999999999),
+         socket:setopt(Tcp, {socket, linger}, #{}),
+         socket:setopt(
+           Tcp, {socket, linger}, #{onoff => true, linger => -1}),
+         socket:setopt(Tcp, {socket, dream_bogus}, true)},
+
+    Parent = self(),
+    spawn(fun() ->
+              Parent !
+                  {non_owner,
+                   socket:setopt(Tcp, {socket, rcvbuf}, 4096),
+                   socket:getopt(Tcp, {socket, rcvbuf})}
+          end),
+    NonOwner =
+        receive
+            {non_owner, SetByOther, {ok, SizeByOther}} ->
+                {SetByOther, is_integer(SizeByOther), SizeByOther >= 4096}
+        after 5000 ->
+            timeout
+        end,
+
+    %% POSIX inherits these listener options onto an accepted stream. Compare
+    %% the host-normalized values instead of inventing requested-size equality.
+    ok = socket:setopt(Tcp, {socket, rcvbuf}, 4096),
+    ok = socket:setopt(Tcp, {socket, sndbuf}, 8192),
+    ok = socket:setopt(
+           Tcp, {socket, linger}, #{onoff => true, linger => 3}),
+    ok = socket:bind(
+           Tcp, #{family => inet, addr => loopback, port => 0}),
+    ok = socket:listen(Tcp),
+    {ok, #{port := Port}} = socket:sockname(Tcp),
+    {ok, Client} = socket:open(
+                     inet, stream, tcp, #{use_registry => false}),
+    ok = socket:connect(
+           Client, #{family => inet, addr => loopback, port => Port}),
+    {ok, Accepted} = socket:accept(Tcp),
+    Inherited =
+        {socket:getopt(Tcp, {socket, rcvbuf}) =:=
+           socket:getopt(Accepted, {socket, rcvbuf}),
+         socket:getopt(Tcp, {socket, sndbuf}) =:=
+           socket:getopt(Accepted, {socket, sndbuf}),
+         socket:getopt(Tcp, {socket, linger}) =:=
+           socket:getopt(Accepted, {socket, linger})},
+
+    Capabilities =
+        {socket:is_supported(options, {socket, rcvbuf}),
+         socket:is_supported(options, {socket, sndbuf}),
+         socket:is_supported(options, {socket, linger}),
+         socket:is_supported(options, {socket, dream_bogus})},
+    ok = socket:close(Accepted),
+    ok = socket:close(Client),
+    ok = socket:close(Tcp),
+    Closed =
+        {socket:getopt(Tcp, {socket, rcvbuf}),
+         socket:setopt(Tcp, {socket, linger}, abort)},
+    ok = socket:close(Udp),
+    io:format("socket_host_options=~0p~n",
+              [{Buffers, Linger, Invalid, NonOwner, Inherited,
+                Capabilities, Closed}]),
+    halt(0).
+"#;
+
 /// Observable `socket:info/1` state and counters for the modern socket path.
 /// Volatile pids and host-dependent select-state details are reduced to stable
 /// predicates, while the public map keys, identity, lifecycle, and successful
@@ -1428,6 +1532,39 @@ fn dream_socket_open_matrix_matches_otp() {
     );
 }
 
+/// Common descriptor-backed options must use the operating system rather than
+/// a shadow metadata map. That includes host-normalized buffer sizes, linger's
+/// public map form, listener inheritance, validation, and closed descriptors.
+#[test]
+fn dream_socket_host_options_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-host-options", HOST_OPTIONS_PROBE);
+    let otp = otp_line(&otp_root, &script, "socket_host_options=");
+    let dream = dream_line(&script, "socket_host_options=");
+
+    let otp_line = otp.as_deref().expect("OTP must print host option contract");
+    assert!(
+        otp_line.contains("{{ok,{ok,true,true,true}}"),
+        "sanity: OTP buffer option contract changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains("#{linger => 2,onoff => true}"),
+        "sanity: OTP linger option contract changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains(",{ok,true,true},{true,true,true},{true,true,true,false},{{error,closed},{error,closed}}}"),
+        "sanity: OTP ownership/inheritance/capability/close contract changed: {otp_line}"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM common socket options diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
 /// `socket:info/1` is an observable runtime contract, not just diagnostic
 /// decoration: it identifies the controlling process, lifecycle state, and
 /// successful I/O performed through a socket. DREAM must expose the same
@@ -1511,7 +1648,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     assert_eq!(
         dream_contract.as_deref(),
         Some(
-            "dream_contract={{true,false,false,false},[ip,tcp,udp],[{socket,broadcast},{socket,keepalive},{socket,protocol},{socket,reuseaddr},{socket,type},{tcp,nodelay}],[broadcast,keepalive,protocol,reuseaddr,type],[],[],[],false,true,false,false}"
+            "dream_contract={{true,false,false,false},[ip,tcp,udp],[{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}],[broadcast,keepalive,linger,protocol,rcvbuf,reuseaddr,sndbuf,type],[],[],[],false,true,false,false}"
         ),
         "DREAM must advertise only capabilities backed by its modern socket host"
     );

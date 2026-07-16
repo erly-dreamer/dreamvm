@@ -136,8 +136,8 @@ including `getaddrinfo`, interface name/index conversion, and service lookup.
 
 The native `prim_socket` host supports IPv4 and IPv6 stream and datagram
 sockets: open, bind, connect, listen, accept, send, receive, sendto, recvfrom,
-shutdown, close, endpoint queries, live-socket metadata, and a small option
-surface. `socket:info/0` reports OTP's host-information shape and a consistent
+shutdown, close, endpoint queries, live-socket metadata, and common host-backed
+options. `socket:info/0` reports OTP's host-information shape and a consistent
 per-VM snapshot of live sockets by domain, type, and protocol. It names Tokio
 as the I/O backend and reports the host's I/O-vector limit; implementation
 toggles for debugging, extended-error payloads, and separate esock I/O workers
@@ -149,12 +149,14 @@ protocol to that VM's real `socket_registry` process, so
 `socket:info/1` reports the socket's identity, owner, lifecycle state, and
 successful I/O counters. `socket:supports/0,1,2` and
 `socket:is_supported/1,2` use OTP's public shapes while reporting DREAM's
-actual smaller host surface: IPv6, IP/TCP/UDP, socket metadata, and the hosted
-boolean options `reuseaddr`, `keepalive`, `broadcast`, and `tcp:nodelay`.
-Setters and getters operate on the live descriptor; unsupported or read-only
-setters return OTP's structured `invalid` error instead of reporting a
-no-effect success. `shutdown` applies `read`, `write`, and `read_write`
-half-closes synchronously to the live descriptor. `accept`, `connect`, `send`,
+actual smaller host surface: IPv6, IP/TCP/UDP, socket metadata, boolean options
+`reuseaddr`, `keepalive`, `broadcast`, and `tcp:nodelay`, plus receive/send
+buffer sizing and linger. Setters and getters operate on the live descriptor,
+so buffer reads include host normalization and accepted sockets inherit their
+listener's host options. Unsupported or read-only setters return OTP's
+structured `invalid` error instead of reporting a no-effect success. `shutdown`
+applies `read`, `write`, and `read_write` half-closes synchronously to the live
+descriptor. `accept`, `connect`, `send`,
 `sendto`, `recv`, and `recvfrom` implement the select-handle protocol needed by
 blocking, deadline, and `nowait` calls in `socket.erl`. Stream sends preserve
 the unsent binary after a partial write and retry only after writability;
@@ -238,12 +240,12 @@ claims that the behavior is permanently out of scope.
   inherited by accepted sockets, while `debug` and `netns` do not change
   DREAM's behavior. In particular, a valid `netns` path does not move the open
   into that Linux network namespace.
-- `setopt` and `getopt` host `reuseaddr`, `keepalive`, `broadcast`, and
-  `tcp:nodelay`, plus the metadata reads needed by `socket.erl`. The rest of
-  OTP's much larger option table is not implemented and returns the structured
-  `invalid` socket-option error; capability queries advertise only the hosted
-  subset. This includes commonly used options such as buffer sizing, linger,
-  timeouts, multicast controls, and ancillary-data controls.
+- `setopt` and `getopt` host `reuseaddr`, `keepalive`, `broadcast`,
+  `tcp:nodelay`, receive/send buffer sizing, and linger, plus the metadata
+  reads needed by `socket.erl`. The rest of OTP's much larger option table is
+  not implemented and returns the structured `invalid` socket-option error;
+  capability queries advertise only the hosted subset. Remaining common gaps
+  include timeouts, multicast controls, and ancillary-data controls.
 - Message flags are not yet advertised, and non-empty flag lists are not
   guaranteed to affect the host send.
 - OTP serializes concurrent operations of the same class and queues other
