@@ -85,8 +85,9 @@ References:
 
 This crate is the blocking client half of the `erly-cover`
 capability triplet (ADR 0029). The sans-io codec is `erly-cover`;
-the tokio sibling is `erly-cover-tokio` (Wave 4 work). All three
-share the same wire shape and method names.
+the tokio sibling is `erly-cover-tokio` (Status: ready, native-path
+subset at v0.1). All three share the same wire shape and method
+names.
 
 See `docs/stewardship/capability-family-shape.md` for the
 cross-crate shape conventions (entry points, BadRpc lifting,
@@ -472,9 +473,10 @@ that the current pre-check avoids:
 The supported path for these cases is **explicit
 `CoverPath::FormPatch`**, which works fully for Erlang and Elixir line
 coverage (the form-patch path reads each module's `Dbgi` anyway, so the
-backend is known there). When a caller surfaces who wants `Auto` to do
-the per-module routing transparently, the begin-time `Dbgi` peek earns
-its place. Tracked in *Out of scope -> Deferred*.
+backend is known there). Per-module `Dbgi` inspection at `begin` is
+the engineering prerequisite for transparent `Auto` routing; it costs
+`O(modules)` extra I/O that the current pre-check avoids. Tracked in
+*Out of scope -> Deferred*.
 
 ### Language asymmetry
 
@@ -707,8 +709,7 @@ crate does.
   rewriter-side hook callers compose with their own
   throttling helpers.
 - **Tokio runtime** -- handled by the sibling crate `erly-cover-tokio`
-  per ADR 0028. This crate is blocking-only. An async sibling
-  crate lands when an async caller surfaces.
+  per ADR 0028. This crate is blocking-only.
 - **Salsa.** ADR 0003. This crate is operational, not a query
   layer.
 - **Logging.** Foundation rule. Errors are typed values surfaced
@@ -723,16 +724,20 @@ crate does.
   `SpecificClauses`; a per-line filter needs a precise
   line-selection API (likely an `InstrumentSite::Lines` variant
   on `erly-erl-rewrite` plus a cover-blocking config knob to
-  thread it through). Lands when a caller surfaces who
-  needs to skip specific lines -- the canonical case is a
-  long-running production survey where one or two hot lines
-  inside cold-path modules dominate the counter overhead.
+  thread it through). Speculative ergonomics: the extension
+  hook exists, the built-in sugar does not. The canonical use
+  case is a long-running production survey where one or two
+  hot lines inside cold-path modules dominate the counter
+  overhead; that caller can wire `Instrument::sites` directly
+  today.
 - **HCR-aware coverage.** Coverage that survives hot module
   reload without losing counter state or double-instrumenting.
-  *Engineering reason:* requires HCR-safety integration. The
-  companion-side `code:purge/1` surface is the prerequisite;
-  cover-blocking during a relup is currently
-  undefined-behaviour territory.
+  *Engineering reason:* requires HCR-safety integration that
+  does not exist yet. The companion-side `code:purge/1`
+  sequence and its interaction with active coverage mode is
+  the prerequisite; cover-blocking during a relup has no
+  defined behaviour today (counters may persist briefly until
+  purge, after which `get_coverage/2` returns empty data).
 - **Per-process coverage.** Coverage scoped to specific pids
   rather than the whole VM. *Engineering reason:* the native
   path has no per-process knob -- `set_coverage_mode/1` is a
@@ -740,28 +745,31 @@ crate does.
   could implement per-pid counter dispatch (each instrumented
   site checks `self()` against a registered set) but the
   dispatch overhead changes the counter-bump cost model
-  significantly. Lands with a concrete caller profile that
-  needs scope narrowing (most likely candidate is a test
-  runner attributing coverage to specific test processes).
+  significantly. The most likely caller profile is a test
+  runner attributing coverage to specific test processes;
+  that caller's shape would anchor the dispatch design.
 - **`function_counters` -> `function` reuse warning.** Native
   modes are mutually exclusive at the module level (already-
   loaded modules retain the mode they had at load time); a
   caller that swaps modes mid-survey gets a mix of old and
   new modes across the module set. *Engineering reason:* the
-  warning surface is one bit of caller-facing diagnostics
-  that does not need to ship at v0.1. Lands when the survey
-  results visibly mislead a caller.
+  warning is one bit of caller-facing diagnostics derivable
+  from `CoverageSnapshot::mode` and `path_used` -- speculative
+  ergonomics. The data is in the snapshot; the diagnostic
+  surfacing is caller tooling's job until two or more callers
+  independently want the same check.
 - **Cross-OTP-version compatibility matrix surveys.** Running
   a single survey against peers on heterogeneous OTP versions
   (some pre-27 needing form-patch, some 27+ on native) and
   merging the results. *Engineering reason:* the fan-out
-  primitive can already do this -- each `ClusterCoverSession`
+  primitive already does this -- each `ClusterCoverSession`
   resolves the path per-peer based on that peer's
   `coverage_support()`. What is deferred is a typed surface
   that exposes "this peer ran on path X, that one on path Y"
   in the aggregate result; today the caller reads
-  `CoverageSnapshot::path_used` per peer. Trigger: a caller
-  asks for an aggregate "path mix" axis.
+  `CoverageSnapshot::path_used` per peer and aggregates
+  themselves. Speculative ergonomics on per-peer data callers
+  can already walk.
 - **Per-module `Auto` fallback (Dbgi-aware path selection).**
   `Auto` rerouting an individual module to `FormPatch` based on
   that module's `Dbgi` backend or `[line_coverage]` build flag --
@@ -769,11 +777,15 @@ crate does.
   *Engineering reason:* `resolve_path` is a pure pre-check on
   `(path, coverage_support, mode)`; honouring these rules requires
   a per-module `Dbgi` peek at `begin` (`get_object_code` + chunk
-  decode per module), `O(modules)` extra I/O. The supported path
-  for Elixir line coverage and Erlang-line-on-non-`[line_coverage]`
-  modules is explicit `CoverPath::FormPatch`, which works fully.
-  Trigger: a caller who wants `Auto` to do per-module routing
-  transparently rather than selecting `FormPatch` explicitly.
+  decode per module), `O(modules)` extra I/O that the current
+  pre-check avoids. The supported path for Elixir line coverage
+  and Erlang-line-on-non-`[line_coverage]` modules is explicit
+  `CoverPath::FormPatch`, which works fully. A caller who wants
+  `Auto` to do per-module routing transparently rather than
+  selecting `FormPatch` explicitly would need to accept the
+  per-module I/O cost at `begin`; the design question (opt-in
+  vs default) has no OTP-faithful answer and resolves cheapest
+  against a real caller's tolerance for the extra latency.
 - **Criterion benchmarks.** Deferred-with-trigger per ADR
   0015. *Engineering reason:* both paths' overhead is
   documented in the OTP-side benchmark numbers (native ~7.8%
@@ -781,9 +793,9 @@ crate does.
   ~10-100ms per instrumented module for recompile + reload).
   The cover-blocking crate-side overhead (RPC encode / decode,
   fan-out bookkeeping) is microseconds per call. A measured
-  budget earns its place when a caller surfaces a latency
-  regression that points at this crate rather than the
-  underlying BIFs or recompile cost.
+  crate-local budget is speculative ergonomics until a caller
+  reports a latency regression pointing at this crate rather
+  than the underlying BIFs or recompile cost.
 
 ## Definition of done for v0.1
 
@@ -970,9 +982,10 @@ No tokio, no async-std, no salsa. No logging.
    building a "single-instant view of cluster coverage" has
    to stop traffic externally. Worth surfacing in the report
    shape ("window: ~Xs, max drift: Y ms across modules")
-   rather than implying instantaneous semantics. Trigger:
-   a caller for whom the drift is observable in their
-   downstream rendering.
+   rather than implying instantaneous semantics. The design
+   question (what shape the drift metadata takes) resolves
+   cheapest against a caller for whom the drift is observable
+   in their downstream rendering.
 2. **HCR interaction.** What happens if an instrumented
    module is reloaded by something else (a relup,
    `release_handler`, or a competing cover session)? Today
@@ -989,8 +1002,9 @@ No tokio, no async-std, no salsa. No logging.
    fixed-interval watcher. An adaptive variant (denser
    snapshots when coverage is changing, sparser when it is
    not) is caller-policy territory and likely lives in
-   downstream tooling. Trigger: a caller surfaces a
-   workload where the adaptive cadence is load-bearing.
+   downstream tooling. The adaptive policy's parameters
+   (thresholds, decay rates) have no OTP-faithful default;
+   they are a downstream tool's product decision.
 5. **`ModuleFilter::All` default helper.** Today the
    caller either picks an explicit module set or asks
    for "all loaded user modules" (skip kernel / stdlib /
@@ -1006,12 +1020,16 @@ No tokio, no async-std, no salsa. No logging.
    instrumented (tier-0 of the capability tiers from
    `~/erly-analysis/trust-model/`) is independently
    useful for tools that want to read existing coverage
-   data without owning the lifecycle. Lands when a
-   caller surfaces the workflow.
+   data without owning the lifecycle. The attachment
+   protocol (how to discover the existing session's module
+   set, how to coordinate snapshot timing without racing
+   the owning session's reset) has no OTP precedent to
+   follow; the design needs a concrete caller workflow to
+   anchor it.
 7. **Snapshot diff at the crate edge.** A caller
    comparing two snapshots iterates `modules` themselves
-   today. A `diff(prev, curr) -> CoverageDelta` helper
-   could earn its place if the diff shape stabilises
+   today. A `diff(prev, curr) -> CoverageDelta` helper is
+   speculative ergonomics until the diff shape stabilises
    across two or more caller tools. The on-disk
    `.coverdata` shape lives in `erly-cover`; the live
    snapshot shape is this crate's. Where the diff helper
