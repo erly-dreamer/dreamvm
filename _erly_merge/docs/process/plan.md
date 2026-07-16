@@ -62,8 +62,9 @@ heavier codecs: **persistent-term (done)** -> **pg (done)** ->
 **process-info (done)** -> **global (done)** -> **net-kernel
 (done: set_net_ticktime + allow; ...)** -> **sys (done:
 terminate/no_debug/change_code/remove; replace_state/install
-fun-deferred; no -tokio sibling exists)** -> code (11 BIFs) +
-app-runtime (in flight) -> cprof.
+fun-deferred; no -tokio sibling exists)** -> **app-runtime
+(done: 17 lifecycle mutation BIFs)** -> code (11 BIFs, in
+flight) -> cprof.
 See the `backlog.md` table for the full per-crate BIF lists.
 
 Now run via the agent-slot pool (`scripts/agent-pool-*.sh`,

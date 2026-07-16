@@ -78,6 +78,19 @@ removed entirely; git log carries the history.
     existing erly-sys write-BIF fixture-framework gap (extended to cover
     the new mutations). Corrects the row's "no consumer profile" claim.
 
+  - `erly-app-runtime` (`load/1`, `unload/1`, `start/1,2`,
+    `ensure_started/1,2`, `stop/1`, `ensure_all_started/1,2,3`,
+    `permit/2`, `set_env/1..4`, `unset_env/2,3`) -- 27 oracle scenarios
+    (state-machine sequence through the real `sasl` app). Added
+    `RestartType`/`StartMode`/`AppsArg`/`SetEnvOpts`/`AppEnv` types and
+    `MutationFailed`/`EnsureAllStartedFailed` errors. Deferred (real
+    blockers): `load/1` raw `AppSpec` tuple (would need `erly-app-resource`
+    cross-crate dep, disproportionate), `load/2` distributed-`Nodes` form
+    + `takeover/2` (legacy `dist_ac` subsystem; belongs-here-vs-cluster is
+    an unresolved architecture question, not a shape to guess). Codec-vs-
+    `erly-app-control` boundary documented (mutations stay in the codec;
+    the future host is a NodeSubstrate participant, not a remote codec).
+
 - **`erly-sys-tokio` does not exist.** Surfaced during the sys mutation
   work: unlike the other capability codecs, `erly-sys` has no `-tokio`
   async sibling -- only codec + `-blocking`. `erly-sys-blocking.md` marks
@@ -103,7 +116,6 @@ removed entirely; git log carries the history.
 
   | Crate | Missing BIFs | Ghost routing target |
   |---|---|---|
-  | erly-app-runtime | load, start, stop, ensure_all_started, ensure_started, takeover, permit, set_env, unset_env | erly-app-control (exists as a planned Wave 8 *local host*, not a remote-RPC codec; does not cover this use case) |
   | erly-net-kernel | connect_node, disconnect, setopts, start, stop (deferred with real blockers -- see below) | erly-net-kernel-control (does not exist) |
   | erly-code | add_path, set_path, del_path, load_file, load_binary, load_abs, ensure_loaded, ensure_modules_loaded | claimed "separate control crate" despite shipping purge/soft_purge in the same codec |
 
