@@ -125,9 +125,10 @@ FIXTURES="${FIXTURES:-$ROOT/crates/dreamvm-test-fixtures/fixtures}"
 fail() { echo "perf-spawn-rss: $*" >&2; exit 1; }
 
 command -v mise >/dev/null 2>&1 || fail "mise not found on PATH (needed for the pinned erl)"
-mise exec -- erl -version >/dev/null 2>&1 || fail "mise erl not runnable; run 'mise install'"
+ERL="$(mise which -C "$ROOT" erl 2>/dev/null)" || fail "mise erl not installed; run 'mise install'"
+[ -x "$ERL" ] || fail "mise erl is not executable: $ERL"
 
-OTP_REL="$(mise exec -- erl -noshell -eval \
+OTP_REL="$("$ERL" -noshell -eval \
   'io:format("~s",[erlang:system_info(otp_release)]), halt().' 2>/dev/null)"
 
 [ -d "$FIXTURES" ] || fail "fixtures dir not found: $FIXTURES"
@@ -252,7 +253,9 @@ measure_rss_erl() {
 
   # erl is fast at spawning; poll_delay can be shorter than DREAM's
   # but we use the same value for a fair comparison.
-  mise exec -- erl -noshell -pa "$FIXTURES" \
+  # Append fixtures so a fixture named like an OTP module cannot shadow the
+  # runtime during kernel boot.
+  "$ERL" +S 1:1 +sbwt none -noshell -pz "$FIXTURES" \
     -eval "spawn_idle:run($n,$sleep_ms), halt()." \
     >/dev/null 2>&1 &
   local pid=$!

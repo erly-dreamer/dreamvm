@@ -131,10 +131,12 @@ alone.
   and [`gate2-capability-map.md`](../design/gate2-capability-map.md). The
   continuation stack remains; BeamAsm does not use stack maps.
 - **Process-row end state.** Follow
-  [`process-row-endstate.md`](../design/process-row-endstate.md): box the
-  `Process`, then implement resident checkout/check-in context. Keep the
-  existing `VecDeque` mailbox and fresh monitor references. `AwaitMailbox` and
-  `AliasTarget::Channel` are Rust-interop constraints on the design.
+  [`process-row-endstate.md`](../design/process-row-endstate.md): prototype the
+  resident checkout/check-in context as one measured ownership change. The
+  boxed-table prerequisite was rejected because it regressed admission and did
+  not improve message workloads. Keep the existing `VecDeque` mailbox and
+  fresh monitor references. `AwaitMailbox` and `AliasTarget::Channel` are
+  Rust-interop constraints on the design.
 - **Term-build arena.** Sequence the arena with the native-boundary payload
   copy work under [`term-build-arena.md`](../design/term-build-arena.md) and
   ADR 0028. The intended users include ETF, jiffy, message copy,

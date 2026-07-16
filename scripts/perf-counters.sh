@@ -38,6 +38,8 @@
 # ENV OVERRIDES
 #   DREAM_CLI_BIN  DREAM binary (default target/release/dreamvm)
 #   REPEAT         perf stat -r count (default 5)
+#   WORKLOADS      space-separated rows to run
+#                  (default: "fib mutual tailchain ring gen_server")
 #   FIB_N / MUTUAL_N / TAILCHAIN_N / RING_N / RING_K / GENSERVER_N
 #                  workload sizes (defaults below match the focused set)
 #
@@ -53,6 +55,7 @@ cd "$ROOT"
 
 DREAM_CLI_BIN="${DREAM_CLI_BIN:-$ROOT/target/release/dreamvm}"
 REPEAT="${REPEAT:-5}"
+WORKLOADS="${WORKLOADS:-fib mutual tailchain ring gen_server}"
 FIXTURES="$ROOT/crates/dreamvm-test-fixtures/fixtures"
 
 MISE_OTP="$HOME/.local/share/mise/installs/erlang/29.0.1"
@@ -74,6 +77,17 @@ EVENTS="task-clock:u,cycles:u,instructions:u"
 [[ -x "$DREAM_CLI_BIN" ]] || { echo "error: DREAM binary not found at $DREAM_CLI_BIN" >&2; exit 1; }
 [[ -x "$ERL" ]] || { echo "error: mise OTP 29.0.1 erl not found at $ERL" >&2; exit 1; }
 command -v perf >/dev/null || { echo "error: perf not available" >&2; exit 1; }
+
+for workload in $WORKLOADS; do
+    case "$workload" in
+        fib|mutual|tailchain|ring|gen_server) ;;
+        *) echo "error: unknown workload '$workload' in WORKLOADS" >&2; exit 1;;
+    esac
+done
+
+want_row() {
+    [[ " $WORKLOADS " == *" $1 "* ]]
+}
 
 # run_counters <label> <outfile> -- <cmd...>
 # perf stat -x, CSV: value,unit,event,... ; extract value per event.
@@ -164,26 +178,36 @@ row() {
     }'
 }
 
-row fib \
-    "fib:fib($FIB_N)" \
-    "$FIXTURES/fib.beam" fib:fib/1 "$FIB_N" --pa "$FIXTURES"
+if want_row fib; then
+    row fib \
+        "fib:fib($FIB_N)" \
+        "$FIXTURES/fib.beam" fib:fib/1 "$FIB_N" --pa "$FIXTURES"
+fi
 
-row mutual \
-    "rec_mutual:mf($MUTUAL_N)" \
-    "$FIXTURES/rec_mutual.beam" rec_mutual:mf/1 "$MUTUAL_N" --pa "$FIXTURES"
+if want_row mutual; then
+    row mutual \
+        "rec_mutual:mf($MUTUAL_N)" \
+        "$FIXTURES/rec_mutual.beam" rec_mutual:mf/1 "$MUTUAL_N" --pa "$FIXTURES"
+fi
 
-row tailchain \
-    "jit_tailchain:run($TAILCHAIN_N)" \
-    "$FIXTURES/jit_tailchain.beam" jit_tailchain:run/1 "$TAILCHAIN_N" --pa "$FIXTURES"
+if want_row tailchain; then
+    row tailchain \
+        "jit_tailchain:run($TAILCHAIN_N)" \
+        "$FIXTURES/jit_tailchain.beam" jit_tailchain:run/1 "$TAILCHAIN_N" --pa "$FIXTURES"
+fi
 
-row ring \
-    "ring:run($RING_N, $RING_K)" \
-    "$FIXTURES/ring.beam" ring:run/2 "$RING_N" "$RING_K" --pa "$FIXTURES"
+if want_row ring; then
+    row ring \
+        "ring:run($RING_N, $RING_K)" \
+        "$FIXTURES/ring.beam" ring:run/2 "$RING_N" "$RING_K" --pa "$FIXTURES"
+fi
 
-row gen_server \
-    "ping_pong_bench:run($GENSERVER_N)" \
-    "$FIXTURES/ping_pong_bench.beam" ping_pong_bench:run/1 "$GENSERVER_N" \
-    --pa "$FIXTURES" --pa "$FIXTURES/otp"
+if want_row gen_server; then
+    row gen_server \
+        "ping_pong_bench:run($GENSERVER_N)" \
+        "$FIXTURES/ping_pong_bench.beam" ping_pong_bench:run/1 "$GENSERVER_N" \
+        --pa "$FIXTURES" --pa "$FIXTURES/otp"
+fi
 
 echo
 echo "ratio = (DREAM - DREAM_boot) / (CBEAM - CBEAM_boot), lower is better."

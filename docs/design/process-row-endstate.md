@@ -75,24 +75,24 @@ prerequisite for removing scheduler re-entry from a native receive loop.
 
 The default design uses safe checkout and check-in:
 
-1. Store local process-table values behind `Box<Process>` so the table can move
-   a small owner rather than the runtime record itself.
-2. At scheduler-slot entry, remove the running process's box from the table and
-   place it in the slot context.
-3. Run the process opcodes and signal drain against that owned `Process`.
-4. Reinsert it at every boundary where the slot ends or another subsystem must
+1. At scheduler-slot entry, transfer the running process from the table into
+   the slot context.
+2. Run the process opcodes and signal drain against that owned `Process`.
+3. Restore it at every boundary where the slot ends or another subsystem must
    observe table-owned state.
 
-Boxing is a candidate prerequisite, not a standalone assumed win. It adds one
-allocation per process and one pointer indirection to normal table access. A
-prototype must measure spawn cost, resident memory, ring, and `gen_server`
-before the representation is accepted. The checkout increment must likewise
-show that one remove/insert pair per slot costs less than the table probes it
-replaces.
+A boxed-table prototype was measured and rejected. It more than doubled
+one-process table admission, added instructions to ring, and did not improve
+`gen_server`. Larger batches crossed over to a small gain, consistent with
+moving smaller table values during growth, but that cause was not isolated.
+DREAM therefore keeps `Process` by value. A checkout prototype must earn the
+ownership transfer and restoration cost as one coherent change instead of
+landing boxing first. The measurements are recorded in
+[`process-table-boxing.md`](../perf/experiments/process-table-boxing.md).
 
-An unsafe cached pointer is not the default design. A boxed value could make
-such a pointer stable across table rehashes, but its lifetime still depends on
-process removal and scheduler ownership. It is only admissible behind the
+An unsafe cached pointer is not the default design. Its lifetime depends on
+process removal and scheduler ownership, and table growth can move by-value
+records. It is only admissible behind the
 per-crate feature gate required by ADR 0009, with the resident-context plus JIT
 combination clearing that ADR's benchmark threshold. The table-mediated safe
 path remains the baseline.
@@ -150,8 +150,8 @@ The runtime record must be in one well-defined owner at every boundary:
 | Forced slot yield | Reinsert; the next slot checks the process out again. |
 
 Cancellation and panic paths need the same treatment. A guard should own the
-checked-out box until it is either explicitly checked in or consumed by process
-exit, so an early return cannot lose the process.
+checked-out process until it is either explicitly checked in or consumed by
+process exit, so an early return cannot lose the process.
 
 ## Receive markers
 
@@ -236,22 +236,16 @@ observe the same underlying mailbox transitions.
 
 ## Implementation sequence
 
-### Boxed table prototype
-
-- Change the local table to own `Box<Process>`.
-- Keep all public table behavior unchanged.
-- Measure process creation, table lookup, spawn churn, RSS per process, ring,
-  and `gen_server` against the current by-value map.
-- Reject or revise the representation if the allocation or indirection cost is
-  larger than its table-movement benefit.
-
 ### Safe resident checkout
 
-- Add a checked-out process owner to the slot.
+- Prototype transfer of the by-value process into the slot without changing
+  public table behavior.
 - Route receive, wait, timers, relationships, and signal drain through it.
 - Cover every check-in boundary and self-directed path.
 - Keep the interpreter and scheduler behavior equivalent before adding JIT
   execution.
+- Measure the complete increment. Do not retain a representation change that
+  only helps table growth or a partial path.
 
 ### Receive-marker behavior
 
@@ -290,10 +284,10 @@ ingest loses and reorders nothing. Migration tests must prove that the record,
 timer, and pending relationships arrive at exactly one destination table.
 
 Performance acceptance uses hardware instruction counts alongside cycles and
-wall time. Lower instruction count with worse cycles is not a win. The boxed
-prototype and safe checkout must be neutral or better before a JIT depends on
-them; any unsafe fast path must satisfy ADR 0009 as an aggregate on a realistic
-process workload.
+wall time. Lower instruction count with worse cycles is not a win. The safe
+checkout increment must be neutral or better before a JIT depends on it; any
+unsafe fast path must satisfy ADR 0009 as an aggregate on a realistic process
+workload.
 
 ## Decisions that remain in force
 
