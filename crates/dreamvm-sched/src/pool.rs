@@ -1,21 +1,9 @@
-//! `Pool<P>` -- a run queue and task map for processes on scheduling policy `P`.
+//! Run-queue and execution-task storage for one scheduler.
 //!
-//! `Pool<P>` is generic over `P: SchedulingPolicy` so the monomorphized
-//! dispatcher inside each pool generates zero-cost, policy-specific code.
-//! At v0.2 only `Pool<LatencyPolicy>` is instantiated; the generic shape
-//! is infrastructure-ready for v0.3+ pools.
-//!
-//! # Structure
-//!
-//! - `run_queue`: a `PriorityQueue` of runnable PIDs, ordered by priority
-//!   then enqueue order (FIFO within a level).
-//! - `tasks`: a `HashMap<ErlPid, Task<P>>` holding the per-process
-//!   composition of lifecycle state + execution state.
-//!
-//! The pool does NOT own the `ProcessTable` -- that lives in the `Scheduler`
-//! and is threaded through to BIFs at v0.2 via the call site. This keeps
-//! the pool focused on scheduling mechanics (queue management, task storage)
-//! without coupling it to the lifecycle registry.
+//! A [`Pool`] retains every [`Task`] resident on its scheduler and keeps the
+//! runnable subset in priority order. It does not own process lifecycle state:
+//! mailboxes, links, monitors, signals, and status live in the scheduler's
+//! `ProcessTable`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,14 +13,12 @@ use erly_symbols::Pid as ErlPid;
 use crate::queue::{Priority, PriorityQueue, StealHandles};
 use crate::task::Task;
 
-/// Identity `Hasher` over a single `u64` -- the packed local-pid key. See the
-/// `ProcessTable::LocalPidMap` twin in `dreamvm-process`: keying the pool's
-/// per-process maps by the full `ErlPid` SipHashed the pid's node `Atom`
-/// (`Arc<str>`) on every enqueue / wake / task lookup. The pool is
-/// scheduler-internal -- it only ever holds and is queried about LOCAL processes
-/// (foreign pids are routed to dist before they reach here, and sibling-owned
-/// pids are still local-node with a node-unique `(id, serial)`), so a packed
-/// `(id, serial)` key is a collision-free identity with no node gate needed.
+/// Identity hasher over the packed `(id, serial)` of a local pid.
+///
+/// The pool contains only processes on this VM: foreign pids are routed to
+/// distribution before reaching it, while sibling-owned pids use the same
+/// node-wide identity space. Hashing the packed local fields avoids repeatedly
+/// hashing the pid's node atom on scheduler hot paths.
 #[derive(Default)]
 struct PoolPidHasher(u64);
 
@@ -53,19 +39,16 @@ impl std::hash::Hasher for PoolPidHasher {
 type PidHashSet = HashSet<u64, std::hash::BuildHasherDefault<PoolPidHasher>>;
 type PidHashMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<PoolPidHasher>>;
 
-/// Pack a local pid into its map key. `id` in the LOW bits (hashbrown buckets on
-/// the low bits, and the identity hasher passes the key through verbatim); `serial`
-/// is 0 for live pids, so id-high would collapse every pid into one bucket.
+/// Pack a local pid into its map key.
+///
+/// `id` occupies the low bits because the identity hasher passes this value
+/// directly to hashbrown, and live pids normally have a zero `serial`.
 #[inline]
 fn pool_key(pid: &ErlPid) -> u64 {
     (pid.id() as u64) | ((pid.serial() as u64) << 32)
 }
 
-/// A run queue and task storage for processes on policy `P`.
-///
-/// Generic over `P: SchedulingPolicy`. At v0.2 only
-/// `Pool<LatencyPolicy>` is instantiated; the generic shape is
-/// infrastructure-ready for additional pools in v0.3+.
+/// A run queue and resident execution tasks for scheduling policy `P`.
 pub struct Pool<P: SchedulingPolicy> {
     /// Priority run queue. Contains PIDs of runnable processes in priority
     /// order. PIDs of processes that are waiting (blocked on receive) are
@@ -102,9 +85,9 @@ impl<P: SchedulingPolicy> Pool<P> {
 
     /// Enqueue a task at the given priority.
     ///
-    /// Inserts `task` into the task map and `pid` into the run queue.
-    /// The task's `process.status` should be `Runnable` at this point;
-    /// `Pool` does not enforce this -- it is the caller's responsibility.
+    /// Inserts `task` into the task map and `pid` into the run queue. The
+    /// matching lifecycle record must already be `Runnable`; `Pool` cannot
+    /// enforce that cross-owner invariant.
     /// A PID already on the queue is a no-op on the queue side (the task
     /// map still gets the new task), preserving the run-queue-membership
     /// invariant.
@@ -176,41 +159,26 @@ impl<P: SchedulingPolicy> Pool<P> {
 
     /// Borrow a task mutably.
     ///
-    /// Used by the scheduler to access `task.interp` for `Dispatcher::run()`.
+    /// Used by the scheduler to drive the task's interpreter state.
     pub fn get_task_mut(&mut self, pid: &ErlPid) -> Option<&mut Task<P>> {
         self.tasks.get_mut(&pool_key(pid))
     }
 
-    /// Borrow a task immutably. Used by read-only snapshot paths
-    /// (`Scheduler::render_process_snapshot` -- iter 36 wedge diagnostic).
+    /// Borrow a task immutably for read-only runtime snapshots.
     pub fn get_task(&self, pid: &ErlPid) -> Option<&Task<P>> {
         self.tasks.get(&pool_key(pid))
     }
 
     /// Remove a task from the pool (process has exited or raised).
     ///
-    /// Scrubs `pid` from the run queue via `PriorityQueue::remove_by_pid` so
-    /// that the entry does not linger as a ghost.  Also clears membership
-    /// tracking so a stale wake that races with the remove cannot re-inject
-    /// the pid via the membership set.
-    ///
-    /// The scheduler's ghost-pid skip loop (`Scheduler::run_one`) remains as
-    /// a defensive fallback for any entry that races past this scrub (e.g. a
-    /// `wake` call that arrives between `remove_task` and the next slot's
-    /// `pool.dequeue`), but under normal operation the queue is clean after
-    /// this call.
+    /// Scrubs `pid` from both the queue and its membership mirror so an exit
+    /// cannot leave a runnable token without a task.
     pub fn remove_task(&mut self, pid: &ErlPid) {
         self.tasks.remove(&pool_key(pid));
-        // Only scrub the run-queue deque if the pid was actually queued.
-        // `remove_by_pid` drains+rebuilds all three priority lanes, so on the
-        // common exit path -- a process that was just dequeued into slot and then
-        // exited (so it is NOT on the queue) -- the unconditional scrub rebuilt
-        // the whole run queue for nothing. `in_queue` is the O(1) membership
-        // mirror; it only ever OVER-claims (a steal-pop removes the deque token
-        // but leaves `in_queue` set until `reenqueue_stolen` reconciles), never
-        // under-claims, so `in_queue` absent implies the deque token is absent
-        // too -- skipping the scrub then is sound. (The stale-token case the
-        // scrub guarded is the over-claim direction, where this still fires.)
+        // Avoid the O(n) lane rebuild when the process exited from its slot and
+        // therefore has no queue token. A raw steal may leave `in_queue`
+        // over-claiming until the migration decision is applied, but it never
+        // under-claims, so absence here proves absence from the deque.
         if self.in_queue.remove(&pool_key(pid)) {
             self.run_queue.remove_by_pid(pid);
         }
@@ -222,12 +190,10 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// so it can be woken later by `wake`. The process's `status` is updated
     /// by the caller before calling this method.
     ///
-    /// At v0.2 this method is present for API completeness; the receive path
-    /// and wakeup path land with B3 process BIFs.
     pub fn park(&mut self, _pid: &ErlPid) {
-        // The PID is no longer in the run_queue (it was dequeued before this
-        // call). The task stays in self.tasks. No additional work needed at
-        // v0.2.
+        // The caller dequeued the pid before its slot. Parking is therefore a
+        // semantic marker: the task remains resident and no queue update is
+        // required.
     }
 
     /// Wake a parked process back into the run queue.
@@ -251,25 +217,23 @@ impl<P: SchedulingPolicy> Pool<P> {
         }
     }
 
-    /// Wake a process the delivering path already flipped to `Runnable`, syncing
-    /// its scheduler priority in the SAME task-map lookup that enqueues it.
+    /// Wake a process that the delivery path already made `Runnable`, syncing
+    /// its scheduler priority in the same task-map lookup that enqueues it.
     ///
     /// The classified-wake fast path (`op_send`'s resident-local send to a
     /// parked receiver) flips the target `Waiting -> Runnable` and reads its
     /// authoritative priority off the `Process` while it holds that borrow, so
     /// the scheduler never re-enters the process table for this wake. `prio` is
-    /// that already-read priority; this seats it on the `Task` and enqueues in
-    /// one `tasks` probe, versus [`Self::wake`]'s read-then-enqueue after a separate
-    /// `sync_task_priority` lookup.
+    /// that already-read priority; this stores it on the task and enqueues in
+    /// one map lookup.
     ///
     /// Idempotent on a PID already in the run queue, exactly like [`Self::wake`]: the
     /// `in_queue` guard skips the re-push (a second same-slot send to the same
     /// now-Runnable receiver classifies as a plain wake, but this keeps the
     /// invariant even if two preflips ever raced).
     ///
-    /// Returns `true` iff a task was found and seated. A was-`Waiting` receiver
-    /// always has a BEAM `Task` (only a BEAM `receive` park reaches `Waiting`),
-    /// so `false` is an invariant violation the caller treats as a stray.
+    /// Returns `true` if a task was found. A receiver that was `Waiting` must
+    /// have a BEAM task, so `false` reports a lifecycle/pool invariant failure.
     pub fn wake_preflipped(&mut self, pid: ErlPid, prio: Priority) -> bool {
         let Some(task) = self.tasks.get_mut(&pool_key(&pid)) else {
             return false;
@@ -281,12 +245,11 @@ impl<P: SchedulingPolicy> Pool<P> {
         true
     }
 
-    /// Restore a run-queue token a thief's `Stealer::steal()` removed from the
-    /// deque on a DECLINED steal (multi-scheduler M2).
+    /// Restore a run-queue token after declining a sibling's steal candidate.
     ///
     /// The steal-on-idle probe selects candidates by popping the victim's
     /// run-queue deque via the raw `crossbeam_deque::Stealer`. That pop removes the
-    /// token from the deque but does NOT update this `Pool`'s `in_queue` membership
+    /// token from the deque but does not update this `Pool`'s `in_queue` membership
     /// mirror (the `Stealer` is a bare crossbeam handle with no back-reference to
     /// the mirror). So after a steal-then-decline, `in_queue` still claims the pid
     /// is queued while the deque no longer holds it -- a desync that makes the
@@ -295,10 +258,9 @@ impl<P: SchedulingPolicy> Pool<P> {
     ///
     /// This reconciles the desync: it clears the stale `in_queue` entry and then
     /// re-enqueues the pid (re-pushing onto the deque and re-marking `in_queue`),
-    /// so a declined candidate is scheduled again here. Called only by the victim's
-    /// `grant_migration` decline paths, under its `&mut`, after the records were
-    /// confirmed to remain local -- never on a granted migration (there the records
-    /// leave entirely via `pack_task`, which clears `in_queue` correctly).
+    /// so a declined candidate is scheduled again here. The source scheduler
+    /// calls this only after confirming that the records remain local. A granted
+    /// migration instead removes the records through [`Self::pack_task`].
     pub fn reenqueue_stolen(&mut self, pid: &ErlPid) {
         if let Some(task) = self.tasks.get(&pool_key(pid)) {
             let prio = task.priority;
@@ -312,24 +274,20 @@ impl<P: SchedulingPolicy> Pool<P> {
 
     /// Remove and return a task by value for cross-table migration.
     ///
-    /// The victim scheduler calls this under its `&mut` to lift the `Task<P>`
-    /// (interp execution state) out of its pool so the records can be packed into
+    /// The source scheduler calls this under its `&mut` to lift the interpreter
+    /// state out of its pool so the records can be packed into
     /// a migration handoff. Scrubs the pid from the run queue and the membership
     /// set, exactly as [`remove_task`] does, but returns the owned `Task` instead
     /// of dropping it.
     ///
     /// Returns `None` if the pid has no task here (already migrated, exited, or
-    /// never local) -- the victim then declines the migration request.
+    /// never local) -- the source then declines the migration request.
     ///
     /// [`remove_task`]: Self::remove_task
     pub fn pack_task(&mut self, pid: &ErlPid) -> Option<Task<P>> {
         let task = self.tasks.remove(&pool_key(pid))?;
-        // Only scrub the O(n) run-queue deque if the pid was actually queued.
-        // `in_queue` over-claims but never under-claims (see `remove_task`), so
-        // an absent membership entry implies the deque token is absent too --
-        // skipping the drain+rebuild then is sound. A migration of a process
-        // currently executing in slot (not on the run queue, the common case)
-        // no longer rebuilds all three lanes for nothing.
+        // As in `remove_task`, skip the O(n) lane rebuild when the membership
+        // mirror proves that no queue token exists.
         if self.in_queue.remove(&pool_key(pid)) {
             self.run_queue.remove_by_pid(pid);
         }
@@ -338,13 +296,13 @@ impl<P: SchedulingPolicy> Pool<P> {
 
     /// Install a migrated task into this pool.
     ///
-    /// The thief scheduler calls this under its `&mut` to seat a `Task<P>` it
+    /// The destination scheduler calls this under its `&mut` to seat a `Task<P>` it
     /// received in a migration handoff. The task is inserted into the task map;
     /// the pid is enqueued on the run queue (at the task's stored priority) iff
     /// `runnable` -- a migrated runnable
-    /// process resumes at the thief's next slot, a parked one waits to be woken.
+    /// process resumes at the destination's next slot, while a parked one waits.
     ///
-    /// `now_slot` is the thief's current slot-clock value; it is stamped onto the
+    /// `now_slot` is the destination's current slot-clock value; it is stamped onto the
     /// task's `migrated_at_slot` so the steal-cooldown guard
     /// (`STEAL_COOLDOWN_SLOTS`) keeps this freshly-arrived process pinned-by-
     /// recency for a short window, breaking the steal-back ping-pong.
@@ -363,11 +321,8 @@ impl<P: SchedulingPolicy> Pool<P> {
         }
     }
 
-    /// Clone the run queue's per-level steal handles (multi-scheduler R3).
-    ///
-    /// At N=1 nothing steals; this is the seam R6 uses to hand a sibling
-    /// scheduler the `Stealer` ends of this pool's run queue for
-    /// steal-on-idle. Dormant in production today.
+    /// Clone the run queue's per-level handles for sibling load observation
+    /// and steal candidate selection.
     pub fn stealers(&self) -> StealHandles {
         self.run_queue.stealers()
     }
@@ -390,7 +345,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     }
 
     /// Raw-pointer read of run-queue non-emptiness for the JIT native-resume
-    /// probe (#25). Reads ONLY `in_queue` -- a plain set disjoint from `tasks`,
+    /// probe. Reads only `in_queue`, which is disjoint from `tasks`,
     /// where the slot's `&mut Task` (from [`Self::get_task_mut`]) lives -- via a
     /// narrow `addr_of!` projection that never forms a `&Pool` overlapping that
     /// borrow. `in_queue` is mutated only by the owning scheduler thread
@@ -398,7 +353,8 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// set), so a read on the owning thread races nothing.
     ///
     /// # Safety
-    /// `this` must point at a live `Pool` owned by the CURRENT thread, and the
+    ///
+    /// `this` must point at a live `Pool` owned by the current thread, and the
     /// call must happen while that thread is blocked inside a native region (no
     /// `&mut Pool` outstanding except the disjoint `&mut Task`). Upheld by
     /// [`dreamvm_interp::FastResumeProbe`]'s install contract.
@@ -412,9 +368,9 @@ impl<P: SchedulingPolicy> Pool<P> {
 
     /// Number of processes currently on the run queue (the runnable set).
     ///
-    /// `in_queue` mirrors run-queue membership, so this is O(1). Used by the
-    /// R2b switch-to-receiver decision to confirm a freshly-woken receiver is
-    /// the SOLE runnable process before running it inline (no round-trip).
+    /// `in_queue` mirrors run-queue membership, so this is O(1). The
+    /// switch-to-receiver path uses it to run a freshly woken receiver inline
+    /// only when no other runnable process is waiting.
     pub fn runnable_count(&self) -> usize {
         self.in_queue.len()
     }

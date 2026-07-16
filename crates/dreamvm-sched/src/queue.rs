@@ -47,11 +47,9 @@ const RESCHEDULE_LOW: u8 = 8;
 /// The BEAM-compatible four-level process priority.
 ///
 /// Levels are ordered from highest to lowest: `Max > High > Normal > Low`.
-/// At v0.2 only `Normal` and `High` are exercised; all four are defined for
-/// API completeness.
 ///
-/// OTP citation: `erl_process.h` lines for `PRIORITY_MAX`, `PRIORITY_HIGH`,
-/// `PRIORITY_NORMAL`, `PRIORITY_LOW`.
+/// OTP defines the matching levels as `PRIORITY_MAX`, `PRIORITY_HIGH`,
+/// `PRIORITY_NORMAL`, and `PRIORITY_LOW` in `erl_process.h`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
     /// Maximum priority. Runs before all others. OTP: `PRIORITY_MAX`.
@@ -80,22 +78,18 @@ impl Priority {
 }
 
 // ---------------------------------------------------------------------------
-// Steal handles (multi-scheduler R3, dormant until R6)
+// Steal handles
 // ---------------------------------------------------------------------------
 
 /// The steal-end handles for one scheduler's run queue, one `Stealer` per
 /// priority level.
 ///
-/// A `Stealer` is `Send + Sync + Clone` (the steal end of a Chase-Lev deque).
-/// At N=1 nothing steals -- the handles are created and held by the owning
-/// `PriorityQueue` and cloned out via [`PriorityQueue::stealers`], but never
-/// consulted. At R6 sibling schedulers clone these to pull work from an idle
-/// scheduler's queue (steal-on-idle).
+/// A `Stealer` is the `Send + Sync + Clone` end of a Chase-Lev deque. Sibling
+/// schedulers use these handles for idle pulls and load observation; a
+/// one-scheduler VM creates the handles but has no sibling that can use them.
 ///
-/// **Priority-aware stealing (R6 policy, not yet wired).** A thief should
-/// prefer the victim's lower-priority work: steal `normal` before `high`
-/// before `max`, so the victim keeps its urgent processes. The per-level
-/// `Stealer`s here make that policy expressible; the policy itself lands at R6.
+/// Candidate selection prefers `normal` before `high` before `max`, leaving a
+/// busy scheduler's urgent work local when lower-priority work is available.
 #[derive(Clone)]
 pub struct StealHandles {
     /// Steal end of the `Max` lane.
@@ -103,7 +97,7 @@ pub struct StealHandles {
     /// Steal end of the `High` lane.
     pub high: Stealer<ErlPid>,
     /// Steal end of the merged `Normal`/`Low` lane. The stolen item carries
-    /// its `schedule_count`; a thief enqueues it on its own `normal` lane.
+    /// its `schedule_count` while it is being selected for migration.
     pub normal: Stealer<(ErlPid, u8)>,
 }
 
@@ -118,37 +112,31 @@ pub struct StealHandles {
 /// low-priority PIDs together with their `schedule_count`, implementing
 /// C BEAM's 1:8 fairness ratio (see the module doc).
 ///
-/// ## Backing store (multi-scheduler R3)
+/// ## Backing store
 ///
-/// Each level is backed by a `crossbeam_deque::Worker` (a Chase-Lev
-/// work-stealing deque) rather than a `VecDeque`. Each `Worker` is created
-/// `new_fifo`, which gives the **owner** exactly the `VecDeque` semantics this
-/// queue relied on: `Worker::push` appends to the back (= `push_back`) and the
-/// owner's `Worker::pop` takes from the front (= `pop_front`). The fairness
-/// rotation is `pop` followed by `push` (the front entry moves to the back),
-/// identical to the prior `pop_front` + `push_back`. So owner-side dequeue
-/// order is byte-identical to the `VecDeque` implementation at N=1.
+/// Each level is a FIFO `crossbeam_deque::Worker`. The owner pushes at the
+/// back and pops from the front. A fairness rotation is therefore one pop
+/// followed by one push, moving the front entry to the back.
 ///
 /// Two owner-side operations a Chase-Lev `Worker` cannot express natively --
 /// front-insertion (`enqueue_front`) and mid-queue removal (`remove_by_pid`)
 /// -- are implemented by draining the lane into a scratch `Vec` on the owner's
 /// end, rewriting it, and re-pushing in order. Both are off the hot scheduling
 /// path (spawn-intent drain and process exit respectively), so the O(n)
-/// rebuild is acceptable, and it preserves exact ordering. The steal end never
-/// observes a partial rebuild because all of it runs under the owning
-/// scheduler's `&mut self`.
+/// rebuild is acceptable. A cloned stealer may operate concurrently with the
+/// rebuild; the deque gives each entry to either the owner or a thief exactly
+/// once. The rebuild preserves the relative order of entries the owner
+/// successfully drained, but it does not impose an atomic snapshot on thieves.
 ///
 /// The per-level `Stealer` handles are held alongside the `Worker`s and
-/// exposed via [`stealers`](PriorityQueue::stealers) for R6's steal-on-idle.
-/// They are dormant at N=1 (created, held, never consulted).
+/// exposed via [`stealers`](PriorityQueue::stealers) to sibling schedulers.
 pub struct PriorityQueue {
     max: Worker<ErlPid>,
     high: Worker<ErlPid>,
     /// Merged normal/low queue: `(pid, schedule_count)`. Normal processes
     /// enter with count 1, low processes with `RESCHEDULE_LOW`.
     normal: Worker<(ErlPid, u8)>,
-    /// The steal ends of the three lanes, cloned out at R6 for sibling
-    /// schedulers. Dormant at N=1.
+    /// The steal ends of the three lanes, cloned by sibling schedulers.
     stealers: StealHandles,
 }
 
@@ -173,9 +161,9 @@ impl PriorityQueue {
 
     /// Clone the per-level steal handles for this scheduler's run queue.
     ///
-    /// Multi-scheduler R3: at N=1 nothing steals, so this is unused in
-    /// production; R6 hands a sibling these handles for steal-on-idle. Each
-    /// returned `Stealer` is `Send + Sync + Clone`.
+    /// Each returned handle is `Send + Sync + Clone`. Callers select candidates
+    /// from these deques, then complete ownership transfer through the
+    /// scheduler migration protocol.
     pub fn stealers(&self) -> StealHandles {
         self.stealers.clone()
     }
@@ -196,21 +184,17 @@ impl PriorityQueue {
 
     /// Enqueue `pid` at the **front** of its priority sub-queue.
     ///
-    /// Semantics are identical to [`Self::enqueue`] except the PID is inserted at
-    /// the front rather than the back of its priority sub-queue.  Used by
+    /// Semantics are identical to [`Self::enqueue`] except the pid is inserted at
+    /// the front rather than the back of its priority sub-queue. Used by
     /// `drain_spawn_intents` to give newly spawned processes priority over
     /// processes that were already runnable when the spawn was drained.
     ///
     /// OTP compatibility: on C BEAM a newly spawned process is placed on the
-    /// run queue of its chosen scheduler thread and can begin executing
-    /// immediately, before any single-threaded observer has a chance to
-    /// call `whereis` on the name the child registers during `gen:register_name`.
-    /// DREAM is single-threaded, so without this front-insertion a third
-    /// process already on the run queue would run BEFORE the child's first
-    /// slot, observing a missing name that has not yet been registered.
-    /// Front-insertion closes that window: the child's first slot runs before
-    /// any process that was already queued at the same priority, matching the
-    /// effective OTP ordering.
+    /// run queue of its chosen scheduler and can begin before another process
+    /// observes initialization. DREAM records the spawn intent during the
+    /// parent's slot, so appending the child would let an already-queued local
+    /// observer run before the child's initialization. Front insertion closes
+    /// that local ordering gap.
     ///
     /// The Low-priority case uses `schedule_count = 1` (not `RESCHEDULE_LOW`)
     /// so the newly spawned low process is not immediately rotated away; it
@@ -299,13 +283,11 @@ impl PriorityQueue {
     }
 
     /// Total number of entries across all priority levels.
-    #[allow(dead_code)] // used in unit tests
     pub fn len(&self) -> usize {
         self.max.len() + self.high.len() + self.normal.len()
     }
 
     /// Returns `true` if all queues are empty.
-    #[allow(dead_code)] // used in unit tests
     pub fn is_empty(&self) -> bool {
         self.max.is_empty() && self.high.is_empty() && self.normal.is_empty()
     }
@@ -322,9 +304,9 @@ impl PriorityQueue {
 // scratch `Vec` (owner end, front-to-back order), rewriting it, and re-pushing
 // in the same order. Both callers (`enqueue_front` for spawn-intent drain,
 // `retain` for process-exit scrub) are off the hot scheduling path, so the
-// O(n) rebuild is acceptable, and the order is preserved exactly. All of this
-// runs under the owning scheduler's `&mut self`, so the steal end never sees a
-// partial rebuild.
+// O(n) rebuild is acceptable. A sibling stealer may claim entries while the
+// owner drains or restores the lane; the deque arbitrates ownership of each
+// entry. The helper preserves the order of the entries the owner obtains.
 
 /// Drain a `Worker` into a `Vec` in owner-dequeue order (front first).
 fn drain_to_vec<T>(w: &Worker<T>) -> Vec<T> {
@@ -674,8 +656,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Backing-store swap (multi-scheduler R3): owner-side order equivalence
-    // and the Worker/Stealer integration (steal end dormant at N=1).
+    // FIFO owner order and Worker/Stealer integration.
     // -----------------------------------------------------------------------
 
     /// The `Worker::new_fifo` backing must reproduce the exact owner-dequeue
@@ -724,15 +705,13 @@ mod tests {
         assert!(q.dequeue().is_none());
     }
 
-    /// The per-level `Stealer` handles are clonable and `Send`/`Sync` (so R6
-    /// can hand them to sibling threads), and -- being dormant at N=1 -- their
-    /// presence does not perturb the owner's dequeue order. This asserts the
-    /// handles exist and that holding them changes nothing for the owner.
+    /// The per-level `Stealer` handles are clonable and `Send`/`Sync`, and
+    /// merely holding them does not perturb the owner's dequeue order.
     #[test]
-    fn stealers_are_dormant_and_do_not_disturb_owner_order() {
+    fn holding_stealers_does_not_disturb_owner_order() {
         let mut q = PriorityQueue::new();
         let handles = q.stealers();
-        // The handles are Send + Sync (compile-time witness for R6 threads).
+        // Compile-time witness for sibling scheduler threads.
         fn assert_send_sync<T: Send + Sync>(_: &T) {}
         assert_send_sync(&handles);
         let _cloned = handles.clone();
@@ -741,12 +720,12 @@ mod tests {
         let p2 = make_pid(2);
         q.enqueue(p1.clone(), Priority::Normal);
         q.enqueue(p2.clone(), Priority::Normal);
-        // Owner order is FIFO, unchanged by the live (but unconsulted) handles.
+        // Owner order is FIFO while no sibling consumes from the handles.
         assert_eq!(q.dequeue(), Some(p1));
         assert_eq!(q.dequeue(), Some(p2));
     }
 
-    /// Work-stealing deque integration (the R6 seam, exercised here with real
+    /// Work-stealing deque integration, exercised here with real
     /// threads since `dreamvm-sched` cannot build under `--cfg loom` -- it
     /// transitively depends on `tokio::net`, which is `#![cfg(not(loom))]`;
     /// crossbeam-deque ships its own loom suite for the deque internals). The
