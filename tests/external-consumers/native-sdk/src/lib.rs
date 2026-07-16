@@ -1073,6 +1073,16 @@ pub fn shutdown_completed(outcome: ShutdownOutcome) -> bool {
     matches!(outcome, ShutdownOutcome::Drained)
 }
 
+/// Prove an SDK-only consumer can distinguish every scheduler shutdown result.
+pub fn shutdown_outcome_name(outcome: ShutdownOutcome) -> &'static str {
+    match outcome {
+        ShutdownOutcome::Drained => "drained",
+        ShutdownOutcome::TimedOut => "timed_out",
+        ShutdownOutcome::SchedulerStopped => "scheduler_stopped",
+        ShutdownOutcome::SchedulerPanicked => "scheduler_panicked",
+    }
+}
+
 #[derive(Inspect)]
 pub struct Counter {
     calls: u64,

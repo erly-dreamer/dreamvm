@@ -816,7 +816,8 @@ impl Vm {
     /// deadline cannot preempt Rust code which blocks the scheduler thread, and
     /// this method still waits for that thread to join. This is an
     /// application-master drain, not a promise that every detached or
-    /// unsupervised process ran a termination callback.
+    /// unsupervised process ran a termination callback. A scheduler-thread
+    /// panic is reported separately as [`ShutdownOutcome::SchedulerPanicked`].
     ///
     /// Consuming `self` makes the graceful shutdown point explicit in the
     /// host's `main`. In contrast, [`Drop`] performs immediate teardown without

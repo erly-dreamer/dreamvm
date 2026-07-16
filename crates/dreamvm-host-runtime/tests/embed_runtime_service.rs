@@ -5,12 +5,13 @@
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::{
-    BeamBootStage, BootError, ProcessSpec, SchedulerRuntimeService, ShutdownOutcome, SpawnError,
-    Vm, VmConfig, runtime_assembly,
+    BeamBootStage, BootError, ProcessSpec, SchedulerRuntimeService, SendError, ShutdownOutcome,
+    SpawnError, Vm, VmConfig, runtime_assembly,
 };
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
@@ -198,6 +199,60 @@ fn service_factory_composes_owned_and_lent_runtime_lifecycles() {
         host_runtime.block_on(async { tokio::spawn(async { 42 }).await.unwrap() }),
         42,
         "Vm never shuts down a lent runtime"
+    );
+}
+
+struct PanickingService {
+    trigger: Arc<AtomicBool>,
+}
+
+impl SchedulerRuntimeService for PanickingService {
+    fn drive(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        if self.trigger.swap(false, Ordering::SeqCst) {
+            panic!("injected scheduler service panic");
+        }
+    }
+
+    fn begin_shutdown(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {}
+
+    fn finish_shutdown(
+        self: Box<Self>,
+        _scheduler: &mut Scheduler,
+        _runtime: &tokio::runtime::Handle,
+    ) {
+    }
+}
+
+#[test]
+fn shutdown_distinguishes_a_scheduler_thread_panic() {
+    let _serial = serial_test();
+    let trigger = Arc::new(AtomicBool::new(false));
+    let service_trigger = Arc::clone(&trigger);
+    let config = runtime_assembly::attach_runtime_service(VmConfig::new(), move |_, _| {
+        Ok::<_, Infallible>(PanickingService {
+            trigger: Arc::clone(&service_trigger),
+        })
+    });
+    let vm = Vm::start_blocking(config).expect("service-backed VM boots");
+    let node = vm.node().clone();
+
+    trigger.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match node.send_blocking(atom("panic_probe"), 1_u8) {
+            Err(SendError::VmStopped) => break,
+            Ok(()) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(()) => panic!("scheduler thread did not stop after the injected panic"),
+            Err(other) => panic!("unexpected send failure while awaiting scheduler panic: {other}"),
+        }
+    }
+
+    assert_eq!(
+        vm.stop_blocking(),
+        ShutdownOutcome::SchedulerPanicked,
+        "the public shutdown outcome must not flatten a scheduler panic into an ordinary stop"
     );
 }
 

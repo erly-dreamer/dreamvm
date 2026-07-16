@@ -547,9 +547,10 @@ assert_eq!(outcome, ShutdownOutcome::Drained);
 
 `ShutdownOutcome::Drained` means the bounded scheduler work completed.
 `TimedOut` means remaining work was abandoned. `SchedulerStopped` means the
-scheduler ended before acknowledging the request. Async shutdown returns
+scheduler ended before acknowledging the request, while `SchedulerPanicked`
+means its owning thread panicked. Async shutdown returns
 `Result<ShutdownOutcome, ShutdownError>` so a cancelled or panicked Tokio
-blocking task remains distinct from the scheduler's drain outcome. Both
+blocking task remains distinct from the scheduler's own outcome. Both error
 variants retain the original task failure without requiring the application to
 name Tokio's error type:
 

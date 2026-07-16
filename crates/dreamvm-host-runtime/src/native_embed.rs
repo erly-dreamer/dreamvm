@@ -185,8 +185,9 @@ impl Vm {
     /// [`ShutdownOutcome::TimedOut`] means remaining work was abandoned at the
     /// configured cooperative deadline. The deadline cannot preempt Rust code
     /// which blocks the scheduler thread, and shutdown still waits for that
-    /// thread to join. [`ShutdownOutcome::SchedulerStopped`] means the scheduler
-    /// ended before it acknowledged shutdown.
+    /// thread to join. [`ShutdownOutcome::SchedulerStopped`] means the
+    /// scheduler ended before it acknowledged shutdown;
+    /// [`ShutdownOutcome::SchedulerPanicked`] means its owning thread panicked.
     ///
     /// Consuming `self` makes the graceful shutdown point explicit. Dropping
     /// `Vm` instead performs immediate teardown.

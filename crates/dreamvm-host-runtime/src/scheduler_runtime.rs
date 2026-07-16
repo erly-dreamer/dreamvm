@@ -26,16 +26,19 @@ const OWNED_BLOCKING_POOL_SIZE: usize = 512;
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How an explicit embedded shutdown finished.
-#[must_use = "inspect whether shutdown drained, timed out, or stopped unexpectedly"]
+#[must_use = "inspect how shutdown completed"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownOutcome {
-    /// Kernel shutdown hooks ran and the scheduler reached a quiescent state.
+    /// Graceful shutdown work completed and the scheduler reached a quiescent
+    /// state.
     Drained,
     /// The configured cooperative deadline elapsed; remaining work was
     /// abandoned before the scheduler thread was joined.
     TimedOut,
     /// The scheduler thread stopped before it could acknowledge the request.
     SchedulerStopped,
+    /// The scheduler thread panicked before shutdown completed.
+    SchedulerPanicked,
 }
 
 /// Failure of the Tokio task which runs an asynchronous VM shutdown.
@@ -641,14 +644,22 @@ impl SchedulerRuntime {
             })
             .is_err()
         {
-            let _ = thread.join();
+            let joined = thread.join();
             self.release_runtime();
-            return ShutdownOutcome::SchedulerStopped;
+            return if joined.is_err() {
+                ShutdownOutcome::SchedulerPanicked
+            } else {
+                ShutdownOutcome::SchedulerStopped
+            };
         }
         let outcome = reply_rx.recv().unwrap_or(ShutdownOutcome::SchedulerStopped);
-        let _ = thread.join();
+        let joined = thread.join();
         self.release_runtime();
-        outcome
+        if joined.is_err() {
+            ShutdownOutcome::SchedulerPanicked
+        } else {
+            outcome
+        }
     }
 
     pub(crate) fn stop_and_join(&mut self) {
