@@ -2502,6 +2502,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-sys-tokio"
+version = "0.0.0"
+dependencies = [
+ "erly-erldist",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-otp-harness",
+ "erly-rpc",
+ "erly-rpc-tokio",
+ "erly-symbols",
+ "erly-sys",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "erly-system-info"
 version = "0.0.0"
 dependencies = [

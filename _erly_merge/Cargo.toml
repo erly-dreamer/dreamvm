@@ -62,6 +62,7 @@ members = [
     "crates/erly-supervisor-tokio",
     "crates/erly-sys",
     "crates/erly-sys-blocking",
+    "crates/erly-sys-tokio",
     "crates/erly-net-kernel",
     "crates/erly-net-kernel-blocking",
     "crates/erly-net-kernel-tokio",

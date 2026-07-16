@@ -2709,6 +2709,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-supervisor-tokio", 5),
         ("erly-sys", 4),
         ("erly-sys-blocking", 5),
+        ("erly-sys-tokio", 5),
         ("erly-net-kernel", 4),
         ("erly-net-kernel-blocking", 5),
         ("erly-net-kernel-tokio", 5),

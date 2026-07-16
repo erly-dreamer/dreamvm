@@ -136,8 +136,8 @@ the OTP type definition; `flag` arguments use the codec's typed
 - **Wire-format hardening / DoS resistance.** Per the trust
   model: this crate trusts its peer is cookie-authenticated.
   Adversarial-input handling is not a goal.
-- **Async surface.** Lives in the future `erly-sys-tokio`
-  crate (ADR 0028); out of domain for this blocking crate.
+- **Async surface.** Lives in the `erly-sys-tokio` crate
+  (shipped; ADR 0028); out of domain for this blocking crate.
 
 ### Known gaps (in-domain, not yet done)
 
