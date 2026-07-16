@@ -1,14 +1,13 @@
 //! The low-level bytecode VM facade.
 //!
-//! [`Vm`] loads `.beam` modules and executes exported functions either as one
-//! synchronous process with [`Vm::call`] or through the process scheduler with
-//! [`Vm::run_scheduled`]. It also provides the persistent scheduler seed used
-//! by DREAM's application embedding layer.
+//! [`Vm`] loads `.beam` modules and runs exported functions. Use [`Vm::call`]
+//! for a single process or [`Vm::run_scheduled`] for code that spawns, sends,
+//! or receives.
 //!
 //! Rust applications should normally use `dreamvm-native::Vm`. That facade
-//! adds VM lifecycle, typed messaging, native services, process handles, and
-//! graceful shutdown. Use this crate directly for one-shot bytecode execution,
-//! runtime tests, or lower-level embedding work.
+//! adds lifecycle management, typed messaging, native services, process
+//! handles, and graceful shutdown. Use this crate directly for one-shot
+//! bytecode execution, runtime tests, or low-level embedding.
 //!
 //! # Example
 //!
@@ -17,24 +16,28 @@
 //!
 //! let mut vm = Vm::new();
 //! vm.load("factorial.beam").unwrap();
-//! // Synchronous single-process execution:
+//! // Synchronous, single-process execution.
 //! let result = vm.call("factorial", "fact", &[Term::from(20i64)]).unwrap();
 //! // result == Term::from(2_432_902_008_176_640_000i64)
 //!
-//! // Scheduled execution supports spawn, send, and receive:
+//! // Scheduled execution supports spawn, send, and receive.
 //! vm.load("ring.beam").unwrap();
-//! let result = vm.run_scheduled("ring", "run", &[Term::from(100i64), Term::from(1000i64)]).unwrap();
+//! let result = vm
+//!     .run_scheduled(
+//!         "ring",
+//!         "run",
+//!         &[Term::from(100i64), Term::from(1000i64)],
+//!     )
+//!     .unwrap();
 //! // result == Term::from(10i64)
 //! ```
 //!
 //! # Cross-module loading
 //!
-//! Loaded modules are available to both execution paths. Before a scheduled
-//! call, use [`Vm::configure_code_path`] to supply directories or embedded
-//! archives for modules that should be loaded on demand. The stock CLI maps
-//! `--pa`, `--pz`, and `ERL_LIBS` into the same code-path mechanism.
-//!
-//! See `docs/crates/dreamvm.md` for the ownership and composition boundaries.
+//! Loaded modules are available to both execution paths. For scheduled code,
+//! [`Vm::configure_code_path`] can also supply directories or embedded
+//! archives whose modules are loaded on demand. The stock CLI maps `--pa`,
+//! `--pz`, and `ERL_LIBS` into this mechanism.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -43,10 +46,6 @@ pub use dreamvm_atom_table::{AtomLimit, AtomLimitError};
 pub use dreamvm_code_server::CodePath;
 pub use dreamvm_error::{Class, Exception};
 pub use dreamvm_term::{AtomIndex, ReprView, Term};
-
-// ---------------------------------------------------------------------------
-// Public: build_bif_table
-// ---------------------------------------------------------------------------
 
 /// Build the full merged BIF dispatch table.
 ///
@@ -238,19 +237,12 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 
     table
 }
-// ---------------------------------------------------------------------------
-// Internal: AtomLowerer adapter
-// ---------------------------------------------------------------------------
-
 /// Adapter that makes [`dreamvm_atom_table::AtomTable`] implement
 /// [`dreamvm_ir::AtomLowerer`].
 ///
-/// `lower_atom` panics on cap-exceeded (the by-construction runtime entry).
-/// `try_lower_atom` -- the entry the IR-lowering pass uses on the loader /
-/// user-bytecode path -- surfaces the table's interning error as
-/// [`dreamvm_ir::IrError::AtomLowering`] so a malformed `.beam` degrades to a
-/// typed error rather than crashing the VM (see `docs/stewardship/
-/// resilience.md`).
+/// Runtime-owned atoms use the infallible entry point. Atoms read from a
+/// `.beam` file use `try_lower_atom`, which preserves admission failures as
+/// [`dreamvm_ir::IrError::AtomLowering`].
 struct TableLowerer<'a>(&'a dreamvm_atom_table::AtomTable);
 
 impl<'a> dreamvm_ir::AtomLowerer for TableLowerer<'a> {
@@ -270,12 +262,7 @@ impl<'a> dreamvm_ir::AtomLowerer for TableLowerer<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ModuleStore
-// ---------------------------------------------------------------------------
-
-/// Internal: stores both the raw `ModuleRepr` (for inspection) and the
-/// lowered `DreamModule` (for execution), keyed by module-name `AtomIndex`.
+/// Stores the parsed and lowered forms of each loaded module.
 struct ModuleStore {
     by_name: HashMap<AtomIndex, (dreamvm_loader::ModuleRepr, dreamvm_ir::DreamModule)>,
 }
@@ -288,21 +275,14 @@ impl ModuleStore {
     }
 }
 
-// ---------------------------------------------------------------------------
-// VmError
-// ---------------------------------------------------------------------------
-
-/// Top-level VM error type. Wraps errors from the lower layers.
-///
-/// Variants carry enough detail for `dreamvm-cli` to produce a clean error
-/// message without further introspection.
+/// An error returned while loading or running BEAM code.
 #[derive(Debug, thiserror::Error)]
 pub enum VmError {
-    /// `.beam` parse or validation failure, wrapping `dreamvm-loader`'s error.
+    /// A `.beam` file could not be read or validated.
     #[error("load error: {0}")]
     LoadError(#[from] dreamvm_loader::LoaderError),
 
-    /// IR lowering failure, wrapping `dreamvm-ir`'s error.
+    /// A loaded module could not be lowered for execution.
     #[error("IR lowering error: {0}")]
     IrError(#[from] dreamvm_ir::IrError),
 
@@ -331,19 +311,10 @@ pub enum VmError {
     #[error("scheduler error: {0}")]
     SchedulerError(String),
 
-    /// The atom table refused to intern a module or function name -- the
-    /// table reached its `+t` cap, or the name exceeded BEAM's 255-byte
-    /// limit. Surfaced as a typed error (not a panic) because the name is
-    /// user-supplied (a loaded `.beam`'s module name, or a caller-supplied
-    /// `function` string), and `resilience.md` forbids panicking the VM on
-    /// user input. Matches OTP, which fails the operation and keeps running.
+    /// The atom table reached its configured limit or rejected an atom name.
     #[error("atom table error: {0}")]
     AtomTableError(#[from] dreamvm_atom_table::AtomTableError),
 }
-
-// ---------------------------------------------------------------------------
-// Vm
-// ---------------------------------------------------------------------------
 
 /// Runtime-free state used to assemble a persistent scheduler.
 ///
@@ -439,27 +410,16 @@ impl SchedulerSeed {
 pub struct Vm {
     seed: SchedulerSeed,
     bif_table: dreamvm_bif_erlang::BifTable,
-    /// Current-thread tokio runtime kept alive for the VM's lifetime.
+    /// Current-thread Tokio runtime kept alive for the VM's lifetime.
     ///
-    /// The async BIFs (`gen_tcp:*`, `ssl:*`) resolve the ambient runtime via
-    /// `tokio::runtime::Handle::current()` and `block_on` their futures. The
-    /// scheduler loop runs synchronously on the calling thread (not as a
-    /// runtime worker task), so we enter this runtime's handle around the
-    /// execution paths (`call`, `run_scheduled`) with `handle().enter()`.
-    /// That makes `Handle::current()` resolve while keeping the executing
-    /// thread a non-worker thread, where `block_on` is valid.
-    ///
-    /// A `current_thread` runtime is sufficient for async I/O because the
-    /// scheduler drives its leaf futures on this thread. Blocking BIF work uses
-    /// Tokio's separate blocking pool and resumes through the scheduler's trap
-    /// path. `block_on` on a `current_thread` runtime entered via its `Handle`
-    /// is valid on this non-worker thread and drives a future inline.
+    /// The execution methods enter this runtime so trapped I/O and blocking
+    /// work can find an ambient handle. They still run on the caller's thread,
+    /// outside a Tokio worker task.
     runtime: tokio::runtime::Runtime,
 }
 
 impl Vm {
-    /// Construct a new VM with empty module registry and the standard BIF
-    /// inventory pre-registered.
+    /// Construct an empty VM with the standard BIF inventory.
     ///
     /// No background threads are started. The atom table is initialised with
     /// OTP's default 1M-atom cap. The BIF inventory contains every BIF
@@ -505,22 +465,12 @@ impl Vm {
         }
     }
 
-    /// Configure the code search path for lazy module loading in `run_scheduled`.
+    /// Configure the code search path for scheduled execution.
     ///
-    /// Sets the directories that the scheduler's auto-load hook searches
-    /// when a cross-module call targets a not-yet-loaded module. On a
-    /// `ModuleNotLoaded` miss the scheduler calls `ensure_module_loaded`, which
-    /// resolves `<module>.beam` on these directories, loads it, and re-runs the
-    /// call -- matching the behaviour of `erl -pa <dir>` and the DREAM daemon.
-    ///
-    /// **When to call this**: before [`Vm::run_scheduled`] when the entry MFA
-    /// calls into modules other than those already loaded with [`Vm::load`].
-    /// Examples: a `gen_server` client that calls `gen_server:start_link/3`
-    /// (which pulls in `gen` and `proc_lib`); a workload that calls helper
-    /// modules in a sibling directory.
-    ///
-    /// The `dreamvm-cli` `run` subcommand calls this automatically, wiring the
-    /// `--pa`/`--pz`/`ERL_LIBS`/`dream.toml [code] paths` flags into it.
+    /// When a cross-module call targets a module that has not been loaded, the
+    /// scheduler searches this path for `<module>.beam`, loads it, and retries
+    /// the call. This is the same mechanism used for the CLI's `--pa`, `--pz`,
+    /// `ERL_LIBS`, and configured code paths.
     ///
     /// Replaces any previously-configured path in full.
     pub fn configure_code_path(&mut self, path: dreamvm_code_server::CodePath) {
@@ -535,10 +485,8 @@ impl Vm {
 
     /// Load a `.beam` file into the module registry.
     ///
-    /// Delegates to `dreamvm-loader` for parsing and validation, then
-    /// lowers the result through `dreamvm-ir` into a `DreamModule` ready
-    /// for execution. Both the raw `ModuleRepr` (for inspection) and the
-    /// lowered `DreamModule` (for execution) are stored.
+    /// The file is parsed, validated, lowered for execution, and registered by
+    /// its module name.
     ///
     /// Loading the same module twice replaces the prior entry in this facade's
     /// private module map. Coordinated hot-code loading belongs to
@@ -567,10 +515,9 @@ impl Vm {
 
     /// Parse and load a `.beam` image from raw bytes.
     ///
-    /// Equivalent to [`Vm::load()`] but consumes an in-memory byte slice
-    /// instead of reading from the filesystem. Used by test infrastructure
-    /// that embeds `.beam` bytes via `include_bytes!` and by the OTP
-    /// fixture loader in `dreamvm-test-fixtures`.
+    /// This is equivalent to [`Vm::load`] but reads from memory instead of the
+    /// filesystem. It is useful with `.beam` files embedded by
+    /// [`include_bytes!`].
     ///
     /// # Errors
     ///
@@ -589,14 +536,11 @@ impl Vm {
         Ok(())
     }
 
-    /// Call an exported function by module:function/arity.
+    /// Call an exported function by module, function, and argument list.
     ///
-    /// Looks up the module in the registry, interns the module and function
-    /// name atoms, and runs the interpreter to completion on the calling
-    /// thread. Returns the result term from `X[0]` on normal return.
-    ///
-    /// This method runs synchronously on the calling thread without involving
-    /// the process scheduler. It constructs one `Process` per call.
+    /// The function runs synchronously as one process on the calling thread.
+    /// Use [`Vm::run_scheduled`] if the code spawns processes or communicates
+    /// through mailboxes.
     ///
     /// # Errors
     ///
@@ -628,14 +572,8 @@ impl Vm {
 
         let arity = args.len() as u32;
 
-        // Seed the cross-module resolution table so the called body can resolve
-        // + apply CROSS-MODULE closures and make cross-module calls (e.g.
-        // `lists:foldr(fun(X, A) -> ... end, 0, L)` where the closure is defined
-        // in the caller's module). Without this `dreamvm_interp::call_function`
-        // ran with an empty `module_table` and a cross-module closure apply
-        // raised `undef` -- the bug the ssh-kexinit lane filed. This mirrors
-        // `run_scheduled`'s `register_module` loop (the scheduler path); the
-        // table is built lazily here so the scheduler hot path is untouched.
+        // Single-process calls still need every explicitly loaded module for
+        // cross-module calls and closure application.
         let module_table = self.build_module_table();
 
         dreamvm_interp::call_function_with_modules::<dreamvm_interp::LatencyPolicy>(
@@ -658,12 +596,7 @@ impl Vm {
     /// Build the cross-module resolution table for the single-process
     /// [`Vm::call`] path.
     ///
-    /// Maps each loaded module's name `AtomIndex` to an `Arc<DreamModule>`,
-    /// matching the table the scheduler builds via `register_module` in
-    /// [`Vm::run_scheduled`]. The `DreamModule` is stored by value in the
-    /// registry, so each module is cloned into a fresh `Arc` here -- the same
-    /// clone `run_scheduled` performs. Built lazily per `call` (no shared
-    /// cached table), so the scheduler hot path is not touched.
+    /// The table is built per call because module loads can replace entries.
     fn build_module_table(
         &self,
     ) -> std::sync::Arc<HashMap<AtomIndex, std::sync::Arc<dreamvm_ir::DreamModule>>> {
@@ -677,14 +610,10 @@ impl Vm {
         std::sync::Arc::new(table)
     }
 
-    /// Spawn an entry process and drive the multi-process scheduler to completion.
+    /// Spawn an entry process and drive the scheduler until it exits.
     ///
-    /// Loads the named function as a process into the `dreamvm-sched` scheduler,
-    /// drives all spawned processes (spawn/send/receive) until the pool drains,
-    /// and returns the entry process's result (`X[0]` on normal return).
-    ///
-    /// Use this instead of [`Vm::call()`] when the function uses `spawn/3`,
-    /// `send` (`!`), or `receive`. `Vm::call()` runs a single process without
+    /// Use this instead of [`Vm::call`] when the function uses `spawn/3`, send
+    /// (`!`), or `receive`. [`Vm::call`] runs a single process without
     /// a scheduler and cannot service inter-process communication.
     ///
     /// # Errors
@@ -761,16 +690,11 @@ impl Vm {
 
     /// Build a scheduler seeded with this VM's boot state for persistent use.
     ///
-    /// The [`Vm::run_scheduled`] boot wiring WITHOUT the entry spawn / run: a
-    /// fresh scheduler, this VM's code path (incl. the embedded-OTP byte source),
-    /// every loaded module registered for cross-module dispatch, and the OTP
-    /// logger ETS primed. The caller keeps the scheduler alive on a dedicated
-    /// thread (a `run_one` + idle-park loop) and hands off a `Node` -- that
-    /// persistent-boot wrapper lives in `dreamvm-host-runtime`
-    /// (`SchedulerRuntime::spawn`, layer 8, where `Node` lives), since a `Node` cannot
-    /// be named from this layer-7 crate. `&self` is untouched -- the scheduler is
-    /// seeded from clones, so a `Vm` can still serve stateless [`Vm::call`] and
-    /// can seed more than one persistent scheduler.
+    /// The scheduler receives this VM's code path, loaded modules, atom table,
+    /// and logging backend. It does not receive an entry process; the host
+    /// runtime keeps it alive and decides what to start. Building a scheduler
+    /// does not consume the VM, and more than one scheduler may be seeded from
+    /// the same state.
     ///
     /// This is hidden because it is runtime plumbing rather than the embedding
     /// API. Applications use `dreamvm-native::Vm::start`.
