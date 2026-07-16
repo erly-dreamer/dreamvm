@@ -70,6 +70,13 @@ ADR 0029 owns the architecture. Task guides live in
   application-aware migration; do not bake one deployment topology into the
   VM-local runtime. Fixed local clusters remain the narrow in-process
   composition.
+- **Distributed-spawn cleanup budget.** Bound VM-shared cleanup retained after
+  a linked or monitored requester exits or abandons while its peer remains
+  connected without replying. Cleanup cannot be evicted or timed out silently:
+  overflow must tear down and quarantine the owning peer so nodedown resolves
+  target-side relationships. Make the bound part of the VM resource contract,
+  carry overflow through both scheduler-owned and direct connection drivers,
+  and test that registry memory stays finite under a non-replying peer.
 - **Mixed-language assembly blockers.** Keep the checked Rust, Mix, rebar3,
   and Gleam development and embedding paths working. Defer broad production
   packaging until the VM, SDK, and performance work is settled. Later work

@@ -64,6 +64,11 @@ that intentionally drive one peer without a node coordinator. It applies
 process-owned monitor completions but has no off-VM channel registry; channel
 completions therefore require the scheduler-facing path. New process behavior
 must stay equivalent across both paths or retire the older path explicitly.
+`ApplyOutcome` carries connection work produced while applying an initiator-side
+distributed-spawn reply. `PeerConnection::route_events` executes those actions
+on the connection that delivered the reply; a caller that invokes
+`apply_events_to_table` directly must do the same rather than expecting a
+process-table queue to perform transport cleanup later.
 
 `dreamvm-distribution` records the wire-side halves of links and monitors so a
 node coordinator can send the correct reverse signal when a local process
