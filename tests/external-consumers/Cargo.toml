@@ -7,4 +7,5 @@ members = [
     "native-capability-requester",
     "beam-capability-requester",
     "embedded-child-tools",
+    "test-facade-consumer",
 ]

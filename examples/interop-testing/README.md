@@ -10,6 +10,11 @@ The second test shows the durable-fixture path. It loads DREAM's committed
 shape for larger modules and compatibility tests where the reference bytes
 must not be produced by the VM under test.
 
+The third test removes every OTP discovery path and matches
+`TestVmError::NoOtpRoot`. Setup failures are typed, so a test can distinguish a
+missing toolchain from a failure in the module under test without parsing an
+error message.
+
 ## Prerequisites
 
 - the Rust toolchain pinned by DREAM's `rust-toolchain.toml`;
@@ -33,6 +38,10 @@ test result: ok. 3 passed; 0 failed
 `PATH` for its OTP root. It uses the compiler modules from that tree inside
 DREAM; it does not invoke `erlc`. The committed factorial test uses
 `Vm::new()` and needs no installed OTP at runtime.
+
+Choose `LiveVm` when registered processes or mailbox state must survive across
+several operations. Choose `Vm` for self-contained module calls; every call
+gets a fresh scheduler, so processes do not carry over to the next call.
 
 The native library has one runtime dependency, `dreamvm-native`. Tests add the
 public `dreamvm-test` facade. DREAM's crates are not published yet, so this

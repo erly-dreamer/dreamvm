@@ -59,6 +59,10 @@ Layer + integrity gates (wired into `just gate`):
 
 External example gates (wired into preflight and exposed as `just` recipes):
 
+- `check-sdk-consumer` -- compile and test the public Rust facade from
+  standalone consumer workspaces. It covers the default, native-only, and
+  feature-unified application shapes, a test helper that depends only on
+  `dreamvm-test`, and the Rust-first examples.
 - `check-supervised-counter`, `check-erlang-interop`,
   `check-native-extension`, and `check-gleam-interop` -- assemble the checked
   mixed-language examples with the pinned producer tools. The Erlang, native

@@ -98,8 +98,8 @@ mod stub;
 pub use dreamvm::{Term, VmError};
 /// Structured failure from an eval performed through [`LiveVm`].
 pub use dreamvm_host_runtime::EvalError;
-/// The VM-scoped handle returned by [`stub_server`].
-pub use dreamvm_host_runtime::ProcessHandle;
+/// Host handles exposed by [`LiveVm`] and [`stub_server`].
+pub use dreamvm_host_runtime::{Node, ProcessHandle};
 /// Associate a typed request with the reply its server returns.
 pub use dreamvm_messaging::traits::Request;
 /// Codec traits and term views used by the test facade.
@@ -108,6 +108,9 @@ pub use dreamvm_nif::{ConvError, Decode, DecodeRef, Encode, TermBuilder, TermRef
 pub use dreamvm_test_harness::OracleParseError;
 /// The `#[dreamvm_test::test]` attribute (see [`Vm::boot_test`]).
 pub use dreamvm_test_macro::test;
+/// Canonical BEAM identities returned by [`LiveVm::sink`] and
+/// [`LiveVm::sink_pid`].
+pub use erly_symbols::{Atom, Pid};
 /// A persistent VM for process and message tests.
 pub use live::LiveVm;
 /// A module compiled from inline Erlang source.
@@ -317,8 +320,10 @@ impl Vm {
     /// # Errors
     ///
     /// Returns [`TestVmError::NoOtpRoot`] when OTP discovery fails,
-    /// [`TestVmError::NoElixirRoot`] when Elixir discovery fails, or
-    /// [`TestVmError::EmptyOtpRoot`] when no usable code directories are found.
+    /// [`TestVmError::NoElixirRoot`] when Elixir discovery fails,
+    /// [`TestVmError::EmptyOtpRoot`] when the selected OTP root has no usable
+    /// code directories, or [`TestVmError::EmptyElixirRoot`] when the selected
+    /// Elixir root has no `lib/elixir/ebin` directory.
     pub fn with_elixir() -> Result<Self, TestVmError> {
         let otp = otp_root()?;
         let elixir = resolve_elixir_root().ok_or(TestVmError::NoElixirRoot)?;

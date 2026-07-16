@@ -780,6 +780,11 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         .iter()
         .find(|package| package.name.as_str() == "beam-capability-requester")
         .ok_or_else(|| "external consumers must include beam-capability-requester".to_owned())?;
+    let test_facade = fixture
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == "test-facade-consumer")
+        .ok_or_else(|| "external consumers must include test-facade-consumer".to_owned())?;
 
     let dependencies = |package: &cargo_metadata::Package| {
         package
@@ -873,6 +878,14 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         return Err(format!(
             "BEAM capability fixture must request only the additive beam feature; default_features={}, features={:?}",
             beam_sdk.uses_default_features, beam_sdk.features
+        ));
+    }
+
+    let test_facade_dependencies = dependencies(test_facade);
+    let expected_test_facade = HashSet::from([("dreamvm-test".to_owned(), DependencyKind::Normal)]);
+    if test_facade_dependencies != expected_test_facade {
+        return Err(format!(
+            "test facade consumer must depend only on dreamvm-test; found {test_facade_dependencies:?}"
         ));
     }
 

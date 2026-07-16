@@ -21,8 +21,8 @@ This encodes as an Erlang map with atom keys:
 %{id: 42, display_name: "Ada", avatar: <<...>>}
 ```
 
-Most native code needs only `use dreamvm_native::prelude::*`. The component
-crate that implements this API is `dreamvm-nif`.
+Most native code needs only `use dreamvm_native::prelude::*`. Less common
+codec types are available from `dreamvm_native::codec`.
 
 ## Choose a wire shape
 
@@ -301,6 +301,8 @@ a binary, a byte list, nested iolists, and a binary improper tail, then flattens
 the result into owned bytes:
 
 ```rust
+use dreamvm_native::codec::IoData;
+
 fn consume(body: IoData) -> Vec<u8> {
     body.into_vec()
 }
@@ -311,6 +313,8 @@ to borrow the flattened bytes. When a function accepts iodata and returns one
 binary, `into_bytes()` moves the flattened allocation into the binary wrapper:
 
 ```rust
+use dreamvm_native::codec::{Bytes, IoData};
+
 fn normalize(body: IoData) -> Bytes {
     body.into_bytes()
 }
@@ -428,16 +432,18 @@ parsing that string. Use `error.kind()` to distinguish the reason:
 Match the kind and path in protocol tests when the distinction matters:
 
 ```rust
-assert!(matches!(
-    result.as_ref().map_err(ConvError::kind),
-    Err(ConvErrorKind::MissingKey { key: "display_name" })
-));
+use dreamvm_native::codec::{ConvError, ConvErrorKind, ConvErrorPathSegment};
 
-assert!(matches!(
-    result.as_ref().map_err(ConvError::path_segments),
-    Err([ConvErrorPathSegment::Field("profile"),
-         ConvErrorPathSegment::Field("display_name")])
-));
+fn is_missing_display_name(error: &ConvError) -> bool {
+    matches!(
+        error.kind(),
+        ConvErrorKind::MissingKey { key: "display_name" }
+    ) && matches!(
+        error.path_segments(),
+        [ConvErrorPathSegment::Field("profile"),
+         ConvErrorPathSegment::Field("display_name")]
+    )
+}
 ```
 
 At a BIF boundary, all conversion failures become `error:badarg`, matching the
@@ -469,5 +475,3 @@ paths apply the owning VM's atom limit. The host path returns
   a message.
 - [Coming from Rust](11-coming-from-rust.md) puts terms, processes, and failure
   handling together.
-- Codec behavior is pinned by `crates/dreamvm-nif/tests` and the public facade
-  smoke test in `crates/dreamvm-native/tests/one_dependency_smoke.rs`.

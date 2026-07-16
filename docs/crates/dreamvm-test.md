@@ -133,8 +133,10 @@ The stateless facade loads it directly; the persistent facade uses
 ## Typed protocols
 
 The crate re-exports `Encode`, `Decode`, `Request`, the codec term views, and
-the types needed by its examples. Tests therefore use the same term conversion
-and request-to-reply association as application code.
+the public types returned by its helpers. `Node`, `ProcessHandle`, `Atom`, and
+`Pid` remain nameable without adding an implementation crate. Tests therefore
+use the same term conversion, identities, and request-to-reply association as
+application code.
 
 `stub_server::<R>` accepts a `FnMut(R) -> R::Reply`, starts it under a registered
 atom, and returns a VM-scoped `ProcessHandle`. Mailbox delivery, registration,
