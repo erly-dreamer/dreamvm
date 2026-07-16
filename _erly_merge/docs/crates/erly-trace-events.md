@@ -41,10 +41,10 @@ in `lib/kernel/src/trace.erl:581-586` and emitted from
 `erl_gc.c:3767`), and
 `~/github/erlang/otp/erts/emulator/beam/erl_trace.c` (canonical
 reference for the per-tag payload shapes; load-bearing emitter
-functions include `trace_send` ~767, `trace_receive` ~846,
-`trace_seq_trace` ~980, `erts_trace_call` ~1158,
-`trace_proc_spawn` ~1383, `trace_gc` ~1439, `trace_port_send`
-~2220, `trace_sched_ports` ~2299 -- comments above each
+functions include `trace_send` ~777, `trace_receive` ~854,
+`seq_trace_output_generic` ~968, `erts_call_trace` ~1173,
+`trace_proc_spawn` ~1384, `trace_gc` ~1439, `trace_port_send`
+~2221, `trace_sched_ports` ~2299 -- comments above each
 `trace_*` function are authoritative). The OTP `erlang:trace/3`
 man page documents the
 external contract; where doc and source disagree, the source
@@ -173,10 +173,11 @@ file framing itself is a borrowed view.
 The crate reads from a `&[u8]`. File I/O, mmap, and
 streaming-from-socket live in the caller per the sans-io
 discipline (ADR 0002). Tools that need to stream a multi-GB
-trace file without loading it whole will get a streaming
-adapter (`erly-trace-events-blocking` or similar) when a
-caller surfaces the need; v0.1 covers the in-memory case
-which is the common shape for replay and post-mortem tools.
+trace file without loading it whole, or pull from a live
+`dbg:trace_port(ip, ...)` TCP source, compose with
+`erly-tracer-client`, which drives the identical wire format
+from any `Read` source (`BufReader<File>` for on-disk files,
+`TcpStream` for the IP trace port).
 
 ### Output shape
 
@@ -641,10 +642,6 @@ pub enum TraceError {
     /// property list, a `call` MFA tuple that was not 3-arity).
     InvalidTagPayload { tag: &'static str, detail: &'static str },
 
-    /// The tracee element of a `{trace, ...}` tuple was
-    /// neither a pid nor a port.
-    InvalidTracee,
-
     /// A `{trace, ...}` or `{trace_ts, ...}` tuple carried a
     /// tag atom not in the known set for this OTP version.
     /// Distinct from `UnknownTraceShape`: the outer tuple
@@ -653,6 +650,19 @@ pub enum TraceError {
     UnknownTraceTag {
         tag: String,
     },
+
+    /// The tracee element of a `{trace, ...}` tuple was
+    /// neither a pid nor a port.
+    InvalidTracee,
+
+    /// An integer term could not be represented in the target
+    /// numeric type. Fires for `BigInt` values that exceed
+    /// `i64`, in-range `i64` values that exceed the target
+    /// type (e.g. negative `i32` decoded as `u32` for a
+    /// timestamp component), or in-range small integers that
+    /// fall outside the target type's valid range. Carries the
+    /// field context and a `TermDescription` for diagnostics.
+    IntegerOverflow { context: &'static str, term: TermDescription },
 }
 ```
 
@@ -673,8 +683,11 @@ conversion is needed at this layer.
   surface.
 - **Live trace subscription.** The crate parses bytes; it does
   not call `erlang:trace/3` on a live node, install tracer
-  NIFs, or stream from `dbg:trace_port(ip, ...)`. Live
-  subscription is `erly-cluster::trace`'s domain.
+  NIFs, or own a TCP socket. Active subscription (recipe
+  encoding, `dbg:tracer` / `dbg:tp` / `dbg:p` setup) is
+  `erly-trace-blocking` / `erly-trace-tokio`'s domain;
+  passive reads from a `dbg:trace_port(ip, ...)` TCP source
+  are `erly-tracer-client`'s domain.
 - **Trace rendering.** No `Display` for `TraceEvent` that emits
   the `dbg`-style human-readable line. Callers wanting that
   format render their own; the typed value is the substrate
@@ -684,10 +697,9 @@ conversion is needed at this layer.
   `ExceptionClass`, `SendTarget`) so callers can compose their
   own line renderers without re-implementing atom quoting.
 - **File / stream I/O.** Sans-io per ADR 0002. The crate
-  consumes `&[u8]`; callers own the I/O policy. A streaming
-  adapter (`erly-trace-events-blocking` or similar) lands as
-  a separate crate when a tool builder wants to consume a
-  multi-GB file without loading it whole.
+  consumes `&[u8]`; callers own the I/O policy. Streaming
+  from a `Read` source (multi-GB file via `BufReader<File>`,
+  live TCP via `TcpStream`) is `erly-tracer-client`'s domain.
 - **Tracer-NIF authoring.** Writing custom Erlang tracers (the
   `erl_tracer` callback module shape) is an Erlang concern;
   this crate reads what tracers emit, it does not host them.
@@ -700,42 +712,30 @@ conversion is needed at this layer.
   `process_dump`) is a tracer-side feature; we surface its
   *effects* on the event stream (via `Call.extra` etc.) but do
   not compile match specs.
-- **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
-
-### Deferred (with engineering reason)
-
 - **`call_count` / `call_time` / `call_memory` summaries.** The
   `erlang:trace_pattern(_, true, [call_count])` family does not
   emit per-call events; the data lives on the live VM and is
   read out via `erlang:trace_info/2`. A trace *file* never
-  carries it. If a future use case wants to ingest a snapshot
-  of those counters, that is a different shape than the trace
-  port format and lands as a separate crate when the need
-  surfaces. *Engineering reason:* not present in the binary
-  trace file format; not the same shape.
-- **The `ip` trace port.** `dbg:trace_port(ip, _)` writes a
-  TCP-streamed shape that the `dbg` client reads identically to
-  a file. The shape is the same Op/Size frames, so v0.1's
-  parser is byte-compatible -- but the caller story (TCP
-  stream rather than disk file) is different and the streaming
-  adapter is the missing piece. *Engineering reason:* sans-io
-  by design; the streaming adapter has not landed yet.
-- **Non-distributed-node pids (creation=0): resolved.** ADR 0012
-  relaxed `erly-symbols::Pid::new` to accept creation=0; OTP emits
-  creation=0 deliberately for local-encoding fast paths and for
-  non-distributed nodes. Traces from non-distributed nodes now
-  decode cleanly. The fixture generator still uses `-sname` because
-  it produces fixtures more representative of typical production
-  recordings, not because creation=0 fails.
+  carries it. The wire shape is different from the trace-port
+  frame format this crate reads; if a future caller wants to
+  ingest those counters, a separate crate owns the new shape.
+- **Parallel iteration / chunked decode.** The frame format is
+  inherently sequential (no synchronisation marker), so
+  parallelism would need a per-byte resync strategy that the
+  format does not support. Stays single-threaded.
+- **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
+
+### Deferred (with engineering reason)
+
 - **Older trace-file dialects (pre-OTP-22).** Trace tag set is
   effectively stable from OTP 22 forward; older OTP versions
   emit subtly different tag spellings (e.g. `gc_start` vs
   `gc_minor_start`/`gc_major_start`). v0.1 targets OTP 26+;
-  back-compat surfaces as `UnknownTraceShape` and is deferred
-  until a caller surfaces the need (per the
-  `mise.toml`-pinned toolchain discipline). *Engineering
+  back-compat surfaces as `UnknownTraceShape`. *Engineering
   reason:* fixture corpus for older OTP releases is not yet
-  built.
+  built; decoding the older dialects without committed
+  fixtures risks shipping parsers tuned to a single observed
+  shape.
 - **Cross-OTP-version differential.** The oracle runs against
   the `mise.toml`-pinned OTP. Cross-version validation is
   deferred per the `erly-beam-diff` precedent (multi-toolchain
@@ -747,25 +747,14 @@ conversion is needed at this layer.
   infrastructure is not yet wired into the workspace; the
   proptest covering "never panics on any byte sequence" is the
   v0.1 substitute.
-- **Streaming over `Read`.** A `frames_from_read(reader: impl
-  Read)` adapter is plausible but couples the crate to `std::io`
-  in a way that the sans-io discipline declines at the base
-  layer. *Engineering reason:* belongs in an adapter crate per
-  ADR 0002; lands when a streaming caller surfaces the need.
-- **Parallel iteration / chunked decode.** The frame format is
-  inherently sequential (no synchronisation marker), so
-  parallelism would need a per-byte resync strategy. Single-
-  threaded. *Engineering reason:* the format does not permit
-  safe seek-and-resync from an arbitrary position without
-  upstream-format support.
 
 ## Definition of done for v0.1
 
 - `Frame`, `TraceEvent`, `TraceMessage`, `SeqTraceMessage`,
-  `Tracee`, `Timestamp`, `TraceEventKind`, `Mfa`, `MfaArgs`,
-  `SendTarget`, `PortRunningWhat`, `ExceptionClass`, `GcInfo`,
-  `SeqLabel`, `SeqSerial`, `SeqTraceInfo`, `SeqEndpoint`
-  implemented.
+  `Tracee`, `Timestamp`, `TimestampUnit`, `TraceEventKind`,
+  `Mfa`, `ReceiveMessage`, `SendTarget`, `PortRunningWhat`,
+  `ExceptionClass`, `GcInfo`, `SeqLabel`, `SeqSerial`,
+  `SeqTraceInfo`, `SeqEndpoint` implemented.
 - `frames`, `parse_event`, and `events` implemented; total over
   input shape; never panic on user input; return `Result` for
   recoverable errors.
@@ -894,6 +883,12 @@ exposed via `TraceEvent::Drop(N)` with the count.
   Definition of done). Tests assert per-fixture: frame count,
   drop count, per-event tag distribution, presence of
   `Timestamp` where the trace was captured with `timestamp`.
+  The fixture generator runs the OTP node with `-sname`; this
+  produces fixtures representative of typical production
+  recordings, not a workaround for `creation=0` failures
+  (ADR 0012 relaxed `erly-symbols::Pid::new` to accept
+  `creation=0`, so traces from non-distributed nodes decode
+  cleanly too).
 - **Differential oracle.** Per ADR 0008. Probe drives
   `dbg:trace_client(file, _)` and emits a per-event TOML
   digest; our parser's output matches. Regenerate via
@@ -944,13 +939,15 @@ persisted.
 
 All public event types derive `Hash` (`TraceEvent`, `TraceMessage`,
 `SeqTraceMessage`, `Tracee`, `Timestamp`, `TraceEventKind`,
-`ReceiveMessage`, `Mfa`, `MfaArgs`, `SendTarget`, `PortRunningWhat`,
+`ReceiveMessage`, `Mfa`, `SendTarget`, `PortRunningWhat`,
 `ExceptionClass`, `GcInfo`, `SeqLabel`, `SeqTraceInfo`, `SeqSerial`,
 `SeqEndpoint`). This cascades cleanly: every embedded type already
 has `Hash` -- `Term` via `EtfFloat`'s `to_bits()`-based manual impl,
 identity types (`Atom`, `Pid`, `Port`, `Ref`, `NodeName`) via their
-own derives or manual impls. `TraceError` does not derive `Hash`
-(errors are transient, not stored).
+own derives or manual impls. `TimestampUnit` also derives `Hash`
+(it is a unit enum rather than an event type, but callers storing
+it alongside event data get the trait for free). `TraceError` does
+not derive `Hash` (errors are transient, not stored).
 
 `Timestamp` additionally derives `PartialOrd` and `Ord`. Since the
 three variants are not cross-comparable (different units, different
