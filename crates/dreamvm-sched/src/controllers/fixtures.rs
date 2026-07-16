@@ -21,7 +21,8 @@
 //! per-`Scheduler` because it embeds the caller's `atom_table` + `bif_table`
 //! references in the resulting `DreamModule`.
 //!
-//! See `docs/design/sched-decomposition.md` Phase 2.
+//! The fixtures live with the OTP controllers they support; see
+//! `docs/design/sched-decomposition.md` for the scheduler crate layout.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};

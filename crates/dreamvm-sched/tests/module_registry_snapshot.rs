@@ -1,19 +1,18 @@
-//! Chunk 5 snapshot-discipline test: `ModuleRegistry` reader-snapshot invariant.
+//! `ModuleRegistry` reader-snapshot invariant.
 //!
-//! `docs/design/scheduler-environment-decomposition.md` Chunk 5 codifies the
-//! OTP code-index reader-snapshot contract in `Environment::modules`:
+//! `docs/design/scheduler-environment-decomposition.md` describes the OTP
+//! code-index reader-snapshot contract in `Environment::modules`:
 //!
-//!   A dispatch-table snapshot taken before a `register_module` call sees the
-//!   OLD table consistently -- the new module is not visible to a snapshot that
-//!   was cloned before the write lock was acquired.
+//! A dispatch-table snapshot taken before `register_module` keeps a consistent
+//! old view. A module published later is not visible through that snapshot.
 //!
 //! This test verifies that invariant directly without scheduling any BEAM
-//! processes: it clones a dispatch snapshot, registers a new module via
-//! `Scheduler::register_module`, then confirms:
-//!   1. The pre-register snapshot is unchanged (old view).
-//!   2. A fresh `module_table()` snapshot sees the new module (new view).
+//! processes: it clones a dispatch snapshot, registers a new module through
+//! `Scheduler::register_module`, then checks that the old snapshot is unchanged
+//! and a fresh snapshot sees the module.
 //!
-//! Single-threaded because `Scheduler` is PS (per-scheduler, not `Sync`).
+//! The test is single-threaded because a `Scheduler` is owned by one scheduler
+//! thread rather than implementing `Sync`.
 //! The invariant under test is purely structural: that `Arc::clone` of the
 //! dispatch table is atomic and that a swap inside `ModuleRegistry` leaves
 //! previously-cloned Arcs pointing to the immutable old map.

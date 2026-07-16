@@ -1,7 +1,7 @@
 //! Module-level helper functions for the scheduler run loop.
 //!
-//! Moved from `lib.rs` as part of Phase 5 of the `dreamvm-sched` god-object
-//! decomposition. See `docs/design/sched-decomposition.md` Phase 5.
+//! These helpers support slot execution without owning scheduler state. See
+//! `docs/design/sched-decomposition.md` for the crate's ownership layout.
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::DreamModule;
@@ -16,10 +16,9 @@ use erly_symbols::Pid as ErlPid;
 
 /// Adapter that lets the scheduler lower a freshly-loaded `ModuleRepr` to a
 /// `DreamModule` using its own atom table when an on-demand code load resolves
-/// a `.beam` off the code path. Mirrors the `TableLowerer` in `dreamvm` and the
-/// `IrAtomLowerer` in the CLI; the IR-lowering trait lives in `dreamvm-ir` so
-/// each crate that lowers supplies its own thin adapter (no shared crate needed
-/// for a one-method wrapper).
+/// a `.beam` off the code path. The IR-lowering trait lives in `dreamvm-ir`;
+/// each crate that lowers code supplies the adapter for its own atom-table
+/// owner.
 pub(crate) struct SchedAtomLowerer<'a>(pub(crate) &'a AtomTable);
 
 impl dreamvm_ir::AtomLowerer for SchedAtomLowerer<'_> {
