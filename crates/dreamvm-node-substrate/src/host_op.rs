@@ -243,10 +243,13 @@ impl PartialEq for QuiescenceAck {
 
 impl Eq for QuiescenceAck {}
 
-/// Result of applying a process-owned effect on the scheduler thread.
+/// Result of handling a process-owned effect on the scheduler thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessEffectOutcome {
-    /// A link or monitor was applied.
+    /// The effect completed without a return value.
+    ///
+    /// For deferred monitor and timer creation, this acknowledges preparation;
+    /// the process home still has to queue the matching commit.
     Done,
     /// A deferred link validated; `commit` is false when the link already
     /// existed and must be left untouched.

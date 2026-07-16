@@ -414,6 +414,19 @@ Request/reply operations clean up the work governed by their explicit timeout:
 - Fiber call deadlines remove their pending reply and monitor state. A timeout
   does not kill the target.
 
+Async process-home lifecycle operations have two commit boundaries:
+
+- `AsyncCtx::link`, `monitor`, `start_timer`, and `send_after` prepare state
+  without publishing it. Dropping the future before it returns leaves no new
+  link, monitor, or live timer. The commit is queued in the poll that returns
+  success, before the relationship handle or timer reference becomes visible.
+- `AsyncCtx::monitor_nodes`, `unlink`, `demonitor`, `read_timer`, and
+  `cancel_timer` commit to scheduler work on their first poll. Dropping a
+  pending `monitor_nodes` future abandons only its connected-node snapshot;
+  node events remain subscribed and typed. Dropping the other futures abandons
+  only their result: queued removals still apply, and a queued timer read stays
+  non-destructive. A future that is never polled queues nothing.
+
 For `Node::eval` and `Node::call`, one deadline covers bounded ingress,
 execution, and the reply. Global and via calls include name resolution in the
 same deadline. Timing out while a request is still waiting for ingress reclaims

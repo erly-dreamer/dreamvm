@@ -397,6 +397,13 @@ has already exited succeeds, matching BEAM's `unlink/1`. `demonitor(&monitor)`
 is idempotent and returns whether the monitor was active. It does not flush an
 already queued `DOWN`.
 
+Async link and monitor creation is cancellation-safe: dropping the future
+before it returns publishes neither relationship. The commit is queued before
+`link` returns or the monitor handle becomes visible. `unlink` and `demonitor`
+have a different boundary. Their first poll queues durable scheduler work;
+dropping a pending future abandons its result, but does not undo a removal that
+is already queued. A future that is never polled does nothing.
+
 Remote targets use Erlang distribution when the VM runs as a named node. An
 unreachable target produces the ordinary `noconnection` exit or `DOWN`. A
 native-only runtime has no distribution driver and returns
@@ -428,6 +435,13 @@ pids or registered names; a name is resolved when the timer fires. Async
 contexts await scheduler acknowledgement, thread contexts block their admitted
 thread, and fibers park cooperatively. Every path uses the VM timer wheel, so a
 host task never owns a parallel Tokio timer for a BEAM-visible message.
+
+For `AsyncCtx`, arming is cancellation-safe: dropping `start_timer` or
+`send_after` before it returns leaves no live timer, and the timer is committed
+before its `Ref` becomes visible. `read_timer` and `cancel_timer` queue their
+work on the first poll. Dropping either future after that point discards the
+remaining-time result; a queued cancellation still removes the timer, while a
+queued read remains non-destructive.
 
 For supervision, restart policy, and exit reasons, continue with
 [Lifecycle and supervision](05-lifecycle.md).

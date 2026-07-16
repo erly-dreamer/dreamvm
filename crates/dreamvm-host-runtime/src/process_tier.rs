@@ -627,6 +627,117 @@ mod async_effect_cancellation_tests {
     }
 
     #[test]
+    fn dropped_unlink_future_keeps_the_queued_removal() {
+        let TestContext {
+            mut ctx, host_ops, ..
+        } = test_context("unlink-drop@localhost");
+        let from = ctx.pid.clone();
+        let target = dead_target(&ctx);
+        let mut unlink = Box::pin(ctx.unlink(target.clone()));
+        let mut task_context = Context::from_waker(Waker::noop());
+
+        assert!(matches!(
+            unlink.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        drop(unlink);
+
+        match host_ops.recv().expect("queued unlink") {
+            HostOp::Unlink {
+                from: queued_from,
+                to: queued_to,
+                ack: Some(ack),
+            } => {
+                assert_eq!(queued_from, from);
+                assert_eq!(queued_to, target);
+                ack.complete(Ok(ProcessEffectOutcome::Done));
+            }
+            other => panic!("expected unlink, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dropped_demonitor_future_keeps_the_queued_removal() {
+        let TestContext {
+            mut ctx, host_ops, ..
+        } = test_context("demonitor-drop@localhost");
+        let from = ctx.pid.clone();
+        let monitor = ProcessMonitor::new(fresh_process_ref(ctx.pid.node()));
+        let mut demonitor = Box::pin(ctx.demonitor(&monitor));
+        let mut task_context = Context::from_waker(Waker::noop());
+
+        assert!(matches!(
+            demonitor.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        drop(demonitor);
+
+        match host_ops.recv().expect("queued demonitor") {
+            HostOp::Demonitor {
+                from: queued_from,
+                ref_,
+                ack: Some(ack),
+            } => {
+                assert_eq!(queued_from, from);
+                assert_eq!(&ref_, monitor.as_ref());
+                ack.complete(Ok(ProcessEffectOutcome::Demonitored(true)));
+            }
+            other => panic!("expected demonitor, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dropped_cancel_timer_future_keeps_the_queued_cancellation() {
+        let TestContext {
+            mut ctx, host_ops, ..
+        } = test_context("cancel-timer-drop@localhost");
+        let timer = fresh_process_ref(ctx.pid.node());
+        let mut cancel = Box::pin(ctx.cancel_timer(&timer));
+        let mut task_context = Context::from_waker(Waker::noop());
+
+        assert!(matches!(
+            cancel.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        drop(cancel);
+
+        match host_ops.recv().expect("queued timer cancellation") {
+            HostOp::CancelNativeTimer {
+                ref_,
+                ack: Some(ack),
+            } => {
+                assert_eq!(ref_, timer);
+                ack.complete(Ok(ProcessEffectOutcome::TimerAccess(Some(10))));
+            }
+            other => panic!("expected timer cancellation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dropped_read_timer_future_keeps_the_queued_query() {
+        let TestContext {
+            mut ctx, host_ops, ..
+        } = test_context("read-timer-drop@localhost");
+        let timer = fresh_process_ref(ctx.pid.node());
+        let mut read = Box::pin(ctx.read_timer(&timer));
+        let mut task_context = Context::from_waker(Waker::noop());
+
+        assert!(matches!(
+            read.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        drop(read);
+
+        match host_ops.recv().expect("queued timer read") {
+            HostOp::ReadNativeTimer { ref_, ack } => {
+                assert_eq!(ref_, timer);
+                ack.complete(Ok(ProcessEffectOutcome::TimerAccess(Some(10))));
+            }
+            other => panic!("expected timer read, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn dropped_node_snapshot_future_keeps_events_typed() {
         let TestContext {
             mut ctx,
@@ -808,6 +919,8 @@ impl AsyncCtx {
     ///
     /// The scheduler uses millisecond precision. A nonzero fractional
     /// millisecond rounds up, so the timer never fires earlier than requested.
+    /// Dropping this future before it returns does not arm the timer. The poll
+    /// that returns the reference queues its commit before completing.
     pub async fn start_timer(
         &mut self,
         dest: impl IntoDest,
@@ -821,6 +934,8 @@ impl AsyncCtx {
     ///
     /// The scheduler uses millisecond precision. A nonzero fractional
     /// millisecond rounds up, so the timer never fires earlier than requested.
+    /// Dropping this future before it returns does not arm the timer. The poll
+    /// that returns the reference queues its commit before completing.
     pub async fn send_after(
         &mut self,
         dest: impl IntoDest,
@@ -868,6 +983,10 @@ impl AsyncCtx {
     }
 
     /// Cancel a timer and return how long it had left.
+    ///
+    /// The first poll queues the cancellation. Dropping the future after that
+    /// point abandons the remaining-time result, but does not retract the
+    /// cancellation.
     pub async fn cancel_timer(
         &mut self,
         timer: &ErlRef,
@@ -876,6 +995,9 @@ impl AsyncCtx {
     }
 
     /// Read a timer's remaining duration without cancelling it.
+    ///
+    /// The first poll queues the read. Dropping the future after that point
+    /// abandons its result; it does not cancel or modify the timer.
     pub async fn read_timer(
         &mut self,
         timer: &ErlRef,
@@ -913,9 +1035,10 @@ impl AsyncCtx {
 
     /// Establish a bidirectional link to a process.
     ///
-    /// Dropping this future before it returns does not create a link. Once it
-    /// returns, the link has normal BEAM semantics: a target that lost the race
-    /// with publication produces the corresponding link-exit at this process.
+    /// Dropping this future before it returns does not create a link. The poll
+    /// that returns success queues its commit before completing. The link then has
+    /// normal BEAM semantics: a target that lost the race with publication
+    /// produces the corresponding link-exit at this process.
     pub async fn link(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
         let target_for_commit = target.clone();
@@ -946,7 +1069,9 @@ impl AsyncCtx {
     /// Remove a link to a process.
     ///
     /// Like BEAM's `unlink/1`, this is idempotent: an absent link or a target
-    /// that has already exited still succeeds.
+    /// that has already exited still succeeds. The first poll queues the
+    /// unlink. Dropping the future after that point abandons only its result;
+    /// the queued unlink still takes effect.
     pub async fn unlink(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
@@ -965,6 +1090,8 @@ impl AsyncCtx {
     /// Monitor a process. A dead local target still returns a handle and queues
     /// an immediate `Delivery::Down` with reason `noproc`; an unreachable
     /// remote target produces `noconnection` through the distribution driver.
+    /// Dropping this future before it returns does not create a monitor. The
+    /// poll that returns its handle queues the commit before completing.
     pub async fn monitor(&mut self, target: ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
         let reference = fresh_process_ref(self.pid.node());
         let (ack, rx) = ProcessEffectAck::channel();
@@ -994,6 +1121,10 @@ impl AsyncCtx {
     }
 
     /// Remove a monitor, returning whether it was still active.
+    ///
+    /// The first poll queues the demonitor. Dropping the future after that
+    /// point abandons the active-state result, but does not retract the queued
+    /// removal.
     pub async fn demonitor(
         &mut self,
         monitor: &ProcessMonitor,
