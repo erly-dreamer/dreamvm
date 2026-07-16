@@ -1,1005 +1,315 @@
 # Release handling and distributed applications
 
-How DREAM supports OTP release upgrades (relup / appup /
-`release_handler:install_release`, rolling upgrades) and distributed
-applications (failover / takeover, the `sync_nodes` startup barrier).
+DREAM supports same-ERTS OTP release upgrades and the basic distributed
+application lifecycle. Release orchestration stays in OTP's BEAM modules;
+DREAM supplies the code-generation, process, file, and restart primitives those
+modules call. Distributed applications currently use a smaller OTP-compatible
+controller rather than the full `dist_ac` implementation.
 
-This is the design + direction decision for two large IN-scope OTP
-surfaces with no DREAM design yet. There are no users and no backcompat
-constraints, so this picks the best design rather than the convenient
-one.
+This page describes the current maintainer contract. It does not cover DREAM's
+separate strict cluster-reload protocol; see
+[cluster-wide atomic loading](cluster-atomic-load.md) for that distinction.
 
-The headline finding: **almost all of this machinery is pure Erlang that
-DREAM should run as OTP `.beam`, not reimplement.** The DREAM-side work
-is small and precise -- a handful of BIFs / primitives `release_handler`
-and `dist_ac` call down into, plus the `NodeSubstrate` seam carrying the
-cross-node messages. The ERLY-OWNED work is the host-side I/O the
-release machinery touches (the `RELEASES` file, the tar reader,
-`erl_prim_loader`).
+Related documents:
 
-Related:
-- `docs/design/cluster-atomic-load.md` -- single-node vs cluster
-  atomicity, the `release_handler` vs `dreamvm-code-server-cluster`
-  division of labour, `restart_emulator` handling. This doc does not
-  re-derive that; it builds on it.
-- `docs/crates/dreamvm-node-substrate.md` + ADR 0015 -- the in-process
-  erly-host seam the cross-node release / dist-app messages ride.
-- `docs/crates/dreamvm-code-server.md` -- the per-node two-version /
-  purge model the `load` / `purge` relup instructions land on.
-- `docs/decisions/0012-rust-ac-sunset.md` -- DREAM runs OTP's
-  `application_controller.beam`; there is no Rust AC.
-- `docs/stewardship/erly-boundary.md` -- the erly-first sorting rule.
+- [code-server scope](../crates/dreamvm-code-server.md) for module generations,
+  staging, and embedded release artifacts;
+- [node-substrate scope](../crates/dreamvm-node-substrate.md) for the host-to-VM
+  message boundary used by node events and application-controller replies;
+- [OTP application-controller decision](../decisions/0012-rust-ac-sunset.md);
+- [cluster operations smoke plan](../process/cluster-ops-smoke-plan.md) for the
+  remaining live-cluster scenarios.
 
-All OTP citations are against the `mise.toml`-pinned OTP (29.0.1),
-verified in `~/github/erlang/otp/`. No claim here is from memory.
+OTP behavior cited here is checked against the version pinned in `mise.toml`.
+The local OTP source of record is `~/github/erlang/otp/`, especially
+`lib/sasl/src/release_handler*.erl`, `lib/sasl/src/systools*.erl`, and
+`lib/kernel/src/dist_ac.erl`.
 
----
+## Release model
 
-## 1. The OTP release-upgrade machinery
+OTP releases use a set of related artifacts:
 
-### 1.1 Artifacts and their formats
+| Artifact | Role |
+| --- | --- |
+| `.app` | Application metadata, dependencies, callback module, and version. |
+| `.rel` | Release name, ERTS version, and application versions/start types. |
+| `.script` / `.boot` | Text and ETF forms of the boot instruction stream. |
+| `.appup` | Per-application upgrade and downgrade instructions. |
+| `relup` | Resolved release-wide instruction streams generated from `.appup` files. |
+| `sys.config` / `vm.args` | Runtime application environment and emulator arguments. |
+| `RELEASES` | Installed-release registry under `$ROOT/releases/`. |
 
-The release-upgrade flow is a pipeline of files, each a list of Erlang
-terms readable with `file:consult/1`:
+Build-time generation is OTP behavior. DREAM runs the real `systools` modules
+to generate boot scripts and relups; byte differentials compare their output
+with the pinned C BEAM. Rust-side assembly and inspection use `erly-release`
+and the sibling erly parsers for `.rel`, boot scripts, relups, application
+resources, tarball contents, and the `RELEASES` registry.
 
-- **`.app`** (application resource file). `{application, App, [{vsn,
-  V}, {modules, [...]}, {applications, [...]}, {mod, {M, A}},
-  {distributed, [...]}, ...]}`. Read by
-  `systools_make:read_application/4` (`lib/sasl/src/systools_make.erl`)
-  and by `application_controller` at load time.
-- **`.rel`** (release resource file). `{release, {RelName, Vsn},
-  {erts, ErtsVsn}, [{App, AppVsn} | {App, AppVsn, Type} | {App,
-  AppVsn, Type, IncludedApps}, ...]}`. The release manifest: which
-  apps at which versions plus the ERTS version.
-- **`.script`** (boot script). A list of low-level boot instructions:
-  `{path, Dirs}`, `{primLoad, Mods}`, `{kernel_load_completed}`,
-  `{kernelProcess, Name, {M,F,A}}`, `{apply, {M,F,A}}`, `{progress,
-  Status}`, `{preLoaded, Mods}`. Generated by `systools:make_script/1,2`
-  (`lib/sasl/src/systools.erl:71`).
-- **`.boot`** (binary boot script). `term_to_binary` of the `.script`
-  terms (`systools_make:script2boot/1`). Consumed at VM start by
-  `init:do_boot/2,3` -> `init:eval_script/2`
-  (`erts/preloaded/src/init.erl:1192,1317`).
-- **`.appup`** (application upgrade file). The high-level upgrade
-  instructions for one app between two versions: `{Vsn, [{UpFromVsn,
-  [Instr]}], [{DownToVsn, [Instr]}]}`. Consumed by `systools_relup`.
-- **`.relup`** (release upgrade file). The low-level, fully-resolved
-  upgrade script between two whole releases. `{Vsn, [{FromVsn, Descr,
-  [LowLevelInstr]}], [{ToVsn, Descr, [LowLevelInstr]}]}`. Generated by
-  `systools:make_relup/3,4` (`lib/sasl/src/systools.erl:352,435`);
-  executed by `release_handler`.
-- **`sys.config`** (runtime config). `[{App, [{Key, Val}, ...]}, ...]`.
-  Applied via `application_controller:change_application_data/2`
-  (`lib/kernel/src/application_controller.erl:336`).
-- **`RELEASES`** (the release registry under `$ROOT/releases/`).
-  `[{release, Name, Vsn, ErtsVsn, [{Lib, LibVsn, LibDir}, ...],
-  Status}, ...]` with `Status :: permanent | current | unpacked | old`.
-  Read/written by `release_handler` (`write_releases/3`,
-  `do_write_release/3` at `lib/sasl/src/release_handler.erl:246` export;
-  the master-node atomic variant `write_releases_m/3` does
-  backup/write-`.change`/rename/remove).
+At runtime, DREAM auto-loads the real `release_handler.beam` and
+`release_handler_1.beam`. The modules are not rewritten in Rust. Their
+low-level relup instructions reach these existing VM services:
 
-### 1.2 appup -> relup translation (`systools`)
+| Relup operation | Runtime service |
+| --- | --- |
+| `load_object_code` | `erl_prim_loader:read_file/1` and the VM code path. |
+| `load`, `remove`, `purge` | `code:*` and `erlang:finish_loading/1`. |
+| `suspend`, `resume`, `code_change` | OTP's `sys.beam` over live supervised processes. |
+| `stop`, `start` | OTP supervisor operations. |
+| `sync_nodes` | Registered process messages, receives, and node-down detection. |
+| `apply` | Ordinary BEAM apply. |
+| restart instructions | DREAM's restart contract described below. |
 
-`systools:make_relup/3,4` delegates to `systools_relup:mk_relup/3,4`,
-which reads the target `.rel`, the base up/down `.rel` files, and each
-app's `.appup`, then translates the **high-level** appup instructions
-into the **low-level** relup script via
-`systools_rc:translate_scripts/3,4` (`lib/sasl/src/systools_rc.erl:74`).
+`release_handler_1` divides a relup at `point_of_no_return`. Work before that
+point may still be rejected without installing the new code path. Work after it
+is not transactional: a failure can leave a partially upgraded node. This is
+OTP behavior, and DREAM must not claim stronger rollback guarantees for the
+standard relup path.
 
-High-level appup instructions (normalised by
-`systools_rc:expand_script/1`, `systools_rc.erl:85`):
+### Installing a same-ERTS release
 
-- `{update, Mod, Change, PrePurge, PostPurge, Deps}` -- code change with
-  a `code_change/3` callback; `Change :: soft | {advanced, Extra}`.
-- `{load_module, Mod, PrePurge, PostPurge, Deps}` -- load without a
-  `code_change` callback.
-- `{add_module, Mod, Deps}` / `{delete_module, Mod, Deps}`.
-- `{update, Mod, supervisor}` -- a supervisor child-spec change;
-  expands to the static `{advanced, []}` form (so the relup calls
-  `supervisor:code_change/3`).
-- `{add_application, App, Type}` / `{remove_application, App}` /
-  `{restart_application, App}`.
-- `{apply, {M,F,A}}`.
+`release_handler:check_install_release/1,2` validates the selected script and
+may check purge eligibility without applying the upgrade.
+`release_handler:install_release/1,2` then evaluates the script using OTP's
+`release_handler_1`. The verified same-ERTS path can:
 
-Low-level relup instructions produced by the translation
-(`systools_rc.erl` comments at the module head; each consumed by
-`release_handler_1:eval/2` below):
+- read replacement BEAM files through `erl_prim_loader`;
+- suspend a live supervision tree;
+- install a new module generation;
+- call the appropriate `code_change` callback for `gen_server`, `gen_statem`,
+  and supervisors;
+- resume the migrated processes; and
+- return the same result and observable process state as C BEAM for the tested
+  relup.
 
-`{load_object_code, {Lib, LibVsn, Mods}}`, `point_of_no_return`,
-`{load, {Mod, PrePurge, PostPurge}}`, `{remove, {Mod, PrePurge,
-PostPurge}}`, `{purge, Mods}`, `{suspend, Mods}`, `{resume, Mods}`,
-`{code_change, Mode, [{Mod, Extra}]}`, `{stop, Mods}`, `{start, Mods}`,
-`{sync_nodes, Id, Nodes}` / `{sync_nodes, Id, {M,F,A}}`, `{apply,
-{M,F,A}}`, `restart_emulator`, `restart_new_emulator`.
+Process discovery matters here. OTP's `release_handler_1:get_supervised_procs/0`
+walks `application_controller`, application masters, and supervisors. DREAM
+boots the real OTP application controller and application masters, so this walk
+returns live children rather than silently turning `suspend` and `code_change`
+into no-ops.
 
-### 1.3 `release_handler` -- the install driver
+The `sys` reply shape is also part of the contract. In particular,
+`release_handler_1` expects `sys:get_status/1` to contain a five-element status
+list whose state is `running` or `suspended`. OTP's real `sys.beam` and
+behavior modules run unchanged; DREAM's process and message substrate must keep
+that round trip exact.
 
-`release_handler` is a `gen_server`
-(`lib/sasl/src/release_handler.erl:220` `-behaviour(gen_server)`, started
-at `:353`). **This is the load-bearing fact: it is pure Erlang.** DREAM
-runs `release_handler.beam` and `release_handler_1.beam` unmodified on
-its interpreter. There is no Rust reimplementation.
+### The `RELEASES` registry
 
-Install path:
+`RELEASES` stores `{release, Name, Vsn, ErtsVsn, Libs, Status}` records. The
+relevant statuses are `unpacked`, `current`, `permanent`, and `old`.
 
-- `install_release/1,2` (`release_handler.erl:475,589`) -> a
-  `gen_server:call` into `do_install_release/3` (`:1694`).
-- `do_install_release/3` reads the `.relup` via `get_rh_script/4`, then
-  drives the low-level script through
-  `release_handler_1:eval_script/5` (`release_handler_1.erl:90`).
-- `check_install_release/1,2` (`release_handler.erl:402,433`) ->
-  `do_check_install_release/5` (`:1641`) validates the script via
-  `release_handler_1:check_script/2` (`release_handler_1.erl:54`) and
-  optionally soft-purges, *without* applying anything.
-- `make_permanent/1` (`:649,658`) -> `do_make_permanent/2` (`:1964`)
-  flips a release's `Status` to `permanent` in `RELEASES`.
-- `install_fallback` / `set_unpacked/2` (`:718,738`) / `unpack_release`
-  (`:369,379`) -- the unpack/rollback surface; `set_unpacked/2` is the
-  no-tar path (register lib dirs directly).
+The lifecycle follows OTP's state machine:
 
-### 1.4 `release_handler_1` -- the low-level relup interpreter
+- registering a release adds it as `unpacked`;
+- a successful install marks it `current` in the handler's memory;
+- `make_permanent/1` writes the selected release as `permanent` and demotes the
+  previous permanent release to `old`;
+- rebooting an old release makes that release permanent again.
 
-`eval_script/5` (`release_handler_1.erl:90`) splits the instruction list
-at `point_of_no_return`, evaluates the before-instructions in an
-`#eval_state{}`, then the after-instructions. The per-instruction
-interpreter is `eval/2` (verified clause-by-clause,
-`release_handler_1.erl:312-468`):
+`install_release` and `check_install_release` do not themselves persist the
+in-memory `current` status. When OTP writes the registry, a `current` entry is
+serialized as `unpacked`, so a restart never treats an uncommitted install as
+permanent. The master-node write form stages `RELEASES.change` and renames it
+over `RELEASES`; the local host primitive preserves the original file if the
+commit fails.
 
-| Instruction | line | What it calls down into |
-|---|---|---|
-| `load_object_code` | 312 | `erl_prim_loader:read_file/1` (reads `.beam` bytes from disk) |
-| `point_of_no_return` | 338 | `code:replace_path/2` (commit barrier) |
-| `load` | 351 | `code:load_binary/3` + soft-purge detection |
-| `remove` | 363 | `code:purge/1` + `code:delete/1` |
-| `purge` | 372 | `code:purge/1` |
-| `suspend` | 378 | `sys:suspend/1` over `get_supervised_procs/0` |
-| `resume` | 395 | `sys:resume/1` |
-| `code_change` | 409,411 | `sys:change_code/4` (-> `Mod:code_change/3,4`) |
-| `stop` | 433 | `supervisor:terminate_child/2` |
-| `start` | 443 | `supervisor:restart_child/2` |
-| `sync_nodes` | 457,460 | `sync_nodes/2` -- the cluster barrier (below) |
-| `apply` | 463 | `apply/3` |
-| `restart_emulator` | 466 | `throw(restart_emulator)` -> `init:reboot/0` |
-| `restart_new_emulator` | 468 | `throw(restart_new_emulator)` -> new-ERTS path |
+`erly-release` provides typed registry parsing and term-equivalent writers for
+Rust consumers. Runtime writes made by OTP's `release_handler` use OTP's own
+term formatter, which is why the byte-level lifecycle oracle remains meaningful.
 
-`get_supervised_procs/0` (`release_handler_1.erl:583`) is the live-process
-discovery used by `suspend` / `code_change`. It calls
-`application_controller:get_master/1` per app, then
-`application_master:get_child/1` (`:608`), then walks the supervision
-tree (`maybe_supervisor_which_children`). **If DREAM's AC does not start
-real masters, this returns `[]` and every `suspend` / `code_change`
-instruction silently no-ops** -- the upgrade "succeeds" but no process is
-actually migrated. This is the single most important DREAM-side
-correctness gate (see §4 prerequisites). **It is now proven green:**
-`get_supervised_procs_probe` runs this exact function on DREAM and gets a
-populated set including `file_server_2` (the §4 P0 entry).
+### Restart behavior
 
-The `sync_nodes/2` barrier (`release_handler_1.erl:457`) is the cluster
-coordination primitive; its full semantics and the
-`point_of_no_return` + `sync_nodes` 2PC-flavour are already covered in
-`docs/design/cluster-atomic-load.md` §2a and are not re-derived here.
+DREAM cannot replace its emulator inside a running Rust process.
 
-### 1.5 Version trees and the boot script
+- A same-ERTS relup containing `restart_emulator` performs an orderly DREAM
+  shutdown. An external supervisor such as systemd, a container runtime, or an
+  orchestrator must start the binary again with the intended release.
+- A target release whose `erts_vsn` differs from the running DREAM ERTS version
+  is rejected before installation with `{error, no_erts_upgrade_path}`. This
+  prevents OTP's `restart_new_emulator` continuation from promising a new ERTS
+  binary that DREAM cannot launch.
+- DREAM does not run OTP's external `heart` program. The small `heart` command
+  surface used by `release_handler` is therefore a no-op, allowing the supported
+  clean-shutdown path to reach `init:reboot/0` without an unrelated `badarg`.
 
-The `.rel` files name release versions; `RELEASES` tracks the
-permanent/current/old tree; `release_handler` walks it on install and
-on startup (`transform_release/3`, `release_handler.erl:2483`, keyed off
-`init:script_id/0`). The `.boot` executor is `init:eval_script/2`
-(`init.erl:1317`), which interprets `{primLoad, Mods}` (via
-`erl_prim_loader:get_modules/2` + `erlang:finish_loading/1`, `:1338`),
-`{kernelProcess, ...}` (`:1348`), `{apply, ...}` (`:1352`), `{path,
-...}` (`:1323`), `{progress, ...}` (`:1317`). This is the same boot path
-DREAM already drives for normal startup; release upgrades that include
-`restart_emulator` re-enter it under a new release's `.boot`.
+This is an intentional compatibility boundary, not an in-process ERTS-upgrade
+mechanism.
 
----
+## Code generations and purge semantics
 
-## 2. Distributed applications
+Each module has at most two callable generations: current and old. Loading a
+replacement moves the prior current generation to old. A further replacement
+is rejected with `not_purged` until the old generation is removed; DREAM does
+not silently discard executable code.
 
-### 2.1 Configuration
+The purge operations inspect live process frames:
 
-A distributed application is declared in kernel config (or a `.app`
-`{distributed, ...}` clause) as:
+- `code:soft_purge/1` leaves the old generation in place and returns false when
+  a process still refers to it;
+- `code:purge/1` terminates processes that retain old-code frames before
+  dropping the old generation;
+- `erlang:check_old_code/1` reports whether an old generation exists; and
+- `erlang:check_process_code/2,3` reports whether a particular live process
+  refers to that old generation.
+
+The process scan includes the current instruction pointer, return frames,
+exception and continuation state, and other stored instruction references
+owned by the interpreter. Code loading, purge orchestration, and process
+lifecycle remain separate owners: the code server stores generations, while
+the scheduler performs authoritative live-frame scans and process termination.
+
+`code:atomic_load/1` is atomic within one VM. All candidates are prepared and
+validated before `erlang:finish_loading/1` publishes the batch. Failure leaves
+the prior generations visible. This guarantee does not extend across nodes;
+standard OTP relups coordinate per-node installs with barriers rather than a
+strict distributed transaction.
+
+## Distributed applications
+
+A distributed application is configured in the kernel environment. For
+example:
 
 ```erlang
-{distributed, [{App, Timeout, [Node | [NodeList], ...]}]}
+{distributed, [
+  {my_app, 5000, ['primary@example', 'standby@example']}
+]}
 ```
 
-The node list is the failover order; `Timeout` is how long to wait
-before failing over to the next node. `application_controller` reads
-this at load time (`application_controller.erl` `load/8` internal,
-`:1358`) and, for a distributed app, delegates to `dist_ac`.
+The node list is the placement and failover order. The optional timeout delays
+failover; `infinity` disables the timer. Tuple groups accepted by OTP are
+flattened in source order by DREAM's current controller.
 
-### 2.2 `dist_ac` -- the distributed application controller
+### Startup and placement
 
-`dist_ac` (`lib/kernel/src/dist_ac.erl`) is a **separate `gen_server`
-module**, not code inside `application_controller`. It too is pure
-Erlang -- DREAM runs `dist_ac.beam` unmodified. Key functions
-(verified):
+DREAM currently runs `dreamvm_dist_ac.beam`, registered as `dist_ac`, rather
+than OTP's full `dist_ac.beam`. It participates in the real
+`application_controller` protocol: it takes control of configured distributed
+applications and answers the controller's load, start, stop, failover, and
+takeover messages.
 
-- `load_application/2` (`dist_ac.erl:127`) -- register a distributed
-  app's node set with `dist_ac`.
-- `takeover_application/2` (`dist_ac.erl:130`) -- take a running
-  distributed app over from another node. Uses `global:trans/2` with a
-  cluster lock to serialise, calls `wait_for_sync_dacs`, then a
-  `gen_server:call` into `{takeover_application, ...}`.
-- `sync_dacs/1` (`dist_ac.erl:203`) -- the cross-node startup
-  synchronisation. Uses `global:trans({?LOCK_ID, sync_dacs}, ...)`,
-  announces this node via `introduce_me/2` (`:212`, an `rpc:call`
-  sending `{dist_ac_new_node, ...}`), collects peers via `wait_dacs/4`
-  (`:225`, monitoring `nodedown`), merges app state via `dist_merge/3`.
-- `permit_application/2` (`:168`) -- permit / forbid an app on this
-  node.
-- `dist_take_control/1` (`dist_ac.erl:1378`) -- the takeover commit.
+The daemon owns the startup barrier. It starts the kernel, binds the
+distribution listener, waits for mandatory peers, and only then starts
+configured distributed applications. While waiting it also accepts inbound
+distribution handshakes, so two peers that name each other as mandatory do not
+deadlock by dialing simultaneously. Optional peers are best-effort; missing
+mandatory peers fail boot after `sync_nodes_timeout`.
 
-Failover/takeover thus rides on three pieces DREAM must carry across
-nodes: **`global` distributed locks** (`global:trans/2`),
-**`rpc:call`** (the `dist_ac_new_node` announce), and **`monitor_nodes`
-/ `nodedown`** delivery. All three already have homes in DREAM's
-substrate (see §3).
+There is one startup barrier. The daemon reads the `sync_nodes_*` configuration
+from the release layout and does not seed those keys into the interpreted
+application controller, which would make OTP's `kernel_config` run a second
+barrier. Before application placement, the daemon publishes the connected-peer
+snapshot to the VM so `nodes()` reflects the membership used for election.
 
-### 2.3 The `sync_nodes` startup barrier
+The controller chooses the first configured node that is local or connected.
+That node starts the application; other nodes keep it loaded but not running.
+This placement is covered against a two-node C BEAM oracle.
 
-This is distinct from the relup `sync_nodes` instruction. At boot,
-`kernel_config` (`lib/kernel/src/kernel_config.erl`) blocks startup
-until the cluster is formed:
+### Failover and takeover
 
-- `sync_nodes/0` (`kernel_config.erl:96`) is called from `init/1`
-  (`:51`) and reads three kernel env keys:
-  `sync_nodes_timeout` (`:171`), `sync_nodes_mandatory` (`:179`),
-  `sync_nodes_optional` (`:186`).
-- Mandatory nodes must connect within the timeout or boot fails;
-  optional nodes are waited for best-effort.
+The compatibility controller tracks node-up and node-down events through
+`net_kernel:monitor_nodes/1`:
 
-DREAM must honour this barrier on its boot path so a distributed-app
-cluster forms deterministically before apps start. Because
-`kernel_config.beam` is pure Erlang running through DREAM's
-`application_controller` boot, the only DREAM-side requirement is that
-node connection + `net_kernel` monitoring actually deliver (already true
-post-C11, §3).
+- when the active node goes down, surviving standbys wait for the configured
+  timeout and repeat the ordered election;
+- only the elected survivor asks the application controller to start the app;
+- when a higher-priority node returns, the temporary holder stops its local
+  copy and hands placement back to the returning node.
 
----
+OTP allows a brief interval in which both instances run during takeover. DREAM
+does not promise a zero-overlap handoff. The tested two-node lifecycle matches
+the pinned C BEAM placement sequence: primary, failover to standby, then
+takeover back to the primary.
 
-## 3. The DREAM architecture decision
+### Current distributed-application limits
 
-The split follows the erly-boundary test (`erly-boundary.md`): "would a
-non-DREAM Rust consumer want this primitive?" Release-handling logic is
-generic OTP semantics -> erly / OTP `.beam`. The VM substrate the logic
-calls into is DREAM's. Identity stays canonical in `erly-symbols`
-(ADR 0004).
+`dreamvm_dist_ac` implements the deterministic lifecycle above, not the whole
+OTP `dist_ac` protocol. It currently omits:
 
-### 3.1 Native DREAM (the small, precise surface)
+- cluster-wide `global:trans/2` serialization of placement and takeover;
+- `sync_dacs` state exchange between distributed application controllers;
+- permission and weight handling beyond ordered reachable nodes; and
+- conformance for concurrent multi-application takeover during a partition and
+  heal.
 
-DREAM owns the **VM primitives the release machinery calls down into**.
-These are decisions about how *this* VM swaps code and tracks processes;
-another consumer would build them differently. Concretely, the BIFs and
-hooks `release_handler_1:eval/2` and `dist_ac` bottom out in:
+These omissions matter for larger clusters and competing transitions. The
+current evidence supports the basic two-node placement/failover/takeover case;
+it does not justify a general claim of full `dist_ac` compatibility.
 
-- **Code-swap BIFs** (`dreamvm-code-server` + the interp
-  `dispatch_code_bif`): `code:load_binary/3`, `code:purge/1`,
-  `code:delete/1`, `code:replace_path/2`, `erlang:check_old_code/1`,
-  `erlang:check_process_code/2`, `code:soft_purge/1`. These land on the
-  per-node two-version / purge model (`docs/crates/dreamvm-code-server.md`).
-  **Complete as of R1 (LANDED):** two-version model, soft/hard purge over a
-  real live-frame scan, `load_binary`/`finish_loading`/`delete`,
-  `check_old_code`, and `check_process_code/{2,3}` are all at parity (§4 R1).
-- **`erlang:finish_loading/1`** -- the atomic multi-module swap the
-  `.boot` `{primLoad}` path and `code:atomic_load/1` use
-  (`cluster-atomic-load.md` §1).
-- **The `sys`-chain behaviour dispatch** -- `sys:suspend/1`,
-  `sys:resume/1`, `sys:change_code/4`, `sys:get_status/1`. These are
-  pure-Erlang `sys.beam` calls that dispatch system messages into
-  gen_server / gen_statem / gen_event / supervisor processes running on
-  DREAM's interpreter. DREAM owns the **system-message round-trip
-  fidelity**: the reply shapes `release_handler_1` pattern-matches must
-  be exact. Specifically `get_proc_state` matches `{status, _,
-  {module, _}, [_, State, _, _, _]}` with `State :: running |
-  suspended` (`release_handler_1.erl`); DREAM's gen_server
-  `system_get_status` must produce that shape. And gen_statem dispatches
-  `code_change/4` (arity 4), not `/3` -- DREAM's sys chain must route
-  by behaviour.
-- **`erlang:halt` / clean shutdown for `restart_emulator`** -- DREAM has
-  no in-process restart loop; `restart_emulator` is a clean shutdown
-  delegated to systemd/Docker/k8s, and `restart_new_emulator` fails
-  loudly with `{error, no_erts_upgrade_path}`. Decided in
-  `cluster-atomic-load.md` §3; not re-litigated.
-- **The `application_controller` integration is NOT DREAM code.** Per
-  ADR 0012 the Rust AC is retired; DREAM runs `application_controller.beam`
-  and `application_master.beam`. The DREAM requirement is that AC boots
-  *properly* through the kernel supervisor so `get_master/1` and
-  `application_master:get_child/1` return real masters (the
-  `get_supervised_procs/0` gate, §1.4). This is the Chain-A
-  prerequisite, not new release code. **LANDED:** the §4 P0 entry's
-  `get_supervised_procs_probe` proves the gate green.
+The controller uses existing node-substrate mechanisms: node-up/down events,
+registered-name sends to the application controller, mailbox receive, and local
+node identity. Distributed application policy does not belong in the
+`NodeSubstrate` trait, and the current controller requires no release-specific
+trait operation.
 
-DREAM also keeps its **additive** native fast path,
-`dreamvm-code-server-cluster` (strict 2PC with prepare-votes), which is
-*not* a `release_handler` replacement -- it is the programmatic
-cluster-reload API with stronger atomicity. The division is settled in
-`cluster-atomic-load.md` §2b; this doc does not change it.
+## Ownership boundaries
 
-### 3.2 ERLY-OWNED (the host-side I/O)
+| Owner | Responsibilities |
+| --- | --- |
+| OTP BEAM modules | `systools` generation, relup evaluation, application lifecycle, supervision, and `sys` callbacks. |
+| `erly-release` and sibling erly crates | Portable parsing and writing of release, boot, relup, application, tar, and registry artifacts. |
+| `dreamvm-code-server` | Current/old generations, staged loads, code paths, embedded artifacts, and per-VM atomic publication. |
+| `dreamvm-sched` / `dreamvm-interp` | Live-frame scans, purge effects, BEAM execution, system-message fidelity, and the different-ERTS install guard. |
+| `dreamvm-config` | Runtime configuration projections and the release-registry view used by the install guard. |
+| `dreamvm-cli` daemon | Distribution listener startup, the `sync_nodes` barrier, and deferred distributed-application start. |
+| `dreamvm_dist_ac.beam` | Current ordered placement, failover, and takeover policy. |
+| `dreamvm-node-substrate` / `dreamvm-node` | Host message transport, node events, membership, and distribution I/O; not release policy. |
 
-The release machinery touches the filesystem and the node; those host
-primitives are reusable BEAM-world primitives -> erly, consumed via thin
-DREAM wrappers. The backlog already names the seam: `release_handler`
-scaffolding -> **`erly-release`**.
+`dreamvm-code-server-cluster` is an additive DREAM API with a prepare/vote/commit
+protocol. It does not execute relup scripts and is not a replacement for
+`release_handler`.
 
-- **`erly-release`** -- the host-side scaffolding `release_handler`
-  needs: the `RELEASES` file reader/writer (the `$ROOT/releases/RELEASES`
-  term file, including the master-node atomic backup/rename dance of
-  `write_releases_m/3`), the release-tar unpack (`erl_tar` equivalent for
-  `set_unpacked` / `unpack_release`), and the lib-dir resolution. A
-  non-DREAM Rust release tool would want exactly this -> erly. DREAM
-  consumes it as the file/host backend `release_handler.beam`'s
-  `prim_file` / `erl_tar` calls bottom out in.
-- **`erl_prim_loader:read_file/1`** on DREAM's code path (the
-  `load_object_code` instruction). Auto-loaded `erl_prim_loader.beam`
-  calls down into `prim_file` (already present, read side) which is
-  itself erly-backed (`erly-file-host`, the Chain-A seam). No new home;
-  smoke-test before relup work.
-- **`.boot` `$ROOT` / `$<Var>` placeholder resolution** -> already
-  named ERLY-OWNED (`erly-boot-script`); the release `.boot` re-entry
-  consumes it.
-- **`global` / `global_group` host** -> already ERLY-OWNED
-  (`erly-global*`); `dist_ac`'s `global:trans/2` locks ride this.
-- **`rpc:call` / `:erpc`** -> already ERLY-OWNED (`erly-rpc-tokio` /
-  the erpc host, C9 landed); `dist_ac`'s `introduce_me/2` announce rides
-  this.
-- **`net_kernel` host + `monitor_nodes` / nodeup-nodedown** -> already
-  ERLY-OWNED (`erly-net-kernel*`); the C11 nodeup/nodedown forwarding
-  seam delivers the `dist_ac` `wait_dacs` / failover triggers.
+## Verification
 
-The rule holds: **verify erly-prep before consuming** (`erly-boundary.md`;
-check erly's `docs/process/plan.md` *Last completed* or erly `main`).
-`erly-release` does not exist yet -- it is the one net-new erly crate
-this surface needs; the rest are already-named seams.
+The maintained evidence is organized by contract rather than implementation
+milestone:
 
-### 3.3 What the NodeSubstrate seam (ADR 0015) must carry
+- [systools boot-script differential](../../crates/dreamvm/tests/systools_make_script_probe.rs)
+  and [relup differential](../../crates/dreamvm/tests/systools_make_relup_probe.rs);
+- [supervised-process discovery](../../crates/dreamvm/tests/get_supervised_procs_probe.rs),
+  [system-message behavior](../../crates/dreamvm/tests/r2_sys_chain_probe.rs),
+  and [live-frame purge](../../crates/dreamvm-sched/tests/purge_live_frame_oracle.rs);
+- [same-ERTS install differential](../../crates/dreamvm/tests/r3_install_release_probe.rs),
+  [registry lifecycle differential](../../crates/dreamvm/tests/r4_releases_lifecycle_probe.rs),
+  [release queries](../../crates/dreamvm/tests/release_handler_query_probe.rs),
+  and [restart boundaries](../../crates/dreamvm/tests/release_restart_intercept_probe.rs);
+- [in-VM placement](../../crates/dreamvm/tests/r5_dist_app_placement_probe.rs),
+  [two-daemon placement](../../crates/dreamvm-acceptance/tests/r5b_dist_app_placement.rs),
+  [failover and takeover](../../crates/dreamvm-acceptance/tests/r6_dist_app_failover.rs),
+  and [substrate conformance](../../crates/dreamvm-node-substrate/tests/conformance.rs).
 
-Cross-node takeover/failover and the relup `sync_nodes` barrier are
-**messages between nodes**, and on DREAM those ride the substrate.
-Crucially, **the seam needs no new capability for release handling** --
-every cross-node message the release / dist-app machinery sends is
-already a landed `HostOp` / drain:
+The release differentials require the `mise.toml`-pinned OTP installation. The
+daemon tests also require the built `dreamvm-cli` binary. The focused suites
+can be run with:
 
-- **`sync_nodes` (relup + startup barrier)** -- plain registered-name
-  sends + `receive` between `release_handler` / `kernel_config`
-  processes on each node, plus `nodedown` detection. Rides the existing
-  dist send path and the **C11 nodeup/nodedown forwarding** (the
-  scheduler's dist `NodeUp`/`NodeDown` drain forwarding sentinels into
-  the registered host mailbox). No new seam op.
-- **`dist_ac` takeover/failover** -- `global:trans/2` (global host, on
-  the seam), `rpc:call` announce (erpc host, C9, on the seam), and
-  `monitor_nodes` (net_kernel host, C11, on the seam). The
-  `HostOp::Send { from }` widening (C8) and the `SpawnReply { requester }`
-  (C9) already cover the message shapes.
-- **The `application_controller` <-> master <-> supervisor tree** that
-  `get_supervised_procs/0` walks -- C12 already proved a real-`.beam`
-  supervisor + gen_server start/call/kill/restart on DREAM. The release
-  `suspend`/`code_change`/`resume` over that tree is `sys`-message
-  dispatch into those same interpreter processes -- no seam op, but it
-  **depends on C12-shape AC-proper-boot** so the masters exist.
+```bash
+cargo nextest run -p dreamvm \
+  --test r2_sys_chain_probe \
+  --test r3_install_release_probe \
+  --test r4_releases_lifecycle_probe \
+  --test release_handler_query_probe \
+  --test release_restart_intercept_probe \
+  --test systools_make_script_probe \
+  --test systools_make_relup_probe
+cargo nextest run -p dreamvm-acceptance \
+  --test r5b_dist_app_placement \
+  --test r6_dist_app_failover
+cargo nextest run -p dreamvm-node-substrate \
+  -E 'test(dist_ac_failover_takeover_rides_existing_seam_ops)'
+```
 
-So the seam's release-handling obligation is a **conformance
-obligation, not a new-capability obligation**: prove that the existing
-ops (`send`/`from`, monitor, nodeup/nodedown, global-trans, erpc) carry a
-real relup `sync_nodes` round-trip and a real `dist_ac` takeover. That
-proof is a test, sequenced in §4, not new substrate code.
+Finish repository changes with `just gate`; use `just preflight` when changing
+runtime behavior or release fixtures.
 
-### 3.4 Reimplement vs run-the-`.beam` -- the explicit calls
+## Current follow-ups
 
-| Module | Decision | Why |
-|---|---|---|
-| `release_handler.erl` | Run OTP `.beam` | Pure-Erlang gen_server; no VM-specific logic |
-| `release_handler_1.erl` | Run OTP `.beam` | Pure-Erlang instruction interpreter |
-| `systools*.erl` (make_relup, make_script, make_tar) | Run OTP `.beam` (build-time) | Build tooling; runs during `mix release`/`rebar3`, not in the hot node |
-| `systools_rc.erl` (appup->relup) | Run OTP `.beam` (build-time) | Same |
-| `dist_ac.erl` | Run OTP `.beam` | Pure-Erlang gen_server |
-| `kernel_config.erl` (sync_nodes barrier) | Run OTP `.beam` | Pure-Erlang boot child |
-| `init.erl` (.boot executor) | DREAM already drives | The boot path is DREAM's own |
-| `RELEASES` reader/writer, tar unpack | erly (`erly-release`) | Host I/O; reusable primitive |
-| `code:*` swap/purge BIFs, `finish_loading` | DREAM native | VM code-swap model |
-| `sys` system-message round-trip | DREAM native (fidelity) | DREAM's behaviour dispatch must match shapes |
-
-The dominant decision is **run the `.beam`**: the release-handling
-*logic* is OTP's, tested for decades, and reimplementing it would fork
-behaviour we are obligated to match exactly. DREAM's job is to make the
-primitives it calls behave like C BEAM's.
-
----
-
-## 4. Work sequence (ordered chunks + gates)
-
-Every behaviour-must-match chunk gets a real fixture generated from the
-pinned OTP via `systools` and an ADR-0008 differential against C BEAM.
-Fixtures are committed `.appup` / `.relup` / `.beam` bytes, never
-hand-authored term literals.
-
-### Prerequisites (hard, must land first)
-
-- **P0 -- AC proper boot through the kernel supervisor (Chain A
-  remainder). LANDED.** `release_handler`'s `get_supervised_procs/0`
-  depends on `application_controller:get_master/1` +
-  `application_master:get_child/1` returning real masters. Without it,
-  every `suspend`/`code_change` silently no-ops. This is now
-  **empirically proven green**:
-  `crates/dreamvm/tests/get_supervised_procs_probe.rs` boots the real OTP
-  kernel through `kernel_sup`, runs OTP's own
-  `release_handler_1:get_supervised_procs/0` (autoloaded from the
-  pinned-OTP `sasl` ebin) on DREAM's interpreter, and asserts the walk
-  enumerates `file_server_2` plus the full kernel child set. The whole P0
-  chain runs end to end -- `application:which_applications/0` ->
-  `get_master/1` (a real master pid, not the silent-`[]` failure mode the
-  §5.1 risk names) -> `application_master:get_child/1` ->
-  `supervisor:which_children`. The highest-risk silent-no-op trap is
-  discharged. With P1 + P2 also proven green (below), **all three hard
-  prerequisites (P0, P1, P2) are LANDED** -- the R-series is unblocked on
-  prerequisites and now gates only on the R1-R7 chunks + the E1 erly-prep
-  (`erly-release`).
-- **P1 -- `erl_prim_loader:read_file/1` smoke on DREAM's code path.
-  LANDED (proven green).** The `load_object_code` instruction's
-  foundation (`release_handler_1.erl:312`). `erl_prim_loader:read_file/1`
-  is a registered DREAM BIF
-  (`dreamvm-bif-file::bif_erl_prim_loader_read_file_1`) that delegates to
-  `prim_file:read_file/1` and downgrades any `{error, Posix}` to the
-  bare `error` atom -- exactly OTP's `check_file_result` contract
-  (`erl_prim_loader.erl:298,424`). The interpreter's CallExt dispatch
-  resolves the BIF table after the `erl_prim_loader` intercept declines
-  `read_file/1`, so the call lands on the BIF rather than deadlocking on
-  the missing named `erl_prim_loader` gen_server. Proven by
-  `crates/dreamvm/tests/erl_prim_loader_read_file_probe.rs`: a real
-  `.beam` module drives `erl_prim_loader:read_file/1` on DREAM, asserting
-  binary-clean round-trip of on-disk bytes (incl. NUL + high byte) and
-  the bare `error` atom for a missing path.
-- **P2 -- full `.boot` instruction coverage + `beam_lib:chunks`
-  streaming. LANDED (both halves proven green).**
-  - *Boot instruction set:* COMPLETE. DREAM's `BootInstruction` enum
-    (`dreamvm-code-server/src/boot.rs`) + the `erly-boot-script` decoder
-    cover all seven instructions `init:eval_script/2` handles
-    (`init.erl:1316-1356`): `{progress, _}`, `{preLoaded, _}`,
-    `{path, _}`, `{kernel_load_completed}`, `{primLoad, Mods}`,
-    `{kernelProcess, Name, MFA}`, `{apply, MFA}`. Unknown tags raise
-    `UnknownInstruction`, mirroring OTP's
-    `exit({'unexpected command in bootfile', What})`. The old "mnesia +
-    others currently fail" note conflated *application-start* interp/BIF
-    bugs (`erlang:setelement/3`, `caller_y_top`, the `ets:foldl`
-    HO-BIF frame -- all since fixed) with boot-instruction
-    coverage; the instruction set itself was never the gap.
-  - *`beam_lib:chunks/2` streaming-file reads:* proven by
-    `crates/dreamvm/tests/beam_lib_chunks_probe.rs`. The filename-input
-    path streams the file in via OTP's
-    `open_file/1` -> `file:open([read,raw,binary])` + looped
-    `file:read(Fd, 1 bsl 18)` + `file:close` (`beam_lib.erl:1293-1313`),
-    which `[raw]` routes through `raw_file_io` -> DREAM's
-    `prim_file:open/2`, `prim_file:read/2`, `prim_file:close/1` BIFs.
-    The probe asserts `beam_lib:chunks/2` returns the module name + its
-    export list from a real `.beam` file, and that the streamed result
-    equals the in-memory-binary result. `release_handler` /
-    `code:load_binary` lean on this chunk reader.
-
-### erly-prep (parallel, route to erly agent-pool)
-
-- **E1 -- `erly-release`.** The `RELEASES` reader/writer +
-  release-tar unpack + lib-dir resolution. Scope doc first (erly ADR
-  0005 equivalent). Verify-erly-prep-before-consuming gate applies.
-
-### DREAM chunks (ordered, after P0-P2)
-
-- **R1 -- single-node code-swap BIF parity. LANDED (proven green).**
-  The code-swap surface relup's `eval/2` `load`/`remove`/`purge`
-  instructions call down into is at parity for single-node
-  `install_release`:
-  - *Two-version current/old model + `erlang:check_old_code/1`:* already
-    correct -- `CodeServer` tracks `curr`/`old`, `load_module` demotes the
-    prior version to `old`, `check_old_code/1` reads `entry.old.is_some()`.
-  - *`code:soft_purge/1` + `code:purge/1`:* already correct via the O4d
-    interpreter-layer orchestrator (`try_purge_orchestrate`), which fans a
-    real per-process `is_CP` live-frame scan
-    (`scan_process_code`) out to every process, collects the
-    verdicts, then acts: `soft_purge` refuses (`false`) iff any process
-    holds a live old frame, else drops the old generation (`true`);
-    `purge` kills the holders and drops the old generation, returning
-    `true` iff any was killed (OTP `code.erl::purge/1`).
-  - *`code:load_binary/3` + `erlang:finish_loading/1` + `code:delete/1`:*
-    already correct, incl. the `{error, not_purged}` two-version guard.
-  - *`erlang:check_process_code/{2,3}`:* **FIXED here.** It previously
-    returned `false` unconditionally -- a stale pre-O4d stub (the
-    "no old-code tracking" era) that, with the two-version model in
-    place, was a silent BEAM-compat divergence
-    (`release_handler:check_install_release` and any direct caller saw
-    the wrong answer). Now intercepted by
-    `try_intercept_check_process_code` over the SAME live-frame scan the
-    purge orchestrator uses: self served in-hand, a live non-self local
-    pid trapped until it self-reports, dead/unknown -> `false`, no-old-gen
-    -> `false`, non-pid/non-atom -> `badarg`
-    (`beam_bif_load.c::erts_check_process_code`).
-  - *Proof:* `crates/dreamvm-sched/tests/purge_live_frame_oracle.rs`
-    (three tests, real `purge_live_frame.beam` fixture, the brief's
-    two-version scenario): load v1, BEAM-spawn a worker parked in v1's
-    frames, reload v2 (v1 -> old), then assert (a) `soft_purge` -> `false`
-    while the worker holds an old frame and `true` after it exits;
-    (b) `check_process_code(WorkerPid, Mod)` -> `true` while parked, and
-    `false` for the dead pid; (c) `purge` -> `true` (killed the worker)
-    and the old generation is dropped + the worker is gone. OTP 29.0.1
-    contract cited inline per arm.
-  - *Atomic load:* the staged `code:atomic_load/1` path rejects a batch
-    containing an `on_load` hook with `on_load_not_allowed` before committing
-    any generation. `code_loading_pipeline.rs` covers the result and the OTP
-    error-precedence rules; `cluster-atomic-load.md` describes the per-node
-    contract.
-- **R2 -- `sys`-chain round-trip fidelity. LANDED (proven green).**
-  The relup suspend -> change_code -> resume cycle works on DREAM exactly
-  as on C BEAM, over a real gen_server, gen_statem, AND supervisor running
-  on DREAM's interpreter. DREAM ships NO sys-chain code: `sys.beam` /
-  `gen.beam` / the behaviour `.beam` files run unmodified, so the whole
-  protocol rides the substrate (`{system, From, Msg}` round-trip via
-  `gen:call` monitor + selective receive + `gen:reply`, the process
-  dictionary `get/0` for the status PDict element, and
-  `erlang:function_exported/3` for the `format_status` / `system_get_state`
-  probes). R2 proved that substrate carries the chain faithfully -- it was
-  green-but-unproven and is now proven, with one orthogonal substrate bug
-  surfaced (below).
-  - *Proof:* `crates/dreamvm/tests/r2_sys_chain_probe.rs` drives
-    `r2_sys_chain_driver:run/0` (committed `.erl` ->
-    `r2_sys_chain_driver.beam` + the three behaviour fixtures
-    `r2_sys_gen_server` / `r2_sys_gen_statem` / `r2_sys_supervisor`,
-    generated against pinned OTP 29.0.1) on DREAM. Per behaviour it asserts:
-    `sys:get_status/1` returns EXACTLY
-    `{status, Pid, {module, Mod}, [PDict, running, Parent, Dbg, Misc]}`
-    (the 5-element field list `release_handler_1:get_proc_state/1`
-    pattern-matches, `release_handler_1.erl:661-671`); `sys:suspend/1` flips
-    SysState to `suspended`; `sys:change_code(Pid, Mod, OldVsn, Extra)`
-    dispatches the RIGHT-ARITY callback with the right args -- gen_server
-    `code_change/3`, gen_statem `code_change/4`, supervisor
-    `code_change/3` (re-runs `init/1`, diffs child specs); `sys:resume/1`
-    restores `running`; and the callback's recorded `{OldVsn, Extra}` is
-    read back via `sys:get_state/1`, proving the callback FIRED (not the
-    silent-no-op trap). The Rust harness independently re-asserts the exact
-    5-element status shape on each leg.
-  - *Differential (ADR 0008):* the identical driver run on pinned C BEAM
-    returns `{pass, [{gen_server, _}, {gen_statem, _}, {supervisor, _}]}`
-    with the same 5-element status shape per leg; the driver crashes with a
-    `badmatch` (-> abnormal exit the probe captures) on any shape / state /
-    callback-arg divergence. DREAM matching `{pass, ...}` is the
-    differential pass.
-  - *Orthogonal substrate bug surfaced (filed for follow-up, NOT R2 scope):*
-    `unlink(P), exit(P, kill)` from a non-trapping process mis-routes the
-    `killed` signal back to the CALLER over the link that `unlink/1` should
-    have already torn down -- on DREAM the caller exits `killed`; on C BEAM
-    the caller is unaffected (`unlink/1` removes the caller's half of the
-    link immediately, so a `kill` exit arriving back from `P` is discarded).
-    Minimal repro: `spawn_link` P1, `unlink(P1)`, `exit(P1, kill)`, then
-    `spawn_link` P2 -> on DREAM the parent dies `killed` (the next gen call
-    sees the monitored callee go DOWN with `killed`); on C BEAM
-    `is_process_alive(P2) =:= true` and no stray `killed` exit is delivered.
-    Root cause is in the async-unlink / exit-signal substrate
-    (`dreamvm-process` links / `links_unlinking` + the exit-signal walk),
-    not the sys-chain. The R2 driver uses the idiomatic OTP teardown
-    instead (linked behaviour procs die with the driver's normal exit), so
-    R2 is clean; this bug is a separate BEAM-compat item for the backlog.
-- **R3 -- single-node `release_handler:install_release` end-to-end.
-  LANDED (proven green).** A real committed `.relup` (generated by
-  `systools:make_relup` from two real `.rel`/`.appup`) upgrades a live
-  SUPERVISED gen_server v1 -> v2 on DREAM's interpreter, and the
-  gen_server's post-upgrade state matches C BEAM running the identical
-  relup. DREAM ships NO release-handling code: OTP's
-  `release_handler_1.beam` / `sys.beam` / `gen_server.beam` /
-  `supervisor.beam` / `code.beam` run UNMODIFIED (the §3 "run the
-  `.beam`" decision). R3 needed no new interp / hot-seam code -- it is
-  the whole-relup composition of R1 (the code-swap BIF surface) and R2
-  (the sys-chain) over a live supervised process, proving they compose
-  into a faithful single-node `install_release`.
-  - *The relup (`r3_relup_app` v1 -> v2):* `release_handler` drives the
-    upgrade by feeding the relup's upgrade-instruction list to OTP's own
-    low-level `release_handler_1:eval_script/5`
-    (`release_handler_1.erl:90`), which interprets, in order:
-    `{load_object_code, {r3_relup_app, "2", Mods}}` (reads the v2
-    `.beam` from the lib dir via `erl_prim_loader:read_file/1`, P1) ->
-    `point_of_no_return` -> `{suspend, [r3_relup_server]}`
-    (`sys:suspend/1`) -> `{load, {r3_relup_server, _, _}}`
-    (`code:load_binary/3`, v1 -> old) ->
-    `{code_change, up, [{r3_relup_server, {extra, r3}}]}`
-    (`sys:change_code/4`) -> `{resume, [r3_relup_server]}`
-    (`sys:resume/1`) -> `{load, ...}` x2 (the sup + app callbacks). The
-    `{suspend, ...}` instruction walks
-    `release_handler_1:get_supervised_procs/0` (the Chain-A P0 magic
-    function) to find the live pid, so the gen_server is booted as a
-    supervised child of a real OTP application through the
-    application_controller (the B1b-proven `start_application/2` path)
-    before the relup runs.
-  - *Proof:* `crates/dreamvm/tests/r3_install_release_probe.rs` drives
-    `r3_install_release_driver:run/2` (committed `.erl` ->
-    `.beam`) over the committed `fixtures/r3/relup` on DREAM. The v1
-    server holds state `{Count, v1}`; the v2 `code_change/3` transforms
-    it to `{Count, v2, {OldVsn, Extra}}`. The driver boots the v1 app,
-    increments twice (`{2, v1}`), runs the up-script, and reads the
-    post-state back via `sys:get_state/1`, asserting
-    `{2, v2, {"1", {extra, r3}}}` -- the count carried over, the tag
-    flipped, and the `(OldVsn, Extra)` the relup handed `code_change/3`
-    recorded (OldVsn `"1"` is the v1 module's `-vsn("1")`; Extra is the
-    relup's `{extra, r3}`). The server still answers calls after resume
-    (`{3, v2, ...}`). The Rust harness re-asserts the exact
-    PreState / PostState / `{ok, Unpurged}` shape independently.
-  - *Differential (ADR 0008):* the identical driver over the identical
-    committed relup on pinned C BEAM (OTP 29.0.1) returns
-    `{pass, {2, v1}, {2, v2, {"1", {extra, r3}}}, {ok, []}}`. DREAM
-    returning the same 4-tuple is the differential pass; the driver
-    crashes with a `badmatch` (-> abnormal exit the probe captures) on
-    any divergence (a `code_change` that did not fire, a `suspend` that
-    found no procs, a wrong post-upgrade state shape).
-  - *Fixtures (committed, OTP 29.0.1):* the two-version app
-    (`r3_relup_server` v1 + `r3_relup_server_v2` -- same module name,
-    `-vsn` "1"/"2", the mismatched-module compile pattern), the
-    `r3_relup_sup` supervisor, the `r3_relup_app` callback, the
-    `r3_install_release_driver`, the `systools:make_relup`-generated
-    `fixtures/r3/relup`, and a `release_handler`-format
-    `fixtures/r3/RELEASES` registry. The relup + RELEASES are generated
-    (NOT hand-authored) by the committed, reproducible
-    `sources/r3_make_relup.escript` -- byte-deterministic on the pinned
-    OTP. The probe parses the committed RELEASES via `erly-release`
-    (`parse_releases` / `ReleaseEntry` / `ReleaseStatus`, E1) and
-    asserts the registry shape (v1 `permanent`, v2 `unpacked`); the
-    RELEASES write-transition byte differential is R4's headline.
-  - *No orthogonal substrate bug surfaced* (R3 uses the idiomatic OTP
-    AC-boot + relup path; the R2 unlink/exit(kill) bug is unrelated and
-    untouched here).
-- **R4 -- `RELEASES` lifecycle + `make_permanent` / fallback. LANDED.**
-  `check_install_release` -> `install_release` -> `make_permanent`, with
-  the `RELEASES` file transitioning unpacked -> current -> permanent and
-  the fallback (`reboot_old_release`) rolling back. *Gate (met):* the
-  `RELEASES` file bytes DREAM writes match C BEAM's byte-for-byte after
-  each transition.
-  - *The state machine proven (verified clause-by-clause vs
-    `release_handler.erl`):* the on-disk `RELEASES` registry transitions
-    `[v2 unpacked, v1 permanent]` (post-`set_unpacked` /
-    `do_unpack_release` prepends the new release as `unpacked`, `:1551`)
-    -> `make_permanent(v2)` `[v2 permanent, v1 old]` (`do_make_permanent`
-    `:1964` -> `set_status(permanent)` `:2257`: the prior permanent is
-    demoted to `old`) -> fallback `reboot_old_release(v1)`
-    `[v2 old, v1 permanent]` (`do_reboot_old_release` `:2041` ->
-    `set_status(permanent)`: v1 back to permanent, v2 to `old`).
-  - *The load-bearing OTP fact:* `install_release/1`
-    (`do_install_release/3` `:1694`) and `check_install_release/1`
-    (`do_check_install_release/5` `:1641`) **never write `RELEASES`** --
-    they mutate only the in-memory `#state.releases` (status ->
-    `current`). `write_releases/3` (`:2575`) rewrites any `current` to
-    `unpacked` before writing so a restart never sees `current` on disk.
-    The ONLY disk writes are `make_permanent` and `reboot_old_release`,
-    both via `do_write_release/3` (`:2598`)
-    `io:format(Fd, "%% ~s~n~tp.~n", [enc, NewReleases])`.
-  - *Proof:* `crates/dreamvm/tests/r4_releases_lifecycle_probe.rs` drives
-    `r4_releases_lifecycle_driver:run/1` (committed `.erl` -> `.beam`),
-    which replays `release_handler:set_status/3`'s exact transitions
-    (a verbatim copy of the un-exported OTP source) over `#release{}`
-    records, serialises each step with `io_lib:format/2` using the
-    identical `"%% ~s~n~tp.~n"` format string `do_write_release/3` uses,
-    and reads the bytes back. The harness asserts each step's bytes equal
-    the committed C BEAM oracle byte-for-byte.
-  - *Differential (ADR 0008) -- RAW-BYTE match achieved:* the gate is a
-    raw-byte differential, not a term-level fallback. This is achievable
-    *because the serialiser is OTP's own `io_lib` `~tp` running on both
-    sides* -- the only divergence risk is DREAM's `io_lib` term-formatting
-    (indentation, charlist rendering, line-wrapping), and DREAM is
-    byte-faithful: it reproduces C BEAM's exact multi-line wrapped `~tp`
-    form (e.g. the 517-byte `set_unpacked` snapshot). The oracle is
-    `sources/r4_make_oracle.escript` running the IDENTICAL lifecycle on
-    pinned OTP 29.0.1, capturing
-    `fixtures/r4/RELEASES.{set_unpacked,make_permanent,fallback}`.
-    (Contrast `erly_release::print_releases`, whose host-side
-    pretty-form is documented as only *term-equivalent*, not
-    byte-identical, to OTP's `~tp`. `erly-release` is the registry
-    *reader* R3 observes the shape with; it is NOT the byte oracle for
-    R4. The byte gate runs OTP's own formatter on DREAM.)
-  - *Substrate gap surfaced during R4 -- now RESOLVED:* calling
-    `release_handler:do_write_release/3` verbatim used to mis-route -- its
-    `file:open(File, [write, {encoding, utf8}])` is a NON-raw open, which
-    on OTP returns a `file_io_server` pid that `io:format/3` talks to via
-    the `io_request` protocol. DREAM's `io:format/3` / `io:put_chars/{2,3}`
-    classified that device pid as `Device::Stdout`, so the bytes went to
-    stdout and the file was left empty. The driver routed around it via
-    `io_lib:format/2` + `file:write_file/2` to isolate R4's gate from the
-    gap. The classification is now fixed: a Pid device routes through the
-    OTP io_protocol (`{io_request, From, ReplyAs, {put_chars, unicode,
-    Binary}}` to the device pid, trapping for the reply), served by the
-    `file_io_server` streaming device. The R4 driver's `io_lib:format/2` +
-    `file:write_file/2` workaround still works and is left in place (it is
-    its own valid path; rewiring it to the direct `io:format/3` device
-    form is optional and not worth re-baselining R4's byte oracle). Proven
-    by `crates/dreamvm/tests/io_format_to_file_device_probe.rs`.
-- **R5 -- distributed-app load + `sync_nodes` startup barrier. LANDED
-  (R5a placement + R5b 2-daemon e2e).**
-  - **R5a -- boot-time placement. LANDED.** `dreamvm_dist_ac` now implements
-    the simplified `dist_take_control` / `find_start_node` placement: at init
-    it calls `application_controller:control_application/1` for every
-    `{distributed, App, [Nodes]}` app (registering itself as the app's
-    controller, OTP `dist_ac.erl:1378`), and its
-    `handle_info({ac_start_application_req, App}, S)` applies the primary-node
-    rule. *The OTP rule matched (verified against source):* `find_start_node/4`
-    (`dist_ac.erl:1067`) walks the configured node list in order and returns the
-    FIRST node in `AllNodes` (reachable + permitted); the local node starts the
-    app iff it is that node, otherwise the app is left loaded-but-not-running on
-    the standby node. DREAM's simplified form drops the weight tie-break +
-    `global:trans` (no `permissions` env; every configured node is permitted)
-    and treats "reachable" as `Node =:= node() orelse lists:member(Node,
-    nodes())`. Primary -> dist_ac replies `start_it` (OTP
-    `application_controller.erl:1101`); standby -> `not_started` (OTP `:1109`,
-    the AC marks the app started-but-not-running). The full controlled-app
-    round-trip rides the real AC `.beam`: `dist_take_control` also makes the AC
-    route the load through dist_ac (`ac_load_application_req` ->
-    `ac_load_application_reply`, OTP `application_controller.erl:665` /
-    `dist_ac.erl:400`), which dist_ac now acknowledges.
-    - *Where the logic lives:* entirely in `dreamvm_dist_ac.erl` (the OTP-shaped
-      home -- it already had the config + monitor_nodes). **No AC hook in
-      `application.rs` was needed:** the real `application_controller.beam`'s
-      `cntrl/3` already routes controlled apps to dist_ac, so
-      `start_application` (`application.rs:410`) is byte-identical for
-      non-distributed apps. The `.beam` fixture was regenerated via
-      `cargo xtask gen-fixtures` (provenance updated).
-    - *Proof (ADR 0008, real `.beam`, no mock):*
-      `crates/dreamvm/tests/r5_dist_app_placement_probe.rs` boots the real AC +
-      kernel in-VM, starts `dreamvm_dist_ac` seeded with `kernel:distributed`,
-      loads + starts `r5_dist_app` (committed `.erl` -> `.beam`), and asserts
-      both branches through the real AC <-> dist_ac protocol: primary node
-      (`[node() | _]`) -> app in `which_applications/0` + `r5_dist_app_sup`
-      registered; standby node (no reachable listed node) -> app absent +
-      supervisor unbound, `application:start` still `ok`. This is the
-      single-node, deterministic placement proof.
-  - **R5b -- the 2-daemon differential. LANDED.** Two REAL `dreamvm-cli
-    daemon` OS processes boot with an identical `sys.config`-carried
-    `{distributed, [{r5_dist_app,[n1,n2]}]}` + `sync_nodes_mandatory`; DREAM
-    places `r5_dist_app` running on n1 (primary) and loaded-not-running on n2
-    (standby), byte/term-identical to C BEAM.
-    - *The boot-reorder (the core fix).* Pre-R5b, `run_start_apps` auto-started
-      every app (incl. distributed ones) BEFORE the `wait_sync_nodes` barrier,
-      so each node ran `find_start_node` over an empty `nodes()` set and elected
-      itself a second primary. The fix lives in `dreamvm-cli/src/daemon_cmd.rs`:
-      1. `run_start_apps` now splits off `{distributed,...}` apps
-         (`distributed_app_names` parses `kernel:distributed`) and returns them
-         to the caller instead of eager-starting them. Non-distributed apps keep
-         their exact pre-barrier start order (proven byte-stable -- see below).
-      2. After `wait_sync_nodes` connects the mandatory peers, the daemon pushes
-         the connected-peer snapshot into the BIF node pool (so `nodes()` reflects
-         the agreed membership) and `run_deferred_distributed_apps` runs
-         `ensure_all_started` for the distributed apps. dist_ac (already
-         controlling each via `control_application` at boot) then elects exactly
-         the first reachable node as primary.
-      3. Two ordering subtleties the daemon path forced (R5a's in-VM probe never
-         hit them because it did not boot the full kernel app): (a) the
-         `kernel:distributed` env is held back from the env seed until AFTER
-         `ensure_all_started(kernel)`, else `kernel_sup::start_dist_ac/0` starts
-         the real OTP `dist_ac` and collides with DREAM's `dreamvm_dist_ac` shim
-         on the `dist_ac` registered name; (b) the `kernel:sync_nodes_*` keys are
-         NEVER seeded into ac_tab -- DREAM's Rust `wait_sync_nodes` is the single
-         barrier; seeding them would make an eagerly-started kernel run a second,
-         crashing `kernel_config` barrier. `kernel` is added to the eager list
-         when the only configured start_apps are distributed, so the node is a
-         live kernel-running node before it dials peers.
-    - *The barrier-accept fix.* `wait_sync_nodes` runs before the serve loop, so
-      nothing was driving the node's acceptor: two daemons each listing the other
-      as a mandatory peer both sat dialing outbound and timed out. The barrier
-      now drains inbound dist handshakes each poll iteration
-      (`node.accept_loop(None, Some(50ms))`), letting the mutual handshake
-      complete. OTP analogue: `net_kernel`'s acceptor is already alive when
-      `kernel_config:sync_nodes/0` runs; DREAM brings the acceptor up lazily, so
-      the barrier must pump it.
-    - *OTP ordering matched.* `dist_ac` takes control of each distributed app at
-      boot; `kernel_config:sync_nodes/0` (the barrier) connects mandatory peers;
-      `dist_ac:sync_dacs/1` (`dist_ac.erl:203`) lets the DACs agree; only then
-      does the boot-script app-start list reach the distributed app, by which
-      point all nodes share the same reachable set. DREAM's simplified dist_ac
-      drops `sync_dacs` but preserves the load-bearing constraint: the
-      distributed app starts strictly after the barrier. Refs:
-      `kernel_config.erl::sync_nodes/0`, `dist_ac.erl:203,1067`,
-      `application_controller.erl:84-122` (the `ac_start_application_*` protocol).
-    - *The app-status RPC.* `dreamvm-cli cluster app-status <app> <peer>`
-      (`cluster_cmd.rs`, modelled on `cluster status`) dials a peer as a hidden
-      node and issues `application:which_applications/0` +
-      `loaded_applications/0` over `rpc:call`, printing `running` / `loaded` /
-      `absent`. Carries `--epmd-address` so it resolves the daemon's embedded
-      EPMD (CB-5).
-    - *Proof (ADR 0008, real 2-daemon boot, no mock):*
-      `crates/dreamvm-acceptance/tests/r5b_dist_app_placement.rs` boots both
-      daemons (sharing one CB-5 embedded EPMD, no external `epmd`), materialises
-      the `r5_dist_app` ebin from the committed `.beam` fixtures, and asserts via
-      the app-status RPC that `r5_dist_app` is `running` on n1 and `loaded` on n2.
-      The **differential gate** is the committed C BEAM oracle
-      `crates/dreamvm-test-fixtures/fixtures/r5b/placement.oracle`
-      (`{placement_oracle, [{n1, running}, {n2, loaded}]}`), generated by
-      `sources/r5b_make_oracle.escript` -- it boots two real OTP 29.0.1 `peer`
-      nodes with the identical config and records placement. The test runs under
-      the default `cargo test -p dreamvm-acceptance` (NOT `cfg(acceptance)`),
-      self-skipping green only when the mise OTP toolchain is absent.
-    - *Non-distributed boot unchanged (regression gate).* The reorder is gated on
-      having deferred distributed apps, so a plain non-distributed boot is
-      byte-identical. Proven by: the AC-boot/start_apps probes
-      (`phase3_otp_ac_kernelprocess_boot`, `phase3_otp_boot`,
-      `bl_stdlib13_application_get_env`, `r2_sys_chain_probe`), the Phoenix boot
-      probe (`phase5_phoenix_boot`), R5a/R3/R4, all 63 `dreamvm-cli` unit tests,
-      and the full 11-test `cfg(acceptance)` `cluster.rs` suite (3 real daemons
-      booting `start_apps=["dream_acceptance"]` + serving the HTTPS endpoint) --
-      all green.
-- **R6 -- distributed-app failover + takeover. LANDED (R6a failover +
-  R6b takeover, both green against C BEAM).** Kill the primary node; verify
-  failover to the next node in the list; bring the primary back; verify
-  `dist_ac` takeover. *Gate:* differential on which node runs the app at
-  each step; rides nodeup/nodedown + the (already-landed) C9/C10/C11 seams.
-  - *R6a -- FAILOVER (dist_ac re-election on nodedown).* On
-    `{nodedown, Primary}`, every standby whose app was `{distributed, Primary}`
-    marks it `{failover, Primary}` and schedules `{internal_restart_appl,
-    Name}`; that handler re-runs `find_start_node` over the SURVIVING nodes
-    (the configured list minus the failed node) and ONLY the node that elects
-    itself sends the AC `{ac_change_application_req, Name, {failover, Primary,
-    permanent}}` -> `do_start`. This mirrors OTP `dist_ac.erl:621-651`
-    (nodedown -> `{failover, Node}`) + `:954-974` (`restart_appls` ->
-    `restart_appl` -> `start_appl(req)` -> `start_distributed` ->
-    `find_start_node` re-election) + `ac_failover/3` (`:947-949`), and the AC's
-    `handle_info({ac_change_application_req, ..., {failover, ...}})`
-    (`application_controller.erl:1136-1166`). For a 2-node `[n1, n2]` list n2
-    is the sole survivor and wins; for `[n1, n2, n3]` the positional rule
-    elects n2 and n3 stands by.
-  - *The load-bearing standby-reply fix.* R5b replied `not_started` to the AC
-    for a standby, which left the app OUT of the AC's `#state.running` list --
-    so the failover `ac_change_application_req` hit the AC's `false` branch and
-    did nothing. R6a replies `{started, Node}` instead (OTP's
-    `ac_started(Type, Name, Node)`, `dist_ac.erl:843-851,925`), which routes
-    through `handle_application_started/3` (`application_controller.erl:993`)
-    and records the app in `running` as `{App, {distributed, Node}}`.
-    `which_applications/0` filters `{distributed, _}` out (`:903-913`), so the
-    standby still reports loaded-not-running (R5b oracle unchanged) -- but its
-    presence in `running` is the precondition the failover handler needs.
-  - *R6b -- TAKEOVER (hand back to the returning higher-priority node).* On
-    `{nodeup, Node}`, a node holding the app `local` (the failover holder or
-    boot-time primary) hands it back iff `Node` is strictly earlier than this
-    node in the configured `[Nodes]` order (higher priority): it sends the AC
-    `{ac_change_application_req, Name, stop_it}` and marks the app
-    `{distributed, Node}`. The returning node, rebooted with the same config,
-    runs the boot-time placement pass and starts the app as primary (its
-    `find_start_node` elects itself). Net effect matches OTP: the app moves
-    back to the higher-priority node and stops on the temporary one. OTP drives
-    the same handoff via `dist_ac:takeover_application/2` (`:130,325`) +
-    `ac_takeover` (`:941-944`) + the `dist_ac_new_node`/`dist_ac_app_started`
-    reconnect exchange that transitions the old holder's id `local ->
-    {distributed, NewPrimary}` and stops its copy (`:511-538`). The full OTP
-    path rides `global:trans/2` for cluster-wide serialisation; DREAM's
-    simplified form (no permissions/weights, deterministic positional
-    election) drives the handoff directly off the `nodeup` event. The brief
-    two-running overlap during the swap is the same window OTP documents
-    ("two instances run simultaneously during the takeover",
-    `application.erl:617`).
-  - *Proof (ADR 0008, real multi-daemon kill/restart, no mock):*
-    `crates/dreamvm-acceptance/tests/r6_dist_app_failover.rs` boots the two
-    daemons (n2 -- the survivor -- hosts the embedded EPMD so a `kill -9` of n1
-    never disturbs the name registry; n1 uses it), asserts placement (step 1),
-    `kill -9`'s n1 and asserts the app FAILS OVER to n2 (step 2), restarts n1
-    and asserts TAKEOVER back to n1 with n2 stopped (step 3) -- each via the
-    `cluster app-status` RPC. The **differential gate** is the committed C BEAM
-    oracle `crates/dreamvm-test-fixtures/fixtures/r6/failover.oracle`
-    (`{failover_oracle, [{placement, [{n1, running}, {n2, loaded}]},
-    {failover, [{n1, down}, {n2, running}]}, {takeover, [{n1, running},
-    {n2, loaded}]}]}`), generated by `sources/r6_make_oracle.escript` which
-    drives two real OTP 29.0.1 `peer` nodes through the identical lifecycle
-    (`erlang:halt/1` to kill the primary, `peer:start` to restart it,
-    `application:takeover/2` for the takeover commit). The probe runs under the
-    default `cargo test -p dreamvm-acceptance`, self-skipping green when the
-    mise OTP toolchain or `dreamvm-cli` is absent; deterministic 3/3 locally
-    (~16s each).
-  - *Substrate note.* No substrate bug surfaced -- nodeup/nodedown delivery
-    (C11), `monitor_nodes` (node.rs:2165), and the boot-time placement reorder
-    (R5b) carried failover + takeover unchanged. The only test-harness subtlety
-    is EPMD ownership: the embedded EPMD must live on the node that is NOT
-    killed, else the name registry dies with the primary. The full
-    `global:trans`-serialised takeover (research-thread #7's "rolling upgrade
-    across 3 nodes + net partition + heal") remains a deeper conformance target
-    for the C-series battery (R7); R6's positional handoff is correct for the
-    single-distributed-app failover/takeover scope and matches C BEAM.
-- **R7 -- the NodeSubstrate conformance assertion. LANDED.** A test in
-  the C5 conformance battery
-  (`crates/dreamvm-node-substrate/tests/conformance.rs`,
-  `dist_ac_failover_takeover_rides_existing_seam_ops`) drives the
-  `dist_ac` boot-time-placement + failover/takeover membership exchange
-  over the EXISTING `NodeSubstrate` seam ops, proving §3.3's "no new
-  capability" claim at the seam level. It rides the same
-  `DreamConformance` harness the battery uses (real `Scheduler` + real
-  `ProcessTable` read-back), driving the real scheduler's nodeup/nodedown
-  forwarding (`apply_dist_events`, the C11 seam) into a `monitor_nodes`
-  subscriber and a registered-name AC reply through the trait `send`.
-  - *The seam-op subset (the §3.3 enumeration, checked in beside the test
-    as `DIST_AC_SEAM_OPS`).* `dreamvm_dist_ac`
-    (`crates/dreamvm-sched/sources/dreamvm_dist_ac.erl`) uses at runtime
-    exactly: (1) `net_kernel:monitor_nodes(true)` ->
-    `{nodeup,Node}`/`{nodedown,Node}` forwarded into the subscriber
-    mailbox by the scheduler's `apply_dist_events` (the C11 forwarding
-    seam, surfaced as `SubstrateEvent::NodeUp`/`NodeDown` on the
-    `NodeSubstrate::Mailbox`); (2) `?AC ! {ac_..._reply, ...}` -> trait
-    `send(SendTarget::LocalName)`; (3) the dist_ac `receive` -> the
-    `Mailbox` drain (`observe`); (4) `node()`/`nodes()` membership ->
-    local node identity (`is_local_pid`) plus the `known` list dist_ac
-    *reconstructs* from the nodeup/nodedown event stream (no extra seam
-    read). Every entry maps to a seam op or mechanism the C5 battery + the
-    `NodeSubstrate` trait already define -- NO row needs a new trait
-    method. The trait surface is fixed
-    (`erly-node-substrate/src/substrate.rs`); nodeup/nodedown are
-    `SubstrateEvent`s on the existing `Mailbox`
-    (`erly-node-substrate/src/event.rs`), not new ops.
-  - *What R7 adds over R5b/R6.* R5b/R6 prove the failover/takeover
-    *behaviour* is correct (differential against committed C BEAM
-    oracles, real multi-daemon kill/restart). R7 proves it rides the
-    *seam* -- the distinct §3.3 claim the daemon e2e does not isolate. It
-    is genuine seam-level coverage (an operational round-trip of the three
-    load-bearing rows: nodeup, nodedown, AC-reply send), not a redundant
-    re-run of the behaviour, plus the structural subset assertion that
-    guards against a fifth (new-capability) seam op creeping in.
-  - *Deferred (NOT R7 scope).* The deeper `global:trans`-serialised
-    concurrent multi-app takeover races (research-thread #7's "rolling
-    upgrade across 3 nodes + net partition + heal") remain a future
-    conformance target; R6's deterministic positional handoff is correct
-    for the single-distributed-app scope and matches C BEAM. That work
-    needs the `global:trans` cluster-wide serialisation, which is a
-    separate `global`-host (C10) conformance item, not a seam-capability
-    gap -- §3.3's claim holds regardless.
-
-  **With R7 landed the whole R-series (R1-R7) is complete:** single-node
-  release handling (R1 code-swap, R2 the relup suspend/change_code/resume
-  cycle), the R3 integration keystone, distributed-app placement (R5a/R5b)
-  and failover/takeover (R6a/R6b), and now the R7 seam-level conformance
-  assertion that ties it all to the §3.3 no-new-capability claim.
-
-### Sequencing notes
-
-- R1, R2 are single-node and independent of the dist work; both LANDED
-  ahead of E1.
-- R3 is the integration keystone; it needs P0+P1+P2+R1+R2+E1.
-- R5/R6 need R3's machinery plus the (already-landed) cluster seams.
-- The build-time `systools` path (appup->relup, make_script, make_tar)
-  needs no DREAM chunk -- it runs `.beam` at release-build time. The
-  only DREAM obligation there is that `systools` *runs* on DREAM (a
-  tooling-persona-loop item, research-thread #2 `mix release`), which is
-  a separate empirical sweep, not a release-handling chunk.
-
----
-
-## 5. Biggest open risks
-
-1. **The silent-no-op `get_supervised_procs/0` trap (highest).
-   DISCHARGED for P0.** If AC proper boot (P0) is incomplete,
-   `suspend`/`code_change` instructions no-op and an upgrade reports
-   success while migrating nothing. This is exactly the "stub returns
-   wrong value silently" anti-pattern the stewardship docs flag. P0 is
-   now proven (the §4 P0 entry: `get_supervised_procs/0` enumerates
-   `file_server_2` + the kernel child set on DREAM). The residual risk
-   moves downstream: R2/R3 must still assert *observable process
-   migration* (the upgraded gen_server's new-code behaviour), not just
-   "install_release returned ok" -- but the empty-set trap at the root of
-   the walk is closed.
-2. **`sys` system-message shape drift. GUARDED by R2 (LANDED).**
-   `release_handler_1` pattern-matches `sys:get_status` output exactly. A
-   one-element-off list or a `running`/`suspended` atom mismatch fails the
-   relup mid-flight, past `point_of_no_return`, leaving the node
-   half-upgraded. R2 is the tight guard and is now proven green:
-   `r2_sys_chain_probe` asserts the exact 5-element status shape + the
-   running->suspended->running transition + the per-behaviour code_change
-   routing over real gen_server / gen_statem / supervisor `.beam` on DREAM,
-   differential against C BEAM (`{pass, ...}`). The residual exposure is
-   the OTP `sys.beam` itself silently changing the shape across an OTP
-   bump -- caught by re-running the probe against the new pinned OTP, not a
-   DREAM-side drift.
-3. **`erly-release` does not exist yet.** It is the one net-new erly
-   crate. If erly-prep lags, R3/R4 block. Mitigation: R1/R2 (single-node,
-   no `RELEASES` I/O) front-load while E1 is in flight.
-4. **Cross-node partial commit past `point_of_no_return`.** OTP's relup
-   `sync_nodes` is 2PC-*flavoured*, not strict (no prepare-vote);
-   a node crash after the barrier leaves it on old code with no
-   auto-rollback (`cluster-atomic-load.md` §2a). This is BEAM-faithful
-   behaviour DREAM must *match*, not fix -- the risk is accidentally
-   "improving" it and diverging. R6 must assert the OTP failure mode,
-   not a stronger guarantee.
-5. **`restart_emulator` semantics divergence.** DREAM does a clean
-   shutdown + external-supervisor restart, not in-process reboot
-   (`cluster-atomic-load.md` §3). Relups that depend on in-process
-   restart-and-continue (rare, but `restart_new_emulator` for ERTS
-   upgrades) fail loudly with `{error, no_erts_upgrade_path}`. The risk
-   is an operator expecting C BEAM's `heart`-driven in-place restart;
-   this is a documented, intentional divergence, not a bug, but it must
-   be surfaced in operator docs.
+- Exercise a three-daemon same-ERTS relup with a real relup `sync_nodes`
+  barrier, a live `code_change`, and the OTP partial-commit failure mode.
+- Cover the happy paths for release-tar unpacking, removal, and fallback through
+  the live OTP `release_handler`, not only registry parsing, transition bytes,
+  and error results.
+- Complete full `dist_ac` coordination before claiming general multi-node
+  distributed-application compatibility: DAC synchronization, global locks,
+  permissions/weights, and concurrent multi-app partition/heal cases.
+- Keep the separate strict cluster-reload transport work in
+  `dreamvm-code-server-cluster`; do not fold its stronger transaction semantics
+  into the OTP relup contract.
