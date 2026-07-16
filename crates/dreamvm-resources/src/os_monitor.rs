@@ -41,6 +41,12 @@ pub struct CpuCounters {
 /// conversion before values reach this foundation-layer state.
 #[derive(Debug, Clone)]
 pub struct OsMonitorConfig {
+    /// Whether the `cpu_sup` worker should start with `os_mon`.
+    pub start_cpu_sup: bool,
+    /// Whether the `memsup` worker should start with `os_mon`.
+    pub start_memsup: bool,
+    /// Whether the `disksup` worker should start with `os_mon`.
+    pub start_disksup: bool,
     /// `memsup:get_check_interval/0`, in milliseconds.
     pub memsup_check_interval_ms: BigInt,
     /// `memsup:get_sysmem_high_watermark/0`'s underlying ratio.
@@ -60,6 +66,9 @@ pub struct OsMonitorConfig {
 impl Default for OsMonitorConfig {
     fn default() -> Self {
         Self {
+            start_cpu_sup: true,
+            start_memsup: true,
+            start_disksup: true,
             memsup_check_interval_ms: BigInt::from(60_000_i64),
             sysmem_high_watermark: 0.80,
             procmem_high_watermark: 0.05,
@@ -139,6 +148,24 @@ impl OsMonitorState {
         self.config_state().running
     }
 
+    /// Whether the `cpu_sup` worker is enabled for this application start.
+    #[must_use]
+    pub fn start_cpu_sup(&self) -> bool {
+        self.config_state().values.start_cpu_sup
+    }
+
+    /// Whether the `memsup` worker is enabled for this application start.
+    #[must_use]
+    pub fn start_memsup(&self) -> bool {
+        self.config_state().values.start_memsup
+    }
+
+    /// Whether the `disksup` worker is enabled for this application start.
+    #[must_use]
+    pub fn start_disksup(&self) -> bool {
+        self.config_state().values.start_disksup
+    }
+
     /// Current memsup check interval, in milliseconds.
     #[must_use]
     pub fn memsup_check_interval_ms(&self) -> BigInt {
@@ -159,6 +186,12 @@ impl OsMonitorState {
         (self.config_state().values.sysmem_high_watermark * 100.0).trunc() as i64
     }
 
+    /// Current system-memory high-watermark ratio.
+    #[must_use]
+    pub fn sysmem_high_watermark(&self) -> f64 {
+        self.config_state().values.sysmem_high_watermark
+    }
+
     /// Update memsup's system-memory high-watermark ratio when running.
     pub fn set_sysmem_high_watermark(&self, value: f64) {
         let mut state = self.config_state();
@@ -171,6 +204,12 @@ impl OsMonitorState {
     #[must_use]
     pub fn procmem_high_watermark_percent(&self) -> i64 {
         (self.config_state().values.procmem_high_watermark * 100.0).trunc() as i64
+    }
+
+    /// Current per-process memory high-watermark ratio.
+    #[must_use]
+    pub fn procmem_high_watermark(&self) -> f64 {
+        self.config_state().values.procmem_high_watermark
     }
 
     /// Update memsup's per-process high-watermark ratio when running.

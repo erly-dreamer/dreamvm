@@ -183,6 +183,12 @@ fn boolean(term: &Term) -> Option<bool> {
 /// Raw `os_mon` application-environment values visible to the native service.
 #[derive(Default)]
 pub struct OsMonitorEnv {
+    /// `start_cpu_sup` application value.
+    pub start_cpu_sup: Option<Term>,
+    /// `start_memsup` application value.
+    pub start_memsup: Option<Term>,
+    /// `start_disksup` application value.
+    pub start_disksup: Option<Term>,
     /// `memory_check_interval` application value.
     pub memory_check_interval: Option<Term>,
     /// `memsup_helper_timeout` application value.
@@ -203,6 +209,15 @@ pub struct OsMonitorEnv {
 /// Invalid values are ignored in favor of that key's default.
 pub fn config_from_env(env: OsMonitorEnv) -> OsMonitorConfig {
     let mut config = OsMonitorConfig::default();
+    if let Some(value) = env.start_cpu_sup.as_ref().and_then(boolean) {
+        config.start_cpu_sup = value;
+    }
+    if let Some(value) = env.start_memsup.as_ref().and_then(boolean) {
+        config.start_memsup = value;
+    }
+    if let Some(value) = env.start_disksup.as_ref().and_then(boolean) {
+        config.start_disksup = value;
+    }
     if let Some(value) = env
         .memory_check_interval
         .as_ref()
@@ -304,8 +319,13 @@ pub fn bif_cpu_sup_nprocs_0() -> Result<Term, Exception> {
     cost = 10
 )]
 pub fn bif_memsup_get_system_memory_data_0() -> Result<Term, Exception> {
+    Ok(memsup_system_memory_data())
+}
+
+/// Read and shape the current extended system-memory sample.
+pub fn memsup_system_memory_data() -> Term {
     let Some(mi) = read_meminfo_opt() else {
-        return Ok(Term::nil());
+        return Term::nil();
     };
     let mut pairs = Vec::with_capacity(8);
     if let Some(v) = mi.total {
@@ -339,14 +359,14 @@ pub fn bif_memsup_get_system_memory_data_0() -> Result<Term, Exception> {
     if let Some(v) = mi.total {
         pairs.push(mem_pair("system_total_memory", v));
     }
-    Ok(list_of(pairs))
+    list_of(pairs)
 }
 
 /// The `{Total, Allocated}` byte pair from `/proc/meminfo`
 /// (`memsup.c::get_basic_mem`): `Total = MemTotal*1024`,
 /// `Allocated = (MemTotal - MemAvailable)*1024` (or `- MemFree` fallback).
 /// `None` when `/proc/meminfo` cannot be read.
-fn memory_total_alloc_bytes() -> Option<(i64, i64)> {
+pub fn memory_total_alloc_bytes() -> Option<(i64, i64)> {
     let mi = read_meminfo_opt()?;
     let total_kb = mi.total.unwrap_or(0);
     // get_basic_mem: used = total - available, falling back to total - free.
@@ -401,20 +421,9 @@ pub fn bif_memsup_get_os_wordsize_0() -> Result<Term, Exception> {
 /// `memory_check_interval` in the `os_mon` application environment; its OTP
 /// default is one minute (`60_000` ms).
 ///
-/// This intercept is load-bearing, not cosmetic. Unlike disksup's two config
-/// getters (whose OTP bodies are plain `os_mon:call`s that resolve to
-/// `dummy_reply` when `startp(disksup)` is false), `memsup:get_check_interval/0`
-/// is reached with `startp(memsup) = true` -- os_mon's default app env sets
-/// `start_memsup = true` (`os_mon.app.src`). So when the (never-started, since
-/// DREAM's `os_mon:init/1` ships an empty child list) memsup gen_server is
-/// absent, `os_mon:call/3` does NOT fall to `dummy_reply`; its `noproc`
-/// handler **re-raises** `exit({noproc, ...})` (`os_mon.erl`, the `startp ->
-/// true` branch). Without this intercept DREAM therefore crashes where OTP
-/// returns `60_000` -- a real, verified divergence (see the
-/// `os_mon_callback_probe` end-to-end test, which fails with
-/// `{noproc, {gen_server, call, [memsup, get_check_interval, infinity]}}`
-/// when this entry is removed). Serving the value natively (the same data the
-/// booted memsup gen_server would have returned) restores BEAM fidelity.
+/// The value lives in the per-VM state shared with the native memsup worker.
+/// Public wrappers and direct `gen_server` clients therefore agree while the
+/// wrapper calls are being converged onto OTP's ordinary client path.
 #[dreamvm_bif_macro::bif(module = "memsup", name = "get_check_interval", arity = 0, cost = 1)]
 pub fn bif_memsup_get_check_interval_0() -> Result<Term, Exception> {
     Ok(Term::bigint_or_int(
@@ -444,13 +453,7 @@ pub fn bif_memsup_set_check_interval_1(minutes: Term) -> Result<Term, Exception>
 /// Verified against the live OTP 29.0.1 oracle
 /// (`memsup:get_sysmem_high_watermark => 80`).
 ///
-/// Intercepted for the same reason as `get_check_interval/0`: os_mon's default
-/// app env sets `start_memsup = true`, so when the (never-started) memsup
-/// gen_server is absent, `os_mon:call/3`'s `noproc` handler **re-raises**
-/// `exit({noproc, ...})` rather than falling to `dummy_reply` (the `startp ->
-/// true` branch in `os_mon.erl::call/3`). Without this intercept DREAM crashes
-/// where OTP returns a configured percentage. VM-owned native state replaces
-/// that absent process.
+/// The per-VM value is shared with the registered native memsup worker.
 #[dreamvm_bif_macro::bif(
     module = "memsup",
     name = "get_sysmem_high_watermark",
@@ -542,7 +545,7 @@ pub fn bif_memsup_set_helper_timeout_1(seconds: Term) -> Result<Term, Exception>
 }
 
 // ===========================================================================
-// os_mon -- application no-op supervisor (O-6)
+// os_mon -- native service supervisor bridge (O-6)
 // ===========================================================================
 
 /// `os_mon:init([]) -> {ok, {SupFlags, ChildSpecs}}` -- the supervisor
@@ -558,34 +561,53 @@ pub fn bif_memsup_set_helper_timeout_1(seconds: Term) -> Result<Term, Exception>
 /// every child `init/1` crashes (`disksup` raises `badarg` on the port open),
 /// and `os_mon:start/2` fails with `{shutdown, {failed_to_start_child, ...}}`.
 ///
-/// DREAM serves every os_mon public-API MFA natively via the
-/// `try_intercept_os_mon` dispatch intercept (the /proc + statvfs backend in
-/// this crate), so the gen_servers are not needed for data. We therefore make
-/// `os_mon` a no-op supervisor: return the real OTP unix `SupFlags`
-/// (`{one_for_one, 4, 3600}` -- `os_mon.erl::init/1`, the non-win32 clause)
-/// with an EMPTY child list. `os_mon:start/2` then starts the `os_mon_sup`
-/// supervisor cleanly with zero children, `application:ensure_all_started(os_mon)`
-/// succeeds, and apps that list os_mon as a dependency (Phoenix LiveDashboard,
-/// PromEx) boot. This is the literal realization of the scope doc's Decision 1
-/// ("os_mon the application becomes a no-op supervisor whose children's API is
-/// served natively"); the rest of `os_mon.erl` (`call/3`, `get_env/2`,
-/// `open_port/2`) is left to run as real beam (it is unreachable for the
-/// intercepted public API, and harmless otherwise).
+/// DREAM replaces those port-backed workers with native Rust gen_servers. The
+/// child specs use `dreamvm:spawn_native/3`, retain the familiar registered
+/// names, and remain ordinary permanent children of `os_mon_sup`. The enabled
+/// set follows `start_disksup`, `start_memsup`, and `start_cpu_sup` from the
+/// application environment; their Linux defaults are all `true`.
 ///
-/// The single arg is the supervisor init arg `[]` (`os_mon.erl::start/2` passes
-/// `[]`); we ignore it and always return the empty-children spec.
+/// The single argument is the supervisor init argument `[]`
+/// (`os_mon.erl::start/2` passes it), so there is no callback-specific data to
+/// decode here.
 #[dreamvm_bif_macro::bif(module = "os_mon", name = "init", arity = 1, cost = 1)]
 pub fn bif_os_mon_init_1(_init_arg: Term) -> Result<Term, Exception> {
     // SupFlags = {one_for_one, MaxRestarts=4, MaxSeconds=3600} -- the OTP unix
     // os_mon supervisor flags, faithfully reproduced.
     let sup_flags = Term::tuple(vec![atom("one_for_one"), Term::int(4), Term::int(3600)]);
-    // No children: the cpu_sup/memsup/disksup gen_servers are replaced by the
-    // native dispatch intercept.
-    let child_specs = Term::nil();
+    let child_specs = dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+        let mut children = Vec::with_capacity(3);
+        // OTP os_mon.erl constructs SysInf ++ DskSup ++ MemSup ++ CpuSup ++
+        // OsSup. These three workers remain registered on non-Linux hosts and
+        // return the documented dummy samples until another backend exists.
+        if state.start_disksup() {
+            children.push(native_os_mon_child("disksup", "dreamvm_os_mon_disksup"));
+        }
+        if state.start_memsup() {
+            children.push(native_os_mon_child("memsup", "dreamvm_os_mon_memsup"));
+        }
+        if state.start_cpu_sup() {
+            children.push(native_os_mon_child("cpu_sup", "dreamvm_os_mon_cpu_sup"));
+        }
+        list_of(children)
+    });
     Ok(Term::tuple(vec![
         atom("ok"),
         Term::tuple(vec![sup_flags, child_specs]),
     ]))
+}
+
+fn native_os_mon_child(service: &'static str, native_type: &'static str) -> Term {
+    let start_args = list_of(vec![atom(native_type), Term::nil(), atom(service)]);
+    let start = Term::tuple(vec![atom("dreamvm"), atom("spawn_native"), start_args]);
+    Term::tuple(vec![
+        atom(service),
+        start,
+        atom("permanent"),
+        Term::int(2_000),
+        atom("worker"),
+        list_of(vec![atom(service)]),
+    ])
 }
 
 /// `os_mon:stop/1` marks the native configuration service inactive.
@@ -758,16 +780,26 @@ fn disk_info_tuple(u: &DiskUsage) -> Term {
 /// [{"none", 0, 0}]`.
 #[dreamvm_bif_macro::bif(module = "disksup", name = "get_disk_data", arity = 0, cost = 50)]
 pub fn bif_disksup_get_disk_data_0() -> Result<Term, Exception> {
+    Ok(disksup_disk_data())
+}
+
+/// Read local filesystems and shape the cached `disksup` data value.
+pub fn disksup_disk_data() -> Term {
     let disks = disksup::enumerate_local_disks();
+    disksup_disk_data_from(&disks)
+}
+
+/// Shape cached disk data from an already collected filesystem sample.
+pub fn disksup_disk_data_from(disks: &[DiskUsage]) -> Term {
     if disks.is_empty() {
         // dummy_reply(get_disk_data) = [{"none", 0, 0}].
-        return Ok(list_of(vec![Term::tuple(vec![
+        return list_of(vec![Term::tuple(vec![
             string_term("none"),
             Term::int(0),
             Term::int(0),
-        ])]));
+        ])]);
     }
-    Ok(list_of(disks.iter().map(disk_data_tuple).collect()))
+    list_of(disks.iter().map(disk_data_tuple).collect())
 }
 
 /// `disksup:get_disk_info() -> [{Id, KiBTotal, KiBAvailable, Capacity}]`
@@ -775,16 +807,21 @@ pub fn bif_disksup_get_disk_data_0() -> Result<Term, Exception> {
 /// `dummy_reply(get_disk_info) = [{"none", 0, 0, 0}]`.
 #[dreamvm_bif_macro::bif(module = "disksup", name = "get_disk_info", arity = 0, cost = 50)]
 pub fn bif_disksup_get_disk_info_0() -> Result<Term, Exception> {
+    Ok(disksup_disk_info())
+}
+
+/// Read local filesystems and shape the immediate `get_disk_info/0` value.
+pub fn disksup_disk_info() -> Term {
     let disks = disksup::enumerate_local_disks();
     if disks.is_empty() {
-        return Ok(list_of(vec![Term::tuple(vec![
+        return list_of(vec![Term::tuple(vec![
             string_term("none"),
             Term::int(0),
             Term::int(0),
             Term::int(0),
-        ])]));
+        ])]);
     }
-    Ok(list_of(disks.iter().map(disk_info_tuple).collect()))
+    list_of(disks.iter().map(disk_info_tuple).collect())
 }
 
 /// `disksup:get_disk_info(Path) -> [{Id, KiBTotal, KiBAvailable, Capacity}]`
@@ -795,14 +832,19 @@ pub fn bif_disksup_get_disk_info_0() -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "disksup", name = "get_disk_info", arity = 1, cost = 50)]
 pub fn bif_disksup_get_disk_info_1(path: Term) -> Result<Term, Exception> {
     let path_str = string_from_term(&path).ok_or_else(Exception::badarg_no_interner)?;
-    match disksup::statvfs_usage(&path_str) {
-        Ok(u) => Ok(list_of(vec![disk_info_tuple(&u)])),
-        Err(_) => Ok(list_of(vec![Term::tuple(vec![
-            string_term(&path_str),
+    Ok(disksup_disk_info_path(&path_str))
+}
+
+/// Shape the immediate `get_disk_info/1` value for one filesystem path.
+pub fn disksup_disk_info_path(path: &str) -> Term {
+    match disksup::statvfs_usage(path) {
+        Ok(u) => list_of(vec![disk_info_tuple(&u)]),
+        Err(_) => list_of(vec![Term::tuple(vec![
+            string_term(path),
             Term::int(0),
             Term::int(0),
             Term::int(0),
-        ])])),
+        ])]),
     }
 }
 
@@ -993,6 +1035,9 @@ mod tests {
     #[test]
     fn application_environment_config_uses_otp_units_and_rounding() {
         let config = config_from_env(OsMonitorEnv {
+            start_cpu_sup: Some(atom("false")),
+            start_memsup: Some(atom("true")),
+            start_disksup: Some(atom("false")),
             memory_check_interval: Some(Term::int(3)),
             memsup_helper_timeout: Some(Term::int(8)),
             system_memory_high_watermark: Some(Term::float(0.429)),
@@ -1001,6 +1046,9 @@ mod tests {
             disk_space_check_interval: Some(Term::tuple(vec![atom("second"), Term::int(9)])),
             disk_almost_full_threshold: Some(Term::float(0.275)),
         });
+        assert!(!config.start_cpu_sup);
+        assert!(config.start_memsup);
+        assert!(!config.start_disksup);
         assert_eq!(config.memsup_check_interval_ms.to_string(), "180000");
         assert_eq!(config.memsup_helper_timeout_seconds.to_string(), "8");
         assert_eq!(config.sysmem_high_watermark, 0.429);
@@ -1013,6 +1061,9 @@ mod tests {
     #[test]
     fn invalid_application_environment_values_fall_back_per_key() {
         let config = config_from_env(OsMonitorEnv {
+            start_cpu_sup: Some(atom("sometimes")),
+            start_memsup: Some(Term::int(1)),
+            start_disksup: Some(atom("sometimes")),
             memory_check_interval: Some(Term::int(0)),
             memsup_helper_timeout: Some(Term::float(3.0)),
             system_memory_high_watermark: Some(Term::float(1.1)),
@@ -1021,6 +1072,9 @@ mod tests {
             disk_space_check_interval: Some(Term::tuple(vec![atom("second"), Term::int(0)])),
             disk_almost_full_threshold: Some(Term::int(-1)),
         });
+        assert!(config.start_cpu_sup);
+        assert!(config.start_memsup);
+        assert!(config.start_disksup);
         assert_eq!(config.memsup_check_interval_ms.to_string(), "60000");
         assert_eq!(config.memsup_helper_timeout_seconds.to_string(), "30");
         assert_eq!(config.sysmem_high_watermark, 0.80);
@@ -1028,5 +1082,38 @@ mod tests {
         assert!(!config.memsup_system_only);
         assert_eq!(config.disksup_check_interval_ms.to_string(), "1800000");
         assert_eq!(config.disksup_almost_full_percent, 80);
+    }
+
+    #[test]
+    fn os_mon_supervisor_children_follow_start_flags() {
+        let config = config_from_env(OsMonitorEnv {
+            start_cpu_sup: Some(atom("false")),
+            start_memsup: Some(atom("true")),
+            start_disksup: Some(atom("false")),
+            ..OsMonitorEnv::default()
+        });
+        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+            state.start_config(config);
+        });
+
+        let result = bif_os_mon_init_1_inner(Term::nil()).unwrap();
+        let ReprView::Tuple(outer) = result.view() else {
+            panic!("os_mon:init/1 must return a tuple")
+        };
+        let ReprView::Tuple(supervisor) = outer[1].view() else {
+            panic!("os_mon:init/1 must return supervisor flags and children")
+        };
+        let ReprView::Cons(child, tail) = supervisor[1].view() else {
+            panic!("enabled memsup must produce one child")
+        };
+        assert!(matches!(tail.view(), ReprView::Nil));
+        let ReprView::Tuple(fields) = child.view() else {
+            panic!("supervisor child must be a tuple")
+        };
+        assert!(
+            matches!(fields[0].view(), ReprView::Atom(value) if value.atom().as_str() == "memsup")
+        );
+
+        dreamvm_resources::vm_settings::with_current_os_monitor(|state| state.stop_config());
     }
 }

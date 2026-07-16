@@ -229,9 +229,8 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: bif_disksup_set_almost_full_threshold_1_shim,
     },
     // os_mon -- the application's supervisor init callback. Returns the OTP
-    // unix SupFlags with an EMPTY child list so `application:start(os_mon)`
-    // succeeds without the cpu_sup/memsup/disksup C-port gen_servers (whose
-    // public API is served by the dispatch intercept). See `nif::bif_os_mon_init_1`.
+    // Unix flags with native cpu_sup/memsup/disksup children, avoiding the
+    // private C-port programs. See `nif::bif_os_mon_init_1`.
     BifEntry {
         module: "os_mon",
         function: "init",
@@ -324,15 +323,14 @@ impl BifResolver for BifTable {
     }
 }
 
-/// The os_mon modules DREAM serves natively via the dispatch-level intercept.
-/// Used by `dreamvm-interp::try_intercept_os_mon` to distinguish "an os_mon
-/// MFA we back" from any other module.
+/// Modules with functions DREAM serves through the native os_mon backend.
+/// Used by `dreamvm-interp::try_intercept_os_mon` to distinguish supported
+/// functions from ordinary BEAM calls.
 ///
-/// `cpu_sup`, `memsup` and `disksup` have their public-API MFAs served
-/// natively (the /proc + statvfs backend). `os_mon` itself appears here only
-/// for its `init/1` supervisor callback (the application no-op, O-6) -- all
-/// other `os_mon` functions (`call/3`, `get_env/2`, `open_port/2`) are not in
-/// the registry, so the intercept falls through to the real `os_mon.beam`.
+/// `cpu_sup`, `memsup`, and `disksup` expose both public metrics and the direct
+/// protocols used by their registered native services. `os_mon` itself appears
+/// here only for the native child specs returned by `init/1`; its other
+/// functions fall through to the real `os_mon.beam`.
 pub const OS_MON_MODULES: &[&str] = &["cpu_sup", "memsup", "disksup", "os_mon"];
 
 #[cfg(test)]

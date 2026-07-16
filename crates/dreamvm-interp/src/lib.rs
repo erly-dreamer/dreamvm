@@ -17255,6 +17255,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .flatten()
             };
             Some(dreamvm_bif_os_mon::OsMonitorEnv {
+                start_cpu_sup: get("start_cpu_sup"),
+                start_memsup: get("start_memsup"),
+                start_disksup: get("start_disksup"),
                 memory_check_interval: get("memory_check_interval"),
                 memsup_helper_timeout: get("memsup_helper_timeout"),
                 system_memory_high_watermark: get("system_memory_high_watermark"),

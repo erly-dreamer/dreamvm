@@ -1,6 +1,6 @@
 # dreamvm-bif-os-mon
 
-Status: metric readers implemented; OTP service lifecycle incomplete
+Status: metric readers and native OTP service lifecycle implemented
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 OTP reference: 29.0.1 (per `mise.toml`)
 Authority for all OTP-behaviour + return-shape claims:
@@ -16,10 +16,12 @@ resolves to a non-existent binary). Rather than emulate the C port
 programs, DREAM intercepts the public-API MFAs (`cpu_sup:avg1/0`,
 `memsup:get_system_memory_data/0`, ...) at the interpreter dispatch
 level and serves them from a native backend that reads the host `/proc`
-pseudo-files directly. The current application bridge does not boot the
-`cpu_sup`/`memsup`/`disksup` gen_servers. That is enough for supported direct
-metric reads, but not for OTP service compatibility; the missing lifecycle is
-tracked in the [Rust interop issue register](../rust-interop/known-issues.md#os_mon-services-need-a-vm-bound-effect-context).
+pseudo-files directly. The application bridge starts registered native
+`cpu_sup`, `memsup`, and `disksup` workers under OTP's `os_mon_sup`; their
+implementation lives in `dreamvm-host-runtime` so timer and send effects stay
+at the runtime layer. Public metric functions still use the interpreter
+intercept instead of becoming ordinary clients of those workers. That final
+convergence is tracked in the [Rust interop issue register](../rust-interop/known-issues.md#os_mon-public-calls-still-bypass-the-native-services).
 
 The current runtime contract, native-interception rationale, semantic
 constraints, and maintainer map live in `docs/design/os-mon.md`. This scope doc
@@ -159,7 +161,9 @@ Supported metrics:
 
 Application startup:
 
-- `os_mon:init/1` -> `{ok, {{one_for_one, 4, 3600}, []}}`. This is the
+- `os_mon:init/1` returns OTP's `{one_for_one, 4, 3600}` supervisor flags and
+  native child specs for the enabled `disksup`, `memsup`, and `cpu_sup`
+  workers. This is the
   supervisor callback `os_mon:start/2` invokes via
   `supervisor:start_link({local, os_mon_sup}, os_mon, [])`. Unmodified,
   `os_mon.erl::init/1` returns child specs for the cpu_sup/memsup/disksup
@@ -167,19 +171,15 @@ Application startup:
   port in its own `init/1` -- e.g. `disksup` does
   `open_port({spawn, "sh -s disksup 2>&1"}, [stream])`
   (`disksup.erl::start_portprogram/0`). DREAM ships no such ports, so the
-  first child start raises `badarg` and
-  `application:ensure_all_started(os_mon)` fails with
-  `{shutdown, {failed_to_start_child, disksup, badarg}}`. Returning the OTP
-  unix `SupFlags` (`os_mon.erl::init/1`, non-win32 clause) with an EMPTY
-  child list makes `os_mon_sup` start cleanly with zero children. The native
-  intercepts above keep the supported metric calls useful, but the empty child
-  list is an incomplete bridge rather than an OTP-compatible supervisor:
-  registered services, cached samples, periodic checks, and alarms are absent.
+  native workers replace the port-backed processes while retaining their
+  registered names, permanent supervision, cached samples, periodic checks,
+  and alarm lifecycle. Start flags come from the `os_mon` application
+  environment and default to enabled on Linux, matching `os_mon.app.src`.
   `os_mon:stop/1` is also intercepted to clear the native running state.
   `os_mon:start/2`, `call/3`, `get_env/2`, and `open_port/2` run as real BEAM
   bytecode. `crates/dreamvm/tests/os_mon_callback_probe.rs` proves application
-  startup and direct metric shapes; it does not prove service lifecycle or
-  alarm parity.
+  startup, registered children, cached direct calls, restart, alarm changes,
+  and application-stop cleanup alongside the public metric shapes.
 
 ## Dispatch-level interception
 
@@ -204,8 +204,10 @@ Linux is the only implemented backend today. The readers are guarded by
 `cfg!(target_os = "linux")`; on a non-Linux host the BIFs return the
 OTP `dummy_reply/1` shapes (`cpu_sup` -> `0`, `memsup` -> `[]` /
 `{0,0,undefined}`) rather than fabricating values -- the same posture
-as a not-started os_mon. This is a single guard, not a portability
-project (`docs/design/os-mon.md`, Decision 4).
+as an unavailable os_mon backend. The configured native workers still start
+and register, so direct service calls return the same dummy-backed values
+rather than failing with `noproc`. This is a fallback, not another metrics
+backend (`docs/design/os-mon.md`, Decision 4).
 
 ## Test strategy
 
@@ -252,18 +254,13 @@ anti-pattern). The tests cover:
 
 ## Known compatibility work
 
-OTP 29.0.1 starts registered `cpu_sup`, `memsup`, and `disksup` workers under
-`os_mon_sup` on Linux. The memory and disk services retain their latest sample,
-schedule explicit periodic checks, deduplicate `alarm_handler` notifications,
-and clear their alarms when they terminate. Native public-MFA interception does
-not reproduce those contracts.
-
-The intended replacement is supervised native services which reuse this
-crate's readers and term builders while leaving OTP's public modules as the
-BEAM clients of the registered services. The native service callback API first
-needs a VM-bound effect context for explicit timers and sends without exposing
-scheduler ownership. The [confirmed interop issue](../rust-interop/known-issues.md#os_mon-services-need-a-vm-bound-effect-context)
-owns that cross-cutting work and its differential acceptance cases.
+The services now reproduce the visible OTP process, sampling, timer, and alarm
+contracts without emulating private port protocols. The public metric MFAs
+still take the native interpreter shortcut, so their memory and disk reads do
+not consume the services' cached samples. Direct `cpu_sup` clients also retain
+their pid-keyed utilization baseline until service restart. The
+[remaining interop issue](../rust-interop/known-issues.md#os_mon-public-calls-still-bypass-the-native-services)
+owns those two convergence points.
 
 ## Out of scope
 

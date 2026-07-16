@@ -8,7 +8,9 @@
 //! intercepts the os_mon public-API MFAs at the interpreter dispatch level
 //! (the same posture as `prim_file` / `code` / the password NIFs) and serves
 //! them from this crate, which reads the host Linux `/proc` pseudo-files
-//! directly. The os_mon gen_servers need not boot.
+//! directly. `dreamvm-host-runtime` reuses these readers in supervised native
+//! `cpu_sup`, `memsup`, and `disksup` services, preserving OTP's visible
+//! lifecycle without reproducing its private port protocols.
 //!
 //! This is the Phoenix LiveDashboard + Prometheus / PromEx VM-metrics unblock.
 //!
@@ -57,7 +59,11 @@ pub use disksup::{
     usage_from_statvfs,
 };
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, OS_MON_MODULES};
-pub use nif::{OsMonitorEnv, config_from_env, cpu_sup_util_for_process, memsup_memory_data_tuple};
+pub use nif::{
+    OsMonitorEnv, config_from_env, cpu_sup_util_for_process, disksup_disk_data,
+    disksup_disk_data_from, disksup_disk_info, disksup_disk_info_path, memory_total_alloc_bytes,
+    memsup_memory_data_tuple, memsup_system_memory_data,
+};
 pub use proc::{
     CpuStat, LoadAvg, MemInfo, parse_loadavg, parse_meminfo, parse_proc_stat, read_loadavg,
     read_meminfo, read_proc_stat, sunify,

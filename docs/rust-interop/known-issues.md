@@ -33,34 +33,33 @@ contracts misleading.
 
 Owner: embedded distribution composition and `dreamvm-sched` routing.
 
-### `os_mon` needs its observable services
+### `os_mon` public calls still bypass the native services
 
-DREAM currently starts `os_mon_sup` with no children and intercepts supported
-`cpu_sup`, `memsup`, and `disksup` metric calls. This keeps monitoring clients
-useful, but it is not equivalent to OTP 29.0.1. On Linux, OTP starts all three
-registered workers. `memsup` and `disksup` retain their latest samples, run
-periodic checks, deduplicate memory and disk alarms, and clear those alarms on
-termination. Code that observes the supervision tree, calls the registered
-services directly, or consumes `alarm_handler` therefore sees different
-behavior on DREAM.
-
-The compatible shape is three supervised native services backed by the readers
-in [`dreamvm-bif-os-mon`](../crates/dreamvm-bif-os-mon.md). OTP's public modules
-should remain ordinary BEAM clients of those registered services. Emulating the
-private C-port and shell protocols is unnecessary; matching their observable
-service behavior is required.
-
-Raw and typed hosted services now receive a callback-scoped VM effect context
-for sends and explicit timers. The remaining work is to implement the three
-observable services with that context. Their periodic checks must use explicit
-timers rather than receive timeouts, which reset when an ordinary message
-arrives.
-
-Close this issue with differential coverage for registered names and
-`supervisor:which_children/1`, cached reads, interval changes, alarm
-deduplication, service restart, and application-stop cleanup. The existing
+DREAM now starts registered native `cpu_sup`, `memsup`, and `disksup` workers
+under `os_mon_sup`. The memory and disk services retain samples, schedule
+explicit checks, deduplicate alarms, restart under the supervisor, and clear
+alarms and timers on application stop. The end-to-end
 [`os_mon_callback_probe`](../design/os-mon.md#maintaining-the-implementation)
-covers application startup and metric shapes only.
+covers those observable lifecycle contracts with real OTP modules.
+
+The public metric functions are still interpreter intercepts, however. A
+direct `gen_server:call(disksup, get_disk_data)` reads the service's cached
+sample, while `disksup:get_disk_data/0` performs a fresh host read. The same
+split exists for `memsup:get_memory_data/0`. Configuration shares one per-VM
+state, so public and direct setters agree, but the read path is not yet the
+ordinary OTP client/server path. `cpu_sup` also keeps direct-call utilization
+baselines until service restart instead of monitoring callers and dropping the
+entry on process exit. Finally, the `memsup` largest-process query scans only
+the service's owning scheduler table. An embedded VM with more than one
+scheduler can therefore miss a larger process homed on a sibling scheduler.
+
+Close this issue by letting the OTP public modules call the registered services
+normally, removing the now-redundant public-MFA intercepts, and adding a
+differential assertion that public cached reads and direct service reads share
+the same sample. Add caller-monitor cleanup for the direct `cpu_sup` protocol.
+For N-scheduler parity, fan the process-memory query across every scheduler and
+reduce the replies before updating the cached sample or process alarm.
+The private C-port and shell protocols remain unnecessary.
 
 Owner: native service runtime and `os_mon` compatibility in the
 [interop buildout](../process/backlog.md#1-the-interop-buildout).

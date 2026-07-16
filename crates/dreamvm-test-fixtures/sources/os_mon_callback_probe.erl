@@ -1,14 +1,12 @@
-%% os_mon application no-op + Phoenix LiveDashboard callback probe (O-6).
+%% Native os_mon services + Phoenix LiveDashboard callback probe.
 %%
-%% Two things this proves end-to-end through DREAM's real dispatch surface:
+%% This proves the following through DREAM's real loader, interpreter,
+%% scheduler, and hosted-service path:
 %%
-%%   1. application:ensure_all_started(os_mon) SUCCEEDS on DREAM without the
-%%      C port programs. OTP's os_mon application (os_mon.erl, start/2) starts
-%%      a supervisor whose children are the cpu_sup / memsup / disksup
-%%      gen_servers. On DREAM the public-API MFAs are served natively by the
-%%      `try_intercept_os_mon` dispatch intercept, so the app must still start
-%%      cleanly for apps that LIST os_mon as a dependency (LiveDashboard,
-%%      PromEx) to boot.
+%%   1. application:ensure_all_started(os_mon) starts registered native
+%%      cpu_sup, memsup, and disksup workers beneath OTP's real supervisor.
+%%      They restart, cache samples, manage alarms, and stop with the
+%%      application without relying on OTP's C port programs.
 %%
 %%   2. The EXACT MFA sequence Phoenix LiveDashboard's `os_mon_callback/0`
 %%      runs returns real (non-dummy) data of sane shape and range. Verified
@@ -21,6 +19,8 @@
 %%        cpu_avg15    = cpu_sup:avg15()
 %%        cpu_nprocs   = cpu_sup:nprocs()
 %%        system_mem   = memsup:get_system_memory_data()
+%%
+%%   3. Public and service protocols share application configuration.
 %%
 %% Values (load, util%, mem bytes, disk usage) are nondeterministic, so the
 %% probe pins SHAPE + invariant RANGES (the same discipline O-1..O-5 use), not
@@ -69,6 +69,30 @@ run() ->
     %% os_mon:call/3 uses to decide started-vs-not-started).
     Running = application:which_applications(),
     {value, _} = lists:keysearch(os_mon, 1, Running),
+
+    %% DREAM keeps OTP's observable service topology even though collection is
+    %% implemented in Rust. Each child is supervised under its usual local
+    %% name, so direct gen_server clients and supervision tooling still work.
+    CpuSup = whereis(cpu_sup),
+    MemSup = whereis(memsup),
+    DiskSup = whereis(disksup),
+    true = is_pid(CpuSup),
+    true = is_pid(MemSup),
+    true = is_pid(DiskSup),
+    Children = supervisor:which_children(os_mon_sup),
+    ok = check_child(Children, cpu_sup),
+    ok = check_child(Children, memsup),
+    ok = check_child(Children, disksup),
+
+    %% The worker protocols are useful to OTP tooling beyond the public wrapper
+    %% modules. Disk and memory reads are cached between collection ticks.
+    DirectDisk = gen_server:call(disksup, get_disk_data),
+    DirectDisk = gen_server:call(disksup, get_disk_data),
+    {_, _, _} = gen_server:call(memsup, get_memory_data),
+    180000 = gen_server:call(memsup, get_check_interval),
+    9000 = gen_server:call(disksup, get_check_interval),
+    DirectAvg1 = gen_server:call(cpu_sup, "1"),
+    true = (is_integer(DirectAvg1) andalso DirectAvg1 >= 0),
 
     %% ----- Step 2: the LiveDashboard os_mon_callback/0 MFA sequence -----
     %% cpu_sup:util([detailed, per_cpu]) -- one util_desc per logical CPU,
@@ -147,6 +171,10 @@ run() ->
     37 = memsup:get_sysmem_high_watermark(),
     ok = memsup:set_procmem_high_watermark(0),
     0 = memsup:get_procmem_high_watermark(),
+    120000 = gen_server:call(memsup, get_check_interval),
+    7 = gen_server:call(memsup, get_helper_timeout),
+    37 = gen_server:call(memsup, get_sysmem_high_watermark),
+    0 = gen_server:call(memsup, get_procmem_high_watermark),
 
     ok = disksup:set_check_interval({second, 7}),
     7000 = disksup:get_check_interval(),
@@ -154,6 +182,17 @@ run() ->
     1500 = disksup:get_check_interval(),
     ok = disksup:set_almost_full_threshold(0.374),
     37 = disksup:get_almost_full_threshold(),
+    1500 = gen_server:call(disksup, get_check_interval),
+    37 = gen_server:call(disksup, get_almost_full_threshold),
+
+    %% The direct worker protocol accepts the same two interval forms as OTP:
+    %% bare integers are minutes, while tuples name their time unit.
+    ok = gen_server:call(disksup, {set_check_interval, {second, 6}}),
+    6000 = gen_server:call(disksup, get_check_interval),
+    6000 = disksup:get_check_interval(),
+    ok = gen_server:call(disksup, {set_check_interval, 2}),
+    120000 = gen_server:call(disksup, get_check_interval),
+    120000 = disksup:get_check_interval(),
 
     ok = expect_badarg(fun() -> memsup:set_check_interval(0) end),
     ok = expect_badarg(fun() -> memsup:set_helper_timeout(0) end),
@@ -172,6 +211,27 @@ run() ->
     true = is_list(RootInfo),
     ok = check_disk_info(RootInfo),
 
+    %% A permanent worker is restarted and re-registered by os_mon_sup.
+    exit(DiskSup, kill),
+    NewDiskSup = wait_for_restart(disksup, DiskSup, 100),
+    true = is_pid(NewDiskSup),
+
+    %% Alarm changes use alarm_handler's ordinary gen_event protocol. Leave
+    %% both alarms active and prove application shutdown clears them through
+    %% the native services' terminate callbacks.
+    ok = gen_server:call(disksup, {set_threshold, 0}),
+    disksup ! timeout,
+    ok = wait_for_alarm(disk_almost_full, 100),
+    ok = gen_server:call(memsup, {set_sys_hw, 0.0}),
+    memsup ! time_to_collect,
+    ok = wait_for_alarm(system_memory_high_watermark, 100),
+
+    ok = application:stop(os_mon),
+    undefined = whereis(cpu_sup),
+    undefined = whereis(memsup),
+    undefined = whereis(disksup),
+    ok = wait_for_no_os_mon_alarms(100),
+
     %% Assemble the exact map LiveDashboard's os_mon_callback/0 returns, so a
     %% shape regression in any field fails the build map construction.
     _Result = #{
@@ -184,6 +244,54 @@ run() ->
         system_mem => SystemMem
     },
     ok.
+
+check_child(Children, Id) ->
+    case lists:keyfind(Id, 1, Children) of
+        {Id, Pid, worker, [Id]} when is_pid(Pid) -> ok;
+        Other -> {bad_child, Id, Other}
+    end.
+
+wait_for_restart(_Name, _OldPid, 0) ->
+    timeout;
+wait_for_restart(Name, OldPid, Attempts) ->
+    case whereis(Name) of
+        Pid when is_pid(Pid), Pid =/= OldPid -> Pid;
+        _ ->
+            receive after 5 -> ok end,
+            wait_for_restart(Name, OldPid, Attempts - 1)
+    end.
+
+wait_for_alarm(_Id, 0) ->
+    timeout;
+wait_for_alarm(Id, Attempts) ->
+    case lists:any(fun({AlarmId, _}) -> alarm_matches(Id, AlarmId) end,
+                   alarm_handler:get_alarms()) of
+        true -> ok;
+        false ->
+            receive after 5 -> ok end,
+            wait_for_alarm(Id, Attempts - 1)
+    end.
+
+alarm_matches(disk_almost_full, {disk_almost_full, _Mount}) -> true;
+alarm_matches(Id, Id) -> true;
+alarm_matches(_, _) -> false.
+
+wait_for_no_os_mon_alarms(0) ->
+    timeout;
+wait_for_no_os_mon_alarms(Attempts) ->
+    HasAlarm = lists:any(
+        fun({AlarmId, _}) ->
+            alarm_matches(disk_almost_full, AlarmId) orelse
+            alarm_matches(system_memory_high_watermark, AlarmId) orelse
+            alarm_matches(process_memory_high_watermark, AlarmId)
+        end,
+        alarm_handler:get_alarms()),
+    case HasAlarm of
+        false -> ok;
+        true ->
+            receive after 5 -> ok end,
+            wait_for_no_os_mon_alarms(Attempts - 1)
+    end.
 
 expect_badarg(Fun) ->
     case catch Fun() of

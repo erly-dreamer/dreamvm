@@ -77,6 +77,8 @@ mod native_validation;
 #[cfg(feature = "beam")]
 mod net_kernel_host;
 mod node;
+#[cfg(feature = "beam")]
+mod os_mon_host;
 mod process_tier;
 pub mod raw_gen_server;
 #[doc(hidden)]

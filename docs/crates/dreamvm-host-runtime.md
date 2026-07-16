@@ -191,6 +191,12 @@ waits for scheduler acknowledgement. The context is neither cloneable nor
 and typed constructors remain state-only; raw `handle_continue` and typed
 `started` provide the first context-aware callback before mailbox delivery.
 
+The native `memsup` service also uses a narrow scheduler query for the largest
+heap in its owning scheduler's process table. The scheduler returns the result
+as an ordinary service message; the hosted callback never borrows or locks the
+process table itself. Combining those samples across an N-scheduler VM remains
+part of the os_mon topology work.
+
 Every adapter-side termination, including setup rollback and supervisor stop,
 uses the scheduler's owner-aware termination seam. Adapters may inspect or
 mutate a process table while running inside a child-spawn closure, but do not

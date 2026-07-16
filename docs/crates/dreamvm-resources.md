@@ -110,7 +110,8 @@ Independent or recreated VMs receive independent instances:
 - `vm_settings`: filename, standard-I/O, printable-range, warning, and
   error-logger policies;
 - `cacerts_cache`: raw DER snapshots for `public_key:cacerts_*`;
-- `os_monitor`: CPU baseline generations and memsup/disksup configuration;
+- `os_monitor`: CPU baseline generations, service start flags, and
+  memsup/disksup configuration;
 - `io_accounting`: monotone host-I/O byte counts;
 - `runtime_metrics`: reductions, VM epoch, and destructive statistics
   baselines;

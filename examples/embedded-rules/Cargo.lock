@@ -1183,6 +1183,7 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm",
  "dreamvm-atom-table",
+ "dreamvm-bif-os-mon",
  "dreamvm-bif-traits",
  "dreamvm-code-server",
  "dreamvm-distribution",

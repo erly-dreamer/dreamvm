@@ -2831,6 +2831,17 @@ impl Scheduler {
                 self.apply_host_send(from, dest, msg.into_term())
             }
 
+            HostOp::LargestLocalProcessMemory { requester, tag } => {
+                let message = self
+                    .kernel
+                    .largest_local_process_memory_message(tag.into_term());
+                self.apply_host_send(
+                    requester.clone(),
+                    SendDest::LocalPid(requester),
+                    message,
+                );
+            }
+
             // Bind `name` -> `pid` in the scheduler's OWN name table (closing
             // the disjoint-name-table gap, ADR 0015 step 2). A duplicate
             // registration (name taken / pid already named) is a host-side

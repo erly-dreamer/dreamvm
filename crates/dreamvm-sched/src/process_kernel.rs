@@ -1167,6 +1167,10 @@ impl ProcessKernel {
                 self.send(from, SendDest::LocalPid(to), msg.into_term())
             }
             HostOp::Send { from, dest, msg } => self.send(from, dest, msg.into_term()),
+            HostOp::LargestLocalProcessMemory { requester, tag } => {
+                let message = self.largest_local_process_memory_message(tag.into_term());
+                self.send(requester.clone(), SendDest::LocalPid(requester), message);
+            }
             HostOp::Register { name, pid } => {
                 if let Ok(name) = self.atom_table.intern(name.as_str()) {
                     let _ = self.table.register_name(name, pid);
@@ -1537,6 +1541,28 @@ impl ProcessKernel {
                 tracing::warn!("ignored BEAM-only host operation in native process kernel");
             }
         }
+    }
+
+    pub(crate) fn largest_local_process_memory_message(&self, tag: Term) -> Term {
+        let largest = self
+            .table
+            .iter_pids()
+            .filter_map(|pid| {
+                self.table
+                    .get(&pid)
+                    .map(|process| (pid, process.memory_bytes()))
+            })
+            .max_by_key(|(_, bytes)| *bytes)
+            .map_or_else(
+                || Term::atom(erly_symbols::Atom::known("undefined")),
+                |(pid, bytes)| {
+                    Term::tuple2(
+                        Term::pid(DreamPid::new(pid)),
+                        Term::int(i64::try_from(bytes).unwrap_or(i64::MAX)),
+                    )
+                },
+            );
+        Term::tuple2(tag, largest)
     }
 
     fn send(&mut self, from: ErlPid, dest: SendDest, msg: Term) {

@@ -1,16 +1,12 @@
-//! os_mon application no-op + Phoenix LiveDashboard callback probe
-//! (observability O-6).
+//! Native `os_mon` services and Phoenix LiveDashboard callback probe.
 //!
-//! Proves three things end-to-end through DREAM's real dispatch surface (loader
-//! -> IR -> interp -> `try_intercept_os_mon`), not the dispatch-table-only
-//! path the `dreamvm-bif-os-mon` unit tests cover:
+//! Proves the following end-to-end through DREAM's real loader, interpreter,
+//! scheduler, and hosted-service path:
 //!
-//!   1. `application:ensure_all_started(os_mon)` SUCCEEDS without the C port
-//!      programs. OTP's os_mon application (`os_mon.erl`, `start/2`) starts a
-//!      supervisor whose children are the `cpu_sup` / `memsup` / `disksup`
-//!      gen_servers. The public-API MFAs are served natively by DREAM's
-//!      dispatch intercept, so the app starts cleanly for apps that list
-//!      os_mon as a dependency (LiveDashboard, PromEx).
+//!   1. `application:ensure_all_started(os_mon)` starts registered native
+//!      `cpu_sup`, `memsup`, and `disksup` workers under OTP's real supervisor.
+//!      The workers restart, cache samples, manage alarms, and stop cleanly
+//!      with the application without relying on OTP's C port programs.
 //!
 //!   2. The EXACT MFA sequence Phoenix LiveDashboard's `os_mon_callback/0`
 //!      runs returns real (non-dummy) data of sane shape + range. Verified
@@ -18,9 +14,8 @@
 //!      `cpu_sup:util([detailed, per_cpu])`, `disksup:get_disk_data/0`,
 //!      `cpu_sup:avg1/avg5/avg15/nprocs`, `memsup:get_system_memory_data/0`.
 //!
-//!   3. `memsup` and `disksup` configuration reads application environment,
-//!      mutates through the public setters, validates bad arguments, and keeps
-//!      pre-start setter calls non-persistent.
+//!   3. Public and service protocols share application configuration, while
+//!      setters validate bad arguments and preserve OTP's pre-start behavior.
 //!
 //! The Erlang driver (`os_mon_callback_probe:run/0`) is the definitive
 //! expression of the chain; every step is a pattern match / guard that crashes
@@ -172,6 +167,7 @@ fn os_mon_app_starts_and_livedashboard_callback_returns_real_data() {
         .build()
         .expect("tokio runtime for os_mon probe");
     let handle = runtime.handle().clone();
+    dreamvm_host_runtime::install_native_spawner(&mut sched, &handle);
 
     // The application boot chain + os_mon supervisor start involve selective
     // receives (gen_server:call), which require the full interp stack.

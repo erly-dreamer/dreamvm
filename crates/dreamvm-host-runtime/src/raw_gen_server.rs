@@ -64,6 +64,8 @@ pub struct Context<'a> {
     host_op_tx: &'a HostOpSender,
     atom_table: &'a AtomTable,
     service_pid: &'a ErlPid,
+    #[cfg(feature = "beam")]
+    os_monitor: &'a dreamvm_resources::os_monitor::OsMonitorState,
     _callback_scope: PhantomData<Rc<()>>,
 }
 
@@ -84,6 +86,8 @@ impl<'a> Context<'a> {
                 .service_pid
                 .as_ref()
                 .expect("raw callback context is bound before callbacks run"),
+            #[cfg(feature = "beam")]
+            os_monitor: &router.os_monitor,
             _callback_scope: PhantomData,
         }
     }
@@ -91,6 +95,11 @@ impl<'a> Context<'a> {
     /// This service's BEAM pid.
     pub fn self_pid(&self) -> &Pid {
         self.service_pid
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn os_monitor_state(&self) -> &dreamvm_resources::os_monitor::OsMonitorState {
+        self.os_monitor
     }
 
     /// Queue an ETF message to a pid or registered name.
@@ -171,6 +180,25 @@ impl<'a> Context<'a> {
         self.queue(HostOp::CancelNativeTimer {
             ref_: timer.clone(),
             ack: None,
+        })
+    }
+
+    /// Queue a scan for the local scheduler process using the most memory.
+    ///
+    /// The result arrives in this service's mailbox as `{Tag, {Pid, Bytes}}`.
+    /// If this scheduler's process table is empty, the second element is
+    /// `undefined`. The scan never blocks the callback waiting for the
+    /// scheduler. This narrow effect is private to DREAM's monitoring service.
+    #[cfg(feature = "beam")]
+    pub(crate) fn request_largest_local_process_memory(
+        &mut self,
+        tag: EtfTerm,
+    ) -> Result<(), EffectError> {
+        let tag = dreamvm_etf::etf_to_dream(&tag, self.atom_table)
+            .map_err(|error| EffectError::TermConversion(error.into()))?;
+        self.queue(HostOp::LargestLocalProcessMemory {
+            requester: self.service_pid.clone(),
+            tag: OffHeapTerm::detach(&tag),
         })
     }
 
@@ -595,6 +623,8 @@ pub(crate) struct ReplyRouter {
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
+    #[cfg(feature = "beam")]
+    os_monitor: Arc<dreamvm_resources::os_monitor::OsMonitorState>,
     service_pid: Option<ErlPid>,
 }
 
@@ -604,6 +634,8 @@ impl ReplyRouter {
             host_op_tx: sched.host_op_sender(),
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
+            #[cfg(feature = "beam")]
+            os_monitor: Arc::clone(&sched.vm_registries().os_monitor),
             service_pid: None,
         }
     }
@@ -630,6 +662,8 @@ mod context_tests {
             host_op_tx: HostOpSender::without_wake(tx),
             pid_gen: Arc::new(PidGenerator::new(atom(NODE))),
             atom_table: Arc::new(AtomTable::new(1_024)),
+            #[cfg(feature = "beam")]
+            os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
             service_pid: None,
         };
         router.bind_pid(&Pid::new(atom(NODE), 7, 0, 0));

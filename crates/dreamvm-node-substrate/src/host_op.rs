@@ -482,6 +482,19 @@ pub enum HostOp {
         msg: OffHeapTerm,
     },
 
+    /// Ask the receiving scheduler for its live process using the most memory.
+    ///
+    /// The result is delivered to `requester` as `{Tag, {Pid, Bytes}}`, or
+    /// `{Tag, undefined}` when that scheduler's process table is empty. This
+    /// keeps the scheduler-owned scan asynchronous: a hosted callback queues
+    /// the request and handles the result as an ordinary mailbox message.
+    LargestLocalProcessMemory {
+        /// The hosted process that receives the result.
+        requester: Pid,
+        /// Caller-chosen correlation tag copied into the result tuple.
+        tag: OffHeapTerm,
+    },
+
     /// Register `pid` under `name` (`ProcessTable::register_name`).
     ///
     /// The spawn itself (slot allocation) is a separate host-runtime concern;

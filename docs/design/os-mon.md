@@ -6,9 +6,10 @@ DREAM serves the supported calls from a native Rust backend using `/proc` and
 `statvfs(2)`. This keeps monitoring available in an embedded runtime that does
 not ship OTP's C port programs or depend on a host `df` command.
 
-The implementation is intended for ordinary monitoring integrations, including
-the CPU, memory, and disk reads used by Phoenix LiveDashboard. It is not yet a
-complete implementation of every `os_mon` process and alarm behavior.
+The implementation supports ordinary monitoring integrations, including the
+CPU, memory, and disk reads used by Phoenix LiveDashboard. It also preserves
+the visible OTP service tree: the three workers are registered native
+processes supervised by `os_mon_sup`.
 
 ## How calls are served
 
@@ -28,16 +29,17 @@ self-contained executable.
 
 The `os_mon` application itself still starts through OTP's application
 machinery. DREAM intercepts `os_mon:init/1` and returns OTP's Unix supervisor
-flags with an empty child list:
+flags with native child specs:
 
 ```erlang
-{ok, {{one_for_one, 4, 3600}, []}}
+{ok, {{one_for_one, 4, 3600}, [DiskSup, MemSup, CpuSup]}}
 ```
 
-This lets `application:ensure_all_started(os_mon)` succeed for applications
-that declare the dependency. The native dispatch entries replace metric reads;
-there are no backing `cpu_sup`, `memsup`, or `disksup` gen_server processes.
-Other `os_mon` functions such as `call/3`, `get_env/2`, and `open_port/2` remain
+Each child starts through `dreamvm:spawn_native/3`, uses its familiar local
+name, and participates in ordinary supervisor restart and application-stop
+semantics. `memsup` and `disksup` retain their latest periodic sample, arm
+explicit VM timers, and update `alarm_handler` without a C port program. Other
+`os_mon` functions such as `call/3`, `get_env/2`, and `open_port/2` remain
 ordinary OTP bytecode.
 
 ## Supported behavior
@@ -169,12 +171,20 @@ percentage, while disksup's threshold rounds.
 
 ## Current limitations
 
-- The empty supervisor does not register the OTP service processes or run their
-  periodic checks. Memory and disk alarms are not sent to `alarm_handler`.
-  This is confirmed compatibility work, including a native-service API
-  prerequisite, rather than an optional monitoring feature; see
-  [the interop issue](../rust-interop/known-issues.md#os_mon-services-need-a-vm-bound-effect-context).
-- Linux is the only metrics backend. Other hosts receive dummy values.
+- The supported public metric functions are still interpreter intercepts.
+  Direct `gen_server` clients see the registered services and their cached
+  samples, but public `memsup:get_memory_data/0` and
+  `disksup:get_disk_data/0` currently read a fresh sample instead of asking the
+  service. The remaining convergence work is tracked in the
+  [interop issue](../rust-interop/known-issues.md#os_mon-public-calls-still-bypass-the-native-services).
+- `cpu_sup` retains direct-client utilization baselines until the service
+  restarts. OTP removes a caller's baseline when its process exits; adding the
+  same monitor cleanup remains part of the convergence work.
+- `memsup` currently chooses the largest process from its owning scheduler's
+  process table. A VM with more than one scheduler needs a fan-out and reduction
+  before its process-memory alarm has VM-wide OTP semantics.
+- Linux is the only metrics backend. Other hosts run the same registered
+  services with dummy samples.
 - `statvfs(2)` is synchronous and can stall on a filesystem that does not
   respond, even though known network filesystem types are skipped.
 
@@ -188,6 +198,9 @@ The main ownership points are:
 - [`dreamvm-interp::try_intercept_os_mon`](../../crates/dreamvm-interp/src/lib.rs)
   performs interpreter interception, owns each process's CPU sample, and
   supplies the largest-process result for `memsup:get_memory_data/0`.
+- [`os_mon_host.rs`](../../crates/dreamvm-host-runtime/src/os_mon_host.rs)
+  owns the three supervised services, periodic collection, cached state, and
+  alarm lifecycle.
 - [`VmRegistries::os_monitor`](../../crates/dreamvm-bif-erlang/src/vm_registries.rs)
   owns the sampling generation and service settings, whose typed storage lives
   in [`dreamvm-resources`](../../crates/dreamvm-resources/src/os_monitor.rs).
