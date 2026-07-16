@@ -1535,7 +1535,14 @@ fn build_dirty_shim_fn(
                             )
                         });
                         ::std::boxed::Box::pin(async move {
-                            __join_handle.await.map_err(|_| ())
+                            // VM trap futures are manually polled from the
+                            // scheduler's synchronous drive. Disable Tokio's
+                            // cooperative budget for this leaf future so a
+                            // ready completion cannot be throttled until an
+                            // outer runtime task yields.
+                            ::tokio::task::unconstrained(__join_handle)
+                                .await
+                                .map_err(|_| ())
                         })
                     }
                     ::std::result::Result::Err(_) => {

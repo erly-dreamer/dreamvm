@@ -1219,7 +1219,9 @@ pub fn bif_dreamvm_dist_connect_node(node: Term) -> Result<NativeOutcome, Except
     let fut: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
     > = Box::pin(async move {
-        let connected = rx.await.unwrap_or(false);
+        // Preserve normal wake behavior while exempting this manually polled
+        // VM trap from Tokio's cooperative task budget.
+        let connected = tokio::task::unconstrained(rx).await.unwrap_or(false);
         Ok(if connected {
             atom_true()
         } else {

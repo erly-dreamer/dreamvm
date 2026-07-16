@@ -208,8 +208,8 @@ fn code_reload_matches_otp() {
 
     assert!(
         !actual.timed_out,
-        "dreamvm elixir timed out; stderr:\n{}",
-        actual.stderr
+        "dreamvm elixir timed out; stdout:\n{}\nstderr:\n{}",
+        actual.stdout, actual.stderr
     );
     assert_eq!(actual.code, 0, "dreamvm elixir stderr:\n{}", actual.stderr);
 

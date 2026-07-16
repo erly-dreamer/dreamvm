@@ -201,15 +201,34 @@ impl CodeService for SchedulerCodeService {
         }
         self.notify.notify_one();
         Box::pin(async move {
-            match receive.await {
-                Ok(reply) => {
+            // Trap futures are polled manually by the VM scheduler, not by a
+            // Tokio task. `Receiver::poll` participates in Tokio's cooperative
+            // budget and starts returning `Pending` after 128 ready receives
+            // until the outer Tokio task yields. The scheduler can stay inside
+            // its synchronous drive loop indefinitely, so that would strand a
+            // completed code operation. Inspect the channel directly instead.
+            let mut receive = receive;
+            let received = std::future::poll_fn(move |_cx| {
+                match receive.try_recv() {
+                    Ok(reply) => std::task::Poll::Ready(Some(reply)),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        std::task::Poll::Pending
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        std::task::Poll::Ready(None)
+                    }
+                }
+            })
+            .await;
+            match received {
+                Some(reply) => {
                     dreamvm_error::extra_reductions::charge_extra_reductions(reply.reductions);
                     reply
                         .outcome
                         .map(OffHeapTerm::into_term)
                         .map_err(OffHeapException::into_exception)
                 }
-                Err(_) => Err(code_service_exception("cancelled")),
+                None => Err(code_service_exception("cancelled")),
             }
         })
     }
@@ -1439,5 +1458,63 @@ impl Scheduler {
             .lock()
             .unwrap()
             .complete(self.id, active.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::sync::atomic::AtomicBool;
+    use std::task::Poll;
+
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn code_reply_traps_do_not_exhaust_tokio_cooperative_budget() {
+        let queue = Arc::new(Mutex::new(CodeOperationQueue::new()));
+        let service = SchedulerCodeService::new(
+            SchedulerId::FIRST,
+            Arc::clone(&queue),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let caller = ErlPid::new(Atom::known("nonode@nohost"), 1, 0, 0);
+
+        // Keep all 129 receives inside one poll of the surrounding Tokio task.
+        // Tokio grants 128 cooperative operations per task poll, so using
+        // `oneshot::Receiver::poll` here strands the final ready reply even
+        // though its sender succeeded.
+        std::future::poll_fn(move |cx| {
+            for operation in 1..=129 {
+                let mut trap = service.submit(
+                    caller.clone(),
+                    CodeServiceOperation::AllAvailable,
+                );
+                let queued = queue
+                    .lock()
+                    .unwrap()
+                    .waiting
+                    .pop_front()
+                    .expect("submitted operation is queued");
+                assert!(
+                    queued.reply.send(code_reply(Ok(atom("ok")), 0)).is_ok(),
+                    "trap receiver remains live"
+                );
+
+                match Future::poll(trap.as_mut(), cx) {
+                    Poll::Ready(Ok(result)) => assert!(
+                        matches!(result.view(), ReprView::Atom(value) if value.atom().as_str() == "ok")
+                    ),
+                    Poll::Ready(Err(error)) => {
+                        panic!("operation {operation} resolved with {error:?}")
+                    }
+                    Poll::Pending => {
+                        panic!("ready operation {operation} was throttled by Tokio coop")
+                    }
+                }
+            }
+            Poll::Ready(())
+        })
+        .await;
     }
 }

@@ -469,7 +469,10 @@ fn spawn_native(
 async fn await_native_spawn(
     rx: tokio::sync::oneshot::Receiver<dreamvm_bif_traits::NativeSpawnReply>,
 ) -> Result<Term, Exception> {
-    Ok(match rx.await {
+    // The VM polls this future from a synchronous scheduler drive. Disable
+    // Tokio's cooperative budget for the receiver while preserving its normal
+    // wake behavior for off-slot callers that await it directly.
+    Ok(match tokio::task::unconstrained(rx).await {
         Ok(Ok(pid)) => Term::tuple2(atom("ok"), Term::pid(Pid::new(pid))),
         Ok(Err(reason)) => error_tuple(reason.into_term()),
         // The scheduler dropped the reply half: it is shutting down.

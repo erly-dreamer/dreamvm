@@ -313,6 +313,13 @@ exception into the saved interpreter state, and re-enqueues the process. Exit
 cleanup cancels and reaps a pending trap. Trap candidates are indexed; do not
 replace that with a full process-table scan.
 
+Trap futures are manually polled with a noop waker. Constructors must observe
+completion through repeated direct polls without relying on a runtime wake or
+Tokio cooperative-budget replenishment. Prefer a spawned producer plus a
+scheduler-polled completion slot. If the leaf itself is a Tokio receiver or
+join handle, wrap that leaf in `tokio::task::unconstrained`; awaiting it
+directly can strand a ready trap after Tokio's per-task budget is exhausted.
+
 Native selective receive is process state. `MailboxAwait` records watched refs,
 scan progress, and an optional deadline on the process. Slot-entry resolution
 drains signals, looks for a matching message, handles timeout or an observable

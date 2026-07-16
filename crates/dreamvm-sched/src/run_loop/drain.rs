@@ -5587,10 +5587,13 @@ impl Scheduler {
     /// When a process calls a blocking I/O BIF (`gen_tcp:accept/recv/send`,
     /// `ssl:*`, `pg:*`), the BIF returns `NativeOutcome::Trap(future)` and the
     /// interpreter installs the future on `Process.pending_trap`, then parks
-    /// the caller in `TrapWaiting`. This function polls every such future once
-    /// per scheduler slot with a noop waker: the futures are `JoinHandle`
-    /// wrappers (tokio spawns the actual I/O work) and are already-ready by
-    /// the time the scheduler polls them (Q1 resolution in the trap design doc).
+    /// the caller in `TrapWaiting`. This function polls every published future
+    /// once per scheduler slot with a noop waker. A trap constructor must
+    /// therefore expose completion through repeated direct polls; it cannot
+    /// depend on its waker being scheduled or on Tokio replenishing a
+    /// cooperative task budget. The usual shape is spawned work plus a direct
+    /// completion-slot probe. A Tokio leaf future must be wrapped in
+    /// `tokio::task::unconstrained` before it enters this manual poll path.
     ///
     /// For each ready future:
     /// - `Poll::Ready(Ok(result))` -- write `result` into `X[0]` and re-enqueue.
