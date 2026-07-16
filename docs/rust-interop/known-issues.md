@@ -40,22 +40,6 @@ contracts misleading.
 
 Owner: embedded distribution composition and `dreamvm-sched` routing.
 
-### `memsup` largest-process sampling is scheduler-local
-
-DREAM's native `memsup` service asks its owning scheduler for the live process
-using the most memory. An embedded VM with more than one scheduler can
-therefore miss a larger process homed on a sibling scheduler, which also makes
-the process-memory alarm scheduler-local instead of VM-wide.
-
-Close this issue by fanning the query across every scheduler in the VM and
-reducing the replies before updating the cached sample or process alarm. Keep
-the service request asynchronous: the hosted callback must not borrow a
-process table or block waiting on a scheduler. The private C-port protocol
-remains unnecessary.
-
-Owner: native service runtime and `os_mon` compatibility in the
-[interop buildout](../process/backlog.md#1-the-interop-buildout).
-
 ### Assembly is not hermetic; development coverage is incomplete
 
 Runtime inspection is self-contained: `dreamvm doctor` validates the selected

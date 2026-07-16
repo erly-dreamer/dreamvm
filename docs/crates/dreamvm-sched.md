@@ -264,6 +264,10 @@ collect one contribution from each scheduler-owned table and restore OTP's
 global ordering after collection. System-info and ETS views snapshot their
 shared environment once; ETS still waits for an acknowledgement from every
 scheduler so a stopped sibling cannot yield a plausible partial VM report.
+`memsup` snapshots the shared live-pid set, then routes one memory lookup per
+pid through the same owner-aware query lane used for process introspection.
+Those lookups follow or wait for migration, and the result is published only
+after every still-live process in the snapshot has contributed.
 Sibling port tables share one atomic port-ID sequence, keeping port identities
 node-unique without sharing the mutable tables themselves.
 

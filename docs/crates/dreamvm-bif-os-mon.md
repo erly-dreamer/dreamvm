@@ -116,9 +116,10 @@ semantics:
 - the workers are registered beneath OTP's real `os_mon_sup`, so ordinary
   restart and application-stop behavior applies.
 
-The native `memsup` worker currently asks its owning scheduler for the largest
-process. Combining that query across every scheduler is tracked in the
-[interop issue register](../rust-interop/known-issues.md#memsup-largest-process-sampling-is-scheduler-local).
+The native `memsup` worker asks the scheduler runtime for the node-wide largest
+process without borrowing a process table. A multi-scheduler runtime snapshots
+the shared live-pid set, routes an asynchronous memory lookup to each current
+owner, and sends the reduced result back as an ordinary service message.
 
 ## Non-Linux behavior
 
@@ -138,8 +139,8 @@ The focused coverage is split by ownership:
 - `dreamvm/tests/os_mon_callback_probe.rs` starts the real OTP application and
   exercises public APIs through the native workers. Its BEAM fixture proves
   public and direct disk/memory reads share cached samples, CPU caller monitors
-  are removed after exit, workers restart, alarms change, and application stop
-  cleans up.
+  are removed after exit, workers restart, alarms change, application stop
+  cleans up, and a two-scheduler sample sees the largest process on a sibling.
 
 Run them with:
 

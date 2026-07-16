@@ -110,10 +110,13 @@ fields.
 For `get_memory_data/0`, allocated memory is total minus available memory, with
 free memory as the fallback when `MemAvailable` is absent. `Worst` is the
 `{Pid, Bytes}` pair for the live DREAM process with the largest
-`process_info(Pid, memory)` estimate on the worker's scheduler. Setting
-`memsup_system_only` to `true` in the application environment returns
-`undefined`, as OTP does. VM-wide selection for a multi-scheduler VM remains
-unfinished; see Current limitations.
+`process_info(Pid, memory)` estimate. On a multi-scheduler VM, DREAM snapshots
+the shared live-pid set and routes one asynchronous lookup to each pid's
+current owner. The final lookup reduces the complete node-wide result before
+`memsup` updates its sample or process alarm. Queries follow migration; a
+process that exits after the snapshot contributes no value, matching OTP's
+`processes()` followed by `process_info/2`. Setting `memsup_system_only` to
+`true` in the application environment returns `undefined`, as OTP does.
 
 ### Disk metrics
 
@@ -169,10 +172,6 @@ percentage, while disksup's threshold rounds.
 
 ## Current limitations
 
-- `memsup` currently chooses the largest process from its owning scheduler's
-  process table. A VM with more than one scheduler needs a fan-out and reduction
-  before its process-memory alarm has VM-wide OTP semantics. This is tracked in
-  the [interop issue](../rust-interop/known-issues.md#memsup-largest-process-sampling-is-scheduler-local).
 - Linux is the only metrics backend. Other hosts run the same registered
   services with dummy samples.
 - `statvfs(2)` is synchronous and can stall on a filesystem that does not
@@ -197,7 +196,8 @@ The main ownership points are:
 - [`os_mon_callback_probe.rs`](../../crates/dreamvm/tests/os_mon_callback_probe.rs)
   starts the application and drives the monitoring call sequence used by
   LiveDashboard through the full loader, interpreter, and service path. The
-  fixture proves public/direct cache identity and caller-monitor cleanup.
+  fixture proves public/direct cache identity, caller-monitor cleanup, and
+  node-wide largest-process selection with two schedulers.
 - [`vm_os_mon_isolation.rs`](../../crates/dreamvm-sched/tests/vm_os_mon_isolation.rs)
   covers the direct-dispatch fallback and VM configuration isolation.
 

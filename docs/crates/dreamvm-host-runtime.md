@@ -191,11 +191,14 @@ waits for scheduler acknowledgement. The context is neither cloneable nor
 and typed constructors remain state-only; raw `handle_continue` and typed
 `started` provide the first context-aware callback before mailbox delivery.
 
-The native `memsup` service also uses a narrow scheduler query for the largest
-heap in its owning scheduler's process table. The scheduler returns the result
-as an ordinary service message; the hosted callback never borrows or locks the
-process table itself. Combining those samples across an N-scheduler VM remains
-part of the os_mon topology work.
+The native `memsup` service requests the node-wide largest process through its
+ordered effect lane. The scheduler snapshots the shared live-pid set and sends
+one asynchronous memory lookup to each pid's current owner. Owner routing
+follows migration and buffers a query that reaches the destination before the
+process records do; a process that exits after the snapshot contributes no
+value. The final lookup reduces the result and returns it as an ordinary
+service message. Neither the hosted callback nor a scheduler waits on another
+scheduler or borrows a sibling's process table.
 
 The native `cpu_sup` service monitors each process that requests utilization
 data. Its per-caller baseline is removed on the ordinary `DOWN` message, so
