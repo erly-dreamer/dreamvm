@@ -767,9 +767,23 @@ impl SchedulerRuntime {
                     }
                 };
                 for start in sibling_start_txs {
-                    let worker = service
-                        .as_mut()
-                        .and_then(|service| service.worker_service());
+                    let worker = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        service
+                            .as_mut()
+                            .and_then(|service| service.worker_service())
+                    }));
+                    let worker = match worker {
+                        Ok(worker) => worker,
+                        Err(_) => {
+                            if let Some(service) = service.take() {
+                                service.abort(&mut scheduler, &drive_handle);
+                            }
+                            let _ = boot_tx.send(Err(SchedulerRuntimeStartError::Runtime(
+                                SchedulerRuntimeError::SchedulerBootPanicked,
+                            )));
+                            return;
+                        }
+                    };
                     if start.send(worker).is_err() {
                         if let Some(service) = service.take() {
                             service.abort(&mut scheduler, &drive_handle);

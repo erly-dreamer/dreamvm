@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::{
-    BeamBootStage, BootError, ProcessSpec, SchedulerRuntimeService, SchedulerTopology, SendError,
-    ShutdownOutcome, SpawnError, Vm, VmConfig, runtime_assembly,
+    BeamBootStage, BootError, ProcessSpec, SchedulerRuntimeError, SchedulerRuntimeService,
+    SchedulerTopology, SendError, ShutdownOutcome, SpawnError, Vm, VmConfig, runtime_assembly,
 };
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
@@ -42,6 +42,38 @@ fn expect_boot_error(result: Result<Vm, BootError>) -> BootError {
             panic!("service factory unexpectedly booted a VM");
         }
         Err(error) => error,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn scheduler_task_paths() -> Vec<std::path::PathBuf> {
+    std::fs::read_dir("/proc/self/task")
+        .expect("read Linux tasks")
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = std::fs::read_to_string(path.join("comm")).ok()?;
+            name.starts_with("dreamvm-sched").then_some(path)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_scheduler_rollback(baseline: &[std::path::PathBuf]) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let leaked: Vec<_> = scheduler_task_paths()
+            .into_iter()
+            .filter(|task| !baseline.contains(task))
+            .collect();
+        if leaked.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "failed boot left scheduler workers behind: {leaked:?}"
+        );
+        std::thread::yield_now();
     }
 }
 
@@ -129,6 +161,32 @@ struct WorkerAwareService {
     events: Events,
     role: &'static str,
     drove: bool,
+}
+
+struct PanickingWorkerFactoryService {
+    events: Events,
+}
+
+impl SchedulerRuntimeService for PanickingWorkerFactoryService {
+    fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+        record(&self.events, "worker-created");
+        panic!("injected worker service construction panic");
+    }
+
+    fn drive(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {}
+
+    fn begin_shutdown(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {}
+
+    fn finish_shutdown(
+        self: Box<Self>,
+        _scheduler: &mut Scheduler,
+        _runtime: &tokio::runtime::Handle,
+    ) {
+    }
+
+    fn abort(self: Box<Self>, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        record(&self.events, "primary-abort");
+    }
 }
 
 impl SchedulerRuntimeService for WorkerAwareService {
@@ -246,6 +304,36 @@ fn timed_out_topology_shutdown_still_finishes_workers_before_coordinator() {
     assert!(event_position(&events, "primary-begin") < event_position(&events, "worker-begin"));
     assert!(event_position(&events, "worker-finish") < event_position(&events, "primary-finish"));
     assert!(!events.contains(&"unexpected-abort"));
+}
+
+#[test]
+fn worker_service_construction_panic_rolls_back_the_topology() {
+    let _serial = serial_test();
+    #[cfg(target_os = "linux")]
+    let baseline = scheduler_task_paths();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let service_events = Arc::clone(&events);
+    let topology = SchedulerTopology::new(2).expect("two-worker topology");
+    let config = VmConfig::new().scheduler_topology(topology);
+    let config = runtime_assembly::attach_runtime_service(config, move |_, _| {
+        Ok::<_, Infallible>(PanickingWorkerFactoryService {
+            events: Arc::clone(&service_events),
+        })
+    });
+
+    let error = expect_boot_error(Vm::start_blocking(config));
+    assert!(matches!(
+        error,
+        BootError::Runtime {
+            source: SchedulerRuntimeError::SchedulerBootPanicked
+        }
+    ));
+    assert_eq!(
+        *events.lock().expect("events lock"),
+        vec!["worker-created", "primary-abort"]
+    );
+    #[cfg(target_os = "linux")]
+    wait_for_scheduler_rollback(&baseline);
 }
 
 #[test]
