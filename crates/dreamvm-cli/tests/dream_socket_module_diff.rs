@@ -859,6 +859,162 @@ main(_) ->
     halt(0).
 "#;
 
+/// Pre-bind options that determine listener topology. The probe also checks
+/// the host behavior each option exists to provide, rather than trusting a
+/// successful readback alone.
+const LISTENER_TOPOLOGY_OPTIONS_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    ReuseSupported =
+        socket:is_supported(options, {socket, reuseport}),
+    {ok, V4Tcp} = socket:open(
+                    inet, stream, tcp, #{use_registry => false}),
+    {ok, V4Udp} = socket:open(
+                    inet, dgram, udp, #{use_registry => false}),
+    {ok, V6Tcp} = socket:open(
+                    inet6, stream, tcp, #{use_registry => false}),
+    {ok, V6Udp} = socket:open(
+                    inet6, dgram, udp, #{use_registry => false}),
+
+    Reuse =
+        case ReuseSupported of
+            true ->
+                {socket:setopt(V4Tcp, {socket, reuseport}, true),
+                 socket:getopt(V4Tcp, {socket, reuseport}),
+                 socket:setopt(V4Udp, {socket, reuseport}, true),
+                 socket:getopt(V4Udp, {socket, reuseport})};
+            false ->
+                unsupported
+        end,
+    V6Only =
+        {socket:setopt(V6Tcp, {ipv6, v6only}, true),
+         socket:getopt(V6Tcp, {ipv6, v6only}),
+         socket:setopt(V6Udp, {ipv6, v6only}, true),
+         socket:getopt(V6Udp, {ipv6, v6only})},
+    Invalid =
+        {socket:setopt(V4Tcp, {socket, reuseport}, bad),
+         socket:setopt(V6Tcp, {ipv6, v6only}, bad)},
+    WrongFamily =
+        {socket:setopt(V4Tcp, {ipv6, v6only}, true),
+         socket:getopt(V4Tcp, {ipv6, v6only})},
+
+    Parent = self(),
+    spawn(fun() ->
+              Parent !
+                  {non_owner,
+                   socket:setopt(V6Tcp, {ipv6, v6only}, false),
+                   socket:getopt(V6Tcp, {ipv6, v6only})}
+          end),
+    NonOwner =
+        receive
+            {non_owner, SetByOther, GetByOther} ->
+                {SetByOther, GetByOther}
+        after 5000 ->
+            timeout
+        end,
+
+    ok = socket:setopt(V6Tcp, {ipv6, v6only}, true),
+    case ReuseSupported of
+        true -> ok = socket:setopt(V6Tcp, {socket, reuseport}, true);
+        false -> ok
+    end,
+    ok = socket:bind(
+           V6Tcp, #{family => inet6, addr => loopback, port => 0}),
+    ok = socket:listen(V6Tcp),
+    {ok, #{port := ListenerPort}} = socket:sockname(V6Tcp),
+    {ok, Client} = socket:open(
+                     inet6, stream, tcp, #{use_registry => false}),
+    ok = socket:connect(
+           Client,
+           #{family => inet6, addr => loopback, port => ListenerPort}),
+    {ok, Accepted} = socket:accept(V6Tcp),
+    ReuseInherited =
+        case ReuseSupported of
+            true ->
+                socket:getopt(V6Tcp, {socket, reuseport}) =:=
+                    socket:getopt(Accepted, {socket, reuseport});
+            false ->
+                unsupported
+        end,
+    Inherited =
+        {ReuseInherited,
+         socket:getopt(V6Tcp, {ipv6, v6only}) =:=
+             socket:getopt(Accepted, {ipv6, v6only})},
+    ok = socket:close(Accepted),
+    ok = socket:close(Client),
+
+    ReuseBind =
+        case ReuseSupported of
+            true ->
+                {ok, R1} = socket:open(
+                             inet, stream, tcp,
+                             #{use_registry => false}),
+                {ok, R2} = socket:open(
+                             inet, stream, tcp,
+                             #{use_registry => false}),
+                ok = socket:setopt(R1, {socket, reuseport}, true),
+                ok = socket:setopt(R2, {socket, reuseport}, true),
+                ok = socket:bind(
+                       R1, #{family => inet, addr => loopback, port => 0}),
+                ok = socket:listen(R1),
+                {ok, #{port := ReusePort}} = socket:sockname(R1),
+                SecondBind =
+                    socket:bind(
+                      R2,
+                      #{family => inet, addr => loopback,
+                        port => ReusePort}),
+                SecondListen =
+                    case SecondBind of
+                        ok -> socket:listen(R2);
+                        _ -> skipped
+                    end,
+                ok = socket:close(R2),
+                ok = socket:close(R1),
+                {SecondBind, SecondListen};
+            false ->
+                unsupported
+        end,
+
+    {ok, Only6} = socket:open(
+                    inet6, stream, tcp, #{use_registry => false}),
+    ok = socket:setopt(Only6, {ipv6, v6only}, true),
+    ok = socket:bind(
+           Only6, #{family => inet6, addr => any, port => 0}),
+    ok = socket:listen(Only6),
+    {ok, #{port := Only6Port}} = socket:sockname(Only6),
+    {ok, Alongside4} = socket:open(
+                         inet, stream, tcp, #{use_registry => false}),
+    V4AlongsideBind =
+        socket:bind(
+          Alongside4,
+          #{family => inet, addr => any, port => Only6Port}),
+    V4AlongsideListen =
+        case V4AlongsideBind of
+            ok -> socket:listen(Alongside4);
+            _ -> skipped
+        end,
+    ok = socket:close(Alongside4),
+    ok = socket:close(Only6),
+    V6OnlyBind = {V4AlongsideBind, V4AlongsideListen},
+
+    ok = socket:close(V4Udp),
+    ok = socket:close(V6Udp),
+    ok = socket:close(V4Tcp),
+    ok = socket:close(V6Tcp),
+    Closed =
+        {socket:getopt(V6Tcp, {ipv6, v6only}),
+         socket:setopt(V6Tcp, {socket, reuseport}, false)},
+    Capabilities =
+        {ReuseSupported,
+         socket:is_supported(options, {ipv6, v6only}),
+         socket:is_supported(options, {ipv6, dream_bogus})},
+    io:format(
+      "listener_topology_options=~0p~n",
+      [{Reuse, V6Only, Invalid, WrongFamily, NonOwner, Inherited,
+        ReuseBind, V6OnlyBind, Closed, Capabilities}]),
+    halt(0).
+"#;
+
 /// Observable `socket:info/1` state and counters for the modern socket path.
 /// Volatile pids and host-dependent select-state details are reduced to stable
 /// predicates, while the public map keys, identity, lifecycle, and successful
@@ -1020,6 +1176,7 @@ main(_) ->
          True(socket:supports(protocols)),
          True(socket:supports(options)),
          True(socket:supports(options, socket)),
+         True(socket:supports(options, ipv6)),
          socket:supports(msg_flags),
          socket:supports(ioctl_requests),
          socket:supports(ioctl_flags),
@@ -1565,6 +1722,53 @@ fn dream_socket_host_options_match_otp() {
     );
 }
 
+/// Listener topology options must change the host's binding behavior, remain
+/// available to non-owners, and carry the same descriptor state through
+/// accept as the pinned OTP implementation.
+#[test]
+fn dream_socket_listener_topology_options_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe(
+        "dream-socket-listener-topology-options",
+        LISTENER_TOPOLOGY_OPTIONS_PROBE,
+    );
+    let otp = otp_line(&otp_root, &script, "listener_topology_options=");
+    let dream = dream_line(&script, "listener_topology_options=");
+
+    let otp_line = otp
+        .as_deref()
+        .expect("OTP must print listener topology option contract");
+    assert!(
+        otp_line.contains("{{error,enoprotoopt},{error,enotsup}}"),
+        "sanity: OTP v6only wrong-family errors changed: {otp_line}"
+    );
+    assert!(
+        otp_line.contains(",{ok,ok},{{error,closed},"),
+        "sanity: OTP IPv6-only binding/close behavior changed: {otp_line}"
+    );
+    if cfg!(all(
+        unix,
+        not(any(
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "cygwin"
+        ))
+    )) {
+        assert!(
+            otp_line.contains(",{ok,ok},{ok,ok},{{error,closed},{error,closed}},"),
+            "sanity: OTP reuseport binding/close behavior changed: {otp_line}"
+        );
+    }
+    assert_eq!(
+        dream, otp,
+        "DREAM listener topology options diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
 /// `socket:info/1` is an observable runtime contract, not just diagnostic
 /// decoration: it identifies the controlling process, lifecycle state, and
 /// successful I/O performed through a socket. DREAM must expose the same
@@ -1645,11 +1849,30 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
         dream, otp,
         "DREAM socket capability query shapes/common answers diverged from OTP 29.0.1:\n  dream={dream:?}\n  otp={otp:?}"
     );
+    let reuseport = cfg!(all(
+        unix,
+        not(any(
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "cygwin"
+        ))
+    ));
+    let option_pairs = if reuseport {
+        "[{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,reuseport},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+    } else {
+        "[{ipv6,v6only},{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}]"
+    };
+    let socket_options = if reuseport {
+        "[broadcast,keepalive,linger,protocol,rcvbuf,reuseaddr,reuseport,sndbuf,type]"
+    } else {
+        "[broadcast,keepalive,linger,protocol,rcvbuf,reuseaddr,sndbuf,type]"
+    };
+    let expected_contract = format!(
+        "dream_contract={{{{true,false,false,false}},[ip,tcp,udp],{option_pairs},{socket_options},[v6only],[],[],[],false,true,false,false}}"
+    );
     assert_eq!(
         dream_contract.as_deref(),
-        Some(
-            "dream_contract={{true,false,false,false},[ip,tcp,udp],[{socket,broadcast},{socket,keepalive},{socket,linger},{socket,protocol},{socket,rcvbuf},{socket,reuseaddr},{socket,sndbuf},{socket,type},{tcp,nodelay}],[broadcast,keepalive,linger,protocol,rcvbuf,reuseaddr,sndbuf,type],[],[],[],false,true,false,false}"
-        ),
+        Some(expected_contract.as_str()),
         "DREAM must advertise only capabilities backed by its modern socket host"
     );
 }

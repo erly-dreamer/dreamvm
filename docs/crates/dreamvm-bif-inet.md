@@ -150,13 +150,14 @@ protocol to that VM's real `socket_registry` process, so
 successful I/O counters. `socket:supports/0,1,2` and
 `socket:is_supported/1,2` use OTP's public shapes while reporting DREAM's
 actual smaller host surface: IPv6, IP/TCP/UDP, socket metadata, boolean options
-`reuseaddr`, `keepalive`, `broadcast`, and `tcp:nodelay`, plus receive/send
-buffer sizing and linger. Setters and getters operate on the live descriptor,
-so buffer reads include host normalization and accepted sockets inherit their
-listener's host options. Unsupported or read-only setters return OTP's
-structured `invalid` error instead of reporting a no-effect success. `shutdown`
-applies `read`, `write`, and `read_write` half-closes synchronously to the live
-descriptor. `accept`, `connect`, `send`,
+`reuseaddr`, `reuseport` on supported Unix hosts, `keepalive`, `broadcast`,
+`tcp:nodelay`, and `{ipv6, v6only}`, plus receive/send buffer sizing and linger.
+Setters and getters operate on the live descriptor, so buffer reads include
+host normalization, `reuseport` and `v6only` change real bind behavior, and
+accepted sockets inherit their listener's host options. Unsupported or
+read-only setters return OTP's structured `invalid` error instead of reporting
+a no-effect success. `shutdown` applies `read`, `write`, and `read_write`
+half-closes synchronously to the live descriptor. `accept`, `connect`, `send`,
 `sendto`, `recv`, and `recvfrom` implement the select-handle protocol needed by
 blocking, deadline, and `nowait` calls in `socket.erl`. Stream sends preserve
 the unsent binary after a partial write and retry only after writability;
@@ -241,11 +242,13 @@ claims that the behavior is permanently out of scope.
   DREAM's behavior. In particular, a valid `netns` path does not move the open
   into that Linux network namespace.
 - `setopt` and `getopt` host `reuseaddr`, `keepalive`, `broadcast`,
-  `tcp:nodelay`, receive/send buffer sizing, and linger, plus the metadata
-  reads needed by `socket.erl`. The rest of OTP's much larger option table is
-  not implemented and returns the structured `invalid` socket-option error;
-  capability queries advertise only the hosted subset. Remaining common gaps
-  include timeouts, multicast controls, and ancillary-data controls.
+  `tcp:nodelay`, `{ipv6, v6only}`, receive/send buffer sizing, and linger, plus
+  `reuseport` where the target exposes the safe host option and the metadata
+  reads needed by `socket.erl`. Capability queries follow that target-specific
+  availability. The rest of OTP's much larger option table is not implemented
+  and returns the structured `invalid` socket-option error. Remaining common
+  gaps include packet lifetime and traffic-class controls, timeouts, multicast
+  controls, and ancillary-data controls.
 - Message flags are not yet advertised, and non-empty flag lists are not
   guaranteed to affect the host send.
 - OTP serializes concurrent operations of the same class and queues other

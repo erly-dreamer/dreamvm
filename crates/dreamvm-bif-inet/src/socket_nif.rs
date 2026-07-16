@@ -2516,6 +2516,25 @@ fn socket_option(level: &str, name: &str) -> Term {
 }
 
 const SUPPORTED_PROTOCOLS: &[&str] = &["ip", "tcp", "udp"];
+#[cfg(all(
+    unix,
+    not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+))]
+const SUPPORTED_SOCKET_OPTIONS: &[&str] = &[
+    "broadcast",
+    "keepalive",
+    "linger",
+    "protocol",
+    "rcvbuf",
+    "reuseaddr",
+    "reuseport",
+    "sndbuf",
+    "type",
+];
+#[cfg(not(all(
+    unix,
+    not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+)))]
 const SUPPORTED_SOCKET_OPTIONS: &[&str] = &[
     "broadcast",
     "keepalive",
@@ -2526,6 +2545,7 @@ const SUPPORTED_SOCKET_OPTIONS: &[&str] = &[
     "sndbuf",
     "type",
 ];
+const SUPPORTED_IPV6_OPTIONS: &[&str] = &["v6only"];
 const SUPPORTED_TCP_OPTIONS: &[&str] = &["nodelay"];
 
 fn supported_options() -> Term {
@@ -2535,6 +2555,10 @@ fn supported_options() -> Term {
                 .iter()
                 .map(|name| capability(socket_option("socket", name), true))
                 .collect::<Vec<_>>(),
+            SUPPORTED_IPV6_OPTIONS
+                .iter()
+                .map(|name| capability(socket_option("ipv6", name), true))
+                .collect(),
             SUPPORTED_TCP_OPTIONS
                 .iter()
                 .map(|name| capability(socket_option("tcp", name), true))
@@ -2582,6 +2606,7 @@ pub fn bif_ps_supports_1(key: Term) -> Result<Term, Exception> {
 pub fn bif_ps_supports_2(key: Term, level: Term) -> Result<Term, Exception> {
     Ok(match (atom_name(&key), atom_name(&level)) {
         (Some("options"), Some("socket")) => named_capabilities(SUPPORTED_SOCKET_OPTIONS),
+        (Some("options"), Some("ipv6")) => named_capabilities(SUPPORTED_IPV6_OPTIONS),
         (Some("options"), Some("tcp")) => named_capabilities(SUPPORTED_TCP_OPTIONS),
         _ => Term::nil(),
     })
@@ -2615,6 +2640,7 @@ fn is_supported_option(option: &Term) -> bool {
             let name = atom_name(&elements[1]);
             match level {
                 Some("socket") => name.is_some_and(|name| SUPPORTED_SOCKET_OPTIONS.contains(&name)),
+                Some("ipv6") => name.is_some_and(|name| SUPPORTED_IPV6_OPTIONS.contains(&name)),
                 Some("tcp") => name.is_some_and(|name| SUPPORTED_TCP_OPTIONS.contains(&name)),
                 _ => false,
             }
@@ -2952,6 +2978,7 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
             returned(ok())
         }
         (Some("socket"), Some("reuseaddr" | "keepalive" | "broadcast"))
+        | (Some("ipv6"), Some("v6only"))
         | (Some("tcp"), Some("nodelay")) => {
             let bool_value = match atom_name(&value) {
                 Some("true") => true,
@@ -2964,9 +2991,27 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
                     (Some("socket"), Some("reuseaddr")) => socket.set_reuse_address(bool_value),
                     (Some("socket"), Some("keepalive")) => socket.set_keepalive(bool_value),
                     (Some("socket"), Some("broadcast")) => socket.set_broadcast(bool_value),
+                    (Some("ipv6"), Some("v6only")) => socket.set_only_v6(bool_value),
                     (Some("tcp"), Some("nodelay")) => socket.set_nodelay(bool_value),
                     _ => unreachable!("guarded by outer match"),
                 });
+            returned(match result {
+                Ok(()) => ok(),
+                Err(e) => io_err(&e),
+            })
+        }
+        #[cfg(all(
+            unix,
+            not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+        ))]
+        (Some("socket"), Some("reuseport")) => {
+            let bool_value = match atom_name(&value) {
+                Some("true") => true,
+                Some("false") => false,
+                _ => return returned(invalid_value()),
+            };
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| socket.set_reuse_port(bool_value));
             returned(match result {
                 Ok(()) => ok(),
                 Err(e) => io_err(&e),
@@ -3065,6 +3110,7 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
             Ok(ok_tuple(atom(p)))
         }
         (Some("socket"), Some("reuseaddr" | "keepalive" | "broadcast"))
+        | (Some("ipv6"), Some("v6only"))
         | (Some("tcp"), Some("nodelay")) => {
             let state = slot.state.lock().expect("slot");
             let result =
@@ -3072,9 +3118,22 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
                     (Some("socket"), Some("reuseaddr")) => socket.reuse_address(),
                     (Some("socket"), Some("keepalive")) => socket.keepalive(),
                     (Some("socket"), Some("broadcast")) => socket.broadcast(),
+                    (Some("ipv6"), Some("v6only")) => socket.only_v6(),
                     (Some("tcp"), Some("nodelay")) => socket.nodelay(),
                     _ => unreachable!("guarded by outer match"),
                 });
+            Ok(match result {
+                Ok(value) => ok_tuple(atom(if value { "true" } else { "false" })),
+                Err(e) => io_err(&e),
+            })
+        }
+        #[cfg(all(
+            unix,
+            not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+        ))]
+        (Some("socket"), Some("reuseport")) => {
+            let state = slot.state.lock().expect("slot");
+            let result = with_host_socket(&state, |socket| socket.reuse_port());
             Ok(match result {
                 Ok(value) => ok_tuple(atom(if value { "true" } else { "false" })),
                 Err(e) => io_err(&e),
@@ -4693,6 +4752,95 @@ mod tests {
     }
 
     #[test]
+    fn modern_socket_listener_topology_options_reach_the_host_descriptor() {
+        let registry = Arc::new(PrimSocketRegistry::new());
+        set_current_prim_socket_registry(registry);
+
+        let ipv6 = opened_ref(
+            &open_for_test(
+                atom("inet6"),
+                atom("stream"),
+                atom("tcp"),
+                Term::map_from_pairs(Vec::new()),
+            )
+            .expect("open IPv6 TCP socket"),
+        );
+        let v6only = socket_option("ipv6", "v6only");
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                ipv6.clone(),
+                v6only.clone(),
+                atom("true"),
+            )),
+            ok()
+        );
+        assert_eq!(
+            bif_ps_getopt_2_inner(ipv6.clone(), v6only.clone()).expect("get v6only"),
+            ok_tuple(atom("true"))
+        );
+
+        let invalid = atom("bad");
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                ipv6.clone(),
+                v6only.clone(),
+                invalid.clone(),
+            )),
+            err_invalid(Term::tuple(vec![
+                atom("socket_option"),
+                v6only.clone(),
+                invalid,
+            ]))
+        );
+
+        #[cfg(all(
+            unix,
+            not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+        ))]
+        {
+            let reuseport = socket_option("socket", "reuseport");
+            assert_eq!(
+                returned_term(bif_ps_setopt_3_inner(
+                    ipv6.clone(),
+                    reuseport.clone(),
+                    atom("true"),
+                )),
+                ok()
+            );
+            assert_eq!(
+                bif_ps_getopt_2_inner(ipv6.clone(), reuseport).expect("get reuseport"),
+                ok_tuple(atom("true"))
+            );
+        }
+
+        let ipv4 = opened_ref(
+            &open_for_test(
+                atom("inet"),
+                atom("stream"),
+                atom("tcp"),
+                Term::map_from_pairs(Vec::new()),
+            )
+            .expect("open IPv4 TCP socket"),
+        );
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                ipv4.clone(),
+                v6only.clone(),
+                atom("true"),
+            )),
+            err_atom("enoprotoopt")
+        );
+        assert_eq!(
+            bif_ps_getopt_2_inner(ipv4.clone(), v6only).expect("reject v6only on IPv4"),
+            err_atom("enotsup")
+        );
+
+        let _ = bif_ps_close_1_inner(ipv6);
+        let _ = bif_ps_close_1_inner(ipv4);
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
     fn modern_socket_buffer_and_linger_options_reach_the_host_descriptor() {
         let registry = Arc::new(PrimSocketRegistry::new());
         set_current_prim_socket_registry(registry);
@@ -4807,19 +4955,19 @@ mod tests {
         set_current_prim_socket_registry(Arc::clone(&first));
         let socket = opened_ref(
             &open_for_test(
-                atom("inet"),
+                atom("inet6"),
                 atom("dgram"),
                 atom("udp"),
                 Term::map_from_pairs(Vec::new()),
             )
-            .expect("open UDP socket"),
+            .expect("open IPv6 UDP socket"),
         );
-        let option = socket_option("socket", "rcvbuf");
+        let option = socket_option("ipv6", "v6only");
         assert_eq!(
             returned_term(bif_ps_setopt_3_inner(
                 socket.clone(),
                 option.clone(),
-                Term::from(4_096i64),
+                atom("true"),
             )),
             ok()
         );
@@ -4830,10 +4978,10 @@ mod tests {
             err_atom("closed")
         );
         set_current_prim_socket_registry(first);
-        assert!(matches!(
-            ok_value(&bif_ps_getopt_2_inner(socket.clone(), option).expect("origin VM get")).view(),
-            ReprView::Int(size) if size >= 4_096
-        ));
+        assert_eq!(
+            bif_ps_getopt_2_inner(socket.clone(), option).expect("origin VM get"),
+            ok_tuple(atom("true"))
+        );
 
         let _ = bif_ps_close_1_inner(socket);
         clear_current_prim_socket_registry();
@@ -4932,17 +5080,24 @@ mod tests {
 
     #[test]
     fn modern_socket_option_capabilities_match_the_dispatch() {
-        for option in [
+        let mut options = vec![
             socket_option("socket", "reuseaddr"),
             socket_option("socket", "keepalive"),
             socket_option("socket", "broadcast"),
             socket_option("socket", "linger"),
             socket_option("socket", "rcvbuf"),
             socket_option("socket", "sndbuf"),
+            socket_option("ipv6", "v6only"),
             socket_option("tcp", "nodelay"),
             socket_option("socket", "type"),
             socket_option("socket", "protocol"),
-        ] {
+        ];
+        #[cfg(all(
+            unix,
+            not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+        ))]
+        options.push(socket_option("socket", "reuseport"));
+        for option in options {
             assert_eq!(
                 bif_ps_is_supported_2_inner(atom("options"), option).expect("capability query"),
                 atom("true")
@@ -4952,6 +5107,10 @@ mod tests {
             bif_ps_is_supported_2_inner(atom("options"), socket_option("socket", "dream_bogus"),)
                 .expect("unsupported capability query"),
             atom("false")
+        );
+        assert_eq!(
+            bif_ps_supports_2_inner(atom("options"), atom("ipv6")).expect("IPv6 option list"),
+            named_capabilities(SUPPORTED_IPV6_OPTIONS)
         );
         assert_eq!(
             bif_ps_supports_2_inner(atom("options"), atom("tcp")).expect("TCP option list"),
