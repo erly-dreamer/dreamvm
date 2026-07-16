@@ -189,8 +189,12 @@ pub enum CoverTokioClientError {
 2. Otherwise probe `code:coverage_support()`.
 3. Pass `(requested, coverage_support, mode)` to `resolve_path`.
 4. If the resolved path is `FormPatch` (e.g. `Auto + Branch`, or
-   `Auto + Function + no coverage_support`) -> `FormPatchDeferred`.
-5. Otherwise `Native` proceeds to `set_coverage_mode`.
+   `Auto + Line/LineCounters + no coverage_support`) ->
+   `FormPatchDeferred`.
+5. If `resolve_path` returns `CoverModeUnsupported` (e.g.
+   `Auto + Function/FunctionCounters + no coverage_support`) ->
+   surfaced as `CoverModeUnsupported`.
+6. Otherwise `Native` proceeds to `set_coverage_mode`.
 
 The path resolution re-uses the blocking sibling's `_internals::path`
 module (no duplication).
@@ -208,7 +212,6 @@ coverage mode on the peer is sufficient).
 ### Out of domain
 
 - **Coverage data persistence and reporting.** Presentation is downstream.
-- **Cluster-wide surveys.** In scope as v0.2 work (see *Deferred*).
 - **Code execution / test running.** Caller's job.
 - **Logging.** Foundation rule. Errors are typed values.
 - **Salsa.** ADR 0003.
@@ -221,37 +224,45 @@ coverage mode on the peer is sufficient).
   cleanup. *Engineering reason:* `erly-anchor-tokio` now ships (v0.1,
   ready); the remaining work is wiring the form-patch rewriter, the
   hot-load sequence, and `AsyncAnchorClient` through the tokio session.
-  Trigger: a caller needs form-patch coverage (branch coverage, Elixir
-  line coverage, or OTP < 27) over a tokio-based dist connection.
+  The native path covers the common cases (`Function` /
+  `FunctionCounters` / `Line` / `LineCounters` on OTP 27+); callers
+  needing branch coverage, Elixir line coverage, or OTP < 27 today use
+  `erly-cover-blocking`, which ships the full form-patch surface.
 
 - **`ClusterCoverSession` (multi-peer fan-out).** Fleet-wide async surveys
   via `erly-cluster-fanout`. *Engineering reason:* `erly-anchor-tokio`
   now ships (v0.1, ready), unblocking this work. Remaining: wiring
   `AsyncAnchorClient` into the per-peer cleanup protocol and integrating
-  with `erly-cluster-fanout`'s async fleet session. Trigger: a caller
-  needs async cluster-wide coverage surveys.
+  with `erly-cluster-fanout`'s async fleet session. The blocking sibling
+  covers cluster-wide surveys today; the async path mirrors the same
+  fan-out semantics when it lands.
 
 - **Anchor integration on native path.** `AnchorPolicy::RequireAnchor`
   accepted but does not install an anchor. *Engineering reason:* native
   path cleanup is stateless (stopping coverage mode on the peer suffices;
   there are no counter arrays to purge). The blocking sibling uses anchors
-  primarily for form-patch cleanup. Trigger: a caller needs
-  disconnect-safe cleanup of coverage mode on peer crash (today the peer's
-  own restart is the recovery path).
+  primarily for form-patch cleanup. Anchor integration for the tokio
+  native path would only matter for disconnect-safe coverage-mode teardown
+  on peer crash; today the peer's own restart is the recovery path, and
+  the form-patch path (which does need anchors) carries the integration
+  when it lands.
 
 - **Real-OTP integration tests.** Live dist, OTP 27+.
-  *Engineering reason:* the `OtpFixture` harness requires `erl` in `PATH`
-  and a networked BEAM. The mock-based reply-unwrapping suite covers the
-  full encode/decode path; the live differential (OTP oracle) is deferred
-  with the same trigger as the blocking sibling: a CI environment with
-  the pinned BEAM toolchain available. Pattern: when the pinned toolchain
-  is present, the test self-skips if absent (same as `erly-cover-blocking`
-  via `OtpFixture`). No `#[ignore]`-gating per project discipline.
+  *Engineering reason:* the mock-based reply-unwrapping suite
+  (`tests/reply_unwrapping.rs`) covers the full encode/decode path for
+  every native-path BIF and error variant. The live differential (real
+  OTP peer driving `set_coverage_mode` / `get_coverage` end-to-end) is
+  not yet authored for the tokio path; the blocking sibling ships it
+  via `OtpFixture` self-skip (`tests/realotp.rs`), and the tokio sibling
+  follows the same pattern when the test is written. The gap is test
+  authoring, not infrastructure: the `OtpFixture` harness and self-skip
+  convention are available from the blocking sibling.
 
 - **Criterion benchmarks.** Deferred-with-trigger per ADR 0015.
   *Engineering reason:* latency overhead is the driver task + oneshot
-  channel (microseconds per call). Measured budget earns its place when a
-  caller surfaces a latency regression.
+  channel (microseconds per call). A crate-local measured budget is
+  speculative ergonomics until a caller reports a latency regression
+  pointing at the async overhead rather than the RPC round trip.
 
 ## Definition of done for v0.1
 
