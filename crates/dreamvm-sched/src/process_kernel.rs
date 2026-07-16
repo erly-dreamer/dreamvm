@@ -2874,6 +2874,7 @@ mod tests {
         kernel.set_max_signal_queue_len(1).unwrap();
         let observer = kernel.table.spawn(SpawnOpts::default());
         let target = kernel.table.spawn(SpawnOpts::default());
+        let queued_link_source = kernel.table.spawn(SpawnOpts::default());
         let monitor_ref = ErlRef::new(kernel.table.local_node().clone(), 0, &[2])
             .expect("valid local monitor reference");
         kernel
@@ -2885,7 +2886,11 @@ mod tests {
             .get_mut(&target)
             .expect("target remains alive")
             .push_signal(Signal::Link {
-                from: DreamPid::new(observer.clone()),
+                // Keep the backlog producer distinct from the monitor observer.
+                // Exit cleanup resolves this not-yet-established link with an
+                // earlier `noproc` signal to its source; the observer should
+                // receive only the overflow `DOWN` this test is asserting.
+                from: DreamPid::new(queued_link_source),
             });
 
         assert!(kernel.enforce_pending_limits());
