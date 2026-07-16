@@ -43,7 +43,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (177 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (181 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -151,7 +151,7 @@ requires every prelude item to have a tiered named-module owner.
 | `decode_arg` | `dreamvm-nif` |
 | `encode_return` | `dreamvm-nif` |
 
-### `dreamvm_native::embed` -- tier `experimental` (29 items)
+### `dreamvm_native::embed` -- tier `experimental` (33 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -167,6 +167,8 @@ requires every prelude item to have a tiered named-module owner.
 | `ChildCommandPolicy` | `dreamvm-host-runtime` |
 | `ChildCommandPolicyError` | `dreamvm-host-runtime` |
 | `EmbeddedApplication` | `dreamvm-host-runtime` |
+| `EpmdOwnership` | `dreamvm-node` |
+| `EpmdStartError` | `dreamvm-node` |
 | `EpmdStrategy` | `dreamvm-node` |
 | `LocalCluster` | `dreamvm-node` |
 | `LocalClusterConfig` | `dreamvm-node` |
@@ -174,6 +176,7 @@ requires every prelude item to have a tiered named-module owner.
 | `NamedNodeBootError` | `dreamvm-node` |
 | `NamedNodeConfig` | `dreamvm-node` |
 | `NativeImportTargets` | `dreamvm-host-runtime` |
+| `NodeCoordError` | `dreamvm-node` |
 | `RuntimeArchiveError` | `dreamvm-host-runtime` |
 | `RuntimeBundle` | `dreamvm-host-runtime` |
 | `RuntimeBundleError` | `dreamvm-host-runtime` |
@@ -181,6 +184,7 @@ requires every prelude item to have a tiered named-module owner.
 | `SchedulerRuntimeError` | `dreamvm-host-runtime` |
 | `ShutdownError` | `dreamvm-host-runtime` |
 | `ShutdownOutcome` | `dreamvm-host-runtime` |
+| `SpawnLimitError` | `dreamvm-process` |
 | `Vm` | `dreamvm-host-runtime` |
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmConfigNodeExt` | `dreamvm-node` |

@@ -63,6 +63,10 @@ inbox, applies requested disconnects and node flags, reconciles backpressure,
 and refreshes the BEAM-visible peer snapshot.
 
 The source modules are private. Consumers should not depend on their layout.
+The application-facing subset, including the concrete ownership and startup
+error types exposed by named nodes and local clusters, is available from
+`dreamvm_native::embed`. Application code does not need a direct dependency on
+this coordinator crate to inspect those results.
 
 ### Construction and configuration
 

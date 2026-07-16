@@ -61,6 +61,13 @@ own variants because they are runtime diagnostics rather than BEAM terms. The
 ordinary `codec` and `process` homes. Matching an error source therefore does
 not require a dependency on an implementation crate.
 
+The same rule covers embedded distribution. The `embed` module names
+`EpmdOwnership`, `EpmdStartError`, `NodeCoordError`, and `SpawnLimitError`
+alongside the named-node and local-cluster APIs that expose them. Applications
+can inspect cluster EPMD ownership and match concrete startup sources without
+adding `dreamvm-node` or `dreamvm-process` as dependencies. These detailed
+types stay out of the common prelude.
+
 `Fiber::eval*` is the deliberate exception to compile-time removal in a
 native-only build. A fiber records an evaluation request without depending on
 the interpreter crates, and receives `FiberEvalError::Unavailable` when its VM

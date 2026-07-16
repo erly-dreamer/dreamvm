@@ -7,10 +7,10 @@ use sdk::config::{AppEnvError, AppEnvLookupError, app_env};
 use sdk::embed::{
     AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
     BeamEnvironmentError, BootError, BootExecError, BootScriptError, ChildCommandInstallError,
-    ChildCommandPolicyError, EmbeddedApplication, EpmdStrategy, LocalClusterConfig,
-    LocalClusterStartError, NamedNodeBootError, NamedNodeConfig, NativeImportTargets,
-    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, SchedulerRuntimeError,
-    VmConfigNodeExt,
+    ChildCommandPolicyError, EmbeddedApplication, EpmdOwnership, EpmdStartError, EpmdStrategy,
+    LocalClusterConfig, LocalClusterStartError, NamedNodeBootError, NamedNodeConfig,
+    NativeImportTargets, NodeCoordError, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
+    SchedulerRuntimeError, SpawnLimitError, VmConfigNodeExt,
 };
 use sdk::imports::{EnvImportHost, ImportError, beam_module};
 use sdk::interception::register_nif_interception;
@@ -296,6 +296,61 @@ pub fn configure_local_cluster() -> LocalClusterConfig {
     LocalClusterConfig::new("consumer-cluster-cookie")
         .node("consumer_a@127.0.0.1", VmConfig::new())
         .node("consumer_b@127.0.0.1", VmConfig::new())
+}
+
+/// Distribution ownership returned by a running cluster stays inspectable
+/// without depending on the node implementation crate.
+pub fn classify_epmd_ownership(ownership: EpmdOwnership) -> &'static str {
+    match ownership {
+        EpmdOwnership::Embedded => "embedded",
+        EpmdOwnership::External => "external",
+    }
+}
+
+/// Retain the structured EPMD source behind cluster startup.
+pub fn local_cluster_epmd_source(
+    error: &LocalClusterStartError,
+) -> Option<&EpmdStartError> {
+    match error {
+        LocalClusterStartError::Epmd { source } => Some(source),
+        _ => None,
+    }
+}
+
+/// Retain the coordinator source and endpoint context behind a failed mesh dial.
+pub fn local_cluster_connect_source(
+    error: &LocalClusterStartError,
+) -> Option<(&str, &str, &NodeCoordError)> {
+    match error {
+        LocalClusterStartError::Connect { from, to, source } => {
+            Some((from.as_str(), to.as_str(), source))
+        }
+        _ => None,
+    }
+}
+
+/// Named-node process admission remains a typed, matchable startup failure.
+pub fn named_node_process_limit(error: &NamedNodeBootError) -> Option<&SpawnLimitError> {
+    match error {
+        NamedNodeBootError::ProcessLimit(source) => Some(source),
+        _ => None,
+    }
+}
+
+/// Named-node EPMD and coordinator failures preserve their concrete sources.
+pub fn named_node_distribution_source(error: &NamedNodeBootError) -> &'static str {
+    match error {
+        NamedNodeBootError::Epmd(source) => match source {
+            EpmdStartError::Bind { .. } => "epmd_bind",
+            EpmdStartError::LocalAddress { .. } => "epmd_local_address",
+        },
+        NamedNodeBootError::Node(source) => match source {
+            NodeCoordError::ConnectFailed { .. } => "connect_failed",
+            NodeCoordError::NoConnection { .. } => "no_connection",
+            _ => "node",
+        },
+        _ => "other",
+    }
 }
 
 #[derive(Clone, Debug, Decode, Encode, Request)]
@@ -781,6 +836,7 @@ pub fn assert_public_error_contracts() {
     assert_error::<DestError>();
     assert_error::<DetachedReplyError>();
     assert_error::<EvalError>();
+    assert_error::<EpmdStartError>();
     assert_error::<FiberCallError>();
     assert_error::<FiberEvalError>();
     assert_error::<FiberRecvTimeout>();
@@ -790,6 +846,7 @@ pub fn assert_public_error_contracts() {
     assert_error::<LocalClusterStartError>();
     assert_error::<MfaParseError>();
     assert_error::<NamedNodeBootError>();
+    assert_error::<NodeCoordError>();
     assert_error::<NodeDestError>();
     assert_error::<ProcessEffectError>();
     assert_error::<RecvTimeout>();
@@ -803,6 +860,7 @@ pub fn assert_public_error_contracts() {
     assert_error::<SendError>();
     assert_error::<ShutdownError>();
     assert_error::<SpawnError>();
+    assert_error::<SpawnLimitError>();
     assert_error::<SpecError>();
     assert_error::<SupervisorChildStartError>();
     assert_error::<SupervisorOperationError>();
@@ -1079,7 +1137,8 @@ mod tests {
     use sdk::codec::ConvError;
     use sdk::config::{AppEnvError, AppEnvLookupError};
     use sdk::embed::{
-        ApplicationBundle, BootError, RuntimeArchiveError, RuntimeBundle, SchedulerRuntimeError,
+        ApplicationBundle, BootError, EpmdOwnership, LocalClusterStartError, NamedNodeBootError,
+        NodeCoordError, RuntimeArchiveError, RuntimeBundle, SchedulerRuntimeError, SpawnLimitError,
     };
     use sdk::imports::ImportError;
     use sdk::messaging::{Dest, NodeDownReason, NodeInfo};
@@ -1463,6 +1522,48 @@ mod tests {
             import_dispatch
                 .source()
                 .is_some_and(|error| error.is::<std::io::Error>())
+        );
+    }
+
+    #[test]
+    fn embedded_distribution_results_are_matchable_through_the_facade() {
+        assert_eq!(
+            crate::classify_epmd_ownership(EpmdOwnership::Embedded),
+            "embedded"
+        );
+        assert_eq!(
+            crate::classify_epmd_ownership(EpmdOwnership::External),
+            "external"
+        );
+
+        let cluster_error = LocalClusterStartError::Connect {
+            from: "a@127.0.0.1".to_owned(),
+            to: "b@127.0.0.1".to_owned(),
+            source: NodeCoordError::ConnectFailed {
+                peer: "b@127.0.0.1".to_owned(),
+                reason: "refused".to_owned(),
+            },
+        };
+        let (from, to, source) = crate::local_cluster_connect_source(&cluster_error)
+            .expect("connect source remains visible");
+        assert_eq!((from, to), ("a@127.0.0.1", "b@127.0.0.1"));
+        assert!(matches!(
+            source,
+            NodeCoordError::ConnectFailed { peer, reason }
+                if peer == "b@127.0.0.1" && reason == "refused"
+        ));
+        assert!(
+            cluster_error
+                .source()
+                .is_some_and(|error| error.is::<NodeCoordError>())
+        );
+
+        let process_limit = NamedNodeBootError::ProcessLimit(SpawnLimitError);
+        assert!(crate::named_node_process_limit(&process_limit).is_some());
+        assert!(
+            process_limit
+                .source()
+                .is_some_and(|error| error.is::<SpawnLimitError>())
         );
     }
 

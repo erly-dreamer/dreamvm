@@ -357,6 +357,13 @@ pub mod embed {
     //! async startup and shutdown keep cancelled and panicked Tokio host tasks
     //! distinct in [`BootError`] and [`ShutdownError`]. Nested failures are
     //! available through `std::error::Error::source`.
+    //!
+    //! Named-node and local-cluster results are equally inspectable through
+    //! this module. [`EpmdOwnership`] describes whether a cluster owns its
+    //! discovery service. [`EpmdStartError`], [`NodeCoordError`], and
+    //! [`SpawnLimitError`] name the concrete sources retained by
+    //! [`LocalClusterStartError`] and [`NamedNodeBootError`], so an application
+    //! can match them without depending on DREAM's node or process internals.
     #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::{
         AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
@@ -371,9 +378,12 @@ pub mod embed {
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_node::{
-        EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterStartError, NamedNodeBootError,
-        NamedNodeConfig, VmConfigNodeExt,
+        EpmdOwnership, EpmdStartError, EpmdStrategy, LocalCluster, LocalClusterConfig,
+        LocalClusterStartError, NamedNodeBootError, NamedNodeConfig, NodeCoordError,
+        VmConfigNodeExt,
     };
+    #[cfg(feature = "beam")]
+    pub use dreamvm_process::SpawnLimitError;
 }
 
 pub mod process {
