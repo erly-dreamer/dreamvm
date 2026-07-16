@@ -10,6 +10,34 @@ not keep resolved items.
 
 ## Missing runtime mechanisms
 
+### Embedded VMs cannot select a multi-scheduler topology
+
+The daemon owns and drives a complete `SchedulerSet`, but the Rust embedding
+runtime still owns one scheduler thread and one join handle. `VmConfig` does
+not offer a scheduler-count builder because a larger value cannot yet be
+honored.
+
+The eventual configuration surface should use one validated topology value,
+not independent integer fields: total and initially-online scheduler counts
+must both be nonzero, the online count cannot exceed the total, and the total
+needs a documented upper bound. That public contract should land with the
+runtime ownership that makes it useful rather than reserve API names now.
+
+Enabling the builder requires one runtime owner to construct every scheduler,
+start and join every worker, route the public `Node` ingress across the set,
+and preserve quiescence, graceful shutdown, borrowed-Tokio, and VM-local
+service lifecycles. Native-only builds need an equivalent shared-kernel design;
+`ProcessKernel` currently has no sibling constructor. Named distribution also
+needs N-shard inbound routing before it can be combined with this surface.
+
+Close this issue with external-facade coverage plus real N>1 process migration,
+online-count, quiescence, application-shutdown, drop, startup-rollback, and
+named-distribution tests. The runtime must reject a worker-thread launch
+failure without leaving an earlier worker or owned Tokio runtime behind.
+
+Owner: `dreamvm-host-runtime`, `dreamvm-sched`, and embedded distribution
+composition.
+
 ### Minimal multi-scheduler shutdown cannot signal a migrated master
 
 The embedded shutdown liveness check observes application masters through the
