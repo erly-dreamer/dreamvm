@@ -19,6 +19,7 @@ fn compile_fail_tests() {
     // Dirty-scheduler type discipline.
     t.compile_fail("tests/compile_fail/dirty_borrowed_param.rs");
     t.compile_fail("tests/compile_fail/dirty_term_ref.rs");
+    t.compile_fail("tests/compile_fail/dirty_borrowed_view.rs");
     t.compile_fail("tests/compile_fail/dirty_wants_process.rs");
     t.compile_fail("tests/compile_fail/sync_mut_borrow.rs");
     t.compile_fail("tests/compile_fail/sync_borrowed_return.rs");

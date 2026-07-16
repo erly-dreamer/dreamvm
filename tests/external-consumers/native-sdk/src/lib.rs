@@ -446,6 +446,29 @@ fn detach_open_term(term: sdk::codec::TermRef<'_>) -> OwnedTerm {
     term.to_owned()
 }
 
+/// A borrowed protocol derived entirely through the renamed SDK facade.
+pub mod borrowed_codec {
+    /// A zero-copy view over a tagged `{borrowed_header, Payload}` tuple.
+    #[derive(Debug, sdk::codec::DecodeRef)]
+    #[term(tuple, tag = "borrowed_header")]
+    pub struct Header<'a> {
+        /// Binary payload borrowed from the input term.
+        pub payload: &'a [u8],
+    }
+}
+
+static BORROWED_HEADER_PAYLOAD: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[bif(module = "native_sdk_consumer", name = "borrowed_header_size", arity = 1, cost = 1)]
+fn borrowed_header_size(header: borrowed_codec::Header<'_>) -> u64 {
+    BORROWED_HEADER_PAYLOAD.store(
+        header.payload.as_ptr() as usize,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    header.payload.len() as u64
+}
+
 /// Generic protocol types receive their codec bounds from the facade derives.
 #[derive(Debug, Decode, Encode)]
 pub struct Envelope<T> {
@@ -1225,6 +1248,27 @@ mod tests {
         let value = borrow_open_envelope(encoded.borrow()).expect("borrowed open field");
 
         assert_eq!(value.decode::<i64>(), Ok(42));
+    }
+
+    #[test]
+    fn derived_borrowed_views_are_direct_sync_bif_arguments() {
+        let input = Term::tuple(vec![
+            Term::atom(Atom::known("borrowed_header")),
+            Term::binary(vec![1, 2, 3, 4]),
+        ]);
+        let payload = input.as_tuple().expect("borrowed header tuple")[1]
+            .as_binary()
+            .expect("borrowed payload")
+            .as_ptr() as usize;
+
+        let size = super::borrowed_header_size_shim(std::slice::from_ref(&input))
+            .into_sync_result()
+            .expect("borrowed header BIF return");
+        assert_eq!(size.as_int(), Some(4));
+        assert_eq!(
+            super::BORROWED_HEADER_PAYLOAD.load(std::sync::atomic::Ordering::Relaxed),
+            payload
+        );
     }
 
     #[test]

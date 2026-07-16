@@ -202,6 +202,24 @@ argument. That borrow is valid only for the synchronous call. It cannot move
 into a dirty closure or trap future. Decode to an owned Rust type or detach an
 unknown term as `OwnedTerm` before crossing that boundary.
 
+A derived borrowed view is a direct synchronous BIF argument too:
+
+```rust
+#[derive(DecodeRef)]
+struct Header<'a> {
+    content_type: &'a str,
+    payload: &'a [u8],
+}
+
+#[bif(module = "packet", name = "payload_size", arity = 1, cost = 1)]
+fn payload_size(header: Header<'_>) -> u64 {
+    header.payload.len() as u64
+}
+```
+
+Keep the lifetime visible in the BIF signature so the macro can select the
+borrowed codec before type resolution. Dirty BIFs require the owned counterpart.
+
 `TermRef<'_>` is deliberately not `Send`. Dirty-BIF macro checks provide a
 clearer error earlier, but the type itself is a second line of defense against
 moving a process-heap view to another thread.

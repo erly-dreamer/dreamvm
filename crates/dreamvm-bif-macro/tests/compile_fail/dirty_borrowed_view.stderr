@@ -1,0 +1,5 @@
+error: a dirty BIF argument must be owned, such as `OwnedTerm`, `Bytes`, `String`, or `i64`; Rust references, `TermRef`, and types with visible non-`'static` lifetimes borrow the input term and cannot move to the blocking pool
+  --> tests/compile_fail/dirty_borrowed_view.rs:14:13
+   |
+14 |     header: Header<'_>,
+   |             ^^^^^^^^^^

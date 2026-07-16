@@ -56,6 +56,11 @@ fn typed_term_view(value: TermRef<'_>) -> OwnedTerm {
     value.to_owned()
 }
 
+#[bif(module = "typed_sync_test", name = "owned_list", arity = 1, cost = 1)]
+fn typed_owned_list(value: Vec<u64>) -> u64 {
+    value.into_iter().sum()
+}
+
 #[bif(
     module = "typed_sync_test",
     name = "with_env",
@@ -142,6 +147,12 @@ fn shim_decodes_owned_and_borrowed_arguments_and_encodes_returns() {
     assert_eq!(
         returned(typed_term_view_shim(std::slice::from_ref(&arbitrary))),
         arbitrary
+    );
+
+    let owned_list = Term::cons(Term::int(20), Term::cons(Term::int(22), Term::nil()));
+    assert_eq!(
+        returned(typed_owned_list_shim(&[owned_list])),
+        Term::int(42)
     );
 }
 

@@ -125,9 +125,10 @@ consumer; it is not a requirement that every public item be glob-importable.
 
 Synchronous `#[bif]` signatures use the same typed codec as the rest of the
 facade. An author can accept or return `Resource<T>`, integers, strings,
-tuples, derived protocol types, and a borrowed `TermRef<'_>` directly. A
-`TermRef` cannot cross suspension or dirty-thread handoff; detach it into
-`OwnedTerm` first. `Term` remains the raw escape hatch; `decode_arg` and
+tuples, owned derived protocol types, derived `DecodeRef` views with a visible
+lifetime, and a borrowed `TermRef<'_>` directly. Borrowed views cannot cross
+suspension or dirty-thread handoff; decode owned fields or detach an open term
+into `OwnedTerm` first. `Term` remains the raw escape hatch; `decode_arg` and
 `encode_return` support dynamic conversion when a body intentionally chooses
 that lower-level form.
 

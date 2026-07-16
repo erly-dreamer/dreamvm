@@ -573,13 +573,12 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         let erlang_arg_count = args.arity as usize;
         for input in user_fn.sig.inputs.iter().take(erlang_arg_count) {
             if let FnArg::Typed(pat_type) = input
-                && (matches!(pat_type.ty.as_ref(), Type::Reference(_))
-                    || is_term_ref_type(&pat_type.ty))
+                && is_borrowed_bif_arg_type(&pat_type.ty)
             {
                 return Err(syn::Error::new_spanned(
                     &pat_type.ty,
                     "a dirty BIF argument must be owned, such as `OwnedTerm`, `Bytes`, `String`, or `i64`; \
-                     `TermRef` and Rust references borrow the input term and cannot move to the blocking pool",
+                     Rust references, `TermRef`, and types with visible non-`'static` lifetimes borrow the input term and cannot move to the blocking pool",
                 ));
             }
         }
@@ -1034,7 +1033,7 @@ fn build_sync_arg_decodes(
             if matches!(ty, Type::Reference(reference) if is_raw_term_type(&reference.elem)) {
                 return quote! { let #name: #ty = &args[#index]; };
             }
-            let decode = if matches!(ty, Type::Reference(_)) || is_term_ref_type(ty) {
+            let decode = if is_borrowed_bif_arg_type(ty) {
                 quote! {
                     ::dreamvm_nif::DecodeRef::decode_ref(
                         ::dreamvm_nif::TermRef::new(&args[#index]),
@@ -2003,21 +2002,36 @@ fn is_raw_term_type(ty: &Type) -> bool {
     }
 }
 
-/// Whether a declared type is the public borrowed arbitrary-term view.
+/// Whether a typed BIF argument visibly borrows from its input term.
 ///
-/// The macro runs before type resolution, so recognize the final path segment.
-/// This covers `TermRef`, `dreamvm_native::codec::TermRef`, and a renamed SDK
-/// dependency such as `sdk::codec::TermRef` without coupling expansion to one
-/// import spelling.
-fn is_term_ref_type(ty: &Type) -> bool {
+/// Proc macros run before type resolution. References are intrinsically
+/// borrowed; `TermRef` is recognized by its final path segment; other path
+/// types opt into borrowed lowering by showing a non-`'static` lifetime
+/// argument, as in `protocol::Header<'_>`. Qualified and renamed paths work
+/// because the decision does not depend on their leading segments.
+fn is_borrowed_bif_arg_type(ty: &Type) -> bool {
     match ty {
-        Type::Path(path) => path
-            .path
-            .segments
-            .last()
-            .is_some_and(|segment| segment.ident == "TermRef"),
-        Type::Group(group) => is_term_ref_type(&group.elem),
-        Type::Paren(paren) => is_term_ref_type(&paren.elem),
+        Type::Reference(_) => true,
+        Type::Path(path) => {
+            path.path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "TermRef")
+                || path.path.segments.iter().any(|segment| {
+                    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+                        return false;
+                    };
+                    arguments.args.iter().any(|argument| {
+                        matches!(
+                            argument,
+                            syn::GenericArgument::Lifetime(lifetime)
+                                if lifetime.ident != "static"
+                        )
+                    })
+                })
+        }
+        Type::Group(group) => is_borrowed_bif_arg_type(&group.elem),
+        Type::Paren(paren) => is_borrowed_bif_arg_type(&paren.elem),
         _ => false,
     }
 }
