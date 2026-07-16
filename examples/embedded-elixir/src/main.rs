@@ -1,5 +1,3 @@
-use dreamvm_native::process::ServiceContext as SvcCtx;
-
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
@@ -52,7 +50,11 @@ impl TypedGenServer for PriceEngine {
 }
 
 impl HandleCall<PricingCall> for PriceEngine {
-    fn handle_call(&mut self, request: PricingCall, _: &mut SvcCtx<'_>) -> TypedCallReply<PricingReply> {
+    fn handle_call(
+        &mut self,
+        request: PricingCall,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<PricingReply> {
         let PricingCall::Scale(value) = request;
         TypedCallReply::Reply(PricingReply::Scaled(value * self.factor))
     }

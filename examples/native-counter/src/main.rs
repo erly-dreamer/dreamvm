@@ -1,5 +1,3 @@
-use dreamvm_native::process::ServiceContext as SvcCtx;
-
 use std::time::Duration;
 
 use dreamvm_native::prelude::*;
@@ -50,21 +48,29 @@ impl TypedGenServer for Counter {
     type Cast = Add;
     type Info = NoMessage;
 
-    fn handle_cast(&mut self, message: Add, _: &mut SvcCtx<'_>) -> TypedAction {
+    fn handle_cast(&mut self, message: Add, _: &mut ServiceContext<'_>) -> TypedAction {
         self.value += message.by;
         TypedAction::Continue
     }
 }
 
 impl HandleCall<Increment> for Counter {
-    fn handle_call(&mut self, request: Increment, _: &mut SvcCtx<'_>) -> TypedCallReply<Count> {
+    fn handle_call(
+        &mut self,
+        request: Increment,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Count> {
         self.value += request.by;
         TypedCallReply::Reply(Count { value: self.value })
     }
 }
 
 impl HandleCall<Get> for Counter {
-    fn handle_call(&mut self, _request: Get, _: &mut SvcCtx<'_>) -> TypedCallReply<CurrentCount> {
+    fn handle_call(
+        &mut self,
+        _request: Get,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<CurrentCount> {
         TypedCallReply::Reply(CurrentCount { value: self.value })
     }
 }

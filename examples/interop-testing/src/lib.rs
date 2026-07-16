@@ -1,7 +1,5 @@
 //! Native risk engine used by the interop test.
 
-use dreamvm_native::process::ServiceContext as SvcCtx;
-
 use dreamvm_native::prelude::*;
 
 /// The Erlang tuple `{score, Amount, FailedAttempts}`.
@@ -28,7 +26,11 @@ impl TypedGenServer for RiskEngine {
 }
 
 impl HandleCall<RiskCall> for RiskEngine {
-    fn handle_call(&mut self, request: RiskCall, _: &mut SvcCtx<'_>) -> TypedCallReply<RiskReply> {
+    fn handle_call(
+        &mut self,
+        request: RiskCall,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<RiskReply> {
         let RiskCall::Score(amount, failed_attempts) = request;
         let score = (amount / 10 + failed_attempts * 25).min(100);
         TypedCallReply::Reply(RiskReply::Risk(score))

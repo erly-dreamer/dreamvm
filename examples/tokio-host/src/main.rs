@@ -1,5 +1,3 @@
-use dreamvm_native::process::ServiceContext as SvcCtx;
-
 use std::time::Duration;
 
 use dreamvm_native::prelude::*;
@@ -29,7 +27,11 @@ impl TypedGenServer for Multiplier {
 }
 
 impl HandleCall<Multiply> for Multiplier {
-    fn handle_call(&mut self, request: Multiply, _: &mut SvcCtx<'_>) -> TypedCallReply<Product> {
+    fn handle_call(
+        &mut self,
+        request: Multiply,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Product> {
         TypedCallReply::Reply(Product {
             value: request.value * request.by,
         })
