@@ -8,12 +8,14 @@ use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
 use erly_rpc::Rpc;
 use erly_rpc_blocking::BlockingClient;
-use erly_symbols::NodeName;
+use erly_symbols::{Atom, NodeName};
 use erly_sys::{
-    LogFlag, StatisticsFlag, encode_get_state_call, encode_get_status_call, encode_log_call,
-    encode_resume_call, encode_statistics_call, encode_suspend_call, parse_get_state_reply,
-    parse_get_status_reply, parse_log_reply, parse_resume_reply, parse_statistics_reply,
-    parse_suspend_reply,
+    LogFlag, StatisticsFlag, encode_change_code_call, encode_get_state_call,
+    encode_get_status_call, encode_log_call, encode_no_debug_call, encode_remove_call,
+    encode_resume_call, encode_statistics_call, encode_suspend_call, encode_terminate_call,
+    parse_change_code_reply, parse_get_state_reply, parse_get_status_reply, parse_log_reply,
+    parse_no_debug_reply, parse_remove_reply, parse_resume_reply, parse_statistics_reply,
+    parse_suspend_reply, parse_terminate_reply,
 };
 
 use crate::error::SysClientError;
@@ -211,5 +213,87 @@ impl<A: Adapter> SysClient<A> {
     pub fn resume(&mut self, name: Term) -> Result<(), SysClientError> {
         let reply = self.0.run_rpc(encode_resume_call(name))?;
         parse_resume_reply(reply, "sys:resume").map_err(Into::into)
+    }
+
+    // ----- terminate -----
+
+    /// **DESTRUCTIVE.** `sys:terminate(Name, Reason)`.
+    ///
+    /// Orders the target process to terminate with `Reason`. Termination is
+    /// asynchronous: OTP returns `Ok(())` once the terminate message has
+    /// been delivered, not once the process has actually exited -- there is
+    /// no guarantee of the latter by the time this call returns.
+    ///
+    /// `reason` is an arbitrary `term()`; no fun is involved, so this call
+    /// crosses the RPC wire cleanly (unlike `replace_state` / `install`,
+    /// which are out of domain for that reason).
+    ///
+    /// Reference: `lib/stdlib/src/sys.erl::terminate/2`, lines 547-551.
+    pub fn terminate(&mut self, name: Term, reason: Term) -> Result<(), SysClientError> {
+        let reply = self.0.run_rpc(encode_terminate_call(name, reason))?;
+        parse_terminate_reply(reply, "sys:terminate").map_err(Into::into)
+    }
+
+    // ----- no_debug -----
+
+    /// **DESTRUCTIVE.** `sys:no_debug(Name)`.
+    ///
+    /// Cancels all debugging for the target process: any debug function
+    /// installed via `sys:install/2,3`, and any state set up by `log`,
+    /// `trace`, or `statistics`. Returns `Ok(())` on the documented `ok`
+    /// reply.
+    ///
+    /// Reference: `lib/stdlib/src/sys.erl::no_debug/1`, lines 673-676.
+    pub fn no_debug(&mut self, name: Term) -> Result<(), SysClientError> {
+        let reply = self.0.run_rpc(encode_no_debug_call(name))?;
+        parse_no_debug_reply(reply, "sys:no_debug").map_err(Into::into)
+    }
+
+    // ----- change_code -----
+
+    /// **DESTRUCTIVE.** `sys:change_code(Name, Module, OldVsn, Extra)`.
+    ///
+    /// Tells the target process to hot-code-swap via
+    /// `Module:system_code_change/4` on the peer. The target must already
+    /// be suspended (see [`SysClient::suspend`]) for the peer to accept the
+    /// change; OTP does not enforce this from the caller side.
+    ///
+    /// Returns `Ok(())` on the documented `ok` reply;
+    /// `Err(SysClientError::ChangeCodeFailed)` on the documented
+    /// `{error, Reason}` reply (an arbitrary term the callback's
+    /// `system_code_change/4` returned).
+    ///
+    /// Reference: `lib/stdlib/src/sys.erl::change_code/4`, lines 517-524.
+    pub fn change_code(
+        &mut self,
+        name: Term,
+        module: Atom,
+        old_vsn: Term,
+        extra: Term,
+    ) -> Result<(), SysClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_change_code_call(name, module, old_vsn, extra))?;
+        parse_change_code_reply(reply, "sys:change_code").map_err(Into::into)
+    }
+
+    // ----- remove -----
+
+    /// **DESTRUCTIVE.** `sys:remove(Name, FuncOrFuncId)`.
+    ///
+    /// Removes a previously-installed debug function from the target
+    /// process. Returns `Ok(())` on the documented `ok` reply.
+    ///
+    /// OTP's spec is `Func | FuncId` where `Func :: dbg_fun()`. A Rust
+    /// caller cannot construct a genuine `dbg_fun()` closure to send over
+    /// the wire (the same fun-serialization blocker that keeps
+    /// `sys:install/2,3` and `sys:replace_state/2,3` out of domain), so in
+    /// practice `func_or_func_id` should carry the `FuncId` chosen when the
+    /// debug function was installed -- any term the caller controls.
+    ///
+    /// Reference: `lib/stdlib/src/sys.erl::remove/2`, lines 724-730.
+    pub fn remove(&mut self, name: Term, func_or_func_id: Term) -> Result<(), SysClientError> {
+        let reply = self.0.run_rpc(encode_remove_call(name, func_or_func_id))?;
+        parse_remove_reply(reply, "sys:remove").map_err(Into::into)
     }
 }

@@ -57,14 +57,18 @@
 //! **Encoding** (build call terms):
 //! - [`encode_get_status_call`], [`encode_get_state_call`],
 //!   [`encode_log_call`], [`encode_statistics_call`].
-//! - Mutating: [`encode_suspend_call`], [`encode_resume_call`].
+//! - Mutating: [`encode_suspend_call`], [`encode_resume_call`],
+//!   [`encode_terminate_call`], [`encode_no_debug_call`],
+//!   [`encode_change_code_call`], [`encode_remove_call`].
 //! - [`name_local`] / [`name_pid`] build the process reference (a
 //!   registered name or a pid) that the BIFs operate on.
 //!
 //! **Decoding** (parse reply terms):
 //! - [`parse_get_status_reply`], [`parse_get_state_reply`],
 //!   [`parse_log_reply`], [`parse_statistics_reply`].
-//! - Mutating: [`parse_suspend_reply`], [`parse_resume_reply`].
+//! - Mutating: [`parse_suspend_reply`], [`parse_resume_reply`],
+//!   [`parse_terminate_reply`], [`parse_no_debug_reply`],
+//!   [`parse_change_code_reply`], [`parse_remove_reply`].
 //! - [`decode_datetime`] decodes an OTP `calendar:datetime()` term
 //!   returned inside the statistics reply.
 //!
@@ -97,12 +101,14 @@ mod error;
 mod types;
 
 pub use decoding::{
-    decode_datetime, parse_get_state_reply, parse_get_status_reply, parse_log_reply,
-    parse_resume_reply, parse_statistics_reply, parse_suspend_reply,
+    decode_datetime, parse_change_code_reply, parse_get_state_reply, parse_get_status_reply,
+    parse_log_reply, parse_no_debug_reply, parse_remove_reply, parse_resume_reply,
+    parse_statistics_reply, parse_suspend_reply, parse_terminate_reply,
 };
 pub use encoding::{
-    RpcEnvelope, encode_get_state_call, encode_get_status_call, encode_log_call,
-    encode_resume_call, encode_statistics_call, encode_suspend_call, name_local, name_pid,
+    RpcEnvelope, encode_change_code_call, encode_get_state_call, encode_get_status_call,
+    encode_log_call, encode_no_debug_call, encode_remove_call, encode_resume_call,
+    encode_statistics_call, encode_suspend_call, encode_terminate_call, name_local, name_pid,
 };
 pub use error::{SysError, TermDescription};
 pub use types::{

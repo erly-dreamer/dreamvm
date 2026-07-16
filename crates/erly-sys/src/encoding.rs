@@ -8,6 +8,11 @@
 //! - [`encode_statistics_call`] -- `sys:statistics(Name, Flag)`
 //! - [`encode_suspend_call`] -- `sys:suspend(Name)` (destructive)
 //! - [`encode_resume_call`] -- `sys:resume(Name)` (destructive)
+//! - [`encode_terminate_call`] -- `sys:terminate(Name, Reason)` (destructive)
+//! - [`encode_no_debug_call`] -- `sys:no_debug(Name)` (destructive)
+//! - [`encode_change_code_call`] -- `sys:change_code(Name, Module, OldVsn,
+//!   Extra)` (destructive)
+//! - [`encode_remove_call`] -- `sys:remove(Name, FuncOrFuncId)` (destructive)
 //!
 //! Helper constructors:
 //!
@@ -126,6 +131,94 @@ pub fn encode_resume_call(name: Term) -> RpcEnvelope {
     }
 }
 
+/// Encode a `sys:terminate(Name, Reason)` envelope.
+///
+/// **Destructive.** Orders the target process to terminate with `Reason`.
+/// Termination is asynchronous: OTP returns `ok` once the terminate message
+/// has been delivered to the target, not once the process has actually
+/// exited (there is no guarantee of the latter by the time the reply
+/// arrives).
+///
+/// `reason` is an arbitrary `term()` per the OTP spec -- no fun is involved,
+/// so (unlike `replace_state` / `install`) this call crosses the RPC wire
+/// cleanly.
+///
+/// Reference: `lib/stdlib/src/sys.erl::terminate/2` spec, lines 547-551.
+pub fn encode_terminate_call(name: Term, reason: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("sys"),
+        function: Atom::known("terminate"),
+        args: list2(name, reason),
+        label: "sys:terminate",
+    }
+}
+
+/// Encode a `sys:no_debug(Name)` envelope.
+///
+/// **Destructive.** Cancels all debugging for the target process: any debug
+/// function installed via `sys:install/2,3`, and any state set up by `log`,
+/// `trace`, or `statistics`. Returns `ok`.
+///
+/// Reference: `lib/stdlib/src/sys.erl::no_debug/1` spec, lines 673-676.
+pub fn encode_no_debug_call(name: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("sys"),
+        function: Atom::known("no_debug"),
+        args: list1(name),
+        label: "sys:no_debug",
+    }
+}
+
+/// Encode a `sys:change_code(Name, Module, OldVsn, Extra)` envelope.
+///
+/// **Destructive.** Tells the target process to hot-code-swap via
+/// `Module:system_code_change/4` on the peer. The target must already be
+/// suspended (`sys:suspend/1`) for the peer to accept the change; OTP does
+/// not enforce this from the caller side.
+///
+/// `old_vsn` and `extra` are arbitrary `term()`s per the OTP spec (`extra`
+/// is reserved for the callback module's own use); neither is a fun, so
+/// this call crosses the RPC wire cleanly.
+///
+/// Reference: `lib/stdlib/src/sys.erl::change_code/4` spec, lines 517-524.
+pub fn encode_change_code_call(
+    name: Term,
+    module: Atom,
+    old_vsn: Term,
+    extra: Term,
+) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("sys"),
+        function: Atom::known("change_code"),
+        args: list4(name, Term::Atom(module), old_vsn, extra),
+        label: "sys:change_code",
+    }
+}
+
+/// Encode a `sys:remove(Name, FuncOrFuncId)` envelope.
+///
+/// **Destructive.** Removes a previously-installed debug function from the
+/// target process. Returns `ok`.
+///
+/// OTP's spec is `Func | FuncId` where `Func :: dbg_fun()`. A Rust caller
+/// cannot construct a genuine `dbg_fun()` closure to send over the wire (the
+/// same fun-serialization blocker as `sys:install/2,3` and
+/// `sys:replace_state/2,3`), so in practice `func_or_func_id` should carry
+/// the `FuncId` identity chosen when the debug function was installed
+/// (`FuncId :: term()`, sys.erl line 691) -- any term the caller controls.
+/// The encoder does not constrain the shape; OTP structurally matches
+/// whatever value was installed.
+///
+/// Reference: `lib/stdlib/src/sys.erl::remove/2` spec, lines 724-730.
+pub fn encode_remove_call(name: Term, func_or_func_id: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("sys"),
+        function: Atom::known("remove"),
+        args: list2(name, func_or_func_id),
+        label: "sys:remove",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Ergonomic name helpers
 // ---------------------------------------------------------------------------
@@ -211,6 +304,14 @@ fn list1(elem: Term) -> Term {
 fn list2(a: Term, b: Term) -> Term {
     Term::List {
         elements: vec![a, b],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Build a four-element proper list.
+fn list4(a: Term, b: Term, c: Term, d: Term) -> Term {
+    Term::List {
+        elements: vec![a, b, c, d],
         tail: Box::new(Term::Nil),
     }
 }

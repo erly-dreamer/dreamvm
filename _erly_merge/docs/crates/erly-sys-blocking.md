@@ -28,20 +28,20 @@ layer 4); this crate owns the connection-driving wrapper:
   client to the Node-owned adapter, and returns
   `(SysClient, Pid)` so the caller can `recv` on the mailbox.
   See *Identity sources* below.
-- Six typed methods, one per BIF (`get_status`, `get_state`,
-  `log`, `statistics`, `suspend`, `resume`), each of which
-  encodes its arguments via the sans-io sibling's encoder, drives
-  the RPC round trip, and decodes the reply via the sibling's
-  decoder.
+- Ten typed methods, one per BIF (`get_status`, `get_state`,
+  `log`, `statistics`, `suspend`, `resume`, `terminate`,
+  `no_debug`, `change_code`, `remove`), each of which encodes its
+  arguments via the sans-io sibling's encoder, drives the RPC
+  round trip, and decodes the reply via the sibling's decoder.
 - `get_status_many(&mut self, names: &[Term]) -> Vec<Result<SysStatus, SysClientError>>` --
   sequential batched dispatch over `get_status`; per-entry errors
   are isolated in the returned `Vec` rather than aborting the batch.
-- `SysClientError` -- the blocking error type, with ten variants
+- `SysClientError` -- the blocking error type, with eleven variants
   covering both codec-side failures (re-surfaced via
   `From<SysError>`: `BadRpc`, `UnexpectedReply`, `DecodeStatus`,
-  `DecodeStatistics`, `MissingStatisticsKey`) and blocking-only
-  failures (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`,
-  `ZeroCreation`).
+  `DecodeStatistics`, `MissingStatisticsKey`, `ChangeCodeFailed`)
+  and blocking-only failures (`Connect`, `Adapter`, `RpcTimeout`,
+  `NodeDown`, `ZeroCreation`).
 
 Per ADR 0017, the sans-io codec is `erly-sys`. Tool builders
 that want only the encoders / decoders without the I/O stack
@@ -105,9 +105,10 @@ What this crate adds on top of the codec:
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every
   blocking method).
-- The six blocking BIF methods (`get_status`, `get_state`, `log`,
-  `statistics`, `suspend`, `resume`) that drive each round trip
-  through an `Adapter`.
+- The ten blocking BIF methods (`get_status`, `get_state`, `log`,
+  `statistics`, `suspend`, `resume`, `terminate`, `no_debug`,
+  `change_code`, `remove`) that drive each round trip through an
+  `Adapter`.
 - `get_status_many` -- sequential-dispatch batch wrapper over
   `get_status`; per-entry error isolation via `Vec<Result<...>>`.
 - The five blocking-only `SysClientError` variants (`Connect`,
@@ -138,28 +139,38 @@ the OTP type definition; `flag` arguments use the codec's typed
 - **Async surface.** Lives in the future `erly-sys-tokio`
   crate (ADR 0028); out of domain for this blocking crate.
 
-### Known gaps (in-domain, inherited from the codec)
+### Known gaps (in-domain, not yet done)
 
-Tracked in `docs/process/backlog.md` under "BIF codec mutation
-gap." These belong in the codec first; this wrapper inherits
-them when the codec adds them.
+- **Real-OTP integration coverage for the four newly-shipped
+  mutation methods** (`terminate`, `no_debug`, `change_code`,
+  `remove`). `tests/realotp.rs` currently exercises the original
+  six methods end-to-end against `code_server`. The four new
+  methods have codec-level (`erly-sys::tests::{encoding,decoding}`)
+  and mock-adapter reply-unwrapping coverage but no live-BEAM
+  differential yet -- extending `realotp.rs` needs a session with
+  BEAM access to write and verify against a real node.
+  *Trigger:* the next chunk that runs BEAM-backed gates against
+  this crate.
 
-- **Additional mutation BIFs.** `sys:replace_state/2,3`,
-  `sys:install/2,3`, `sys:remove/2,3`, `sys:no_debug/1,2`,
-  `sys:change_code/4,5`, `sys:terminate/2,3` are not yet
-  implemented in the codec (`erly-sys`). See that crate's Known
-  gaps section. Same codec shape as the shipped `suspend` /
-  `resume` BIFs; a tool builder doing process control on a
-  remote peer would expect to call `terminate` to stop a
-  process or `change_code` for hot-code swapping via the same
-  client. This wrapper will inherit them when the codec adds
-  them.
+### Deferred (inherited from the codec, with engineering reason)
+
+- **`sys:replace_state/2,3` and `sys:install/2,3`.** Both take a
+  `dbg_fun()` / `StateFun` closure argument that a Rust caller
+  cannot construct to cross the dist wire. See
+  `docs/crates/erly-sys.md`'s *Deferred* section for the full
+  reasoning and OTP source citations; this wrapper inherits the
+  codec's deferral (there is nothing for this crate to wrap until
+  the codec ships an encoder/decoder pair).
 
 ## Definition of done for v0.1
 
-- All six methods (`get_status`, `get_state`, `log`,
+- All six original methods (`get_status`, `get_state`, `log`,
   `statistics`, `suspend`, `resume`) work end-to-end against a
-  real OTP node (realotp integration test).
+  real OTP node (realotp integration test). The four
+  BIF-codec-mutation-gap methods (`terminate`, `no_debug`,
+  `change_code`, `remove`) have encoder/decoder unit tests and
+  mock-adapter reply-unwrapping coverage; realotp coverage is a
+  Known gap (see above) pending a BEAM-backed session.
 - Mock-adapter lifecycle tests confirm: reentrant in sequence,
   no extra envelopes on drop, connection remains usable after a
   decoder error, `MockAdapter::failing()` surfaces as
@@ -297,11 +308,14 @@ Foundation primitives this blocking crate composes with:
 - **Backpressure.** `DistConnection::send_blocking` for
   OTP-faithful sender suspension when the dist port is busy.
 
-This crate ships `suspend` / `resume` (lifecycle mutation) and
-the `On` / `Off` / `OnLast` / `Print` flag arms of `log` /
+This crate ships `suspend` / `resume` / `terminate` / `no_debug`
+/ `change_code` / `remove` (lifecycle and debug-state mutation)
+and the `On` / `Off` / `OnLast` / `Print` flag arms of `log` /
 `statistics` (debug-state mutation), all of which change
 peer-side state with no built-in dead-man's-switch. A caller
 that leaves a target suspended, or leaves debug flags enabled
-and then disconnects, leaves the peer in that state. Compose
-with `erly-anchor`'s linked-anchor pattern to ensure the
-mutation is rolled back on disconnect.
+and then disconnects, leaves the peer in that state. `terminate`
+is fire-and-forget (asynchronous by OTP design) so there is no
+"undo" even in principle. Compose with `erly-anchor`'s
+linked-anchor pattern to ensure the mutation is rolled back on
+disconnect where recovery is meaningful.

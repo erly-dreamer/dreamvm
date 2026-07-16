@@ -4,7 +4,7 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Blocking client over the OTP sys query surface"
+description = "Blocking client over the OTP sys query and mutation surface"
 
 # Layer 5 per crates/xtask/src/main.rs::layer_map. Same-layer DAG over
 # erly-erldist-blocking (also layer 5) per ADR 0009. Sans-io rule: this

@@ -4,13 +4,20 @@ Status: ready
 Release: v0.1
 Layer: 4 (depends on `erly-symbols`, `erly-etf`, `erly-rpc`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
-`sys:get_status/1`, `sys:get_state/1`, `sys:log/2`, and
-`sys:statistics/2` have been part of stdlib since well before our
-supported floor, so no version asymmetry within range)
+`sys:get_status/1`, `sys:get_state/1`, `sys:log/2`,
+`sys:statistics/2`, `sys:suspend/1`, `sys:resume/1`,
+`sys:no_debug/1`, and `sys:change_code/4` have been part of
+stdlib since well before our supported floor; `sys:terminate/2`
+since OTP 18.0; `sys:remove/2` since a version predating our
+floor -- no version asymmetry within range)
 
 ## What this crate is
 
-The sans-io codec for the query-only surface of the OTP `sys` module:
+The sans-io codec for the OTP `sys` module: query BIFs plus the
+in-domain mutation surface (process suspension, termination,
+debug-function lifecycle, hot-code-swap).
+
+Query:
 
 - `sys:get_status/1` -- the status tuple for an OTP-behaviour
   process (gen_server / gen_statem / gen_event / bare sys
@@ -27,6 +34,17 @@ The sans-io codec for the query-only surface of the OTP `sys` module:
 - `sys:statistics/2` -- enable / disable / fetch the per-process
   message + reduction counters the target's system-msg loop
   maintains. The `get` flag returns the typed statistics tuple.
+
+Mutation (see *Destructive verbs* below for full detail):
+
+- `sys:suspend/1` / `sys:resume/1` -- pause / resume normal
+  mailbox processing.
+- `sys:terminate/2` -- order the target process to exit.
+- `sys:no_debug/1` -- cancel all debugging for the target.
+- `sys:change_code/4` -- hot-code-swap via
+  `Module:system_code_change/4`.
+- `sys:remove/2` -- remove a previously-installed debug function
+  by `FuncId`.
 
 This crate owns the wire encoders (including `name_local` and
 `name_pid` name helpers), the reply decoders, the typed reply shapes,
@@ -85,6 +103,14 @@ pub fn encode_get_status_call(name: Term) -> RpcEnvelope;
 pub fn encode_get_state_call(name: Term) -> RpcEnvelope;
 pub fn encode_log_call(name: Term, flag: LogFlag) -> RpcEnvelope;
 pub fn encode_statistics_call(name: Term, flag: StatisticsFlag) -> RpcEnvelope;
+
+// Destructive verbs.
+pub fn encode_suspend_call(name: Term) -> RpcEnvelope;
+pub fn encode_resume_call(name: Term) -> RpcEnvelope;
+pub fn encode_terminate_call(name: Term, reason: Term) -> RpcEnvelope;
+pub fn encode_no_debug_call(name: Term) -> RpcEnvelope;
+pub fn encode_change_code_call(name: Term, module: Atom, old_vsn: Term, extra: Term) -> RpcEnvelope;
+pub fn encode_remove_call(name: Term, func_or_func_id: Term) -> RpcEnvelope;
 
 pub fn name_local(name: Atom) -> Term;   // bare atom form
 pub fn name_pid(pid: Pid) -> Term;       // pid form
@@ -170,6 +196,14 @@ pub fn parse_log_reply(
 pub fn parse_statistics_reply(
     term: Term, call: &'static str,
 ) -> Result<StatisticsReply, SysError>;
+
+// Destructive verbs.
+pub fn parse_suspend_reply(term: Term, call: &'static str) -> Result<(), SysError>;
+pub fn parse_resume_reply(term: Term, call: &'static str) -> Result<(), SysError>;
+pub fn parse_terminate_reply(term: Term, call: &'static str) -> Result<(), SysError>;
+pub fn parse_no_debug_reply(term: Term, call: &'static str) -> Result<(), SysError>;
+pub fn parse_change_code_reply(term: Term, call: &'static str) -> Result<(), SysError>;
+pub fn parse_remove_reply(term: Term, call: &'static str) -> Result<(), SysError>;
 ```
 
 ### Name representation
@@ -296,6 +330,58 @@ Encoders: `encode_suspend_call(name) -> RpcEnvelope`,
 Decoders: `parse_suspend_reply(term, call) -> Result<(), SysError>`,
 `parse_resume_reply(term, call) -> Result<(), SysError>`.
 
+### Additional destructive verbs: terminate, no_debug, change_code, remove
+
+Four more mutation BIFs from the same module, same codec shape (encode
+args, RPC round trip, parse typed reply), closing the "BIF codec
+mutation gap" backlog entry for this crate:
+
+- **`sys:terminate(Name, Reason)`.** Orders the target process to exit
+  with `Reason`. `Reason` is an arbitrary `term()`; termination is
+  asynchronous (OTP returns `ok` once the message is delivered, not
+  once the process has actually exited). No fun is involved, so this
+  crosses the RPC wire cleanly. Reference: `sys.erl::terminate/2`
+  spec, lines 547-551.
+- **`sys:no_debug(Name)`.** Cancels all debugging for the target
+  process (any function installed via `install/2,3`, plus state set
+  up by `log` / `trace` / `statistics`). No fun in the call itself.
+  Reference: `sys.erl::no_debug/1` spec, lines 673-676.
+- **`sys:change_code(Name, Module, OldVsn, Extra)`.** Hot-code-swap
+  via `Module:system_code_change/4` on the peer; the target must
+  already be suspended for the peer to accept it (OTP does not
+  enforce this from the caller side). `old_vsn` and `extra` are
+  arbitrary `term()`s, not funs. Reference: `sys.erl::change_code/4`
+  spec, lines 517-524.
+- **`sys:remove(Name, FuncOrFuncId)`.** Removes a previously-installed
+  debug function. OTP's spec is `Func | FuncId` where `Func ::
+  dbg_fun()` -- a Rust caller cannot construct a genuine `dbg_fun()`
+  closure to cross the wire (same blocker as `install` /
+  `replace_state`, below), so `func_or_func_id` in practice carries
+  the `FuncId` chosen at install time (`FuncId :: term()`, sys.erl
+  line 691) rather than the fun itself. The encoder does not
+  constrain the shape; OTP structurally matches whatever value was
+  installed. Reference: `sys.erl::remove/2` spec, lines 724-730.
+
+`terminate`, `no_debug`, and `remove` all return the bare atom `ok`;
+typed result `Result<(), SysError>` via the shared
+`parse_bare_ok_reply` helper, same discipline as `suspend` / `resume`.
+
+`change_code` returns `ok | {error, Reason}` where `Reason :: term()`
+is not a closed set (`Module:system_code_change/4` can return an
+arbitrary error term, unlike `supervisor`'s child-mutation failures
+which close over a fixed atom set). `ok` decodes to `Ok(())`;
+`{error, Reason}` decodes to `Err(SysError::ChangeCodeFailed)`
+carrying the reason verbatim.
+
+Encoders: `encode_terminate_call(name, reason) -> RpcEnvelope`,
+`encode_no_debug_call(name) -> RpcEnvelope`,
+`encode_change_code_call(name, module, old_vsn, extra) -> RpcEnvelope`,
+`encode_remove_call(name, func_or_func_id) -> RpcEnvelope`.
+
+Decoders: `parse_terminate_reply`, `parse_no_debug_reply`,
+`parse_remove_reply` (all `Result<(), SysError>`),
+`parse_change_code_reply(term, call) -> Result<(), SysError>`.
+
 ### Error type
 
 ```text
@@ -305,11 +391,12 @@ pub enum SysError {
     DecodeStatus        { call: &'static str, got: TermDescription },
     DecodeStatistics    { call: &'static str, got: TermDescription },
     MissingStatisticsKey { call: &'static str, key: &'static str },
+    ChangeCodeFailed    { call: &'static str, reason: Box<Term> },
 }
 ```
 
 The blocking wrapping (`erly-sys-blocking::SysClientError`) re-surfaces all
-five variants verbatim and adds five blocking-only variants
+six variants verbatim and adds five blocking-only variants
 (`Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
 `From<SysError>` lets blocking methods `?`-propagate.
 
@@ -348,20 +435,6 @@ path cannot fail.
    gains a variant deliberately.
 
 ## Out of scope
-
-### Known gaps (in-domain, not yet implemented)
-
-Tracked in `docs/process/backlog.md` under "BIF codec mutation
-gap." The `Status: ready` claim is in tension with these gaps.
-
-- **Additional mutation BIFs.** `sys:replace_state/2,3`,
-  `sys:install/2,3`, `sys:remove/2,3`, `sys:no_debug/1,2`,
-  `sys:change_code/4,5`, `sys:terminate/2,3`. Same module, same
-  RPC codec shape as the shipped `suspend` / `resume` BIFs. A
-  tool builder doing process control on a remote peer would
-  expect to call `terminate` to stop a process or `change_code`
-  for hot-code swapping via the same client. No engineering
-  blocker.
 
 ### Out of domain
 
@@ -413,6 +486,26 @@ gap." The `Status: ready` claim is in tension with these gaps.
 
 ### Deferred (with engineering reason)
 
+- **`sys:replace_state/2,3`.** `StateFun :: fun((State) -> NewState)`
+  is executed against the target process's state on the peer
+  (`sys.erl` lines 416-419 spec / 420-424 impl for the 2-arity form;
+  505-509 spec / 510-514 impl for the 3-arity timeout form). A Rust
+  caller cannot construct a genuine Erlang closure to send as this
+  argument -- the same fun-serialization blocker documented for
+  `global:register_name/3`'s `Resolve` fun (see
+  `docs/crates/erly-global.md`). *Engineering reason:* funs cannot
+  cross the dist wire from a non-BEAM caller. *Trigger:* a future
+  ETF extension or workspace-level fun-marshalling primitive that
+  lets a Rust caller construct a callable remote closure -- none
+  exists today.
+- **`sys:install/2,3`.** `FuncSpec :: {Func, FuncState} | {FuncId,
+  Func, FuncState}` requires `Func :: dbg_fun()` in every clause
+  (`sys.erl` lines 689-694 spec / 695-697 impl for the 2-arity form;
+  712-718 spec / 719-722 impl for the 3-arity timeout form) -- there
+  is no fun-free path to install a debug function. Same
+  fun-serialization blocker as `replace_state`. *Engineering
+  reason:* funs cannot cross the dist wire. *Trigger:* same as
+  `replace_state`.
 - **Differential oracle against OTP (ADR 0008 + ADR 0017).**
   ADR 0017 mandates that the sans-io codec crate owns the
   committed ADR-0008 differential oracle for its BIF family;
@@ -423,10 +516,14 @@ gap." The `Status: ready` claim is in tension with these gaps.
   would be generated by `cargo xtask gen-sys-oracle` and
   committed under `crates/erly-sys/tests/fixtures/sys_oracle.toml`.
   *Engineering reason:* several `sys` operations are
-  write/mutating (`log`, `statistics`); the fixture setup
-  requires inducing the relevant debug/statistics state on the
-  peer process before the read BIFs return interesting shapes.
-  The xtask oracle framework currently captures read-only BIF
+  write/mutating (`log`, `statistics`, and now `suspend`,
+  `resume`, `terminate`, `no_debug`, `change_code`, `remove`);
+  the fixture setup requires inducing the relevant
+  debug/statistics/lifecycle state on the peer process before
+  the read BIFs return interesting shapes, or (for the pure
+  mutation verbs) observing the peer-side effect through a
+  second read call. The xtask oracle framework currently captures
+  read-only BIF
   replies; supporting the setup-then-read pattern for `sys`
   requires per-oracle fixture orchestration that is not yet
   present in the framework.
@@ -452,10 +549,12 @@ gap." The `Status: ready` claim is in tension with these gaps.
 
 ## Definition of done for v0.1
 
-- All four encoders return correctly-shaped `RpcEnvelope`s per
-  the OTP source citations above.
-- All four decoders implemented: `get_status`, `get_state`,
-  `log`, `statistics`.
+- All query encoders (`get_status`, `get_state`, `log`,
+  `statistics`) and mutation encoders (`suspend`, `resume`,
+  `terminate`, `no_debug`, `change_code`, `remove`) return
+  correctly-shaped `RpcEnvelope`s per the OTP source citations
+  above.
+- Matching decoders implemented for all ten calls.
 - `name_local` and `name_pid` helpers produce the expected wire
   terms.
 - `LogFlag` and `StatisticsFlag` enums round-trip to the correct
@@ -470,7 +569,11 @@ gap." The `Status: ready` claim is in tension with these gaps.
   `log` (bare ok, get with empty events, get with multiple
   events, get with non-list payload); `statistics` (bare ok,
   get with no_statistics, get with full proplist, each required
-  key missing, unknown extra key tolerated).
+  key missing, unknown extra key tolerated); `suspend` / `resume`
+  / `terminate` / `no_debug` / `remove` (bare ok, non-ok atom);
+  `change_code` (bare ok, `{error, Reason}` preserves the reason
+  term, unrecognised shape); `badrpc` detection for every
+  decoder above.
 - Differential oracle: deferred with engineering reason -- see
   *Out of scope: Deferred*. The ADR 0008 + ADR 0017 obligation
   is on this crate; ADR 0016 (adapter-crate carve-out) applies
@@ -611,6 +714,26 @@ foundation-tier for the `sys` codec.
   across callback modules within each behaviour; typed
   decoding without committed fixtures from each shape is
   premature. The opaque `Term` is the safe starting point.
+- **`remove`'s `func_or_func_id` argument is `Term`, not a typed
+  `FuncId`.** OTP's union type is `Func | FuncId` and both are
+  wire terms; the encoder has no way to distinguish "the caller
+  meant FuncId" from "the caller meant Func" (nor should it --
+  OTP itself does structural matching, not tagged dispatch). A
+  Rust caller cannot construct a genuine `Func` (a `dbg_fun()`
+  closure), so in practice only the `FuncId` half of the union is
+  reachable from this client; that constraint lives in the doc
+  comment, not the type, matching the `Name = Term` precedent
+  below rather than introducing a `FuncId`-only newtype that
+  would just re-wrap `Term`.
+- **`SysError::ChangeCodeFailed` carries `Box<Term>`, not a typed
+  reason enum.** Unlike `supervisor::ChildMutationFailed` (a
+  closed `ChildMutationReason` enum over OTP's documented atom
+  set), `sys:change_code`'s `Reason` is `term()` with no closed
+  set in the spec -- `Module:system_code_change/4` on the peer
+  can return anything. Modelling an open union as a fixed enum
+  would either need an `Other(Term)` escape hatch (no better than
+  just carrying the term) or reject legitimate callback-defined
+  reasons. `Box<Term>` verbatim is the honest representation.
 - **No `erly-erldist` dep.** The sans-io codec needs only
   `erly-symbols`, `erly-etf`, and `erly-rpc`. Same-layer
   DAG over `erly-rpc` per ADR 0009. The blocking sibling pulls

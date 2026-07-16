@@ -8,6 +8,11 @@
 //!   `{ok, [StatTuple]}`.
 //! - [`parse_suspend_reply`]: decodes the bare `ok` from `sys:suspend/1`.
 //! - [`parse_resume_reply`]: decodes the bare `ok` from `sys:resume/1`.
+//! - [`parse_terminate_reply`]: decodes the bare `ok` from `sys:terminate/2`.
+//! - [`parse_no_debug_reply`]: decodes the bare `ok` from `sys:no_debug/1`.
+//! - [`parse_remove_reply`]: decodes the bare `ok` from `sys:remove/2`.
+//! - [`parse_change_code_reply`]: decodes `ok` or `{error, Reason}` from
+//!   `sys:change_code/4`.
 //! - [`decode_datetime`]: decodes an OTP `calendar:datetime()` term.
 
 use erly_etf::{
@@ -211,6 +216,78 @@ fn parse_bare_ok_reply(term: Term, call: &'static str) -> Result<(), SysError> {
     }
     match &term {
         Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        _ => Err(SysError::UnexpectedReply {
+            call,
+            term: Box::new(term),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// terminate / no_debug / remove
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `sys:terminate(Name, Reason)`.
+///
+/// OTP returns the bare atom `ok` unconditionally. Termination is
+/// asynchronous: the reply confirms delivery of the terminate message, not
+/// that the process has actually exited.
+///
+/// Reference: `lib/stdlib/src/sys.erl::terminate/2` spec, lines 547-551.
+pub fn parse_terminate_reply(term: Term, call: &'static str) -> Result<(), SysError> {
+    parse_bare_ok_reply(term, call)
+}
+
+/// Parse the reply from `sys:no_debug(Name)`.
+///
+/// OTP returns the bare atom `ok` unconditionally.
+///
+/// Reference: `lib/stdlib/src/sys.erl::no_debug/1` spec, lines 673-676.
+pub fn parse_no_debug_reply(term: Term, call: &'static str) -> Result<(), SysError> {
+    parse_bare_ok_reply(term, call)
+}
+
+/// Parse the reply from `sys:remove(Name, FuncOrFuncId)`.
+///
+/// OTP returns the bare atom `ok` unconditionally.
+///
+/// Reference: `lib/stdlib/src/sys.erl::remove/2` spec, lines 724-730.
+pub fn parse_remove_reply(term: Term, call: &'static str) -> Result<(), SysError> {
+    parse_bare_ok_reply(term, call)
+}
+
+// ---------------------------------------------------------------------------
+// change_code
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `sys:change_code(Name, Module, OldVsn, Extra)`.
+///
+/// OTP returns `ok | {error, Reason}` (`Reason :: term()`, unclosed --
+/// `Module:system_code_change/4` on the peer can return an arbitrary error
+/// term). `ok` decodes to `Ok(())`; `{error, Reason}` decodes to
+/// `Err(SysError::ChangeCodeFailed)` carrying the full reason term
+/// verbatim. Any other shape surfaces as `UnexpectedReply`.
+///
+/// Reference: `lib/stdlib/src/sys.erl::change_code/4` spec, lines 517-524.
+pub fn parse_change_code_reply(term: Term, call: &'static str) -> Result<(), SysError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(SysError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
+            Term::Atom(a) if a.as_str() == "error" => Err(SysError::ChangeCodeFailed {
+                call,
+                reason: Box::new(fields[1].clone()),
+            }),
+            _ => Err(SysError::UnexpectedReply {
+                call,
+                term: Box::new(term),
+            }),
+        },
         _ => Err(SysError::UnexpectedReply {
             call,
             term: Box::new(term),

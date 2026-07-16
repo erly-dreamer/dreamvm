@@ -81,6 +81,16 @@ pub enum SysClientError {
         key: &'static str,
     },
 
+    /// `sys:change_code/4` returned a documented `{error, Reason}` per its
+    /// type spec. Propagated from `erly_sys::SysError::ChangeCodeFailed`.
+    #[error("{call} failed: {reason:?}")]
+    ChangeCodeFailed {
+        /// The remote call (`sys:change_code`).
+        call: &'static str,
+        /// The reason term from `{error, Reason}`. Boxed to keep size even.
+        reason: Box<Term>,
+    },
+
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -133,6 +143,7 @@ impl From<SysError> for SysClientError {
             SysError::MissingStatisticsKey { call, key } => {
                 Self::MissingStatisticsKey { call, key }
             }
+            SysError::ChangeCodeFailed { call, reason } => Self::ChangeCodeFailed { call, reason },
         }
     }
 }
@@ -245,6 +256,21 @@ mod tests {
             ),
             "expected MissingStatisticsKey(reductions), got {live_err:?}"
         );
+    }
+
+    #[test]
+    fn from_sys_error_flattens_change_code_failed() {
+        let codec_err = SysError::ChangeCodeFailed {
+            call: "sys:change_code",
+            reason: Box::new(atom_term("badarg")),
+        };
+        let live_err: SysClientError = codec_err.into();
+        match live_err {
+            SysClientError::ChangeCodeFailed { call, .. } => {
+                assert_eq!(call, "sys:change_code");
+            }
+            other => panic!("expected ChangeCodeFailed, got {other:?}"),
+        }
     }
 
     #[test]

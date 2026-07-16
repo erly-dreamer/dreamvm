@@ -13,9 +13,10 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term};
 use erly_symbols::{Atom, Pid};
 use erly_sys::{
-    LogFlag, RpcEnvelope, StatisticsFlag, encode_get_state_call, encode_get_status_call,
-    encode_log_call, encode_resume_call, encode_statistics_call, encode_suspend_call, name_local,
-    name_pid,
+    LogFlag, RpcEnvelope, StatisticsFlag, encode_change_code_call, encode_get_state_call,
+    encode_get_status_call, encode_log_call, encode_no_debug_call, encode_remove_call,
+    encode_resume_call, encode_statistics_call, encode_suspend_call, encode_terminate_call,
+    name_local, name_pid,
 };
 
 fn extract_list_elements(t: &Term) -> &[Term] {
@@ -363,4 +364,112 @@ fn resume_args_has_one_element() {
     let elements = extract_list_elements(&env.args);
     assert_eq!(elements.len(), 1);
     assert_eq!(elements[0], atom_term("worker"));
+}
+
+// ---------------------------------------------------------------------------
+// terminate (destructive verb)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn terminate_module_and_function() {
+    let env = encode_terminate_call(atom_term("worker"), atom_term("shutdown"));
+    assert_eq!(env.module.as_str(), "sys");
+    assert_eq!(env.function.as_str(), "terminate");
+    assert_eq!(env.label, "sys:terminate");
+}
+
+#[test]
+fn terminate_args_has_two_elements() {
+    let reason = Term::Tuple(vec![atom_term("custom"), Term::SmallInteger(1)]);
+    let env = encode_terminate_call(atom_term("worker"), reason.clone());
+    let elements = extract_list_elements(&env.args);
+    assert_eq!(elements.len(), 2, "terminate takes 2 args (name, reason)");
+    assert_eq!(elements[0], atom_term("worker"));
+    assert_eq!(elements[1], reason);
+}
+
+// ---------------------------------------------------------------------------
+// no_debug (destructive verb)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn no_debug_module_and_function() {
+    let env = encode_no_debug_call(atom_term("worker"));
+    assert_eq!(env.module.as_str(), "sys");
+    assert_eq!(env.function.as_str(), "no_debug");
+    assert_eq!(env.label, "sys:no_debug");
+}
+
+#[test]
+fn no_debug_args_has_one_element() {
+    let env = encode_no_debug_call(atom_term("worker"));
+    let elements = extract_list_elements(&env.args);
+    assert_eq!(elements.len(), 1);
+    assert_eq!(elements[0], atom_term("worker"));
+}
+
+// ---------------------------------------------------------------------------
+// change_code (destructive verb)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn change_code_module_and_function() {
+    let env = encode_change_code_call(
+        atom_term("worker"),
+        Atom::known("my_worker"),
+        atom_term("undefined"),
+        atom_term("extra"),
+    );
+    assert_eq!(env.module.as_str(), "sys");
+    assert_eq!(env.function.as_str(), "change_code");
+    assert_eq!(env.label, "sys:change_code");
+}
+
+#[test]
+fn change_code_args_has_four_elements_in_order() {
+    let module = Atom::known("my_worker");
+    let old_vsn = atom_term("undefined");
+    let extra = Term::SmallInteger(7);
+    let env = encode_change_code_call(
+        atom_term("worker"),
+        module.clone(),
+        old_vsn.clone(),
+        extra.clone(),
+    );
+    let elements = extract_list_elements(&env.args);
+    assert_eq!(
+        elements.len(),
+        4,
+        "change_code takes 4 args (name, module, old_vsn, extra)"
+    );
+    assert_eq!(elements[0], atom_term("worker"));
+    assert_eq!(elements[1], Term::Atom(module));
+    assert_eq!(elements[2], old_vsn);
+    assert_eq!(elements[3], extra);
+}
+
+// ---------------------------------------------------------------------------
+// remove (destructive verb)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn remove_module_and_function() {
+    let env = encode_remove_call(atom_term("worker"), atom_term("my_func_id"));
+    assert_eq!(env.module.as_str(), "sys");
+    assert_eq!(env.function.as_str(), "remove");
+    assert_eq!(env.label, "sys:remove");
+}
+
+#[test]
+fn remove_args_has_two_elements() {
+    let func_id = atom_term("my_func_id");
+    let env = encode_remove_call(atom_term("worker"), func_id.clone());
+    let elements = extract_list_elements(&env.args);
+    assert_eq!(
+        elements.len(),
+        2,
+        "remove takes 2 args (name, func_or_func_id)"
+    );
+    assert_eq!(elements[0], atom_term("worker"));
+    assert_eq!(elements[1], func_id);
 }

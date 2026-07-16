@@ -84,6 +84,25 @@ pub enum SysError {
         /// The key name that was absent.
         key: &'static str,
     },
+
+    /// `sys:change_code/4` returned a documented `{error, Reason}` per its
+    /// type spec (`Reason :: term()`, sys.erl lines 517-524). Unlike
+    /// `supervisor`'s child-mutation failures, OTP does not close the
+    /// `Reason` union to a fixed atom set here -- `Module:system_code_change/4`
+    /// on the peer can return an arbitrary error term -- so the reason is
+    /// carried verbatim rather than mapped to a typed enum.
+    ///
+    /// This variant is for the documented OTP failure mode -- it is NOT a
+    /// decode failure. Wire-shape mismatches still surface as
+    /// `UnexpectedReply`.
+    #[error("{call} failed: {reason:?}")]
+    ChangeCodeFailed {
+        /// The remote call (`sys:change_code`).
+        call: &'static str,
+        /// The reason term from `{error, Reason}`. Boxed so this variant
+        /// stays the same size as the others.
+        reason: Box<Term>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -135,5 +154,16 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("reductions"), "{msg}");
         assert!(msg.contains("sys:statistics"), "{msg}");
+    }
+
+    #[test]
+    fn change_code_failed_displays_call_and_reason() {
+        let err = SysError::ChangeCodeFailed {
+            call: "sys:change_code",
+            reason: Box::new(atom_term("badarg")),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("sys:change_code"), "{msg}");
+        assert!(msg.contains("badarg"), "{msg}");
     }
 }

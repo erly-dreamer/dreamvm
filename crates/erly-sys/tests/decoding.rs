@@ -21,8 +21,9 @@ use erly_otp_harness::mock::{atom, atom_term, proper_list};
 use erly_symbols::{Atom, Pid};
 use erly_sys::{
     DateTime, LogReply, StatisticsReply, SysError, SysState, decode_datetime,
-    parse_get_state_reply, parse_get_status_reply, parse_log_reply, parse_resume_reply,
-    parse_statistics_reply, parse_suspend_reply,
+    parse_change_code_reply, parse_get_state_reply, parse_get_status_reply, parse_log_reply,
+    parse_no_debug_reply, parse_remove_reply, parse_resume_reply, parse_statistics_reply,
+    parse_suspend_reply, parse_terminate_reply,
 };
 
 const GET_STATUS: &str = "sys:get_status";
@@ -31,6 +32,10 @@ const LOG: &str = "sys:log";
 const STATISTICS: &str = "sys:statistics";
 const SUSPEND: &str = "sys:suspend";
 const RESUME: &str = "sys:resume";
+const TERMINATE: &str = "sys:terminate";
+const NO_DEBUG: &str = "sys:no_debug";
+const CHANGE_CODE: &str = "sys:change_code";
+const REMOVE: &str = "sys:remove";
 
 fn make_pid() -> Pid {
     Pid::new(atom("nonode@nohost"), 0, 0, 1)
@@ -910,6 +915,87 @@ fn resume_non_ok_atom_is_unexpected() {
     assert!(matches!(err, SysError::UnexpectedReply { .. }));
 }
 
+// ---------------------------------------------------------------------------
+// terminate / no_debug / remove (destructive, bare-ok verbs)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn terminate_ok_atom_returns_unit() {
+    let reply = atom_term("ok");
+    parse_terminate_reply(reply, TERMINATE).expect("ok reply");
+}
+
+#[test]
+fn terminate_non_ok_atom_is_unexpected() {
+    let reply = atom_term("not_ok");
+    let err = parse_terminate_reply(reply, TERMINATE).expect_err("non-ok should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn no_debug_ok_atom_returns_unit() {
+    let reply = atom_term("ok");
+    parse_no_debug_reply(reply, NO_DEBUG).expect("ok reply");
+}
+
+#[test]
+fn no_debug_non_ok_atom_is_unexpected() {
+    let reply = atom_term("not_ok");
+    let err = parse_no_debug_reply(reply, NO_DEBUG).expect_err("non-ok should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn remove_ok_atom_returns_unit() {
+    let reply = atom_term("ok");
+    parse_remove_reply(reply, REMOVE).expect("ok reply");
+}
+
+#[test]
+fn remove_non_ok_atom_is_unexpected() {
+    let reply = atom_term("not_ok");
+    let err = parse_remove_reply(reply, REMOVE).expect_err("non-ok should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// change_code
+// ---------------------------------------------------------------------------
+
+#[test]
+fn change_code_ok_atom_returns_unit() {
+    let reply = atom_term("ok");
+    parse_change_code_reply(reply, CHANGE_CODE).expect("ok reply");
+}
+
+#[test]
+fn change_code_error_tuple_is_change_code_failed() {
+    let reason = atom_term("bad_upgrade");
+    let reply = Term::Tuple(vec![atom_term("error"), reason.clone()]);
+    let err = parse_change_code_reply(reply, CHANGE_CODE).expect_err("error tuple should fail");
+    match err {
+        SysError::ChangeCodeFailed {
+            call: CHANGE_CODE,
+            reason: got,
+        } => assert_eq!(*got, reason),
+        other => panic!("expected ChangeCodeFailed, got {other:?}"),
+    }
+}
+
+#[test]
+fn change_code_wrong_tag_tuple_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("not_error"), atom_term("reason")]);
+    let err = parse_change_code_reply(reply, CHANGE_CODE).expect_err("should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn change_code_non_ok_non_tuple_is_unexpected_reply() {
+    let reply = atom_term("weird");
+    let err = parse_change_code_reply(reply, CHANGE_CODE).expect_err("should fail");
+    assert!(matches!(err, SysError::UnexpectedReply { .. }));
+}
+
 // ===========================================================================
 // badrpc detection across all parsers
 // ===========================================================================
@@ -1073,6 +1159,80 @@ fn statistics_badrpc_nodedown_returns_bad_rpc() {
 fn statistics_badrpc_exit_preserves_reason() {
     let reason = exit_tuple("system_limit");
     let err = parse_statistics_reply(badrpc(reason.clone()), STATISTICS).expect_err("badrpc");
+    let SysError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn terminate_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_terminate_reply(badrpc(atom_term("nodedown")), TERMINATE)
+        .expect_err("badrpc should fail");
+    assert!(
+        matches!(
+            err,
+            SysError::BadRpc {
+                call: "sys:terminate",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn no_debug_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_no_debug_reply(badrpc(atom_term("nodedown")), NO_DEBUG)
+        .expect_err("badrpc should fail");
+    assert!(
+        matches!(
+            err,
+            SysError::BadRpc {
+                call: "sys:no_debug",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn remove_badrpc_nodedown_returns_bad_rpc() {
+    let err =
+        parse_remove_reply(badrpc(atom_term("nodedown")), REMOVE).expect_err("badrpc should fail");
+    assert!(
+        matches!(
+            err,
+            SysError::BadRpc {
+                call: "sys:remove",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn change_code_badrpc_nodedown_returns_bad_rpc() {
+    let err = parse_change_code_reply(badrpc(atom_term("nodedown")), CHANGE_CODE)
+        .expect_err("badrpc should fail");
+    assert!(
+        matches!(
+            err,
+            SysError::BadRpc {
+                call: "sys:change_code",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn change_code_badrpc_exit_preserves_reason() {
+    let reason = exit_tuple("system_limit");
+    let err = parse_change_code_reply(badrpc(reason.clone()), CHANGE_CODE).expect_err("badrpc");
     let SysError::BadRpc { reason: got, .. } = err else {
         panic!("expected BadRpc");
     };

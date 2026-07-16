@@ -296,6 +296,123 @@ fn statistics_missing_key_surfaces_as_missing_statistics_key() {
 }
 
 // ---------------------------------------------------------------------------
+// terminate / no_debug / change_code / remove (destructive, phase-2 verbs)
+// ---------------------------------------------------------------------------
+
+/// `terminate` with the documented `ok` reply returns `Ok(())`.
+#[test]
+fn terminate_ok_reply_returns_unit() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    live.terminate(atom_term("worker"), atom_term("shutdown"))
+        .expect("terminate");
+}
+
+/// `terminate` with a non-ok reply surfaces as `UnexpectedReply`.
+#[test]
+fn terminate_bad_reply_is_unexpected_reply() {
+    let mut live = build_live(vec![atom_term("not_ok")]);
+    let err = live
+        .terminate(atom_term("worker"), atom_term("shutdown"))
+        .unwrap_err();
+    assert!(
+        matches!(err, SysClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `no_debug` with the documented `ok` reply returns `Ok(())`.
+#[test]
+fn no_debug_ok_reply_returns_unit() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    live.no_debug(atom_term("worker")).expect("no_debug");
+}
+
+/// `no_debug` with a non-ok reply surfaces as `UnexpectedReply`.
+#[test]
+fn no_debug_bad_reply_is_unexpected_reply() {
+    let mut live = build_live(vec![atom_term("not_ok")]);
+    let err = live.no_debug(atom_term("worker")).unwrap_err();
+    assert!(
+        matches!(err, SysClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `remove` with the documented `ok` reply returns `Ok(())`.
+#[test]
+fn remove_ok_reply_returns_unit() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    live.remove(atom_term("worker"), atom_term("my_func_id"))
+        .expect("remove");
+}
+
+/// `remove` with a non-ok reply surfaces as `UnexpectedReply`.
+#[test]
+fn remove_bad_reply_is_unexpected_reply() {
+    let mut live = build_live(vec![atom_term("not_ok")]);
+    let err = live
+        .remove(atom_term("worker"), atom_term("my_func_id"))
+        .unwrap_err();
+    assert!(
+        matches!(err, SysClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `change_code` with the documented `ok` reply returns `Ok(())`.
+#[test]
+fn change_code_ok_reply_returns_unit() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    live.change_code(
+        atom_term("worker"),
+        erly_symbols::Atom::known("my_worker"),
+        atom_term("undefined"),
+        atom_term("extra"),
+    )
+    .expect("change_code");
+}
+
+/// `change_code` with the documented `{error, Reason}` reply surfaces as
+/// `ChangeCodeFailed`, preserving the reason term.
+#[test]
+fn change_code_error_reply_is_change_code_failed() {
+    let reason = atom_term("bad_upgrade");
+    let reply = Term::Tuple(vec![atom_term("error"), reason.clone()]);
+    let mut live = build_live(vec![reply]);
+    let err = live
+        .change_code(
+            atom_term("worker"),
+            erly_symbols::Atom::known("my_worker"),
+            atom_term("undefined"),
+            atom_term("extra"),
+        )
+        .unwrap_err();
+    match err {
+        SysClientError::ChangeCodeFailed { reason: got, .. } => assert_eq!(*got, reason),
+        other => panic!("expected ChangeCodeFailed, got {other:?}"),
+    }
+}
+
+/// `change_code` with an unrecognised reply shape surfaces as
+/// `UnexpectedReply`.
+#[test]
+fn change_code_bad_reply_is_unexpected_reply() {
+    let mut live = build_live(vec![atom_term("weird")]);
+    let err = live
+        .change_code(
+            atom_term("worker"),
+            erly_symbols::Atom::known("my_worker"),
+            atom_term("undefined"),
+            atom_term("extra"),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, SysClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Live-only failure paths
 // ---------------------------------------------------------------------------
 
