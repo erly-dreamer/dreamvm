@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use dreamvm_code_server::{APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER};
 use dreamvm_host_runtime::{
-    ApplicationBundle, EmbeddedApplication, PendingWorkLimit, PendingWorkLimits, RuntimeBundle, Vm,
-    VmConfig,
+    ApplicationBundle, EmbeddedApplication, PendingWorkLimit, PendingWorkLimits, RuntimeBundle,
+    ShutdownOutcome, Vm, VmConfig,
 };
 use erly_symbols::Atom;
 use sha2::{Digest, Sha256};
@@ -70,7 +70,7 @@ fn run_probe(config: VmConfig) -> (Atom, i64) {
             Duration::from_secs(2),
         )
         .expect("run mailbox probe");
-    vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     result
 }
 

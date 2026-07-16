@@ -5,7 +5,7 @@
 //! `true`, and VM A's subsequent clear would return `false`.
 
 use dreamvm::Vm;
-use dreamvm_host_runtime::SchedulerRuntime;
+use dreamvm_host_runtime::{SchedulerRuntime, ShutdownOutcome};
 use dreamvm_test_fixtures::fixture_bytes;
 use erly_symbols::Atom;
 use std::time::Duration;
@@ -70,6 +70,6 @@ fn sibling_vms_do_not_share_the_public_key_ca_cache() {
         "clearing VM B must not clear VM A's CA cache"
     );
 
-    vm_a.shutdown();
-    vm_b.shutdown();
+    assert_eq!(vm_a.shutdown(), ShutdownOutcome::Drained);
+    assert_eq!(vm_b.shutdown(), ShutdownOutcome::Drained);
 }

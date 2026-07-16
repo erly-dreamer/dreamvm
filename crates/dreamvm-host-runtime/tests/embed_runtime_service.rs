@@ -317,7 +317,7 @@ fn service_factory_failure_releases_owned_state_and_preserves_a_lent_runtime() {
         .node()
         .memory_stats_blocking()
         .expect("an unrelated VM stays live during failed boot cleanup");
-    unrelated.stop_blocking();
+    assert_eq!(unrelated.stop_blocking(), ShutdownOutcome::Drained);
 
     let host_runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

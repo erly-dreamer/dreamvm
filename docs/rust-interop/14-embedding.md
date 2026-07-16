@@ -484,7 +484,7 @@ let vm = Vm::start_blocking(
             .try_with_pending_signals(20_000)?,
     ),
 )?;
-# vm.stop_blocking();
+# assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -503,11 +503,12 @@ crash boundary matters.
 
 ## Shut down explicitly
 
-`Vm::stop` waits synchronously for bounded scheduler work and joins the
-scheduler thread. In a BEAM-capable VM it first applies the kernel shutdown
-hook, if configured, and sends `shutdown` to registered application masters.
+`Vm::stop` and `Vm::stop_blocking` wait for bounded scheduler work and join the
+scheduler thread. In a BEAM-capable VM they first apply the kernel shutdown
+hook, if configured, and send `shutdown` to registered application masters.
 Detached and unsupervised processes are outside that application-master
-contract.
+contract. Both methods return an outcome that must be inspected; a joined
+scheduler does not necessarily mean application shutdown drained cleanly.
 
 The default deadline is five seconds. A positive kernel `shutdown_timeout` is
 used when the host did not set a deadline. An embedder can own the overall

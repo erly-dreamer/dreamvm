@@ -18,7 +18,7 @@
 //!     let node = vm.node().clone();
 //!     // Clone `node` into the threads or tasks that need the VM.
 //!     drop(node);
-//!     vm.stop_blocking();
+//!     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 //!     Ok(())
 //! }
 //! ```

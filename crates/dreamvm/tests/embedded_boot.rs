@@ -10,7 +10,7 @@
 //! scheduler stays alive for the next).
 
 use dreamvm::Vm;
-use dreamvm_host_runtime::SchedulerRuntime;
+use dreamvm_host_runtime::{SchedulerRuntime, ShutdownOutcome};
 use dreamvm_test_fixtures::fixture_bytes;
 use std::time::Duration;
 
@@ -37,5 +37,5 @@ fn runtime_boot_evals_real_mfas_through_the_node_and_persists() {
         .expect("eval sub/2");
     assert_eq!(diff, 42);
 
-    runtime.shutdown();
+    assert_eq!(runtime.shutdown(), ShutdownOutcome::Drained);
 }

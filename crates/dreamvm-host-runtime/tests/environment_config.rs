@@ -2,7 +2,7 @@
 
 #![cfg(feature = "beam")]
 
-use dreamvm_host_runtime::{BeamEnvironment, Vm, VmConfig};
+use dreamvm_host_runtime::{BeamEnvironment, ShutdownOutcome, Vm, VmConfig};
 use dreamvm_nif::IoData;
 use erly_symbols::Atom;
 use std::time::Duration;
@@ -60,7 +60,7 @@ fn vm_config_controls_beam_environment_and_child_inheritance() {
             .expect("os:cmd/1 inherits current VM environment");
         assert_eq!(output.as_slice(), b"changed-in-vm");
     }
-    vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 
     let vm =
         Vm::start_blocking(config(BeamEnvironment::empty())).expect("start with empty environment");
@@ -74,7 +74,7 @@ fn vm_config_controls_beam_environment_and_child_inheritance() {
         )
         .expect("os:getenv/1 returns false for missing variable");
     assert_eq!(missing.as_str(), "false");
-    vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 
     if let Ok(host_path) = std::env::var("PATH") {
         let vm = Vm::start_blocking(config(BeamEnvironment::host_snapshot()))
@@ -89,6 +89,6 @@ fn vm_config_controls_beam_environment_and_child_inheritance() {
             )
             .expect("default environment snapshots PATH");
         assert_eq!(vm_path.as_slice(), host_path.as_bytes());
-        vm.stop_blocking();
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 }

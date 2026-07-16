@@ -12,7 +12,7 @@ use std::time::Duration;
 use dreamvm_host_runtime::raw_gen_server::{
     Call, CallReply, CastReply, GenServer, InfoReply, ReplyTo,
 };
-use dreamvm_host_runtime::{CompileError, Node, ServiceSpec, Vm, VmConfig};
+use dreamvm_host_runtime::{CompileError, Node, ServiceSpec, ShutdownOutcome, Vm, VmConfig};
 use dreamvm_nif::{ImportError, OwnedTerm, beam_module};
 use dreamvm_term::Term;
 use erly_etf::Term as EtfTerm;
@@ -300,7 +300,7 @@ fn a_rust_binary_writes_erlang_into_its_embedded_vm_and_the_erlang_calls_rust_ba
         .lock()
         .expect("deferred reply sender lock") = None;
 
-    vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 /// A bare `VmConfig::new()` has no filesystem or bundled BEAM modules.
@@ -317,7 +317,7 @@ fn default_config_without_library_dirs_reaches_no_beam_module() {
         "an embedded VM with no code source must not resolve `lists` (got {outcome:?})"
     );
 
-    vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 /// The async facade compiles, loads, and calls a module on one running VM.
@@ -359,7 +359,7 @@ fn compile_and_load_async_runs_the_complete_pipeline() {
         .expect("the freshly-compiled Erlang calls the Rust server");
     assert_eq!(sum, 42);
 
-    vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 /// Compiler diagnostics retain OTP's structured error and warning terms.
@@ -390,7 +390,7 @@ fn compile_and_load_async_surfaces_compiler_errors() {
         "expected compiler diagnostics, got {err:?}"
     );
 
-    vm.stop_blocking();
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]
@@ -436,7 +436,7 @@ fn vm_config_controls_breaking_import_reloads() {
             .expect("the previous generation stays active"),
         1
     );
-    strict.stop_blocking();
+    assert_eq!(strict.stop_blocking(), ShutdownOutcome::Drained);
 
     let permissive = Vm::start_blocking(VmConfig::new().library_dir(otp_lib).strict_imports(false))
         .expect("permissive embedded DREAM boots");
@@ -452,5 +452,5 @@ fn vm_config_controls_breaking_import_reloads() {
         strict_import::value_blocking(permissive.node(), Duration::from_secs(2)),
         Err(ImportError::Undef { .. })
     ));
-    permissive.stop_blocking();
+    assert_eq!(permissive.stop_blocking(), ShutdownOutcome::Drained);
 }

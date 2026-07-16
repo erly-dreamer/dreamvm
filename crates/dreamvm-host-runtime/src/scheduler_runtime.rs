@@ -26,6 +26,7 @@ const OWNED_BLOCKING_POOL_SIZE: usize = 512;
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How an explicit embedded shutdown finished.
+#[must_use = "inspect whether shutdown drained, timed out, or stopped unexpectedly"]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShutdownOutcome {
     /// Kernel shutdown hooks ran and the scheduler reached a quiescent state.

@@ -266,7 +266,7 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
             ));
 
             release_tx.send(()).expect("release first thread");
-            vm.stop_blocking();
+            assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
         })
         .await
         .expect("blocking task joins");
@@ -298,7 +298,7 @@ fn start_stop_round_trip_leaks_no_scheduler_thread() {
         let task = task_rx.recv().expect("probe reported its Linux task path");
         assert!(task.exists(), "this VM's scheduler task is live");
 
-        vm.stop_blocking();
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
         let mut went_down = false;
         for _ in 0..200 {
             if !task.exists() {

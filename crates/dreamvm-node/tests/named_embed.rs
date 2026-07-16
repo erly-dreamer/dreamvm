@@ -33,7 +33,7 @@ fn unused_address() -> SocketAddr {
 fn boot_error(config: VmConfig) -> BootError {
     match Vm::start_blocking(config) {
         Ok(vm) => {
-            vm.stop_blocking();
+            assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
             panic!("named node unexpectedly booted")
         }
         Err(error) => error,
