@@ -51,20 +51,47 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 
 ## Out of scope
 
-- **Node-bound construction** -- deferred to a future `Node::start_net_kernel`
-  on `erly-node-tokio` (no caller surfaced yet). The layer rule prevents
-  this crate (layer 5) from depending on the node crate (layer 7); same
-  shape as `Node::start_rpc` on `erly-node-blocking` per ADR 0025.
+### Out of domain
+
+- **Node-bound construction** lives on the host crate as
+  `Node::start_net_kernel` on `erly-node-tokio` (ADR 0025). The
+  layer rule prevents this crate (layer 5) from depending on the
+  node crate (layer 7); same shape as `Node::start_rpc` on
+  `erly-node-blocking`. `erly-node-tokio` itself defers
+  Node-hosted capability clients to its Wave 7 buildout; until
+  that lands, tokio callers use the standalone `connect` path.
 - **Differential oracle** -- not applicable; this is an adapter-crate
   per ADR 0016 (adapter-crate oracle carve-out); the wire-format oracle
   lives in `erly-net-kernel` and `erly-etf`.
 - **Connection pooling** -- out of domain; compose with `erly-dist-pool-tokio`.
 - **TLS transport** -- out of domain; pass a TLS adapter via `with_adapter`
   or compose at the pool tier.
-- **Mutation BIFs** (`net_kernel:connect_node/1`, `net_kernel:disconnect_node/1`,
-  `net_kernel:allow/1`, `net_kernel:set_net_ticktime/1`) -- out of domain per
-  the `erly-net-kernel` codec scope; this crate is read-only, mirroring the
-  blocking sibling.
+- **Blocking runtime** -- handled by the sibling crate
+  `erly-net-kernel-blocking` per ADR 0028. This crate is async-only.
+
+### Known gaps (in-domain, inherited from the codec)
+
+Tracked in `docs/process/backlog.md` under "BIF codec mutation gap."
+These belong in the codec first; this wrapper inherits them when the
+codec adds them.
+
+- **Mutation BIFs.** `connect_node/1`, `disconnect/1`, `setopts/2`,
+  `set_net_ticktime/1,2`, `allow/1` are not yet implemented in the
+  codec (`erly-net-kernel`). See that crate's Known gaps section. A
+  tool builder managing a remote peer's distribution settings would
+  expect to call them via the same client. This wrapper will inherit
+  them when the codec adds them.
+- **Lifecycle BIFs.** `start/1,2`, `stop/0` belong in the codec first
+  for the same reason.
+
+### Deferred (with engineering reason)
+
+- **`nodes_info/0` async method.** Inherits the codec's deferral:
+  the codec cannot decode the opaque `#net_address{}` record without
+  committed fixtures from a peer whose address shape has been
+  observed (see `erly-net-kernel`'s Deferred section). A
+  corresponding async method lands here when the codec ships
+  `nodes_info`.
 
 ## Definition of done for v0.1
 
