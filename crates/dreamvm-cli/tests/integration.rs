@@ -1127,6 +1127,10 @@ fn namespaced_erl_help_covers_common_runtime_controls_and_remote_shells() {
     }
     assert!(help.contains("configure DREAM's runtime"));
     assert!(
+        help.contains("-epmd COMMAND"),
+        "missing custom EPMD launcher flag"
+    );
+    assert!(
         help.contains("-remsh NAME"),
         "missing Erlang remote-shell flag"
     );
@@ -1220,6 +1224,89 @@ fn namespaced_erl_start_epmd_false_requires_an_external_daemon() {
         .code(3)
         .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("EPMD registration failed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn namespaced_erl_epmd_runs_only_for_a_named_node_and_never_hides_failure() {
+    let state = support::tempdir("erl-custom-epmd");
+    let marker = state.join("started");
+    let command = support::executable_tempfile(
+        "custom-epmd",
+        ".sh",
+        "#!/bin/sh\nprintf started > \"$DREAM_EPMD_MARKER\"\n",
+    );
+    let command = command.to_string_lossy().into_owned();
+
+    dreamvm_cli()
+        .args(["erl", "-epmd", &command, "-noshell", "-eval", "halt()."])
+        .env("DREAM_EPMD_MARKER", &marker)
+        .timeout(std::time::Duration::from_secs(30))
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::is_empty());
+    assert!(
+        !marker.exists(),
+        "erlexec does not start EPMD for an unnamed VM"
+    );
+
+    let listener =
+        std::net::TcpListener::bind(("127.0.0.1", 0)).expect("reserve an unused EPMD port");
+    let epmd_port = listener.local_addr().expect("reserved address").port();
+    drop(listener);
+    dreamvm_cli()
+        .args([
+            "erl",
+            "-epmd",
+            &command,
+            "-start_epmd",
+            "false",
+            "-sname",
+            "dream_custom_epmd_disabled",
+            "-noshell",
+            "-eval",
+            "halt().",
+        ])
+        .env("DREAM_EPMD_MARKER", &marker)
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .timeout(std::time::Duration::from_secs(30))
+        .assert()
+        .code(3)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("EPMD registration failed"));
+    assert!(
+        !marker.exists(),
+        "-start_epmd false suppresses the custom startup command"
+    );
+
+    let listener =
+        std::net::TcpListener::bind(("127.0.0.1", 0)).expect("reserve an unused EPMD port");
+    let epmd_port = listener.local_addr().expect("reserved address").port();
+    drop(listener);
+
+    dreamvm_cli()
+        .args([
+            "erl",
+            "-epmd",
+            &command,
+            "-sname",
+            "dream_custom_epmd",
+            "-noshell",
+            "-eval",
+            "halt().",
+        ])
+        .env("DREAM_EPMD_MARKER", &marker)
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .timeout(std::time::Duration::from_secs(30))
+        .assert()
+        .code(3)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("EPMD registration failed"));
+    assert_eq!(
+        std::fs::read_to_string(marker).expect("custom EPMD command must run"),
+        "started"
+    );
 }
 
 #[test]
@@ -1472,6 +1559,70 @@ fn compatibility_launchers_match_the_pinned_tools() {
         assert_eq!(actual.stdout, expected.stdout, "{tool} {args:?} stdout");
         assert_eq!(actual.stderr, expected.stderr, "{tool} {args:?} stderr");
     }
+
+    // `-epmd COMMAND` is an erlexec option, not an init argument. For a named
+    // node it runs the complete command string through the platform shell and
+    // then uses the resulting external daemon. Use separate private ports so
+    // the two launchers exercise identical startup and registration paths.
+    let epmd = otp_root.join("bin/epmd");
+    assert!(epmd.is_file(), "missing pinned epmd: {}", epmd.display());
+    let reserve_port = || {
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("reserve private EPMD port");
+        listener.local_addr().expect("private address").port()
+    };
+    let stop_epmd = |port: u16| {
+        let _ = std::process::Command::new(&epmd)
+            .arg("-kill")
+            .env("ERL_EPMD_PORT", port.to_string())
+            .output();
+    };
+    let epmd_command = format!("'{}' -daemon", epmd.display());
+    let eval = "io:format(\"epmd_arg=~p~n\", [init:get_argument(epmd)]), halt().";
+    let oracle_home = support::tempdir("custom-epmd-oracle-home");
+
+    let expected_port = reserve_port();
+    let expected = std::process::Command::new(otp_root.join("bin/erl"))
+        .args([
+            "-epmd",
+            &epmd_command,
+            "-sname",
+            "custom_epmd_oracle",
+            "-noshell",
+            "-eval",
+            eval,
+        ])
+        .env("ERL_EPMD_PORT", expected_port.to_string())
+        .env("HOME", &oracle_home)
+        .output()
+        .expect("run pinned erl with a custom EPMD command");
+    stop_epmd(expected_port);
+
+    let actual_port = reserve_port();
+    let actual = dream_path_command("erl", &path)
+        .args([
+            "-epmd",
+            &epmd_command,
+            "-sname",
+            "custom_epmd_dream",
+            "-noshell",
+            "-eval",
+            eval,
+        ])
+        .env("ERL_EPMD_PORT", actual_port.to_string())
+        .env("HOME", &oracle_home)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .output()
+        .expect("run DREAM erl with a custom EPMD command");
+    stop_epmd(actual_port);
+
+    assert_eq!(
+        actual.status.code(),
+        expected.status.code(),
+        "erl -epmd status"
+    );
+    assert_eq!(actual.stdout, expected.stdout, "erl -epmd stdout");
+    assert_eq!(actual.stderr, expected.stderr, "erl -epmd stderr");
 
     // `-make` is an erlexec mode rather than an init flag: it rewrites the
     // invocation, ignores everything after itself, compiles in the current

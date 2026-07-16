@@ -313,6 +313,15 @@ pub struct DaemonArgs {
     #[arg(long = "epmd-mode", value_name = "MODE")]
     pub epmd_mode: Option<String>,
 
+    /// Custom command selected by `erl -epmd COMMAND`.
+    ///
+    /// This is launcher state rather than a `dreamvm daemon` option. The
+    /// command starts an external EPMD before runtime construction; named
+    /// distribution then registers against that daemon instead of falling back
+    /// to DREAM's embedded implementation.
+    #[arg(skip)]
+    epmd_start_command: Option<String>,
+
     /// Maximum milliseconds to wait for applications to shut down cleanly.
     /// OTP's `-shutdown_time` equivalent. When omitted, the kernel application's
     /// `shutdown_timeout` setting may supply the deadline; without either value,
@@ -574,6 +583,7 @@ pub(crate) fn run_as_erl_tool_with_bundle(
         listen_port: None,
         epmd_address: None,
         epmd_mode: None,
+        epmd_start_command: None,
         shutdown_time: None,
         healthz_addr: None,
         check: false,
@@ -660,7 +670,7 @@ fn expand_args_file_in_erl_flags(tokens: Vec<String>) -> Result<Vec<String>, Dae
 
 /// Apply the erlexec front-end options that select process state before boot.
 ///
-/// The real launcher consumes `-env`, `-emu_type`, `-emu_flavor`, and
+/// The real launcher consumes `-env`, `-emu_type`, `-emu_flavor`, `-epmd`, and
 /// `-start_epmd` before starting the emulator; they are not visible through
 /// `init:get_arguments/0`. Preserve every other token and stop interpreting
 /// options at `-extra`, where values belong to the program.
@@ -668,11 +678,13 @@ struct ErlexecFrontend {
     flags: Vec<String>,
     environment: Vec<String>,
     epmd_mode: Option<&'static str>,
+    epmd_start_command: Option<String>,
 }
 
 fn extract_erlexec_frontend_flags(tokens: Vec<String>) -> Result<ErlexecFrontend, DaemonError> {
     validate_emulator_selection(&tokens).map_err(DaemonError::usage)?;
     let epmd_mode = parse_start_epmd(&tokens).map_err(DaemonError::usage)?;
+    let epmd_start_command = parse_epmd_start_command(&tokens).map_err(DaemonError::usage)?;
 
     let mut flags = Vec::with_capacity(tokens.len());
     let mut assignments = Vec::new();
@@ -719,6 +731,13 @@ fn extract_erlexec_frontend_flags(tokens: Vec<String>) -> Result<ErlexecFrontend
             i += 2;
             continue;
         }
+        if tokens[i] == "-epmd" {
+            // Parsing above proved that the positional command exists. Like
+            // erlexec, consume it at the launcher boundary rather than
+            // exposing it through init:get_arguments/0.
+            i += 2;
+            continue;
+        }
 
         let end = (i + 1 + erlexec_value_skip(&tokens, i)).min(tokens.len());
         flags.extend(tokens[i..end].iter().cloned());
@@ -729,7 +748,34 @@ fn extract_erlexec_frontend_flags(tokens: Vec<String>) -> Result<ErlexecFrontend
         flags,
         environment: assignments,
         epmd_mode,
+        epmd_start_command,
     })
+}
+
+/// Return the last custom EPMD startup command selected before `-extra`.
+///
+/// OTP passes this string to `system(3)` on Unix when a named node needs EPMD.
+/// It is intentionally one positional value: callers that need arguments or
+/// shell operators quote the complete command as one launcher argument.
+fn parse_epmd_start_command(tokens: &[String]) -> Result<Option<String>, String> {
+    let mut command = None;
+    let mut i = 0;
+
+    while i < tokens.len() {
+        let token = tokens[i].as_str();
+        if matches!(token, "-extra" | "++S") {
+            break;
+        }
+        if token == "-epmd" {
+            let value = tokens
+                .get(i + 1)
+                .ok_or_else(|| "flag '-epmd' requires a command".to_owned())?;
+            command = Some(value.clone());
+        }
+        i += 1 + erlexec_value_skip(tokens, i);
+    }
+
+    Ok(command)
 }
 
 /// Translate erlexec's daemon-start switch to DREAM's EPMD ownership policy.
@@ -1051,6 +1097,10 @@ fn check_compat_flag_support(tool: &str, erl_flags: &[String]) -> Result<(), Dae
         .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
     parse_start_epmd(erl_flags)
         .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
+    parse_epmd_start_command(erl_flags)
+        .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
+    validate_no_epmd_protocol(erl_flags)
+        .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
 
     let mut i = 0;
     while i < erl_flags.len() {
@@ -1079,6 +1129,39 @@ fn check_compat_flag_support(tool: &str, erl_flags: &[String]) -> Result<(), Dae
         i += 1 + erlexec_value_skip(erl_flags, i);
     }
     Ok(())
+}
+
+/// Preserve erlexec's prerequisite for the EPMD-less distribution mode.
+///
+/// DREAM does not yet implement an alternative carrier, so a valid pair still
+/// reaches the ordinary "not yet supported" classification below. Checking
+/// the prerequisite first keeps a lone `-no_epmd` from reporting the wrong
+/// missing capability.
+fn validate_no_epmd_protocol(tokens: &[String]) -> Result<(), String> {
+    let mut no_epmd = false;
+    let mut proto_dist = false;
+    let mut i = 0;
+
+    while i < tokens.len() {
+        let token = tokens[i].as_str();
+        if matches!(token, "-extra" | "++S") {
+            break;
+        }
+        no_epmd |= token == "-no_epmd";
+        if token == "-proto_dist" {
+            if tokens.get(i + 1).is_none() {
+                return Err("flag '-proto_dist' requires a protocol".to_owned());
+            }
+            proto_dist = true;
+        }
+        i += 1 + erlexec_value_skip(tokens, i);
+    }
+
+    if no_epmd && !proto_dist {
+        Err("flag '-no_epmd' requires '-proto_dist PROTOCOL'".to_owned())
+    } else {
+        Ok(())
+    }
 }
 
 fn record_compat_flag_gap(tool: &str, flag: &str) {
@@ -1155,6 +1238,11 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         // Other targets keep the flag loud until they have an equivalent
         // ownership-preserving descriptor API.
         "-configfd" if cfg!(unix) => Supported,
+
+        // POSIX erlexec passes the one command string to `system(3)`. DREAM
+        // mirrors that launcher boundary on Unix. Other targets stay loud
+        // until their native process-creation contract is reproduced.
+        "-epmd" if cfg!(unix) => Supported,
 
         // Recognised erlexec/front-end flags whose OTP behaviour DREAM does
         // not yet reproduce. Failing loud is the CB-4f discovery discipline.
@@ -1469,9 +1557,21 @@ fn run_inner(
     let frontend = extract_erlexec_frontend_flags(expanded)?;
     args.erl_flags = frontend.flags;
     args.beam_env_set.extend(frontend.environment);
-    if args.epmd_mode.is_none() {
+    let custom_epmd = frontend.epmd_start_command;
+    if custom_epmd.is_some() && args.epmd_mode.is_some() {
+        return Err(DaemonError::usage(
+            "erl -epmd cannot be combined with --epmd-mode; choose one EPMD startup policy",
+        ));
+    }
+    if custom_epmd.is_some() {
+        // The launcher command is the startup mechanism. Once it returns,
+        // registration must use that external daemon rather than hiding a
+        // failed command behind DREAM's normal embedded fallback.
+        args.epmd_mode = Some("external".to_owned());
+    } else if args.epmd_mode.is_none() {
         args.epmd_mode = frontend.epmd_mode.map(str::to_owned);
     }
+    args.epmd_start_command = custom_epmd.filter(|_| frontend.epmd_mode != Some("external"));
 
     // 0b. Publish the shell-mode flag before any banner or progress line so
     //    `daemon_note!`/`daemon_enote!` route correctly from the first print.
@@ -1510,6 +1610,24 @@ fn run_inner(
         apply_resolved_release_environment(&mut args, layout, &config);
     }
     validate_beam_environment_assignments(&args.beam_env_set)?;
+
+    // erlexec starts EPMD before launching the emulator, and only when the
+    // command line already selected a named node. Keep the custom command on
+    // this side of runtime and scheduler construction as well. DREAM's
+    // validate-only mode deliberately remains side-effect free, while its
+    // fixed-port bypass has no EPMD to start.
+    if !args.check
+        && config.node.is_some()
+        && config.dist.erl_dist_port.is_none()
+        && let Some(command) = args.epmd_start_command.as_deref()
+    {
+        #[cfg(unix)]
+        start_custom_epmd(command)?;
+        #[cfg(not(unix))]
+        return Err(DaemonError::usage(
+            "erl -epmd is not supported on this platform",
+        ));
+    }
 
     // Validate pre-boot capacity flags before `--check` can return success.
     // Keep the constructed table and hand that exact instance to the
@@ -2886,6 +3004,27 @@ async fn acquire_epmd(mode: EpmdMode, epmd_addr: SocketAddr) -> Result<EpmdLease
     EpmdLease::start(strategy, epmd_addr)
         .await
         .map_err(|error| DaemonError::load(format!("EPMD startup failed: {error}")))
+}
+
+/// Run the command selected by `erl -epmd COMMAND` at the erlexec boundary.
+///
+/// POSIX `system(3)` invokes `/bin/sh -c` and treats only failure to create or
+/// wait for the shell as a launcher error. The command's own non-zero status is
+/// ignored; node registration then reports the useful failure if no EPMD came
+/// up. Keep that distinction so scripts which daemonize and return unusual
+/// statuses behave as they do under OTP.
+#[cfg(unix)]
+fn start_custom_epmd(command: &str) -> Result<(), DaemonError> {
+    std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
+        .status()
+        .map(|_| ())
+        .map_err(|error| {
+            DaemonError::load(format!(
+                "could not run custom EPMD command {command:?}: {error}"
+            ))
+        })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -13092,6 +13231,7 @@ mod tests {
             listen_port: None,
             epmd_address: None,
             epmd_mode: None,
+            epmd_start_command: None,
             shutdown_time: None,
             healthz_addr: None,
             check: false,
@@ -13870,6 +14010,7 @@ mod tests {
         check_compat_flag_support("erl", &tokens).expect("lowercase booleans are supported");
         let frontend = extract_erlexec_frontend_flags(tokens).expect("selection is valid");
         assert_eq!(frontend.epmd_mode, Some("auto"));
+        assert_eq!(frontend.epmd_start_command, None);
         assert_eq!(
             frontend.flags,
             flags(&["-noshell", "-extra", "-start_epmd", "false"])
@@ -13881,6 +14022,38 @@ mod tests {
             error.message,
             "dream: erl: flag '-start_epmd' expects true or false, got 'yes'"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_epmd_command_is_consumed_and_last_value_wins() {
+        let tokens = flags(&[
+            "-epmd",
+            "first --daemon",
+            "-noshell",
+            "-epmd",
+            "second --daemon",
+            "-extra",
+            "-epmd",
+            "plain-value",
+        ]);
+        check_compat_flag_support("erl", &tokens)
+            .expect("Unix erlexec-compatible custom EPMD startup is supported");
+        let frontend = extract_erlexec_frontend_flags(tokens).expect("commands are valid");
+        assert_eq!(
+            frontend.epmd_start_command.as_deref(),
+            Some("second --daemon")
+        );
+        assert_eq!(frontend.epmd_mode, None);
+        assert_eq!(
+            frontend.flags,
+            flags(&["-noshell", "-extra", "-epmd", "plain-value"]),
+            "launcher options after -extra are application arguments"
+        );
+
+        let error = check_compat_flag_support("erl", &flags(&["-epmd"]))
+            .expect_err("-epmd requires one command string");
+        assert_eq!(error.message, "dream: erl: flag '-epmd' requires a command");
     }
 
     #[test]
@@ -14279,6 +14452,18 @@ mod tests {
     fn compat_support_accepts_nohup_and_rejects_unimplemented_no_epmd() {
         check_compat_flag_support("erl", &flags(&["-nohup", "-noshell"]))
             .expect("-nohup is a recognised passthrough flag");
+        let error = check_compat_flag_support("erl", &flags(&["-no_epmd", "-noshell"]))
+            .expect_err("OTP requires an alternative carrier with -no_epmd");
+        assert_eq!(
+            error.message,
+            "dream: erl: flag '-no_epmd' requires '-proto_dist PROTOCOL'"
+        );
+        let error = check_compat_flag_support("erl", &flags(&["-no_epmd", "-proto_dist"]))
+            .expect_err("-proto_dist retains erlexec's positional arity");
+        assert_eq!(
+            error.message,
+            "dream: erl: flag '-proto_dist' requires a protocol"
+        );
         let error =
             check_compat_flag_support("erl", &flags(&["-no_epmd", "-proto_dist", "custom_dist"]))
                 .expect_err("DREAM has no EPMD-less distribution transport yet");

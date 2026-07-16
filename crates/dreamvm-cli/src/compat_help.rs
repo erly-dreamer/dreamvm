@@ -192,6 +192,8 @@ Common runtime controls:
   -emu_type opt
   -emu_flavor smp              Select DREAM's sole optimized, SMP-capable
                                emulator variant
+  -epmd COMMAND                Run COMMAND to start an external EPMD for a
+                               named node (Unix)
   -start_epmd true|false       Start EPMD when absent, or require an external
                                daemon
   -make                       Compile changed Erlang modules from Emakefile,
@@ -205,7 +207,7 @@ command's help covers persistent configuration, releases, logging, and service
 lifecycle.
 
 Recognized OTP launcher modes that DREAM does not provide yet fail with status
-2 instead of being ignored. These include -epmd, -no_epmd, -man, and -master.
+2 instead of being ignored. These include -no_epmd, -man, and -master.
 Emulator selections other than the pair shown above fail
 with the available DREAM variant in the diagnostic.
 

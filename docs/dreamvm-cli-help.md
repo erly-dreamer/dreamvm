@@ -182,6 +182,13 @@ sources retain their command-line order, so the last value for an application
 key wins just as it does on OTP. This descriptor form is currently available
 on Unix.
 
+On Unix, `dreamvm erl -epmd 'COMMAND' -name NAME` uses `COMMAND` to start an
+external EPMD before the VM starts. This is useful for an OTP-compatible custom
+launcher or wrapper; most applications should use `--epmd-mode` instead. The
+custom command runs only for a named node, and `-start_epmd false` suppresses
+it. If the command does not leave an EPMD listening, node startup fails rather
+than silently falling back to DREAM's embedded daemon.
+
 To compile the modules selected by an ordinary `Emakefile`, use the Erlang
 launcher directly:
 

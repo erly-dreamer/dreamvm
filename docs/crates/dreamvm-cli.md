@@ -297,9 +297,17 @@ fail clearly and name the available pair instead of being silently ignored.
 `-start_epmd true` uses the normal first-node-starts policy, while
 `-start_epmd false` requires an external EPMD. This erlexec-only flag is also
 consumed before init; an explicit daemon `--epmd-mode` takes precedence.
+On Unix, `-epmd COMMAND` replaces the startup step with one shell command. It
+runs only when the launcher starts a named node and `-start_epmd` has not been
+set to `false`; afterward DREAM requires the external daemon instead of hiding
+a failed command behind its embedded EPMD. The command is launcher state and
+does not appear in `init:get_arguments/0`. Because `-epmd` is itself a startup
+policy, combining it with DREAM's `--epmd-mode` is a usage error.
 The distinct `-no_epmd` mode stays a loud unsupported option until DREAM has an
 alternative distribution transport that owns discovery and registration; it
-is not treated as an alias for “use an existing EPMD.”
+is not treated as an alias for “use an existing EPMD.” A lone `-no_epmd`
+reports its OTP prerequisite, `-proto_dist PROTOCOL`, before reporting the
+missing alternative-carrier support.
 
 `erl -make` uses the bundled OTP `make` module. It reads the ordinary
 `Emakefile` in the current directory, recompiles changed modules, ignores later
