@@ -1909,6 +1909,7 @@ name = "erly-net-kernel"
 version = "0.0.0"
 dependencies = [
  "erly-etf",
+ "erly-inet-opts",
  "erly-otp-harness",
  "erly-rpc",
  "erly-symbols",

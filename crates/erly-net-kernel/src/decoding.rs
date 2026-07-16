@@ -10,6 +10,8 @@
 //!   atom / tuple reply.
 //! - [`parse_allow_reply`]: decodes the `allow/1` `ok` / `error` / `ignored`
 //!   reply.
+//! - [`parse_setopts_reply`]: decodes the `setopts/2` `ok` /
+//!   `{error, Reason}` / `ignored` reply.
 //!
 //! All BIFs have distinct wire shapes; no decoder aliasing.
 
@@ -19,7 +21,7 @@ use erly_rpc::is_badrpc;
 use crate::error::NetKernelError;
 use crate::types::{
     AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NetTicktimeChange,
-    NodeName, StartedKind,
+    NodeName, SetoptsOutcome, StartedKind,
 };
 
 // ---------------------------------------------------------------------------
@@ -506,4 +508,65 @@ pub fn parse_allow_reply(term: Term, call: &'static str) -> Result<AllowOutcome,
             term: Box::new(other),
         }),
     }
+}
+
+// ---------------------------------------------------------------------------
+// setopts
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `net_kernel:setopts/2`.
+///
+/// OTP documents the return as `ok | {error, Reason} | ignored`
+/// (`net_kernel.erl` spec lines 3001-3004):
+/// - `ok` -- the options were applied ([`SetoptsOutcome::Ok`]). For the
+///   `new` target, `setopts_new/3` and `handle_async_response/4` aggregate
+///   the per-owner replies and reply `ok` when the last one lands
+///   (`net_kernel.erl` lines 3009-3084, 2953-2980); for a connected node it
+///   is the pass-through of `inet:setopts/2`'s `ok`.
+/// - `{error, Reason}` -- [`SetoptsOutcome::Error`] carrying the `Reason`
+///   atom. `Reason` is an `inet:posix()` atom, `noconnection` (`Node` was
+///   not connected -- `opts_node/5` lines 3113-3128), or `enotsup`
+///   (`setopts_on_listen/2` lines 3021-3030). A non-atom `Reason` is a
+///   structural mismatch and surfaces as `UnexpectedReply` -- we do not
+///   coerce it.
+/// - `ignored` atom -- [`SetoptsOutcome::Ignored`]; the local node is not
+///   alive, `request/1` fell through to `retry_request_maybe/1`
+///   (`net_kernel.erl` lines 745-771).
+///
+/// Any other shape is `Err(NetKernelError::UnexpectedReply)`.
+///
+/// Reference: `lib/kernel/src/net_kernel.erl`:
+/// - `setopts/2` lines 3001-3007; spec lines 3001-3004
+/// - `handle_call({setopts, new, Opts}, ...)` lines 1312-1313
+/// - `handle_call({setopts, Node, Opts}, ...)` lines 1315-1316
+/// - `setopts_new/3` lines 3009-3019; `setopts_new_1/3` lines 3031-3084
+/// - `opts_node/5` lines 3113-3128; `setopts_on_listen/2` lines 3021-3030
+/// - `request/1` lines 745-758; `retry_request_maybe/1` lines 760-771
+pub fn parse_setopts_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<SetoptsOutcome, NetKernelError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(NetKernelError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(a) if a.as_str() == "ok" => return Ok(SetoptsOutcome::Ok),
+        Term::Atom(a) if a.as_str() == "ignored" => return Ok(SetoptsOutcome::Ignored),
+        Term::Tuple(fields) if fields.len() == 2 => {
+            if let Term::Atom(tag) = &fields[0]
+                && tag.as_str() == "error"
+                && let Term::Atom(reason) = &fields[1]
+            {
+                return Ok(SetoptsOutcome::Error(reason.clone()));
+            }
+        }
+        _ => {}
+    }
+    Err(NetKernelError::UnexpectedReply {
+        call,
+        term: Box::new(term),
+    })
 }

@@ -37,11 +37,15 @@
 //! - `get_net_ticktime/0` returns the current net tick time in seconds.
 //! - `allowed/0` returns the list of explicitly allowed node names.
 //!
-//! Two mutation BIFs are also covered:
+//! Three mutation BIFs are also covered:
 //!
 //! - `set_net_ticktime/1,2` changes the net tick time, optionally over a
 //!   transition period.
 //! - `allow/1` extends the peer's allow-list (which nodes may connect).
+//! - `setopts/2` sets inet socket options on a connected node's
+//!   distribution socket, or on all future connections (target `new`).
+//!   The typed option list comes from [`erly_inet_opts::InetOpt`], whose
+//!   argument types are re-exported here for convenience.
 //!
 //! **Sans-io** means these are pure encode/decode functions. You call
 //! `encode_*` to build the wire term, send it through whatever transport
@@ -54,16 +58,20 @@
 //! - [`encode_nodename_call`], [`encode_get_state_call`],
 //!   [`encode_get_net_ticktime_call`], [`encode_allowed_call`] (all
 //!   zero-arity queries).
-//! - [`encode_set_net_ticktime_call`], [`encode_allow_call`] (mutations).
+//! - [`encode_set_net_ticktime_call`], [`encode_allow_call`],
+//!   [`encode_setopts_call`] (mutations).
 //!
 //! **Decoding** (parse reply terms):
 //! - [`parse_nodename_reply`], [`parse_get_state_reply`],
 //!   [`parse_get_net_ticktime_reply`], [`parse_allowed_reply`].
-//! - [`parse_set_net_ticktime_reply`], [`parse_allow_reply`].
+//! - [`parse_set_net_ticktime_reply`], [`parse_allow_reply`],
+//!   [`parse_setopts_reply`].
 //!
 //! **Types**: [`NodeName`], [`AllowedNodes`], [`DistState`], [`StartedKind`],
 //! [`NameType`], [`NameDomain`], [`NetTicktime`], [`NetTicktimeChange`],
-//! [`AllowOutcome`].
+//! [`AllowOutcome`], [`SetoptsOutcome`]. The `setopts` argument types
+//! ([`InetOpt`] and its sub-enums) are re-exported from
+//! [`erly_inet_opts`].
 //!
 //! **Errors**: [`NetKernelError`] carries typed failures including
 //! `BadRpc` (the peer's RPC layer returned an error), `UnexpectedReply`
@@ -93,14 +101,19 @@ mod types;
 
 pub use decoding::{
     parse_allow_reply, parse_allowed_reply, parse_get_net_ticktime_reply, parse_get_state_reply,
-    parse_nodename_reply, parse_set_net_ticktime_reply,
+    parse_nodename_reply, parse_set_net_ticktime_reply, parse_setopts_reply,
 };
 pub use encoding::{
     RpcEnvelope, encode_allow_call, encode_allowed_call, encode_get_net_ticktime_call,
-    encode_get_state_call, encode_nodename_call, encode_set_net_ticktime_call,
+    encode_get_state_call, encode_nodename_call, encode_set_net_ticktime_call, encode_setopts_call,
 };
 pub use error::{NetKernelError, TermDescription};
 pub use types::{
     AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NetTicktimeChange,
-    NodeName, StartedKind,
+    NodeName, SetoptsOutcome, StartedKind,
 };
+
+// Re-export the `setopts` argument types so callers can name the inet
+// option model without adding `erly-inet-opts` as a direct dep. The
+// `net_kernel:setopts/2` codec (`encode_setopts_call`) takes `&[InetOpt]`.
+pub use erly_inet_opts::{Active, Deliver, InetOpt, Linger, Mode, Packet, SendTimeout};

@@ -14,8 +14,8 @@ use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 
 use erly_net_kernel_tokio::{
-    AllowOutcome, AllowedNodes, ClosedReason, DistState, NetKernelClient, NetKernelClientError,
-    NetTicktime, NetTicktimeChange, NodeName, StartedKind,
+    AllowOutcome, AllowedNodes, ClosedReason, DistState, InetOpt, NetKernelClient,
+    NetKernelClientError, NetTicktime, NetTicktimeChange, NodeName, SetoptsOutcome, StartedKind,
 };
 use erly_symbols::Atom;
 
@@ -232,6 +232,42 @@ async fn allow_ignored_returns_ignored() {
     assert_eq!(result, AllowOutcome::Ignored);
 }
 
+/// `setopts` with `ok` returns `Ok`.
+#[tokio::test]
+async fn setopts_ok_returns_ok() {
+    let reply = atom_term("ok");
+    let live = build_live(vec![reply]);
+    let result = live
+        .setopts(Atom::known("new"), &[InetOpt::NoDelay(true)])
+        .await
+        .expect("setopts");
+    assert_eq!(result, SetoptsOutcome::Ok);
+}
+
+/// `setopts` with `{error, noconnection}` returns `Error(noconnection)`.
+#[tokio::test]
+async fn setopts_error_returns_error() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("noconnection")]);
+    let live = build_live(vec![reply]);
+    let result = live
+        .setopts(Atom::known("peer@host"), &[InetOpt::KeepAlive(true)])
+        .await
+        .expect("setopts");
+    assert_eq!(result, SetoptsOutcome::Error(Atom::known("noconnection")));
+}
+
+/// `setopts` with `ignored` returns `Ignored`.
+#[tokio::test]
+async fn setopts_ignored_returns_ignored() {
+    let reply = atom_term("ignored");
+    let live = build_live(vec![reply]);
+    let result = live
+        .setopts(Atom::known("new"), &[])
+        .await
+        .expect("setopts ignored");
+    assert_eq!(result, SetoptsOutcome::Ignored);
+}
+
 // ---------------------------------------------------------------------------
 // Malformed reply paths
 // ---------------------------------------------------------------------------
@@ -302,6 +338,18 @@ async fn allow_bad_reply_is_unexpected_reply() {
     let reply = Term::SmallInteger(1);
     let live = build_live(vec![reply]);
     let err = live.allow(vec![]).await.unwrap_err();
+    assert!(
+        matches!(err, NetKernelClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `setopts` with a malformed reply surfaces as `UnexpectedReply`.
+#[tokio::test]
+async fn setopts_bad_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(1);
+    let live = build_live(vec![reply]);
+    let err = live.setopts(Atom::known("new"), &[]).await.unwrap_err();
     assert!(
         matches!(err, NetKernelClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"

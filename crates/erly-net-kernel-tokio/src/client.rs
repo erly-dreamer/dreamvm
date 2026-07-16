@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_net_kernel::{
-    AllowOutcome, AllowedNodes, NetTicktimeChange, NodeName as NetKernelNodeName,
-    encode_allow_call, encode_allowed_call, encode_get_net_ticktime_call, encode_get_state_call,
-    encode_nodename_call, encode_set_net_ticktime_call, parse_allow_reply, parse_allowed_reply,
-    parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
-    parse_set_net_ticktime_reply,
+    AllowOutcome, AllowedNodes, InetOpt, NetTicktimeChange, NodeName as NetKernelNodeName,
+    SetoptsOutcome, encode_allow_call, encode_allowed_call, encode_get_net_ticktime_call,
+    encode_get_state_call, encode_nodename_call, encode_set_net_ticktime_call, encode_setopts_call,
+    parse_allow_reply, parse_allowed_reply, parse_get_net_ticktime_reply, parse_get_state_reply,
+    parse_nodename_reply, parse_set_net_ticktime_reply, parse_setopts_reply,
 };
 use erly_rpc::{LocalCaller, Rpc};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
@@ -226,5 +226,33 @@ impl<A: AsyncAdapter + Send + 'static> NetKernelClient<A> {
     pub async fn allow(&self, nodes: Vec<Atom>) -> Result<AllowOutcome, NetKernelClientError> {
         let reply = self.0.run_rpc(encode_allow_call(nodes)).await?;
         parse_allow_reply(reply, "net_kernel:allow").map_err(Into::into)
+    }
+
+    // ----- setopts -----
+
+    /// Call `net_kernel:setopts/2`.
+    ///
+    /// `node` is the target: a connected node-name atom, or the atom `new`
+    /// (`Atom::known("new")`) to apply the options to the distribution
+    /// sockets of all *future* connected nodes (also adding them to the
+    /// peer's `inet_dist_listen_options` / `inet_dist_connect_options`
+    /// kernel config). `opts` is the typed inet-option list ([`InetOpt`]).
+    ///
+    /// Returns [`SetoptsOutcome::Ok`] when the options were applied,
+    /// [`SetoptsOutcome::Error`] carrying the `Reason` atom (an
+    /// `inet:posix()` code, `noconnection` when `node` was not connected, or
+    /// `enotsup`), or [`SetoptsOutcome::Ignored`] when the local node on the
+    /// peer side is not alive.
+    ///
+    /// Reference: `lib/kernel/src/net_kernel.erl::setopts/2` lines
+    /// 3001-3007; spec lines 3001-3004; `handle_call({setopts, ...}, ...)`
+    /// lines 1312-1316.
+    pub async fn setopts(
+        &self,
+        node: Atom,
+        opts: &[InetOpt],
+    ) -> Result<SetoptsOutcome, NetKernelClientError> {
+        let reply = self.0.run_rpc(encode_setopts_call(node, opts)).await?;
+        parse_setopts_reply(reply, "net_kernel:setopts").map_err(Into::into)
     }
 }

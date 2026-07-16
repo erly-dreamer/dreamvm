@@ -28,9 +28,9 @@
 use erly_etf::{BigInt, Sign, Term};
 use erly_net_kernel::{
     AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetKernelError, NetTicktime,
-    NetTicktimeChange, NodeName, StartedKind, parse_allow_reply, parse_allowed_reply,
-    parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
-    parse_set_net_ticktime_reply,
+    NetTicktimeChange, NodeName, SetoptsOutcome, StartedKind, parse_allow_reply,
+    parse_allowed_reply, parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
+    parse_set_net_ticktime_reply, parse_setopts_reply,
 };
 use erly_otp_harness::mock::atom_term;
 use erly_symbols::Atom;
@@ -40,6 +40,7 @@ const GET_STATE: &str = "net_kernel:get_state";
 const GET_NET_TICKTIME: &str = "net_kernel:get_net_ticktime";
 const SET_NET_TICKTIME: &str = "net_kernel:set_net_ticktime";
 const ALLOW: &str = "net_kernel:allow";
+const SETOPTS: &str = "net_kernel:setopts";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -926,6 +927,117 @@ fn allow_badrpc_nodedown_surfaces_bad_rpc() {
 fn allow_badrpc_exit_preserves_reason() {
     let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
     let err = parse_allow_reply(badrpc(reason.clone()), ALLOW).unwrap_err();
+    let NetKernelError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+// ---------------------------------------------------------------------------
+// setopts
+// ---------------------------------------------------------------------------
+
+#[test]
+fn setopts_ok_atom_returns_ok() {
+    let result = parse_setopts_reply(atom_term("ok"), SETOPTS).expect("ok");
+    assert_eq!(result, SetoptsOutcome::Ok);
+}
+
+#[test]
+fn setopts_ignored_atom_returns_ignored() {
+    let result = parse_setopts_reply(atom_term("ignored"), SETOPTS).expect("ignored");
+    assert_eq!(result, SetoptsOutcome::Ignored);
+}
+
+/// `{error, noconnection}` -- the target node was not connected.
+#[test]
+fn setopts_error_noconnection_returns_error() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("noconnection")]);
+    let result = parse_setopts_reply(reply, SETOPTS).expect("error");
+    assert_eq!(result, SetoptsOutcome::Error(Atom::known("noconnection")));
+}
+
+/// `{error, einval}` -- an inet:posix() reason atom is preserved.
+#[test]
+fn setopts_error_posix_returns_error() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("einval")]);
+    let result = parse_setopts_reply(reply, SETOPTS).expect("error");
+    assert_eq!(result, SetoptsOutcome::Error(Atom::known("einval")));
+}
+
+/// `{error, enotsup}` -- a listen-socket module lacked `setopts`.
+#[test]
+fn setopts_error_enotsup_returns_error() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("enotsup")]);
+    let result = parse_setopts_reply(reply, SETOPTS).expect("error");
+    assert_eq!(result, SetoptsOutcome::Error(Atom::known("enotsup")));
+}
+
+/// An unknown bare atom is not a valid `setopts` reply shape.
+#[test]
+fn setopts_unknown_atom_is_unexpected_reply() {
+    let err = parse_setopts_reply(atom_term("weird"), SETOPTS).unwrap_err();
+    assert!(
+        matches!(err, NetKernelError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `{error, {nested, term}}` -- a non-atom `Reason` is a structural
+/// mismatch; we do not coerce it.
+#[test]
+fn setopts_error_non_atom_reason_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![
+        atom_term("error"),
+        Term::Tuple(vec![atom_term("nested"), atom_term("term")]),
+    ]);
+    let err = parse_setopts_reply(reply, SETOPTS).unwrap_err();
+    assert!(
+        matches!(err, NetKernelError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// A wrong 2-tuple tag (`{ok, foo}`) is not a valid `setopts` reply.
+#[test]
+fn setopts_wrong_tuple_tag_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("foo")]);
+    let err = parse_setopts_reply(reply, SETOPTS).unwrap_err();
+    assert!(
+        matches!(err, NetKernelError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn setopts_bare_integer_is_unexpected_reply() {
+    let err = parse_setopts_reply(Term::SmallInteger(1), SETOPTS).unwrap_err();
+    assert!(
+        matches!(err, NetKernelError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn setopts_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_setopts_reply(reply, SETOPTS).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NetKernelError::BadRpc {
+                call: "net_kernel:setopts",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn setopts_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_setopts_reply(badrpc(reason.clone()), SETOPTS).unwrap_err();
     let NetKernelError::BadRpc { reason: got, .. } = err else {
         panic!("expected BadRpc");
     };

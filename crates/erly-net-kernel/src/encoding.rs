@@ -14,6 +14,7 @@
 //!
 //! - [`encode_set_net_ticktime_call`] -- `net_kernel:set_net_ticktime/2`
 //! - [`encode_allow_call`] -- `net_kernel:allow/1`
+//! - [`encode_setopts_call`] -- `net_kernel:setopts/2`
 //!
 //! Reference: `lib/kernel/src/net_kernel.erl`.
 //! - `nodename/0` lines 281-282 (calls `request(nodename)` -> `gen_server:call`)
@@ -22,8 +23,10 @@
 //! - `allowed/0` line 276 (spec lines 274-275; `handle_call(allowed)` lines 1222-1223)
 //! - `set_net_ticktime/1,2` lines 434-445 (spec lines 427-433, 438-443)
 //! - `allow/1` line 266 (spec lines 264-265)
+//! - `setopts/2` lines 3006-3007 (spec lines 3001-3004)
 
 use erly_etf::{BigInt, Sign, Term};
+use erly_inet_opts::{InetOpt, opts_to_term};
 use erly_symbols::Atom;
 
 pub use erly_rpc::RpcEnvelope;
@@ -156,6 +159,32 @@ pub fn encode_allow_call(nodes: Vec<Atom>) -> RpcEnvelope {
         function: Atom::known("allow"),
         args: list1(atom_list(nodes)),
         label: "net_kernel:allow",
+    }
+}
+
+/// Encode a `net_kernel:setopts/2` envelope.
+///
+/// `node` is the target: a connected node-name atom, or the atom `new`
+/// (`Atom::known("new")`) to apply the options to the distribution sockets
+/// of all *future* connected nodes (and add them to the
+/// `inet_dist_listen_options` / `inet_dist_connect_options` kernel config
+/// parameters -- `net_kernel.erl` `setopts_new_1/3` lines 3031-3049).
+/// `opts` is the typed inet-option list; it is encoded via
+/// [`erly_inet_opts::opts_to_term`] into the `{Name, Value}` tuple list that
+/// `inet:setopts/2` expects.
+///
+/// Returns `ok`, `{error, Reason}` (`Reason` an `inet:posix()` atom,
+/// `noconnection`, or `enotsup`), or `ignored` (local node not alive).
+///
+/// Reference: `lib/kernel/src/net_kernel.erl::setopts/2` lines 3006-3007;
+/// spec lines 3001-3004; `handle_call({setopts, new, Opts}, ...)` lines
+/// 1312-1313; `handle_call({setopts, Node, Opts}, ...)` lines 1315-1316.
+pub fn encode_setopts_call(node: Atom, opts: &[InetOpt]) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("net_kernel"),
+        function: Atom::known("setopts"),
+        args: list2(Term::Atom(node), opts_to_term(opts)),
+        label: "net_kernel:setopts",
     }
 }
 

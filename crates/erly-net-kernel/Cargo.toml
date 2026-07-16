@@ -16,6 +16,7 @@ description = "Sans-io codec over the net_kernel query surface"
 erly-symbols = { path = "../erly-symbols" }
 erly-etf = { path = "../erly-etf" }
 erly-rpc = { path = "../erly-rpc" }
+erly-inet-opts = { path = "../erly-inet-opts" }
 thiserror = { workspace = true }
 
 [dev-dependencies]

@@ -15,8 +15,8 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
 use erly_net_kernel_blocking::{
-    AllowOutcome, AllowedNodes, DistState, NetKernelClient, NetKernelClientError, NetTicktime,
-    NetTicktimeChange, NodeName, StartedKind,
+    AllowOutcome, AllowedNodes, DistState, InetOpt, NetKernelClient, NetKernelClientError,
+    NetTicktime, NetTicktimeChange, NodeName, SetoptsOutcome, StartedKind,
 };
 use erly_symbols::Atom;
 
@@ -283,6 +283,51 @@ fn allow_bad_reply_is_unexpected_reply() {
     let reply = Term::SmallInteger(1);
     let mut live = build_live(vec![reply]);
     let err = live.allow(vec![]).unwrap_err();
+    assert!(
+        matches!(err, NetKernelClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `setopts` with `ok` returns `Ok`.
+#[test]
+fn setopts_ok_returns_ok() {
+    let reply = atom_term("ok");
+    let mut live = build_live(vec![reply]);
+    let result = live
+        .setopts(Atom::known("new"), &[InetOpt::NoDelay(true)])
+        .expect("setopts");
+    assert_eq!(result, SetoptsOutcome::Ok);
+}
+
+/// `setopts` with `{error, noconnection}` returns `Error(noconnection)`.
+#[test]
+fn setopts_error_returns_error() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("noconnection")]);
+    let mut live = build_live(vec![reply]);
+    let result = live
+        .setopts(Atom::known("peer@host"), &[InetOpt::KeepAlive(true)])
+        .expect("setopts");
+    assert_eq!(result, SetoptsOutcome::Error(Atom::known("noconnection")));
+}
+
+/// `setopts` with `ignored` returns `Ignored`.
+#[test]
+fn setopts_ignored_returns_ignored() {
+    let reply = atom_term("ignored");
+    let mut live = build_live(vec![reply]);
+    let result = live
+        .setopts(Atom::known("new"), &[])
+        .expect("setopts ignored");
+    assert_eq!(result, SetoptsOutcome::Ignored);
+}
+
+/// `setopts` with a malformed reply surfaces as `UnexpectedReply`.
+#[test]
+fn setopts_bad_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(1);
+    let mut live = build_live(vec![reply]);
+    let err = live.setopts(Atom::known("new"), &[]).unwrap_err();
     assert!(
         matches!(err, NetKernelClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"

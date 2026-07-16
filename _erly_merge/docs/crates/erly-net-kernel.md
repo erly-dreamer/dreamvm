@@ -2,7 +2,8 @@
 
 Status: ready
 Release: v0.1
-Layer: 4 (depends on `erly-symbols`, `erly-etf`, `erly-rpc`)
+Layer: 4 (depends on `erly-symbols`, `erly-etf`, `erly-rpc`,
+`erly-inet-opts`)
 Peer-OTP: 26.0+ (per `docs/stewardship/peer-otp-range.md` default;
 `nodename/0` and `get_net_ticktime/0` have been present since early OTP;
 `get_state/0` is available since OTP 25.0, so covered by our OTP-26+ peer floor; see
@@ -11,7 +12,11 @@ Deferred for `nodes_info/0`)
 ## What this crate is
 
 The sans-io codec for the OTP `net_kernel` module: the query surface plus
-the two mutation BIFs that are safely oracle-able on a single node.
+the mutation BIFs. `set_net_ticktime` and `allow` are safely oracle-able
+on a single node; `setopts` is covered by unit + mock tests, with its
+oracle / real-OTP coverage deferred on the same 2-node-dist blocker as
+`connect_node` / `disconnect` (a faithful `setopts` probe needs a second
+connected peer -- see Test strategy).
 
 Query BIFs:
 
@@ -38,6 +43,10 @@ Mutation BIFs:
   `{ongoing_change_to, NewNetTicktime}`, or `ignored`.
 - `net_kernel:allow/1` -- extends the peer's allow-list (which nodes may
   connect). Returns `ok`, `error`, or `ignored`.
+- `net_kernel:setopts/2` -- sets inet socket options on a connected node's
+  distribution socket, or (target `new`) on all future connections. Takes
+  a typed `&[InetOpt]` from `erly-inet-opts`. Returns `ok`,
+  `{error, Reason}`, or `ignored`.
 
 This crate owns the wire encoders, the reply decoders, the typed reply
 shapes, and the codec error type. Pure functions over `erly_etf::Term`;
@@ -73,6 +82,9 @@ References:
     `ticktime_res/1` lines 680-682
   - `allow/1` spec lines 264-265; declaration line 266;
     `handle_call({allow, Nodes}, ...)` lines 1212-1220
+  - `setopts/2` spec lines 3001-3004; declaration lines 3006-3007;
+    `handle_call({setopts, ...}, ...)` lines 1312-1316;
+    `setopts_new/3` lines 3009-3019; `opts_node/5` lines 3113-3128
   - `nodes_info/0` declaration lines 378-380; internal `get_nodes_info/0`
     lines 2779-2782 (`-doc false`, not included at v0.1; see Deferred)
 
@@ -90,6 +102,7 @@ pub fn encode_allowed_call() -> RpcEnvelope;
 // Mutation encoders.
 pub fn encode_set_net_ticktime_call(seconds: u64, transition_period: u64) -> RpcEnvelope;
 pub fn encode_allow_call(nodes: Vec<Atom>) -> RpcEnvelope;
+pub fn encode_setopts_call(node: Atom, opts: &[InetOpt]) -> RpcEnvelope; // node = node name or atom `new`; InetOpt from erly-inet-opts
 
 pub struct RpcEnvelope {
     pub module: Atom,
@@ -132,6 +145,12 @@ pub enum NetTicktimeChange {
 
 pub enum AllowOutcome { Allowed, Rejected, Ignored }
 
+pub enum SetoptsOutcome {
+    Ok,           // options applied
+    Error(Atom),  // {error, Reason}: inet:posix() | noconnection | enotsup
+    Ignored,      // local node not alive
+}
+
 // Query decoders -- one per BIF.
 pub fn parse_nodename_reply(
     term: Term, call: &'static str,
@@ -157,7 +176,16 @@ pub fn parse_set_net_ticktime_reply(
 pub fn parse_allow_reply(
     term: Term, call: &'static str,
 ) -> Result<AllowOutcome, NetKernelError>;
+
+pub fn parse_setopts_reply(
+    term: Term, call: &'static str,
+) -> Result<SetoptsOutcome, NetKernelError>;
 ```
+
+The `setopts` argument model (`InetOpt` and its sub-enums `Active`,
+`Packet`, `Mode`, `Deliver`, `SendTimeout`, `Linger`) lives in the
+layer-3 `erly-inet-opts` crate and is re-exported from this crate's
+root for convenience.
 
 ### `nodename` reply shape
 
@@ -303,6 +331,41 @@ Any other shape is `Err(UnexpectedReply)`.
 Reference: `lib/kernel/src/net_kernel.erl::allow/1` line 266; spec lines
 264-265; `handle_call({allow, Nodes}, ...)` lines 1212-1220.
 
+### `setopts` reply shape
+
+OTP's `setopts(Node, Opts)` sends `request({setopts, Node, Opts})`. `Node`
+is either a connected node-name atom or the atom `new` (apply to future
+connections); `Opts` is an inet-option list. The two routing clauses are
+`handle_call({setopts, new, Opts}, ...)` -> `setopts_new/3`
+(`net_kernel.erl` lines 1312-1313) and `handle_call({setopts, Node, Opts},
+...)` -> `opts_node(setopts, ...)` (lines 1315-1316). The documented
+return is `ok | {error, Reason} | ignored` (spec lines 3001-3004):
+
+- `ok` -- the options were applied (`SetoptsOutcome::Ok`). For `new`,
+  `setopts_new/3` first applies the options to the listen socket(s), then
+  aggregates the per-owner replies from pending connections via
+  `handle_async_response/4` (lines 2953-2980) and replies `ok` when the
+  last owner responds (lines 3009-3084). For a connected node it is the
+  pass-through of `inet:setopts/2`'s `ok`.
+- `{error, Reason}` -- `SetoptsOutcome::Error(Reason)`. `Reason` is an
+  `inet:posix()` atom, `noconnection` (`Node` was not a connected node --
+  `opts_node/5` lines 3113-3128), or `enotsup` (a listen-socket module
+  lacked `setopts` -- `setopts_on_listen/2` lines 3021-3030). A non-atom
+  `Reason` is a structural mismatch and surfaces as `UnexpectedReply` (we
+  do not coerce it).
+- `ignored` (bare atom) -- `SetoptsOutcome::Ignored`; the local node is not
+  alive, same `retry_request_maybe/1` sentinel path as `nodename/0`.
+
+`encode_setopts_call` encodes `Opts` via `erly_inet_opts::opts_to_term`;
+the `Node` argument is encoded as a bare atom (pass `Atom::known("new")`
+for the future-connections target).
+
+Any other shape is `Err(UnexpectedReply)`.
+
+Reference: `lib/kernel/src/net_kernel.erl::setopts/2` lines 3001-3007; spec
+lines 3001-3004; `handle_call({setopts, ...}, ...)` lines 1312-1316;
+`setopts_new/3` lines 3009-3019; `opts_node/5` lines 3113-3128.
+
 ### Error type
 
 ```text
@@ -401,24 +464,6 @@ cannot fail.
   three-node topology (controller + RPC target + a distinct third peer)
   that the oracle harness does not provision. Deferred until a multi-node
   oracle fixture exists.
-- **`net_kernel:setopts/2`.** Sets inet socket options on a target `Node`
-  (or the atom `new`, which also persists the options into the
-  `inet_dist_listen_options` / `inet_dist_connect_options` kernel
-  configuration parameters for future connections -- doc lines 2994-2996;
-  spec lines 3001-3004). `Options :: [inet:socket_setopt()]` is an
-  open-ended, heterogeneous term list (atom flags, `{atom(), term()}`
-  tuples) with no bound on shape. *Engineering reason:* no typed
-  `inet:socket_setopt()`
-  surface exists anywhere in the workspace to encode this faithfully; a
-  raw `Vec<Term>` pass-through would provide no compile-time or
-  decode-time validation and would be the first codec in the workspace to
-  punt argument typing to the caller entirely. Additionally, both
-  reachable targets are sticky mutations unsuitable for a disposable oracle
-  probe: `Node = new` persists into kernel config for the peer's lifetime
-  (not reversible mid-run), and `Node = <peer>` mutates a live socket that
-  may be carrying the RPC reply itself. Deferred until a typed inet-option
-  surface exists (in this crate or a shared `erly-inet`-shaped dependency)
-  and a disposable-per-scenario probe topology is available.
 - **`net_kernel:start/1,2`, `net_kernel:stop/0`.** *Engineering reason
   (self-defeating-over-dist / trivial-error-only oracle):* `start/1,2`
   (spec lines 825-835; function clause line 837) calls
@@ -439,14 +484,15 @@ cannot fail.
 
 ## Definition of done for v0.1
 
-- All six encoders return correctly-shaped `RpcEnvelope`s per the
+- All seven encoders return correctly-shaped `RpcEnvelope`s per the
   OTP source citations above.
-- All six decoders implemented: `nodename`, `get_state`,
-  `get_net_ticktime`, `allowed`, `set_net_ticktime`, `allow`.
+- All seven decoders implemented: `nodename`, `get_state`,
+  `get_net_ticktime`, `allowed`, `set_net_ticktime`, `allow`, `setopts`.
 - Encoder unit tests pin the module / function / args shape
   (`tests/encoding.rs`), including the `set_net_ticktime` two-argument
-  integer encoding (SmallInteger/Integer/BigInt tiers) and the `allow`
-  node-atom-list encoding.
+  integer encoding (SmallInteger/Integer/BigInt tiers), the `allow`
+  node-atom-list encoding, and the `setopts` `[NodeOrNew, OptList]`
+  two-argument shape.
 - Decoder unit tests cover:
   - `nodename` (bare atom -> Named, bare `ignored` -> Ignored, non-atom -> UnexpectedReply);
   - `get_state` (full static/shortnames, full dynamic/longnames,
@@ -466,6 +512,10 @@ cannot fail.
   - `allow` (`ok` -> Allowed, `error` -> Rejected, `ignored` -> Ignored,
     unknown atom -> UnexpectedReply, non-atom reply -> UnexpectedReply,
     tuple reply -> UnexpectedReply).
+  - `setopts` (`ok` -> Ok, `ignored` -> Ignored, `{error, Reason}` ->
+    Error(Reason) for `noconnection` / posix / `enotsup`, non-atom
+    `Reason` -> UnexpectedReply, wrong tuple tag -> UnexpectedReply,
+    unknown atom -> UnexpectedReply, bare integer -> UnexpectedReply).
 - Differential oracle (ADR 0008 + ADR 0017): committed under
   `crates/erly-net-kernel/tests/fixtures/net_kernel_oracle.toml`.
   16 scenarios covering all six BIF decoders: nodename Named/Ignored,
@@ -514,22 +564,33 @@ not panics. No DoS hardening, no adversarial-input expectations.
   and assert the `(module, function, args)` shape directly. Sans-io.
   `set_net_ticktime` additionally pins the three integer-width tiers
   (SmallInteger/Integer/BigInt); `allow` pins the node-atom-list encoding
-  and the empty-list no-op form.
+  and the empty-list no-op form; `setopts` pins the two-arg
+  `[NodeOrNew, OptList]` shape for both the `new` and named-node targets
+  and the empty-option-list `[]` form.
 - **Unit tests of decoders** (`tests/decoding.rs`): construct reply
   `Term` values directly and call `parse_*_reply` functions; assert typed
   results and per-error-variant shape. Sans-io; no `Adapter`, no
-  `NetKernelClient`. All six BIFs covered including `allowed/0`'s
-  three reply shapes (Open, Restricted, Ignored) and malformed inputs.
+  `NetKernelClient`. All seven BIFs covered including `allowed/0`'s
+  three reply shapes (Open, Restricted, Ignored), `setopts/2`'s
+  `ok` / `{error, Reason}` / `ignored` shapes (with a non-atom `Reason`
+  rejected as `UnexpectedReply`), and malformed inputs. Each decoder's
+  `is_badrpc` detection is covered in the "BadRpc detection" section.
 - **Blocking-driven invariants** (in `erly-net-kernel-blocking::tests::
   lifecycle` / `reply_unwrapping`): mock-adapter tests cover lifecycle
   invariants and reply-shape envelopes for each BIF, including
-  `allowed()`, `set_net_ticktime()`, and `allow()`.
+  `allowed()`, `set_net_ticktime()`, `allow()`, and `setopts()`.
 - **Real-OTP integration** (in `erly-net-kernel-blocking::tests::realotp`):
-  end-to-end against an `OtpFixture` ephemeral node, covering all six
-  BIFs. `set_net_ticktime` only ever increases the fixture's tick time
-  (Unchanged for the current value, then ChangeInitiated for a strictly
-  higher value); `allow` uses the empty-list no-op form. The `-blocking`
-  crate inherits oracle discipline per ADR 0016 (adapter-crate carve-out).
+  end-to-end against an `OtpFixture` ephemeral node, covering the six
+  single-node-oracle-able BIFs. `set_net_ticktime` only ever increases the
+  fixture's tick time (Unchanged for the current value, then
+  ChangeInitiated for a strictly higher value); `allow` uses the empty-list
+  no-op form. `setopts` is **not** exercised here: a faithful probe needs a
+  second connected peer (target `new` persists into kernel config for the
+  peer's lifetime, and a named-node target mutates the very socket carrying
+  the RPC reply), the same 2-node-dist blocker as `connect_node` /
+  `disconnect`; its encode/decode is covered by the unit + mock tests
+  above. The `-blocking` crate inherits oracle discipline per ADR 0016
+  (adapter-crate carve-out).
 - **Differential oracle** (`tests/oracle.rs`, ADR 0008 + ADR 0017):
   drives `cargo xtask gen-net-kernel-oracle` to regenerate
   `tests/fixtures/net_kernel_oracle.toml` from the real OTP runtime.
@@ -543,8 +604,12 @@ not panics. No DoS hardening, no adversarial-input expectations.
   scenario; allow scenarios assert Allowed/Rejected/Ignored per scenario.
   The shortnames NameDomain path is covered
   by the hand-built unit tests; see the oracle source for rationale.
+  `setopts/2` has no oracle scenario: a faithful outcome requires a second
+  connected peer (see Real-OTP integration above), so `gen-net-kernel-oracle`
+  is unchanged by this BIF; its coverage is the unit + mock tests.
 - **Round-trip property tests** (`tests/proptest_round_trip.rs`): 6
-  proptest cases (256 each) covering all six BIF decoders:
+  proptest cases (256 each) covering the six query / ticktime / allow BIF
+  decoders:
   `nodename` (Named/Ignored), `get_net_ticktime` (Seconds/ChangingTo/
   Ignored), `allowed` (Open/Restricted/Ignored), `get_state`
   (both the `#{started => no}` single-key path and the full four-key
@@ -552,7 +617,9 @@ not panics. No DoS hardening, no adversarial-input expectations.
   OngoingChangeTo/Ignored), and `allow` (Allowed/Rejected/Ignored).
   Exercises the map-key dispatch in `get_state` and the
   `ongoing_change_to` tuple path in both `get_net_ticktime` and
-  `set_net_ticktime`.
+  `set_net_ticktime`. `setopts/2`'s round-trip (`ok` / `{error, Reason}` /
+  `ignored`) is covered by the encoding + decoding unit tests rather than a
+  proptest case.
 
 ## Runtime stance
 
@@ -570,10 +637,13 @@ the `net_kernel` codec.
 2. **Cluster delegation.** `erly-cluster` does not currently expose
    `net_kernel` verbs; the codec ships ready for that delegation when
    cluster's session surface widens.
-3. **`setopts/2` typed inet-option surface.** No crate in the workspace
-   currently types `inet:socket_setopt()`. If a future crate needs this
-   (e.g. an `erly-inet`-shaped dependency), `setopts/2` becomes
-   revisitable; see the Deferred entry above.
+3. **`setopts/2` typed inet-option surface (resolved).** Previously
+   deferred for want of a typed `inet:socket_setopt()` model; the
+   layer-3 `erly-inet-opts` crate (`InetOpt`, `opts_to_term`) now provides
+   it, and `setopts/2` is implemented. The remaining gap is oracle /
+   real-OTP coverage, which needs a second connected peer -- the same
+   2-node-dist blocker as `connect_node` / `disconnect` (question 4);
+   encode/decode is covered by unit + mock tests.
 4. **`connect_node/1` / `disconnect/1` multi-node oracle.** Both need a
    three-node oracle topology (controller + RPC target + a distinct third
    peer) that the current single/two-peer probe does not provision. If a
@@ -586,9 +656,11 @@ the `net_kernel` codec.
 - **No zero-arg helpers for the query BIFs.** The four query BIFs are
   zero-argument; their encoders take no parameters and directly return
   an `RpcEnvelope`. No helper constructors are needed (contrast with
-  `erly-supervisor`'s `sup_local` / `sup_pid`). The two mutation
-  encoders (`encode_set_net_ticktime_call`, `encode_allow_call`) take
-  typed arguments since the underlying BIFs are not zero-arity.
+  `erly-supervisor`'s `sup_local` / `sup_pid`). The three mutation
+  encoders (`encode_set_net_ticktime_call`, `encode_allow_call`,
+  `encode_setopts_call`) take typed arguments since the underlying BIFs are
+  not zero-arity; `setopts` draws its `&[InetOpt]` argument from the
+  layer-3 `erly-inet-opts` model rather than a raw `Vec<Term>`.
 - **`set_net_ticktime` always encodes the arity-2 form.** OTP's
   `set_net_ticktime/1` is a local-only convenience that expands to
   `set_net_ticktime/2` with `?DEFAULT_TRANSITION_PERIOD` (60,

@@ -9,6 +9,7 @@
 //! - [`NetTicktime`] -- the reply from `net_kernel:get_net_ticktime/0`.
 //! - [`NetTicktimeChange`] -- the reply from `net_kernel:set_net_ticktime/1,2`.
 //! - [`AllowOutcome`] -- the reply from `net_kernel:allow/1`.
+//! - [`SetoptsOutcome`] -- the reply from `net_kernel:setopts/2`.
 //!
 //! These types live in their own module so the codec (encoding.rs) and
 //! decoder (decoding.rs) can both import them without a circular dependency.
@@ -285,5 +286,53 @@ pub enum AllowOutcome {
     /// The `net_kernel` gen_server was unavailable; `request/1` fell
     /// through to `retry_request_maybe/1`, which returned the atom
     /// `ignored` for static-name nodes.
+    Ignored,
+}
+
+// ---------------------------------------------------------------------------
+// SetoptsOutcome
+// ---------------------------------------------------------------------------
+
+/// The reply from `net_kernel:setopts/2`.
+///
+/// OTP's `setopts(Node, Opts)` routes through `handle_call({setopts, new,
+/// Opts}, ...)` -> `setopts_new/3` when `Node` is the atom `new`, or
+/// `handle_call({setopts, Node, Opts}, ...)` -> `opts_node(setopts, ...)`
+/// for a connected node atom. The documented return is
+/// `ok | {error, Reason} | ignored` (spec `net_kernel.erl` lines
+/// 3001-3004):
+///
+/// - `ok` -- the options were applied. For `new`, this is returned once all
+///   listen sockets and pending connections accept the options
+///   (`setopts_new/3` / `setopts_new_1/3` aggregate the per-owner replies
+///   and reply `ok` when the last one lands -- `net_kernel.erl` lines
+///   3009-3084, `handle_async_response/4` lines 2968-2980). For a connected
+///   node it is the pass-through of `inet:setopts/2`'s `ok`.
+/// - `{error, Reason}` -- `Reason` is an `inet:posix()` atom,
+///   `noconnection` (the node was not connected -- `opts_node/5` lines
+///   3113-3128), or `enotsup` (a listen-socket module lacked `setopts` --
+///   `setopts_on_listen/2` lines 3021-3030).
+/// - `ignored` -- the local node is not alive; `request/1` fell through to
+///   `retry_request_maybe/1` (`net_kernel.erl` lines 745-771).
+///
+/// Reference: `lib/kernel/src/net_kernel.erl`:
+/// - `setopts/2` lines 3001-3007; spec lines 3001-3004
+/// - `handle_call({setopts, new, Opts}, ...)` lines 1312-1313
+/// - `handle_call({setopts, Node, Opts}, ...)` lines 1315-1316
+/// - `setopts_new/3` lines 3009-3019; `setopts_new_1/3` lines 3031-3084
+/// - `opts_node/5` lines 3113-3128
+/// - `handle_async_response/4` lines 2953-2980
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetoptsOutcome {
+    /// The options were applied successfully (`ok`).
+    Ok,
+    /// The peer returned `{error, Reason}`. `Reason` is an `inet:posix()`
+    /// atom, `noconnection` (`Node` was not a connected node), or `enotsup`
+    /// (a listen-socket module did not implement `setopts`). The atom is
+    /// preserved so callers can distinguish the cases.
+    Error(Atom),
+    /// The local node is not alive; `request/1` fell through to
+    /// `retry_request_maybe/1`, which returned the atom `ignored` for
+    /// static-name nodes.
     Ignored,
 }

@@ -24,10 +24,12 @@ the async connection-driving wrapper:
   non-default transport (TLS, bespoke); also backs `MockAsyncAdapter`
   unit tests.
 - One typed async method per BIF: four queries (`nodename`, `get_state`,
-  `get_net_ticktime`, `allowed`) and two mutations (`set_net_ticktime`,
-  `allow`). Each encodes via the sans-io sibling's encoder, drives the
-  async RPC round trip via `AsyncClient::run_rpc`, and decodes the reply via
-  the sibling's decoder.
+  `get_net_ticktime`, `allowed`) and three mutations (`set_net_ticktime`,
+  `allow`, `setopts`). Each encodes via the sans-io sibling's encoder,
+  drives the async RPC round trip via `AsyncClient::run_rpc`, and decodes
+  the reply via the sibling's decoder. `setopts` takes a typed `&[InetOpt]`
+  (from `erly-inet-opts`, re-exported through the codec) plus the target
+  node atom (or `new`).
 - `NetKernelClientError` -- the async error type, mirroring the blocking
   sibling's variants with `DistTokioError` in place of `DistBlockingError`
   and `DriverGone` added for async driver-task failure. Implements
@@ -42,7 +44,7 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 
 - `NetKernelClient<A: AsyncAdapter>` with the same BIF surface as the
   blocking sibling (`nodename`, `get_state`, `get_net_ticktime`, `allowed`,
-  `set_net_ticktime`, `allow`).
+  `set_net_ticktime`, `allow`, `setopts`).
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
 - Async connect via `erly-erldist-tokio`.
@@ -74,14 +76,19 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 ### Deferred (with engineering reason)
 
 - **Mutation BIFs the codec defers.** `connect_node/1`, `disconnect/1`,
-  `setopts/2`, `start/1,2`, `stop/0` are deferred in the codec
+  `start/1,2`, `stop/0` are deferred in the codec
   (`erly-net-kernel`) with concrete engineering blockers (needs-second-
-  node topology for `connect_node`/`disconnect`, no typed
-  `inet:socket_setopt()` surface for `setopts`, self-defeating-over-dist
+  node topology for `connect_node`/`disconnect`, self-defeating-over-dist
   / trivial-error-only oracle for `start`/`stop`). See that crate's
   Deferred section for the full reasoning. This wrapper inherits the
   deferral; a corresponding async method lands here when the codec
   ships the BIF.
+- **`setopts` real-OTP coverage.** The `setopts` async method is
+  **shipped** (encode + decode + `MockAsyncAdapter` reply-unwrapping
+  tests), but its realotp / oracle coverage is deferred on the
+  2-node-dist blocker: a faithful probe needs a second connected peer.
+  Same blocker class as `connect_node` / `disconnect`. See the codec's
+  Test strategy for detail.
 - **`nodes_info/0` async method.** Inherits the codec's deferral:
   the codec cannot decode the opaque `#net_address{}` record without
   committed fixtures from a peer whose address shape has been
@@ -91,11 +98,12 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 
 ## Definition of done for v0.1
 
-- All six async methods (`nodename`, `get_state`, `get_net_ticktime`,
-  `allowed`, `set_net_ticktime`, `allow`) round-trip end-to-end via
-  `MockAsyncAdapter`.
+- All seven async methods (`nodename`, `get_state`, `get_net_ticktime`,
+  `allowed`, `set_net_ticktime`, `allow`, `setopts`) round-trip end-to-end
+  via `MockAsyncAdapter`.
 - Reply-unwrapping tests cover the happy and malformed paths for each BIF
-  (in `tests/reply_unwrapping.rs`).
+  (in `tests/reply_unwrapping.rs`), including `setopts` (`Ok` /
+  `Error(noconnection)` / `Ignored` / `UnexpectedReply`).
 - Live-only error variants are exercised: adapter send error surfaces as
   `NodeDown` (async tier drains wakers before returning), `BadRpc` envelope
   is caught and mapped, `DriverGone` variant exists and displays correctly.
@@ -135,11 +143,12 @@ microseconds. Benchmarks not earned (deferred-with-trigger per ADR 0015).
   async-drive-loop surface:
   - Happy-path "reply through async drive loop" sanity tests per BIF,
     including `set_net_ticktime`'s three success outcomes
-    (Unchanged/ChangeInitiated/OngoingChangeTo) and `allow`'s three
-    outcomes (Allowed/Rejected/Ignored).
+    (Unchanged/ChangeInitiated/OngoingChangeTo), `allow`'s three
+    outcomes (Allowed/Rejected/Ignored), and `setopts`'s
+    Ok/Error/Ignored outcomes.
   - Malformed reply paths (non-atom nodename, non-map get_state, bad
     get_net_ticktime tuple, bad allowed reply, bad set_net_ticktime
-    reply, bad allow reply).
+    reply, bad allow reply, bad setopts reply).
   - Live-only failure variants: adapter send error (`build_failing_live`
     surfaces as `NodeDown` via waker drain), `BadRpc` envelope mapping,
     display assertions.

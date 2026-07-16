@@ -11,8 +11,9 @@
 
 use erly_etf::Term;
 use erly_net_kernel::{
-    RpcEnvelope, encode_allow_call, encode_allowed_call, encode_get_net_ticktime_call,
-    encode_get_state_call, encode_nodename_call, encode_set_net_ticktime_call,
+    Active, InetOpt, RpcEnvelope, encode_allow_call, encode_allowed_call,
+    encode_get_net_ticktime_call, encode_get_state_call, encode_nodename_call,
+    encode_set_net_ticktime_call, encode_setopts_call,
 };
 use erly_symbols::Atom;
 
@@ -307,5 +308,109 @@ fn allow_label() {
 #[test]
 fn allow_envelope_is_clone() {
     let env: RpcEnvelope = encode_allow_call(vec![]);
+    let _clone = env.clone();
+}
+
+// ---------------------------------------------------------------------------
+// setopts
+// ---------------------------------------------------------------------------
+
+#[test]
+fn setopts_module_and_function() {
+    let env = encode_setopts_call(Atom::known("new"), &[]);
+    assert_eq!(env.module.as_str(), "net_kernel");
+    assert_eq!(env.function.as_str(), "setopts");
+}
+
+#[test]
+fn setopts_label() {
+    let env = encode_setopts_call(Atom::known("new"), &[]);
+    assert_eq!(env.label, "net_kernel:setopts");
+}
+
+/// `setopts(new, [{nodelay, true}])` -- args is `[new, [{nodelay, true}]]`.
+#[test]
+fn setopts_new_args_shape() {
+    let env = encode_setopts_call(Atom::known("new"), &[InetOpt::NoDelay(true)]);
+    match env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(*tail, Term::Nil);
+            assert_eq!(elements.len(), 2, "setopts/2 takes two args");
+            // First arg: the `new` target atom.
+            assert_eq!(elements[0], Term::Atom(Atom::known("new")));
+            // Second arg: the option list `[{nodelay, true}]`.
+            match &elements[1] {
+                Term::List {
+                    elements: opts,
+                    tail: opts_tail,
+                } => {
+                    assert_eq!(**opts_tail, Term::Nil);
+                    assert_eq!(opts.len(), 1);
+                    assert_eq!(
+                        opts[0],
+                        Term::Tuple(vec![
+                            Term::Atom(Atom::known("nodelay")),
+                            Term::Atom(Atom::known("true")),
+                        ])
+                    );
+                }
+                other => panic!("expected an option list, got {other:?}"),
+            }
+        }
+        other => panic!("expected a two-element list, got {other:?}"),
+    }
+}
+
+/// `setopts(somenode, [{active, once}, {buffer, 65536}])` -- the node atom is
+/// the first arg and the option list carries the encoded options.
+#[test]
+fn setopts_named_node_args_shape() {
+    let env = encode_setopts_call(
+        Atom::known("peer@host"),
+        &[InetOpt::Active(Active::Once), InetOpt::Buffer(65536)],
+    );
+    match env.args {
+        Term::List { elements, .. } => {
+            assert_eq!(elements[0], Term::Atom(Atom::known("peer@host")));
+            match &elements[1] {
+                Term::List { elements: opts, .. } => {
+                    assert_eq!(opts.len(), 2);
+                    assert_eq!(
+                        opts[0],
+                        Term::Tuple(vec![
+                            Term::Atom(Atom::known("active")),
+                            Term::Atom(Atom::known("once")),
+                        ])
+                    );
+                    // {buffer, 65536} -- the value is an integer term.
+                    match &opts[1] {
+                        Term::Tuple(fields) => {
+                            assert_eq!(fields[0], Term::Atom(Atom::known("buffer")));
+                        }
+                        other => panic!("expected a {{buffer, _}} tuple, got {other:?}"),
+                    }
+                }
+                other => panic!("expected an option list, got {other:?}"),
+            }
+        }
+        other => panic!("expected a two-element list, got {other:?}"),
+    }
+}
+
+/// An empty option list encodes as the empty list `[]` (`Term::Nil`).
+#[test]
+fn setopts_empty_opts_is_nil_second_arg() {
+    let env = encode_setopts_call(Atom::known("peer@host"), &[]);
+    match env.args {
+        Term::List { elements, .. } => {
+            assert_eq!(elements[1], Term::Nil, "empty opts encode as []");
+        }
+        other => panic!("expected a list, got {other:?}"),
+    }
+}
+
+#[test]
+fn setopts_envelope_is_clone() {
+    let env: RpcEnvelope = encode_setopts_call(Atom::known("new"), &[InetOpt::NoDelay(true)]);
     let _clone = env.clone();
 }
