@@ -2276,15 +2276,15 @@ pub fn apply_events_to_table(
                 }
             }
 
-            // BusyDistPort / SuspendDistSender / ResumeDistSenders are all
-            // OUTBOUND-origin back-pressure events (a local sender crossed, or a
-            // peer's queue drained below, the +zdbbl limit); they are produced by
-            // the `PeerConnection::take_busy_dist_*` drains on the send path and
-            // applied by the scheduler's `apply_dist_events`, never decoded from
-            // an inbound wire frame. None can reach this inbound-apply path.
+            // These are scheduler-internal events, not decoded inbound wire
+            // operations. The busy events originate on the outbound send path;
+            // SpawnNodeDown is derived from a coordinator-owned NodeDown so
+            // sibling shards can retire their process-owned spawn state. None
+            // can reach this legacy direct-apply path.
             DistEvent::BusyDistPort { .. }
             | DistEvent::SuspendDistSender { .. }
-            | DistEvent::ResumeDistSenders { .. } => {}
+            | DistEvent::ResumeDistSenders { .. }
+            | DistEvent::SpawnNodeDown { .. } => {}
         }
     }
     outcome

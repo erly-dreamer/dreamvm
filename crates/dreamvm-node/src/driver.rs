@@ -12,7 +12,7 @@ use std::time::Duration;
 use dreamvm_process::{
     OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit,
     PendingDistLink, PendingDistLinkExit, PendingDistMonitor, PendingDistRelationshipNoproc,
-    PendingDistUnlink,
+    PendingDistSpawnLink, PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
 };
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient};
 use dreamvm_sched::{RunResult, Scheduler};
@@ -33,6 +33,25 @@ pub(crate) struct DetachedDistSend {
     trace_token: Option<dreamvm_term::OffHeapTerm>,
 }
 
+/// Scheduler-independent form of distributed-spawn link reconciliation.
+///
+/// The process-layer intent keeps an exit reason as a process-owned `Term` so
+/// the primary scheduler can collect it normally. A worker must detach that
+/// reason before handing the intent to the distribution coordinator.
+pub(crate) struct DetachedDistSpawnLink {
+    peer_node: NodeName,
+    requester: erly_symbols::Pid,
+    child: erly_symbols::Pid,
+    outcome: DetachedDistSpawnLinkOutcome,
+}
+
+pub(crate) enum DetachedDistSpawnLinkOutcome {
+    /// Reconcile the successful remote child with the requester's local link.
+    Bind,
+    /// Tear down the remote relationship with this detached exit reason.
+    Exit(dreamvm_term::OffHeapTerm),
+}
+
 /// One scheduler-independent outbound operation from a sibling worker.
 ///
 /// The variants follow the same ordering as [`DreamNode::drive_scheduler_once`]:
@@ -46,9 +65,31 @@ pub(crate) enum WorkerDistOp {
     Sends(Vec<DetachedDistSend>),
     Demonitors(Vec<PendingDistDemonitor>),
     Exits(Vec<PendingDistExit>),
+    SpawnRequests(Vec<PendingDistSpawnRequest>),
+    SpawnReplies(Vec<PendingDistSpawnReply>),
+    SpawnLinks(Vec<DetachedDistSpawnLink>),
     RelationshipNoprocs(Vec<PendingDistRelationshipNoproc>),
     LinkExits(Vec<PendingDistLinkExit>),
     Unlinks(Vec<PendingDistUnlink>),
+}
+
+pub(crate) fn detach_dist_spawn_links(
+    pending: Vec<PendingDistSpawnLink>,
+) -> Vec<DetachedDistSpawnLink> {
+    pending
+        .into_iter()
+        .map(|entry| DetachedDistSpawnLink {
+            peer_node: entry.peer_node,
+            requester: entry.requester,
+            child: entry.child,
+            outcome: match entry.outcome {
+                dreamvm_process::DistSpawnLinkOutcome::Bind => DetachedDistSpawnLinkOutcome::Bind,
+                dreamvm_process::DistSpawnLinkOutcome::Exit(reason) => {
+                    DetachedDistSpawnLinkOutcome::Exit(dreamvm_term::OffHeapTerm::detach(&reason))
+                }
+            },
+        })
+        .collect()
 }
 
 pub(crate) fn detach_dist_sends(
@@ -987,6 +1028,15 @@ async fn flush_pending_dist_spawn_requests(node: &mut DreamNode, scheduler: &mut
     let pending = scheduler
         .process_table_mut()
         .take_pending_dist_spawn_requests();
+    flush_dist_spawn_requests(node, pending, scheduler).await;
+}
+
+/// Send distributed-spawn requests collected from any scheduler worker.
+pub(crate) async fn flush_dist_spawn_requests(
+    node: &mut DreamNode,
+    pending: Vec<PendingDistSpawnRequest>,
+    scheduler: &mut Scheduler,
+) {
     if pending.is_empty() {
         return;
     }
@@ -1094,6 +1144,14 @@ async fn flush_pending_dist_spawn_req_replies(node: &mut DreamNode, scheduler: &
     let pending = scheduler
         .process_table_mut()
         .take_pending_dist_spawn_req_replies();
+    flush_dist_spawn_replies(node, pending).await;
+}
+
+/// Send distributed-spawn replies collected from any scheduler worker.
+pub(crate) async fn flush_dist_spawn_replies(
+    node: &mut DreamNode,
+    pending: Vec<PendingDistSpawnReply>,
+) {
     if pending.is_empty() {
         return;
     }
@@ -1140,30 +1198,73 @@ async fn flush_pending_dist_spawn_links(node: &mut DreamNode, scheduler: &mut Sc
         .process_table_mut()
         .take_pending_dist_spawn_links();
     for entry in pending {
-        match entry.outcome {
-            dreamvm_process::DistSpawnLinkOutcome::Exit(reason) => {
-                match node
-                    .send_spawn_link_exit(&entry.peer_node, &entry.requester, &entry.child, &reason)
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(error) => tracing::debug!(
-                        target: "dreamvm_node::dist_spawn_link",
-                        peer_node = %entry.peer_node,
-                        %error,
-                        "spawn link cleanup exit could not be sent"
-                    ),
-                }
+        flush_dist_spawn_link(
+            node,
+            DetachedDistSpawnLink {
+                peer_node: entry.peer_node,
+                requester: entry.requester,
+                child: entry.child,
+                outcome: match entry.outcome {
+                    dreamvm_process::DistSpawnLinkOutcome::Bind => {
+                        DetachedDistSpawnLinkOutcome::Bind
+                    }
+                    dreamvm_process::DistSpawnLinkOutcome::Exit(reason) => {
+                        DetachedDistSpawnLinkOutcome::Exit(dreamvm_term::OffHeapTerm::detach(
+                            &reason,
+                        ))
+                    }
+                },
+            },
+            scheduler,
+        )
+        .await;
+    }
+}
+
+/// Reconcile distributed-spawn links collected from a scheduler worker.
+pub(crate) async fn flush_dist_spawn_links(
+    node: &mut DreamNode,
+    pending: Vec<DetachedDistSpawnLink>,
+    scheduler: &mut Scheduler,
+) {
+    for entry in pending {
+        flush_dist_spawn_link(node, entry, scheduler).await;
+    }
+}
+
+async fn flush_dist_spawn_link(
+    node: &mut DreamNode,
+    entry: DetachedDistSpawnLink,
+    scheduler: &mut Scheduler,
+) {
+    match entry.outcome {
+        DetachedDistSpawnLinkOutcome::Exit(reason) => {
+            match node
+                .send_spawn_link_exit(
+                    &entry.peer_node,
+                    &entry.requester,
+                    &entry.child,
+                    reason.as_term(),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(error) => tracing::debug!(
+                    target: "dreamvm_node::dist_spawn_link",
+                    peer_node = %entry.peer_node,
+                    %error,
+                    "spawn link cleanup exit could not be sent"
+                ),
             }
-            dreamvm_process::DistSpawnLinkOutcome::Bind => {
-                if !node.bind_spawn_reply_link(&entry.peer_node, &entry.requester, &entry.child) {
-                    deliver_noconnection_link_exit(&entry.requester, &entry.child, scheduler);
-                    tracing::trace!(
-                        target: "dreamvm_node::dist_spawn_link",
-                        peer_node = %entry.peer_node,
-                        "spawn reply link arrived after disconnect; queued local noconnection exit"
-                    );
-                }
+        }
+        DetachedDistSpawnLinkOutcome::Bind => {
+            if !node.bind_spawn_reply_link(&entry.peer_node, &entry.requester, &entry.child) {
+                deliver_noconnection_link_exit(&entry.requester, &entry.child, scheduler);
+                tracing::trace!(
+                    target: "dreamvm_node::dist_spawn_link",
+                    peer_node = %entry.peer_node,
+                    "spawn reply link arrived after disconnect; queued local noconnection exit"
+                );
             }
         }
     }

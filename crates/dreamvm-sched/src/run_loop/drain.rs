@@ -2068,6 +2068,24 @@ impl Scheduler {
                 .pending_dist_demonitors
                 .iter()
                 .any(|entry| &entry.watcher == pid)
+            || self
+                .kernel
+                .table
+                .pending_dist_spawn_requests
+                .iter()
+                .any(|entry| &entry.from == pid)
+            || self
+                .kernel
+                .table
+                .pending_dist_spawn_links
+                .iter()
+                .any(|entry| &entry.requester == pid)
+            || self
+                .kernel
+                .table
+                .pending_dist_spawn_req_replies
+                .iter()
+                .any(|entry| entry.result.as_ref() == Some(pid))
     }
 
     /// Grant a migration request while holding the victim scheduler's state.
@@ -4921,6 +4939,19 @@ impl Scheduler {
                     link_pairs,
                     local_monitors,
                 } => {
+                    // Spawn reply state follows its requester across scheduler
+                    // shards, while the connection's NodeDown snapshot enters
+                    // through the primary scheduler. Resolve that process-owned
+                    // state on every sibling without duplicating the broader
+                    // link/monitor/observer fan-out below.
+                    if self.kernel.table.scheduler_home() == Some(0)
+                        && let Some(routes) = self.io.dist_inbox_routes.as_ref()
+                    {
+                        for (destination, notify) in routes.iter().skip(1) {
+                            destination.push(DistEvent::SpawnNodeDown { node: node.clone() });
+                            notify.notify_one();
+                        }
+                    }
                     // A name-target monitor can already have reached its
                     // selected process while its connection-table bind is
                     // still queued on the coordinator. The connection cannot
@@ -5097,6 +5128,11 @@ impl Scheduler {
                     if let Some(requester) = reply.delivered_to {
                         self.pool.wake(requester);
                     }
+                }
+
+                DistEvent::SpawnNodeDown { node } => {
+                    self.kernel.table.drop_dist_spawn_cleanup_for_node(&node);
+                    self.kernel.table.resolve_dist_spawn_nodedown(&node);
                 }
 
                 DistEvent::BusyDistPort { sus_pid, dist_port } => {
@@ -7964,6 +8000,74 @@ mod migration_locality_tests {
             .process_table_mut()
             .take_pending_dist_demonitors();
         assert!(!scheduler.holds_scheduler_local_state(&watcher));
+    }
+
+    #[test]
+    fn unpublished_distributed_spawn_lifecycle_pins_its_local_owner() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let requester = scheduler.process_table_mut().spawn(Default::default());
+        let child = scheduler.process_table_mut().spawn(Default::default());
+        let remote_requester = ErlPid::new(Atom::known("peer@host"), 7, 0, 1);
+        let remote_child = ErlPid::new(Atom::known("peer@host"), 8, 0, 1);
+        let request_ref = reference(73);
+        let peer = NodeName::parse("peer@host").unwrap();
+
+        scheduler
+            .process_table_mut()
+            .pending_dist_spawn_requests
+            .push(dreamvm_process::PendingDistSpawnRequest {
+                target_node: peer.clone(),
+                from: requester.clone(),
+                group_leader: requester.clone(),
+                module: Atom::known("erlang"),
+                function: Atom::known("node"),
+                arity: 0,
+                args: dreamvm_term::OffHeapTerm::detach(&Term::nil()),
+                request_ref: request_ref.clone(),
+                link: true,
+                monitor: false,
+            });
+        assert!(scheduler.holds_scheduler_local_state(&requester));
+        scheduler
+            .process_table_mut()
+            .take_pending_dist_spawn_requests();
+        assert!(!scheduler.holds_scheduler_local_state(&requester));
+
+        scheduler
+            .process_table_mut()
+            .pending_dist_spawn_links
+            .push(dreamvm_process::PendingDistSpawnLink {
+                peer_node: peer.clone(),
+                requester: requester.clone(),
+                child: remote_child,
+                outcome: dreamvm_process::DistSpawnLinkOutcome::Bind,
+            });
+        assert!(scheduler.holds_scheduler_local_state(&requester));
+        scheduler
+            .process_table_mut()
+            .take_pending_dist_spawn_links();
+        assert!(!scheduler.holds_scheduler_local_state(&requester));
+
+        scheduler
+            .process_table_mut()
+            .pending_dist_spawn_req_replies
+            .push(dreamvm_process::PendingDistSpawnReply {
+                peer_node: peer,
+                to: remote_requester,
+                request_id: request_ref,
+                result: Some(child.clone()),
+                error_reason: String::new(),
+                link_setup: true,
+                monitor_setup: false,
+            });
+        assert!(scheduler.holds_scheduler_local_state(&child));
+        scheduler
+            .process_table_mut()
+            .take_pending_dist_spawn_req_replies();
+        assert!(!scheduler.holds_scheduler_local_state(&child));
     }
 
     #[test]

@@ -604,6 +604,18 @@ pub enum DistEvent {
         monitor: bool,
     },
 
+    /// A peer disconnected while scheduler-local distributed-spawn requests
+    /// may still be waiting for replies on this shard.
+    ///
+    /// The primary scheduler derives this from [`Self::NodeDown`] and fans it
+    /// out to sibling shards. It is intentionally limited to spawn state; the
+    /// remaining link, monitor, and node-observer fan-out retains its own
+    /// connection snapshot and broader node-down protocol.
+    SpawnNodeDown {
+        /// The peer whose outstanding spawn requests can no longer reply.
+        node: NodeName,
+    },
+
     /// A local process crossed a peer's `+zdbbl` distribution output-queue busy
     /// limit and (in OTP) suspends until the queue drains.
     ///
@@ -740,6 +752,7 @@ impl DistEvent {
             | Self::DemonitorPName { .. }
             | Self::AliasSend { .. }
             | Self::SpawnRequest { .. }
+            | Self::SpawnNodeDown { .. }
             | Self::ResumeDistSenders { .. }
             | Self::NodeDown { .. } => None,
         }

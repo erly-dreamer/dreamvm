@@ -299,14 +299,15 @@ mod multi_scheduler_tests {
         SchedulerRuntimeService, SchedulerTopology, ShutdownOutcome, Vm, VmConfig, runtime_assembly,
     };
     use dreamvm_process::{
-        DistExitTarget, MonitorObject, PendingDistDemonitor, PendingDistExit, PendingDistLink,
-        PendingDistMonitor, PendingDistUnlink, Process, ProcessStatus, SpawnOpts,
+        DistExitTarget, DistSpawnCleanupState, DistSpawnReplyState, ExitReason, MonitorObject,
+        PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistMonitor,
+        PendingDistSpawnRequest, PendingDistUnlink, Process, ProcessStatus, SpawnOpts,
         signal_queue::Signal,
     };
     use dreamvm_resources::{DistInbox, connect_queue::ConnectReq};
     use dreamvm_sched::Scheduler;
     use dreamvm_term::{OffHeapTerm, Pid as DreamPid, ReprView, Term};
-    use erly_erldist::AltactTarget;
+    use erly_erldist::{AltactTarget, SpawnOption, SpawnReplyFlags, SpawnResult};
     use erly_erldist_tokio::{
         AsyncAdapter, ConnectOptions, DFlag, DistEvent, DistMessage, HandshakeIdentity,
         HandshakeRole, connect,
@@ -389,6 +390,39 @@ mod multi_scheduler_tests {
         worker: bool,
         watcher: Option<Pid>,
         reported_down: bool,
+    }
+
+    struct SpawnRequestProducer {
+        trigger: Arc<AtomicBool>,
+        target_node: NodeName,
+        setup: mpsc::Sender<(u32, Pid, Ref)>,
+        reply: mpsc::Sender<(u32, String)>,
+        worker: bool,
+        requester: Option<(Pid, Ref)>,
+        reported_reply: bool,
+    }
+
+    struct InboundSpawnProducer {
+        trigger: Arc<AtomicBool>,
+        exit_child: Arc<AtomicBool>,
+        requester: Pid,
+        request_ref: Ref,
+        spawned: mpsc::Sender<(u32, Pid)>,
+        worker: bool,
+        queued: bool,
+        child: Option<Pid>,
+        exited: bool,
+    }
+
+    struct AbandonedSpawnProducer {
+        trigger: Arc<AtomicBool>,
+        abandon: Arc<AtomicBool>,
+        target_node: NodeName,
+        setup: mpsc::Sender<(u32, Pid, Ref)>,
+        abandoned: mpsc::Sender<u32>,
+        worker: bool,
+        requester: Option<(Pid, Ref)>,
+        cleanup_recorded: bool,
     }
 
     struct InboundNameMonitorTarget {
@@ -1193,6 +1227,315 @@ mod multi_scheduler_tests {
         }
     }
 
+    impl SchedulerRuntimeService for SpawnRequestProducer {
+        fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+            Some(Box::new(Self {
+                trigger: Arc::clone(&self.trigger),
+                target_node: self.target_node.clone(),
+                setup: self.setup.clone(),
+                reply: self.reply.clone(),
+                worker: true,
+                requester: None,
+                reported_reply: false,
+            }))
+        }
+
+        fn drive(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+            if !self.worker || !self.trigger.load(Ordering::Acquire) {
+                return;
+            }
+
+            if self.requester.is_none() {
+                let requester = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                scheduler
+                    .process_table_mut()
+                    .get_mut(&requester)
+                    .expect("new spawn requester remains resident on scheduler 2")
+                    .status = ProcessStatus::Suspended;
+                let request_ref =
+                    Ref::new("nonode@nohost".parse().unwrap(), 0, &[81]).expect("valid ref");
+                assert!(scheduler.process_table_mut().record_dist_spawn_reply_state(
+                    &requester,
+                    request_ref.clone(),
+                    DistSpawnReplyState {
+                        peer_node: self.target_node.clone(),
+                        reply_tag: OffHeapTerm::detach(&Term::atom(Atom::known(
+                            "worker_spawn_reply"
+                        ))),
+                        no_smsg: false,
+                        no_emsg: false,
+                        link: false,
+                        monitor: false,
+                        monitor_tag: None,
+                    },
+                ));
+                scheduler
+                    .process_table_mut()
+                    .pending_dist_spawn_requests
+                    .push(PendingDistSpawnRequest {
+                        target_node: self.target_node.clone(),
+                        from: requester.clone(),
+                        group_leader: requester.clone(),
+                        module: Atom::known("erlang"),
+                        function: Atom::known("node"),
+                        arity: 0,
+                        args: OffHeapTerm::detach(&Term::nil()),
+                        request_ref: request_ref.clone(),
+                        link: false,
+                        monitor: false,
+                    });
+                self.setup
+                    .send((
+                        scheduler.scheduler_id().get(),
+                        requester.clone(),
+                        request_ref.clone(),
+                    ))
+                    .expect("test still awaits worker spawn setup");
+                self.requester = Some((requester, request_ref));
+            }
+
+            if self.reported_reply {
+                return;
+            }
+            let (requester, request_ref) = self.requester.as_ref().expect("request initialized");
+            let status = scheduler
+                .process_table()
+                .get(requester)
+                .into_iter()
+                .flat_map(|process| process.inbox.message_iter())
+                .find_map(|message| {
+                    let ReprView::Tuple(parts) = message.view() else {
+                        return None;
+                    };
+                    if parts.len() != 4
+                        || !matches!(parts[0].view(), ReprView::Atom(tag) if tag.atom().as_str() == "worker_spawn_reply")
+                        || !matches!(parts[1].view(), ReprView::Ref(ref_) if ref_.inner() == request_ref)
+                    {
+                        return None;
+                    }
+                    match parts[2].view() {
+                        ReprView::Atom(status) => Some(status.atom().as_str().to_owned()),
+                        _ => None,
+                    }
+                });
+            if let Some(status) = status {
+                self.reported_reply = true;
+                self.reply
+                    .send((scheduler.scheduler_id().get(), status))
+                    .expect("test still awaits worker spawn reply");
+            } else if !scheduler
+                .process_table()
+                .has_dist_spawn_reply_state(requester, request_ref)
+            {
+                self.reported_reply = true;
+                self.reply
+                    .send((
+                        scheduler.scheduler_id().get(),
+                        "reply_state_consumed_without_message".to_owned(),
+                    ))
+                    .expect("test still awaits worker spawn diagnosis");
+            }
+        }
+
+        fn begin_shutdown(
+            &mut self,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+
+        fn finish_shutdown(
+            self: Box<Self>,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+    }
+
+    impl SchedulerRuntimeService for InboundSpawnProducer {
+        fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+            Some(Box::new(Self {
+                trigger: Arc::clone(&self.trigger),
+                exit_child: Arc::clone(&self.exit_child),
+                requester: self.requester.clone(),
+                request_ref: self.request_ref.clone(),
+                spawned: self.spawned.clone(),
+                worker: true,
+                queued: false,
+                child: None,
+                exited: false,
+            }))
+        }
+
+        fn drive(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+            if !self.worker || !self.trigger.load(Ordering::Acquire) {
+                return;
+            }
+            if !self.queued {
+                self.queued = true;
+                scheduler
+                    .dist_inbox_sender()
+                    .push(dreamvm_resources::DistEvent::SpawnRequest {
+                        request_id: dreamvm_term::Ref::new(self.request_ref.clone()),
+                        from: DreamPid::new(self.requester.clone()),
+                        group_leader: DreamPid::new(self.requester.clone()),
+                        module: "erlang".to_owned(),
+                        function: "node".to_owned(),
+                        arity: 0,
+                        args: OffHeapTerm::detach(&Term::nil()),
+                        link: true,
+                        monitor: true,
+                    });
+                scheduler.dist_inbox_notify().notify_one();
+                return;
+            }
+
+            if self.child.is_none()
+                && let Some(child) = scheduler
+                    .process_table()
+                    .pending_dist_spawn_req_replies
+                    .iter()
+                    .find(|reply| reply.request_id == self.request_ref)
+                    .and_then(|reply| reply.result.clone())
+            {
+                self.spawned
+                    .send((scheduler.scheduler_id().get(), child.clone()))
+                    .expect("test still awaits the worker-owned spawn child");
+                self.child = Some(child);
+            }
+
+            if self.exit_child.load(Ordering::Acquire)
+                && !self.exited
+                && let Some(child) = self.child.as_ref()
+            {
+                self.exited = true;
+                scheduler.terminate_process(
+                    child,
+                    ExitReason::Abnormal(Term::atom(Atom::known("worker_child_finished"))),
+                );
+            }
+        }
+
+        fn begin_shutdown(
+            &mut self,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+
+        fn finish_shutdown(
+            self: Box<Self>,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+    }
+
+    impl SchedulerRuntimeService for AbandonedSpawnProducer {
+        fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+            Some(Box::new(Self {
+                trigger: Arc::clone(&self.trigger),
+                abandon: Arc::clone(&self.abandon),
+                target_node: self.target_node.clone(),
+                setup: self.setup.clone(),
+                abandoned: self.abandoned.clone(),
+                worker: true,
+                requester: None,
+                cleanup_recorded: false,
+            }))
+        }
+
+        fn drive(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+            if !self.worker || !self.trigger.load(Ordering::Acquire) {
+                return;
+            }
+            if self.requester.is_none() {
+                let requester = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                scheduler
+                    .process_table_mut()
+                    .get_mut(&requester)
+                    .expect("new spawn requester remains resident on scheduler 2")
+                    .status = ProcessStatus::Suspended;
+                let request_ref =
+                    Ref::new("nonode@nohost".parse().unwrap(), 0, &[83]).expect("valid ref");
+                assert!(scheduler.process_table_mut().record_dist_spawn_reply_state(
+                    &requester,
+                    request_ref.clone(),
+                    DistSpawnReplyState {
+                        peer_node: self.target_node.clone(),
+                        reply_tag: OffHeapTerm::detach(&Term::atom(Atom::known("spawn_reply"))),
+                        no_smsg: false,
+                        no_emsg: false,
+                        link: true,
+                        monitor: true,
+                        monitor_tag: None,
+                    },
+                ));
+                scheduler
+                    .process_table_mut()
+                    .pending_dist_spawn_requests
+                    .push(PendingDistSpawnRequest {
+                        target_node: self.target_node.clone(),
+                        from: requester.clone(),
+                        group_leader: requester.clone(),
+                        module: Atom::known("erlang"),
+                        function: Atom::known("node"),
+                        arity: 0,
+                        args: OffHeapTerm::detach(&Term::nil()),
+                        request_ref: request_ref.clone(),
+                        link: true,
+                        monitor: true,
+                    });
+                self.setup
+                    .send((
+                        scheduler.scheduler_id().get(),
+                        requester.clone(),
+                        request_ref.clone(),
+                    ))
+                    .expect("test still awaits worker spawn setup");
+                self.requester = Some((requester, request_ref));
+            }
+
+            if self.abandon.load(Ordering::Acquire) && !self.cleanup_recorded {
+                let (requester, request_ref) =
+                    self.requester.as_ref().expect("request initialized");
+                let state = scheduler
+                    .process_table_mut()
+                    .take_dist_spawn_reply_state(requester, request_ref)
+                    .expect("published request still owns reply state");
+                scheduler.process_table().record_dist_spawn_cleanup(
+                    requester.clone(),
+                    request_ref.clone(),
+                    DistSpawnCleanupState {
+                        peer_node: state.peer_node,
+                        link: state.link,
+                        monitor: state.monitor,
+                        abandoned: true,
+                        exit_reason: None,
+                    },
+                );
+                self.cleanup_recorded = true;
+                self.abandoned
+                    .send(scheduler.scheduler_id().get())
+                    .expect("test still awaits worker abandonment");
+            }
+        }
+
+        fn begin_shutdown(
+            &mut self,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+
+        fn finish_shutdown(
+            self: Box<Self>,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+    }
+
     fn unused_address() -> SocketAddr {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .expect("reserve an ephemeral address");
@@ -1411,6 +1754,638 @@ mod multi_scheduler_tests {
         );
 
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
+    fn named_runtime_routes_worker_spawn_request_and_reply() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let epmd = runtime
+            .block_on(EpmdLease::start(
+                EpmdStrategy::Embedded,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            ))
+            .expect("private EPMD starts");
+        let epmd_address = epmd.address();
+        let trigger = Arc::new(AtomicBool::new(false));
+        let (setup_tx, setup_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let producer_trigger = Arc::clone(&trigger);
+        let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
+        let config = runtime_assembly::attach_runtime_service(
+            VmConfig::new().scheduler_topology(topology),
+            move |_, _| {
+                Ok::<_, Infallible>(SpawnRequestProducer {
+                    trigger: Arc::clone(&producer_trigger),
+                    target_node: NodeName::parse(PEER).unwrap(),
+                    setup: setup_tx.clone(),
+                    reply: reply_tx.clone(),
+                    worker: false,
+                    requester: None,
+                    reported_reply: false,
+                })
+            },
+        );
+        let (control_tx, control_rx) = mpsc::sync_channel(1);
+        let named = NamedNodeConfig::new(NodeName::parse(NODE).unwrap(), COOKIE)
+            .epmd(EpmdStrategy::External, epmd_address)
+            .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .publish_control(control_tx);
+        let config = runtime_assembly::attach_runtime_service(config, move |scheduler, runtime| {
+            build_named_node(named.clone(), scheduler, runtime)
+        });
+        let vm = Vm::start_blocking(config).expect("internal two-worker named VM boots");
+        let control = control_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("named runtime publishes its control handle");
+
+        let mut peer = runtime.block_on(async {
+            connect(
+                &dreamvm_test_epmd::initiator_identity(PEER),
+                &NodeName::parse(NODE).unwrap(),
+                COOKIE,
+                &ConnectOptions {
+                    epmd_address,
+                    ..ConnectOptions::default()
+                },
+            )
+            .await
+            .expect("real distribution peer connects")
+        });
+        for _ in 0..50 {
+            if control
+                .connected_nodes(Duration::from_millis(100))
+                .is_ok_and(|nodes| nodes.iter().any(|node| node.as_str() == PEER))
+            {
+                break;
+            }
+        }
+
+        trigger.store(true, Ordering::Release);
+        let (worker, requester, local_ref) = setup_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker publishes its spawn request");
+        assert_eq!(worker, 2, "the spawn requester belongs to scheduler 2");
+
+        let (wire_ref, wire_requester) = runtime.block_on(async {
+            for _ in 0..100 {
+                for event in peer
+                    .poll_with_timeout(Duration::from_millis(50))
+                    .await
+                    .expect("real peer poll succeeds")
+                {
+                    if let DistEvent::Message(message) = event
+                        && let DistMessage::SpawnRequest {
+                            request_id,
+                            from,
+                            module,
+                            function,
+                            arity,
+                            ..
+                        } = *message
+                    {
+                        assert_eq!(module.as_str(), "erlang");
+                        assert_eq!(function.as_str(), "node");
+                        assert_eq!(arity, 0);
+                        return (request_id, from);
+                    }
+                }
+            }
+            panic!("peer never received the worker's SPAWN_REQUEST");
+        });
+        assert_eq!(wire_requester.id(), requester.id());
+        assert_eq!(wire_ref.ids(), local_ref.ids());
+
+        let remote_child = Pid::new(PEER.parse().unwrap(), 91, 0, 1);
+        runtime
+            .block_on(peer.send(DistMessage::SpawnReply {
+                request_id: wire_ref,
+                to: wire_requester,
+                flags: SpawnReplyFlags::from_raw(0),
+                result: SpawnResult::Spawned(remote_child),
+                trace_token: None,
+            }))
+            .expect("peer sends SPAWN_REPLY");
+        runtime.block_on(async {
+            for _ in 0..5 {
+                let events = peer
+                    .poll_with_timeout(Duration::from_millis(20))
+                    .await
+                    .expect("peer remains connected after SPAWN_REPLY");
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| matches!(event, DistEvent::Closed { .. })),
+                    "DREAM must not close a valid SPAWN_REPLY"
+                );
+            }
+        });
+        assert_eq!(
+            reply_rx
+                .recv_timeout(Duration::from_secs(7))
+                .expect("reply reaches its owner"),
+            (2, "ok".to_owned())
+        );
+
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+        let _ = runtime.block_on(peer.close());
+        runtime.block_on(epmd.shutdown());
+    }
+
+    #[test]
+    fn named_runtime_sends_worker_spawn_reply_before_child_teardown() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let epmd = runtime
+            .block_on(EpmdLease::start(
+                EpmdStrategy::Embedded,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            ))
+            .expect("private EPMD starts");
+        let epmd_address = epmd.address();
+        let requester = Pid::new(PEER.parse().unwrap(), 92, 0, 1);
+        let request_ref = Ref::new(PEER.parse().unwrap(), 1, &[82]).expect("valid ref");
+        let trigger = Arc::new(AtomicBool::new(false));
+        let exit_child = Arc::new(AtomicBool::new(false));
+        let (spawned_tx, spawned_rx) = mpsc::channel();
+        let producer_trigger = Arc::clone(&trigger);
+        let producer_exit = Arc::clone(&exit_child);
+        let producer_requester = requester.clone();
+        let producer_ref = request_ref.clone();
+        let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
+        let config = runtime_assembly::attach_runtime_service(
+            VmConfig::new().scheduler_topology(topology),
+            move |_, _| {
+                Ok::<_, Infallible>(InboundSpawnProducer {
+                    trigger: Arc::clone(&producer_trigger),
+                    exit_child: Arc::clone(&producer_exit),
+                    requester: producer_requester.clone(),
+                    request_ref: producer_ref.clone(),
+                    spawned: spawned_tx.clone(),
+                    worker: false,
+                    queued: false,
+                    child: None,
+                    exited: false,
+                })
+            },
+        );
+        let (control_tx, control_rx) = mpsc::sync_channel(1);
+        let named = NamedNodeConfig::new(NodeName::parse(NODE).unwrap(), COOKIE)
+            .epmd(EpmdStrategy::External, epmd_address)
+            .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .publish_control(control_tx);
+        let config = runtime_assembly::attach_runtime_service(config, move |scheduler, runtime| {
+            build_named_node(named.clone(), scheduler, runtime)
+        });
+        let vm = Vm::start_blocking(config).expect("internal two-worker named VM boots");
+        let control = control_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("named runtime publishes its control handle");
+        let mut peer = runtime.block_on(async {
+            connect(
+                &dreamvm_test_epmd::initiator_identity(PEER),
+                &NodeName::parse(NODE).unwrap(),
+                COOKIE,
+                &ConnectOptions {
+                    epmd_address,
+                    ..ConnectOptions::default()
+                },
+            )
+            .await
+            .expect("real distribution peer connects")
+        });
+        for _ in 0..50 {
+            if control
+                .connected_nodes(Duration::from_millis(100))
+                .is_ok_and(|nodes| nodes.iter().any(|node| node.as_str() == PEER))
+            {
+                break;
+            }
+        }
+
+        trigger.store(true, Ordering::Release);
+        let (worker, child) = spawned_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("scheduler applies the inbound spawn request");
+        assert_eq!(worker, 2, "the spawned child belongs to scheduler 2");
+
+        let (wire_child, mut saw_exit, mut saw_down) = runtime.block_on(async {
+            for _ in 0..100 {
+                let events = peer
+                    .poll_with_timeout(Duration::from_millis(50))
+                    .await
+                    .expect("real peer poll succeeds");
+                let mut reply_child = None;
+                let mut saw_exit = false;
+                let mut saw_down = false;
+                for event in events {
+                    if let DistEvent::Message(message) = event {
+                        match *message {
+                            DistMessage::SpawnReply {
+                                request_id,
+                                to,
+                                flags,
+                                result: SpawnResult::Spawned(wire_child),
+                                ..
+                            } if request_id == request_ref => {
+                                assert_eq!(to, requester);
+                                assert!(flags.link_setup);
+                                assert!(flags.monitor_setup);
+                                reply_child = Some(wire_child);
+                            }
+                            DistMessage::Exit { from, to, .. }
+                                if from.id() == child.id() && to == requester =>
+                            {
+                                assert!(
+                                    reply_child.is_some(),
+                                    "spawn reply must precede its child's link exit"
+                                );
+                                saw_exit = true;
+                            }
+                            DistMessage::MonitorPExit { ref_, .. } if ref_ == request_ref => {
+                                assert!(
+                                    reply_child.is_some(),
+                                    "spawn reply must precede its child's monitor exit"
+                                );
+                                saw_down = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(wire_child) = reply_child {
+                    return (wire_child, saw_exit, saw_down);
+                }
+            }
+            panic!("peer never received the worker's SPAWN_REPLY");
+        });
+        assert_eq!(wire_child.id(), child.id());
+
+        exit_child.store(true, Ordering::Release);
+        (saw_exit, saw_down) = runtime.block_on(async {
+            for _ in 0..100 {
+                for event in peer
+                    .poll_with_timeout(Duration::from_millis(50))
+                    .await
+                    .expect("real peer poll succeeds")
+                {
+                    if let DistEvent::Message(message) = event {
+                        match *message {
+                            DistMessage::Exit { from, to, .. }
+                                if from.id() == child.id() && to == requester =>
+                            {
+                                saw_exit = true;
+                            }
+                            DistMessage::MonitorPExit { ref_, .. } if ref_ == request_ref => {
+                                saw_down = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if saw_exit && saw_down {
+                    break;
+                }
+            }
+            (saw_exit, saw_down)
+        });
+        assert!(
+            saw_exit,
+            "child exit must follow the published spawn link (monitor down seen: {saw_down})"
+        );
+        assert!(
+            saw_down,
+            "child exit must notify the published spawn monitor"
+        );
+
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+        let _ = runtime.block_on(peer.close());
+        runtime.block_on(epmd.shutdown());
+    }
+
+    #[test]
+    fn named_runtime_cleans_up_worker_abandoned_spawn_after_late_reply() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let epmd = runtime
+            .block_on(EpmdLease::start(
+                EpmdStrategy::Embedded,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            ))
+            .expect("private EPMD starts");
+        let epmd_address = epmd.address();
+        let trigger = Arc::new(AtomicBool::new(false));
+        let abandon = Arc::new(AtomicBool::new(false));
+        let (setup_tx, setup_rx) = mpsc::channel();
+        let (abandoned_tx, abandoned_rx) = mpsc::channel();
+        let producer_trigger = Arc::clone(&trigger);
+        let producer_abandon = Arc::clone(&abandon);
+        let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
+        let config = runtime_assembly::attach_runtime_service(
+            VmConfig::new().scheduler_topology(topology),
+            move |_, _| {
+                Ok::<_, Infallible>(AbandonedSpawnProducer {
+                    trigger: Arc::clone(&producer_trigger),
+                    abandon: Arc::clone(&producer_abandon),
+                    target_node: NodeName::parse(PEER).unwrap(),
+                    setup: setup_tx.clone(),
+                    abandoned: abandoned_tx.clone(),
+                    worker: false,
+                    requester: None,
+                    cleanup_recorded: false,
+                })
+            },
+        );
+        let (control_tx, control_rx) = mpsc::sync_channel(1);
+        let named = NamedNodeConfig::new(NodeName::parse(NODE).unwrap(), COOKIE)
+            .epmd(EpmdStrategy::External, epmd_address)
+            .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .publish_control(control_tx);
+        let config = runtime_assembly::attach_runtime_service(config, move |scheduler, runtime| {
+            build_named_node(named.clone(), scheduler, runtime)
+        });
+        let vm = Vm::start_blocking(config).expect("internal two-worker named VM boots");
+        let control = control_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("named runtime publishes its control handle");
+        let mut peer = runtime.block_on(async {
+            connect(
+                &dreamvm_test_epmd::initiator_identity(PEER),
+                &NodeName::parse(NODE).unwrap(),
+                COOKIE,
+                &ConnectOptions {
+                    epmd_address,
+                    ..ConnectOptions::default()
+                },
+            )
+            .await
+            .expect("real distribution peer connects")
+        });
+        for _ in 0..50 {
+            if control
+                .connected_nodes(Duration::from_millis(100))
+                .is_ok_and(|nodes| nodes.iter().any(|node| node.as_str() == PEER))
+            {
+                break;
+            }
+        }
+
+        trigger.store(true, Ordering::Release);
+        let (worker, requester, local_ref) = setup_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker publishes its linked spawn request");
+        assert_eq!(worker, 2, "the spawn requester belongs to scheduler 2");
+        let (wire_ref, wire_requester) = runtime.block_on(async {
+            for _ in 0..100 {
+                for event in peer
+                    .poll_with_timeout(Duration::from_millis(50))
+                    .await
+                    .expect("real peer poll succeeds")
+                {
+                    if let DistEvent::Message(message) = event
+                        && let DistMessage::SpawnRequest {
+                            request_id,
+                            from,
+                            options,
+                            ..
+                        } = *message
+                    {
+                        assert!(options.contains(&SpawnOption::Link));
+                        assert!(options.contains(&SpawnOption::Monitor));
+                        return (request_id, from);
+                    }
+                }
+            }
+            panic!("peer never received the worker's linked SPAWN_REQUEST");
+        });
+        assert_eq!(wire_requester.id(), requester.id());
+        assert_eq!(wire_ref.ids(), local_ref.ids());
+
+        abandon.store(true, Ordering::Release);
+        assert_eq!(
+            abandoned_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker records late-reply cleanup"),
+            2
+        );
+        let remote_child = Pid::new(PEER.parse().unwrap(), 93, 0, 1);
+        runtime
+            .block_on(peer.send(DistMessage::SpawnReply {
+                request_id: wire_ref.clone(),
+                to: wire_requester.clone(),
+                flags: SpawnReplyFlags::from_raw(3),
+                result: SpawnResult::Spawned(remote_child.clone()),
+                trace_token: None,
+            }))
+            .expect("peer sends the late SPAWN_REPLY");
+
+        let (saw_demonitor, saw_abandoned_exit) = runtime.block_on(async {
+            let mut saw_demonitor = false;
+            let mut saw_abandoned_exit = false;
+            for _ in 0..100 {
+                for event in peer
+                    .poll_with_timeout(Duration::from_millis(50))
+                    .await
+                    .expect("real peer poll succeeds")
+                {
+                    if let DistEvent::Message(message) = event {
+                        match *message {
+                            DistMessage::DemonitorP { ref_, .. }
+                                if ref_.ids() == wire_ref.ids() =>
+                            {
+                                saw_demonitor = true;
+                            }
+                            DistMessage::Exit {
+                                from,
+                                to,
+                                reason: EtfTerm::Atom(reason),
+                                ..
+                            } if from.id() == requester.id()
+                                && to == remote_child
+                                && reason.as_str() == "abandoned" =>
+                            {
+                                saw_abandoned_exit = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if saw_demonitor && saw_abandoned_exit {
+                    break;
+                }
+            }
+            (saw_demonitor, saw_abandoned_exit)
+        });
+        assert!(
+            saw_demonitor,
+            "a late monitored success must remove the peer monitor (abandoned exit seen: {saw_abandoned_exit})"
+        );
+        assert!(
+            saw_abandoned_exit,
+            "a late linked success must receive the detached abandoned exit"
+        );
+
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+        let _ = runtime.block_on(peer.close());
+        runtime.block_on(epmd.shutdown());
+    }
+
+    #[test]
+    fn named_runtime_returns_worker_spawn_noconnection_to_its_owner() {
+        let epmd_address = unused_address();
+        let trigger = Arc::new(AtomicBool::new(false));
+        let (setup_tx, setup_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let producer_trigger = Arc::clone(&trigger);
+        let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
+        let config = runtime_assembly::attach_runtime_service(
+            VmConfig::new().scheduler_topology(topology),
+            move |_, _| {
+                Ok::<_, Infallible>(SpawnRequestProducer {
+                    trigger: Arc::clone(&producer_trigger),
+                    target_node: NodeName::parse("missing_spawn_peer@127.0.0.1").unwrap(),
+                    setup: setup_tx.clone(),
+                    reply: reply_tx.clone(),
+                    worker: false,
+                    requester: None,
+                    reported_reply: false,
+                })
+            },
+        );
+        let named = NamedNodeConfig::new(NodeName::parse(NODE).unwrap(), COOKIE)
+            .epmd(EpmdStrategy::Embedded, epmd_address)
+            .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        let config = runtime_assembly::attach_runtime_service(config, move |scheduler, runtime| {
+            build_named_node(named.clone(), scheduler, runtime)
+        });
+        let vm = Vm::start_blocking(config).expect("internal two-worker named VM boots");
+
+        trigger.store(true, Ordering::Release);
+        let (worker, _, _) = setup_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker publishes its failed spawn request");
+        assert_eq!(worker, 2, "the spawn requester belongs to scheduler 2");
+        assert_eq!(
+            reply_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("noconnection reply reaches its owner"),
+            (2, "error".to_owned())
+        );
+
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
+    fn named_runtime_resolves_worker_spawn_when_peer_disconnects() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let epmd = runtime
+            .block_on(EpmdLease::start(
+                EpmdStrategy::Embedded,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            ))
+            .expect("private EPMD starts");
+        let epmd_address = epmd.address();
+        let trigger = Arc::new(AtomicBool::new(false));
+        let (setup_tx, setup_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let producer_trigger = Arc::clone(&trigger);
+        let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
+        let config = runtime_assembly::attach_runtime_service(
+            VmConfig::new().scheduler_topology(topology),
+            move |_, _| {
+                Ok::<_, Infallible>(SpawnRequestProducer {
+                    trigger: Arc::clone(&producer_trigger),
+                    target_node: NodeName::parse(PEER).unwrap(),
+                    setup: setup_tx.clone(),
+                    reply: reply_tx.clone(),
+                    worker: false,
+                    requester: None,
+                    reported_reply: false,
+                })
+            },
+        );
+        let (control_tx, control_rx) = mpsc::sync_channel(1);
+        let named = NamedNodeConfig::new(NodeName::parse(NODE).unwrap(), COOKIE)
+            .epmd(EpmdStrategy::External, epmd_address)
+            .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .publish_control(control_tx);
+        let config = runtime_assembly::attach_runtime_service(config, move |scheduler, runtime| {
+            build_named_node(named.clone(), scheduler, runtime)
+        });
+        let vm = Vm::start_blocking(config).expect("internal two-worker named VM boots");
+        let control = control_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("named runtime publishes its control handle");
+        let mut peer = runtime.block_on(async {
+            connect(
+                &dreamvm_test_epmd::initiator_identity(PEER),
+                &NodeName::parse(NODE).unwrap(),
+                COOKIE,
+                &ConnectOptions {
+                    epmd_address,
+                    ..ConnectOptions::default()
+                },
+            )
+            .await
+            .expect("real distribution peer connects")
+        });
+        for _ in 0..50 {
+            if control
+                .connected_nodes(Duration::from_millis(100))
+                .is_ok_and(|nodes| nodes.iter().any(|node| node.as_str() == PEER))
+            {
+                break;
+            }
+        }
+
+        trigger.store(true, Ordering::Release);
+        let (worker, _, local_ref) = setup_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker publishes its spawn request");
+        assert_eq!(worker, 2, "the spawn requester belongs to scheduler 2");
+        runtime.block_on(async {
+            for _ in 0..100 {
+                for event in peer
+                    .poll_with_timeout(Duration::from_millis(50))
+                    .await
+                    .expect("real peer poll succeeds")
+                {
+                    if let DistEvent::Message(message) = event
+                        && let DistMessage::SpawnRequest { request_id, .. } = *message
+                        && request_id.ids() == local_ref.ids()
+                    {
+                        return;
+                    }
+                }
+            }
+            panic!("peer never received the worker's SPAWN_REQUEST");
+        });
+        runtime
+            .block_on(peer.close())
+            .expect("peer closes its distribution connection");
+
+        assert_eq!(
+            reply_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("disconnect reply reaches its owner"),
+            (2, "error".to_owned())
+        );
+
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+        runtime.block_on(epmd.shutdown());
     }
 
     #[test]

@@ -61,8 +61,10 @@ ADR 0029 owns the architecture. Task guides live in
 - **Distribution topology.** Finish the migration-stable multi-worker named
   distribution runtime before adding policy. Worker-owned inbound registered-
   name monitor setup, ref-keyed teardown, exit, and disconnect cleanup are now
-  covered; spawn relationships and scheduler-local node-down observer fanout
-  remain. The policy layer should own seeds, reconnect backoff, membership
+  covered. Distributed-spawn requests, replies, relationships, abandonment,
+  failure, and disconnect resolution are also worker-aware; scheduler-local
+  node-down relationship and observer fanout remains. The policy layer should
+  own seeds, reconnect backoff, membership
   changes, rolling replacement, and application-aware migration; do not bake
   one deployment topology into the VM-local runtime. Fixed local clusters
   remain the narrow in-process composition.

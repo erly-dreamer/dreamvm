@@ -44,10 +44,11 @@ the coordinator has bound the monitor into its connection table.
 
 Worker schedulers also publish queued relationship `noproc` replies through the
 coordinator, including the race where a selected name target dies before it can
-accept the monitor signal. Extend the same ownership shape to spawn requests
-and replies and the remaining node-wide disconnect cleanup.
-Some of those operations need a typed completion routed back to the originating
-process owner rather than a send-only batch. Route pid-targeted
+accept the monitor signal. Distributed-spawn requests and replies now follow
+the same FIFO. Reply application returns to the requester's current owner;
+successful link reconciliation detaches cross-thread exit reasons, and
+failure, abandonment, child teardown, and peer disconnect have real
+scheduler-2 coverage. Route the remaining pid-targeted
 inbound work through the migration-stable process producer, not pid modulo or a
 one-time home lookup. Fan node-wide disconnect cleanup across
 scheduler-owned state while applying off-VM channel completion once. Keep the

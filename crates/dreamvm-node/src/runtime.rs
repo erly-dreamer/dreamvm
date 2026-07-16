@@ -316,6 +316,16 @@ impl DistributionRuntime {
                 WorkerDistOp::Exits(batch) => {
                     crate::driver::flush_dist_exits(&mut self.node, batch).await;
                 }
+                WorkerDistOp::SpawnRequests(batch) => {
+                    crate::driver::flush_dist_spawn_requests(&mut self.node, batch, scheduler)
+                        .await;
+                }
+                WorkerDistOp::SpawnReplies(batch) => {
+                    crate::driver::flush_dist_spawn_replies(&mut self.node, batch).await;
+                }
+                WorkerDistOp::SpawnLinks(batch) => {
+                    crate::driver::flush_dist_spawn_links(&mut self.node, batch, scheduler).await;
+                }
                 WorkerDistOp::LinkExits(batch) => {
                     crate::driver::flush_dist_link_exits(&mut self.node, batch).await;
                 }
@@ -408,6 +418,38 @@ impl DistributionWorkerRuntime {
             published |= self.ops.send(WorkerDistOp::Exits(exits)).is_ok();
         }
 
+        let spawn_requests = scheduler
+            .process_table_mut()
+            .take_pending_dist_spawn_requests();
+        if !spawn_requests.is_empty() {
+            published |= self
+                .ops
+                .send(WorkerDistOp::SpawnRequests(spawn_requests))
+                .is_ok();
+        }
+
+        let spawn_replies = scheduler
+            .process_table_mut()
+            .take_pending_dist_spawn_req_replies();
+        if !spawn_replies.is_empty() {
+            published |= self
+                .ops
+                .send(WorkerDistOp::SpawnReplies(spawn_replies))
+                .is_ok();
+        }
+
+        let spawn_links = scheduler
+            .process_table_mut()
+            .take_pending_dist_spawn_links();
+        if !spawn_links.is_empty() {
+            published |= self
+                .ops
+                .send(WorkerDistOp::SpawnLinks(
+                    crate::driver::detach_dist_spawn_links(spawn_links),
+                ))
+                .is_ok();
+        }
+
         let relationship_noprocs = scheduler
             .process_table_mut()
             .take_pending_dist_relationship_noprocs();
@@ -474,9 +516,11 @@ mod tests {
 
     use dreamvm_atom_table::AtomTable;
     use dreamvm_process::{
-        ExitReason, PendingDistMonitor, PendingDistRelationshipNoproc, SpawnOpts,
+        DistSpawnLinkOutcome, ExitReason, PendingDistMonitor, PendingDistRelationshipNoproc,
+        PendingDistSpawnLink, PendingDistSpawnReply, PendingDistSpawnRequest, SpawnOpts,
     };
     use dreamvm_sched::Scheduler;
+    use dreamvm_term::{OffHeapTerm, Term};
     use erly_symbols::{Atom, NodeName, Pid, Ref};
 
     use super::DistributionWorkerRuntime;
@@ -586,5 +630,76 @@ mod tests {
                 ref_,
             }]
         );
+    }
+
+    #[test]
+    fn worker_publishes_spawn_lifecycle_in_coordinator_order() {
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new());
+        let peer = NodeName::parse("peer@host").unwrap();
+        let requester = Pid::new("dream@host".parse().unwrap(), 19, 0, 0);
+        let child = Pid::new("peer@host".parse().unwrap(), 7, 0, 1);
+        let request_ref = Ref::new("dream@host".parse().unwrap(), 0, &[73]).unwrap();
+        scheduler
+            .process_table_mut()
+            .pending_dist_spawn_requests
+            .push(PendingDistSpawnRequest {
+                target_node: peer.clone(),
+                from: requester.clone(),
+                group_leader: requester.clone(),
+                module: Atom::known("erlang"),
+                function: Atom::known("node"),
+                arity: 0,
+                args: OffHeapTerm::detach(&Term::nil()),
+                request_ref: request_ref.clone(),
+                link: true,
+                monitor: false,
+            });
+        scheduler
+            .process_table_mut()
+            .pending_dist_spawn_req_replies
+            .push(PendingDistSpawnReply {
+                peer_node: peer.clone(),
+                to: child.clone(),
+                request_id: request_ref,
+                result: Some(requester.clone()),
+                error_reason: String::new(),
+                link_setup: true,
+                monitor_setup: false,
+            });
+        scheduler
+            .process_table_mut()
+            .pending_dist_spawn_links
+            .push(PendingDistSpawnLink {
+                peer_node: peer,
+                requester,
+                child,
+                outcome: DistSpawnLinkOutcome::Exit(Term::atom(Atom::known("abandoned"))),
+            });
+
+        let (ops, queued) = mpsc::channel();
+        let mut worker = DistributionWorkerRuntime {
+            ops,
+            coordinator_notify: None,
+            node_name: Some(NodeName::parse("dream@host").unwrap()),
+            identity_installed: true,
+        };
+        worker.publish_ops(&mut scheduler);
+
+        assert!(matches!(
+            queued.recv_timeout(Duration::from_secs(1)).unwrap(),
+            WorkerDistOp::SpawnRequests(_)
+        ));
+        assert!(matches!(
+            queued.recv_timeout(Duration::from_secs(1)).unwrap(),
+            WorkerDistOp::SpawnReplies(_)
+        ));
+        let WorkerDistOp::SpawnLinks(entries) =
+            queued.recv_timeout(Duration::from_secs(1)).unwrap()
+        else {
+            panic!("spawn link reconciliation must follow its reply");
+        };
+        assert_eq!(entries.len(), 1);
+        assert!(queued.try_recv().is_err());
     }
 }

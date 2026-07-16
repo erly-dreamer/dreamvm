@@ -94,11 +94,13 @@ pid target or registered-name target through setup, teardown, connection
 failure, and completion. Name-targeted wire operations carry the name atom,
 while the observer's `DOWN` object remains `{Name, Node}`. Link and monitor
 completions return through the migration-aware distribution inbox; unpublished
-link and process-monitor operations pin their process owner until the worker
-publishes them, preserving lifecycle order across migration. Spawn
-relationships, queued relationship replies, inbound registered-name binding,
-node lifecycle fanout, and the full two-worker compatibility battery remain
-before the public guard can be removed.
+link, process-monitor, and distributed-spawn operations pin their process owner
+until the worker publishes them, preserving lifecycle order across migration.
+Spawn requests, replies, link reconciliation, abandonment, failure, and
+disconnect resolution use the same coordinator FIFO. Inbound registered-name
+binding and queued relationship failures are worker-aware as well. The
+remaining node lifecycle fanout and the full two-worker compatibility battery
+still precede removal of the public guard.
 
 `NamedNodeConfig` is deliberately an infallible value builder. Validation and
 resource acquisition happen together at `Vm::start`, so embedders have one
@@ -372,6 +374,8 @@ Integration tests cover:
 - node-down link and monitor cleanup;
 - local pid wire identity and creation;
 - remote spawn reply monitor wiring;
+- worker-owned distributed-spawn success, failure, link/monitor teardown,
+  abandonment, and disconnect cleanup;
 - distribution queue backpressure;
 - `pg` cross-node convergence; and
 - listener drain behavior.
