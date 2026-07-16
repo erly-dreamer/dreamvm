@@ -50,6 +50,16 @@ removed entirely; git log carries the history.
     which over `rpc:call` is the ephemeral one-shot `rex` worker torn
     down microseconds later (rpc.erl spawns a fresh process per call).
     A backlog correction, not just a fill.
+  - `erly-global` (`register_name/2`, `unregister_name/1`,
+    `re_register_name/2`, `set_lock/1,2`, `del_lock/1,2`) -- 12 oracle
+    scenarios; added the `LockId` type for the `{ResourceId,
+    LockRequesterId}` tuple. The `set_lock`/`del_lock` "out of domain"
+    claim was wrong (same codec shape) -- now shipped. Also closed a
+    pre-existing hole: `erly-global-tokio` re-exported *none* of the
+    codec surface. Still deferred (real blockers): `register_name/3` /
+    `re_register_name/3` (caller `Resolve` fun cannot cross the dist
+    wire), `register_name_external` / `unregister_name_external` (undoc'd
+    C-node API, non-BEAM peer -- out of domain).
 
   Note: `erly-sys` partially got it right (ships suspend/resume)
   but still defers six other mutation BIFs. `erly-code` partially
@@ -59,8 +69,6 @@ removed entirely; git log carries the history.
   | Crate | Missing BIFs | Ghost routing target |
   |---|---|---|
   | erly-app-runtime | load, start, stop, ensure_all_started, ensure_started, takeover, permit, set_env, unset_env | erly-app-control (exists as a planned Wave 8 *local host*, not a remote-RPC codec; does not cover this use case) |
-  | erly-global | register_name, unregister_name, re_register_name, register_name_external, unregister_name_external | erly-global-control (does not exist) |
-  | erly-global | set_lock, del_lock | claimed "out of domain" (wrong; same codec shape) |
   | erly-net-kernel | start, stop, connect_node, disconnect, setopts, set_net_ticktime, allow | erly-net-kernel-control (does not exist) |
   | erly-sys | replace_state, install, remove, no_debug, change_code, terminate | claimed "no consumer profile" despite shipping suspend/resume in the same codec |
   | erly-code | add_path, set_path, del_path, load_file, load_binary, load_abs, ensure_loaded, ensure_modules_loaded | claimed "separate control crate" despite shipping purge/soft_purge in the same codec |
