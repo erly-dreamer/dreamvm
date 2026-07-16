@@ -240,12 +240,10 @@ impl<'a> Context<'a> {
     ///
     /// This is an idempotent, enqueue-only command. It does not report whether
     /// the monitor was active and does not flush a `DOWN` tuple already in the
-    /// mailbox. A reference created by another process is not in this
-    /// service's monitor set and is therefore a no-op.
+    /// mailbox. Ownership is decided by this service's monitor set; a
+    /// reference created by another process or VM is not present there and is
+    /// therefore a no-op.
     pub fn demonitor(&mut self, monitor: &Ref) -> Result<(), EffectError> {
-        if monitor.node() != self.service_pid.node() {
-            return Err(EffectError::ForeignMonitor(monitor.clone()));
-        }
         self.queue(HostOp::Demonitor {
             from: self.service_pid.clone(),
             ref_: monitor.clone(),
@@ -301,9 +299,6 @@ pub enum EffectError {
     /// A timer reference belongs to a different node.
     #[error("timer reference belongs to a different node: {0:?}")]
     ForeignTimer(Ref),
-    /// A monitor reference belongs to a different node.
-    #[error("monitor reference belongs to a different node: {0:?}")]
-    ForeignMonitor(Ref),
     /// This VM has no distribution carrier for the remote monitor.
     #[error("this VM cannot monitor a remote process")]
     RemoteUnsupported,
@@ -827,5 +822,18 @@ mod context_tests {
             Err(EffectError::RemoteUnsupported)
         ));
         assert!(rx.try_recv().is_err(), "rejected monitor must not queue");
+    }
+
+    #[test]
+    fn demonitor_queues_a_foreign_ref_for_idempotent_local_cleanup() {
+        let (router, rx) = router_on("nonode@nohost");
+        let mut context = Context::new(&router);
+        let foreign = Ref::new(atom("other@host"), 0, &[1, 0, 0]).expect("valid foreign ref");
+
+        context.demonitor(&foreign).expect("demonitor queues");
+        assert!(matches!(
+            rx.recv().expect("demonitor"),
+            HostOp::Demonitor { ref_, ack: None, .. } if ref_ == foreign
+        ));
     }
 }

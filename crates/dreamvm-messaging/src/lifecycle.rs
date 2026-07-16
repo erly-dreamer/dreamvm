@@ -8,7 +8,9 @@ use crate::ReplyScopeError;
 ///
 /// The wrapper distinguishes lifecycle monitor handles from unrelated refs
 /// while remaining directly comparable with the ref carried by
-/// [`Delivery::Down`](crate::Delivery::Down).
+/// [`Delivery::Down`](crate::Delivery::Down). It carries the canonical ref, not
+/// an owning VM capability: `demonitor` checks the calling process's monitor
+/// set, so a handle minted by another process or VM is an idempotent no-op.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProcessMonitor(Ref);
 

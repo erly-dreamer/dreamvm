@@ -26,6 +26,12 @@ For application examples, see
 - `ProcessMonitor` and `ProcessEffectError` provide the common vocabulary for
   links and monitors across fiber, async, and thread process homes.
 
+`ProcessMonitor` distinguishes lifecycle references from unrelated refs, but
+does not act as an owning VM capability. The process applying `demonitor`
+decides ownership from its own monitor set. A canonical handle minted by a
+different process or VM is absent from that set and is therefore an idempotent
+no-op.
+
 The crate owns protocol shapes, not process execution. Scheduler admission,
 mailbox waiting, VM-scoped handles, timeout policy, and process-home APIs live
 in higher layers.

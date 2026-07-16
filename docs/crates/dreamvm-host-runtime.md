@@ -198,14 +198,17 @@ Callback monitoring follows the BEAM's asynchronous contract: the context
 mints a canonical monitor ref immediately, queues installation, and reports a
 missing process through the later `DOWN` message. `demonitor` is the
 idempotent, enqueue-only `demonitor/1` form; it neither reports active state nor
-flushes an existing `DOWN`. An unnamed native-only VM rejects remote targets
-before queueing because it has no distribution carrier. Link is deliberately
-absent: OTP's otherwise asynchronous `link/1` retains a synchronous local
-`noproc` exception, which an off-scheduler synchronous callback cannot
-reproduce honestly without blocking. Self-termination stays in callback stop
-actions. Applied timer state, demonitor status, and the acknowledged lifecycle
-verbs remain on `AsyncCtx`, `ThreadCtx`, and `Fiber`, where awaiting, blocking,
-or cooperative parking is explicit in the process-home API.
+flushes an existing `DOWN`. The service's monitor set decides ownership; a
+canonical handle minted by another process or VM is not in that set and is a
+no-op, regardless of the node identity carried by the ref. An unnamed
+native-only VM rejects remote targets before queueing because it has no
+distribution carrier. Link is deliberately absent: OTP's otherwise
+asynchronous `link/1` retains a synchronous local `noproc` exception, which an
+off-scheduler synchronous callback cannot reproduce honestly without
+blocking. Self-termination stays in callback stop actions. Applied timer
+state, demonitor status, and the acknowledged lifecycle verbs remain on
+`AsyncCtx`, `ThreadCtx`, and `Fiber`, where awaiting, blocking, or cooperative
+parking is explicit in the process-home API.
 
 The native `memsup` service requests the node-wide largest process through its
 ordered effect lane. The scheduler snapshots the shared live-pid set and sends

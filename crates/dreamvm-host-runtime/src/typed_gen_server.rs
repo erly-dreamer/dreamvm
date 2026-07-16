@@ -179,12 +179,10 @@ impl<'a> ServiceContext<'a> {
     ///
     /// This is the enqueue-only `demonitor/1` shape: it is idempotent, does
     /// not report whether the monitor was active, and does not flush a `DOWN`
-    /// message already in the mailbox. A handle created by another process is
-    /// simply not present in this service's monitor set.
+    /// message already in the mailbox. Ownership is decided by this service's
+    /// monitor set; a handle created by another process or VM is not present
+    /// there and is therefore a no-op.
     pub fn demonitor(&mut self, monitor: &ProcessMonitor) -> Result<(), ProcessEffectError> {
-        if monitor.reference().node() != self.service_pid.node() {
-            return Err(ProcessEffectError::RemoteUnsupported);
-        }
         self.host_op_tx
             .send(HostOp::Demonitor {
                 from: self.service_pid.clone(),
@@ -1581,5 +1579,20 @@ mod context_tests {
             Err(ProcessEffectError::RemoteUnsupported)
         );
         assert!(rx.try_recv().is_err(), "rejected monitor must not queue");
+    }
+
+    #[tokio::test]
+    async fn demonitor_queues_a_foreign_handle_for_idempotent_local_cleanup() {
+        let (router, rx) = router_on("nonode@nohost");
+        let mut context = ServiceContext::new(&router);
+        let foreign = ProcessMonitor::new(
+            ErlRef::new(atom("other@host"), 0, &[1, 0, 0]).expect("valid foreign ref"),
+        );
+
+        context.demonitor(&foreign).expect("demonitor queues");
+        assert!(matches!(
+            rx.recv().expect("demonitor"),
+            HostOp::Demonitor { ref_, ack: None, .. } if &ref_ == foreign.reference()
+        ));
     }
 }

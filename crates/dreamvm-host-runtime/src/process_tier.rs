@@ -1315,7 +1315,7 @@ impl AsyncCtx {
         #[cfg(not(feature = "beam"))]
         {
             let _ = signal;
-            return Err(ProcessEffectError::SignalUnsupported);
+            Err(ProcessEffectError::SignalUnsupported)
         }
 
         #[cfg(feature = "beam")]
@@ -1760,7 +1760,7 @@ impl ThreadCtx {
         #[cfg(not(feature = "beam"))]
         {
             let _ = signal;
-            return Err(ProcessEffectError::SignalUnsupported);
+            Err(ProcessEffectError::SignalUnsupported)
         }
 
         #[cfg(feature = "beam")]

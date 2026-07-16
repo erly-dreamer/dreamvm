@@ -512,8 +512,11 @@ five-element ETF `DOWN` tuple. The handle is returned as soon as installation
 is queued. A dead target is reported later with reason `noproc`, and a lost
 remote connection uses `noconnection`. `demonitor` is enqueue-only and
 idempotent: it does not say whether the monitor was active and does not flush a
-`DOWN` already waiting in the mailbox. An unnamed native-only VM returns a
-remote-capability error instead of accepting a monitor it cannot route.
+`DOWN` already waiting in the mailbox. Ownership comes from the calling
+service's monitor set, not from the node identity stored in the ref. Passing a
+canonical handle created by another process or VM is therefore a no-op. An
+unnamed native-only VM returns a remote-capability error instead of accepting a
+monitor it cannot route.
 
 The callback contexts do not try to reproduce every process-home operation.
 In particular, `link` has a historical synchronous `noproc` case on the BEAM,
