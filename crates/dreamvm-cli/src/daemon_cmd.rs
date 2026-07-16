@@ -14613,15 +14613,22 @@ mod tests {
             .expect("write configuration pipe");
         drop(writer);
         let descriptor = reader.into_raw_fd();
+        #[cfg(target_os = "linux")]
+        let original_target = std::fs::read_link(format!("/proc/self/fd/{descriptor}"))
+            .expect("identify inherited configuration pipe");
 
         let bytes = read_config_descriptor(descriptor).expect("read configuration descriptor");
         assert_eq!(bytes, b"[{kernel, [{logger_level, warning}]}].");
-        assert!(
-            std::fs::File::open(format!("/proc/self/fd/{descriptor}"))
-                .or_else(|_| std::fs::File::open(format!("/dev/fd/{descriptor}")))
-                .is_err(),
-            "-configfd must close the descriptor after reaching EOF"
-        );
+        #[cfg(target_os = "linux")]
+        // Another parallel test may reuse the numeric descriptor immediately.
+        // If that happened, prove it no longer names this pipe rather than
+        // requiring the number itself to remain absent from `/proc/self/fd`.
+        if let Ok(current_target) = std::fs::read_link(format!("/proc/self/fd/{descriptor}")) {
+            assert_ne!(
+                current_target, original_target,
+                "-configfd must release the inherited pipe after reaching EOF"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
