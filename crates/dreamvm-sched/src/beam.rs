@@ -1064,6 +1064,11 @@ impl Scheduler {
         // registry -> a name registered on one scheduler read as `undefined` on
         // another, the kernel/mnesia startup-burst `{noproc}` race.
         table.set_name_registry(self.kernel.table.name_registry_handle());
+        // A peer connection stays coordinator-owned, but an inbound named
+        // monitor may select a process on any sibling. Share only the compact
+        // ref-to-selection index so demonitor, exit, and node-down converge on
+        // the same relationship without sharing process records.
+        table.share_inbound_dist_name_monitors_with(&self.kernel.table);
         // Join the primary's node-global alias table. An alias ref carries no
         // home-scheduler encoding, so a send to an alias must resolve against
         // one shared table. Otherwise an alias-targeted send (Elixir
@@ -5725,6 +5730,38 @@ mod tests {
         assert!(
             !sched.process_table_mut().take_pending_wakeups().is_empty(),
             "the watcher must be woken to drain its noproc DOWN"
+        );
+    }
+
+    /// A dead worker target monitored by a remote watcher must publish the
+    /// relationship failure to the distribution coordinator. Routing a local
+    /// `MonitorDown` cannot reach an off-node pid.
+    #[test]
+    fn cross_sched_monitor_dead_target_queues_remote_noproc_reply() {
+        use dreamvm_process::PendingDistRelationshipNoproc;
+        use dreamvm_resources::cross_sched::CrossSchedSignal;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let dead = make_erl_pid_remote("nonode@nohost");
+        let watcher = make_erl_pid_remote("watcher@host");
+        let ref_ = make_erl_ref_sched(92);
+
+        sched.apply_cross_sched_signal(CrossSchedSignal::Monitor {
+            target: DreamPid::new(dead.clone()),
+            from: DreamPid::new(watcher.clone()),
+            mref: DreamRef::new(ref_.clone()),
+        });
+
+        assert_eq!(
+            sched
+                .process_table_mut()
+                .take_pending_dist_relationship_noprocs(),
+            vec![PendingDistRelationshipNoproc::Monitor {
+                local: dead,
+                watcher,
+                ref_,
+            }]
         );
     }
 

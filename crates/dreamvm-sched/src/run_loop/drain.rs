@@ -1225,15 +1225,25 @@ impl Scheduler {
                     // `handle_info`, so every `GenServer.call(Presence_shard,
                     // {:list, _})` times out and LiveView Presence is broken.
                     //
-                    // The watcher's `monitors_out[mref]` (and any OTP 24+
-                    // `{tag, T}` custom DOWN tag) was recorded on the WATCHER's
-                    // home table by `monitor_setup`, so route the DOWN there: the
-                    // watcher's interp signal-drain materialises the `{'DOWN',
-                    // Ref, process, Pid, noproc}` message (consuming the tag from
-                    // its own table, gating on the still-live monitor). Mirrors
-                    // the live-exit `MonitorDown` cross-scheduler path. `noproc`
-                    // is an immediate atom (no process-local heap), so it crosses
-                    // the inbox without detaching.
+                    // A remote watcher cannot receive a local `MonitorDown`.
+                    // Publish the exact relationship failure through the worker
+                    // FIFO so the coordinator emits `MONITOR_P_EXIT(noproc)` on
+                    // the owning connection.
+                    if !self.kernel.table.is_local_node(from.inner().node()) {
+                        self.kernel.table.pending_dist_relationship_noprocs.push(
+                            PendingDistRelationshipNoproc::Monitor {
+                                local: key,
+                                watcher: from.into_inner(),
+                                ref_: mref.into_inner(),
+                            },
+                        );
+                        return;
+                    }
+                    // A local watcher's `monitors_out[mref]` (and any OTP 24+
+                    // `{tag, T}` custom DOWN tag) was recorded on its home table
+                    // by `monitor_setup`, so route the DOWN there. `noproc` is
+                    // detached before crossing to an independently collected
+                    // scheduler heap.
                     let noproc = Term::atom_indexed(
                         self.kernel.table
                             .atom_table()
@@ -4542,12 +4552,7 @@ impl Scheduler {
                     else {
                         continue;
                     };
-                    if let Some(proc) = self.kernel.table.get_mut(&target) {
-                        proc.push_signal(Signal::Demonitor {
-                            ref_id: ref_.into_inner(),
-                        });
-                        self.kernel.table.pending_wakeups.push(target);
-                    }
+                    self.route_inbound_dist_name_demonitor(target, ref_.into_inner());
                 }
 
                 DistEvent::MonitorPExit {
@@ -4906,6 +4911,18 @@ impl Scheduler {
                     link_pairs,
                     local_monitors,
                 } => {
+                    // A name-target monitor can already have reached its
+                    // selected process while its connection-table bind is
+                    // still queued on the coordinator. The connection cannot
+                    // enumerate that setup on node-down, so retire every
+                    // scheduler-side binding for this peer as well. Bound
+                    // entries may also arrive as target-specific DemonitorP
+                    // events immediately after this event; a duplicate
+                    // demonitor signal is harmless.
+                    let inbound_name_monitors = self
+                        .kernel
+                        .table
+                        .cancel_inbound_dist_name_monitors_for_peer(&node);
                     apply_nodedown_to_table(
                         &node,
                         cause,
@@ -4916,6 +4933,9 @@ impl Scheduler {
                         &mut self.kernel.table,
                         &self.env.atom_table,
                     );
+                    for (ref_, target) in inbound_name_monitors {
+                        self.route_inbound_dist_name_demonitor(target, ref_);
+                    }
                     // Forward the nodedown into the net_kernel
                     // host's mailbox carrying the wire-level cause atom (the same
                     // `nodedown_reason` the emulator subscriber fan-out uses).
@@ -5154,6 +5174,31 @@ impl Scheduler {
                     self.kernel.table.resume_dist_port(dist_port.inner());
                 }
             }
+        }
+    }
+
+    /// Route an inbound named-monitor cancellation to the process selected at
+    /// monitor time, following that process across scheduler migration.
+    fn route_inbound_dist_name_demonitor(&mut self, target: ErlPid, ref_: ErlRef) {
+        let routed_demonitor = CrossSchedSignal::Demonitor {
+            target: DreamPid::new(target.clone()),
+            mref: DreamRef::new(ref_.clone()),
+        };
+        let routed = (!self.kernel.table.home_is_local(&target)
+            && self
+                .kernel
+                .table
+                .try_route_cross_sched(routed_demonitor.clone()))
+            || self
+                .kernel
+                .table
+                .route_delivery_via_directory(routed_demonitor);
+        if routed {
+            return;
+        }
+        if let Some(proc) = self.kernel.table.get_mut(&target) {
+            proc.push_signal(Signal::Demonitor { ref_id: ref_ });
+            self.kernel.table.pending_wakeups.push(target);
         }
     }
 

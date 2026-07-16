@@ -45,9 +45,10 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_process::{RegName, SpawnOpts};
+use dreamvm_resources::{DistEvent, DistInboxNodeDownCause};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::AtomIndex;
-use erly_symbols::{Atom, Pid as ErlPid};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 const SCHED_0: usize = 0;
 const SCHED_1: usize = 1;
@@ -133,6 +134,68 @@ fn two_scheds() -> (Vec<Scheduler>, ErlPid, ErlPid) {
     placement.lock().unwrap().insert(q.clone(), SCHED_1);
 
     (scheds, p, q)
+}
+
+/// A peer can disappear after the coordinator resolves a registered name but
+/// before the daemon binds that monitor into the connection table. The
+/// scheduler-side VM-wide binding must still cancel the worker-owned setup,
+/// with monitor-before-demonitor FIFO preserved on the target.
+#[test]
+fn inbound_name_monitor_disconnect_before_bind_cancels_worker_target() {
+    let (mut scheds, _p, q) = two_scheds();
+    let name = atom("dist_worker_target");
+    scheds[SCHED_1]
+        .process_table_mut()
+        .register_name(name, q.clone())
+        .expect("test name starts unregistered");
+
+    let peer = NodeName::parse("name_monitor_peer@host").unwrap();
+    let peer_atom = Atom::from_utf8(peer.as_str().as_bytes()).unwrap();
+    let watcher = ErlPid::new(peer_atom.clone(), 17, 0, 1);
+    let ref_ = ErlRef::new(peer_atom, 1, &[91]).unwrap();
+    scheds[SCHED_0].apply_dist_events(vec![
+        DistEvent::MonitorPName {
+            name: "dist_worker_target".to_owned(),
+            ref_: DreamRef::new(ref_.clone()),
+            by: DreamPid::new(watcher),
+        },
+        DistEvent::NodeDown {
+            node: peer,
+            cause: DistInboxNodeDownCause::ConnectionClosed,
+            is_hidden: false,
+            notify_node_observers: false,
+            link_pairs: vec![],
+            local_monitors: vec![],
+        },
+    ]);
+
+    assert!(
+        scheds[SCHED_0]
+            .process_table_mut()
+            .take_pending_dist_name_monitor_binds()
+            .is_empty(),
+        "node-down retires the not-yet-published connection bind"
+    );
+    for _ in 0..16 {
+        scheds[SCHED_1].run_one();
+        if scheds[SCHED_1]
+            .process_table()
+            .get(&q)
+            .is_some_and(|process| process.inbox.signal_len() == 0)
+        {
+            break;
+        }
+    }
+    let target = scheds[SCHED_1]
+        .process_table()
+        .get(&q)
+        .expect("worker target remains alive");
+    assert!(
+        !target
+            .rare_opt()
+            .is_some_and(|rare| rare.monitors_in.contains_key(&ref_)),
+        "ordered node-down cancellation leaves no remote watcher behind"
+    );
 }
 
 fn atom(s: &str) -> AtomIndex {

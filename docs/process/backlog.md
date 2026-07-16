@@ -59,11 +59,13 @@ ADR 0029 owns the architecture. Task guides live in
   in-process VM is not a hostile-tenant sandbox. Additive limits belong at the
   Rust spawn boundary, not under invented OTP `process_flag` names.
 - **Distribution topology.** Finish the migration-stable multi-worker named
-  distribution runtime before adding policy. The policy layer should own seeds,
-  reconnect backoff, membership changes, rolling replacement, and
-  application-aware migration; do not bake one deployment topology into the
-  VM-local runtime. Fixed local clusters remain the narrow in-process
-  composition.
+  distribution runtime before adding policy. Worker-owned inbound registered-
+  name monitor setup, ref-keyed teardown, exit, and disconnect cleanup are now
+  covered; spawn relationships and scheduler-local node-down observer fanout
+  remain. The policy layer should own seeds, reconnect backoff, membership
+  changes, rolling replacement, and application-aware migration; do not bake
+  one deployment topology into the VM-local runtime. Fixed local clusters
+  remain the narrow in-process composition.
 - **Distributed-spawn cleanup budget.** Bound VM-shared cleanup retained after
   a linked or monitored requester exits or abandons while its peer remains
   connected without replying. Cleanup cannot be evicted or timed out silently:

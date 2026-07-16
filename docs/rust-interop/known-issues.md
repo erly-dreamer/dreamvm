@@ -36,13 +36,20 @@ Failed process-monitor setup likewise produces the exact
 unlink, monitor, and demonitor operations pin their process owner until the
 worker publishes them, so setup cannot migrate behind its teardown.
 
-Extend the same ownership shape to spawn requests and replies, name-monitor
-binding, queued relationship `noproc` replies, and disconnect cleanup.
+Inbound registered-name monitors now resolve through the VM-wide name registry,
+retain the selected pid in a small VM-wide relationship index, and route setup,
+ref-keyed cancellation, target exit, and connection-loss teardown through the
+selected process's migration-stable producer. This includes the window before
+the coordinator has bound the monitor into its connection table.
+
+Worker schedulers also publish queued relationship `noproc` replies through the
+coordinator, including the race where a selected name target dies before it can
+accept the monitor signal. Extend the same ownership shape to spawn requests
+and replies and the remaining node-wide disconnect cleanup.
 Some of those operations need a typed completion routed back to the originating
 process owner rather than a send-only batch. Route pid-targeted
 inbound work through the migration-stable process producer, not pid modulo or a
-one-time home lookup; registered-name events must resolve through the VM-wide
-registry before taking the same path. Fan node-wide disconnect cleanup across
+one-time home lookup. Fan node-wide disconnect cleanup across
 scheduler-owned state while applying off-VM channel completion once. Keep the
 typed rejection until the full send/name/link/monitor/demonitor/spawn-reply/
 node-down/shutdown battery passes in a real two-worker named node. The public

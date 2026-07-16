@@ -46,6 +46,7 @@ pub(crate) enum WorkerDistOp {
     Sends(Vec<DetachedDistSend>),
     Demonitors(Vec<PendingDistDemonitor>),
     Exits(Vec<PendingDistExit>),
+    RelationshipNoprocs(Vec<PendingDistRelationshipNoproc>),
     LinkExits(Vec<PendingDistLinkExit>),
     Unlinks(Vec<PendingDistUnlink>),
 }
@@ -819,6 +820,14 @@ async fn flush_pending_dist_relationship_noprocs(node: &mut DreamNode, scheduler
     let pending = scheduler
         .process_table_mut()
         .take_pending_dist_relationship_noprocs();
+    flush_dist_relationship_noprocs(node, pending).await;
+}
+
+/// Resolve relationship setup races collected from any scheduler worker.
+pub(crate) async fn flush_dist_relationship_noprocs(
+    node: &mut DreamNode,
+    pending: Vec<PendingDistRelationshipNoproc>,
+) {
     for entry in pending {
         let result = match &entry {
             PendingDistRelationshipNoproc::Link { local, remote } => {

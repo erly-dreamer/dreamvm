@@ -286,6 +286,13 @@ When a peer disappears, node-down handling queues:
 - removal of inbound monitor relationships owned by the dead connection; and
 - node-down messages for `monitor_nodes` subscribers.
 
+Inbound registered-name monitors are resolved once by the scheduler against
+the VM-wide name registry. Their ref-to-selected-pid binding is shared across
+scheduler tables while the connection remains coordinator-owned. A later
+demonitor therefore follows the selected process rather than re-resolving the
+name, and node-down cleanup also reaches a worker target when the peer vanishes
+before the connection-table bind is published.
+
 When a local process exits, `exit_local_process` performs local process-table
 cleanup and sends reverse exit and monitor signals to remote peers.
 `flush_local_link_exit` is the narrower form used when the scheduler already
@@ -294,7 +301,8 @@ performed local cleanup.
 The scheduler can also report inbound links and monitors that were queued but
 not established before exit. The drive step resolves those exact relationships
 with `noproc` first, then runs the ordinary exit fanout for the connection
-records that remain.
+records that remain. Worker schedulers publish the same typed failure record to
+the coordinator rather than trying to write a reply through their local table.
 
 Peer creations are tracked across reconnects, but cleanup follows physical
 connection ownership rather than creation alone. Replacing a pooled connection

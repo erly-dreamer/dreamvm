@@ -4,7 +4,8 @@
 //! owning scheduler mutates it through `&mut`; sibling tables communicate by
 //! staging typed effects rather than sharing mutable process records. Tables in
 //! one VM share the pid generator, name and alias registries, live-pid view,
-//! spawn and pending-work defaults, and inbox directory.
+//! inbound registered-name monitor index, spawn and pending-work defaults, and
+//! inbox directory.
 //!
 //! # Spawn coordination
 //!
@@ -48,8 +49,8 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use crate::inbox::{StagedEntry, StagedSignal};
 use crate::inbox_directory::InboxDirectory;
@@ -809,6 +810,14 @@ pub struct PendingDistNameMonitorBind {
     /// Process selected by the registered-name lookup at monitor time.
     pub target: ErlPid,
 }
+
+#[derive(Debug, Clone)]
+struct InboundDistNameMonitorBinding {
+    peer_node: Option<NodeName>,
+    target: ErlPid,
+}
+
+type SharedInboundDistNameMonitors = Arc<RwLock<HashMap<ErlRef, InboundDistNameMonitorBinding>>>;
 
 /// One pending outbound `DOP_LINK` to a remote pid.
 ///
@@ -1727,7 +1736,12 @@ pub struct ProcessTable {
 
     /// Original process selected by each inbound registered-name monitor.
     /// `DOP_DEMONITOR_P` is ref-keyed in OTP and must not repeat `whereis`.
-    dist_name_monitor_targets: HashMap<ErlRef, ErlPid>,
+    ///
+    /// The selected process may live on any scheduler, while the distribution
+    /// connection and its inbox live on the coordinator. Sibling tables share
+    /// this small relationship index so target exit and connection teardown can
+    /// retire the same binding without sharing process records.
+    inbound_dist_name_monitors: SharedInboundDistNameMonitors,
 
     /// Pending outbound `DOP_DEMONITOR_P` requests accumulated by
     /// `erlang:demonitor/{1,2}` when the monitor's target is a remote
@@ -2123,7 +2137,7 @@ impl ProcessTable {
             established_off_vm_remote_channel_monitors: HashMap::new(),
             pending_off_vm_remote_channel_demonitors: Vec::new(),
             pending_dist_name_monitor_binds: Vec::new(),
-            dist_name_monitor_targets: HashMap::new(),
+            inbound_dist_name_monitors: Arc::new(RwLock::new(HashMap::new())),
             pending_dist_demonitors: Vec::new(),
             pending_dist_links: Vec::new(),
             pending_dist_exits: Vec::new(),
@@ -2238,7 +2252,7 @@ impl ProcessTable {
             established_off_vm_remote_channel_monitors: HashMap::new(),
             pending_off_vm_remote_channel_demonitors: Vec::new(),
             pending_dist_name_monitor_binds: Vec::new(),
-            dist_name_monitor_targets: HashMap::new(),
+            inbound_dist_name_monitors: Arc::new(RwLock::new(HashMap::new())),
             pending_dist_demonitors: Vec::new(),
             pending_dist_links: Vec::new(),
             pending_dist_exits: Vec::new(),
@@ -2689,7 +2703,16 @@ impl ProcessTable {
         ref_: ErlRef,
         target: ErlPid,
     ) {
-        self.remember_inbound_dist_name_monitor(ref_.clone(), target.clone());
+        self.inbound_dist_name_monitors
+            .write()
+            .expect("inbound distribution name-monitor registry poisoned")
+            .insert(
+                ref_.clone(),
+                InboundDistNameMonitorBinding {
+                    peer_node: Some(peer_node.clone()),
+                    target: target.clone(),
+                },
+            );
         self.pending_dist_name_monitor_binds
             .push(PendingDistNameMonitorBind {
                 peer_node,
@@ -2705,7 +2728,16 @@ impl ProcessTable {
     /// routing uses [`Self::bind_inbound_dist_name_monitor`] to queue that
     /// second step for the daemon.
     pub fn remember_inbound_dist_name_monitor(&mut self, ref_: ErlRef, target: ErlPid) {
-        self.dist_name_monitor_targets.insert(ref_, target);
+        self.inbound_dist_name_monitors
+            .write()
+            .expect("inbound distribution name-monitor registry poisoned")
+            .insert(
+                ref_,
+                InboundDistNameMonitorBinding {
+                    peer_node: None,
+                    target,
+                },
+            );
     }
 
     /// Return the process originally selected by a registered-name monitor.
@@ -2713,12 +2745,62 @@ impl ProcessTable {
     /// This consumes the binding because an inbound demonitor retires the
     /// monitor regardless of whether the name still exists or who owns it now.
     pub fn cancel_inbound_dist_name_monitor(&mut self, ref_: &ErlRef) -> Option<ErlPid> {
-        self.dist_name_monitor_targets.remove(ref_)
+        let target = self
+            .inbound_dist_name_monitors
+            .write()
+            .expect("inbound distribution name-monitor registry poisoned")
+            .remove(ref_)
+            .map(|binding| binding.target);
+        self.pending_dist_name_monitor_binds
+            .retain(|binding| &binding.ref_ != ref_);
+        target
+    }
+
+    /// Retire inbound registered-name monitors owned by a lost peer.
+    ///
+    /// Connection records can only enumerate monitors whose scheduler-side
+    /// bind has already reached the daemon. This VM-wide index also covers the
+    /// setup window between name resolution and that bind, so node-down cleanup
+    /// can always demonitor the process selected at monitor time.
+    pub fn cancel_inbound_dist_name_monitors_for_peer(
+        &mut self,
+        peer_node: &NodeName,
+    ) -> Vec<(ErlRef, ErlPid)> {
+        let mut monitors = self
+            .inbound_dist_name_monitors
+            .write()
+            .expect("inbound distribution name-monitor registry poisoned");
+        let refs = monitors
+            .iter()
+            .filter(|(_, binding)| binding.peer_node.as_ref() == Some(peer_node))
+            .map(|(ref_, _)| ref_.clone())
+            .collect::<Vec<_>>();
+        let cancelled = refs
+            .into_iter()
+            .filter_map(|ref_| monitors.remove(&ref_).map(|binding| (ref_, binding.target)))
+            .collect::<Vec<_>>();
+        drop(monitors);
+        self.pending_dist_name_monitor_binds
+            .retain(|binding| &binding.peer_node != peer_node);
+        cancelled
     }
 
     /// Drain resolved inbound registered-name monitor bindings for the daemon.
     pub fn take_pending_dist_name_monitor_binds(&mut self) -> Vec<PendingDistNameMonitorBind> {
-        std::mem::take(&mut self.pending_dist_name_monitor_binds)
+        let pending = std::mem::take(&mut self.pending_dist_name_monitor_binds);
+        let monitors = self
+            .inbound_dist_name_monitors
+            .read()
+            .expect("inbound distribution name-monitor registry poisoned");
+        pending
+            .into_iter()
+            .filter(|entry| {
+                monitors.get(&entry.ref_).is_some_and(|binding| {
+                    binding.peer_node.as_ref() == Some(&entry.peer_node)
+                        && binding.target == entry.target
+                })
+            })
+            .collect()
     }
 
     /// Cancel a distributed gen_call that has not reached the daemon yet.
@@ -7267,8 +7349,10 @@ impl ProcessTable {
         // The selected process is gone, so no later DEMONITOR_P should target
         // it through the scheduler-side ref binding. The connection table owns
         // the reverse MONITOR_P_EXIT and retires its corresponding entries.
-        self.dist_name_monitor_targets
-            .retain(|_, target| target != pid);
+        self.inbound_dist_name_monitors
+            .write()
+            .expect("inbound distribution name-monitor registry poisoned")
+            .retain(|_, binding| &binding.target != pid);
 
         // A remote monitor's connection half must not outlive its watcher.
         // If setup is still scheduler-local, cancel it. If a worker already
@@ -8173,6 +8257,14 @@ impl ProcessTable {
     /// single table keeps the registry it was constructed with).
     pub fn set_name_registry(&mut self, registry: SharedNameRegistry) {
         self.name_registry = registry;
+    }
+
+    /// Join another scheduler table's inbound registered-name monitor index.
+    ///
+    /// Called while constructing a sibling, before either table can process
+    /// distribution events concurrently.
+    pub fn share_inbound_dist_name_monitors_with(&mut self, other: &Self) {
+        self.inbound_dist_name_monitors = Arc::clone(&other.inbound_dist_name_monitors);
     }
 
     /// Record an alias `ErlRef` -> owner `ErlPid` in the node-global alias table

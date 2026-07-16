@@ -319,6 +319,9 @@ impl DistributionRuntime {
                 WorkerDistOp::LinkExits(batch) => {
                     crate::driver::flush_dist_link_exits(&mut self.node, batch).await;
                 }
+                WorkerDistOp::RelationshipNoprocs(batch) => {
+                    crate::driver::flush_dist_relationship_noprocs(&mut self.node, batch).await;
+                }
                 WorkerDistOp::Unlinks(batch) => {
                     crate::driver::flush_dist_unlinks(&mut self.node, batch).await;
                 }
@@ -405,6 +408,16 @@ impl DistributionWorkerRuntime {
             published |= self.ops.send(WorkerDistOp::Exits(exits)).is_ok();
         }
 
+        let relationship_noprocs = scheduler
+            .process_table_mut()
+            .take_pending_dist_relationship_noprocs();
+        if !relationship_noprocs.is_empty() {
+            published |= self
+                .ops
+                .send(WorkerDistOp::RelationshipNoprocs(relationship_noprocs))
+                .is_ok();
+        }
+
         let link_exits = scheduler.process_table_mut().take_pending_dist_link_exits();
         if !link_exits.is_empty() {
             published |= self.ops.send(WorkerDistOp::LinkExits(link_exits)).is_ok();
@@ -460,7 +473,9 @@ mod tests {
     use std::time::Duration;
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_process::{ExitReason, PendingDistMonitor, SpawnOpts};
+    use dreamvm_process::{
+        ExitReason, PendingDistMonitor, PendingDistRelationshipNoproc, SpawnOpts,
+    };
     use dreamvm_sched::Scheduler;
     use erly_symbols::{Atom, NodeName, Pid, Ref};
 
@@ -531,5 +546,45 @@ mod tests {
         assert_eq!(link_exits.len(), 1);
         assert_eq!(link_exits[0].pid, watcher);
         assert!(queued.try_recv().is_err());
+    }
+
+    #[test]
+    fn worker_publishes_remote_monitor_setup_failure() {
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new());
+        let local = Pid::new("dream@host".parse().unwrap(), 19, 0, 0);
+        let watcher = Pid::new("peer@host".parse().unwrap(), 7, 0, 1);
+        let ref_ = Ref::new("peer@host".parse().unwrap(), 1, &[72]).unwrap();
+        scheduler
+            .process_table_mut()
+            .pending_dist_relationship_noprocs
+            .push(PendingDistRelationshipNoproc::Monitor {
+                local: local.clone(),
+                watcher: watcher.clone(),
+                ref_: ref_.clone(),
+            });
+
+        let (ops, queued) = mpsc::channel();
+        let mut worker = DistributionWorkerRuntime {
+            ops,
+            coordinator_notify: None,
+            node_name: Some(NodeName::parse("dream@host").unwrap()),
+            identity_installed: true,
+        };
+        worker.publish_ops(&mut scheduler);
+
+        let WorkerDistOp::RelationshipNoprocs(entries) =
+            queued.recv_timeout(Duration::from_secs(1)).unwrap()
+        else {
+            panic!("worker must publish the target-side monitor failure");
+        };
+        assert_eq!(
+            entries,
+            vec![PendingDistRelationshipNoproc::Monitor {
+                local,
+                watcher,
+                ref_,
+            }]
+        );
     }
 }

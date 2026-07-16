@@ -285,6 +285,7 @@ fn build_named_node(
 
 #[cfg(test)]
 mod multi_scheduler_tests {
+    use std::collections::HashSet;
     use std::convert::Infallible;
     use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     use std::sync::{
@@ -390,6 +391,22 @@ mod multi_scheduler_tests {
         reported_down: bool,
     }
 
+    struct InboundNameMonitorTarget {
+        name: Atom,
+        rename: Arc<AtomicBool>,
+        exit_original: Arc<AtomicBool>,
+        ready: mpsc::Sender<(u32, Pid, Pid)>,
+        rename_done: mpsc::Sender<()>,
+        monitor_seen: mpsc::Sender<(u32, Pid)>,
+        demonitor_seen: mpsc::Sender<(u32, Pid)>,
+        worker: bool,
+        original: Option<Pid>,
+        replacement: Option<Pid>,
+        renamed: bool,
+        exited: bool,
+        active_monitors: HashSet<(u32, Pid)>,
+    }
+
     fn process_has_monitor_down(
         process: &Process,
         ref_: &Ref,
@@ -441,6 +458,165 @@ mod multi_scheduler_tests {
                 && matches!(elements[4].view(), ReprView::Atom(atom) if atom.atom().as_str() == reason_name)
         });
         queued || materialized
+    }
+
+    impl SchedulerRuntimeService for InboundNameMonitorTarget {
+        fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+            Some(Box::new(Self {
+                name: self.name.clone(),
+                rename: Arc::clone(&self.rename),
+                exit_original: Arc::clone(&self.exit_original),
+                ready: self.ready.clone(),
+                rename_done: self.rename_done.clone(),
+                monitor_seen: self.monitor_seen.clone(),
+                demonitor_seen: self.demonitor_seen.clone(),
+                worker: true,
+                original: None,
+                replacement: None,
+                renamed: false,
+                exited: false,
+                active_monitors: HashSet::new(),
+            }))
+        }
+
+        fn drive(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+            if !self.worker {
+                return;
+            }
+            if self.original.is_none() {
+                let original = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                let replacement = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                for pid in [&original, &replacement] {
+                    scheduler
+                        .process_table_mut()
+                        .get_mut(pid)
+                        .expect("new name-monitor target remains resident")
+                        .status = ProcessStatus::Suspended;
+                }
+                let name = scheduler
+                    .atom_table()
+                    .intern(self.name.as_str())
+                    .expect("registered monitor name is internable");
+                scheduler
+                    .process_table_mut()
+                    .register_name(name, original.clone())
+                    .expect("test name starts unregistered");
+                self.ready
+                    .send((
+                        scheduler.scheduler_id().get(),
+                        original.clone(),
+                        replacement.clone(),
+                    ))
+                    .expect("test still awaits inbound monitor targets");
+                self.original = Some(original);
+                self.replacement = Some(replacement);
+            }
+
+            let original = self.original.as_ref().expect("target initialized").clone();
+            let replacement = self
+                .replacement
+                .as_ref()
+                .expect("replacement initialized")
+                .clone();
+            let mut live_targets = vec![replacement.clone()];
+            if !self.exited {
+                live_targets.push(original.clone());
+            }
+            for target in &live_targets {
+                let signals = {
+                    let process = scheduler
+                        .process_table_mut()
+                        .get_mut(target)
+                        .expect("live inbound monitor target remains resident");
+                    std::iter::from_fn(|| process.next_signal()).collect::<Vec<_>>()
+                };
+                for signal in signals {
+                    match signal {
+                        Signal::Monitor { ref_id, by } => {
+                            scheduler
+                                .process_table_mut()
+                                .get_mut(target)
+                                .expect("monitor target remains resident")
+                                .rare_mut()
+                                .monitors_in
+                                .insert(ref_id.clone(), by.into_inner());
+                        }
+                        Signal::Demonitor { ref_id } => {
+                            scheduler
+                                .process_table_mut()
+                                .get_mut(target)
+                                .expect("demonitor target remains resident")
+                                .rare_mut()
+                                .monitors_in
+                                .remove(&ref_id);
+                        }
+                        other => panic!("unexpected signal on inert monitor target: {other:?}"),
+                    }
+                }
+            }
+
+            let current_monitors = live_targets
+                .iter()
+                .flat_map(|target| {
+                    scheduler
+                        .process_table()
+                        .get(target)
+                        .into_iter()
+                        .flat_map(|process| process.rare_opt())
+                        .flat_map(|rare| rare.monitors_in.keys())
+                        .map(|ref_| (ref_.ids()[0], target.clone()))
+                })
+                .collect::<HashSet<_>>();
+            for setup in current_monitors.difference(&self.active_monitors) {
+                self.monitor_seen
+                    .send(setup.clone())
+                    .expect("test still awaits monitor setup");
+            }
+            for teardown in self.active_monitors.difference(&current_monitors) {
+                self.demonitor_seen
+                    .send(teardown.clone())
+                    .expect("test still awaits monitor teardown");
+            }
+            self.active_monitors = current_monitors;
+
+            if self.rename.load(Ordering::Acquire) && !self.renamed {
+                self.renamed = true;
+                let name = scheduler
+                    .atom_table()
+                    .intern(self.name.as_str())
+                    .expect("registered monitor name remains internable");
+                assert!(scheduler.process_table_mut().unregister_name(&name));
+                scheduler
+                    .process_table_mut()
+                    .register_name(name, replacement)
+                    .expect("replacement takes the released name");
+                self.rename_done
+                    .send(())
+                    .expect("test still awaits name reassignment");
+            }
+            if self.exit_original.load(Ordering::Acquire) && !self.exited {
+                self.exited = true;
+                self.active_monitors
+                    .retain(|(_, target)| target != &original);
+                let finished = Term::atom(Atom::from_utf8(b"finished").expect("static exit atom"));
+                scheduler
+                    .terminate_process(&original, dreamvm_process::ExitReason::Abnormal(finished));
+            }
+        }
+
+        fn begin_shutdown(
+            &mut self,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+
+        fn finish_shutdown(
+            self: Box<Self>,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
     }
 
     impl SchedulerRuntimeService for SendProducer {
@@ -1858,6 +2034,198 @@ mod multi_scheduler_tests {
         );
 
         runtime.block_on(peer.close()).ok();
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    /// A peer monitoring a local registered name must stay attached to the
+    /// process selected by the VM-wide lookup, even when that process lives on
+    /// scheduler 2 and the name is later reassigned. Target exit keeps the name
+    /// atom on the reverse wire frame, and connection loss tears down a monitor
+    /// whose target is also worker-owned.
+    #[test]
+    fn named_runtime_routes_inbound_worker_name_monitor_lifecycle() {
+        let epmd_address = unused_address();
+        let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
+        let watched_name: Atom = "local_worker_name".parse().unwrap();
+        let remote_node: Atom = PEER.parse().unwrap();
+        let remote_watcher = Pid::new(remote_node.clone(), 17, 0, 1);
+        let completion_ref = Ref::new(remote_node.clone(), 1, &[71]).expect("valid ref");
+        let cancel_ref = Ref::new(remote_node.clone(), 1, &[72]).expect("valid ref");
+        let disconnect_ref = Ref::new(remote_node, 1, &[73]).expect("valid ref");
+        let rename = Arc::new(AtomicBool::new(false));
+        let exit_original = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (rename_tx, rename_rx) = mpsc::channel();
+        let (monitor_tx, monitor_rx) = mpsc::channel();
+        let (demonitor_tx, demonitor_rx) = mpsc::channel();
+        let service_name = watched_name.clone();
+        let service_rename = Arc::clone(&rename);
+        let service_exit = Arc::clone(&exit_original);
+        let config = runtime_assembly::attach_runtime_service(
+            VmConfig::new().scheduler_topology(topology),
+            move |_, _| {
+                Ok::<_, Infallible>(InboundNameMonitorTarget {
+                    name: service_name.clone(),
+                    rename: Arc::clone(&service_rename),
+                    exit_original: Arc::clone(&service_exit),
+                    ready: ready_tx.clone(),
+                    rename_done: rename_tx.clone(),
+                    monitor_seen: monitor_tx.clone(),
+                    demonitor_seen: demonitor_tx.clone(),
+                    worker: false,
+                    original: None,
+                    replacement: None,
+                    renamed: false,
+                    exited: false,
+                    active_monitors: HashSet::new(),
+                })
+            },
+        );
+
+        let (control_tx, control_rx) = mpsc::sync_channel(1);
+        let named = NamedNodeConfig::new(NodeName::parse(NODE).unwrap(), COOKIE)
+            .epmd(EpmdStrategy::Embedded, epmd_address)
+            .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .publish_control(control_tx);
+        let config = runtime_assembly::attach_runtime_service(config, move |scheduler, runtime| {
+            build_named_node(named.clone(), scheduler, runtime)
+        });
+        let vm = Vm::start_blocking(config).expect("internal two-worker named VM boots");
+        let control = control_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("named runtime publishes its control handle");
+        let (worker, original, replacement) = ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker registers both local monitor targets");
+        assert_eq!(worker, 2, "the registered target belongs to scheduler 2");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("peer runtime");
+        let peer_flags = dreamvm_test_epmd::initiator_dflags()
+            .set(DFlag::DistMonitor)
+            .set(DFlag::DistMonitorName);
+        let peer_identity = HandshakeIdentity::new(
+            NodeName::parse(PEER).unwrap(),
+            1,
+            HandshakeRole::Initiator,
+            peer_flags,
+        );
+        let mut peer = runtime.block_on(async {
+            connect(
+                &peer_identity,
+                &NodeName::parse(NODE).unwrap(),
+                COOKIE,
+                &ConnectOptions {
+                    epmd_address,
+                    ..ConnectOptions::default()
+                },
+            )
+            .await
+            .expect("real distribution peer connects")
+        });
+        let mut connected = false;
+        for _ in 0..50 {
+            if control
+                .connected_nodes(Duration::from_millis(100))
+                .is_ok_and(|nodes| nodes.iter().any(|node| node.as_str() == PEER))
+            {
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected, "coordinator registers the inbound monitor peer");
+
+        for ref_ in [&completion_ref, &cancel_ref] {
+            runtime
+                .block_on(peer.send(DistMessage::MonitorP {
+                    from: remote_watcher.clone(),
+                    to: MonitorTarget::Name(watched_name.clone()),
+                    ref_: ref_.clone(),
+                }))
+                .expect("peer sends registered-name monitor");
+        }
+        let mut setups = [
+            monitor_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker receives first monitor"),
+            monitor_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker receives second monitor"),
+        ];
+        setups.sort_by_key(|(id, _)| *id);
+        assert_eq!(setups, [(71, original.clone()), (72, original.clone())]);
+
+        rename.store(true, Ordering::Release);
+        rename_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker reassigns the registered name");
+        runtime
+            .block_on(peer.send(DistMessage::DemonitorP {
+                from: remote_watcher.clone(),
+                to: MonitorTarget::Name(watched_name.clone()),
+                ref_: cancel_ref.clone(),
+            }))
+            .expect("peer cancels the original named monitor");
+        assert_eq!(
+            demonitor_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("demonitor reaches the selected worker target"),
+            (72, original.clone()),
+            "demonitor is ref-keyed and must not follow the reassigned name"
+        );
+
+        exit_original.store(true, Ordering::Release);
+        let saw_exit = runtime.block_on(async {
+            for _ in 0..100 {
+                for event in peer
+                    .poll_with_timeout(Duration::from_millis(50))
+                    .await
+                    .expect("real peer poll succeeds")
+                {
+                    if let DistEvent::Message(message) = event
+                        && let DistMessage::MonitorPExit {
+                            from: MonitorTarget::Name(name),
+                            to,
+                            ref_,
+                            reason: EtfTerm::Atom(reason),
+                        } = *message
+                        && name == watched_name
+                        && to == remote_watcher
+                        && ref_ == completion_ref
+                        && reason.as_str() == "finished"
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+        assert!(saw_exit, "target exit uses the original name wire object");
+
+        runtime
+            .block_on(peer.send(DistMessage::MonitorP {
+                from: remote_watcher,
+                to: MonitorTarget::Name(watched_name),
+                ref_: disconnect_ref,
+            }))
+            .expect("peer monitors the replacement name owner");
+        assert_eq!(
+            monitor_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("replacement receives the monitor"),
+            (73, replacement.clone())
+        );
+        runtime.block_on(peer.close()).expect("peer closes cleanly");
+        assert_eq!(
+            demonitor_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("node-down cleanup reaches the replacement owner"),
+            (73, replacement)
+        );
+
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 

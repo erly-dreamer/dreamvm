@@ -614,7 +614,9 @@ The crate's integration suites cover, among other things:
 - Async traps, socket and port delivery, native callbacks, fibers, mailbox
   awaits, timers, and exit interruption.
 - Distribution signals, links, monitors, registered names, aliases, and
-  cross-scheduler process queries.
+  cross-scheduler process queries. Inbound registered-name monitor coverage
+  includes ref-keyed cancellation after name reassignment and connection loss
+  before the coordinator publishes its bind.
 - GC root safety, heap and queue caps, shutdown drains, application-controller
   exits, and per-VM isolation.
 - Trace, profiling, statistics, system-monitor, process-info, and GC
