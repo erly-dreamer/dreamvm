@@ -305,9 +305,6 @@ it by isolating EPMD ports, node names, TCP ports, temporary directories, and
 OTP-oracle processes. Then audit ignored oracle tests for safe parallelism. A
 flake means the isolation is incomplete.
 
-- Add the ADR 0008 `dreamvm-loader` oracle: generate a stable
-  `beam_disasm:file/1` projection for curated real fixtures and compare it with
-  `ModuleRepr` entry by entry.
 - Add real differential fixtures for ring send/receive, gen_server ping-pong,
   alias reply/demonitor order, DOWN-before-reply, zero/finite/infinite timeouts,
   save-pointer signal conversion, priority ordering, and seq-trace propagation.

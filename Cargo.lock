@@ -1994,6 +1994,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "thiserror",
+ "toml 0.8.23",
 ]
 
 [[package]]

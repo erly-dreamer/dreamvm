@@ -86,7 +86,8 @@ Oracle generation + verification (ADR 0008):
     non-reproducible entries. Each pairs a writing `gen-*` path with a
     read-only `verify_*` path the aggregate sweep uses. The set:
     `gen-asn1-oracle`, `gen-exception-oracle`, `gen-bif-oracle`,
-    `gen-interp-oracle`, `gen-crypto-oracle`, `gen-lists-oracle`.
+    `gen-interp-oracle`, `gen-loader-oracle`, `gen-crypto-oracle`,
+    `gen-lists-oracle`.
   - **Spot-checkers** drive `erl -noshell` (or `iex`) over a
     representative subset and confirm the committed oracle still matches
     the canonical implementation, without rewriting the file. The set:

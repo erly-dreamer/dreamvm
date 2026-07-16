@@ -30,6 +30,9 @@
 //!     `Fixture:Function(Args)`, authoring every `expected_value` /
 //!     `expected_reason` from OTP's actual output on the actual committed
 //!     bytecode.
+//!   - `gen-loader-oracle`    (loader_oracle.toml) -- projects module names,
+//!     exports, and function metadata from `beam_disasm:file/1` for the full
+//!     curated fixture set.
 //!   - `gen-crypto-oracle`    (crypto_oracle.toml) -- drives every
 //!     `crypto:hash/2`, `crypto:hash_xof/3`, `crypto:mac/4` entry through `erl
 //!     -noshell` and hex-encodes OTP's actual digest / MAC. One curated
@@ -234,6 +237,7 @@ mod gc;
 mod interp;
 mod jiffy;
 mod lists;
+mod loader;
 mod logger;
 mod mailbox;
 mod maps;
@@ -270,6 +274,8 @@ pub use jiffy::gen_jiffy_oracle;
 pub(crate) use jiffy::verify_jiffy_oracle;
 pub use lists::gen_lists_oracle;
 pub(crate) use lists::verify_lists_oracle;
+pub use loader::gen_loader_oracle;
+pub(crate) use loader::verify_loader_oracle;
 pub use logger::gen_logger_oracle;
 pub use mailbox::gen_mailbox_oracle;
 pub(crate) use mailbox::verify_mailbox_oracle;

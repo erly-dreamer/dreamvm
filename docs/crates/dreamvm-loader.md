@@ -85,15 +85,16 @@ the bytes in their runtime and call `parse_beam`, as
 
 The crate tests real modules from `dreamvm-test-fixtures` for module identity,
 tables, function bodies, optional metadata, MD5 stability, and OTP 29 native
-records. Constructed inputs cover container errors, disassembly errors, the
-obsolete atom-table policy, and native-record structural invariants.
+records. Its committed differential oracle projects module names, exports, and
+function metadata from pinned OTP's `beam_disasm:file/1`, then compares each
+field with `ModuleRepr`. `cargo xtask gen-loader-oracle` is the authoritative
+way to refresh that projection.
+
+Constructed inputs cover container errors, disassembly errors, the obsolete
+atom-table policy, and native-record structural invariants.
 
 The fuzz target under `crates/dreamvm-loader/fuzz` calls `parse_beam` with
 arbitrary bytes. Any panic is a bug; malformed input should return an error.
-
-A dedicated loader differential oracle against the pinned OTP
-`beam_disasm:file/1` output is still missing. ADR 0008 and the test-discipline
-guide require it; the durable work item lives in `docs/process/backlog.md`.
 
 ## Dependencies
 

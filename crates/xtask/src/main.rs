@@ -40,6 +40,9 @@
 //! - `gen-interp-oracle`  -- FULL regenerator: load each committed `.beam`
 //!   fixture into the pinned OTP, evaluate `Fixture:Function(Args)`, and rewrite
 //!   the committed interp oracle from OTP's actual output (ADR 0008).
+//! - `gen-loader-oracle`  -- FULL regenerator: project module, export, and
+//!   function-table metadata from pinned OTP's `beam_disasm:file/1` over a
+//!   small set of committed `.beam` fixtures (ADR 0008).
 //! - `gen-process-oracle` -- spot-check the committed process-lifecycle oracle
 //!   against the pinned OTP. Verifies spawn + is_pid against OTP.
 //! - `gen-mailbox-oracle` -- FULL regenerator: drive each of the 15 mailbox
@@ -226,6 +229,7 @@ fn main() {
         Some("gen-bif-oracle") => exit_on_err(oracle::gen_bif_oracle()),
         Some("gen-counters-oracle") => exit_on_err(oracle::gen_counters_oracle()),
         Some("gen-interp-oracle") => exit_on_err(oracle::gen_interp_oracle()),
+        Some("gen-loader-oracle") => exit_on_err(oracle::gen_loader_oracle()),
         Some("gen-process-oracle") => exit_on_err(oracle::gen_process_oracle()),
         Some("gen-mailbox-oracle") => exit_on_err(oracle::gen_mailbox_oracle()),
         Some("gen-messaging-oracle") => {
@@ -315,6 +319,7 @@ fn usage() {
     eprintln!("  gen-bif-oracle     regenerate the BIF oracle from pinned OTP (full)");
     eprintln!("  gen-counters-oracle regenerate the counters:* oracle from pinned OTP (full)");
     eprintln!("  gen-interp-oracle  regenerate the interp oracle from pinned OTP (full)");
+    eprintln!("  gen-loader-oracle  regenerate the loader projection from pinned OTP (full)");
     eprintln!("  gen-process-oracle spot-check the process-lifecycle oracle against pinned OTP");
     eprintln!("  gen-mailbox-oracle regenerate the mailbox oracle from pinned OTP (full)");
     eprintln!(
