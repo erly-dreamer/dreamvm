@@ -7,7 +7,7 @@ use dreamvm_process::{ExitReason, ProcessStatus, RegName};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
-use crate::Scheduler;
+use crate::{CrossSchedSignal, Scheduler};
 
 impl Scheduler {
     /// Release the OS-level resources `pid` owns when it exits: ports, TCP/TLS
@@ -299,6 +299,25 @@ impl Scheduler {
                         "exit_to",
                     );
                 }
+            }
+
+            let routed_exit = CrossSchedSignal::Exit {
+                target: dreamvm_term::Pid::new(master.clone()),
+                from: from.clone(),
+                reason: dreamvm_term::OffHeapTerm::detach(&shutdown),
+                link_exit: false,
+                priority: false,
+            };
+            // The directory is authoritative after migration. Keep the static
+            // home route as a fallback for multi-scheduler test configurations
+            // that deliberately omit the directory.
+            if self
+                .kernel
+                .table
+                .route_delivery_via_directory(routed_exit.clone())
+                || self.kernel.table.try_route_cross_sched(routed_exit)
+            {
+                continue;
             }
             if let Some(master_proc) = self.kernel.table.get_mut(&master) {
                 master_proc.push_signal(dreamvm_process::Signal::Exit {

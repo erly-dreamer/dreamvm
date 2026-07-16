@@ -494,7 +494,9 @@ scheduler reports `NodeTerminated` when application-controller policy takes the
 node down. A direct hook and master-signal path remains only for deliberately
 minimal runtimes without an application controller. The primary shutdown
 driver checks application-master liveness through the VM-wide live-pid set, so
-a master migrating to a sibling cannot make an idle primary look finished.
+a master migrating to a sibling cannot make an idle primary look finished. The
+fallback sends its exit through the ordinary migration-stable signal route; it
+does not assume that a managed master still belongs to the driving scheduler.
 
 Process exit cleanup is not optional, including during shutdown. It propagates
 links and monitors, unregisters names, clears migration state, cancels traps and

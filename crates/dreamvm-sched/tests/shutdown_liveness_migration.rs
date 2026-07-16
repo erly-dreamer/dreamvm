@@ -1,10 +1,10 @@
-//! Graceful-shutdown liveness across scheduler migration.
+//! Graceful shutdown of a migrated fallback application master.
 //!
 //! OTP's application table is node-wide, while each DREAM scheduler owns only
 //! its resident process records. The embedded runtime drives shutdown from the
-//! primary scheduler, so a live application master must keep the drain open
-//! after moving to a sibling. This test uses committed BEAM bytecode for the
-//! parked master and drives the real migration handoff directly.
+//! primary scheduler. This test uses committed BEAM bytecode for a trapping,
+//! parked application master, drives the real migration handoff, and verifies
+//! that the primary's controller-free fallback routes `shutdown` to its sibling.
 
 use std::sync::Arc;
 
@@ -24,7 +24,7 @@ impl AtomLowerer for TableLowerer<'_> {
     }
 }
 
-fn load_parked_process(scheduler: &mut Scheduler) -> DreamModule {
+fn load_fallback_master(scheduler: &mut Scheduler) -> DreamModule {
     let bytes = dreamvm_test_fixtures::fixture_bytes("node_eval_probe");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse committed node_eval_probe.beam");
     let module = lower(
@@ -71,26 +71,26 @@ fn seed_application_master(scheduler: &mut Scheduler, master: &ErlPid) {
 }
 
 #[test]
-fn migrated_application_master_keeps_primary_shutdown_pending() {
+fn migrated_fallback_master_receives_shutdown_and_finishes_bounded_drain() {
     const PRIMARY: usize = 0;
     const SIBLING: usize = 1;
 
     let mut primary = Scheduler::new(AtomTable::default(), BifTable::new());
-    let module = load_parked_process(&mut primary);
+    let module = load_fallback_master(&mut primary);
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| PRIMARY));
     let mut schedulers = set.into_schedulers();
     for scheduler in &mut schedulers {
         scheduler.set_steal_enabled(false);
     }
 
-    let stuck = schedulers[PRIMARY]
+    let shutdown_master = schedulers[PRIMARY]
         .atom_table()
-        .intern("stuck")
-        .expect("intern stuck/0");
+        .intern("shutdown_master")
+        .expect("intern shutdown_master/0");
     let master = schedulers[PRIMARY].spawn(
         module,
         EntryPoint {
-            function: stuck,
+            function: shutdown_master,
             args: vec![],
         },
         SpawnOpts::default(),
@@ -130,10 +130,28 @@ fn migrated_application_master_keeps_primary_shutdown_pending() {
     );
     assert!(
         schedulers[PRIMARY].graceful_shutdown_pending(),
-        "the primary shutdown driver must observe a sibling-owned master"
+        "the primary drain must remain open for the sibling-owned master"
     );
+    schedulers[PRIMARY].begin_shutdown_drain();
 
-    schedulers[SIBLING].terminate_process(&master, ExitReason::Normal);
+    let shutdown_received = schedulers[PRIMARY]
+        .atom_table()
+        .intern("shutdown_received")
+        .expect("intern shutdown_received");
+    let mut master_exit = None;
+    for _ in 0..64 {
+        let _ = schedulers[PRIMARY].run_one();
+        if let RunResult::Exited(pid, reason, value) = schedulers[SIBLING].run_one()
+            && pid == master
+        {
+            master_exit = Some((reason, value));
+            break;
+        }
+    }
+
+    let (reason, value) = master_exit.expect("bounded drain must reap the migrated master");
+    assert_eq!(reason, ExitReason::Normal);
+    assert_eq!(value.as_atom(), Some(&shutdown_received));
     assert!(
         !schedulers[PRIMARY].graceful_shutdown_pending(),
         "the shared liveness view must clear after the owning scheduler reaps the master"
