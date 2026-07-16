@@ -393,6 +393,49 @@ fn compile_and_load_async_surfaces_compiler_errors() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+/// A complete prefix must not hide an unterminated trailing form. OTP's
+/// scanner accepts the token stream and its parser supplies the diagnostic.
+#[test]
+fn compile_and_load_rejects_trailing_tokens_in_both_tiers() {
+    let Some(otp) = otp_root() else {
+        eprintln!("SKIP: no OTP root");
+        return;
+    };
+    let _vm = exclusive_vm();
+
+    let vm = Vm::start_blocking(VmConfig::new().library_dir(otp.join("lib")))
+        .expect("embedded DREAM boots");
+    let node = vm.node();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("Tokio runtime builds");
+    let async_error = runtime
+        .block_on(node.compile_and_load(
+            "-module(trailing_async).\n-export([ok/0]).\nok() -> ok.\ngarbage",
+            Duration::from_secs(10),
+        ))
+        .expect_err("an unterminated trailing form must not be discarded");
+    assert!(
+        matches!(async_error, CompileError::Parse { .. }),
+        "the async path must retain the parser diagnostic: {async_error:?}"
+    );
+
+    let blocking_error = node
+        .compile_and_load_blocking(
+            "-module(trailing_blocking).\n-export([ok/0]).\nok() -> ok.\ngarbage",
+            Duration::from_secs(10),
+        )
+        .expect_err("the blocking path must reject the same trailing form");
+    assert!(
+        matches!(blocking_error, CompileError::Parse { .. }),
+        "the blocking path must retain the parser diagnostic: {blocking_error:?}"
+    );
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
 #[test]
 fn vm_config_controls_breaking_import_reloads() {
     let Some(otp) = otp_root() else {

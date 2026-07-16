@@ -184,7 +184,9 @@ async fn install_rules(node: &Node) -> Result<(), CompileError> {
 The timeout covers scanning, parsing, compilation, and loading. Cancelling the
 future stops the active compiler runner, but it cannot undo stages that already
 completed. If cancellation races with the final load, the module may already be
-installed. `CompileError::Compiler` retains OTP's error and warning terms.
+installed. Source is parsed as Erlang forms, so every form must end with a dot;
+an incomplete trailing form is returned as `CompileError::Parse` instead of
+being ignored. `CompileError::Compiler` retains OTP's error and warning terms.
 
 On an ordinary OS thread, use `compile_and_load_blocking` with the same explicit
 pipeline timeout. In async code, prefer `compile_and_load`; use

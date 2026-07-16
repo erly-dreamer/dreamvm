@@ -3719,6 +3719,13 @@ fn compile_form_tokens(tokens: &Term) -> Vec<Term> {
             forms.push(compile_list(std::mem::take(&mut current)));
         }
     }
+    // `erl_scan:string/1` accepts a final token sequence without a terminating
+    // dot. It is still a source form, and `erl_parse:parse_form/1` must see it
+    // so callers receive OTP's structured syntax error. Silently discarding
+    // it would compile and load the valid prefix of an invalid source string.
+    if !current.is_empty() {
+        forms.push(compile_list(current));
+    }
     forms
 }
 

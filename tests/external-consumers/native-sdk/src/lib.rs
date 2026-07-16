@@ -927,6 +927,23 @@ pub fn assert_public_error_contracts() {
     assert_error::<TryRecvError>();
 }
 
+/// Prove every runtime-compilation failure can be inspected through the
+/// one-dependency SDK without naming a component crate.
+pub fn compile_error_terms(error: &CompileError) -> Vec<&OwnedTerm> {
+    match error {
+        CompileError::Eval { stage, source } => {
+            let _: &'static str = stage;
+            let _: &EvalError = source;
+            Vec::new()
+        }
+        CompileError::Scan { reply }
+        | CompileError::Parse { reply }
+        | CompileError::Load { reply }
+        | CompileError::Protocol { reply, .. } => vec![reply],
+        CompileError::Compiler { errors, warnings } => vec![errors, warnings],
+    }
+}
+
 /// Prove the facade's node handle exposes ordinary Rust identity traits.
 pub fn assert_node_identity_contract() {
     fn assert_identity<T: Clone + std::fmt::Debug + Eq + std::hash::Hash>() {}
