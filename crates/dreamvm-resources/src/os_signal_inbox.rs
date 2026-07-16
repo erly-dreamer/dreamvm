@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use erly_symbols::Pid;
 
@@ -34,6 +34,7 @@ pub struct OsSignalInbox {
     events: Mutex<Vec<OsSignalEvent>>,
     queued: AtomicUsize,
     subscriptions: Mutex<SubscriptionState>,
+    pending_arms: AtomicBool,
 }
 
 impl OsSignalInbox {
@@ -84,28 +85,31 @@ impl OsSignalInbox {
         }
         if first_for_signal && !state.pending_arms.iter().any(|name| name == signal_name) {
             state.pending_arms.push(signal_name.to_owned());
+            self.pending_arms.store(true, Ordering::Relaxed);
         }
     }
 
     /// Whether this VM has a watcher request waiting to be serviced.
+    #[inline]
     pub fn has_pending_arms(&self) -> bool {
-        !self
-            .subscriptions
-            .lock()
-            .expect("OS signal subscriptions poisoned")
-            .pending_arms
-            .is_empty()
+        self.pending_arms.load(Ordering::Relaxed)
     }
 
     /// Take this VM's pending watcher requests.
     pub fn take_pending_arms(&self) -> Vec<String> {
-        std::mem::take(
-            &mut self
-                .subscriptions
-                .lock()
-                .expect("OS signal subscriptions poisoned")
-                .pending_arms,
-        )
+        if !self.has_pending_arms() {
+            return Vec::new();
+        }
+        let mut state = self
+            .subscriptions
+            .lock()
+            .expect("OS signal subscriptions poisoned");
+        let pending = std::mem::take(&mut state.pending_arms);
+        // Writers hold the same mutex while publishing `true`, so resetting the
+        // readiness flag before releasing the guard cannot hide a concurrent
+        // subscription added after this drain.
+        self.pending_arms.store(false, Ordering::Relaxed);
+        pending
     }
 
     /// Snapshot the native subscribers for one signal.
@@ -189,5 +193,17 @@ mod tests {
 
         let new_vm = OsSignalInbox::new();
         assert!(new_vm.drain().is_empty());
+    }
+
+    #[test]
+    fn watcher_readiness_tracks_pending_arms() {
+        let inbox = OsSignalInbox::new();
+        let pid = Pid::new(erly_symbols::Atom::known("nonode@nohost"), 1, 0, 0);
+
+        assert!(!inbox.has_pending_arms());
+        inbox.subscribe(pid, "sigterm");
+        assert!(inbox.has_pending_arms());
+        assert_eq!(inbox.take_pending_arms(), vec!["sigterm"]);
+        assert!(!inbox.has_pending_arms());
     }
 }
