@@ -36,8 +36,8 @@ ADR 0029 owns the architecture. Task guides live in
 
 - **Language-launcher parity.** Close the remaining pinned-OTP and Elixir
   launcher gaps without depending on host language binaries. Known gaps are
-  `erl`'s `-epmd`, `-start_epmd`, `-make`, `-compile`, `-man`, and `-master`,
-  plus Elixir and IEx detached
+  `erl`'s `-epmd`, `-make`, `-compile`, `-man`, and `-master`, plus Elixir and
+  IEx detached
   `--pipe-to` mode. Unsupported high-level options must fail clearly.
 - **Network compatibility.** Close the standard-OTP successes recorded in the
   `dreamvm-bif-inet` scope: classic socket metadata, `prim_inet:open`, modern

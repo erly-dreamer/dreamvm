@@ -192,15 +192,17 @@ Common runtime controls:
   -emu_type opt
   -emu_flavor smp              Select DREAM's sole optimized, SMP-capable
                                emulator variant
+  -start_epmd true|false       Start EPMD when absent, or require an external
+                               daemon
 
 These controls use the OTP spellings but configure DREAM's runtime. The daemon
 command's help covers persistent configuration, releases, logging, and service
 lifecycle.
 
 Recognized OTP launcher modes that DREAM does not provide yet fail with status
-2 instead of being ignored. These include -epmd, -start_epmd, -make, -compile,
--man, and -master. Emulator selections other than the pair shown above fail
-with the available DREAM variant in the diagnostic.
+2 instead of being ignored. These include -epmd, -make, -compile, -man, and
+-master. Emulator selections other than the pair shown above fail with the
+available DREAM variant in the diagnostic.
 
 The compatibility basename `erl` keeps OTP's launcher rules; OTP itself does
 not define a standalone `erl --help` command."#;

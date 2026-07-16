@@ -659,14 +659,19 @@ fn expand_args_file_in_erl_flags(tokens: Vec<String>) -> Result<Vec<String>, Dae
 
 /// Apply the erlexec front-end options that select process state before boot.
 ///
-/// The real launcher consumes `-env`, `-emu_type`, and `-emu_flavor` before
-/// starting the emulator; they are not visible through
+/// The real launcher consumes `-env`, `-emu_type`, `-emu_flavor`, and
+/// `-start_epmd` before starting the emulator; they are not visible through
 /// `init:get_arguments/0`. Preserve every other token and stop interpreting
 /// options at `-extra`, where values belong to the program.
-fn extract_erlexec_frontend_flags(
-    tokens: Vec<String>,
-) -> Result<(Vec<String>, Vec<String>), DaemonError> {
+struct ErlexecFrontend {
+    flags: Vec<String>,
+    environment: Vec<String>,
+    epmd_mode: Option<&'static str>,
+}
+
+fn extract_erlexec_frontend_flags(tokens: Vec<String>) -> Result<ErlexecFrontend, DaemonError> {
     validate_emulator_selection(&tokens).map_err(DaemonError::usage)?;
+    let epmd_mode = parse_start_epmd(&tokens).map_err(DaemonError::usage)?;
 
     let mut flags = Vec::with_capacity(tokens.len());
     let mut assignments = Vec::new();
@@ -702,13 +707,55 @@ fn extract_erlexec_frontend_flags(
             i += 2;
             continue;
         }
+        if tokens[i] == "-start_epmd" {
+            // Parsing above proved that the positional value exists and is a
+            // lowercase erlexec boolean.
+            i += 2;
+            continue;
+        }
 
         let end = (i + 1 + erlexec_value_skip(&tokens, i)).min(tokens.len());
         flags.extend(tokens[i..end].iter().cloned());
         i = end;
     }
 
-    Ok((flags, assignments))
+    Ok(ErlexecFrontend {
+        flags,
+        environment: assignments,
+        epmd_mode,
+    })
+}
+
+/// Translate erlexec's daemon-start switch to DREAM's EPMD ownership policy.
+///
+/// `true` keeps the normal first-node-starts behavior (`auto`); `false`
+/// requires an already-running external daemon. As in OTP, the last occurrence
+/// wins and the spelling is a lowercase boolean.
+fn parse_start_epmd(tokens: &[String]) -> Result<Option<&'static str>, String> {
+    let mut mode = None;
+    let mut i = 0;
+
+    while i < tokens.len() {
+        let token = tokens[i].as_str();
+        if token == "-extra" {
+            break;
+        }
+        if token == "-start_epmd" {
+            mode = Some(match tokens.get(i + 1).map(String::as_str) {
+                Some("true") => "auto",
+                Some("false") => "external",
+                Some(value) => {
+                    return Err(format!(
+                        "flag '-start_epmd' expects true or false, got '{value}'"
+                    ));
+                }
+                None => return Err("flag '-start_epmd' requires true or false".to_owned()),
+            });
+        }
+        i += 1 + erlexec_value_skip(tokens, i);
+    }
+
+    Ok(mode)
 }
 
 /// Validate the erlexec executable-selection pair against DREAM's one shipped
@@ -919,6 +966,8 @@ enum CompatFlagSupport {
 fn check_compat_flag_support(tool: &str, erl_flags: &[String]) -> Result<(), DaemonError> {
     validate_emulator_selection(erl_flags)
         .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
+    parse_start_epmd(erl_flags)
+        .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
 
     let mut i = 0;
     while i < erl_flags.len() {
@@ -1001,7 +1050,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-user" | "-extra" | "-s" | "-run" | "-eval" | "-name" | "-sname" | "-setcookie"
         | "-proto_dist" | "-pa" | "-pz" | "-path" | "-root" | "-bindir" | "-progname" | "-home"
         | "-remsh" | "-hidden" | "-connect_all" | "-kernel" | "-stdlib" | "-elixir_root"
-        | "-heart" | "-env" | "-emu_type" | "-emu_flavor"
+        | "-heart" | "-env" | "-emu_type" | "-emu_flavor" | "-start_epmd"
         // Recognised erlexec flags that are no-ops on a modern always-SMP VM:
         // `-smp`/`-smpenable`/`-smpauto` (erlexec.c:498-519 -- accepted, no
         // emulator effect), `-nohup`/`-no_epmd` (erlexec.c:788-793 -- forwarded
@@ -1029,7 +1078,6 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         // not yet reproduce. Failing loud is the CB-4f discovery discipline.
         "-configfd"
         | "-epmd"
-        | "-start_epmd"
         | "-make"
         | "-compile"
         | "-S"
@@ -1318,9 +1366,12 @@ fn run_inner(
     //    the re-scan here is a no-op for that path.
     let mut args = args;
     let expanded = expand_args_file_in_erl_flags(std::mem::take(&mut args.erl_flags))?;
-    let (erl_flags, environment) = extract_erlexec_frontend_flags(expanded)?;
-    args.erl_flags = erl_flags;
-    args.beam_env_set.extend(environment);
+    let frontend = extract_erlexec_frontend_flags(expanded)?;
+    args.erl_flags = frontend.flags;
+    args.beam_env_set.extend(frontend.environment);
+    if args.epmd_mode.is_none() {
+        args.epmd_mode = frontend.epmd_mode.map(str::to_owned);
+    }
 
     // 0b. Publish the shell-mode flag before any banner or progress line so
     //    `daemon_note!`/`daemon_enote!` route correctly from the first print.
@@ -13572,27 +13623,28 @@ mod tests {
 
     #[test]
     fn erlexec_frontend_flags_are_consumed_before_extra() {
-        let (remaining, environment) = extract_erlexec_frontend_flags(flags(&[
+        let frontend = extract_erlexec_frontend_flags(flags(&[
             "-env", "MODE", "first", "-noshell", "-env", "MODE", "second", "-extra", "-env",
             "PLAIN", "value",
         ]))
         .expect("valid environment flags");
 
-        assert_eq!(environment, ["MODE=first", "MODE=second"]);
+        assert_eq!(frontend.environment, ["MODE=first", "MODE=second"]);
         assert_eq!(
-            remaining,
+            frontend.flags,
             flags(&["-noshell", "-extra", "-env", "PLAIN", "value"])
         );
+        assert_eq!(frontend.epmd_mode, None);
     }
 
     #[test]
     fn erl_environment_flag_requires_two_values() {
         assert!(extract_erlexec_frontend_flags(flags(&["-env", "MODE"])).is_err());
-        assert_eq!(
-            extract_erlexec_frontend_flags(flags(&["-env", "MODE", "--"]))
-                .expect("erlexec accepts a dash-looking positional value"),
-            (Vec::new(), flags(&["MODE=--"]))
-        );
+        let frontend = extract_erlexec_frontend_flags(flags(&["-env", "MODE", "--"]))
+            .expect("erlexec accepts a dash-looking positional value");
+        assert!(frontend.flags.is_empty());
+        assert_eq!(frontend.environment, flags(&["MODE=--"]));
+        assert_eq!(frontend.epmd_mode, None);
     }
 
     #[test]
@@ -13618,14 +13670,14 @@ mod tests {
         ]);
         check_compat_flag_support("erl", &tokens)
             .expect("DREAM's optimized SMP emulator selection is available");
-        let (remaining, environment) =
-            extract_erlexec_frontend_flags(tokens).expect("selection is valid");
+        let frontend = extract_erlexec_frontend_flags(tokens).expect("selection is valid");
         assert_eq!(
-            remaining,
+            frontend.flags,
             flags(&["-noshell", "-eval", "halt()."]),
             "erlexec-only flags must not leak into init:get_arguments/0"
         );
-        assert!(environment.is_empty());
+        assert!(frontend.environment.is_empty());
+        assert_eq!(frontend.epmd_mode, None);
     }
 
     #[test]
@@ -13639,6 +13691,34 @@ mod tests {
             error.message,
             "dream: erl: emulator variant '-emu_type opt -emu_flavor jit' is unavailable; \
              DREAM provides '-emu_type opt -emu_flavor smp'"
+        );
+    }
+
+    #[test]
+    fn start_epmd_is_consumed_and_last_boolean_wins() {
+        let tokens = flags(&[
+            "-start_epmd",
+            "false",
+            "-noshell",
+            "-start_epmd",
+            "true",
+            "-extra",
+            "-start_epmd",
+            "false",
+        ]);
+        check_compat_flag_support("erl", &tokens).expect("lowercase booleans are supported");
+        let frontend = extract_erlexec_frontend_flags(tokens).expect("selection is valid");
+        assert_eq!(frontend.epmd_mode, Some("auto"));
+        assert_eq!(
+            frontend.flags,
+            flags(&["-noshell", "-extra", "-start_epmd", "false"])
+        );
+
+        let error = check_compat_flag_support("erl", &flags(&["-start_epmd", "yes"]))
+            .expect_err("OTP accepts only lowercase true and false");
+        assert_eq!(
+            error.message,
+            "dream: erl: flag '-start_epmd' expects true or false, got 'yes'"
         );
     }
 

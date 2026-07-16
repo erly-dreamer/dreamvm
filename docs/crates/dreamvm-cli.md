@@ -294,6 +294,9 @@ The launcher accepts the canonical `-emu_type opt -emu_flavor smp` selection
 for DREAM's sole optimized, SMP-capable emulator and consumes both flags before
 `init:get_arguments/0`. Requests for a debug, lock-counting, or other flavor
 fail clearly and name the available pair instead of being silently ignored.
+`-start_epmd true` uses the normal first-node-starts policy, while
+`-start_epmd false` requires an external EPMD. This erlexec-only flag is also
+consumed before init; an explicit daemon `--epmd-mode` takes precedence.
 
 On Unix, `-configfd FD [FD ...]` consumes inherited configuration descriptors.
 The launcher accepts the optional `.config` suffix, reads each descriptor to

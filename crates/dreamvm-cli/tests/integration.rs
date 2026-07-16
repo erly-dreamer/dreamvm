@@ -1196,6 +1196,32 @@ fn namespaced_erl_rejects_an_unavailable_emulator_variant_clearly() {
         ));
 }
 
+#[test]
+fn namespaced_erl_start_epmd_false_requires_an_external_daemon() {
+    let listener =
+        std::net::TcpListener::bind(("127.0.0.1", 0)).expect("reserve an unused EPMD port");
+    let epmd_port = listener.local_addr().expect("reserved address").port();
+    drop(listener);
+
+    dreamvm_cli()
+        .args([
+            "erl",
+            "-start_epmd",
+            "false",
+            "-sname",
+            "dream_start_epmd_false",
+            "-noshell",
+            "-eval",
+            "halt().",
+        ])
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .timeout(std::time::Duration::from_secs(30))
+        .assert()
+        .code(3)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("EPMD registration failed"));
+}
+
 /// Strict launcher differential for the pinned toolchain. This is deliberately
 /// opt-in: unlike the fast embedded-runtime tests, it requires the exact mise
 /// installs named in `mise.toml`. Missing tools are failures, not skips.
@@ -1234,6 +1260,17 @@ fn compatibility_launchers_match_the_pinned_tools() {
                 "-noshell",
                 "-eval",
                 "io:format(\"variant_ok~n\"), halt().",
+            ],
+            toolchain: Toolchain::Otp,
+        },
+        ExactCase {
+            tool: "erl",
+            args: &[
+                "-start_epmd",
+                "false",
+                "-noshell",
+                "-eval",
+                "io:format(\"start_epmd_ok~n\"), halt().",
             ],
             toolchain: Toolchain::Otp,
         },
