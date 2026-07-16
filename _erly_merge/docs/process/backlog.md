@@ -90,6 +90,15 @@ removed entirely; git log carries the history.
     an unresolved architecture question, not a shape to guess). Codec-vs-
     `erly-app-control` boundary documented (mutations stay in the codec;
     the future host is a NodeSubstrate participant, not a remote codec).
+  - `erly-code` (18 path + load BIFs: `add_path`/`add_patha`/`add_pathz`
+    `/1,2`, `del_path/1`, `set_path/1,2`, `replace_path/2,3`,
+    `load_file/1`, `load_abs/1,2`, `load_binary/3`, `ensure_loaded/1`,
+    `ensure_modules_loaded/1`, `delete/1`) -- 24 oracle scenarios; 10 new
+    types. No deferrals. Two discipline wins: caught `replace_path`'s real
+    `Name == get_name(Dir)` precondition by reading `code_server.erl`
+    (not the doc prose), and self-corrected an attempted "no blocker"
+    deferral of the `/2` cache arities into shipping them (per
+    scope-and-completeness).
 
 - **`erly-sys-tokio` does not exist.** Surfaced during the sys mutation
   work: unlike the other capability codecs, `erly-sys` has no `-tokio`
@@ -117,7 +126,10 @@ removed entirely; git log carries the history.
   | Crate | Missing BIFs | Ghost routing target |
   |---|---|---|
   | erly-net-kernel | connect_node, disconnect, setopts, start, stop (deferred with real blockers -- see below) | erly-net-kernel-control (does not exist) |
-  | erly-code | add_path, set_path, del_path, load_file, load_binary, load_abs, ensure_loaded, ensure_modules_loaded | claimed "separate control crate" despite shipping purge/soft_purge in the same codec |
+
+  Only the net-kernel deferrals remain in this table; every other
+  codec's mutation BIFs have shipped (see the closed list above) or
+  are legitimately deferred with a stated blocker.
 
   Each missing BIF has the same codec shape as the shipped query
   BIFs: encode args, send RPC, parse typed reply. No engineering
@@ -139,7 +151,6 @@ removed entirely; git log carries the history.
   | Crate | Missing BIFs / feature |
   |---|---|
   | erly-cprof-blocking/tokio | pause/0,1,2,3, scoped stop/restart |
-  | erly-code | add_path, set_path, del_path, load_file, load_binary, load_abs, ensure_loaded, ensure_modules_loaded (11 BIFs total) |
   | erly-cluster-tokio | ets_first_keys, nodes_connected |
   | erly-cluster-fanout | fan_out_to (per-query peer filter; claimed Ok(skip) workaround does not exist) |
   | erly-cluster | code:which/1 (already called internally) |

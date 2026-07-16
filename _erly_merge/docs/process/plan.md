@@ -63,8 +63,12 @@ heavier codecs: **persistent-term (done)** -> **pg (done)** ->
 (done: set_net_ticktime + allow; ...)** -> **sys (done:
 terminate/no_debug/change_code/remove; replace_state/install
 fun-deferred; no -tokio sibling exists)** -> **app-runtime
-(done: 17 lifecycle mutation BIFs)** -> code (11 BIFs, in
-flight) -> cprof.
+(done: 17 lifecycle BIFs)** -> **code (done: 18 path+load
+BIFs)**. Arc's remaining tail: `cprof` (pause/stop/restart --
+a `-blocking`/`-tokio` lifecycle pair, different shape from the
+codec triplets) and the non-mutation-gap backlog items
+(typed-error un-stringifying in beam-disasm/relup/appup,
+trace-tokio Limits enforcement, etc.).
 See the `backlog.md` table for the full per-crate BIF lists.
 
 Now run via the agent-slot pool (`scripts/agent-pool-*.sh`,
@@ -113,35 +117,34 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**`erly-pg` `join/3` + `leave/3` -- second crate in the
-BIF-codec-mutation-gap arc.** The codec shipped only the query
-surface (`which_groups`, `get_members`, `get_local_members`) and
-routed membership mutations to a non-existent `erly-pg-control`
-sibling. Closed in the existing codec + `-blocking` + `-tokio`
-triplet.
+**BIF-codec-mutation-gap arc -- 8 crates shipped** (5 solo, then
+2 pool batches of 3). Each closed its codec's mutation BIFs in
+the existing codec + `-blocking` (+ `-tokio` where it exists)
+triplet, per the `erly-supervisor` precedent; every one carries
+full tests + differential oracle + three-scope-doc sync, and
+each made OTP-evidenced ship/defer judgments:
 
-- **Codec:** `encode_join_call` / `encode_leave_call` (pids always
-  encoded as a proper list; a single pid is `vec![pid]`);
-  `parse_join_reply` (`ok` -> `()`) / `parse_leave_reply`
-  (`ok`/`not_joined` -> new `LeaveOutcome::{Left,NotJoined}` enum --
-  both are success outcomes, not errors). Both check `is_badrpc`
-  first.
-- **OTP faithfulness:** documented `ensure_local` (`pg.erl`
-  657-669) -- `join`/`leave` pids must be local to the scope node,
-  so over RPC they must live on the peer; a non-local pid surfaces
-  as `BadRpc { {nolocal, _} }`.
-- **Clients:** `join`/`leave` on both `PgClient`s. Also closed the
-  `TermDescription` re-export hole in `erly-pg-tokio` (CLAUDE.md
-  re-export pitfall).
-- **Tests:** encoder + decoder unit tests; mock-adapter reply tests
-  in both runtimes; realotp drives a real join -> get_members ->
-  leave(Left) -> leave(NotJoined) round-trip using a peer-local pid.
-- **Oracle:** probe gained `join`/`leave` clauses that spawn a fresh
-  peer-local pid per scenario; 3 new scenarios (9 -> 12) regenerated
-  against OTP 29.0.1. Wire shapes confirm bare `ok` / `not_joined`.
-- **Docs:** scope doc query-only -> five BIFs; Known-gaps entry
-  removed; `start`/`start_link` classified out-of-domain; DoD +
-  test-strategy synced; `backlog.md` row removed.
+- **persistent-term** (`put`, `erase`), **pg** (`join`, `leave` +
+  `LeaveOutcome`, `ensure_local` caveat) -- solo, reviewed.
+- **process-info** (`process_flag/3`; `/2` reclassified
+  out-of-domain -- ephemeral rex worker).
+- **global** (`register_name/2`, `unregister_name/1`,
+  `re_register_name/2`, `set_lock/1,2`, `del_lock/1,2` + `LockId`;
+  resolve-fun / external-C-node forms deferred).
+- **net-kernel** (`set_net_ticktime`, `allow` + typed outcomes;
+  connect/disconnect/setopts/start/stop deferred with blockers --
+  surfaced the "no typed inet-opts surface" backlog item).
+- **sys** (`terminate`, `no_debug`, `change_code`, `remove`;
+  `replace_state`/`install` fun-deferred; **no `-tokio` sibling
+  exists** -- separate chunk).
+- **app-runtime** (17 lifecycle BIFs + 5 types; raw AppSpec /
+  legacy dist_ac deferred).
+- **code** (18 path+load BIFs + 10 types; no deferrals).
+
+Infra: ported dreamvm's agent-pool scripts with **btrfs reflink
+target seeding** (~99.5% fewer physical writes per cold slot;
+`chore(scripts)` commit). Workflow + gotchas in the
+`agent-pool-orchestration` memory.
 
 ## Recent discoveries
 
