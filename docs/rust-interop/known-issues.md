@@ -98,13 +98,17 @@ Owner: mixed-language assembly and code loading in the
 The default self-hosted Mix path has no practical large-Phoenix acceptance
 proof yet. The producer is making progress rather than waiting on child-command
 or Mix orchestration: an isolated `Plug.Debugger` compile completes on DREAM,
-but the current measured baseline is 15.85 seconds versus 0.79 seconds on the
-pinned reference runtime. The EEx-200 compiler workload takes 3.982 seconds on
-DREAM. See [the maintained performance status](../perf/status.md#application-compiler-workload)
-for the current numbers rather than treating these snapshots as release claims.
+but the post-correctness workload still retires 287.154 billion instructions.
+The bounded EEx-200 probe retires 81.174 billion. A quiet-host wall-time
+baseline has not yet been repeated after real system-task execution and
+physical-word arena accounting landed. See
+[the maintained performance status](../perf/status.md#application-compiler-workload)
+for current numbers rather than treating older timing snapshots as release
+claims.
 
-Borrowing ordinary closures through the wire-fun resolver reduced work in both
-benchmarks, but did not remove the compiler-form throughput cliff. The
+Borrowing ordinary closures and using pointer-key hashing in the collector
+reduced work in both benchmarks, but did not remove the compiler-form
+throughput cliff. The
 Tokenboard release fixture
 therefore continues to use an explicit pinned host-Mix wrapper so artifact
 assembly and runtime acceptance remain separate from this workload. Do not

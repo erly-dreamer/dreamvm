@@ -106,13 +106,18 @@ The old combined Jiffy ratio predates the direct parser and should not be used.
 
 ## Application compiler workload
 
-The current self-hosting baseline and its latest ownership improvement are in
-[Elixir compiler closure ownership](runs/elixir-compiler-closure-borrow-2026-07-15.md).
-The EEx-200 median is 3.982 s on DREAM; compiling Plug.Debugger takes 15.85 s,
-compared with 0.79 s on the pinned reference runtime. Borrowing ordinary
-closures through the wire-fun resolver removes 1.34% of EEx instructions and
-0.58% of Plug.Debugger instructions. This is useful progress, but compiler
-throughput remains an open release concern rather than a performance claim.
+The current instruction baseline is in
+[Elixir compiler correctness baseline](runs/elixir-compiler-correctness-baseline-2026-07-16.md).
+EEx-200 retires 81.174 billion instructions and Plug.Debugger retires 287.154
+billion after switching the collector's private pointer sets to deterministic
+pointer-key hashing. That removes 1.34% and 3.05%, respectively, from the
+post-correctness baseline.
+
+The earlier 3.982-second EEx and 15.85-second Plug medians predate real
+system-task execution and physical-word arena accounting. They remain useful
+history in [the closure ownership run](runs/elixir-compiler-closure-borrow-2026-07-15.md),
+but are not current runtime baselines. Compiler throughput remains an open
+release concern rather than a performance claim.
 
 ## Open performance work
 
