@@ -14,7 +14,7 @@ Async tokio client for BEAM-cluster introspection. The async counterpart of
 
 ## What this crate is
 
-The tokio client half of the ADR-0029 capability triplet for the read-only
+The tokio client half of the ADR-0029 capability triplet for the
 BEAM-cluster introspection toolkit. Pairs with `erly-cluster` (the sans-io
 aggregator at layer 6) and mirrors `erly-cluster-blocking`.
 
@@ -216,36 +216,55 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
 
 ### Out of domain
 
-- **Mutation operations.** Inherited from `erly-cluster`. `erly-cluster-mutate-tokio`
-  is the sibling for the mutating side once `erly-cluster-mutate` lands.
+- **Mutation operations.** Inherited from `erly-cluster`. The sans-io
+  mutation surface lives in the ready sibling `erly-cluster-mutate`;
+  the tokio client for mutation follows that codec when the tokio
+  capability sweep reaches it. `system_flag` stays in scope here
+  (delegates to the `erly-system-info` codec sibling).
 - **Multi-node fan-out.** `erly-cluster-fanout` handles N-peer composition.
   `ClusterTokioClient` is single-peer.
 - **Trace streaming.** `erly-trace-tokio` owns trace event subscription.
 - **Salsa / incremental layers.** Out of domain; adapter crates per ADR 0003.
+- **`Node::start_cluster_tokio` constructor.** Per ADR 0025, the
+  Node-bound entry point lives on `erly-node-tokio`, not on
+  `ClusterTokioClient`. The Node owns the adapter and process
+  registry; the constructor borrows a real local pid from the Node
+  and wires the client to the Node-owned adapter. Permanent
+  ownership cut, not a deferral.
 
 ### Deferred (with engineering reason)
 
-- **`ets_first_keys`.** Requires an async companion-probe mechanism or
-  companion-module query support at the tokio tier. The blocking sibling uses
-  a synchronous companion load; the async equivalent needs a design pass.
-  Deferred pending async anchor or companion-module query support.
 - **`system_info` (multi-key bulk form).** <!-- allowed-no-caller -->
   Deferred -- composable over `system_info_one`; the bulk form is
   speculative ergonomics on an already-complete single-key surface.
-- **`nodes_connected` (`erlang:nodes(connected)`).** Deferred for consistency
-  with the blocking sibling's scope at time of build; composable via
-  `nodes_filtered(NodeFilter::Connected)` once that is confirmed equivalent.
-- **`Node::start_cluster_tokio` constructor.** Per ADR 0025, the Node-bound
-  entry point lives on `erly-node-tokio`. Lands with the first Node-hosted
-  caller.
-- **Per-call timeout overrides.** v0.1 carries a client-wide default plus
-  `set_timeout`. Per-call overrides are mechanical but multiply the surface;
-  lands if a caller surfaces the need.
+- **Per-call timeout overrides.** Speculative ergonomics: v0.1 carries
+  a client-wide default plus `set_timeout`, so a caller can already
+  vary the budget per call. Per-call overrides on each method are
+  mechanical but double the method count; a consumer pattern justifying
+  the surface earns it.
 - **Differential oracle.** Not applicable per ADR 0016 (adapter-crate
   carve-out); the wire-format oracle lives in `erly-cluster`, `erly-etf`,
   and the codec siblings it aggregates. `ClusterTokioClient` exercises the
   same codec paths as `erly-cluster-blocking`; the blocking sibling's
   real-OTP integration tests are the cross-codec defense.
+
+### Known gaps (in-domain, no engineering blocker)
+
+The tokio surface is missing two verbs the blocking sibling ships.
+Both delegate to sans-io codec functions already exercised by the
+blocking client; the async drive loop handles the same shape. No
+engineering blocker prevents them; they are library work to close.
+
+- **`ets_first_keys`.** The blocking sibling's `Session::ets_first_keys`
+  runs a `code:which(erly_companion)` probe then the companion call,
+  sharing one deadline across both round trips. The async equivalent
+  is the same two codec calls through the existing async drive loop;
+  the deadline-sharing pattern already works with `Instant` arithmetic.
+- **`nodes_connected`.** The blocking sibling ships this as a thin
+  wrapper around `nodes_filtered(NodeFilter::Connected)`, which the
+  tokio client already exposes. `nodes_connected` is
+  `nodes_filtered(Connected)` by construction in the `erly-system-info`
+  codec.
 
 ## Definition of done for v0.1
 
@@ -349,9 +368,11 @@ practice the BEAM RPC model is request-reply and calls are sequential).
    lives in `Session` per the cluster scope doc's Open Question 3.
    Lands here once it lands there.
 
-3. **`nodes_connected` vs `nodes_filtered(NodeFilter::Connected)`.** Whether
-   `nodes_connected` is exactly equivalent to `nodes_filtered(Connected)` is
-   worth a differential test before the deferred is retired.
+3. ~~**`nodes_connected` vs `nodes_filtered(NodeFilter::Connected)`.**~~
+   *Resolved: `nodes_connected` is `nodes_filtered(Connected)` by
+   construction in the `erly-system-info` codec. The tokio client
+   is missing the thin wrapper (see Known gaps); no differential
+   test is needed once it lands.*
 
 ## Cross-references
 
