@@ -160,6 +160,50 @@ fn allocate_heap_leaf(atom_table: &AtomTable, heap_need: u32) -> (DreamModule, A
     )
 }
 
+#[cfg(all(feature = "unsafe-jit", feature = "unsafe-arena"))]
+fn allocating_then_allocate_leaf(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
+    let module = atom_table
+        .intern("allocating_then_allocate_leaf")
+        .expect("intern module");
+    let run = atom_table.intern("run").expect("intern run");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module.clone(),
+            function: run.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::PutList {
+            head: Operand::Register(Register::X(0)),
+            tail: lit!(Term::nil()),
+            dst: Register::X(0),
+        },
+        Instruction::Allocate {
+            stack_need: 1,
+            live: 1,
+        },
+        Instruction::Deallocate { n: 1 },
+        Instruction::Return,
+    ];
+    let mut offsets = dreamvm_ir::LabelOffsets::new();
+    offsets.insert(Label(1), 0);
+    offsets.insert(Label(2), 2);
+    (
+        DreamModule::with_defaults(
+            module,
+            vec![FunctionIr {
+                name: run.clone(),
+                arity: 1,
+                entry: Label(2),
+            }],
+            instructions,
+            offsets,
+        ),
+        run,
+    )
+}
+
 #[cfg(feature = "unsafe-jit")]
 fn heap_check_local_call(atom_table: &AtomTable, call_count: usize) -> (DreamModule, AtomIndex) {
     let module = atom_table
@@ -409,6 +453,89 @@ fn recursive_heap_shortfall_spills_the_live_y_frame_at_test_heap() {
 
 #[cfg(feature = "unsafe-jit")]
 #[test]
+fn typed_recursion_stack_shortfall_arms_the_canonical_request() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let module = Arc::new(load_module(
+        dreamvm_test_fixtures::fixture_bytes("fib"),
+        &atom_table,
+        bif_table.as_ref(),
+    ));
+    let fib = atom_table.intern("fib").expect("intern fib");
+    let hook = dreamvm_jit_cranelift::leaf_jit_factory();
+    let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+    let mut x_regs = vec![Term::nil(); 1024];
+
+    let mut compiled = false;
+    for _ in 0..32 {
+        x_regs[0] = Term::int(0);
+        let mut fcalls = 4000;
+        match hook.try_call(
+            module.as_ref(),
+            &fib,
+            1,
+            &mut x_regs,
+            &bif_table,
+            &mut fcalls,
+            false,
+            Some(&module),
+            &epoch,
+            None,
+        ) {
+            LeafJitOutcome::Ran(Ok(_)) => {
+                compiled = true;
+                break;
+            }
+            LeafJitOutcome::NotCompiled => {}
+            LeafJitOutcome::Ran(other) => panic!("fib warm-up failed: {other:?}"),
+            _ => panic!("fib warm-up returned a non-call outcome"),
+        }
+    }
+    assert!(
+        compiled,
+        "fib must enter typed native recursion before the probe"
+    );
+
+    x_regs[0] = Term::int(5);
+    let mut fcalls = 4000;
+    dreamvm_gc::arm_alloc_pressure_cap(2, 0);
+    let outcome = hook.try_call(
+        module.as_ref(),
+        &fib,
+        1,
+        &mut x_regs,
+        &bif_table,
+        &mut fcalls,
+        false,
+        Some(&module),
+        &epoch,
+        None,
+    );
+    let request = dreamvm_gc::take_young_capacity_request();
+    dreamvm_gc::clear_alloc_pressure_cap();
+
+    assert!(
+        matches!(outcome, LeafJitOutcome::NotCompiled),
+        "a typed capacity miss must return to the live process interpreter"
+    );
+    assert_eq!(
+        x_regs[0],
+        Term::int(5),
+        "fallback must restore the call argument"
+    );
+    assert_eq!(
+        fcalls, 4000,
+        "the abandoned native prefix must not be charged"
+    );
+    assert_eq!(
+        request,
+        Some(3),
+        "Y + saved CP + the guard must be reserved"
+    );
+}
+
+#[cfg(feature = "unsafe-jit")]
+#[test]
 fn allocate_heap_shortfall_unwinds_before_opening_the_y_frame() {
     let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
@@ -451,6 +578,54 @@ fn allocate_heap_shortfall_unwinds_before_opening_the_y_frame() {
     );
     assert_eq!(x_regs[0], Term::int(42));
     assert_eq!(request, Some(12));
+}
+
+#[cfg(all(feature = "unsafe-jit", feature = "unsafe-arena"))]
+#[test]
+#[allow(unsafe_code)]
+fn allocating_region_rechecks_live_occupancy_before_plain_allocate() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let (module, run) = allocating_then_allocate_leaf(&atom_table);
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let compiled = compiler
+        .compile_function(&module, run.clone(), 1)
+        .expect("allocating leaf remains JIT-admissible");
+    let mut x_regs = vec![Term::nil(); 1024];
+    x_regs[0] = Term::int(7);
+    let mut fcalls = 4000;
+    let mut heap = dreamvm_gc::ProcessHeap::with_capacity(4);
+    // SAFETY: the heap outlives the guard and the generated call stays on this
+    // thread. The returned list remains rooted in x_regs until the guard drops.
+    let _arena = unsafe { heap.install_arena() };
+    let outcome = execute_jit(
+        compiled.code_ptr,
+        run,
+        1,
+        &module,
+        None,
+        &mut x_regs,
+        bif_table.as_ref(),
+        &mut fcalls,
+        false,
+        false,
+        None,
+        None,
+    );
+    let request = dreamvm_gc::take_young_capacity_request();
+
+    let LeafJitOutcome::Unwound { frames } = outcome else {
+        panic!("the post-allocation stack check must see live arena occupancy");
+    };
+    assert!(matches!(
+        module.instructions.get(frames[0].resume_ip),
+        Some(Instruction::Allocate { .. })
+    ));
+    assert_eq!(
+        request,
+        Some(3),
+        "Y + saved CP + the guard must be reserved"
+    );
 }
 
 #[cfg(feature = "unsafe-jit")]

@@ -123,7 +123,10 @@ row() {
     # correctness: one plain run each, compare answers
     local d_ans c_ans
     d_ans="$("$DREAM_CLI_BIN" run "$@" 2>/dev/null | tail -1)" || d_ans="DREAM-RUN-FAILED"
-    c_ans="$("$ERL" +S 1:1 +sbwt none -noshell -pa "$FIXTURES" -pa "$FIXTURES/otp" -eval \
+    # Append the broad fixture directories so a fixture whose module name
+    # matches OTP (for example `global`) cannot shadow the runtime's own copy
+    # during kernel boot.
+    c_ans="$("$ERL" +S 1:1 +sbwt none -noshell -pz "$FIXTURES" -pz "$FIXTURES/otp" -eval \
         "io:format(\"~p~n\", [$otp_expr]), erlang:halt(0)." 2>/dev/null | tail -1)" \
         || c_ans="OTP-RUN-FAILED"
     if [[ "$d_ans" != "$c_ans" ]]; then
@@ -133,7 +136,7 @@ row() {
     fi
 
     run_counters "$d_out" "$DREAM_CLI_BIN" run "$@" || { echo "$name: dream perf run failed"; fail=1; return; }
-    run_counters "$c_out" "$ERL" +S 1:1 +sbwt none -noshell -pa "$FIXTURES" -pa "$FIXTURES/otp" -eval \
+    run_counters "$c_out" "$ERL" +S 1:1 +sbwt none -noshell -pz "$FIXTURES" -pz "$FIXTURES/otp" -eval \
         "$otp_expr, erlang:halt(0)." || { echo "$name: otp perf run failed"; fail=1; return; }
 
     local d_i c_i d_c c_c

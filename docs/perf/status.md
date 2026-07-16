@@ -27,6 +27,34 @@ The compute-specialized JIT rows are at or faster than the reference VM. Ring
 and gen-server workloads remain dominated by process and term machinery rather
 than arithmetic code generation.
 
+### v0.8 stack-accounting check
+
+The combined heap/stack accounting work changed the native recursion hot path,
+so the three compute rows were rerun on 2026-07-16 with `REPEAT=5`. This is a
+focused regression check, not the full v0.8 release baseline.
+
+The first implementation called the general heap-capacity shim at every plain
+`Allocate`, which nearly doubled non-tail recursion work. Consolidating the
+allocation counters and giving the statically non-allocating typed path a
+cached stack limit recovered most of that increase:
+
+| State | fib instructions | mutual-recursion instructions | tail-call-chain instructions |
+| --- | ---: | ---: | ---: |
+| Before combined stack accounting | 2.820 B | 12.376 B | 1.888 B |
+| General capacity shim on every `Allocate` | 5.011 B | 21.987 B | 1.892 B |
+| Cached typed stack limit | 3.529 B | 15.772 B | 1.887 B |
+
+| Workload | DREAM instructions | OTP instructions | Instruction ratio | DREAM cycles | OTP cycles | Cycle ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fib | 3.529 B | 2.842 B | 1.24 | 0.642 B | 0.659 B | 0.98 |
+| mutual recursion | 15.772 B | 12.015 B | 1.31 | 2.681 B | 2.638 B | 1.02 |
+| tail-call chain | 1.887 B | 2.944 B | 0.64 | 0.468 B | 0.527 B | 0.89 |
+
+Exact stack accounting adds simple generated instructions to non-tail
+recursion, but the cycle rows remain at parity with OTP. Typed fused recursion
+caches the entry capacity only because its admission rules exclude heap
+allocation; other native regions continue through the live capacity check.
+
 ## Subsystem instruction baseline
 
 These rows come from `scripts/perf-subsystems.sh` on the same cut build.

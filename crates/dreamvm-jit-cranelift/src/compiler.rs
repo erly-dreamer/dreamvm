@@ -2383,6 +2383,8 @@ const Y_REGS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_regs) 
 const Y_LEN_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_len) as i32;
 const Y_CAP_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_cap) as i32;
 const STACK_WORDS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, stack_words) as i32;
+const FAST_STACK_LIMIT_OFFSET: i32 =
+    std::mem::offset_of!(crate::frame::JitFrame, fast_stack_limit) as i32;
 
 /// Emit and DEFINE one function body into the shared `JITModule` under a
 /// PRE-DECLARED `func_id`, returning its `State` (the pinned literals that must
@@ -4859,6 +4861,7 @@ fn emit_instrs(
                     ctx_ptr,
                     zero,
                     *heap_need,
+                    false,
                     failure,
                     &lattice,
                     inline_unwind,
@@ -5264,12 +5267,12 @@ fn emit_instrs(
                     ctx_ptr,
                     zero,
                     combined_need,
+                    typed_hot_state && heap_need == 0 && *stack_need == 1,
                     failure,
                     &lattice,
                     inline_unwind,
                 );
                 if typed_hot_state && *stack_need == 1 {
-                    adjust_native_stack_words(builder, frame_ptr, 2);
                     block_terminated = false;
                     continue;
                 }
@@ -11586,6 +11589,7 @@ fn emit_heap_need_check(
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
     words: u32,
+    fast_native_stack: bool,
     failure: HeapNeedFailure,
     lattice: &UnboxedLattice,
     inline_unwind: &[InlineUnwindFrame],
@@ -11593,6 +11597,37 @@ fn emit_heap_need_check(
     if words == 0 {
         return;
     }
+
+    let cont = builder.create_block();
+    let (fail, owns_fail) = match failure {
+        HeapNeedFailure::Existing(block) if !lattice.active => (block, false),
+        _ => (builder.create_block(), true),
+    };
+    let next_stack = fast_native_stack.then(|| {
+        // The typed fused-recursion admission whitelist contains only raw
+        // fixnum arithmetic, guards, moves, and stack operations. It deopts on
+        // overflow before a boxed integer can be allocated, so the entry-time
+        // heap occupancy behind `fast_stack_limit` stays exact for this path.
+        let current =
+            builder
+                .ins()
+                .load(I64, MemFlagsData::trusted(), frame_ptr, STACK_WORDS_OFFSET);
+        let next = builder.ins().iadd_imm(current, i64::from(words));
+        let limit = builder.ins().load(
+            I64,
+            MemFlagsData::trusted(),
+            frame_ptr,
+            FAST_STACK_LIMIT_OFFSET,
+        );
+        let fits = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, next, limit);
+        let slow = builder.create_block();
+        builder.ins().brif(fits, cont, &[], slow, &[]);
+        builder.switch_to_block(slow);
+        builder.seal_block(slow);
+        next
+    });
 
     let need = builder.ins().iconst(I64, i64::from(words));
     let shortfall = call_shim!(
@@ -11605,11 +11640,6 @@ fn emit_heap_need_check(
         zero,
         zero
     );
-    let cont = builder.create_block();
-    let (fail, owns_fail) = match failure {
-        HeapNeedFailure::Existing(block) if !lattice.active => (block, false),
-        _ => (builder.create_block(), true),
-    };
     builder.ins().brif(shortfall, fail, &[], cont, &[]);
 
     if owns_fail {
@@ -11641,6 +11671,11 @@ fn emit_heap_need_check(
 
     builder.switch_to_block(cont);
     builder.seal_block(cont);
+    if let Some(next) = next_stack {
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), next, frame_ptr, STACK_WORDS_OFFSET);
+    }
 }
 
 /// Get the Cranelift Block for a label within inline instance `inst_id`, or the
@@ -12891,15 +12926,22 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             let consumed = burst - burst_fcalls; // >= 0
             *fcalls = real - consumed;
 
-            // Defensive BAIL: a never-taken static-analysis miss. Mark the whole
-            // recursion unit interpreter_only FIRST (so the re-run's `op_call`
-            // cannot loop back into the JIT -- and a mutual member cannot
-            // native-call a sibling's now-stale code), then re-run from the saved
-            // args (sound: pure region).
+            // A BAIL abandons this pure typed region. Mark the whole recursion
+            // unit interpreter-only first so fallback cannot re-enter stale
+            // native siblings. A live caller must perform that fallback in its
+            // existing process: restore the call arguments and return
+            // NotCompiled. Standalone execution has no caller to resume and
+            // keeps the context-free interpreter fallback.
             if LAST_RUN_BAILED.with(|b| b.get()) {
                 {
                     let mut cache = self.cache.borrow_mut();
                     demote_recursion_set(&mut cache, &module.name, func, arity, &scc_group);
+                }
+                if owned_module.is_some() {
+                    for (i, arg) in saved_args.iter().enumerate() {
+                        x_regs[i] = arg.clone();
+                    }
+                    return LeafJitOutcome::NotCompiled;
                 }
                 let module = owned_module
                     .map(Arc::clone)
@@ -13545,6 +13587,7 @@ fn execute_jit_in_epoch(
         // Typed fused continuations use one id/payload pair for each open
         // one-slot frame: two raw words, matching Y + saved CP exactly.
         stack_words: cont_len,
+        fast_stack_limit: dreamvm_gc::young_native_stack_limit(),
         cont_stack: scratch.call_stack.as_mut_ptr(),
         cont_len,
         cont_cap: scratch.call_stack.capacity(),

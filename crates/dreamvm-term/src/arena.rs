@@ -135,6 +135,36 @@ impl Arena<'_> {
     }
 }
 
+struct YoungAllocCells {
+    cap: Cell<usize>,
+    count: Cell<usize>,
+    stack_words: Cell<usize>,
+    pressure: Cell<bool>,
+    need: Cell<usize>,
+}
+
+impl YoungAllocCells {
+    const fn empty() -> Self {
+        Self {
+            cap: Cell::new(0),
+            count: Cell::new(0),
+            stack_words: Cell::new(0),
+            pressure: Cell::new(false),
+            need: Cell::new(0),
+        }
+    }
+}
+
+#[cfg(feature = "unsafe-arena")]
+#[derive(Clone, Copy)]
+struct YoungAllocState {
+    cap: usize,
+    count: usize,
+    stack_words: usize,
+    pressure: bool,
+    need: usize,
+}
+
 thread_local! {
     /// Type-erased pointer to the running process's young `Region`. The GC owns
     /// the concrete type, which this lower-layer crate cannot name. Cons
@@ -152,45 +182,11 @@ thread_local! {
     #[cfg(feature = "unsafe-arena")]
     static CURRENT_ARENA_OWNER: RefCell<Option<Weak<()>>> = const { RefCell::new(None) };
 
-    /// Allocation-pressure soft cap on the running process's young
-    /// `Region`, in BEAM heap words (K3 alloc-pressure trigger). The scheduler publishes
-    /// the running process's `young_limit` here at context-IN
-    /// (`set_young_alloc_cap`); process-local cons and box allocation bump
-    /// [`YOUNG_ALLOC_COUNT`] by their physical word sizes and trip [`ALLOC_PRESSURE`]
-    /// when the count exceeds this cap. `0` means "no cap installed" outside a
-    /// process slot and disables the trip entirely. The snapshot collector
-    /// seeds the counter from its reference heap even though cons allocation
-    /// does not bump it between boundaries.
-    static YOUNG_ALLOC_CAP: Cell<usize> = const { Cell::new(0) };
-
-    /// BEAM heap words allocated in the current process's young `Region`. An
-    /// O(1) running counter so the allocation-pressure test never re-walks the
-    /// region's slabs. Context-in and post-GC rearming seed it from the current
-    /// region occupancy, so full-sweep survivors remain part of the budget.
-    static YOUNG_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
-
-    /// Logical words occupied by the running process's BEAM stack. DREAM keeps
-    /// Y registers and continuation frames outside the young `Region`, but C
-    /// BEAM's heap checks budget both sides of the shared heap/stack block.
-    /// Stack-mutating instructions update this O(1) counter; ordinary term
-    /// allocation only reads it.
-    static YOUNG_STACK_WORDS: Cell<usize> = const { Cell::new(0) };
-
-    /// Set once the young region's word count reaches [`YOUNG_ALLOC_CAP`]
-    /// mid-slot (K3 alloc-pressure). The interpreter's dispatch loop polls
-    /// [`young_alloc_pressure`] at its reduction-boundary check and forces an
-    /// early yield when it is set, so the scheduler's slot-boundary GC fires
-    /// immediately and bounds the young generation -- the DREAM analogue of C
-    /// BEAM running `erts_garbage_collect` from the `test_heap`/`HAlloc`
-    /// overflow path (`erl_gc.c`, driven by `beam_common.c`'s heap-need check)
-    /// rather than waiting on the reduction budget.
-    static ALLOC_PRESSURE: Cell<bool> = const { Cell::new(false) };
-
-    /// Heap words requested by the BEAM heap-check instruction that tripped
-    /// [`ALLOC_PRESSURE`]. The scheduler consumes this at the slot boundary so
-    /// collection can resize the young generation for the instruction that is
-    /// about to allocate, rather than merely reacting after allocation.
-    static YOUNG_ALLOC_NEED: Cell<usize> = const { Cell::new(0) };
+    /// Allocation cap, physical occupancy, logical stack occupancy, pressure,
+    /// and pending reservation for the running process. The record resolves
+    /// TLS once per operation, while its individual cells avoid copying all
+    /// five fields on every recursive frame mutation or term allocation.
+    static YOUNG_ALLOC_STATE: YoungAllocCells = const { YoungAllocCells::empty() };
 }
 
 /// One word C BEAM keeps between the heap and stack in optimized builds.
@@ -238,12 +234,15 @@ impl Default for ArenaOwner {
 /// keeps the arena and snapshot collectors on the same reservation boundary.
 #[inline]
 pub fn set_young_alloc_cap(cap: usize, occupied: usize) {
-    YOUNG_ALLOC_CAP.with(|c| c.set(cap));
-    YOUNG_ALLOC_COUNT.with(|c| c.set(occupied));
-    YOUNG_STACK_WORDS.with(|c| c.set(0));
-    ALLOC_PRESSURE
-        .with(|c| c.set(cap != 0 && occupied.saturating_add(STACK_HEAP_RESERVED_WORDS) > cap));
-    YOUNG_ALLOC_NEED.with(|c| c.set(0));
+    YOUNG_ALLOC_STATE.with(|state| {
+        state.cap.set(cap);
+        state.count.set(occupied);
+        state.stack_words.set(0);
+        state
+            .pressure
+            .set(cap != 0 && occupied.saturating_add(STACK_HEAP_RESERVED_WORDS) > cap);
+        state.need.set(0);
+    });
 }
 
 /// Publish the running process's logical BEAM-stack occupancy.
@@ -252,28 +251,55 @@ pub fn set_young_alloc_cap(cap: usize, occupied: usize) {
 /// young heap. OTP places them at opposite ends of one block, so capacity
 /// checks must still include the stack. The interpreter updates this value
 /// only when a frame is allocated, trimmed, deallocated, returned from, or
-/// unwound; the allocation hot path remains a pair of `Cell` reads.
+/// unwound. Shrink-only updates cannot create pressure and stay one scalar TLS
+/// write; growth checks the current heap occupancy and cap.
 #[inline]
 pub fn set_young_stack_words(words: usize) {
-    YOUNG_STACK_WORDS.with(|cell| cell.set(words));
-    let cap = YOUNG_ALLOC_CAP.with(Cell::get);
-    if cap == 0 {
-        return;
-    }
-    let occupied = YOUNG_ALLOC_COUNT.with(Cell::get);
-    if occupied
-        .saturating_add(words)
-        .saturating_add(STACK_HEAP_RESERVED_WORDS)
-        > cap
-    {
-        ALLOC_PRESSURE.with(|cell| cell.set(true));
-    }
+    YOUNG_ALLOC_STATE.with(|state| {
+        let previous = state.stack_words.replace(words);
+        if words > previous {
+            let cap = state.cap.get();
+            if cap != 0
+                && state
+                    .count
+                    .get()
+                    .saturating_add(words)
+                    .saturating_add(STACK_HEAP_RESERVED_WORDS)
+                    > cap
+            {
+                state.pressure.set(true);
+            }
+        }
+    });
 }
 
 /// Return the installed process's logical BEAM-stack occupancy.
 #[inline]
 pub fn young_stack_words() -> usize {
-    YOUNG_STACK_WORDS.with(Cell::get)
+    YOUNG_ALLOC_STATE.with(|state| state.stack_words.get())
+}
+
+/// Return the native stack words that fit without another capacity request.
+///
+/// Native code may cache this value only while it cannot allocate heap terms.
+/// Heap allocation changes the physical occupancy used to derive the limit;
+/// ordinary JIT regions therefore keep using [`request_young_capacity`].
+#[doc(hidden)]
+#[inline]
+pub fn young_native_stack_limit() -> usize {
+    YOUNG_ALLOC_STATE.with(|state| {
+        let cap = state.cap.get();
+        if cap == 0 {
+            return usize::MAX;
+        }
+        cap.saturating_sub(
+            state
+                .count
+                .get()
+                .saturating_add(state.stack_words.get())
+                .saturating_add(STACK_HEAP_RESERVED_WORDS),
+        )
+    })
 }
 
 /// Clear the young-generation soft cap and pressure flag (context-OUT).
@@ -282,43 +308,37 @@ pub fn young_stack_words() -> usize {
 /// trip the pressure flag. Paired with [`set_young_alloc_cap`].
 #[inline]
 pub fn clear_young_alloc_cap() {
-    YOUNG_ALLOC_CAP.with(|c| c.set(0));
-    YOUNG_ALLOC_COUNT.with(|c| c.set(0));
-    YOUNG_STACK_WORDS.with(|c| c.set(0));
-    ALLOC_PRESSURE.with(|c| c.set(false));
-    YOUNG_ALLOC_NEED.with(|c| c.set(0));
-}
-
-#[cfg(feature = "unsafe-arena")]
-#[derive(Clone, Copy)]
-struct YoungAllocState {
-    cap: usize,
-    count: usize,
-    stack_words: usize,
-    pressure: bool,
-    need: usize,
+    YOUNG_ALLOC_STATE.with(|state| {
+        state.cap.set(0);
+        state.count.set(0);
+        state.stack_words.set(0);
+        state.pressure.set(false);
+        state.need.set(0);
+    });
 }
 
 #[cfg(feature = "unsafe-arena")]
 impl YoungAllocState {
     #[inline]
     fn capture() -> Self {
-        Self {
-            cap: YOUNG_ALLOC_CAP.with(Cell::get),
-            count: YOUNG_ALLOC_COUNT.with(Cell::get),
-            stack_words: YOUNG_STACK_WORDS.with(Cell::get),
-            pressure: ALLOC_PRESSURE.with(Cell::get),
-            need: YOUNG_ALLOC_NEED.with(Cell::get),
-        }
+        YOUNG_ALLOC_STATE.with(|state| Self {
+            cap: state.cap.get(),
+            count: state.count.get(),
+            stack_words: state.stack_words.get(),
+            pressure: state.pressure.get(),
+            need: state.need.get(),
+        })
     }
 
     #[inline]
     fn restore(self) {
-        YOUNG_ALLOC_CAP.with(|cell| cell.set(self.cap));
-        YOUNG_ALLOC_COUNT.with(|cell| cell.set(self.count));
-        YOUNG_STACK_WORDS.with(|cell| cell.set(self.stack_words));
-        ALLOC_PRESSURE.with(|cell| cell.set(self.pressure));
-        YOUNG_ALLOC_NEED.with(|cell| cell.set(self.need));
+        YOUNG_ALLOC_STATE.with(|state| {
+            state.cap.set(self.cap);
+            state.count.set(self.count);
+            state.stack_words.set(self.stack_words);
+            state.pressure.set(self.pressure);
+            state.need.set(self.need);
+        });
     }
 }
 
@@ -336,23 +356,21 @@ impl YoungAllocState {
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 #[inline]
 pub(crate) fn account_young_alloc(words: usize) {
-    let cap = YOUNG_ALLOC_CAP.with(Cell::get);
-    if cap == 0 {
-        return;
-    }
-    let count = YOUNG_ALLOC_COUNT.with(|c| {
-        let n = c.get().saturating_add(words);
-        c.set(n);
-        n
+    YOUNG_ALLOC_STATE.with(|state| {
+        let cap = state.cap.get();
+        if cap == 0 {
+            return;
+        }
+        let count = state.count.get().saturating_add(words);
+        state.count.set(count);
+        if count
+            .saturating_add(state.stack_words.get())
+            .saturating_add(STACK_HEAP_RESERVED_WORDS)
+            > cap
+        {
+            state.pressure.set(true);
+        }
     });
-    let stack_words = YOUNG_STACK_WORDS.with(Cell::get);
-    if count
-        .saturating_add(stack_words)
-        .saturating_add(STACK_HEAP_RESERVED_WORDS)
-        > cap
-    {
-        ALLOC_PRESSURE.with(|c| c.set(true));
-    }
 }
 
 /// Record one process-local boxed allocation in the installed young region.
@@ -379,7 +397,7 @@ pub(crate) fn account_young_box_alloc(addr: usize, words: usize) {
 /// alloc-pressure). Polled by the interpreter's reduction-boundary yield check.
 #[inline]
 pub fn young_alloc_pressure() -> bool {
-    ALLOC_PRESSURE.with(Cell::get)
+    YOUNG_ALLOC_STATE.with(|state| state.pressure.get())
 }
 
 /// Check whether the installed young generation has room for `words` more
@@ -393,21 +411,23 @@ pub fn young_alloc_pressure() -> bool {
 /// Returns `true` when the request fits without collection.
 #[inline]
 pub fn request_young_capacity(words: usize) -> bool {
-    let cap = YOUNG_ALLOC_CAP.with(Cell::get);
-    if cap == 0 {
-        return true;
-    }
-    let count = YOUNG_ALLOC_COUNT.with(Cell::get);
-    let stack_words = YOUNG_STACK_WORDS.with(Cell::get);
-    let non_heap_need = stack_words
-        .saturating_add(words)
-        .saturating_add(STACK_HEAP_RESERVED_WORDS);
-    if count.saturating_add(non_heap_need) <= cap {
-        return true;
-    }
-    YOUNG_ALLOC_NEED.with(|cell| cell.set(cell.get().max(non_heap_need)));
-    ALLOC_PRESSURE.with(|cell| cell.set(true));
-    false
+    YOUNG_ALLOC_STATE.with(|state| {
+        let cap = state.cap.get();
+        if cap == 0 {
+            return true;
+        }
+        let non_heap_need = state
+            .stack_words
+            .get()
+            .saturating_add(words)
+            .saturating_add(STACK_HEAP_RESERVED_WORDS);
+        if state.count.get().saturating_add(non_heap_need) <= cap {
+            return true;
+        }
+        state.need.set(state.need.get().max(non_heap_need));
+        state.pressure.set(true);
+        false
+    })
 }
 
 /// Consume the heap reservation that caused the current pressure yield.
@@ -417,7 +437,7 @@ pub fn request_young_capacity(words: usize) -> bool {
 /// `None`.
 #[inline]
 pub fn take_young_capacity_request() -> Option<usize> {
-    let words = YOUNG_ALLOC_NEED.with(|cell| cell.replace(0));
+    let words = YOUNG_ALLOC_STATE.with(|state| state.need.replace(0));
     (words != 0).then_some(words)
 }
 

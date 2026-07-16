@@ -3291,6 +3291,7 @@ mod tests {
             y_len: 0,
             y_cap: 0,
             stack_words: 0,
+            fast_stack_limit: usize::MAX,
             cont_stack: ptr::null_mut(),
             cont_len: 0,
             cont_cap: 0,

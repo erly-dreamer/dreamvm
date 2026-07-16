@@ -71,16 +71,22 @@ the current test corpus. The compiler's admission scan is the authority for
 the exact set; a copied opcode list in this document would quickly become
 wrong.
 
-Heap checks remain instruction boundaries in native code. A small shim tests
-the requested words against the running process heap. On a shortfall, a leaf
-spills its activation at the exact `TestHeap` or `AllocateHeap` offset, plus
-each inlined or native same-module caller as a distinct frame. Recursive
-regions use their existing per-activation unwind; process-aware regions return
-their precise process exit. Native prefixes are never replayed, and
-`AllocateHeap` does not open its Y frame until the reservation succeeds.
-The specialized list-filter shim fuses several reservation points, so it
-preflights the complete output and deopts without mutation when it does not
-fit.
+Heap checks remain instruction boundaries in native code. Ordinary regions
+test the requested words against the running process heap through a small shim.
+Typed fused recursion can check plain stack-only `Allocate` instructions
+against a capacity cached at native entry: that path admits only raw fixnum
+work and deopts before a boxed overflow, so heap occupancy cannot change under
+the cache. A shortfall abandons the pure typed region and returns the original
+call to the live process interpreter with allocation pressure armed.
+
+For other shortfalls, a leaf spills its activation at the exact `TestHeap` or
+`AllocateHeap` offset, plus each inlined or native same-module caller as a
+distinct frame. Recursive regions use their existing per-activation unwind;
+process-aware regions return their precise process exit. Native prefixes are
+never replayed, and `AllocateHeap` does not open its Y frame until the
+reservation succeeds. The specialized list-filter shim fuses several
+reservation points, so it preflights the complete output and deopts without
+mutation when it does not fit.
 
 A native cross-module call uses whole-region replay for this boundary instead.
 An unwind record contains a module-relative instruction offset but no module

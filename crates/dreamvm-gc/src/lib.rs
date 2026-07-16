@@ -100,6 +100,16 @@ pub fn stack_words() -> usize {
     dreamvm_term::young_stack_words()
 }
 
+/// Return the native stack words that fit at the current heap occupancy.
+///
+/// This hidden runtime seam is safe to cache only for native regions whose
+/// admission rules exclude heap allocation.
+#[doc(hidden)]
+#[inline]
+pub fn young_native_stack_limit() -> usize {
+    dreamvm_term::young_native_stack_limit()
+}
+
 /// Guard word between the logical heap and stack in OTP's optimized layout.
 pub const STACK_HEAP_RESERVED_WORDS: usize = dreamvm_term::STACK_HEAP_RESERVED_WORDS;
 

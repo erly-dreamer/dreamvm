@@ -52,6 +52,12 @@ pub struct JitFrame {
     /// separate from `y_len` because typed fused recursion can keep Y values in
     /// SSA while still consuming BEAM-visible stack capacity.
     pub stack_words: usize,
+    /// Native stack words available at JIT entry.
+    ///
+    /// Only the typed fused-recursion path reads this cache. Its admission
+    /// whitelist contains no heap-allocating instruction, so the heap occupancy
+    /// used to derive the limit cannot become stale while that path runs.
+    pub fast_stack_limit: usize,
     /// Pointer to the continuation stack used by fused recursion SCCs.
     pub cont_stack: *mut usize,
     /// Logical length of the continuation stack.

@@ -118,7 +118,7 @@ pub mod fixnum {
 pub use arena::{
     Arena, OffHeapScope, STACK_HEAP_RESERVED_WORDS, clear_young_alloc_cap, current_arena_ptr,
     request_young_capacity, set_young_alloc_cap, set_young_stack_words,
-    take_young_capacity_request, young_alloc_pressure, young_stack_words,
+    take_young_capacity_request, young_alloc_pressure, young_native_stack_limit, young_stack_words,
 };
 #[cfg(feature = "unsafe-arena")]
 pub use arena::{ArenaOwner, CurrentArenaGuard, enter_current_arena, invalidate_current_arena};
