@@ -7910,4 +7910,50 @@ mod migration_locality_tests {
             .take_pending_dist_demonitors();
         assert!(!scheduler.holds_scheduler_local_state(&watcher));
     }
+
+    #[test]
+    fn unpublished_remote_name_monitor_lifecycle_pins_its_watcher() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let watcher = scheduler.process_table_mut().spawn(Default::default());
+        let remote_node = Atom::known("peer@host");
+        let watched_name = Atom::known("registered_worker");
+        let target = ErlPid::new(remote_node.clone(), 0, 0, 1);
+        let ref_ = ErlRef::new(Atom::known("dream@host"), 0, &[72]).expect("valid ref");
+        assert!(!scheduler.holds_scheduler_local_state(&watcher));
+
+        scheduler
+            .process_table_mut()
+            .pending_dist_monitors
+            .push(PendingDistMonitor {
+                target_node: NodeName::parse(remote_node.as_str()).unwrap(),
+                watcher: watcher.clone(),
+                target: target.clone(),
+                ref_: ref_.clone(),
+                watched_name: Some(watched_name.clone()),
+            });
+        assert!(scheduler.holds_scheduler_local_state(&watcher));
+        scheduler
+            .process_table_mut()
+            .take_pending_dist_monitors();
+        assert!(!scheduler.holds_scheduler_local_state(&watcher));
+
+        scheduler
+            .process_table_mut()
+            .pending_dist_demonitors
+            .push(PendingDistDemonitor {
+                target_node: NodeName::parse(remote_node.as_str()).unwrap(),
+                watcher: watcher.clone(),
+                target,
+                ref_,
+                watched_name: Some(watched_name),
+            });
+        assert!(scheduler.holds_scheduler_local_state(&watcher));
+        scheduler
+            .process_table_mut()
+            .take_pending_dist_demonitors();
+        assert!(!scheduler.holds_scheduler_local_state(&watcher));
+    }
 }

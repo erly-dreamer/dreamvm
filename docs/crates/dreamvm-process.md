@@ -110,7 +110,9 @@ watcher exits while its monitor is still in the scheduler-local setup queue,
 the table cancels that setup. Once a worker has handed setup to the node
 coordinator, exit queues a demonitor behind it; the coordinator then establishes
 and removes the connection half in FIFO order rather than leaving a phantom
-remote watcher.
+remote watcher. The same lifecycle applies to `{Name, Node}` monitors. Their
+pending entries retain the watched name for the distribution wire, while
+`name_monitors_out` retains the original tuple for the eventual `DOWN` object.
 
 Introspection requests follow the same lifecycle rule. Once the table accepts
 a request, either the target serves it or exit cleanup supplies the dead-target

@@ -299,7 +299,8 @@ mod multi_scheduler_tests {
     };
     use dreamvm_process::{
         DistExitTarget, MonitorObject, PendingDistDemonitor, PendingDistExit, PendingDistLink,
-        PendingDistMonitor, PendingDistUnlink, ProcessStatus, SpawnOpts, signal_queue::Signal,
+        PendingDistMonitor, PendingDistUnlink, Process, ProcessStatus, SpawnOpts,
+        signal_queue::Signal,
     };
     use dreamvm_resources::{DistInbox, connect_queue::ConnectReq};
     use dreamvm_sched::Scheduler;
@@ -331,6 +332,7 @@ mod multi_scheduler_tests {
         trigger: Arc<AtomicBool>,
         cancel: Arc<AtomicBool>,
         target: Pid,
+        watched_name: Option<Atom>,
         completion_ref: Ref,
         cancel_ref: Ref,
         setup: mpsc::Sender<(u32, Pid)>,
@@ -379,12 +381,66 @@ mod multi_scheduler_tests {
     struct MonitorFailureProducer {
         trigger: Arc<AtomicBool>,
         target: Pid,
+        watched_name: Option<Atom>,
         ref_: Ref,
         setup: mpsc::Sender<(u32, Pid)>,
         down: mpsc::Sender<u32>,
         worker: bool,
         watcher: Option<Pid>,
         reported_down: bool,
+    }
+
+    fn process_has_monitor_down(
+        process: &Process,
+        ref_: &Ref,
+        target: &Pid,
+        watched_name: Option<&Atom>,
+        reason_name: &str,
+    ) -> bool {
+        let object_matches_signal = |object: &MonitorObject| match (object, watched_name) {
+            (MonitorObject::Pid(pid), None) => pid.inner() == target,
+            (MonitorObject::Name { name, node }, Some(expected_name)) => {
+                name.atom() == expected_name && node.atom() == target.node()
+            }
+            _ => false,
+        };
+        let queued = process.inbox.signal_iter().any(|signal| {
+            matches!(
+                signal,
+                Signal::Down {
+                    ref_id,
+                    object,
+                    reason,
+                } if ref_id == ref_
+                    && object_matches_signal(object)
+                    && reason
+                        .as_atom()
+                        .is_some_and(|atom| atom.atom().as_str() == reason_name)
+            )
+        });
+        let object_matches_message = |object: &Term| match watched_name {
+            None => matches!(object.view(), ReprView::Pid(pid) if pid.inner() == target),
+            Some(expected_name) => {
+                let ReprView::Tuple(elements) = object.view() else {
+                    return false;
+                };
+                elements.len() == 2
+                    && matches!(elements[0].view(), ReprView::Atom(name) if name.atom() == expected_name)
+                    && matches!(elements[1].view(), ReprView::Atom(node) if node.atom() == target.node())
+            }
+        };
+        let materialized = process.inbox.message_iter().any(|message| {
+            let ReprView::Tuple(elements) = message.view() else {
+                return false;
+            };
+            elements.len() == 5
+                && matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "DOWN")
+                && matches!(elements[1].view(), ReprView::Ref(actual) if actual.inner() == ref_)
+                && matches!(elements[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "process")
+                && object_matches_message(&elements[3])
+                && matches!(elements[4].view(), ReprView::Atom(atom) if atom.atom().as_str() == reason_name)
+        });
+        queued || materialized
     }
 
     impl SchedulerRuntimeService for SendProducer {
@@ -447,6 +503,7 @@ mod multi_scheduler_tests {
                 trigger: Arc::clone(&self.trigger),
                 cancel: Arc::clone(&self.cancel),
                 target: self.target.clone(),
+                watched_name: self.watched_name.clone(),
                 completion_ref: self.completion_ref.clone(),
                 cancel_ref: self.cancel_ref.clone(),
                 setup: self.setup.clone(),
@@ -465,6 +522,18 @@ mod multi_scheduler_tests {
 
             if self.watcher.is_none() {
                 let watcher = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                let watched_name_indices = self.watched_name.as_ref().map(|name| {
+                    (
+                        scheduler
+                            .atom_table()
+                            .intern(name.as_str())
+                            .expect("registered monitor name is internable"),
+                        scheduler
+                            .atom_table()
+                            .intern(self.target.node().as_str())
+                            .expect("remote monitor node is internable"),
+                    )
+                });
                 let process = scheduler
                     .process_table_mut()
                     .get_mut(&watcher)
@@ -478,6 +547,12 @@ mod multi_scheduler_tests {
                     .rare_mut()
                     .monitors_out
                     .insert(self.cancel_ref.clone(), self.target.clone());
+                if let Some((name, node)) = watched_name_indices {
+                    process.rare_mut().name_monitors_out.extend([
+                        (self.completion_ref.clone(), (name.clone(), node.clone())),
+                        (self.cancel_ref.clone(), (name, node)),
+                    ]);
+                }
 
                 for ref_ in [&self.completion_ref, &self.cancel_ref] {
                     scheduler
@@ -488,7 +563,7 @@ mod multi_scheduler_tests {
                             watcher: watcher.clone(),
                             target: self.target.clone(),
                             ref_: ref_.clone(),
-                            watched_name: None,
+                            watched_name: self.watched_name.clone(),
                         });
                 }
                 self.setup
@@ -507,6 +582,15 @@ mod multi_scheduler_tests {
                     .rare_mut()
                     .monitors_out
                     .remove(&self.cancel_ref);
+                if self.watched_name.is_some() {
+                    scheduler
+                        .process_table_mut()
+                        .get_mut(watcher)
+                        .expect("suspended watcher remains resident")
+                        .rare_mut()
+                        .name_monitors_out
+                        .remove(&self.cancel_ref);
+                }
                 scheduler
                     .process_table_mut()
                     .pending_dist_demonitors
@@ -515,7 +599,7 @@ mod multi_scheduler_tests {
                         watcher: watcher.clone(),
                         target: self.target.clone(),
                         ref_: self.cancel_ref.clone(),
-                        watched_name: None,
+                        watched_name: self.watched_name.clone(),
                     });
             }
 
@@ -526,23 +610,13 @@ mod multi_scheduler_tests {
                 .process_table()
                 .get(watcher)
                 .is_some_and(|process| {
-                    let queued = process.inbox.signal_iter().any(|signal| {
-                        matches!(
-                            signal,
-                            Signal::Down {
-                                ref_id,
-                                object: MonitorObject::Pid(target),
-                                reason,
-                            } if ref_id == &self.completion_ref
-                                && target.inner() == &self.target
-                                && reason.as_atom().is_some_and(|atom| atom.atom().as_str() == "finished")
-                        )
-                    });
-                    let materialized = process
-                        .rare_opt()
-                        .is_some_and(|rare| !rare.monitors_out.contains_key(&self.completion_ref))
-                        && process.inbox.message_iter().next().is_some();
-                    queued || materialized
+                    process_has_monitor_down(
+                        process,
+                        &self.completion_ref,
+                        &self.target,
+                        self.watched_name.as_ref(),
+                        "finished",
+                    )
                 });
             if saw_expected_down {
                 self.reported_down = true;
@@ -847,6 +921,7 @@ mod multi_scheduler_tests {
             Some(Box::new(Self {
                 trigger: Arc::clone(&self.trigger),
                 target: self.target.clone(),
+                watched_name: self.watched_name.clone(),
                 ref_: self.ref_.clone(),
                 setup: self.setup.clone(),
                 down: self.down.clone(),
@@ -862,6 +937,18 @@ mod multi_scheduler_tests {
             }
             if self.watcher.is_none() {
                 let watcher = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                let watched_name_indices = self.watched_name.as_ref().map(|name| {
+                    (
+                        scheduler
+                            .atom_table()
+                            .intern(name.as_str())
+                            .expect("registered monitor name is internable"),
+                        scheduler
+                            .atom_table()
+                            .intern(self.target.node().as_str())
+                            .expect("remote monitor node is internable"),
+                    )
+                });
                 let process = scheduler
                     .process_table_mut()
                     .get_mut(&watcher)
@@ -871,6 +958,12 @@ mod multi_scheduler_tests {
                     .rare_mut()
                     .monitors_out
                     .insert(self.ref_.clone(), self.target.clone());
+                if let Some(indices) = watched_name_indices {
+                    process
+                        .rare_mut()
+                        .name_monitors_out
+                        .insert(self.ref_.clone(), indices);
+                }
                 scheduler
                     .process_table_mut()
                     .pending_dist_monitors
@@ -879,7 +972,7 @@ mod multi_scheduler_tests {
                         watcher: watcher.clone(),
                         target: self.target.clone(),
                         ref_: self.ref_.clone(),
-                        watched_name: None,
+                        watched_name: self.watched_name.clone(),
                     });
                 self.setup
                     .send((scheduler.scheduler_id().get(), watcher.clone()))
@@ -889,33 +982,18 @@ mod multi_scheduler_tests {
 
             let watcher = self.watcher.as_ref().expect("watcher was initialized");
             if !self.reported_down
-                && scheduler.process_table().get(watcher).is_some_and(|process| {
-                    let queued = process.inbox.signal_iter().any(|signal| {
-                        matches!(signal,
-                            Signal::Down {
-                                ref_id,
-                                object: MonitorObject::Pid(target),
-                                reason,
-                            } if ref_id == &self.ref_
-                                && target.inner().node() == self.target.node()
-                                && target.inner().id() == self.target.id()
-                                && reason.as_atom().is_some_and(|atom| atom.atom().as_str() == "noconnection"))
-                    });
-                    let materialized = process.inbox.message_iter().any(|message| {
-                        let ReprView::Tuple(elements) = message.view() else {
-                            return false;
-                        };
-                        elements.len() == 5
-                            && matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "DOWN")
-                            && matches!(elements[1].view(), ReprView::Ref(ref_) if ref_.inner() == &self.ref_)
-                            && matches!(elements[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "process")
-                            && matches!(elements[3].view(), ReprView::Pid(target)
-                                if target.inner().node() == self.target.node()
-                                    && target.inner().id() == self.target.id())
-                            && matches!(elements[4].view(), ReprView::Atom(atom) if atom.atom().as_str() == "noconnection")
-                    });
-                    queued || materialized
-                })
+                && scheduler
+                    .process_table()
+                    .get(watcher)
+                    .is_some_and(|process| {
+                        process_has_monitor_down(
+                            process,
+                            &self.ref_,
+                            &self.target,
+                            self.watched_name.as_ref(),
+                            "noconnection",
+                        )
+                    })
             {
                 self.reported_down = true;
                 self.down
@@ -1070,6 +1148,7 @@ mod multi_scheduler_tests {
                 Ok::<_, Infallible>(MonitorFailureProducer {
                     trigger: Arc::clone(&producer_trigger),
                     target: producer_target.clone(),
+                    watched_name: None,
                     ref_: producer_ref.clone(),
                     setup: setup_tx.clone(),
                     down: down_tx.clone(),
@@ -1096,6 +1175,62 @@ mod multi_scheduler_tests {
             down_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("noconnection DOWN reaches the owning worker"),
+            2
+        );
+
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    /// A failed registered-name monitor keeps the BEAM-facing object from the
+    /// original `{Name, Node}` request. The placeholder pid used internally to
+    /// key the remote node must never escape into the worker's `DOWN` message.
+    #[test]
+    fn named_runtime_returns_worker_name_monitor_noconnection_with_tuple_object() {
+        let epmd_address = unused_address();
+        let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
+        let target = Pid::new("missing_name_peer@127.0.0.1".parse().unwrap(), 0, 0, 1);
+        let watched_name: Atom = "registered_worker".parse().unwrap();
+        let monitor_ref = Ref::new(NODE.parse().unwrap(), 0, &[62]).expect("valid ref");
+        let trigger = Arc::new(AtomicBool::new(false));
+        let (setup_tx, setup_rx) = mpsc::channel();
+        let (down_tx, down_rx) = mpsc::channel();
+        let producer_trigger = Arc::clone(&trigger);
+        let producer_target = target.clone();
+        let producer_name = watched_name.clone();
+        let producer_ref = monitor_ref.clone();
+        let config = runtime_assembly::attach_runtime_service(
+            VmConfig::new().scheduler_topology(topology),
+            move |_, _| {
+                Ok::<_, Infallible>(MonitorFailureProducer {
+                    trigger: Arc::clone(&producer_trigger),
+                    target: producer_target.clone(),
+                    watched_name: Some(producer_name.clone()),
+                    ref_: producer_ref.clone(),
+                    setup: setup_tx.clone(),
+                    down: down_tx.clone(),
+                    worker: false,
+                    watcher: None,
+                    reported_down: false,
+                })
+            },
+        );
+        let named = NamedNodeConfig::new(NodeName::parse(NODE).unwrap(), COOKIE)
+            .epmd(EpmdStrategy::Embedded, epmd_address)
+            .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        let config = runtime_assembly::attach_runtime_service(config, move |scheduler, runtime| {
+            build_named_node(named.clone(), scheduler, runtime)
+        });
+        let vm = Vm::start_blocking(config).expect("internal two-worker named VM boots");
+
+        trigger.store(true, Ordering::Release);
+        let (worker, _watcher) = setup_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker publishes its failed registered-name monitor");
+        assert_eq!(worker, 2, "the monitor originates on scheduler 2");
+        assert_eq!(
+            down_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("exact {Name, Node} noconnection DOWN reaches the worker"),
             2
         );
 
@@ -1380,6 +1515,7 @@ mod multi_scheduler_tests {
                     trigger: Arc::clone(&producer_trigger),
                     cancel: Arc::clone(&producer_cancel),
                     target: producer_target.clone(),
+                    watched_name: None,
                     completion_ref: producer_completion_ref.clone(),
                     cancel_ref: producer_cancel_ref.clone(),
                     setup: setup_tx.clone(),
@@ -1527,6 +1663,197 @@ mod multi_scheduler_tests {
             down_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("returned DOWN reaches the owning worker"),
+            2
+        );
+
+        runtime.block_on(peer.close()).ok();
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    /// OTP 29 sends the registered-name atom, not DREAM's internal remote-node
+    /// placeholder pid, in `MONITOR_P`, `MONITOR_P_EXIT`, and `DEMONITOR_P`.
+    /// The local observer still receives `{Name, Node}` as the `DOWN` object.
+    #[test]
+    fn named_runtime_routes_worker_name_monitor_lifecycle_with_otp_wire_terms() {
+        let epmd_address = unused_address();
+        let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
+        let target = Pid::new(PEER.parse().unwrap(), 0, 0, 1);
+        let watched_name: Atom = "registered_worker".parse().unwrap();
+        let public_node: Atom = NODE.parse().unwrap();
+        let completion_ref = Ref::new(public_node.clone(), 0, &[43]).expect("valid ref");
+        let cancel_ref = Ref::new(public_node, 0, &[44]).expect("valid ref");
+        let trigger = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (setup_tx, setup_rx) = mpsc::channel();
+        let (down_tx, down_rx) = mpsc::channel();
+        let producer_trigger = Arc::clone(&trigger);
+        let producer_cancel = Arc::clone(&cancel);
+        let producer_target = target.clone();
+        let producer_name = watched_name.clone();
+        let producer_completion_ref = completion_ref.clone();
+        let producer_cancel_ref = cancel_ref.clone();
+        let config = runtime_assembly::attach_runtime_service(
+            VmConfig::new().scheduler_topology(topology),
+            move |_, _| {
+                Ok::<_, Infallible>(RelationshipProducer {
+                    trigger: Arc::clone(&producer_trigger),
+                    cancel: Arc::clone(&producer_cancel),
+                    target: producer_target.clone(),
+                    watched_name: Some(producer_name.clone()),
+                    completion_ref: producer_completion_ref.clone(),
+                    cancel_ref: producer_cancel_ref.clone(),
+                    setup: setup_tx.clone(),
+                    down: down_tx.clone(),
+                    worker: false,
+                    watcher: None,
+                    cancelled: false,
+                    reported_down: false,
+                })
+            },
+        );
+
+        let (control_tx, control_rx) = mpsc::sync_channel(1);
+        let named = NamedNodeConfig::new(NodeName::parse(NODE).unwrap(), COOKIE)
+            .epmd(EpmdStrategy::Embedded, epmd_address)
+            .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .publish_control(control_tx);
+        let config = runtime_assembly::attach_runtime_service(config, move |scheduler, runtime| {
+            build_named_node(named.clone(), scheduler, runtime)
+        });
+        let vm = Vm::start_blocking(config).expect("internal two-worker named VM boots");
+        let control = control_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("named runtime publishes its control handle");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("peer runtime");
+        let mut peer = runtime.block_on(async {
+            connect(
+                &dreamvm_test_epmd::initiator_identity(PEER),
+                &NodeName::parse(NODE).unwrap(),
+                COOKIE,
+                &ConnectOptions {
+                    epmd_address,
+                    ..ConnectOptions::default()
+                },
+            )
+            .await
+            .expect("real distribution peer connects")
+        });
+
+        let mut registered = false;
+        for _ in 0..50 {
+            if control
+                .connected_nodes(Duration::from_millis(100))
+                .is_ok_and(|nodes| nodes.iter().any(|node| node.as_str() == PEER))
+            {
+                registered = true;
+                break;
+            }
+        }
+        assert!(registered, "coordinator registers the real inbound peer");
+
+        // Queue setup and teardown in one worker drive. The coordinator must
+        // publish both MONITOR_P records before the matching DEMONITOR_P.
+        cancel.store(true, Ordering::Release);
+        trigger.store(true, Ordering::Release);
+        let (worker, watcher) = setup_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker publishes its registered-name monitor owner");
+        assert_eq!(worker, 2, "the watcher belongs to scheduler 2");
+
+        let (wire_watcher, wire_completion_ref, wire_cancel_ref, saw_demonitor) =
+            runtime.block_on(async {
+                let mut wire_watcher = None;
+                let mut wire_completion_ref = None;
+                let mut wire_cancel_ref = None;
+                let mut saw_demonitor = false;
+                for _ in 0..100 {
+                    for event in peer
+                        .poll_with_timeout(Duration::from_millis(50))
+                        .await
+                        .expect("real peer poll succeeds")
+                    {
+                        let DistEvent::Message(message) = event else {
+                            continue;
+                        };
+                        match *message {
+                            DistMessage::MonitorP {
+                                from,
+                                to: MonitorTarget::Name(name),
+                                ref_,
+                            } => {
+                                assert_eq!(name, watched_name);
+                                wire_watcher.get_or_insert(from.clone());
+                                assert_eq!(wire_watcher.as_ref(), Some(&from));
+                                if ref_.ids() == completion_ref.ids() {
+                                    wire_completion_ref = Some(ref_);
+                                } else if ref_.ids() == cancel_ref.ids() {
+                                    wire_cancel_ref = Some(ref_);
+                                }
+                            }
+                            DistMessage::DemonitorP {
+                                from,
+                                to: MonitorTarget::Name(name),
+                                ref_,
+                            } if ref_.ids() == cancel_ref.ids() => {
+                                assert_eq!(name, watched_name);
+                                assert_eq!(wire_watcher.as_ref(), Some(&from));
+                                assert_eq!(
+                                    wire_cancel_ref.as_ref(),
+                                    Some(&ref_),
+                                    "the matching MONITOR_P must precede DEMONITOR_P"
+                                );
+                                saw_demonitor = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if wire_completion_ref.is_some() && wire_cancel_ref.is_some() && saw_demonitor {
+                        break;
+                    }
+                }
+                (
+                    wire_watcher,
+                    wire_completion_ref,
+                    wire_cancel_ref,
+                    saw_demonitor,
+                )
+            });
+        let wire_completion_ref =
+            wire_completion_ref.expect("peer receives the name completion monitor");
+        let wire_cancel_ref = wire_cancel_ref.expect("peer receives the cancellable name monitor");
+        assert_eq!(wire_completion_ref.node().as_str(), NODE);
+        assert_eq!(wire_cancel_ref.node().as_str(), NODE);
+        assert_ne!(
+            wire_completion_ref.creation(),
+            0,
+            "the named coordinator stamps the live EPMD creation"
+        );
+        assert_eq!(wire_completion_ref.ids(), completion_ref.ids());
+        assert_eq!(wire_cancel_ref.ids(), cancel_ref.ids());
+        assert!(
+            saw_demonitor,
+            "peer receives the name-targeted demonitor after monitor setup"
+        );
+        let wire_watcher = wire_watcher.expect("monitor carries the worker watcher");
+        assert_eq!(wire_watcher.id(), watcher.id());
+
+        runtime
+            .block_on(peer.send(DistMessage::MonitorPExit {
+                from: MonitorTarget::Name(watched_name.clone()),
+                to: wire_watcher.clone(),
+                ref_: wire_completion_ref,
+                reason: EtfTerm::Atom("finished".parse().unwrap()),
+            }))
+            .expect("real peer returns registered-name monitor completion");
+        assert_eq!(
+            down_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("exact {Name, Node} DOWN reaches the owning worker"),
             2
         );
 

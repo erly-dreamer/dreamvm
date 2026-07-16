@@ -89,12 +89,16 @@ multiple scheduler workers. The internal service already moves ordinary remote
 sends, link and process-monitor setup and teardown, reverse link exits, and
 best-effort `exit/2` signals from sibling schedulers to the primary distribution
 coordinator without sharing the peer pool. Shared auto-connect requests drain
-before those worker operations. Link and monitor completions return through the
-migration-aware distribution inbox; unpublished link and process-monitor
-operations pin their process owner until the worker publishes them, preserving
-lifecycle order across migration. Spawn relationships, queued relationship
-replies, node lifecycle fanout, and the full two-worker compatibility battery
-remain before the public guard can be removed.
+before those worker operations. Remote process monitors preserve either their
+pid target or registered-name target through setup, teardown, connection
+failure, and completion. Name-targeted wire operations carry the name atom,
+while the observer's `DOWN` object remains `{Name, Node}`. Link and monitor
+completions return through the migration-aware distribution inbox; unpublished
+link and process-monitor operations pin their process owner until the worker
+publishes them, preserving lifecycle order across migration. Spawn
+relationships, queued relationship replies, inbound registered-name binding,
+node lifecycle fanout, and the full two-worker compatibility battery remain
+before the public guard can be removed.
 
 `NamedNodeConfig` is deliberately an infallible value builder. Validation and
 resource acquisition happen together at `Vm::start`, so embedders have one
