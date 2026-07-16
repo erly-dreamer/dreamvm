@@ -205,10 +205,11 @@ application semantics, and neither measures a typed native service. See
 A dirty BIF created with `schedule = "dirty_cpu"` or `"dirty_io"` uses owned
 arguments and accepts a `CancelToken`. Under a scheduler slot it always hands
 work to another thread and returns a trap so the BEAM process can yield. Tokio
-runtimes use their blocking pool; a scheduler without a Tokio handle uses a
-standard worker and pollable result channel. The handoff has a fixed cost, so
-it is a poor trade for tiny work even when it is required for responsiveness at
-larger sizes.
+runtimes use their blocking pool; a scheduler without a Tokio handle uses the
+VM's bounded four-worker fallback and a 64-job queue. Saturation raises
+`error:system_limit` rather than growing the host-thread population. The
+handoff has a fixed cost, so it is a poor trade for tiny work even when it is
+required for responsiveness at larger sizes.
 
 Check cancellation at natural chunk boundaries. Checking on every primitive
 operation may cost more than the useful work; checking only after a multi-second

@@ -144,9 +144,9 @@ heap borrows out of the cross-thread path.
 Under an attributed scheduler slot, the shim always returns
 `NativeOutcome::Trap` before the body runs. A Tokio-backed scheduler uses
 `spawn_blocking` for both multithreaded and current-thread runtimes. A scheduler
-without a Tokio handle uses a named standard worker thread and a pollable
-oneshot result. Dropping either trap cancels the token. If the fallback worker
-cannot be created, the BIF raises `error:system_limit`.
+without a Tokio handle uses the VM's bounded four-worker fallback and 64-job
+queue. Dropping either trap cancels the token. Saturation or failure to start
+the fallback raises `error:system_limit` rather than creating another thread.
 
 A direct shim call outside a scheduler slot remains synchronous because there
 is no scheduler to retain and resume a trap. It receives a never-cancelled

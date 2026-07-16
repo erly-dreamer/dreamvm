@@ -117,8 +117,9 @@ boundaries.
 An attributed scheduler call always hands the body to another thread and
 returns a cancellable trap. Tokio-backed schedulers use their blocking pool for
 both runtime flavors. A scheduler without a Tokio handle uses a standard worker
-thread and a pollable result channel; failure to create that worker raises
-`error:system_limit`. A direct shim call outside a scheduler slot remains
+from the VM's bounded fallback pool. Four workers share a queue of 64 jobs;
+saturation or worker-pool startup failure raises `error:system_limit` instead
+of creating another thread. A direct shim call outside a scheduler slot remains
 synchronous because no scheduler can resume a trap.
 
 First-party BIF code can also produce a trap with the lower-level helpers. The
