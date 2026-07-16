@@ -66,6 +66,66 @@ removed entirely; git log carries the history.
   legitimate OTP-version blocker (same shape as the
   `supervisor:which_child/2` deferral).
 
+  Also found during the full per-doc audit sweep (additions):
+
+  | Crate | Missing BIFs / feature |
+  |---|---|
+  | erly-cprof-blocking/tokio | pause/0,1,2,3, scoped stop/restart |
+  | erly-code | add_path, set_path, del_path, load_file, load_binary, load_abs, ensure_loaded, ensure_modules_loaded (11 BIFs total) |
+  | erly-cluster-tokio | ets_first_keys, nodes_connected |
+  | erly-cluster-fanout | fan_out_to (per-query peer filter; claimed Ok(skip) workaround does not exist) |
+  | erly-cluster | code:which/1 (already called internally) |
+
+- **Additional Known gaps from full scope-doc audit.** Found during
+  per-doc deep audit of all 155 scope docs. Grouped by crate.
+
+  **Format parsers:**
+  - `erly-dets`: `lookup/2` by-key read (bounded work, not a blocker).
+  - `erly-erl-term`: utf16/utf32, non-byte-aligned binary sizes,
+    signed/little/native segment specifiers (one deferral reason
+    was factually wrong; BitBinary already models sub-byte bits).
+  - `erly-erl-rewrite`: 6 transforms (type-aware/spec-aware,
+    variable renaming, RenameModule, RenameFunction,
+    comprehension desugar, ConstantFold) deferred with stale
+    reasoning (erly-spec has shipped).
+  - `erly-io-lib`: `~k` modifier parsed but Map entries not sorted
+    (OTP `k` sets `maps_order => ordered`). Silent divergence for
+    unsorted maps.
+
+  **Host crates:**
+  - `erly-file-host-core`: `write_file_info` (cost is bounded,
+    affordable).
+  - `erly-erpc-host-blocking/tokio`: reply-mode flags / `erpc:cast`,
+    `noconnection` handling, `throw`/`exit` exit shapes.
+  - `erly-supervisor-host-core`: `restart_child/2`, `delete_child/2`
+    (internal machinery exists; needs public methods + bridge).
+  - `erly-genserver-{blocking,tokio}`: continue path not wired
+    through bridge (implemented in core, missing from bridges).
+    `trap_exit` not wired from async trait (tokio).
+  - `erly-erldist-tls-tokio`: `up_pending` state (adapter returns
+    InvalidConfig; incompleteness).
+
+  **Client crates:**
+  - `erly-fprof-blocking/tokio`: `fprof:start/0`, `fprof:stop/0`,
+    `cpu_time` option.
+  - `erly-trace-tokio`: `max_events` / `max_duration` not enforced
+    (Limits struct stored with `#[allow(dead_code)]`; blocking
+    sibling enforces via LimitTracker).
+  - `erly-net-kernel-{blocking,tokio}`: mutation BIFs inherited
+    from codec's Known gaps.
+
+  **Other:**
+  - `erly-release`: `sys_config()` / `vm_args()` accessors
+    (erly-config exists; composition is small).
+  - `erly-project-probe`: `rebar3 tree --verbose` SCM-dep URLs
+    (SourceTag fields exist but grammar doesn't populate them).
+  - `erly-node-blocking`: outbound DFLAG_EXIT_PAYLOAD /
+    DFLAG_SEND_SENDER (admit "no engineering blocker"). `undef`
+    reply for unimplemented MFAs gives wrong reason (known
+    fabrication, not yet fixed).
+  - `erly-cluster-mutate` (anticipated): `process_flag(error_handler)`
+    deferred despite shipping exit/2, code:purge, application:stop.
+
 - **Scope doc audit findings (from scan pass).** The following
   substance issues were found during a read-only scan of scope
   docs. Each needs verification against source before
@@ -140,6 +200,17 @@ removed entirely; git log carries the history.
     `types.rs:88-91`. Fields `server` and `mfa` are not `pub`
     unlike sibling structs. Style inconsistency, not a
     correctness bug (enum variant fields are accessible).
+
+  - **erly-relup / erly-appup: `SourceParse { detail: String }`
+    stringifies typed `ParseError`.** Both crates flatten
+    `erly_erl_term::ParseError` into String. `erly-release`
+    shows the correct pattern: `SourceParse { source:
+    erly_erl_term::ParseError }`.
+
+  - **erly-trace-tokio: `Limits` struct `#[allow(dead_code)]`.**
+    The blocking sibling enforces `max_events` / `max_duration`
+    via `LimitTracker`; the tokio sibling stores `Limits` but
+    does not enforce. Public API promises the behavior.
 
 - **erly-sys oracle.** 11 of 12 BIF codecs that owe an ADR-0008 oracle
   have committed oracles; erly-sys is the remainder. Engineering
