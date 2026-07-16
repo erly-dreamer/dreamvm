@@ -43,13 +43,15 @@
 //! tracing completes. Immediate words pass through unchanged.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 
 use dreamvm_term::Term;
 use dreamvm_term::arena_kernel::{
     ConsPtr, ConsWord, Region, boxed_word_addr, classify_word, from_word, rewrite_slot, slot_word,
     visit_boxed_interior_slots,
 };
+// Collector keys are VM-produced allocation addresses, not attacker-chosen
+// input. Fast deterministic hashing avoids paying SipHash cost on every trace.
+use rustc_hash::FxHashSet as HashSet;
 
 use crate::hook::ResourceDropHook;
 
@@ -642,7 +644,7 @@ pub(crate) fn verify_no_dangling_young<'a>(
     if std::env::var_os("DREAMVM_GC_VERIFY").is_none() {
         return;
     }
-    let mut seen: HashSet<usize> = HashSet::new();
+    let mut seen: HashSet<usize> = HashSet::default();
     let mut work: Vec<u64> = roots.into_iter().map(slot_word).collect();
     while let Some(w) = work.pop() {
         match w & 0b111 {
@@ -718,7 +720,7 @@ pub(crate) fn verify_region_has_no_young_pointers(to_space: &Region, young_from:
 fn verify_region_has_no_young_pointers_inner(to_space: &Region, young_from: &Region) {
     // Boxed payloads reached this scan (keyed on the box's pointer bits), so a
     // shared / cyclic box is descended exactly once.
-    let mut seen_boxes: HashSet<usize> = HashSet::new();
+    let mut seen_boxes: HashSet<usize> = HashSet::default();
     // Slab-sequential (`cells`, O(cells)), not `cell_at` per index: the indexed
     // form is O(cells * slabs) and would make this verifier pathologically slow
     // on a large region (see `reclaim_dead`).
@@ -752,7 +754,7 @@ fn check_word_no_young(
     // own call stack (mirrors the collector's `pending_boxes` discipline).
     const POISON: u64 = 0xC8C8_C8C8_C8C8_C8C3;
     let mut work: Vec<(u64, String)> = vec![(word, whence.to_string())];
-    let mut seen_cons: HashSet<usize> = HashSet::new();
+    let mut seen_cons: HashSet<usize> = HashSet::default();
     while let Some((w, holder)) = work.pop() {
         match w & 0b111 {
             // Cons: the slot the trace was supposed to rewrite. If it still
@@ -889,7 +891,7 @@ mod tests {
         let cons_sibling = shared_cons.clone();
         let box_sibling = shared_box.clone();
         let young = Region::new();
-        let mut seen_boxes = HashSet::new();
+        let mut seen_boxes = HashSet::default();
 
         check_word_no_young(
             slot_word(shared_cons.as_term()),
@@ -1631,7 +1633,7 @@ mod tests {
     /// Miri, matching the S2 baseline's posture.
     fn reclaim_test_boxes(roots: &[&Term], to: &Region) {
         let mut pending: Vec<u64> = Vec::new();
-        let mut seen: HashSet<usize> = HashSet::new();
+        let mut seen: HashSet<usize> = HashSet::default();
         let push_if_box = |w: u64, pending: &mut Vec<u64>| {
             if let ConsWord::Boxed(boxed_word) = classify_word(w) {
                 pending.push(boxed_word);

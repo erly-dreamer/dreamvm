@@ -16,6 +16,7 @@ unsafe-arena = ["dreamvm-term/unsafe-arena"]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
+rustc-hash = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

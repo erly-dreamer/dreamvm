@@ -184,6 +184,7 @@ name = "dreamvm-gc"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-term",
+ "rustc-hash",
 ]
 
 [[package]]
