@@ -1971,6 +1971,7 @@ dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-error",
+ "dreamvm-gc",
  "dreamvm-interp",
  "dreamvm-ir",
  "dreamvm-loader",

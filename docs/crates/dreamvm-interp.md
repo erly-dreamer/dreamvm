@@ -99,6 +99,15 @@ close to `ProcessImpl` because they coordinate several pieces of live execution
 state. Split them only when there is a clearer ownership boundary, not merely to
 make `lib.rs` shorter.
 
+`AllocateHeap` and `TestHeap` are GC handoff points. Their handlers record the
+live X-register extent and ask `dreamvm-gc` whether the requested heap words fit
+before advancing. On a shortfall in a scheduler slot, the handler yields at its
+unchanged instruction pointer; `AllocateHeap` has not opened its Y frame. The
+scheduler then collects with the full process root set and resizes for live
+words plus the request. The retried instruction advances only after its
+reservation fits. The handler does not collect directly because it does not own
+the mailbox and other scheduler-resident roots.
+
 ### BIF and runtime-call precedence
 
 External calls consult registered BIF and process-BIF tables before executing a

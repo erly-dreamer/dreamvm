@@ -701,15 +701,19 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
-        // allocate_heap/3 -- currently represented as Allocate. Validate the
-        // heap-need operand even though the IR does not yet retain it.
+        // allocate_heap/3 -- stack-frame allocation with an instruction-boundary
+        // heap reservation.
         // ------------------------------------------------------------------
         "allocate_heap" => {
             expect_arg_count(op, args, 3)?;
             let stack_need = require_u_as_u16(op, args, 0, "stack_need")?;
-            let _heap_need = require_u_or_alloc_words(op, args, 1, "heap_need")?;
+            let heap_need = require_u_or_alloc_words(op, args, 1, "heap_need")?;
             let live = require_u_as_u16(op, args, 2, "live")?;
-            out.push(Instruction::Allocate { stack_need, live });
+            out.push(Instruction::AllocateHeap {
+                stack_need,
+                heap_need,
+                live,
+            });
         }
 
         // ------------------------------------------------------------------
@@ -1394,8 +1398,8 @@ fn lower_instruction_into(
         // In OTP 28+ the first operand may be an AllocList instead of a
         // plain U(n). An AllocList encodes typed allocations (words, floats,
         // funs). Sum all word-kind entries to get the total heap_need. The IR
-        // retains both fields; the current interpreter uses `live` but does not
-        // yet enforce `heap_need`.
+        // retains both fields so the runtime can collect and resize before the
+        // following construction instructions.
         // ------------------------------------------------------------------
         "test_heap" => {
             expect_arg_count(op, args, 2)?;

@@ -10,6 +10,7 @@ description = "Cranelift-backed baseline JIT compiler for DREAM"
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 # CaughtDispatch guard around the JIT finalize catch_unwind (P6 contract: a

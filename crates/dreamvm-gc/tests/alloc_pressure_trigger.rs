@@ -31,14 +31,17 @@
 //! `erts/emulator/beam/erl_gc.c::erts_garbage_collect` (the GC-on-overflow
 //! entry) + `erts/emulator/beam/beam_common.c` `test_heap` need-check.
 
-use dreamvm_gc::{arm_alloc_pressure_cap, clear_alloc_pressure_cap, young_alloc_pressure};
+use dreamvm_gc::{
+    arm_alloc_pressure_cap, clear_alloc_pressure_cap, request_young_capacity,
+    take_young_capacity_request, young_alloc_pressure,
+};
 
 /// The flag starts low and the cap arms cleanly: arming resets the count and
 /// clears any stale pressure. Holds under both feature legs (no allocation
 /// involved -- pure trigger-state plumbing).
 #[test]
 fn arming_the_cap_clears_pressure() {
-    arm_alloc_pressure_cap(8);
+    arm_alloc_pressure_cap(8, 0);
     assert!(
         !young_alloc_pressure(),
         "a freshly armed cap must start with no pressure"
@@ -48,6 +51,29 @@ fn arming_the_cap_clears_pressure() {
         !young_alloc_pressure(),
         "clearing the cap (context-OUT) must leave no pressure"
     );
+}
+
+/// BEAM heap checks allow an allocation that ends exactly at the heap limit,
+/// but carry an over-limit request to the scheduler before allocation starts.
+#[test]
+fn heap_need_checks_fit_exactly_and_carry_a_shortfall_once() {
+    arm_alloc_pressure_cap(8, 0);
+    assert!(request_young_capacity(8), "an exact fit needs no GC");
+    assert!(!young_alloc_pressure());
+    assert_eq!(take_young_capacity_request(), None);
+
+    assert!(
+        !request_young_capacity(9),
+        "one word past the cap must request collection"
+    );
+    assert!(young_alloc_pressure());
+    assert_eq!(take_young_capacity_request(), Some(9));
+    assert_eq!(
+        take_young_capacity_request(),
+        None,
+        "the scheduler consumes one reservation once"
+    );
+    clear_alloc_pressure_cap();
 }
 
 /// Under the default copying collector, building cons cells into the running
@@ -81,17 +107,12 @@ fn alloc_past_the_cap_trips_pressure_then_gc_bounds_it() {
         }
     }
 
-    let tripped_at = tripped_at.expect("pressure must trip once in-slot cons reaches the cap");
+    let tripped_at = tripped_at.expect("pressure must trip once in-slot cons exceeds the cap");
     let expected_cells = CAP.div_ceil(2);
-    assert!(
-        tripped_at >= expected_cells,
-        "pressure must not trip before {CAP} words ({expected_cells} cons cells); \
-         tripped at {tripped_at} cells"
-    );
-    assert!(
-        tripped_at <= expected_cells + 1,
-        "pressure must trip at-or-just-past the {CAP}-word cap, not far beyond \
-         (tripped at {tripped_at} cells)"
+    assert_eq!(
+        tripped_at,
+        expected_cells + 1,
+        "an exact fit is usable; pressure starts with the first allocation past it"
     );
 
     // The young region grew past the cap mid-slot (this is the unbounded growth
@@ -113,7 +134,7 @@ fn alloc_past_the_cap_trips_pressure_then_gc_bounds_it() {
         roots.push(&mut list);
         heap.gc_minor_roots(&mut roots, None);
     }
-    arm_alloc_pressure_cap(heap.young_limit());
+    arm_alloc_pressure_cap(heap.young_limit(), heap.young_len());
 
     assert!(
         !young_alloc_pressure(),
@@ -153,24 +174,39 @@ fn boxed_words_participate_in_allocation_pressure() {
     let _first = Term::tuple(vec![Term::from(1), Term::from(2)]);
     assert!(!young_alloc_pressure());
     let _second = Term::tuple(vec![Term::from(3), Term::from(4)]);
-    assert!(young_alloc_pressure());
+    assert!(!young_alloc_pressure(), "an exact fit remains usable");
     assert_eq!(heap.young_len(), 6);
+    let _third = Term::tuple(vec![Term::from(5)]);
+    assert!(young_alloc_pressure());
 
     drop(arena);
     clear_alloc_pressure_cap();
 }
 
-/// Under the snapshot collector (`--no-default-features`), cons does not bump
-/// the arena, so in-slot allocation never advances the cap counter and the
-/// pressure flag never trips. The young gen is bounded there by construction
-/// (it is populated only from the rootset snapshot at each slot boundary, then
-/// immediately collected), so the trigger is correctly inert.
+/// Under the snapshot collector (`--no-default-features`), the scheduler seeds
+/// the reservation counter from the reference heap's existing occupancy. Cons
+/// allocation itself remains outside that reference heap and does not advance
+/// the counter between slot boundaries.
 #[cfg(not(feature = "unsafe-arena"))]
 #[test]
-fn snapshot_collector_never_trips_pressure() {
+fn snapshot_collector_reservations_include_existing_occupancy() {
     use dreamvm_term::Term;
 
-    arm_alloc_pressure_cap(4);
+    arm_alloc_pressure_cap(8, 4);
+    assert!(
+        request_young_capacity(4),
+        "four occupied plus four requested fits"
+    );
+    assert!(!young_alloc_pressure());
+    assert!(
+        !request_young_capacity(5),
+        "the snapshot reference must include its four existing entries"
+    );
+    assert_eq!(take_young_capacity_request(), Some(5));
+    arm_alloc_pressure_cap(8, 4);
+
+    // Snapshot cons cells do not advance the physical-word counter. The
+    // scheduler re-seeds it from ProcessHeap::young_len at each context-in.
     // Build well past the armed cap. Under the snapshot model these cons cells
     // go through the RAII pool, not the arena, so the cap counter never moves.
     let mut list = Term::nil();
@@ -179,8 +215,7 @@ fn snapshot_collector_never_trips_pressure() {
     }
     assert!(
         !young_alloc_pressure(),
-        "the snapshot collector does not bump the arena, so allocation must \
-         never trip the pressure flag"
+        "standalone snapshot cons allocation does not advance the installed count"
     );
     clear_alloc_pressure_cap();
 }

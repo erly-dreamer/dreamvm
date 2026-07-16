@@ -94,10 +94,26 @@ plus each process-owned box's shallow footprint. Nested allocations register
 separately, so a parent box does not count its children twice. Off-heap and
 literal boxes do not consume a process generation's budget.
 
-The scheduler installs a process's young region on context-in, arms allocation
-pressure, and clears both on context-out. Crossing the pressure cap requests an
-early yield so collection can run at the slot boundary. The check cannot
-interrupt one Rust BIF while it builds a large result.
+The scheduler installs a process's current young occupancy and limit on
+context-in, arms allocation pressure, and clears both on context-out. The arena
+collector seeds this state from physical words; the snapshot collector seeds it
+from its reference heap. A request that ends exactly at the limit fits, matching
+OTP's strict overflow test. Crossing the limit requests an early yield so
+collection can run at the slot boundary. The check cannot interrupt one Rust
+BIF while it builds a large result.
+
+`request_young_capacity` is the instruction-boundary half of that contract.
+`AllocateHeap` and `TestHeap` call it before advancing. A shortfall records the
+requested words and yields at the unchanged instruction; `AllocateHeap` has not
+opened its Y frame. The scheduler owns the complete mutable root set. After
+collection, `ensure_young_capacity` grows the logical young heap to fit the
+remaining live words plus the request, then dispatch retries the instruction.
+The pinned OTP heap-size table drives growth, and exact table entries remain
+unchanged. A
+reservation on a fresh empty heap uses the full-sweep resize path, so it does
+not invent an old generation or increment `minor_gcs`. The prospective young
+heap block also participates in `max_heap_size` enforcement before construction;
+a large reservation cannot defer the limit check until after it has allocated.
 
 ## Arena boundary
 

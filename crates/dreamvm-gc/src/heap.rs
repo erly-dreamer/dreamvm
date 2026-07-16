@@ -470,11 +470,11 @@ impl ProcessHeap {
         // model; collection statistics still report those values' word sizes.
         #[cfg(feature = "unsafe-arena")]
         {
-            self.regions.young.word_len() >= self.young_limit
+            self.regions.young.word_len() > self.young_limit
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
-            self.young.len() >= self.young_limit
+            self.young.len() > self.young_limit
         }
     }
 
@@ -554,6 +554,19 @@ impl ProcessHeap {
     /// `process_info(Pid, heap_size)`.
     pub fn young_limit(&self) -> usize {
         self.young_limit
+    }
+
+    /// Ensure the young generation can hold `required_words` BEAM heap words.
+    ///
+    /// Heap-check instructions call this after collection with the remaining
+    /// live occupancy plus their requested allocation. Growth snaps directly
+    /// to the pinned OTP heap-size table; requests that already fit are a
+    /// no-op. This changes the logical process heap limit, not a Rust `Vec`
+    /// capacity.
+    pub fn ensure_young_capacity(&mut self, required_words: usize) {
+        if required_words > self.young_limit {
+            self.young_limit = grow_to_fit(self.young_limit, required_words);
+        }
     }
 
     /// The current old-generation capacity limit in BEAM heap words.
@@ -1117,22 +1130,12 @@ fn next_heap_size(size: usize, offset: usize) -> usize {
 /// set in one shot.
 ///
 /// `need` is the post-sweep generation occupancy (the live survivors that must
-/// fit). The returned limit is the smallest OTP table entry strictly greater
-/// than `need` (strict so the limit, which is also the GC *trigger*, leaves room
-/// for the occupancy it just sized for rather than tripping immediately), never
-/// below `current` (growth is monotonic; a slot that did not overflow keeps its
-/// limit).
+/// fit). The returned limit is the smallest OTP table entry greater than or
+/// equal to `need`, never below `current`. An exact table-size fit is usable:
+/// both OTP's `erts_next_heap_size(size, 0)` and DREAM's pressure trigger use a
+/// strict overflow comparison.
 fn grow_to_fit(current: usize, need: usize) -> usize {
-    // `next_heap_size(need, 0)` is the smallest entry >= need; if that equals
-    // need exactly, step once more so the limit strictly exceeds occupancy
-    // (the trigger has headroom). Mirrors OTP sizing to MAX(size_before, need).
-    let snapped = next_heap_size(need, 0);
-    let fit = if snapped <= need {
-        next_heap_size(need, 1)
-    } else {
-        snapped
-    };
-    fit.max(current)
+    next_heap_size(need, 0).max(current)
 }
 
 /// Resize the young and old generation limits after a minor collection, sharing
@@ -1227,8 +1230,8 @@ fn adjust_after_fullsweep(heap_size: usize, need_after: usize) -> usize {
     if need_after >= heap_size {
         // Grow with ~2x headroom so a still-growing live set runs minor GCs
         // between fullsweeps instead of escalating to a major almost every slot.
-        // `grow_to_fit` guarantees the result strictly exceeds the occupancy and
-        // never drops below the current limit.
+        // `grow_to_fit` guarantees the result fits the occupancy and never drops
+        // below the current limit.
         grow_to_fit(heap_size, 2 * need_after)
     } else if 4 * need_after < heap_size && heap_size > INITIAL_HEAP_SIZE {
         // Survivors need under 25% of capacity: shrink toward `2 * need_after`,
@@ -1342,8 +1345,13 @@ mod tests {
             "young_limit (process_info heap_size) is unchanged by backing growth"
         );
         assert!(
+            !heap.young_full(),
+            "an exact fit does not require collection"
+        );
+        heap.alloc(int(INITIAL_HEAP_SIZE as i64));
+        assert!(
             heap.young_full(),
-            "young_full() fires at the limit, occupancy-driven not capacity-driven"
+            "one value past the limit requires collection"
         );
     }
 
@@ -2377,27 +2385,52 @@ mod tests {
 
     #[test]
     fn grow_to_fit_snaps_to_the_need_in_one_step() {
-        // The OTP `need` analogue: snap to the smallest table entry STRICTLY
-        // greater than the need, so the limit (also the GC trigger) has headroom.
-        // A 1000-cell need jumps straight to 1598 (HEAP_SIZES[9]) regardless of
-        // the current limit -- no per-entry stepping.
+        // The OTP `need` analogue: snap to the smallest table entry greater than
+        // or equal to the need. A 1000-cell need jumps straight to 1598
+        // (HEAP_SIZES[9]) regardless of the current limit -- no per-entry
+        // stepping.
         assert_eq!(grow_to_fit(INITIAL_HEAP_SIZE, 1000), 1598);
         assert_eq!(
             grow_to_fit(INITIAL_HEAP_SIZE, 100000),
             next_heap_size(100000, 0)
         );
-        // need exactly on a table entry: step once so the limit strictly exceeds
-        // occupancy (otherwise the trigger fires immediately at that occupancy).
+        // An exact table entry is already large enough. OTP's offset-zero lookup
+        // returns that same entry and collection triggers only on overflow.
         assert_eq!(
             grow_to_fit(12, 233),
-            376,
-            "exact entry steps once for headroom"
+            233,
+            "an exact entry remains an exact fit"
         );
         // Never shrinks below the current limit.
         assert_eq!(
             grow_to_fit(2586, 100),
             2586,
             "monotonic: keeps the larger limit"
+        );
+    }
+
+    #[test]
+    fn instruction_reservation_grows_the_young_limit_in_one_step() {
+        let mut heap = ProcessHeap::new();
+        heap.ensure_young_capacity(240);
+        assert_eq!(
+            heap.young_limit(),
+            376,
+            "a 240-word request must jump past the 233-word initial heap"
+        );
+        heap.ensure_young_capacity(200);
+        assert_eq!(
+            heap.young_limit(),
+            376,
+            "a request that already fits must not resize"
+        );
+
+        let mut exact = ProcessHeap::new();
+        exact.ensure_young_capacity(376);
+        assert_eq!(
+            exact.young_limit(),
+            376,
+            "an exact OTP table boundary must not inflate to 610 words"
         );
     }
 
@@ -2411,9 +2444,8 @@ mod tests {
         let mut size = INITIAL_HEAP_SIZE; // 233 == HEAP_SIZES[5]
         let want = [376usize, 610, 987, 1598, 2586, 4185];
         for &expected in &want {
-            // need == size means "just overflowed at this entry": snap to the
-            // next strictly-larger entry, the single-step walk.
-            size = grow_to_fit(size, size);
+            // The first word past an entry snaps to the next table size.
+            size = grow_to_fit(size, size + 1);
             assert_eq!(size, expected, "growth sequence diverges from OTP table");
         }
     }

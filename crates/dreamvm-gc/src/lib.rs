@@ -74,14 +74,13 @@ pub fn clear_alloc_pressure_cap() {
 ///
 /// Arena context-in installs the initial cap. The scheduler calls this again
 /// after a collection changes the current heap's occupancy or limit. Arena cons
-/// allocation trips [`young_alloc_pressure`] at the cap so the interpreter can
-/// yield and let the scheduler collect at the slot boundary.
-///
-/// Without `unsafe-arena`, cons allocation does not advance this counter and
-/// the pressure flag remains clear.
+/// allocation trips [`young_alloc_pressure`] past the cap so the interpreter
+/// can yield and let the scheduler collect at the slot boundary. `occupied`
+/// seeds the current physical word count for the arena collector or the
+/// reference snapshot count for the safe collector.
 #[inline]
-pub fn arm_alloc_pressure_cap(young_limit: usize) {
-    dreamvm_term::set_young_alloc_cap(young_limit);
+pub fn arm_alloc_pressure_cap(young_limit: usize, occupied: usize) {
+    dreamvm_term::set_young_alloc_cap(young_limit, occupied);
 }
 
 /// Whether the running process crossed its young-generation soft cap mid-slot
@@ -90,6 +89,27 @@ pub fn arm_alloc_pressure_cap(young_limit: usize) {
 #[inline]
 pub fn young_alloc_pressure() -> bool {
     dreamvm_term::young_alloc_pressure()
+}
+
+/// Ask whether the running process's young generation can fit `words` more
+/// BEAM heap words at the current instruction boundary.
+///
+/// A failed request raises allocation pressure and carries the requested size
+/// to the scheduler, which collects and grows the heap before execution
+/// continues. Outside a scheduled process arena the request is a no-op and
+/// returns `true`.
+#[inline]
+pub fn request_young_capacity(words: usize) -> bool {
+    dreamvm_term::request_young_capacity(words)
+}
+
+/// Consume the heap reservation that caused the running process to yield.
+///
+/// This is the scheduler half of [`request_young_capacity`]. Ordinary
+/// allocation pressure returns `None` because it carries no future request.
+#[inline]
+pub fn take_young_capacity_request() -> Option<usize> {
+    dreamvm_term::take_young_capacity_request()
 }
 pub use hook::{ForceCloseResourceDropHook, ResourceDropHook};
 pub use node_accounting::GcAccounting;

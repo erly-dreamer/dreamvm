@@ -523,6 +523,21 @@ pub enum Instruction {
         live: u16,
     },
 
+    /// `allocate_heap {stack_need, heap_need, live}` -- reserve heap space and
+    /// allocate a stack frame.
+    ///
+    /// The interpreter checks `heap_need` before the following construction
+    /// instructions. Keeping this distinct from [`Instruction::Allocate`]
+    /// prevents an ordinary stack-frame allocation from paying a heap check.
+    AllocateHeap {
+        /// Number of Y-register slots to allocate.
+        stack_need: u16,
+        /// Additional BEAM heap words required by the following instructions.
+        heap_need: u32,
+        /// Number of live X-registers at the collection point.
+        live: u16,
+    },
+
     /// `deallocate {n}` -- release the top `n` Y-register slots.
     Deallocate {
         /// Number of Y-register slots to release.
@@ -991,10 +1006,9 @@ pub enum Instruction {
 
     /// `test_heap {heap_need, live}` -- heap allocation and root-liveness hint.
     ///
-    /// BEAM uses this to ensure space before tuple or list construction. DREAM
-    /// currently records `live` for the next collection but does not use
-    /// `heap_need` to trigger or size one; that compatibility gap is tracked in
-    /// `docs/process/backlog.md`.
+    /// BEAM uses this to ensure space before tuple or list construction. The
+    /// interpreter records `live` for the collection root set and carries
+    /// `heap_need` to the scheduler when the current young heap cannot fit it.
     TestHeap {
         /// Words of heap required.
         heap_need: u32,

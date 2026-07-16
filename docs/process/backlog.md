@@ -64,6 +64,13 @@ ADR 0029 owns the architecture. Task guides live in
   size and reductions do not account for Tokio tasks or OS threads, and an
   in-process VM is not a hostile-tenant sandbox. Additive limits belong at the
   Rust spawn boundary, not under invented OTP `process_flag` names.
+- **Combined stack and heap accounting.** Pinned OTP's `allocate_heap` capacity
+  check includes both the requested heap words and the Y-stack frame in its
+  combined heap/stack segment. DREAM's separate Rust Y stack currently reserves
+  only the heap words, so deep frames can avoid OTP's growth and
+  `max_heap_size` behavior. Start with a real-BEAM differential that fails on
+  the current implementation, then design explicit Y-stack accounting without
+  coupling its storage representation to the young collector.
 - **Distribution topology.** Finish the migration-stable multi-worker named
   distribution runtime before adding policy. The policy layer should own seeds,
   reconnect backoff, membership changes, rolling replacement, and

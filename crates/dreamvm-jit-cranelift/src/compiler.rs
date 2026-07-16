@@ -93,7 +93,7 @@ use crate::shims::{
     shim_bif1, shim_bif2, shim_bs_get_binary2, shim_bs_match, shim_bs_start_match, shim_deallocate,
     shim_filter_rem_ne_zero, shim_get_hd, shim_get_list, shim_get_map_elements,
     shim_get_record_elements, shim_get_record_field, shim_get_tl, shim_get_tuple_element,
-    shim_has_map_fields, shim_is_any_native_record, shim_is_atom, shim_is_binary,
+    shim_has_map_fields, shim_heap_need, shim_is_any_native_record, shim_is_atom, shim_is_binary,
     shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float, shim_is_function,
     shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt, shim_is_map,
     shim_is_native_record, shim_is_nil, shim_is_nonempty_list, shim_is_number, shim_is_pid,
@@ -578,6 +578,7 @@ impl JitCompiler {
         jit_builder.symbol("shim_move_lit_y", shim_move_lit_y as *const u8);
         jit_builder.symbol("shim_allocate", shim_allocate as *const u8);
         jit_builder.symbol("shim_deallocate", shim_deallocate as *const u8);
+        jit_builder.symbol("shim_heap_need", shim_heap_need as *const u8);
         jit_builder.symbol("shim_append_call_ext", shim_append_call_ext as *const u8);
         jit_builder.symbol(
             "shim_append_nil_rhs_cached_x",
@@ -2407,6 +2408,7 @@ fn emit_body(
         move_lit_y: declare_shim(jit_module, "shim_move_lit_y", &sig)?,
         allocate: declare_shim(jit_module, "shim_allocate", &sig)?,
         deallocate: declare_shim(jit_module, "shim_deallocate", &sig)?,
+        heap_need: declare_shim(jit_module, "shim_heap_need", &sig)?,
         append_call_ext: declare_shim(jit_module, "shim_append_call_ext", &sig)?,
         append_nil_rhs_cached_x: declare_shim(jit_module, "shim_append_nil_rhs_cached_x", &sig)?,
         append_nil_rhs_x: declare_shim(jit_module, "shim_append_nil_rhs_x", &sig)?,
@@ -3549,6 +3551,8 @@ fn compile_one_ext(
     }
 
     let func_id = declare_main(jit_module, func_ir)?;
+    let (start_ip, _) = function_instruction_range(module, func_ir);
+    let source_ips: Vec<usize> = (start_ip..start_ip + instrs.len()).collect();
     let state = emit_body(
         jit_module,
         module,
@@ -3561,7 +3565,7 @@ fn compile_one_ext(
         func_id,
         bif_table,
         None,
-        None,
+        Some(&source_ips),
         false,
     )?;
     finalize_definitions_checked(jit_module)?;
@@ -4774,6 +4778,7 @@ fn emit_instrs(
                     | Instruction::TestHeap { .. }
                     | Instruction::Label { .. }
                     | Instruction::Allocate { .. }
+                    | Instruction::AllocateHeap { .. }
                     | Instruction::Deallocate { .. }
                     | Instruction::CallOnly { .. }
             )
@@ -4813,7 +4818,23 @@ fn emit_instrs(
             // No-ops. (`Trim` is NOT here: it renumbers Y registers in the
             // interpreter, which no shim models -- `unsupported_name` rejects
             // any trimming region, so it can never reach the emitter.)
-            Instruction::Line { .. } | Instruction::TestHeap { .. } => {}
+            Instruction::Line { .. } => {}
+
+            Instruction::TestHeap { heap_need, .. } => {
+                if block_terminated {
+                    continue;
+                }
+                let failure = if rec.is_some() || process_mode {
+                    HeapNeedFailure::Existing(deopt_block)
+                } else {
+                    HeapNeedFailure::LeafResume(process_source_ip(source_ips, idx))
+                };
+                emit_heap_need_check(
+                    builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, *heap_need, failure,
+                    &lattice,
+                );
+                block_terminated = false;
+            }
 
             Instruction::Label { n } => {
                 let new_block = state.label_blocks[&(inst_id, *n)];
@@ -5184,9 +5205,21 @@ fn emit_instrs(
                 );
             }
 
-            Instruction::Allocate { stack_need, .. } => {
+            Instruction::Allocate { stack_need, .. }
+            | Instruction::AllocateHeap { stack_need, .. } => {
                 if block_terminated {
                     continue;
+                }
+                if let Instruction::AllocateHeap { heap_need, .. } = instr {
+                    let failure = if rec.is_some() || process_mode {
+                        HeapNeedFailure::Existing(deopt_block)
+                    } else {
+                        HeapNeedFailure::LeafResume(process_source_ip(source_ips, idx))
+                    };
+                    emit_heap_need_check(
+                        builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, *heap_need,
+                        failure, &lattice,
+                    );
                 }
                 if typed_hot_state && *stack_need == 1 {
                     block_terminated = false;
@@ -7518,6 +7551,7 @@ fn emit_instrs(
                             let cont_block = builder.create_block();
                             let callee_id = *next_inst_id;
                             *next_inst_id += 1;
+                            let callee_source_ips: Vec<usize> = (s..e).collect();
                             emit_instrs(
                                 builder,
                                 state,
@@ -7532,7 +7566,7 @@ fn emit_instrs(
                                 zero,
                                 deopt_block,
                                 callee_slice,
-                                None,
+                                Some(&callee_source_ips),
                                 Some(cont_block),
                                 callee_id,
                                 next_inst_id,
@@ -8445,7 +8479,9 @@ fn region_inlinable(
             if !(ext_caller && inline_stack.len() == 1) {
                 return Err(unsupported_name(instr, bif_table).unwrap_or("CallExt"));
             }
-        } else if let Instruction::Allocate { stack_need, .. } = instr {
+        } else if let Instruction::Allocate { stack_need, .. }
+        | Instruction::AllocateHeap { stack_need, .. } = instr
+        {
             y_open += *stack_need as usize;
         } else if let Instruction::Deallocate { n } = instr {
             y_open = y_open.saturating_sub(*n as usize);
@@ -9128,7 +9164,8 @@ fn recursion_admit(
                 }
             }
             Instruction::Trim { .. } => return Err("recursion-trim"),
-            Instruction::Allocate { stack_need, .. } => {
+            Instruction::Allocate { stack_need, .. }
+            | Instruction::AllocateHeap { stack_need, .. } => {
                 y_open += *stack_need as usize;
             }
             Instruction::Deallocate { n } => {
@@ -9261,7 +9298,8 @@ fn process_region_admit(
         }
 
         match instr {
-            Instruction::Allocate { stack_need, .. } => {
+            Instruction::Allocate { stack_need, .. }
+            | Instruction::AllocateHeap { stack_need, .. } => {
                 y_open += *stack_need as usize;
             }
             Instruction::Deallocate { n } => {
@@ -9304,6 +9342,7 @@ struct ShimIds {
     move_lit_y: FuncId,
     allocate: FuncId,
     deallocate: FuncId,
+    heap_need: FuncId,
     append_call_ext: FuncId,
     append_nil_rhs_cached_x: FuncId,
     append_nil_rhs_x: FuncId,
@@ -10179,7 +10218,9 @@ fn lattice_transfer(
                 }
             }
         }
-        Instruction::Allocate { .. } | Instruction::Deallocate { .. } => {
+        Instruction::Allocate { .. }
+        | Instruction::AllocateHeap { .. }
+        | Instruction::Deallocate { .. } => {
             facts.y.clear();
         }
         instr if is_static_append_call_ext(instr) => {
@@ -11298,6 +11339,86 @@ fn x_or_scratch(reg: Register, scratch: usize) -> usize {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HeapNeedFailure {
+    /// Recursion and process-aware regions already own an instruction-boundary
+    /// unwind/exit block with the right resume IP and Y-frame shape.
+    Existing(Block),
+    /// A leaf region needs one ordinary unwind frame so the live interpreter
+    /// resumes at this heap check instead of replaying the function's prefix.
+    LeafResume(usize),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_heap_need_check(
+    builder: &mut FunctionBuilder<'_>,
+    jit_module: &mut JITModule,
+    ids: &ShimIds,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    words: u32,
+    failure: HeapNeedFailure,
+    lattice: &UnboxedLattice,
+) {
+    if words == 0 {
+        return;
+    }
+
+    let need = builder.ins().iconst(I64, i64::from(words));
+    let shortfall = call_shim!(
+        builder,
+        jit_module,
+        ids.heap_need,
+        frame_ptr,
+        ctx_ptr,
+        need,
+        zero,
+        zero
+    );
+    let cont = builder.create_block();
+    let (fail, owns_fail) = match failure {
+        HeapNeedFailure::Existing(block) if !lattice.active => (block, false),
+        _ => (builder.create_block(), true),
+    };
+    builder.ins().brif(shortfall, fail, &[], cont, &[]);
+
+    if owns_fail {
+        builder.switch_to_block(fail);
+        builder.seal_block(fail);
+        if lattice.active {
+            store_lattice_values(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, lattice);
+        }
+        match failure {
+            HeapNeedFailure::Existing(block) => {
+                builder.ins().jump(block, &[]);
+            }
+            HeapNeedFailure::LeafResume(resume_ip) => {
+                let rip = builder.ins().iconst(I64, resume_ip as i64);
+                let y_len =
+                    builder
+                        .ins()
+                        .load(I64, MemFlagsData::trusted(), frame_ptr, Y_LEN_OFFSET);
+                call_shim!(
+                    builder,
+                    jit_module,
+                    ids.spill_frame,
+                    frame_ptr,
+                    ctx_ptr,
+                    rip,
+                    y_len,
+                    zero
+                );
+                let unwind = builder.ins().iconst(I64, JITFRAME_UNWIND as i64);
+                builder.ins().return_(&[unwind]);
+            }
+        }
+    }
+
+    builder.switch_to_block(cont);
+    builder.seal_block(cont);
+}
+
 /// Get the Cranelift Block for a label within inline instance `inst_id`, or the
 /// deopt block if the label is `NO_FAIL` (0) or not defined in this instance.
 fn label_or_deopt(state: &State, label: Label, inst_id: u32, deopt: Block) -> Block {
@@ -11363,13 +11484,14 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         // Supported at Tier 1 with no Y-register restrictions:
         Instruction::Label { .. }
         | Instruction::Line { .. }
-        | Instruction::TestHeap { .. }
         | Instruction::FuncInfo { .. }
         | Instruction::Return
         | Instruction::Move { .. }     // emit_move handles all Y-reg combos
         | Instruction::Allocate { .. }
+        | Instruction::AllocateHeap { .. }
         | Instruction::Deallocate { .. }
-        | Instruction::InitYregs { .. } => None,
+        | Instruction::InitYregs { .. }
+        | Instruction::TestHeap { .. } => None,
 
         // --- GcBif2 / Bif2 / GcBif1 / Bif1: Y-register SOURCE operands are
         // supported (`materialize_two`/`materialize_one` spill a Y source into a

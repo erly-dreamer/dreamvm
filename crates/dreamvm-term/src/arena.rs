@@ -157,9 +157,10 @@ thread_local! {
     /// the running process's `young_limit` here at context-IN
     /// (`set_young_alloc_cap`); process-local cons and box allocation bump
     /// [`YOUNG_ALLOC_COUNT`] by their physical word sizes and trip [`ALLOC_PRESSURE`]
-    /// when the count reaches this cap. `0` means "no cap installed" (outside a
-    /// process slot, or the snapshot collector where cons does not bump the
-    /// arena) and disables the trip entirely.
+    /// when the count exceeds this cap. `0` means "no cap installed" outside a
+    /// process slot and disables the trip entirely. The snapshot collector
+    /// seeds the counter from its reference heap even though cons allocation
+    /// does not bump it between boundaries.
     static YOUNG_ALLOC_CAP: Cell<usize> = const { Cell::new(0) };
 
     /// BEAM heap words allocated in the current process's young `Region`. An
@@ -177,6 +178,12 @@ thread_local! {
     /// overflow path (`erl_gc.c`, driven by `beam_common.c`'s heap-need check)
     /// rather than waiting on the reduction budget.
     static ALLOC_PRESSURE: Cell<bool> = const { Cell::new(false) };
+
+    /// Heap words requested by the BEAM heap-check instruction that tripped
+    /// [`ALLOC_PRESSURE`]. The scheduler consumes this at the slot boundary so
+    /// collection can resize the young generation for the instruction that is
+    /// about to allocate, rather than merely reacting after allocation.
+    static YOUNG_ALLOC_NEED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Liveness identity for one process arena.
@@ -205,32 +212,21 @@ impl Default for ArenaOwner {
 
 /// Publish the running process's young-generation soft cap in BEAM words for
 /// the mid-slot allocation-pressure trigger. The counter is seeded from the
-/// installed region's current occupancy and stale pressure is cleared unless
-/// that occupancy already reaches the cap.
+/// running process's current occupancy and stale pressure is cleared unless
+/// that occupancy already exceeds the cap.
 ///
 /// Arena context-in installs this from `ProcessHeap::young_limit()`, and the
 /// scheduler re-arms it after a collection. With the cap installed, process
 /// cons and box allocation count physical words and trip
-/// [`young_alloc_pressure`] once the count reaches the cap. Passing `0`
-/// disables the trip (no process slot, or the snapshot collector where cons
-/// does not bump the arena).
+/// [`young_alloc_pressure`] once the count exceeds the cap. Passing `0`
+/// disables the trip outside a process slot. The explicit occupancy argument
+/// keeps the arena and snapshot collectors on the same reservation boundary.
 #[inline]
-pub fn set_young_alloc_cap(cap: usize) {
-    #[cfg(feature = "unsafe-arena")]
-    let arena = current_arena_ptr();
-    #[cfg(feature = "unsafe-arena")]
-    let occupied = if cap == 0 || arena.is_null() || arena == copy_into_sentinel() {
-        0
-    } else {
-        // SAFETY: a real CURRENT_ARENA pointer is the live Region installed by
-        // `enter_current_arena`; this read is on the owning scheduler thread.
-        crate::arena_kernel::region_word_len_via_ptr(arena)
-    };
-    #[cfg(not(feature = "unsafe-arena"))]
-    let occupied = 0;
+pub fn set_young_alloc_cap(cap: usize, occupied: usize) {
     YOUNG_ALLOC_CAP.with(|c| c.set(cap));
     YOUNG_ALLOC_COUNT.with(|c| c.set(occupied));
-    ALLOC_PRESSURE.with(|c| c.set(cap != 0 && occupied >= cap));
+    ALLOC_PRESSURE.with(|c| c.set(cap != 0 && occupied > cap));
+    YOUNG_ALLOC_NEED.with(|c| c.set(0));
 }
 
 /// Clear the young-generation soft cap and pressure flag (context-OUT).
@@ -242,6 +238,7 @@ pub fn clear_young_alloc_cap() {
     YOUNG_ALLOC_CAP.with(|c| c.set(0));
     YOUNG_ALLOC_COUNT.with(|c| c.set(0));
     ALLOC_PRESSURE.with(|c| c.set(false));
+    YOUNG_ALLOC_NEED.with(|c| c.set(0));
 }
 
 #[cfg(feature = "unsafe-arena")]
@@ -250,6 +247,7 @@ struct YoungAllocState {
     cap: usize,
     count: usize,
     pressure: bool,
+    need: usize,
 }
 
 #[cfg(feature = "unsafe-arena")]
@@ -260,6 +258,7 @@ impl YoungAllocState {
             cap: YOUNG_ALLOC_CAP.with(Cell::get),
             count: YOUNG_ALLOC_COUNT.with(Cell::get),
             pressure: ALLOC_PRESSURE.with(Cell::get),
+            need: YOUNG_ALLOC_NEED.with(Cell::get),
         }
     }
 
@@ -268,11 +267,12 @@ impl YoungAllocState {
         YOUNG_ALLOC_CAP.with(|cell| cell.set(self.cap));
         YOUNG_ALLOC_COUNT.with(|cell| cell.set(self.count));
         ALLOC_PRESSURE.with(|cell| cell.set(self.pressure));
+        YOUNG_ALLOC_NEED.with(|cell| cell.set(self.need));
     }
 }
 
 /// Account one in-slot arena allocation against the young soft cap,
-/// tripping [`ALLOC_PRESSURE`] when the running count reaches the cap (K3
+/// tripping [`ALLOC_PRESSURE`] when the running count exceeds the cap (K3
 /// alloc-pressure). `words` is the allocation's shallow physical footprint:
 /// two for a cons, or the box's own size without recursively referenced terms.
 /// O(1): a single counter increment and compare, no region walk.
@@ -294,7 +294,7 @@ pub(crate) fn account_young_alloc(words: usize) {
         c.set(n);
         n
     });
-    if count >= cap {
+    if count > cap {
         ALLOC_PRESSURE.with(|c| c.set(true));
     }
 }
@@ -324,6 +324,41 @@ pub(crate) fn account_young_box_alloc(addr: usize, words: usize) {
 #[inline]
 pub fn young_alloc_pressure() -> bool {
     ALLOC_PRESSURE.with(Cell::get)
+}
+
+/// Check whether the installed young generation has room for `words` more
+/// BEAM heap words.
+///
+/// A failed check raises the same pressure flag as an allocation crossing the
+/// cap and records the requested size for the scheduler. A zero cap means no
+/// scheduled process arena is installed, so standalone term/interpreter use
+/// remains unconstrained.
+///
+/// Returns `true` when the request fits without collection.
+#[inline]
+pub fn request_young_capacity(words: usize) -> bool {
+    let cap = YOUNG_ALLOC_CAP.with(Cell::get);
+    if cap == 0 || words == 0 {
+        return true;
+    }
+    let count = YOUNG_ALLOC_COUNT.with(Cell::get);
+    if count.saturating_add(words) <= cap {
+        return true;
+    }
+    YOUNG_ALLOC_NEED.with(|cell| cell.set(cell.get().max(words)));
+    ALLOC_PRESSURE.with(|cell| cell.set(true));
+    false
+}
+
+/// Consume the heap reservation that caused the current pressure yield.
+///
+/// The scheduler calls this once at the owning process's slot boundary. An
+/// ordinary allocation-pressure yield has no explicit reservation and returns
+/// `None`.
+#[inline]
+pub fn take_young_capacity_request() -> Option<usize> {
+    let words = YOUNG_ALLOC_NEED.with(|cell| cell.replace(0));
+    (words != 0).then_some(words)
 }
 
 /// A non-null sentinel used by the [`Term::copy_into`](crate::Term::copy_into)
@@ -412,7 +447,8 @@ pub unsafe fn enter_current_arena(
     // Install the pointer before seeding the cap so the initial counter reads
     // the region's existing physical occupancy (not merely allocations since
     // context-in or since the preceding full sweep).
-    set_young_alloc_cap(young_alloc_cap);
+    let occupied = crate::arena_kernel::region_word_len_via_ptr(arena);
+    set_young_alloc_cap(young_alloc_cap, occupied);
     CurrentArenaGuard {
         prev,
         prev_owner,

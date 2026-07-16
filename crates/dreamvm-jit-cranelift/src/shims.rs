@@ -566,6 +566,20 @@ mod shims_impl {
     // Shim: Allocate / Deallocate
     // -----------------------------------------------------------------------
 
+    /// Check one BEAM heap reservation against the running process arena.
+    ///
+    /// Returns 0 when the words fit and 1 when the native region must deopt so
+    /// the scheduler can collect and resize at the instruction boundary.
+    pub extern "C" fn shim_heap_need(
+        _frame: *mut JitFrame,
+        _ctx: u64,
+        words: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        u64::from(!dreamvm_gc::request_young_capacity(words as usize))
+    }
+
     /// Allocate `n` Y-register slots.
     ///
     /// Returns 0 on success, 1 if insufficient pre-allocated capacity
@@ -1972,6 +1986,11 @@ mod shims_impl {
 
     /// Native body for the compiler-generated list comprehension helper:
     /// `[X || X <- List, X rem P =/= 0]`.
+    ///
+    /// This shim fuses the helper's recursive `test_heap`/`put_list` sequence.
+    /// It therefore reserves the complete output before constructing the first
+    /// cons cell. A failed reservation leaves the arguments untouched so the
+    /// scheduler can collect and retry through the interpreter.
     pub extern "C" fn shim_filter_rem_ne_zero(
         frame: *mut JitFrame,
         ctx: u64,
@@ -2046,6 +2065,14 @@ mod shims_impl {
         let charge = nil
             .saturating_add(kept_count.saturating_mul(prefix.saturating_add(kept_tail)))
             .saturating_add(skip_count.saturating_mul(prefix.saturating_add(skip_tail)));
+
+        // One BEAM cons cell occupies two heap words. Preflight the fused
+        // allocation as a single region; no frame state has changed yet, so a
+        // deopt preserves this specialization's all-or-nothing contract.
+        let heap_need = kept.len().saturating_mul(2);
+        if !dreamvm_gc::request_young_capacity(heap_need) {
+            return u64::from(JITFRAME_DEOPT);
+        }
 
         let mut out = Term::nil();
         for head in kept.into_iter().rev() {
@@ -2976,6 +3003,7 @@ mod shims_impl {
     pub use shim_get_tl as shim_get_tl_impl;
     pub use shim_get_tuple_element as shim_get_tuple_element_impl;
     pub use shim_has_map_fields as shim_has_map_fields_impl;
+    pub use shim_heap_need as shim_heap_need_impl;
     pub use shim_is_any_native_record as shim_is_any_native_record_impl;
     pub use shim_is_atom as shim_is_atom_impl;
     pub use shim_is_binary as shim_is_binary_impl;
@@ -3070,6 +3098,7 @@ mod shims_safe {
     safe_stub!(shim_move_lit_y_impl);
     safe_stub!(shim_allocate_impl);
     safe_stub!(shim_deallocate_impl);
+    safe_stub!(shim_heap_need_impl);
     safe_stub!(shim_append_call_ext_impl);
     safe_stub!(shim_append_nil_rhs_cached_x_impl);
     safe_stub!(shim_append_nil_rhs_x_impl);
@@ -3151,7 +3180,7 @@ pub use shims_impl::{
     shim_get_record_elements_impl as shim_get_record_elements,
     shim_get_record_field_impl as shim_get_record_field, shim_get_tl_impl as shim_get_tl,
     shim_get_tuple_element_impl as shim_get_tuple_element,
-    shim_has_map_fields_impl as shim_has_map_fields,
+    shim_has_map_fields_impl as shim_has_map_fields, shim_heap_need_impl as shim_heap_need,
     shim_is_any_native_record_impl as shim_is_any_native_record, shim_is_atom_impl as shim_is_atom,
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
     shim_is_boolean_impl as shim_is_boolean, shim_is_eq_exact_impl as shim_is_eq_exact,
@@ -3198,7 +3227,7 @@ pub use shims_safe::{
     shim_get_record_elements_impl as shim_get_record_elements,
     shim_get_record_field_impl as shim_get_record_field, shim_get_tl_impl as shim_get_tl,
     shim_get_tuple_element_impl as shim_get_tuple_element,
-    shim_has_map_fields_impl as shim_has_map_fields,
+    shim_has_map_fields_impl as shim_has_map_fields, shim_heap_need_impl as shim_heap_need,
     shim_is_any_native_record_impl as shim_is_any_native_record, shim_is_atom_impl as shim_is_atom,
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
     shim_is_boolean_impl as shim_is_boolean, shim_is_eq_exact_impl as shim_is_eq_exact,
@@ -3396,6 +3425,27 @@ mod tests {
 
         assert_eq!(status, u64::from(JITFRAME_DEOPT));
         assert_eq!(x[0], original);
+    }
+
+    #[test]
+    fn filter_rem_ne_zero_reserves_the_fused_output_before_allocating() {
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        let original = Term::cons(
+            Term::int(1),
+            Term::cons(Term::int(3), Term::cons(Term::int(5), Term::nil())),
+        );
+        x[0] = original.clone();
+        x[1] = Term::int(2);
+        let mut frame = frame_for(&mut x);
+
+        dreamvm_gc::arm_alloc_pressure_cap(5, 0);
+        let status = shim_filter_rem_ne_zero(&mut frame, 0, 0, 1, 0);
+        let requested = dreamvm_gc::take_young_capacity_request();
+        dreamvm_gc::clear_alloc_pressure_cap();
+
+        assert_eq!(status, u64::from(JITFRAME_DEOPT));
+        assert_eq!(requested, Some(6));
+        assert_eq!(x[0], original, "a reservation deopt must not allocate");
     }
 
     #[test]

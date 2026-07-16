@@ -35,9 +35,13 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+#[cfg(feature = "unsafe-jit")]
+use dreamvm_interp::LeafJitOutcome;
 use dreamvm_ir::{
     AtomLowerer, DreamModule, FunctionIr, Instruction, Label, Operand, Register, lower,
 };
+#[cfg(feature = "unsafe-jit")]
+use dreamvm_jit_cranelift::execute_jit;
 use dreamvm_jit_cranelift::{
     JitCache, JitCompiler, JitError, lattice_activations, run_or_interpret,
     static_bif_callext_lowerings,
@@ -75,6 +79,87 @@ fn load_module(
     lower(&module_repr, &lowerer, bif_table).expect("lower must succeed")
 }
 
+#[cfg(feature = "unsafe-jit")]
+fn heap_check_leaf(atom_table: &AtomTable, heap_need: u32) -> (DreamModule, AtomIndex) {
+    let module = atom_table.intern("heap_check_leaf").expect("intern module");
+    let run = atom_table.intern("run").expect("intern run");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module.clone(),
+            function: run.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Move {
+            src: lit!(Term::int(42)),
+            dst: Register::X(0),
+        },
+        Instruction::TestHeap { heap_need, live: 1 },
+        Instruction::Return,
+    ];
+    let mut offsets = dreamvm_ir::LabelOffsets::new();
+    offsets.insert(Label(1), 0);
+    offsets.insert(Label(2), 2);
+    (
+        DreamModule::with_defaults(
+            module,
+            vec![FunctionIr {
+                name: run.clone(),
+                arity: 1,
+                entry: Label(2),
+            }],
+            instructions,
+            offsets,
+        ),
+        run,
+    )
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn allocate_heap_leaf(atom_table: &AtomTable, heap_need: u32) -> (DreamModule, AtomIndex) {
+    let module = atom_table
+        .intern("allocate_heap_leaf")
+        .expect("intern module");
+    let run = atom_table.intern("run").expect("intern run");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module.clone(),
+            function: run.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Move {
+            src: lit!(Term::int(42)),
+            dst: Register::X(0),
+        },
+        Instruction::AllocateHeap {
+            stack_need: 1,
+            heap_need,
+            live: 1,
+        },
+        Instruction::Deallocate { n: 1 },
+        Instruction::Return,
+    ];
+    let mut offsets = dreamvm_ir::LabelOffsets::new();
+    offsets.insert(Label(1), 0);
+    offsets.insert(Label(2), 2);
+    (
+        DreamModule::with_defaults(
+            module,
+            vec![FunctionIr {
+                name: run.clone(),
+                arity: 1,
+                entry: Label(2),
+            }],
+            instructions,
+            offsets,
+        ),
+        run,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -100,6 +185,229 @@ fn compile_arith_add_succeeds() {
 
     assert_eq!(compiled.arity, 2, "arity must be 2");
     assert!(!compiled.code_ptr.is_null(), "code_ptr must be non-null");
+}
+
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn leaf_heap_check_exact_fit_runs_and_shortfall_resumes_at_the_check() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let (exact_module, exact_run) = heap_check_leaf(&atom_table, 8);
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let exact = compiler
+        .compile_function(&exact_module, exact_run.clone(), 1)
+        .expect("a nonzero heap check remains JIT-admissible");
+    let mut x_regs = vec![Term::nil(); 1024];
+    x_regs[0] = Term::int(7);
+    let mut fcalls = 4000;
+    dreamvm_gc::arm_alloc_pressure_cap(8, 0);
+    let outcome = execute_jit(
+        exact.code_ptr,
+        exact_run,
+        1,
+        &exact_module,
+        None,
+        &mut x_regs,
+        bif_table.as_ref(),
+        &mut fcalls,
+        false,
+        false,
+        None,
+        None,
+    );
+    let exact_request = dreamvm_gc::take_young_capacity_request();
+    let exact_pressure = dreamvm_gc::young_alloc_pressure();
+    dreamvm_gc::clear_alloc_pressure_cap();
+    assert!(matches!(outcome, LeafJitOutcome::Ran(Ok(ref value)) if *value == Term::int(42)));
+    assert_eq!(exact_request, None);
+    assert!(
+        !exact_pressure,
+        "an exact fit must not ask the scheduler to collect"
+    );
+
+    let (short_module, short_run) = heap_check_leaf(&atom_table, 9);
+    let short = compiler
+        .compile_function(&short_module, short_run.clone(), 1)
+        .expect("a reserving leaf remains JIT-admissible");
+    let mut x_regs = vec![Term::nil(); 1024];
+    x_regs[0] = Term::int(7);
+    let mut fcalls = 4000;
+    dreamvm_gc::arm_alloc_pressure_cap(8, 0);
+    let outcome = execute_jit(
+        short.code_ptr,
+        short_run,
+        1,
+        &short_module,
+        None,
+        &mut x_regs,
+        bif_table.as_ref(),
+        &mut fcalls,
+        false,
+        false,
+        None,
+        None,
+    );
+    let request = dreamvm_gc::take_young_capacity_request();
+    dreamvm_gc::clear_alloc_pressure_cap();
+    let LeafJitOutcome::Unwound { frames } = outcome else {
+        panic!("heap shortfall must unwind to the live interpreter");
+    };
+    assert_eq!(frames.len(), 1);
+    assert!(matches!(
+        short_module.instructions.get(frames[0].resume_ip),
+        Some(Instruction::TestHeap { heap_need: 9, .. })
+    ));
+    assert_eq!(
+        x_regs[0],
+        Term::int(42),
+        "the native prefix is not replayed"
+    );
+    assert_eq!(request, Some(9));
+}
+
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn recursive_heap_shortfall_spills_the_live_y_frame_at_test_heap() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let module = load_module(
+        dreamvm_test_fixtures::fixture_bytes("rec_saved_y"),
+        &atom_table,
+        bif_table.as_ref(),
+    );
+    let copy = atom_table.intern("copy").expect("intern copy");
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let compiled = compiler
+        .compile_function(&module, copy.clone(), 1)
+        .expect("saved-Y recursion compiles");
+    assert!(compiled.recursive);
+
+    let input = Term::cons(Term::int(7), Term::nil());
+    let mut x_regs = vec![Term::nil(); 1024];
+    x_regs[0] = input;
+    let mut fcalls = 4000;
+    dreamvm_gc::arm_alloc_pressure_cap(1, 0);
+    let outcome = execute_jit(
+        compiled.code_ptr,
+        copy,
+        1,
+        &module,
+        None,
+        &mut x_regs,
+        bif_table.as_ref(),
+        &mut fcalls,
+        false,
+        false,
+        None,
+        None,
+    );
+    let request = dreamvm_gc::take_young_capacity_request();
+    dreamvm_gc::clear_alloc_pressure_cap();
+
+    let LeafJitOutcome::Unwound { frames } = outcome else {
+        panic!("recursive heap shortfall must unwind at its instruction boundary");
+    };
+    let inner = frames.first().expect("the live activation must be spilled");
+    assert!(matches!(
+        module.instructions.get(inner.resume_ip),
+        Some(Instruction::TestHeap { heap_need: 2, .. })
+    ));
+    assert_eq!(inner.y_frame, vec![Term::int(7)]);
+    assert_eq!(request, Some(2));
+}
+
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn allocate_heap_shortfall_unwinds_before_opening_the_y_frame() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let (module, run) = allocate_heap_leaf(&atom_table, 9);
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let compiled = compiler
+        .compile_function(&module, run.clone(), 1)
+        .expect("allocate_heap remains JIT-admissible");
+    let mut x_regs = vec![Term::nil(); 1024];
+    x_regs[0] = Term::int(7);
+    let mut fcalls = 4000;
+    dreamvm_gc::arm_alloc_pressure_cap(8, 0);
+    let outcome = execute_jit(
+        compiled.code_ptr,
+        run,
+        1,
+        &module,
+        None,
+        &mut x_regs,
+        bif_table.as_ref(),
+        &mut fcalls,
+        false,
+        false,
+        None,
+        None,
+    );
+    let request = dreamvm_gc::take_young_capacity_request();
+    dreamvm_gc::clear_alloc_pressure_cap();
+    let LeafJitOutcome::Unwound { frames } = outcome else {
+        panic!("allocate_heap shortfall must unwind to the live interpreter");
+    };
+    assert_eq!(frames.len(), 1);
+    assert!(matches!(
+        module.instructions.get(frames[0].resume_ip),
+        Some(Instruction::AllocateHeap { heap_need: 9, .. })
+    ));
+    assert!(
+        frames[0].y_frame.is_empty(),
+        "the stack allocation happens only after the reservation fits"
+    );
+    assert_eq!(x_regs[0], Term::int(42));
+    assert_eq!(request, Some(9));
+}
+
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn process_region_heap_shortfall_exits_at_the_check_without_replay() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let (module, run) = heap_check_leaf(&atom_table, 9);
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let compiled = compiler
+        .compile_process_function(&module, run.clone(), 1)
+        .expect("process-aware heap check compiles");
+    assert!(compiled.process_aware);
+    let mut x_regs = vec![Term::nil(); 1024];
+    x_regs[0] = Term::int(7);
+    let mut fcalls = 4000;
+    dreamvm_gc::arm_alloc_pressure_cap(8, 0);
+    let outcome = execute_jit(
+        compiled.code_ptr,
+        run,
+        1,
+        &module,
+        None,
+        &mut x_regs,
+        bif_table.as_ref(),
+        &mut fcalls,
+        true,
+        false,
+        None,
+        None,
+    );
+    let request = dreamvm_gc::take_young_capacity_request();
+    dreamvm_gc::clear_alloc_pressure_cap();
+    let LeafJitOutcome::ProcessExit { frames, result } = outcome else {
+        panic!("process-aware shortfall must leave at an interpreter boundary");
+    };
+    assert!(matches!(result, Ok(dreamvm_interp::DispatchStep::Continue)));
+    assert_eq!(frames.len(), 1);
+    assert!(matches!(
+        module.instructions.get(frames[0].resume_ip),
+        Some(Instruction::TestHeap { heap_need: 9, .. })
+    ));
+    assert_eq!(
+        x_regs[0],
+        Term::int(42),
+        "the native prefix remains applied once"
+    );
+    assert_eq!(request, Some(9));
 }
 
 /// `run_or_interpret` for `arith:add(3, 4)` returns 7.

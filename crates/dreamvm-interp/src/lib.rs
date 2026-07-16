@@ -8200,7 +8200,9 @@ pub fn resume_live_x_extent(op: &Instruction) -> Option<usize> {
         // M in X[arity], F in X[arity+1], args in X[0..arity).
         Instruction::Apply { arity } | Instruction::ApplyLast { arity, .. } => *arity as usize + 2,
         // Explicit `live` operand: the compiler's live-X annotation at this op.
-        Instruction::Allocate { live, .. } => *live as usize,
+        Instruction::Allocate { live, .. } | Instruction::AllocateHeap { live, .. } => {
+            *live as usize
+        }
         Instruction::TestHeap { live, .. }
         | Instruction::GcBif1 { live, .. }
         | Instruction::GcBif2 { live, .. }
@@ -13201,9 +13203,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.op_allocate_local(stack_need, live, ip)
             }
 
+            Instruction::AllocateHeap {
+                stack_need,
+                heap_need,
+                live,
+            } => self.op_allocate_heap_local(stack_need, heap_need, live, ip),
+
             Instruction::Deallocate { n } => self.op_deallocate_local(n, ip),
 
-            Instruction::TestHeap { live, .. } => self.op_test_heap_local(live, ip),
+            Instruction::TestHeap { heap_need, live } => {
+                self.op_test_heap_local(heap_need, live, ip)
+            }
 
             // --- handlers that touch canonical `self.process.ip` ---
             Instruction::Return => {
@@ -13589,6 +13599,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(())
     }
 
+    /// `allocate_heap` straight-line handler. The reservation check runs before
+    /// the frame becomes visible. In a preemptible scheduler slot, a shortfall
+    /// yields at this instruction so collection can grow the heap before the
+    /// instruction is retried and opens its frame. A synchronous nested
+    /// callback cannot yield; it leaves pressure armed for its outer slot.
+    #[inline(always)]
+    fn op_allocate_heap_local(
+        &mut self,
+        stack_need: &u16,
+        heap_need: &u32,
+        live: &u16,
+        ip: &mut usize,
+    ) -> Result<(), DispatchStop> {
+        if !dreamvm_gc::request_young_capacity(*heap_need as usize) && self.preemptible {
+            self.process.record_gc_live(*live as u32);
+            return Err(DispatchStop::Step(DispatchStep::Yield { resume_ip: *ip }));
+        }
+        self.op_allocate_local(stack_need, live, ip)
+    }
+
     /// `deallocate` straight-line handler, residency-local variant. Body identical
     /// to [`Self::op_deallocate`] except the advance writes the loop-local `*ip`.
     #[inline(always)]
@@ -13601,8 +13631,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `test_heap` straight-line handler, residency-local variant. Body identical
     /// to [`Self::op_test_heap`] except the advance writes the loop-local `*ip`.
     #[inline(always)]
-    fn op_test_heap_local(&mut self, live: &u32, ip: &mut usize) -> Result<(), DispatchStop> {
+    fn op_test_heap_local(
+        &mut self,
+        heap_need: &u32,
+        live: &u32,
+        ip: &mut usize,
+    ) -> Result<(), DispatchStop> {
         self.process.record_gc_live(*live);
+        if !dreamvm_gc::request_young_capacity(*heap_need as usize) && self.preemptible {
+            return Err(DispatchStop::Step(DispatchStep::Yield { resume_ip: *ip }));
+        }
         *ip += 1;
         Ok(())
     }
@@ -13749,6 +13787,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.op_allocate(stack_need, live, module)
             }
 
+            Instruction::AllocateHeap {
+                stack_need,
+                heap_need,
+                live,
+            } => self.op_allocate_heap(stack_need, heap_need, live, module),
+
             Instruction::Deallocate { n } => self.op_deallocate(n, module),
 
             Instruction::IsEqExact { fail, a, b } => self.op_is_eq_exact(fail, a, b, module),
@@ -13886,7 +13930,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::Swap { a, b } => self.op_swap(a, b, module),
 
-            Instruction::TestHeap { live, .. } => self.op_test_heap(live, module),
+            Instruction::TestHeap { heap_need, live } => self.op_test_heap(heap_need, live, module),
 
             Instruction::InitYregs { regs } => self.op_init_yregs(regs, module),
 
@@ -22756,6 +22800,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
+    /// `allocate_heap {stack_need, heap_need, live}`.
+    ///
+    /// In a preemptible scheduler slot, a reservation that does not fit yields
+    /// at the unchanged instruction with the frame still closed. The scheduler
+    /// collects and grows the young heap, then retries this instruction before
+    /// construction continues. This is OTP's `$GC_TEST`-before-`E -= needed`
+    /// ordering. A synchronous nested callback cannot yield; it leaves pressure
+    /// armed for its outer slot.
+    fn op_allocate_heap(
+        &mut self,
+        stack_need: &u16,
+        heap_need: &u32,
+        live: &u16,
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        if !dreamvm_gc::request_young_capacity(*heap_need as usize) && self.preemptible {
+            self.process.record_gc_live(*live as u32);
+            return Ok(DispatchStep::Yield {
+                resume_ip: self.process.ip,
+            });
+        }
+        self.op_allocate(stack_need, live, module)
+    }
+
     /// deallocate {n}
     /// Opcode helper for [`Instruction::Deallocate`] (extracted iter 42 Stage 2).
     fn op_deallocate(
@@ -24365,17 +24433,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
-    /// test_heap {heap_need, live} -- no-op at v0.2
-    /// Opcode helper for [`Instruction::TestHeap`] (extracted iter 42 Stage 2).
+    /// `test_heap {heap_need, live}` -- reserve young-heap capacity and record
+    /// the live X-register extent for a collection at this boundary.
     fn op_test_heap(
         &mut self,
+        heap_need: &u32,
         live: &u32,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        // Stop-the-world GC; no pre-allocation needed, but record `live`
-        // so the slot-boundary GC narrows its root scan to the live subset.
         self.process.record_gc_live(*live);
+        if !dreamvm_gc::request_young_capacity(*heap_need as usize) && self.preemptible {
+            return Ok(DispatchStep::Yield {
+                resume_ip: self.process.ip,
+            });
+        }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -46376,6 +46448,44 @@ mod tests {
             Some(7),
             "allocate must record its `live` operand"
         );
+    }
+
+    #[test]
+    fn allocate_heap_shortfall_yields_before_opening_frame_and_retries_once() {
+        let bif_table = BifTable::new();
+        let module = minimal_module(vec![
+            Instruction::AllocateHeap {
+                stack_need: 1,
+                heap_need: 4,
+                live: 2,
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+
+        dreamvm_gc::arm_alloc_pressure_cap(3, 0);
+        let first = Dispatcher::new(&mut process, &module, &bif_table, None).run();
+        let requested = dreamvm_gc::take_young_capacity_request();
+        dreamvm_gc::clear_alloc_pressure_cap();
+
+        assert!(matches!(first, Err(InterpError::Yielded { resume_ip: 0 })));
+        assert_eq!(requested, Some(4));
+        assert_eq!(process.ip, 0, "the reservation instruction must retry");
+        assert_eq!(process.y_top, 0, "the Y frame must remain closed");
+        assert_eq!(
+            process.take_gc_live_hint(),
+            Some(2),
+            "the scheduler still needs the instruction's narrow root extent"
+        );
+
+        // Model the scheduler's post-collection cap: the retried reservation
+        // now fits, so the instruction opens exactly one frame and completes.
+        dreamvm_gc::arm_alloc_pressure_cap(4, 0);
+        let second = Dispatcher::new(&mut process, &module, &bif_table, None).run();
+        dreamvm_gc::clear_alloc_pressure_cap();
+
+        assert!(second.is_ok());
+        assert_eq!(process.y_top, 1, "the retried instruction opens one frame");
     }
 
     #[test]

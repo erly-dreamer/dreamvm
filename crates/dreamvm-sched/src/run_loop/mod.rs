@@ -59,6 +59,19 @@ struct RunningGcSnapshot {
     tracer: Option<ErlPid>,
 }
 
+/// Clears the snapshot collector's process-local heap-cap state at slot exit.
+///
+/// The arena collector gets the same restoration from `ProcessArenaGuard`.
+#[cfg(not(feature = "unsafe-arena"))]
+struct SnapshotAllocPressureGuard;
+
+#[cfg(not(feature = "unsafe-arena"))]
+impl Drop for SnapshotAllocPressureGuard {
+    fn drop(&mut self) {
+        dreamvm_gc::clear_alloc_pressure_cap();
+    }
+}
+
 impl Default for RunningGcSnapshot {
     fn default() -> Self {
         Self {
@@ -1384,6 +1397,14 @@ impl Scheduler {
                     proc.heap.record_region_ranges(owner);
                 }
             }
+            #[cfg(not(feature = "unsafe-arena"))]
+            let _alloc_pressure_guard = self.kernel.table.get(&erl_pid).map(|proc| {
+                dreamvm_gc::arm_alloc_pressure_cap(
+                    proc.heap.young_limit(),
+                    proc.heap.young_len(),
+                );
+                SnapshotAllocPressureGuard
+            });
 
             let sched_wall_time_on = !continuation_slot
                 && dreamvm_bif_erlang::scheduler_wall_time::is_enabled_on(&self.env.vm_registries);
@@ -2182,6 +2203,10 @@ impl Scheduler {
             //
             // Collection receives a `ForceCloseResourceDropHook` so resources in
             // reclaimed terms release their native ownership at this boundary.
+            // A BEAM heap-check instruction can also end the slot before the
+            // following allocation. Its requested words travel in the arena's
+            // thread-local context and are consumed exactly once by this owner.
+            let heap_capacity_request = dreamvm_gc::take_young_capacity_request();
             //
             // Set by max_heap_size_do_kill inside the GC block below. Declared here
             // (outside the block) so the max_heap_size kill intercept after the block
@@ -2241,7 +2266,8 @@ impl Scheduler {
                 // interpreter's register file and frame stack. C BEAM passes only the
                 // `live`-tagged subset (the `live` operand from the next bytecode op;
                 // `objv = reg, nobj = live` at `beam_common.c:1325`, `:1386`, `:1654`).
-                // DREAM's GC-bearing opcodes (gc_bif{1,2,3}, allocate, test_heap)
+                // DREAM's GC-bearing opcodes (gc_bif{1,2,3}, allocate,
+                // allocate_heap, test_heap)
                 // record `live` into `ProcessImpl::gc_live_hint` via
                 // `record_gc_live`; the GC drain here consumes that hint via
                 // `take_gc_live_hint` and slices `x_regs[..x_end]` via
@@ -2430,17 +2456,18 @@ impl Scheduler {
                 // inside the proc borrow below (`young_full() || explicit_gc`),
                 // because the actual GC fires only on allocation pressure, not
                 // every slot. The borrow runs GC iff the young generation, after
-                // the `roots.len()` root snapshots are pushed below -- reaches its
+                // the `roots.len()` root snapshots are pushed below -- exceeds its
                 // occupancy limit, or an explicit self/system-task GC is pending.
                 // Predicting it here (before the borrow) keeps the
                 // `gc_minor_start` / `gc_minor_end` trace pair balanced: a start is
                 // emitted iff a matching collection (and its end) will run.
                 //
                 // young_len + roots.len() is the post-push occupancy; comparing it
-                // to young_limit mirrors `ProcessHeap::young_full()` evaluated after
-                // the root push.
-                let will_gc = gc_snapshot.gc_request.is_some()
-                    || gc_snapshot.heap_before_gc + roots_len >= gc_snapshot.young_limit;
+                // strictly above young_limit mirrors `ProcessHeap::young_full()`
+                // after the root push. An exact fit remains usable.
+                let will_gc = heap_capacity_request.is_some()
+                    || gc_snapshot.gc_request.is_some()
+                    || gc_snapshot.heap_before_gc + roots_len > gc_snapshot.young_limit;
                 if will_gc && let Some(tracer_pid) = &gc_tracer {
                     use dreamvm_bif_erlang::trace::emit_gc_event;
                     emit_gc_event(
@@ -2551,7 +2578,7 @@ impl Scheduler {
                     //
                     // Gating on `young_full()` matches BEAM's heap-full model: the
                     // root snapshot accumulates into the young generation across
-                    // slots, and GC fires only once the young heap reaches its
+                    // slots, and GC fires only once the young heap exceeds its
                     // occupancy limit (`young_limit`, BEAM's 233-word default). An
                     // explicit self/system-task GC still forces a
                     // collection regardless of occupancy.
@@ -2585,9 +2612,19 @@ impl Scheduler {
                         // compute workloads (fib, mutual) where no heap
                         // allocation happens, this skips the rootset entirely.
                         #[cfg(feature = "unsafe-arena")]
-                        if !proc_heap.young_full() && explicit_gc.is_none() {
+                        if !proc_heap.young_full()
+                            && explicit_gc.is_none()
+                            && heap_capacity_request.is_none()
+                        {
                             break 'gc_scope false;
                         }
+                        // A fresh OTP process has no old generation or mature
+                        // young data. A heap reservation that does not fit takes
+                        // the full-sweep resize path, leaving `minor_gcs` at zero
+                        // and avoiding an empty old generation.
+                        let reservation_on_empty_heap = heap_capacity_request.is_some()
+                            && proc_heap.young_len() == 0
+                            && proc_heap.old_len() == 0;
                         let mut roots = dreamvm_gc::Rootset::with_capacity(roots_len);
                         roots.extend(task.interp.x_regs[..x_root_extent].iter_mut());
                         roots.extend(task.interp.y_stack[..y_gc_extent].iter_mut());
@@ -2673,7 +2710,9 @@ impl Scheduler {
 
                         // `young_full()` is measured after the root push (the post-
                         // push occupancy the `will_gc` prediction above mirrors).
-                        let should_gc = proc_heap.young_full() || explicit_gc.is_some();
+                        let should_gc = proc_heap.young_full()
+                            || explicit_gc.is_some()
+                            || heap_capacity_request.is_some();
                         if should_gc {
                             // Capture the pre-collection high-water occupancy for the
                             // `max_heap_size` check below; see `gc_peak_cell`.
@@ -2697,11 +2736,17 @@ impl Scheduler {
                                 }
                                 Restore
                             };
-                            let stats = if matches!(explicit_gc, Some(dreamvm_process::GcRequest::Major)) {
+                            let stats = if matches!(explicit_gc, Some(dreamvm_process::GcRequest::Major))
+                                || reservation_on_empty_heap
+                            {
                                 proc_heap.gc_major_roots(&mut roots, Some(&hook))
                             } else {
                                 proc_heap.gc_minor_roots(&mut roots, Some(&hook))
                             };
+                            if let Some(need) = heap_capacity_request {
+                                let required = proc_heap.young_len().saturating_add(need);
+                                proc_heap.ensure_young_capacity(required);
+                            }
                             // Fold this pass into the node-wide aggregate read by
                             // `erlang:statistics(garbage_collection)` -> `{NumGcs,
                             // WordsReclaimed, 0}`. `gc_minor_roots` may escalate to a
@@ -2770,7 +2815,10 @@ impl Scheduler {
                     // cap needs re-arming. Inert under the snapshot build.
                     #[cfg(feature = "unsafe-arena")]
                     if did_gc_cell.get() {
-                        dreamvm_gc::arm_alloc_pressure_cap(proc.heap.young_limit());
+                        dreamvm_gc::arm_alloc_pressure_cap(
+                            proc.heap.young_limit(),
+                            proc.heap.young_len(),
+                        );
                     }
 
                     // After GC, the optional missed-root diagnostic scans every
@@ -2858,7 +2906,8 @@ impl Scheduler {
                     }
 
                     // max_heap_size enforcement: after GC, check if the total
-                    // live heap (young + old) exceeds the process's limit.
+                    // live heap (young + old) or a heap check's prospective
+                    // allocation exceeds the process's limit.
                     //
                     // OTP: `erl_gc.c::has_reached_max_heap_size` (line 3699) checks
                     // `used > MAX_HEAP_SIZE_GET(p)`; if true, `reached_max_heap_size`
@@ -2889,7 +2938,24 @@ impl Scheduler {
                         // understates the peak the over-limit allocation forced.
                         // Without arena collection the peak cell stays zero and this
                         // remains the post-GC count.
-                        let heap_words = post_gc.max(gc_peak_cell.get());
+                        // A heap-check GC sizes the young generation before the
+                        // following construction. OTP includes that prospective
+                        // heap block in `has_reached_max_heap_size` before
+                        // allocating it (`erl_gc.c::minor_collection`), so an
+                        // otherwise-empty process cannot reserve past its cap and
+                        // escape enforcement until after construction. DREAM's
+                        // old generation is not resized by this reservation; use
+                        // its live occupancy alongside the new young limit.
+                        let reservation_words = heap_capacity_request
+                            .map(|_| {
+                                proc.heap
+                                    .young_limit()
+                                    .saturating_add(proc.heap.old_len())
+                            })
+                            .unwrap_or(0);
+                        let heap_words = post_gc
+                            .max(gc_peak_cell.get())
+                            .max(reservation_words);
                         // Count on-heap mailbox messages toward the limit by their
                         // structural word-size (off-heap msgq is uncounted).
                         let mailbox_words: usize = if proc.flags.message_queue_data_off_heap {

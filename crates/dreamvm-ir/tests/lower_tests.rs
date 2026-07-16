@@ -848,7 +848,52 @@ fn allocate_and_deallocate_lower_correctly() {
 }
 
 #[test]
-fn allocate_heap_validates_the_discarded_heap_need() {
+fn allocate_heap_preserves_the_heap_need() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("allocate_heap", 13, 3),
+                vec![
+                    DisasmOperand::U(2),
+                    DisasmOperand::U(240),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    assert!(dm.instructions.iter().any(|instruction| matches!(
+        instruction,
+        Instruction::AllocateHeap {
+            stack_need: 2,
+            heap_need: 240,
+            live: 1,
+        }
+    )));
+}
+
+#[test]
+fn allocate_heap_validates_the_heap_need() {
     use std::str::FromStr;
     let table = make_table();
     let lowerer = make_lowerer(&table);
