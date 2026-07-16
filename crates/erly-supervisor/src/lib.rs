@@ -3,8 +3,8 @@
 //! Encodes supervisor BIF calls as Erlang terms and decodes the typed
 //! replies. Pure functions over [`erly_etf::Term`]; no I/O, no
 //! connection management. If you want to call a live supervisor from
-//! Rust, use [`erly_supervisor_blocking`] or
-//! [`erly_supervisor_tokio`] instead, which drive this codec over a
+//! Rust, use `erly-supervisor-blocking` or
+//! `erly-supervisor-tokio` instead, which drive this codec over a
 //! dist connection.
 //!
 //! ## Quick start

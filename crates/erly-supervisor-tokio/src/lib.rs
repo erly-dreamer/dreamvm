@@ -44,7 +44,7 @@
 //!
 //! ## Background
 //!
-//! This crate mirrors [`erly_supervisor_blocking`] method-for-method.
+//! This crate mirrors `erly-supervisor-blocking` method-for-method.
 //! The difference is runtime: the blocking client owns a thread and
 //! blocks on each call; this client drives the same codec over a tokio
 //! task and awaits each call. Use this when your application is already

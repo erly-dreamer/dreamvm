@@ -86,7 +86,7 @@ fn form_patch_deferred_error_variant_still_displays() {
     let err = CoverClientError::FormPatchDeferred {
         reason: "test: some other deferred path",
     };
-    assert!(err.to_string().contains("form-patch path deferred"));
+    assert!(err.to_string().contains("form-patch path unavailable"));
 }
 
 #[test]
