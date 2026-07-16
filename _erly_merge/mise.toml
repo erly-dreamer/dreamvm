@@ -6,20 +6,35 @@
 # Pinning approach: exact patch versions. Bumping a tool here is a
 # deliberate change with implications for our differential oracles
 # and committed fixtures (per stewardship's no-silent-OTP-drift
-# discipline). The Rust toolchain is pinned separately via
-# `rust-toolchain.toml` -- not here -- so that rustup integrates
-# cleanly.
+# discipline). See ADR 0008.
+#
+# erly is the canonical toolchain pin; DREAM (dreamvm) consumes erly
+# crates via path dep and shares its fixture toolchain, so DREAM's
+# `mise.toml` tracks this file. Bumps coordinate.
+#
+# The Rust toolchain is pinned here AND in `rust-toolchain.toml`. The
+# two MUST move together: mise's env export sets RUSTUP_TOOLCHAIN,
+# which OVERRIDES `rust-toolchain.toml` -- so if they disagree the
+# override silently wins. Treat `rust-toolchain.toml` as the value of
+# record (the exact dev compiler); this `rust` entry exists so mise-
+# driven shells and CI resolve that same version rather than the
+# global mise `rust = "latest"` (which floats).
 #
 # To install everything pinned below: `mise install`.
 
 [tools]
 # Canonical BEAM reference. The version this erly build is
-# differentially tested against. See ADR 0008 (when it lands).
+# differentially tested against. See ADR 0008.
 erlang = "29.0.1"
 
 # Elixir release compiled for the pinned OTP. The version string's
 # `-otp-NN` suffix must match the major OTP above.
-elixir = "1.20.0-rc.6-otp-29"
+elixir = "1.20.2-otp-29"
+
+# Erlang project producer. Used to regenerate the rebar3 project
+# fixtures under `erly-project-probe` / `erly-project-lock` (see
+# `just` recipes that invoke `rebar3 get-deps`).
+rebar = "3.25.1"
 
 # Gleam release. Bumped deliberately when a fixture or analysis
 # question needs a newer compiler.
@@ -27,6 +42,12 @@ gleam = "1.15.0"
 
 # Rust-side task runner. `just gate` (fast pre-commit) and
 # `just preflight` (full local CI sweep) are the canonical
-# entry points; see `justfile` and the
-# `feedback_workspace_gates_per_commit` memory rule.
+# entry points; see `justfile`.
 just = "1.51.0"
+
+# Host Rust toolchain. Pinned here AND in `rust-toolchain.toml`; the
+# two MUST match (see the header note on the RUSTUP_TOOLCHAIN
+# override). The workspace MSRV (1.88, in root Cargo.toml) is the
+# lower bound; this pin is the exact dev/CI compiler, matching DREAM
+# so a shared checkout resolves one rustc and one set of clippy lints.
+rust = { version = "1.94.0", components = "clippy,rustfmt" }

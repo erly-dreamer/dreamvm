@@ -1,0 +1,23 @@
+# Pinned Rust toolchain for erly.
+#
+# The workspace MSRV (in root Cargo.toml's [workspace.package],
+# currently 1.88 per ADR 0033) is the lower bound; this file pins the
+# exact toolchain version the project was developed + tested against,
+# so a fresh checkout uses the same rustc + clippy as the developer
+# who shipped the most recent commit.
+#
+# This pin MUST match the `rust` entry in `mise.toml` (mise's env
+# export sets RUSTUP_TOOLCHAIN, which overrides this file -- so if the
+# two disagree the override silently wins). It also matches DREAM's
+# pin, so a shared dev environment resolves one rustc across both
+# repos and surfaces one consistent set of clippy lints.
+#
+# Bump deliberately: a newer rustc may surface new clippy lints that
+# the `-D warnings` gate (in `just preflight`) will reject. Bumping the
+# toolchain pin is a one-line change reviewed alongside the clippy
+# fallout it surfaces -- and moves together with `mise.toml`.
+
+[toolchain]
+channel = "1.94.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

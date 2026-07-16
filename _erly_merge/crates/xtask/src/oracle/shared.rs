@@ -241,7 +241,7 @@ pub(super) fn mise_exec(vsn: &str, program: &str) -> Command {
 /// `mise exec erlang@<erlang_vsn> elixir@<elixir_vsn> -- <program>`.
 ///
 /// Both version specs are full mise version strings
-/// (e.g. `"29.0.1"`, `"1.20.0-rc.6-otp-29"`). Callers append
+/// (e.g. `"29.0.1"`, `"1.20.2-otp-29"`). Callers append
 /// further args after receiving the `Command`.
 pub(super) fn mise_exec_elixir(erlang_vsn: &str, elixir_vsn: &str, program: &str) -> Command {
     let mut cmd = Command::new("mise");

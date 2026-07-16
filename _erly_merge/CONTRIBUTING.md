@@ -6,20 +6,23 @@ write documentation that fits the project's voice.
 
 ## Dev environment
 
-erly uses `mise` to pin the BEAM-side toolchain (Erlang, Elixir, Gleam)
-so differential tests, fixture regeneration, and oracle generation run
-against a known reference. Install `mise` first
+erly uses `mise` to pin the toolchain (Erlang, Elixir, rebar, Gleam,
+just, and Rust) so differential tests, fixture regeneration, and oracle
+generation run against a known reference. Install `mise` first
 (https://mise.jdx.dev/), then:
 
-    mise install      # install the pinned Erlang, Elixir, Gleam, just
+    mise install      # install the pinned Erlang, Elixir, rebar, Gleam, just, Rust
     mise current      # verify the active versions match mise.toml
 
-The Rust toolchain is pinned in `rust-toolchain.toml` and managed by
-`rustup`.
+The Rust toolchain is pinned in both `mise.toml` and
+`rust-toolchain.toml`; the two MUST match, because mise's env export
+sets `RUSTUP_TOOLCHAIN` (which overrides `rust-toolchain.toml`). Treat
+`rust-toolchain.toml` as the value of record and bump the two together.
 
     rustup show       # verify the active toolchain
 
-The MSRV is 1.88 (per ADR 0033, amended for let-chain support).
+The MSRV is 1.88 (per ADR 0033, amended for let-chain support); the
+pinned dev/CI compiler is 1.94.0, matching DREAM.
 
 ## Running the gates
 
