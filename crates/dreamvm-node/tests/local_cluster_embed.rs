@@ -27,6 +27,26 @@ fn member_config(fixture: &FixtureLibrary) -> VmConfig {
     VmConfig::new().library_dir(fixture.root())
 }
 
+#[test]
+fn local_cluster_config_debug_redacts_cookie() {
+    let secret = "cluster-debug-output-must-not-contain-this-cookie";
+    let debug = format!(
+        "{:?}",
+        LocalClusterConfig::new(secret)
+            .node("debug_alpha@127.0.0.1", VmConfig::new())
+            .node("debug_beta@127.0.0.1", VmConfig::new())
+    );
+
+    assert!(
+        !debug.contains(secret),
+        "cookie leaked through Debug: {debug}"
+    );
+    assert!(debug.contains("[REDACTED]"));
+    assert!(debug.contains("debug_alpha@127.0.0.1"));
+    assert!(debug.contains("debug_beta@127.0.0.1"));
+    assert!(debug.contains("tokio_runtime: \"owned\""));
+}
+
 fn connected_nodes(cluster: &LocalCluster, member: &str) -> Vec<String> {
     let mut nodes = cluster
         .node(member)

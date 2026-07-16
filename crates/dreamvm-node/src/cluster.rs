@@ -6,6 +6,7 @@
 //! scheduler slot, or fiber panics. Prefer the async methods in async code.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,7 @@ struct MemberConfig {
 /// The default owns a private embedded EPMD on an OS-assigned loopback port and
 /// a two-worker Tokio runtime. [`Self::tokio_handle`] instead borrows a host
 /// runtime. [`Self::epmd`] can borrow an external EPMD or select `Auto` policy.
+/// Its [`fmt::Debug`] output redacts the shared distribution cookie.
 #[derive(Clone)]
 pub struct LocalClusterConfig {
     cookie: String,
@@ -42,6 +44,33 @@ pub struct LocalClusterConfig {
     epmd_address: SocketAddr,
     tokio_handle: Option<tokio::runtime::Handle>,
     members: Vec<MemberConfig>,
+}
+
+impl fmt::Debug for LocalClusterConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LocalClusterConfig")
+            .field("cookie", &"[REDACTED]")
+            .field("epmd_strategy", &self.epmd_strategy)
+            .field("epmd_address", &self.epmd_address)
+            .field(
+                "tokio_runtime",
+                &if self.tokio_handle.is_some() {
+                    "borrowed"
+                } else {
+                    "owned"
+                },
+            )
+            .field(
+                "members",
+                &self
+                    .members
+                    .iter()
+                    .map(|member| member.name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 impl Clone for MemberConfig {
@@ -140,9 +169,20 @@ pub enum LocalClusterStartError {
         #[source]
         source: std::io::Error,
     },
+    /// Tokio cancelled the blocking cluster-start task.
+    #[error("Tokio cancelled DREAM's local-cluster startup task")]
+    StartTaskCancelled {
+        /// The original Tokio task failure.
+        #[source]
+        source: tokio::task::JoinError,
+    },
     /// The blocking startup task panicked before it could report an error.
-    #[error("the local-cluster startup task panicked")]
-    StartTaskPanicked,
+    #[error("DREAM's local-cluster startup task panicked")]
+    StartTaskPanicked {
+        /// The original Tokio task failure.
+        #[source]
+        source: tokio::task::JoinError,
+    },
     /// The shared EPMD service could not be acquired.
     #[error("could not acquire local-cluster EPMD: {source}")]
     Epmd {
@@ -250,6 +290,9 @@ impl LocalCluster {
     /// Returns [`LocalClusterStartError`] for invalid membership, runtime or
     /// EPMD acquisition failure, member boot failure, a failed connection, or
     /// a mesh which does not become visible to every VM before the deadline.
+    /// [`LocalClusterStartError::StartTaskCancelled`] and
+    /// [`LocalClusterStartError::StartTaskPanicked`] preserve failures from
+    /// Tokio's blocking startup task separately.
     ///
     /// # Cancellation
     ///
@@ -258,7 +301,7 @@ impl LocalCluster {
     pub async fn start(config: LocalClusterConfig) -> Result<Self, LocalClusterStartError> {
         tokio::task::spawn_blocking(move || Self::start_blocking(config))
             .await
-            .map_err(|_| LocalClusterStartError::StartTaskPanicked)?
+            .map_err(classify_start_task_error)?
     }
 
     /// Blocking twin of [`Self::start`] for callers outside an async runtime.
@@ -564,5 +607,50 @@ fn validate_config(config: &LocalClusterConfig) -> Result<(), LocalClusterStartE
 fn release_owned_runtime(runtime: Option<tokio::runtime::Runtime>) {
     if let Some(runtime) = runtime {
         runtime.shutdown_background();
+    }
+}
+
+fn classify_start_task_error(source: tokio::task::JoinError) -> LocalClusterStartError {
+    if source.is_cancelled() {
+        LocalClusterStartError::StartTaskCancelled { source }
+    } else {
+        LocalClusterStartError::StartTaskPanicked { source }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::{LocalClusterStartError, classify_start_task_error};
+
+    #[tokio::test]
+    async fn async_start_preserves_cancelled_and_panicked_task_sources() {
+        let cancelled = tokio::spawn(std::future::pending::<()>());
+        cancelled.abort();
+        let cancelled = classify_start_task_error(cancelled.await.unwrap_err());
+        assert!(matches!(
+            &cancelled,
+            LocalClusterStartError::StartTaskCancelled { source } if source.is_cancelled()
+        ));
+        assert!(
+            cancelled
+                .source()
+                .and_then(|source| source.downcast_ref::<tokio::task::JoinError>())
+                .is_some_and(tokio::task::JoinError::is_cancelled)
+        );
+
+        let panicked = tokio::spawn(async { panic!("injected cluster-start task panic") });
+        let panicked = classify_start_task_error(panicked.await.unwrap_err());
+        assert!(matches!(
+            &panicked,
+            LocalClusterStartError::StartTaskPanicked { source } if source.is_panic()
+        ));
+        assert!(
+            panicked
+                .source()
+                .and_then(|source| source.downcast_ref::<tokio::task::JoinError>())
+                .is_some_and(tokio::task::JoinError::is_panic)
+        );
     }
 }

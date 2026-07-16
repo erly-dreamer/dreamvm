@@ -24,6 +24,26 @@ fn private_node(name: &str, epmd: SocketAddr) -> NamedNodeConfig {
         .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
 }
 
+#[test]
+fn named_node_config_debug_redacts_cookie() {
+    let secret = "debug-output-must-not-contain-this-cookie";
+    let debug = format!(
+        "{:?}",
+        NamedNodeConfig::new("debug_probe@127.0.0.1", secret)
+            .visible(false)
+            .longnames(true)
+            .net_ticktime(30)
+    );
+
+    assert!(
+        !debug.contains(secret),
+        "cookie leaked through Debug: {debug}"
+    );
+    assert!(debug.contains("[REDACTED]"));
+    assert!(debug.contains("debug_probe@127.0.0.1"));
+    assert!(debug.contains("net_ticktime: 30"));
+}
+
 fn unused_address() -> SocketAddr {
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .expect("reserve an ephemeral address");

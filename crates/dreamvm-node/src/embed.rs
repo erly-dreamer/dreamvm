@@ -1,5 +1,6 @@
 //! Named-node configuration for the embedded DREAM runtime.
 
+use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::mpsc::SyncSender;
 
@@ -17,8 +18,9 @@ use crate::{
 /// The default uses visible distribution, an ephemeral distribution listener,
 /// and EPMD in `Auto` mode at `127.0.0.1:4369`. `Auto` borrows a reachable
 /// daemon and otherwise hosts one in the VM's Tokio runtime. It does not dial
-/// peers or add a periodic reconnect policy.
-#[derive(Clone, Debug)]
+/// peers or add a periodic reconnect policy. Its [`fmt::Debug`] output redacts
+/// the distribution cookie.
+#[derive(Clone)]
 pub struct NamedNodeConfig {
     name: String,
     cookie: String,
@@ -29,6 +31,22 @@ pub struct NamedNodeConfig {
     longnames: bool,
     net_ticktime: u32,
     control: Option<SyncSender<DistributionControl>>,
+}
+
+impl fmt::Debug for NamedNodeConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NamedNodeConfig")
+            .field("name", &self.name)
+            .field("cookie", &"[REDACTED]")
+            .field("epmd_strategy", &self.epmd_strategy)
+            .field("epmd_address", &self.epmd_address)
+            .field("listen_address", &self.listen_address)
+            .field("visible", &self.visible)
+            .field("longnames", &self.longnames)
+            .field("net_ticktime", &self.net_ticktime)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PartialEq for NamedNodeConfig {
