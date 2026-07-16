@@ -20,15 +20,17 @@ outbound queues and inbound events still pass through the primary scheduler.
 or acquires EPMD and listener resources.
 
 The runtime service drives a lightweight instance on every worker and keeps one
-primary coordinator alive until those workers finish. Ordinary remote sends
-now use that seam: each worker detaches its message and seq-trace token, stages
-a batch, and wakes the primary service, which alone mutates the peer pool. A
-real two-worker named-node test proves a non-primary queue reaches a real peer.
+primary coordinator alive until those workers finish. Ordinary remote sends,
+monitor setup, and demonitor teardown now use that seam: each worker stages
+ordered work and wakes the primary service, which alone mutates the peer pool.
+A real two-worker named-node test proves that a non-primary process can send,
+monitor a remote process, receive `DOWN`, and tear the monitor down through a
+real peer.
 
-Extend the same ownership shape to links, monitors, demonitors, exits, spawn
-requests and replies, name-monitor binding, connect requests, and relationship
-cleanup. Some of those operations need a typed completion routed back to the
-originating process owner rather than a send-only batch. Route pid-targeted
+Extend the same ownership shape to links, exits, spawn requests and replies,
+name-monitor binding, connect requests, and the remaining relationship cleanup.
+Some of those operations need a typed completion routed back to the originating
+process owner rather than a send-only batch. Route pid-targeted
 inbound work through the migration-stable process producer, not pid modulo or a
 one-time home lookup; registered-name events must resolve through the VM-wide
 registry before taking the same path. Fan node-wide disconnect cleanup across
