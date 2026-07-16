@@ -40,7 +40,7 @@ takes no direct `erly-etf` runtime dependency.
   pump that owns the `Mailbox::recv` wait and the shutdown deadline clock so
   blocking callers see `terminate_child` return only once the child is dead.
 
-BYO-substrate callers  link `erly-supervisor-host-core` directly
+BYO-substrate callers link `erly-supervisor-host-core` directly
 instead.
 
 ## Runtime stance
@@ -218,17 +218,15 @@ loop {
 Everything in `erly-supervisor-host-core`'s Out of scope section applies
 here. State-machine logic, restart strategies, and OTP-fidelity all live in
 `-core`; this crate contributes only the blocking-runtime closure wiring and
-the `Node`-specific synchronous shutdown pump.
+the `Node`-specific synchronous shutdown pump. The core's Known gaps
+(`restart_child`, `delete_child`) also apply here: the bridge cannot expose
+operations the core does not yet support.
 
 #### Out of domain
 
 - **No task ownership.** The supervisor does not own or spawn threads;
   callers drive it from their poll loop.
 - **No distributed supervisor** (local-node only).
-
-#### Deferred (with engineering reason)
-
-- **No `sys:` message handling** (deferred to core; see `-core` doc).
 
 ---
 
