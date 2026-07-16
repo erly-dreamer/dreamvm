@@ -1476,15 +1476,22 @@ impl Scheduler {
                 let target_pid_term = Term::pid(target.clone());
                 let key = target.into_inner();
 
-                // A dead/absent target: OTP's `undefined` -- route it straight back
-                // (no record to read, no slot to park). Mirrors the requester-side
-                // gate (which only routes when the target is alive in the live set);
-                // this guards the exit-between-request-and-reply race (caution a).
-                if self.kernel.table.get(&key).is_none() {
-                    let undefined = Term::atom(
-                        erly_symbols::Atom::from_utf8(b"undefined").expect("ASCII atom"),
-                    );
-                    self.route_introspect_reply_back(&requester, &req_ref, undefined);
+                // A dead/absent target: route the protocol's dead-target answer
+                // straight back (no live record to read, no slot to park). An
+                // `Exiting` record remains present while cleanup unwinds but
+                // cannot serve new work, so presence alone is not an acceptance
+                // check.
+                if !self.kernel.table.is_alive(&key) {
+                    let result = if matches!(&items, IntrospectItems::CheckProcessCode(_)) {
+                        Term::atom(
+                            erly_symbols::Atom::from_utf8(b"false").expect("ASCII atom"),
+                        )
+                    } else {
+                        Term::atom(
+                            erly_symbols::Atom::from_utf8(b"undefined").expect("ASCII atom"),
+                        )
+                    };
+                    self.route_introspect_reply_back(&requester, &req_ref, result);
                     return;
                 }
 
@@ -1516,28 +1523,53 @@ impl Scheduler {
                         if self.kernel.table.push_pending_introspect(
                             &key,
                             dreamvm_process::PendingIntrospect {
-                                requester,
-                                req_ref,
+                                requester: requester.clone(),
+                                req_ref: req_ref.clone(),
                                 items: IntrospectItems::KeyList(resolved),
                                 reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
                             },
                         ) {
                             self.kernel.table.pending_wakeups.push(key);
+                        } else {
+                            let undefined = Term::atom(
+                                erly_symbols::Atom::from_utf8(b"undefined")
+                                    .expect("ASCII atom"),
+                            );
+                            self.route_introspect_reply_back(&requester, &req_ref, undefined);
                         }
                     }
                     // Pure layer-7 snapshot key (single form): park for the target's
                     // serve slot, exactly as the local fast path does.
                     items => {
+                        let dead_result = if matches!(
+                            &items,
+                            IntrospectItems::CheckProcessCode(_)
+                        ) {
+                            Term::atom(
+                                erly_symbols::Atom::from_utf8(b"false").expect("ASCII atom"),
+                            )
+                        } else {
+                            Term::atom(
+                                erly_symbols::Atom::from_utf8(b"undefined")
+                                    .expect("ASCII atom"),
+                            )
+                        };
                         if self.kernel.table.push_pending_introspect(
                             &key,
                             dreamvm_process::PendingIntrospect {
-                                requester,
-                                req_ref,
+                                requester: requester.clone(),
+                                req_ref: req_ref.clone(),
                                 items,
                                 reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
                             },
                         ) {
                             self.kernel.table.pending_wakeups.push(key);
+                        } else {
+                            self.route_introspect_reply_back(
+                                &requester,
+                                &req_ref,
+                                dead_result,
+                            );
                         }
                     }
                 }
@@ -1588,18 +1620,26 @@ impl Scheduler {
                 module,
             } => {
                 let key = target.into_inner();
-                if let Some(proc) = self.kernel.table.get_mut(&key) {
-                    proc.pending_introspect_mut()
-                        .push(dreamvm_process::PendingIntrospect {
-                            requester,
-                            req_ref,
-                            items:
-                                dreamvm_resources::cross_sched::IntrospectItems::CheckProcessCode(
-                                    module,
-                                ),
-                            reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
-                        });
+                if self.kernel.table.push_pending_introspect(
+                    &key,
+                    dreamvm_process::PendingIntrospect {
+                        requester: requester.clone(),
+                        req_ref: req_ref.clone(),
+                        items:
+                            dreamvm_resources::cross_sched::IntrospectItems::CheckProcessCode(
+                                module,
+                            ),
+                        reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
+                    },
+                ) {
                     self.kernel.table.pending_wakeups.push(key);
+                } else {
+                    // The request raced target exit before admission. A dead
+                    // process cannot retain an executable old-code frame.
+                    let result = Term::atom(
+                        erly_symbols::Atom::from_utf8(b"false").expect("ASCII atom"),
+                    );
+                    self.route_introspect_reply_back(&requester, &req_ref, result);
                 }
             }
 

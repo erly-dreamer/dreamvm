@@ -5419,10 +5419,23 @@ impl ProcessTable {
     }
 
     /// Queue a parked introspection request and publish the target PID.
+    ///
+    /// Returning `true` is an acceptance guarantee: the request will either be
+    /// served by the target or resolved by exit cleanup. An `Exiting` record is
+    /// still present while links and monitors unwind, but it can no longer run
+    /// an interpreter slot. Rejecting it here closes the exit-after-drain race
+    /// where new work could otherwise be parked after cleanup had already
+    /// resolved the target's accepted requests.
     pub fn push_pending_introspect(&mut self, pid: &ErlPid, request: PendingIntrospect) -> bool {
         let Some(proc) = self.processes.get_mut(pid) else {
             return false;
         };
+        if matches!(
+            proc.status,
+            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+        ) {
+            return false;
+        }
         proc.pending_introspect_mut().push(request);
         self.pending_work.introspect.publish(pid);
         true
@@ -6430,6 +6443,7 @@ impl ProcessTable {
         if self.inbox_directory.is_some() {
             self.close_inbox_and_ingest(pid);
         }
+        self.resolve_pending_introspect_on_exit(pid);
         self.clean_up_exit_relationship_signals(pid);
         // A fiber can be dropped while its remote gen_call is parked but before
         // the daemon drains the monitor/request queues. Cancel those unsent
@@ -7158,6 +7172,7 @@ impl ProcessTable {
     /// the `Ok(return_value)` arm that calls `exit_process` for normal exits).
     pub fn remove_process_halted(&mut self, pid: &ErlPid) {
         self.queue_fiber_apply_cancel(pid);
+        self.resolve_pending_introspect_on_exit(pid);
         let (monitors_out, monitors_in, suspended_by) = {
             let proc = match self.processes.get_mut(pid) {
                 Some(p) => p,
@@ -7267,6 +7282,41 @@ impl ProcessTable {
                 });
         if let Some(runner) = runner {
             self.pending_fiber_apply_cancels.push(runner);
+        }
+    }
+
+    /// Resolve requests that the process accepted but exited before serving.
+    ///
+    /// Cross-process introspection has an unavoidable exit-after-park race: the
+    /// requester proves the target is alive, parks a request on its process
+    /// record, and then the target can exit before its next interpreter slot.
+    /// Dropping the record with an empty reply cell strands the requester (and a
+    /// purge barrier waiting on `CheckProcessCode`) forever.
+    ///
+    /// OTP reports a dead target as `undefined` for `process_info/2`. The purge
+    /// frame scan is a separate boolean protocol: a process whose exit is being
+    /// completed cannot retain a live old-code frame, so its result is `false`.
+    /// Route through the same local-cell/cross-scheduler reply seam as an
+    /// ordinary served request so every accepted variant completes exactly once.
+    fn resolve_pending_introspect_on_exit(&mut self, pid: &ErlPid) {
+        let pending = self
+            .processes
+            .get_mut(pid)
+            .map(Process::drain_pending_introspect)
+            .unwrap_or_default();
+        for request in pending {
+            let result = match request.items {
+                dreamvm_resources::cross_sched::IntrospectItems::CheckProcessCode(_) => {
+                    Term::atom(erly_symbols::Atom::known("false"))
+                }
+                _ => Term::atom(erly_symbols::Atom::known("undefined")),
+            };
+            self.route_or_deliver_introspect_reply(
+                &request.requester,
+                &request.req_ref,
+                result,
+                &request.reply,
+            );
         }
     }
 
@@ -13413,6 +13463,91 @@ mod tests {
         assert!(
             !pids.contains(&empty),
             "processes with an unmaterialised rare state must not be reported"
+        );
+    }
+
+    #[test]
+    fn exit_resolves_every_accepted_pending_introspection_request() {
+        use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
+
+        let mut table = table();
+        let requester = table.spawn(SpawnOpts::default());
+        let target = table.spawn(SpawnOpts::default());
+        let detached = |term: Term| dreamvm_term::OffHeapTerm::detach(&term);
+        let items = vec![
+            IntrospectItems::CurrentStacktrace,
+            IntrospectItems::Dictionary,
+            IntrospectItems::DictionaryKey(detached(Term::int(7))),
+            IntrospectItems::StackSize,
+            IntrospectItems::CatchLevel,
+            IntrospectItems::Label,
+            IntrospectItems::Backtrace,
+            IntrospectItems::CurrentFunction,
+            IntrospectItems::CurrentLocation,
+            IntrospectItems::GcInfo,
+            IntrospectItems::CheckProcessCode(detached(Term::atom(erly_symbols::Atom::known(
+                "sample_module",
+            )))),
+            IntrospectItems::KeyList(Vec::new()),
+            IntrospectItems::OwnerLayer6(detached(Term::atom(erly_symbols::Atom::known("status")))),
+        ];
+        let mut replies = Vec::new();
+
+        for (index, item) in items.into_iter().enumerate() {
+            let reply = IntrospectReply::new();
+            assert!(table.push_pending_introspect(
+                &target,
+                crate::PendingIntrospect {
+                    requester: Pid::new(requester.clone()),
+                    req_ref: dreamvm_term::Ref::new(make_ref(index as u32 + 200)),
+                    items: item.clone(),
+                    reply: reply.clone(),
+                }
+            ));
+            replies.push((item, reply));
+        }
+
+        table.exit_process(&target, ExitReason::Normal);
+
+        for (item, reply) in replies {
+            let result = reply
+                .take()
+                .unwrap_or_else(|| panic!("exit dropped accepted {item:?} request"));
+            let expected = match item {
+                IntrospectItems::CheckProcessCode(_) => "false",
+                _ => "undefined",
+            };
+            assert!(
+                matches!(result.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected),
+                "dead-target result for {item:?} must be {expected}, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exiting_process_rejects_new_introspection_work() {
+        use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
+
+        let mut table = table();
+        let requester = table.spawn(SpawnOpts::default());
+        let target = table.spawn(SpawnOpts::default());
+        table.get_mut(&target).unwrap().status =
+            ProcessStatus::Exiting(ExitStatusReason { is_normal: true });
+        let reply = IntrospectReply::new();
+
+        assert!(!table.push_pending_introspect(
+            &target,
+            crate::PendingIntrospect {
+                requester: Pid::new(requester),
+                req_ref: dreamvm_term::Ref::new(make_ref(300)),
+                items: IntrospectItems::CurrentStacktrace,
+                reply: reply.clone(),
+            }
+        ));
+        assert!(reply.take().is_none(), "rejected work owns no reply");
+        assert!(
+            table.pids_with_pending_introspect().is_empty(),
+            "an exiting record must not be published as runnable work"
         );
     }
 

@@ -96,6 +96,12 @@ peers, notify its monitors, and cancel or invalidate pending timer state.
 Keeping a pid in one of those shared registries after its lifecycle record is
 gone is a correctness bug, not harmless stale metadata.
 
+Introspection requests follow the same lifecycle rule. Once the table accepts
+a request, either the target serves it or exit cleanup supplies the dead-target
+answer (`undefined`, or `false` for an old-code frame scan). A record in
+`Exiting` remains present while cleanup unwinds but rejects new requests; it can
+no longer run the interpreter slot that would serve them.
+
 `ProcessTable::exit_process` is the table-local cascade, not the complete VM
 termination API. Public low-level consumers can use it when they own only a
 table, but scheduler composition must terminate through `dreamvm-sched` so run
