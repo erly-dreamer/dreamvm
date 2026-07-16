@@ -1716,29 +1716,211 @@ impl Term {
     /// tie-break, which is the correct behaviour for map key ordering and the
     /// `term_to_binary` canonical form but WRONG for the comparison operators.
     ///
-    /// OTP source: `erts/emulator/beam/erl_arith.c` `erl_lt`/`erl_ge` route
-    /// numeric operands through `CMP` with `exact==0` (arithmetic), whereas
-    /// `erts_cmp_compound` (sort / maps / term_to_binary) uses `exact==1`
-    /// where the integer-vs-float tie-break applies.
+    /// OTP source: `erts/emulator/beam/erl_utils.h` line 121
+    /// (`CMP(A,B) == erts_cmp(A,B,0,0)`, the arithmetic `exact==0` path used by
+    /// `CMP_LT`/`CMP_GE`), whereas `erts_cmp_compound` (sort / maps /
+    /// term_to_binary) uses `exact==1` where the integer-vs-float tie-break
+    /// applies.
+    ///
+    /// The arithmetic flag is AMBIENT: OTP threads `exact==0` recursively
+    /// through tuples, list spines, and map values, so a numerically-equal
+    /// integer and float nested inside a compound term also compare `Equal`.
+    /// Only map KEYS are forced to exact. See [`Term::cmp_with_exact`].
     #[inline]
     pub fn cmp_arith(&self, other: &Self) -> Ordering {
-        match (self.view(), other.view()) {
-            (ReprView::Int(a), ReprView::Float(b)) => compare_i64_to_float(a, b),
-            (ReprView::Float(a), ReprView::Int(b)) => compare_i64_to_float(b, a).reverse(),
-            (ReprView::BigInt(a), ReprView::Float(b)) => compare_bigint_to_float(a, b),
-            (ReprView::Float(a), ReprView::BigInt(b)) => compare_bigint_to_float(b, a).reverse(),
-            // Float vs Float under the arithmetic operators uses IEEE numeric
-            // order, where `+0.0` and `-0.0` are EQUAL (oracle erl 29.0.1:
-            // `+0.0 =< -0.0` and `+0.0 >= -0.0` are both true, `+0.0 < -0.0`
-            // is false). The total term order (`Ord::cmp`) instead applies a
-            // bit-pattern tie-break to keep `Ord` consistent with the
-            // bit-exact `Eq`; that tie-break is WRONG for the comparison
-            // operators, so route through `compare_floats` here.
-            (ReprView::Float(a), ReprView::Float(b)) => compare_floats(a, b),
-            // Same-type (non-float) and different-rank pairs have no
-            // integer/float tie-break to suppress; the total order is already
-            // correct.
-            _ => self.cmp(other),
+        self.cmp_with_exact(other, false)
+    }
+
+    /// Shared comparator threading OTP's `exact` flag through compound terms.
+    ///
+    /// `exact == true` is the total term order ([`Ord::cmp`]): a numerically-
+    /// equal integer and float get the deterministic `Int < Float` tie-break,
+    /// and floats use bit-pattern ordering so `cmp == Equal` iff bits are equal
+    /// (required for `Ord`/`Eq` consistency, `ordered_set`, map-key storage,
+    /// and the `term_to_binary` canonical form).
+    ///
+    /// `exact == false` is the arithmetic order ([`Term::cmp_arith`], used by
+    /// `< > =< >=`, `min`/`max`, guards, `lists:sort`): a numerically-equal
+    /// integer and float compare `Equal`, and floats use IEEE order (so
+    /// `+0.0 == -0.0`). This flag is AMBIENT -- threaded recursively through
+    /// tuple elements, list spines, map values, native-record field values,
+    /// and fun env -- so the coercion applies at every nesting depth, not just
+    /// the top level. Map KEYS are always compared in exact mode.
+    ///
+    /// OTP source: `erts/emulator/beam/utils.c` `erts_cmp_compound`
+    /// (line 1658) threads the `exact` argument through the tuple / list
+    /// recursion. The flatmap case forces `exact = 1` for keys and pushes
+    /// `SWITCH_EXACT_OFF_OP` (line 2046) to restore the ambient flag for values
+    /// (the op is handled at line 2505); the exact-only integer/float
+    /// tie-break lives at `exact_fall_through` (line 2457, reached from the
+    /// `if (exact)` guards at lines 2367/2394/2402/2432).
+    fn cmp_with_exact(&self, other: &Self, exact: bool) -> Ordering {
+        let a = self.view();
+        let b = other.view();
+        let ra = term_rank(&a);
+        let rb = term_rank(&b);
+        if ra != rb {
+            return ra.cmp(&rb);
+        }
+        // Same rank -- compare within the type.
+        match (a, b) {
+            (ReprView::Int(a), ReprView::Int(b)) => a.cmp(&b),
+            (ReprView::BigInt(a), ReprView::BigInt(b)) => a.cmp(b),
+            (ReprView::Int(a), ReprView::BigInt(b)) => NumBigInt::from(a).cmp(b),
+            (ReprView::BigInt(a), ReprView::Int(b)) => a.cmp(&NumBigInt::from(b)),
+            // Float/Float: in exact mode a bit-pattern tie-break keeps `cmp`
+            // consistent with the bit-exact `Eq` (`+0.0` and `-0.0` distinct);
+            // in arithmetic mode IEEE order applies (`+0.0 == -0.0`).
+            (ReprView::Float(a), ReprView::Float(b)) => {
+                if exact {
+                    compare_float_terms(a, b)
+                } else {
+                    compare_floats(a, b)
+                }
+            }
+            // Mixed numbers (rank 0, different variant): compare numerically
+            // (exactly, no precision loss). In exact mode a numeric tie applies
+            // the `Int < Float` (`Float > Int`) tie-break; in arithmetic mode a
+            // numeric tie is `Equal`.
+            // OTP source: `utils.c` `exact_fall_through` (line 2457).
+            (ReprView::Int(a), ReprView::Float(b)) => {
+                let c = compare_i64_to_float(a, b);
+                if exact && c == Ordering::Equal {
+                    Ordering::Less
+                } else {
+                    c
+                }
+            }
+            (ReprView::Float(a), ReprView::Int(b)) => {
+                let c = compare_i64_to_float(b, a).reverse();
+                if exact && c == Ordering::Equal {
+                    Ordering::Greater
+                } else {
+                    c
+                }
+            }
+            (ReprView::BigInt(a), ReprView::Float(b)) => {
+                let c = compare_bigint_to_float(a, b);
+                if exact && c == Ordering::Equal {
+                    Ordering::Less
+                } else {
+                    c
+                }
+            }
+            (ReprView::Float(a), ReprView::BigInt(b)) => {
+                let c = compare_bigint_to_float(b, a).reverse();
+                if exact && c == Ordering::Equal {
+                    Ordering::Greater
+                } else {
+                    c
+                }
+            }
+            (ReprView::Atom(a), ReprView::Atom(b)) => a.cmp(b),
+            (ReprView::Ref(a), ReprView::Ref(b)) => compare_refs(a, b),
+            (ReprView::Ref(_), ReprView::Resource(_)) => Ordering::Less,
+            (ReprView::Resource(_), ReprView::Ref(_)) => Ordering::Greater,
+            (ReprView::Fun(a), ReprView::Fun(b)) => match (a.kind, b.kind) {
+                (FunKind::Local, FunKind::Local) => a
+                    .module
+                    .cmp(&b.module)
+                    .then_with(|| a.index.cmp(&b.index))
+                    .then_with(|| a.old_uniq.cmp(&b.old_uniq))
+                    .then_with(|| a.env.len().cmp(&b.env.len()))
+                    // Env elements inherit the ambient exact flag (values, not
+                    // keys). At this point the env lengths are equal, so this is
+                    // a pure element-wise comparison.
+                    .then_with(|| cmp_elems_exact(&a.env, &b.env, exact)),
+                (FunKind::External, FunKind::External) => a
+                    .module
+                    .cmp(&b.module)
+                    .then_with(|| a.function.cmp(&b.function))
+                    .then_with(|| a.arity.cmp(&b.arity)),
+                (FunKind::Local, FunKind::External) => Ordering::Less,
+                (FunKind::External, FunKind::Local) => Ordering::Greater,
+            },
+            (ReprView::Port(a), ReprView::Port(b)) => compare_ports(a, b),
+            (ReprView::Resource(a), ReprView::Resource(b)) => {
+                if a.ptr_eq(b) {
+                    Ordering::Equal
+                } else {
+                    (a.as_ptr() as usize).cmp(&(b.as_ptr() as usize))
+                }
+            }
+            (ReprView::Pid(a), ReprView::Pid(b)) => compare_pids(a, b),
+            (ReprView::Tuple(a), ReprView::Tuple(b)) => compare_tuples(a, b, exact),
+            (ReprView::Map(a), ReprView::Map(b)) => {
+                compare_maps_sorted(a.as_slice(), b.as_slice(), exact)
+            }
+            (ReprView::HamtMap(a), ReprView::HamtMap(b)) => compare_hamt_maps(a, b, exact),
+            (ReprView::Map(sm), ReprView::HamtMap(hamt)) => {
+                let b_pairs = sorted_hamt_pairs(hamt);
+                compare_maps_sorted(sm.as_slice(), &b_pairs, exact)
+            }
+            (ReprView::HamtMap(hamt), ReprView::Map(sm)) => {
+                let a_pairs = sorted_hamt_pairs(hamt);
+                compare_maps_sorted(&a_pairs, sm.as_slice(), exact)
+            }
+            (ReprView::Nil, ReprView::Nil) => Ordering::Equal,
+            // Iterative cons comparison -- avoids recursive stack overflow on
+            // long lists. Heads and the terminal tail inherit the ambient exact
+            // flag (list elements are values, threaded recursively).
+            (ReprView::Cons(_, _), ReprView::Cons(_, _)) => {
+                let mut la: &Term = self;
+                let mut lb: &Term = other;
+                loop {
+                    match (la.view(), lb.view()) {
+                        (ReprView::Cons(ha, ta), ReprView::Cons(hb, tb)) => {
+                            let head_ord = ha.cmp_with_exact(hb, exact);
+                            if head_ord != Ordering::Equal {
+                                return head_ord;
+                            }
+                            la = ta;
+                            lb = tb;
+                        }
+                        _ => return la.cmp_with_exact(lb, exact),
+                    }
+                }
+            }
+            // Native record within-rank comparison: module, name, is_exported,
+            // then field (key, value) pairs. Field KEYS are atoms compared
+            // exactly; field VALUES inherit the ambient exact flag. With
+            // `exact == true` this reproduces `a.fields.cmp(&b.fields)`
+            // element-wise, preserving the total-order behaviour.
+            (ReprView::NativeRecord(a), ReprView::NativeRecord(b)) => a
+                .module
+                .cmp(&b.module)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.is_exported.cmp(&b.is_exported))
+                .then_with(|| cmp_record_fields(&a.fields, &b.fields, exact)),
+            (ReprView::Binary(a), ReprView::Binary(b)) => compare_binaries(a, b),
+            (ReprView::BitBinary(a), ReprView::BitBinary(b)) => bit_binary::compare_bits(
+                a.data(),
+                a.bit_offset(),
+                a.bit_len(),
+                b.data(),
+                b.bit_offset(),
+                b.bit_len(),
+            ),
+            (ReprView::Binary(a), ReprView::BitBinary(b)) => bit_binary::compare_bits(
+                a,
+                0,
+                (a.len() as u64) * 8,
+                b.data(),
+                b.bit_offset(),
+                b.bit_len(),
+            ),
+            (ReprView::BitBinary(a), ReprView::Binary(b)) => bit_binary::compare_bits(
+                a.data(),
+                a.bit_offset(),
+                a.bit_len(),
+                b,
+                0,
+                (b.len() as u64) * 8,
+            ),
+            // All same-rank pairs are handled above; unreachable given the rank
+            // assignments in `term_rank`. NonValue has no rank and is caught by
+            // `term_rank`'s panic above.
+            _ => unreachable!("same rank but unhandled variant pair"),
         }
     }
 }
@@ -2486,6 +2668,79 @@ mod display_tests {
         // Cross-rank pairs are unaffected (number < atom in both).
         assert_eq!(int(1).cmp_arith(&atom("a")), Ordering::Less);
     }
+
+    #[test]
+    fn cmp_arith_threads_through_nested_int_float() {
+        // The arithmetic order clears the integer-vs-float tie-break at EVERY
+        // nesting depth, not just the top level (OTP `erts_cmp_compound`
+        // threads the ambient `exact = 0` flag through compound terms). Live
+        // OTP 29: `{1} < {1.0}` is false, `[1] < [1.0]` is false,
+        // `#{k => 1} < #{k => 1.0}` is false -- all three compare Equal.
+        let tup_int = tuple(vec![int(1)]);
+        let tup_float = tuple(vec![float(1.0)]);
+        assert_eq!(tup_int.cmp_arith(&tup_float), Ordering::Equal);
+        assert_eq!(tup_float.cmp_arith(&tup_int), Ordering::Equal);
+
+        let list_int = cons(int(1), Term::nil());
+        let list_float = cons(float(1.0), Term::nil());
+        assert_eq!(list_int.cmp_arith(&list_float), Ordering::Equal);
+        assert_eq!(list_float.cmp_arith(&list_int), Ordering::Equal);
+
+        let map_int = Term::map_from_pairs(vec![(atom("k"), int(1))]);
+        let map_float = Term::map_from_pairs(vec![(atom("k"), float(1.0))]);
+        assert_eq!(map_int.cmp_arith(&map_float), Ordering::Equal);
+        assert_eq!(map_float.cmp_arith(&map_int), Ordering::Equal);
+
+        // Deeper nesting: {a, [1]} vs {a, [1.0]}. Live OTP 29:
+        // `{a,[1]} < {a,[1.0]}` and `{a,[1]} > {a,[1.0]}` are both false.
+        let deep_int = tuple(vec![atom("a"), cons(int(1), Term::nil())]);
+        let deep_float = tuple(vec![atom("a"), cons(float(1.0), Term::nil())]);
+        assert_eq!(deep_int.cmp_arith(&deep_float), Ordering::Equal);
+
+        // Nested floats: `{+0.0} < {-0.0}` is false in OTP (IEEE, +0.0 == -0.0);
+        // the exact order keeps them bit-distinct for `Ord`/`Eq` consistency.
+        let pos = tuple(vec![float(0.0)]);
+        let neg = tuple(vec![float(-0.0)]);
+        assert_eq!(pos.cmp_arith(&neg), Ordering::Equal);
+        assert_eq!(neg.cmp_arith(&pos), Ordering::Equal);
+        assert_ne!(pos.cmp(&neg), Ordering::Equal);
+    }
+
+    #[test]
+    fn cmp_arith_map_keys_stay_exact() {
+        // Map KEYS are ALWAYS compared exactly, even under the arithmetic
+        // operators: OTP forces `exact = 1` for the key partitions. Live OTP
+        // 29: `#{1 => a} < #{1.0 => a}` is true (the float key sorts after the
+        // integer key), and the two maps are NOT `==`.
+        let map_int_key = Term::map_from_pairs(vec![(int(1), atom("a"))]);
+        let map_float_key = Term::map_from_pairs(vec![(float(1.0), atom("a"))]);
+        // Integer key sorts before the numerically-equal float key.
+        assert_eq!(map_int_key.cmp_arith(&map_float_key), Ordering::Less);
+        assert_eq!(map_float_key.cmp_arith(&map_int_key), Ordering::Greater);
+        // The exact order agrees (keys are exact in both modes).
+        assert_eq!(map_int_key.cmp(&map_float_key), Ordering::Less);
+    }
+
+    #[test]
+    fn exact_order_nested_int_float_tie_break_unchanged() {
+        // Guard: the total term order (`Ord::cmp`) MUST still apply the
+        // Int < Float tie-break for nested numbers -- ordered_set,
+        // term_to_binary canonical form, and map-key storage depend on it.
+        // This is the behaviour that stays put while `cmp_arith` changes.
+        let tup_int = tuple(vec![int(1)]);
+        let tup_float = tuple(vec![float(1.0)]);
+        assert_eq!(tup_int.cmp(&tup_float), Ordering::Less);
+        assert_eq!(tup_float.cmp(&tup_int), Ordering::Greater);
+
+        let list_int = cons(int(1), Term::nil());
+        let list_float = cons(float(1.0), Term::nil());
+        assert_eq!(list_int.cmp(&list_float), Ordering::Less);
+
+        let map_int = Term::map_from_pairs(vec![(atom("k"), int(1))]);
+        let map_float = Term::map_from_pairs(vec![(atom("k"), float(1.0))]);
+        assert_eq!(map_int.cmp(&map_float), Ordering::Less);
+    }
+
     fn cons(h: Term, t: Term) -> Term {
         Term::cons(h, t)
     }
@@ -3732,212 +3987,10 @@ impl Ord for Term {
     /// (`SMALL_FLOAT` case) and `erts/emulator/beam/erl_utils.h` line 187
     /// (`erts_float_comp` macro: `(x<y)?-1:((x==y)?0:1)`).
     fn cmp(&self, other: &Self) -> Ordering {
-        let a = self.view();
-        let b = other.view();
-        let ra = term_rank(&a);
-        let rb = term_rank(&b);
-        if ra != rb {
-            return ra.cmp(&rb);
-        }
-        // Same rank -- compare within the type.
-        match (a, b) {
-            (ReprView::Int(a), ReprView::Int(b)) => a.cmp(&b),
-            // BigInt/BigInt: delegate to num_bigint's Ord.
-            // OTP source: `erts/emulator/beam/utils.c` `compare_terms` BIG_BIG
-            // case -- compares sign then magnitude word-by-word.
-            (ReprView::BigInt(a), ReprView::BigInt(b)) => a.cmp(b),
-            // Int vs BigInt: promote Int to BigInt for comparison.
-            // OTP source: `erts/emulator/beam/utils.c` SMALL_BIG case
-            // (line ~2340): converts small to bignum then does big_comp.
-            (ReprView::Int(a), ReprView::BigInt(b)) => {
-                let a_big = NumBigInt::from(a);
-                a_big.cmp(b)
-            }
-            (ReprView::BigInt(a), ReprView::Int(b)) => {
-                let b_big = NumBigInt::from(b);
-                a.cmp(&b_big)
-            }
-            // Float/Float: numeric order first; on IEEE tie (covers +/-0.0),
-            // use bit-pattern ordering to stay consistent with Eq (which
-            // is bit-exact). This ensures cmp == Equal iff bits equal.
-            (ReprView::Float(a), ReprView::Float(b)) => compare_float_terms(a, b),
-            // Mixed numbers (rank 0 but different variant):
-            // compare numerically (exactly, no precision loss), then apply the
-            // BEAM type tie-break: integer < float on numeric equality.
-            // OTP source: `erts/emulator/beam/utils.c` compare_terms,
-            // SMALL_FLOAT/FLOAT_SMALL/BIG_FLOAT/FLOAT_BIG cases (~lines 2392-2445):
-            // OTP uses double_to_big + big_comp for exact comparison. DREAM
-            // mirrors this via compare_i64_to_float / compare_bigint_to_float.
-            // The helpers compute INTEGER-vs-FLOAT order; Float arms reverse
-            // the direction and swap the tie-break to Float > Integer.
-            (ReprView::Int(a), ReprView::Float(b)) => {
-                match compare_i64_to_float(a, b) {
-                    Ordering::Equal => Ordering::Less, // Int < Float tie-break
-                    other => other,
-                }
-            }
-            (ReprView::Float(a), ReprView::Int(b)) => {
-                // compare_i64_to_float computes Int-vs-Float; reverse for Float-vs-Int.
-                match compare_i64_to_float(b, a) {
-                    Ordering::Equal => Ordering::Greater, // Float > Int tie-break
-                    Ordering::Less => Ordering::Greater,  // Int < Float => Float > Int
-                    Ordering::Greater => Ordering::Less,  // Int > Float => Float < Int
-                }
-            }
-            (ReprView::BigInt(a), ReprView::Float(b)) => {
-                match compare_bigint_to_float(a, b) {
-                    Ordering::Equal => Ordering::Less, // BigInt < Float tie-break
-                    other => other,
-                }
-            }
-            (ReprView::Float(a), ReprView::BigInt(b)) => {
-                // compare_bigint_to_float computes BigInt-vs-Float; reverse for Float-vs-BigInt.
-                match compare_bigint_to_float(b, a) {
-                    Ordering::Equal => Ordering::Greater, // Float > BigInt tie-break
-                    Ordering::Less => Ordering::Greater,  // BigInt < Float => Float > BigInt
-                    Ordering::Greater => Ordering::Less,  // BigInt > Float => Float < BigInt
-                }
-            }
-            (ReprView::Atom(a), ReprView::Atom(b)) => a.cmp(b),
-            (ReprView::Ref(a), ReprView::Ref(b)) => compare_refs(a, b),
-            // Resources share the reference rank (rank 2). Within that rank an
-            // ordinary reference sorts before a resource: refs occupy the
-            // primary sub-slot, resources the secondary one. This is a
-            // deterministic DREAM tiebreak; OTP does not expose resource-vs-ref
-            // ordering to Erlang comparison operators.
-            (ReprView::Ref(_), ReprView::Resource(_)) => Ordering::Less,
-            (ReprView::Resource(_), ReprView::Ref(_)) => Ordering::Greater,
-            // Fun: OTP keys comparison off the fun kind (`utils.c:2157-2210`):
-            //   - local vs local:    module -> index -> old_uniq -> num_free
-            //     -> env elements. The function name and arity do NOT
-            //     participate -- they are derived from the entry, which is
-            //     keyed by (module, index, old_uniq). `env.len()` is num_free.
-            //   - external vs external: module -> function -> arity.
-            //   - local vs external: external funs sort *after* local funs
-            //     (`is_external_fun(f1) - is_external_fun(f2)`).
-            (ReprView::Fun(a), ReprView::Fun(b)) => match (a.kind, b.kind) {
-                (FunKind::Local, FunKind::Local) => a
-                    .module
-                    .cmp(&b.module)
-                    .then_with(|| a.index.cmp(&b.index))
-                    .then_with(|| a.old_uniq.cmp(&b.old_uniq))
-                    .then_with(|| a.env.len().cmp(&b.env.len()))
-                    .then_with(|| a.env.iter().cmp(b.env.iter())),
-                (FunKind::External, FunKind::External) => a
-                    .module
-                    .cmp(&b.module)
-                    .then_with(|| a.function.cmp(&b.function))
-                    .then_with(|| a.arity.cmp(&b.arity)),
-                // External funs compare greater than local ones.
-                (FunKind::Local, FunKind::External) => Ordering::Less,
-                (FunKind::External, FunKind::Local) => Ordering::Greater,
-            },
-            (ReprView::Port(a), ReprView::Port(b)) => compare_ports(a, b),
-            // Resource: order by Arc pointer address for a deterministic total order.
-            // Two Resources from the same Arc compare Equal (consistent with Eq).
-            // Two Resources from different Arcs compare by address (arbitrary but
-            // stable within a single VM run). OTP does not define cross-resource
-            // term ordering; pointer ordering is the safe choice for Rust's Ord.
-            (ReprView::Resource(a), ReprView::Resource(b)) => {
-                if a.ptr_eq(b) {
-                    Ordering::Equal
-                } else {
-                    // Arc data pointer address as deterministic tiebreak.
-                    // `ResourceRef::as_ptr` returns the thin half of the fat
-                    // pointer directly; no Arc clone needed on the hot path.
-                    (a.as_ptr() as usize).cmp(&(b.as_ptr() as usize))
-                }
-            }
-            (ReprView::Pid(a), ReprView::Pid(b)) => compare_pids(a, b),
-            (ReprView::Tuple(a), ReprView::Tuple(b)) => compare_tuples(a, b),
-            // Map comparison: normalise both to sorted-key order, then compare
-            // size first, then key-value pairs in sorted order.
-            (ReprView::Map(a), ReprView::Map(b)) => compare_maps_sorted(a.as_slice(), b.as_slice()),
-            (ReprView::HamtMap(a), ReprView::HamtMap(b)) => compare_hamt_maps(a, b),
-            (ReprView::Map(sm), ReprView::HamtMap(hamt)) => {
-                let b_pairs = sorted_hamt_pairs(hamt);
-                compare_maps_sorted(sm.as_slice(), &b_pairs)
-            }
-            (ReprView::HamtMap(hamt), ReprView::Map(sm)) => {
-                let a_pairs = sorted_hamt_pairs(hamt);
-                compare_maps_sorted(&a_pairs, sm.as_slice())
-            }
-            (ReprView::Nil, ReprView::Nil) => Ordering::Equal,
-            // Iterative cons comparison -- avoids recursive stack overflow on
-            // long lists. `compare_cons` delegates to `a.1.cmp(&b.1)` which
-            // recurses into the tail up to N frames for an N-element list.
-            //
-            // Walk both spines in lock-step: compare heads, advance to the
-            // next tail. A non-Cons tail terminates the list; compare it
-            // directly (covers Nil-terminated proper lists and improper tails).
-            (ReprView::Cons(_, _), ReprView::Cons(_, _)) => {
-                let mut la: &Term = self;
-                let mut lb: &Term = other;
-                loop {
-                    match (la.view(), lb.view()) {
-                        (ReprView::Cons(ha, ta), ReprView::Cons(hb, tb)) => {
-                            let head_ord = ha.cmp(hb);
-                            if head_ord != Ordering::Equal {
-                                return head_ord;
-                            }
-                            la = ta;
-                            lb = tb;
-                        }
-                        // At least one spine is exhausted or improper.
-                        _ => return la.cmp(lb),
-                    }
-                }
-            }
-            // Native record within-rank comparison. OTP (`utils.c` ~1878)
-            // compares module, then name, then is_exported, then the field
-            // keys, then the field values. DREAM's instance stores fields in
-            // canonical key order, so a lexicographic compare of module, name,
-            // is_exported, then the `(key, value)` field pairs is order-
-            // consistent and total. NOTE: the atom sub-order here is DREAM's
-            // `AtomIndex` order (index-based), not OTP's name-based
-            // `erts_cmp_atoms`; this only affects record-vs-record ordering
-            // (never same-record equality, which stays byte-faithful), an edge
-            // not exercised by pure-BEAM record semantics.
-            (ReprView::NativeRecord(a), ReprView::NativeRecord(b)) => a
-                .module
-                .cmp(&b.module)
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.is_exported.cmp(&b.is_exported))
-                .then_with(|| a.fields.cmp(&b.fields)),
-            (ReprView::Binary(a), ReprView::Binary(b)) => compare_binaries(a, b),
-            // Bitstring ordering: compare significant bits MSB-first up to the
-            // shorter length, then by bit length. A whole-byte binary and a
-            // sub-byte bitstring share rank 10 (`utils.c` `compare_terms`
-            // BITSTRING case, line ~2322).
-            (ReprView::BitBinary(a), ReprView::BitBinary(b)) => bit_binary::compare_bits(
-                a.data(),
-                a.bit_offset(),
-                a.bit_len(),
-                b.data(),
-                b.bit_offset(),
-                b.bit_len(),
-            ),
-            (ReprView::Binary(a), ReprView::BitBinary(b)) => bit_binary::compare_bits(
-                a,
-                0,
-                (a.len() as u64) * 8,
-                b.data(),
-                b.bit_offset(),
-                b.bit_len(),
-            ),
-            (ReprView::BitBinary(a), ReprView::Binary(b)) => bit_binary::compare_bits(
-                a.data(),
-                a.bit_offset(),
-                a.bit_len(),
-                b,
-                0,
-                (b.len() as u64) * 8,
-            ),
-            // All same-rank pairs should be handled above; this branch
-            // is unreachable given the rank assignments in `term_rank`.
-            // NonValue has no rank and is caught by term_rank's panic above.
-            _ => unreachable!("same rank but unhandled variant pair"),
-        }
+        // The total term order is the exact comparison: delegate to the
+        // shared comparator with the exact flag set. `Term::cmp_arith`
+        // shares the same machinery with `exact = false`.
+        self.cmp_with_exact(other, true)
     }
 }
 
@@ -4504,8 +4557,48 @@ fn compare_pids(a: &Pid, b: &Pid) -> Ordering {
 /// Tuple comparison: arity first, then element-wise.
 ///
 /// Per BEAM: shorter tuple < longer tuple regardless of content.
-fn compare_tuples(a: &[Term], b: &[Term]) -> Ordering {
-    a.len().cmp(&b.len()).then_with(|| a.iter().cmp(b.iter()))
+fn compare_tuples(a: &[Term], b: &[Term], exact: bool) -> Ordering {
+    // Arity first (OTP term order), then element-by-element under the ambient
+    // exact flag. Elements are values, so they inherit `exact`.
+    a.len()
+        .cmp(&b.len())
+        .then_with(|| cmp_elems_exact(a, b, exact))
+}
+
+/// Element-wise comparison of two term slices under the ambient `exact` flag.
+///
+/// Compares positionally up to the shorter slice; returns `Equal` when every
+/// shared position is equal (callers that care about differing lengths compare
+/// lengths separately). With `exact == true` this matches `a.iter().cmp(b)`.
+fn cmp_elems_exact(a: &[Term], b: &[Term], exact: bool) -> Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let c = x.cmp_with_exact(y, exact);
+        if c != Ordering::Equal {
+            return c;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Native-record field comparison threading the ambient `exact` flag.
+///
+/// Field keys are `AtomIndex` (compared by the atom order); field values are
+/// terms that inherit `exact`. The walk is interleaved (key, value, key,
+/// value, ...) then by field count, so with `exact == true` it reproduces
+/// `a.fields.cmp(&b.fields)` (the derived `Vec<(AtomIndex, Term)>` ordering)
+/// exactly, preserving the total-order behaviour.
+fn cmp_record_fields(a: &[(AtomIndex, Term)], b: &[(AtomIndex, Term)], exact: bool) -> Ordering {
+    for (fa, fb) in a.iter().zip(b.iter()) {
+        let key_cmp = fa.0.cmp(&fb.0);
+        if key_cmp != Ordering::Equal {
+            return key_cmp;
+        }
+        let val_cmp = fa.1.cmp_with_exact(&fb.1, exact);
+        if val_cmp != Ordering::Equal {
+            return val_cmp;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 /// OTP-faithful map comparison for sorted-Vec maps.
@@ -4548,7 +4641,7 @@ fn compare_tuples(a: &[Term], b: &[Term]) -> Ordering {
 ///   A = #{1 => 0, 3 => 0}, B = #{1 => 9, 2 => 0}
 /// Keys phase: 1==1, then 3 vs 2 -> A > B. An interleaved walk would stop at
 /// the first value pair (0 vs 9) and wrongly return A < B.
-fn compare_maps_sorted(a: &[(Term, Term)], b: &[(Term, Term)]) -> Ordering {
+fn compare_maps_sorted(a: &[(Term, Term)], b: &[(Term, Term)], exact: bool) -> Ordering {
     // Size first -- OTP: RETURN_NEQ((int)(i - flatmap_get_size(bfm)))
     let size_cmp = a.len().cmp(&b.len());
     if size_cmp != Ordering::Equal {
@@ -4562,7 +4655,12 @@ fn compare_maps_sorted(a: &[(Term, Term)], b: &[(Term, Term)]) -> Ordering {
     let a_ord = otp_map_compare_order(a);
     let b_ord = otp_map_compare_order(b);
 
-    // Phase 1: compare ALL keys in OTP comparison order.
+    // Phase 1: compare ALL keys in OTP comparison order. Keys are ALWAYS
+    // compared in exact mode -- OTP forces `exact = 1` for the key partitions
+    // (`utils.c` line 2046, `SWITCH_EXACT_OFF_OP` push), so an integer key and
+    // a numerically-equal float key stay distinct even under the arithmetic
+    // operators. `otp_map_key_cmp` routes non-atom keys through the exact
+    // total order.
     for (ap, bp) in a_ord.iter().zip(b_ord.iter()) {
         let key_cmp = otp_map_key_cmp(&ap.0, &bp.0);
         if key_cmp != Ordering::Equal {
@@ -4570,9 +4668,12 @@ fn compare_maps_sorted(a: &[(Term, Term)], b: &[(Term, Term)]) -> Ordering {
         }
     }
 
-    // Phase 2: keys all compared equal -- compare ALL values in key order.
+    // Phase 2: keys all compared equal -- compare ALL values in key order under
+    // the AMBIENT exact flag. OTP restores the ambient flag for the value
+    // partitions (`utils.c` line 2505, `SWITCH_EXACT_OFF_OP` handler), so a
+    // numerically-equal integer and float VALUE compares `Equal` under `<`.
     for (ap, bp) in a_ord.iter().zip(b_ord.iter()) {
-        let val_cmp = ap.1.cmp(&bp.1);
+        let val_cmp = ap.1.cmp_with_exact(&bp.1, exact);
         if val_cmp != Ordering::Equal {
             return val_cmp;
         }
@@ -4652,11 +4753,15 @@ fn sorted_hamt_pairs(hamt: &imbl::HashMap<Term, Term>) -> Vec<(Term, Term)> {
     pairs
 }
 
-/// OTP-faithful map comparison for two HAMT maps.
-fn compare_hamt_maps(a: &imbl::HashMap<Term, Term>, b: &imbl::HashMap<Term, Term>) -> Ordering {
+/// OTP-faithful map comparison for two HAMT maps under the ambient exact flag.
+fn compare_hamt_maps(
+    a: &imbl::HashMap<Term, Term>,
+    b: &imbl::HashMap<Term, Term>,
+    exact: bool,
+) -> Ordering {
     let a_pairs = sorted_hamt_pairs(a);
     let b_pairs = sorted_hamt_pairs(b);
-    compare_maps_sorted(&a_pairs, &b_pairs)
+    compare_maps_sorted(&a_pairs, &b_pairs, exact)
 }
 
 /// Binary comparison (placeholder for v0.1).

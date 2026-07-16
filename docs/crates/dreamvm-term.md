@@ -176,6 +176,15 @@ semantics. `Term::cmp_equiv_eq` implements coercing `==`-family equality, while
 and `>`. These named operations must not be replaced with Rust `==` or `Ord`
 when a BIF requires coercing arithmetic semantics.
 
+`Term::cmp_arith` clears the integer-vs-float tie-break at every nesting depth,
+not just the top level: numerically-equal integers and floats nested inside a
+tuple, list, or map value compare `Equal` under the arithmetic operators, and
+floats use IEEE order (`+0.0 == -0.0`). Map *keys* are the exception -- they are
+always compared in exact order, so an integer key and a numerically-equal float
+key stay distinct even under `<`. Both `Ord::cmp` (exact) and `cmp_arith`
+(arithmetic) delegate to a shared comparator that threads OTP's ambient `exact`
+flag through compound terms, mirroring `erts_cmp_compound`.
+
 Maps use a sorted flat representation through 32 entries and a HAMT above that
 threshold. Constructors sort and deduplicate keys with later values winning,
 matching `maps:from_list/1`. Bitstrings preserve bit offset and length;
