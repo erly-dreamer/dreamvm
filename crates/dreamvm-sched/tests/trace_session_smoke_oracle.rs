@@ -354,3 +354,21 @@ fn trace_session_info_matches_otp_29() {
         top[3]
     );
 }
+
+/// OTP rejects malformed and destroyed handles everywhere a live custom
+/// session is required. `session_destroy/1` is the one exception: a valid
+/// strong handle for an already-destroyed session returns `false`.
+#[test]
+fn trace_session_handle_validation_matches_otp_29() {
+    let result = run_entry("session_handle_errors");
+    let outcomes = term_list_to_vec(&result);
+    assert_eq!(outcomes.len(), 14, "fixture result shape: {result:?}");
+
+    for (index, outcome) in outcomes[..13].iter().enumerate() {
+        assert!(
+            matches!(outcome.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+            "session handle probe {index} diverged from OTP 29.0.1: {outcome:?}"
+        );
+    }
+    assert_atom(&outcomes[13], "false");
+}

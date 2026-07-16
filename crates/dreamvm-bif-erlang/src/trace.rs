@@ -1,75 +1,23 @@
-//! `erlang:trace/3`, `erlang:trace_pattern/3`, `erlang:trace_info/2`,
-//! `erlang:trace_delivered/1`, and the `erts_internal` equivalents.
+//! BEAM tracing BIFs and runtime event delivery.
 //!
-//! ## Chain B keystone -- BEAM observability substrate
+//! This module implements the legacy `erlang:trace/3`,
+//! `erlang:trace_pattern/3`, and `erlang:trace_info/2` surface together with
+//! OTP's session-scoped `erts_internal` forms. Process trace flags live on the
+//! process PCB; patterns, profiler accumulators, tracers, and tracee membership
+//! live in the current VM's [`dreamvm_trace::registry::SessionMap`].
 //!
-//! This module implements the foundation of DREAM's tracing substrate.
-//! Parts (a)-(f) of the task brief land here:
+//! Custom-session BIFs accept only live handles. The legacy BIFs select
+//! [`SESSION_DEFAULT`] explicitly, so malformed or destroyed custom handles
+//! cannot fall through to legacy state. Runtime call, message, process, garbage
+//! collection, and scheduler hooks use the event helpers here to route each
+//! event through every applicable session.
 //!
-//! (a) **Trace flags on Process PCB** -- `trace_flags: u32` and `tracer: Option<ErlPid>`
-//!     are in `dreamvm_process::ProcessFlags` (added in the Chain B PCB commit).
-//!     Flag constants live in `dreamvm_trace::flags`.
+//! All event builders finish through [`finish_trace_message`]. It preserves
+//! OTP's `{trace, ...}` shape by default and produces `{trace_ts, ...}` when a
+//! timestamp flag is active.
 //!
-//! (b) **`trace/3` body** -- `bif_erts_internal_trace_3` (session-less legacy form,
-//!     per the OTP 29 `erlang:trace/3` -> `erts_internal:trace/3` forwarding path).
-//!     Also provides the session-scoped `erts_internal:trace/4` implementation.
-//!     Handles `all`, `new`, `existing`, `processes`, `existing_processes`,
-//!     `new_processes`, and concrete pid selectors.
-//!
-//! (c) **`trace_pattern/3` body** -- via `erts_internal:trace_pattern/3,4`.
-//!     Stores per-MFA match-specs in the global `TRACE_REGISTRY`.
-//!
-//! (d) **`trace_info/2` read-back** -- reads from the process PCB and the
-//!     `TRACE_REGISTRY`.
-//!
-//! (e) **`trace_delivered/1` barrier** -- synchronous because DREAM is
-//!     single-scheduler; delivers `{trace_delivered, Tracee, Ref}` immediately.
-//!
-//! (f) **Event emission at call points** -- the interpreter's call dispatch
-//!     checks `process.flags.trace_flags & TRACE_CALLS` and calls
-//!     `emit_call_event` from this module via the public `call_trace_active`
-//!     and `emit_call_event` functions.  Both functions walk ALL sessions
-//!     so that custom sessions registered via `erts_internal:trace/4` fire
-//!     alongside the legacy `SESSION_DEFAULT` path (task #110).
-//!
-//! ## What is deferred (with engineering reasons)
-//!
-//! - `call_count` / `call_time` per-MFA counters (`:cprof` / `:eprof` substrate):
-//!   substantial counter+timer state; land after the call-tracing skeleton works.
-//!   Deferred to a follow-on v0.6 chunk.
-//! - IP-tracer port (`{ip, Port}` tracer): LANDED (observability O9). A
-//!   `{tracer, Port}` association is recorded in `VmRegistries::port_tracers`,
-//!   and `route_trace_event` (the deliver-site fork used by every `emit_*`
-//!   helper) queues the trace term for the port via `port_tracer_for` ->
-//!   `drain_pending_ip_traces`, which the scheduler drains into the live
-//!   `dreamvm-port::IpTracerPort` at the slot boundary. See O9 in
-//!   `docs/design/beam-observability-surface.md`.
-//! - `send`, `recv`, `spawn`, `exit`, `gc` event emission hooks: hooks at the
-//!   relevant dispatch points are straightforward but each needs its own test
-//!   fixture. The `call` + `return_to` hooks land here (`return_to` is wired at
-//!   the interp `op_return` path, gated on `TRACE_RETURN_TO`); the rest are
-//!   documented as follow-on work in `docs/crates/dreamvm-interp.md`.
-//! - Full OTP match-spec evaluation (guards, actions): accepted but not
-//!   evaluated; `true` / `false` / `MatchSpecList` treated as enable/disable.
-//!   Engineering reason: full match-spec eval is a separate substantial chunk.
-//!
-//! ## Trace event message format
-//!
-//! OTP: `{trace, Tracee, Tag, ...}` or `{trace_ts, Tracee, Tag, ..., Timestamp}`
-//! when a timestamp flag is set.
-//!
-//! DREAM emits `{trace, Tracee, call, {M, F, Args}}` for `call` events. The
-//! timestamp flags (`timestamp` / `monotonic_timestamp` /
-//! `strict_monotonic_timestamp`) ride in the low 3 bits of `trace_flags` (the
-//! same layout OTP uses) and turn every emitted event into the `{trace_ts, ...,
-//! Timestamp}` 5-tuple form. All emit helpers route their final tuple through
-//! [`finish_trace_message`], the single chokepoint that appends the timestamp
-//! and flips the head atom -- so the `trace` vs `trace_ts` distinction is
-//! applied uniformly across `call` / `return_to` / `return_from` / `send` /
-//! `receive` / `spawn` / `exit` / `gc` / proc / scheduler events (O2).
-//!
-//! OTP source: `erts/emulator/beam/erl_trace.c` + `erl_bif_trace.c` +
-//! `erts/emulator/nifs/common/erl_tracer_nif.c` (the trace-vs-trace_ts shape).
+//! OTP sources: `erts/emulator/beam/erl_trace.c`, `erl_bif_trace.c`, and
+//! `erts/emulator/nifs/common/erl_tracer_nif.c`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -80,8 +28,8 @@ use dreamvm_term::{ErasedResource, Pid as DreamPid, ReprView, ResourceRef, Term}
 use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS};
 use dreamvm_trace::message::{CallTraceDecision, SystemMonitorSnapshot, finish_trace_message};
 use dreamvm_trace::registry::{
-    CallMemoryFrame, CallTimeFrame, MatchSpecValue, MfaKey, SESSION_DEFAULT, TraceRegistry,
-    TraceSessionHandle, monotonic_micros,
+    CallMemoryFrame, CallTimeFrame, MatchSpecValue, MfaKey, SESSION_DEFAULT, SessionMap,
+    TraceRegistry, TraceSessionHandle, monotonic_micros,
 };
 use erly_symbols::{Atom, Pid as ErlPid};
 
@@ -99,10 +47,8 @@ fn next_session_id() -> u64 {
 // Fast-path: count of sessions that have at least one trace pattern set
 // ---------------------------------------------------------------------------
 //
-// These counters moved from process-wide static `AtomicU64`s to per-VM fields
-// on `VmRegistries` (task #106 fix: per-session isolation).  Using per-VM
-// state means two schedulers (or two unit-test VmRegistries instances) never
-// contaminate each other's fast-path reads.
+// These counters are per-VM fields on `VmRegistries`. Schedulers for the same
+// VM share them, while independent VMs and isolated test contexts do not.
 //
 // Accessor helpers read through `trace_vm()` with `Ordering::Relaxed` --
 // the same ordering used by the old statics; the semantics are unchanged.
@@ -213,7 +159,7 @@ pub fn trace_session_allocate(tracer: Option<ErlPid>, name: Option<String>) -> T
     // `Index` (the session's 0-based rank among live custom sessions) while we
     // hold the write lock, so the `{Name, Index}` weak ref is consistent with
     // `trace:session_info/1`'s reported index.
-    let (index, name_atom) = {
+    let (index, name_atom, weak_name) = {
         let vm = trace_vm();
         let mut map = vm.trace.write().unwrap();
         // Rank = number of already-live custom sessions with a smaller id.
@@ -225,13 +171,14 @@ pub fn trace_session_allocate(tracer: Option<ErlPid>, name: Option<String>) -> T
         let reg = map.0.entry(id).or_default();
         reg.session_tracer = tracer;
         reg.name = name.clone();
-        let name_atom = match &name {
-            Some(s) => atom_named(s),
+        let weak_name = match &name {
+            Some(s) => s.clone(),
             // OTP seeds an unnamed session's weak ref with the placeholder
             // atom `session` (mirrors `SessionMap::session_name`).
-            None => atom_named("session"),
+            None => "session".to_string(),
         };
-        (rank, name_atom)
+        let name_atom = atom_named(&weak_name);
+        (rank, name_atom, weak_name)
     };
 
     // OTP `trace:session_create/3` returns the strong session handle
@@ -241,11 +188,13 @@ pub fn trace_session_allocate(tracer: Option<ErlPid>, name: Option<String>) -> T
     // `trace:function/4`) pattern-match and pass this tuple opaquely; they never
     // inspect the strong ref's type. DREAM carries the internal session id in a
     // `TraceSessionHandle` resource in the strong-ref slot so the id round-trips
-    // through `session_id_from_term` without a side table. The `{Name, Index}`
-    // weak ref matches OTP exactly. (The one observable nuance vs OTP:
-    // `is_reference/1` on the strong-ref slot returns `false` in DREAM; no
-    // OTP-side consumer of `session()` relies on that being a real reference.)
-    let handle = Arc::new(TraceSessionHandle { id });
+    // through `session_id_from_term` without a side table. The outer tuple and
+    // weak half have the shape expected by `trace`, `dbg`, and related tools.
+    let handle = Arc::new(TraceSessionHandle {
+        id,
+        name: weak_name,
+        weak_id: index as u64,
+    });
     let erased: Arc<dyn ErasedResource> = handle;
     let res = ResourceRef::from_erased(erased, std::any::type_name::<TraceSessionHandle>());
     let strong_ref = Term::resource(res);
@@ -256,16 +205,12 @@ pub fn trace_session_allocate(tracer: Option<ErlPid>, name: Option<String>) -> T
 /// Destroy a session by removing its entry from the current VM's `SessionMap`.
 ///
 /// Extracts the session ID from the `TraceSessionHandle` resource carried
-/// inside `session_term`.  Returns `true` on success, `false` when the term
-/// is not a valid session handle (matches OTP's `session_destroy/1`
-/// return-value contract).
+/// inside `session_term`. A malformed handle raises `badarg`; a well-formed
+/// strong handle for an already-destroyed session returns `false`.
 ///
 /// Called by `erts_internal:trace_session_destroy/1`.
-pub fn trace_session_free(session_term: &Term) -> bool {
-    let id = match session_id_from_term(session_term) {
-        Some(id) => id,
-        None => return false,
-    };
+pub(crate) fn trace_session_destroy(session_term: &Term) -> Result<bool, Exception> {
+    let id = session_id_from_term(session_term).ok_or_else(Exception::badarg_no_interner)?;
     let vm = trace_vm();
     let mut map = vm.trace.write().unwrap();
     let removed = map.destroy(id);
@@ -300,7 +245,12 @@ pub fn trace_session_free(session_term: &Term) -> bool {
     // we released it first, a racing update could increment before this path
     // decremented and leave an active session hidden behind a zero fast path.
     drop(map);
-    was_active
+    Ok(was_active)
+}
+
+#[cfg(test)]
+fn trace_session_free(session_term: &Term) -> bool {
+    trace_session_destroy(session_term).unwrap_or(false)
 }
 
 fn decrement_session_counter(counter: &AtomicU64) {
@@ -317,30 +267,45 @@ fn decrement_session_counter(counter: &AtomicU64) {
 ///     `trace:session_create/3` -- the id lives in the `TraceSessionHandle`
 ///     resource carried in the strong-ref slot (element 0).
 ///   - The bare weak ref `{Name, Index}` (`session_weak_ref()`) -- the id is
-///     recovered from `Index`, the session's rank among live custom sessions.
-///   - A bare `TraceSessionHandle` resource -- the pre-OTP-shape form DREAM
-///     returned before; kept so any in-flight resource handle still resolves.
+///     recovered from the live session with that name and index.
 ///
 /// Returns `None` for any other term (including a `nil()` placeholder used by
 /// the legacy default-session path stubs).
 pub fn session_id_from_term(term: &Term) -> Option<u64> {
     match term.view() {
-        // Bare strong-ref resource (legacy DREAM shape).
-        ReprView::Resource(r) => r
-            .as_erased_any()
-            .downcast_ref::<TraceSessionHandle>()
-            .map(|h| h.id),
         ReprView::Tuple(elems) => match elems.len() {
-            // Strong handle `{StrongRef, WeakRef}`: pull the id from the
-            // resource in the strong-ref slot.
+            // Strong handle `{StrongRef, WeakRef}`: both halves must describe
+            // the same session. OTP rejects a bare strong resource or a tuple
+            // whose weak identity was replaced.
             2 if matches!(elems[0].view(), ReprView::Resource(_)) => {
-                session_id_from_term(&elems[0])
+                let ReprView::Resource(resource) = elems[0].view() else {
+                    return None;
+                };
+                let handle = resource
+                    .as_erased_any()
+                    .downcast_ref::<TraceSessionHandle>()?;
+                let ReprView::Tuple(weak) = elems[1].view() else {
+                    return None;
+                };
+                if weak.len() != 2 {
+                    return None;
+                }
+                match (weak[0].view(), weak[1].view()) {
+                    (ReprView::Atom(name), ReprView::Int(index))
+                        if index >= 0
+                            && name.atom().as_str() == handle.name
+                            && index as u64 == handle.weak_id =>
+                    {
+                        Some(handle.id)
+                    }
+                    _ => None,
+                }
             }
-            // Weak ref `{Name, Index}`: resolve the rank `Index` back to the
-            // live custom session id with that rank.
+            // Weak ref `{Name, Index}`: resolve both fields against a live
+            // custom session.
             2 => match (elems[0].view(), elems[1].view()) {
-                (ReprView::Atom(_), ReprView::Int(index)) if index >= 0 => {
-                    session_id_for_index(index as u64)
+                (ReprView::Atom(name), ReprView::Int(index)) if index >= 0 => {
+                    session_id_for_weak_ref(name.atom().as_str(), index as u64)
                 }
                 _ => None,
             },
@@ -350,11 +315,24 @@ pub fn session_id_from_term(term: &Term) -> Option<u64> {
     }
 }
 
-/// Resolve a weak-ref `Index` (a session's rank among live custom sessions) to
-/// its session id. Mirrors the rank computed in [`trace_session_allocate`] and
-/// `SessionMap::custom_session_index`. Returns `None` if no live custom session
-/// has that rank.
-fn session_id_for_index(index: u64) -> Option<u64> {
+/// Resolve a live custom trace session or raise `badarg`.
+///
+/// Session-scoped BIFs use this after decoding the handle. Keeping the live
+/// check at the boundary prevents a destroyed strong handle from recreating
+/// its `SessionMap` entry through a later write.
+pub(crate) fn live_session_id_from_term(term: &Term) -> Result<u64, Exception> {
+    let id = session_id_from_term(term).ok_or_else(Exception::badarg_no_interner)?;
+    let vm = trace_vm();
+    let is_live = vm.trace.read().unwrap().get(id).is_some();
+    if is_live {
+        Ok(id)
+    } else {
+        Err(Exception::badarg_no_interner())
+    }
+}
+
+/// Resolve a weak session reference against the current live session set.
+fn session_id_for_weak_ref(name: &str, index: u64) -> Option<u64> {
     let vm = trace_vm();
     let map = vm.trace.read().unwrap();
     let mut ids: Vec<u64> = map
@@ -364,16 +342,16 @@ fn session_id_for_index(index: u64) -> Option<u64> {
         .filter(|&k| k != SESSION_DEFAULT)
         .collect();
     ids.sort_unstable();
-    ids.get(index as usize).copied()
+    let id = ids.get(index as usize).copied()?;
+    let registry = map.get(id)?;
+    let actual_name = registry.name.as_deref().unwrap_or("session");
+    (actual_name == name).then_some(id)
 }
 
-/// Per-VM trace registry accessor (task #39d).
+/// Access the trace registry for the VM installed on this scheduler slot.
 ///
-/// Previously a `static OnceLock<RwLock<TraceRegistry>>`; now lives on the
-/// per-VM [`crate::vm_registries::VmRegistries`] state installed by the
-/// Scheduler at slot start. Off-slot callers (unit tests, ad-hoc readers)
-/// route through the process-wide fallback Arc so the existing test
-/// surface keeps working.
+/// Standalone BIF harnesses that do not construct a scheduler use the
+/// compatibility registry documented by `VmRegistries::current_or_fallback`.
 ///
 /// The helper returns the `Arc<VmRegistries>` and the caller follows up
 /// with `.trace.read()` / `.trace.write()`. Bracketing through the Arc
@@ -970,7 +948,7 @@ fn apply_trace_spec(
             }
             let vm = trace_vm();
             let mut map = vm.trace.write().unwrap();
-            let reg = map.get_or_default_mut(session_id);
+            let reg = trace_registry_mut(&mut map, session_id)?;
             for (pid, eff_flags, eff_tracer) in updates {
                 update_session_tracee(reg, &pid, flags, eff_flags, &eff_tracer, how);
             }
@@ -983,7 +961,7 @@ fn apply_trace_spec(
         "new" | "new_processes" => {
             let vm = trace_vm();
             let mut map = vm.trace.write().unwrap();
-            let reg = map.get_or_default_mut(session_id);
+            let reg = trace_registry_mut(&mut map, session_id)?;
             update_new_process_flags(reg, flags, tracer, caller, how);
             Ok(0)
         }
@@ -997,7 +975,7 @@ fn apply_trace_spec(
                 {
                     let vm = trace_vm();
                     let mut map = vm.trace.write().unwrap();
-                    let reg = map.get_or_default_mut(session_id);
+                    let reg = trace_registry_mut(&mut map, session_id)?;
                     update_session_tracee(reg, &target, flags, eff_flags, &eff_tracer, how);
                     Ok(1)
                 } else {
@@ -1007,6 +985,21 @@ fn apply_trace_spec(
                 Ok(0)
             }
         }
+    }
+}
+
+/// Borrow a registry for a write without resurrecting a destroyed custom
+/// session. The legacy session remains lazily initialized for the `/3` BIFs.
+fn trace_registry_mut(
+    map: &mut SessionMap,
+    session_id: u64,
+) -> Result<&mut TraceRegistry, Exception> {
+    if session_id == SESSION_DEFAULT {
+        Ok(map.get_or_default_mut(session_id))
+    } else {
+        map.0
+            .get_mut(&session_id)
+            .ok_or_else(Exception::badarg_no_interner)
     }
 }
 
@@ -1128,10 +1121,9 @@ pub fn bif_erts_internal_trace_3(
 
 /// `erts_internal:trace(Session, PidPortSpec, How, FlagList) -> integer()`.
 ///
-/// Session-scoped (OTP 27+).  Routes to the per-session registry identified
-/// by the `TraceSessionHandle` resource carried in `session`.  Falls back to
-/// `SESSION_DEFAULT` when the session term is not a valid handle (e.g. a
-/// legacy caller passes an atom or nil).
+/// Session-scoped (OTP 27+). Routes to the live per-session registry identified
+/// by `session`. Invalid and destroyed handles raise `badarg`; the legacy
+/// default session is available only through `erts_internal:trace/3`.
 ///
 /// OTP source: `kernel/src/trace.erl:632`.
 #[dreamvm_bif_macro::bif(
@@ -1149,13 +1141,13 @@ pub fn bif_erts_internal_trace_4(
     flag_list: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
+    let session_id = live_session_id_from_term(&session)?;
     let how_bool = match how.view() {
         ReprView::Atom(a) if a.atom().as_str() == "true" => true,
         ReprView::Atom(a) if a.atom().as_str() == "false" => false,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
-    let session_id = session_id_from_term(&session).unwrap_or(SESSION_DEFAULT);
     let parsed = parse_flag_list(&flag_list)?;
     let caller_pid = caller.inner().clone();
 
@@ -1383,7 +1375,7 @@ fn apply_trace_pattern_body_with_exports(
 
     let vm = trace_vm();
     let mut map = vm.trace.write().unwrap();
-    let reg = map.get_or_default_mut(session_id);
+    let reg = trace_registry_mut(&mut map, session_id)?;
     let key = match (m_opt, f_opt, a_opt) {
         (Some(m), Some(f), Some(a)) => MfaKey {
             module: m,
@@ -1859,9 +1851,9 @@ pub fn bif_erlang_trace_3(
 
 /// `erts_internal:trace_pattern(Session, MFA, MatchSpec, FlagList) -> integer()`.
 ///
-/// Session-scoped (OTP 27+).  Routes to the per-session registry identified
-/// by the `TraceSessionHandle` resource.  Falls back to `SESSION_DEFAULT`
-/// when the session term is not a valid handle.
+/// Session-scoped (OTP 27+). Routes to the live per-session registry identified
+/// by `session`. Invalid and destroyed handles raise `badarg`; the legacy
+/// default session is available only through `erts_internal:trace_pattern/3`.
 ///
 /// OTP source: `kernel/src/trace.erl:950`.
 #[dreamvm_bif_macro::bif(
@@ -1879,7 +1871,7 @@ pub fn bif_erts_internal_trace_pattern_4_impl(
     flag_list: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    let session_id = session_id_from_term(&session).unwrap_or(SESSION_DEFAULT);
+    let session_id = live_session_id_from_term(&session)?;
     apply_trace_pattern_body_with_exports(
         &mfa,
         &match_spec,
@@ -6106,6 +6098,51 @@ mod tests {
                 .sessions_with_call_memory
                 .load(Ordering::Relaxed),
             0
+        );
+    }
+
+    /// Session-scoped writes reject a destroyed strong handle and leave its
+    /// registry absent. This guards the write-side check as well as the initial
+    /// handle validation, so a teardown race cannot recreate the map entry.
+    #[test]
+    fn destroyed_session_writes_do_not_recreate_registry() {
+        let _vm = VmGuard::new();
+        let atom_table = std::sync::Arc::new(AtomTable::default());
+        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let caller_pid = table.spawn(SpawnOpts::default());
+        let caller = DreamPid::new(caller_pid.clone());
+        let target = Term::pid(DreamPid::new(caller_pid));
+        let session = trace_session_allocate(None, Some("dead_write".into()));
+        let sid = session_id_from_term(&session).expect("valid handle");
+        assert!(trace_session_free(&session));
+
+        assert!(
+            bif_erts_internal_trace_4_inner(
+                &caller,
+                session.clone(),
+                target,
+                atom("false"),
+                list1(atom("call")),
+                &mut table,
+            )
+            .is_err()
+        );
+        assert!(
+            bif_erts_internal_trace_pattern_4_impl_inner(
+                &caller,
+                session,
+                mfa_tuple("dead_write", "target", 0),
+                atom("false"),
+                nil(),
+                &mut table,
+            )
+            .is_err()
+        );
+
+        let vm = trace_vm();
+        assert!(
+            vm.trace.read().unwrap().get(sid).is_none(),
+            "a destroyed handle must not recreate its SessionMap entry"
         );
     }
 

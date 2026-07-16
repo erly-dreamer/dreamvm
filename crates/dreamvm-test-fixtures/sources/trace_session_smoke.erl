@@ -39,7 +39,8 @@
 %%   - erts/emulator/beam/erl_bif_trace.c       (erts_internal_trace_4, trace_info_3)
 %%   - erts/emulator/beam/erl_trace.c           (per-session erts_call_trace / send / recv)
 -module(trace_session_smoke).
--export([run/0, session_info_probe/0, worker/0, compute/1, tracer_loop/1]).
+-export([run/0, session_info_probe/0, session_handle_errors/0,
+         worker/0, compute/1, tracer_loop/1]).
 
 %% The traced function. Returns a list so the `call` event carries an
 %% observable argument and the reply payload is deterministic.
@@ -154,3 +155,57 @@ session_info_probe() ->
     _ = erts_internal:trace_session_destroy(SA),
     _ = erts_internal:trace_session_destroy(SB),
     {ByPid, ByMfa, All, Untraced}.
+
+%% Pin the badarg boundary for every erts_internal BIF that accepts a trace
+%% session. Each dead-handle probe gets its own session so an implementation
+%% that accidentally resurrects one session cannot make later probes appear
+%% valid. OTP 29.0.1 returns the list below exactly.
+session_handle_errors() ->
+    Invalid = not_a_session,
+    InvalidResults =
+        [outcome(fun() -> erts_internal:trace(Invalid, self(), false, [call]) end),
+         outcome(fun() -> erts_internal:trace_pattern(
+                              Invalid, {?MODULE, compute, 1}, false, []) end),
+         outcome(fun() -> erts_internal:trace_info(Invalid, self(), flags) end),
+         outcome(fun() -> erts_internal:system_monitor(Invalid) end),
+         outcome(fun() -> erts_internal:system_monitor(Invalid, undefined, []) end),
+         outcome(fun() -> erts_internal:trace_session_destroy(Invalid) end)],
+    ShapeSession = erts_internal:trace_session_create(shape_probe, undefined, []),
+    {StrongRef, {shape_probe, WeakId}} = ShapeSession,
+    InvalidShapes =
+        [outcome(fun() -> erts_internal:trace(
+                              StrongRef, self(), false, [call]) end),
+         outcome(fun() -> erts_internal:trace(
+                              {StrongRef, {wrong_name, WeakId}},
+                              self(), false, [call]) end)],
+    true = erts_internal:trace_session_destroy(ShapeSession),
+    DeadTrace = dead_outcome(
+                  fun(S) -> erts_internal:trace(S, self(), false, [call]) end),
+    DeadPattern = dead_outcome(
+                    fun(S) -> erts_internal:trace_pattern(
+                                  S, {?MODULE, compute, 1}, false, []) end),
+    DeadInfo = dead_outcome(
+                 fun(S) -> erts_internal:trace_info(S, self(), flags) end),
+    DeadMonitorGet = dead_outcome(
+                       fun(S) -> erts_internal:system_monitor(S) end),
+    DeadMonitorSet = dead_outcome(
+                       fun(S) -> erts_internal:system_monitor(S, undefined, []) end),
+    S = erts_internal:trace_session_create(dead_destroy, undefined, []),
+    true = erts_internal:trace_session_destroy(S),
+    DeadDestroy = outcome(fun() -> erts_internal:trace_session_destroy(S) end),
+    InvalidResults ++ InvalidShapes ++
+        [DeadTrace, DeadPattern, DeadInfo,
+         DeadMonitorGet, DeadMonitorSet, DeadDestroy].
+
+dead_outcome(Fun) ->
+    S = erts_internal:trace_session_create(dead_probe, undefined, []),
+    true = erts_internal:trace_session_destroy(S),
+    outcome(fun() -> Fun(S) end).
+
+outcome(Fun) ->
+    try Fun() of
+        Value -> Value
+    catch
+        error:badarg -> badarg;
+        Class:Reason -> {Class, Reason}
+    end.

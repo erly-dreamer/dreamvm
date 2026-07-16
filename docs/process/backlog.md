@@ -331,6 +331,14 @@ flake means the isolation is incomplete.
 - Add a real-BEAM N>1 regression for an `erl_tracer` callback returning
   `remove` while a sibling requests tracee migration. Prove the module-tracer
   association and process flags clear together.
+- Finish trace-session construction and identity parity: validate the name,
+  tracer, and options accepted by `trace_session_create/3`; replace rank-based
+  weak references with OTP's monotonic weak identity; make the strong slot
+  behave as an Erlang reference; and include VM ownership explicitly rather
+  than relying on process-wide unique IDs to keep handles from crossing VMs.
+- Store `trace:system/3` monitor settings per trace session. The session-taking
+  monitor BIFs now validate live handles, but their settings still share the
+  VM's legacy monitor store.
 - Continue moving CLI tests to `tests/support` when touching them; do not run a
   risky bulk rewrite. Replace its raw `PathBuf` temp-directory helper with a
   self-cleaning guard and migrate callers.

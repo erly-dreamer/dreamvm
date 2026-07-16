@@ -368,7 +368,8 @@ impl TraceRegistry {
 /// pre-27 `erlang:trace/3` API. DREAM uses session ID 0 as the same sentinel.
 pub const SESSION_DEFAULT: u64 = 0;
 
-/// Opaque trace session handle stored as an Erlang resource term.
+/// Opaque trace session handle stored in the resource slot of the strong
+/// `{Resource, WeakRef}` Erlang session term.
 ///
 /// Allocated by `erts_internal:trace_session_create/3` and freed by
 /// `erts_internal:trace_session_destroy/1`. The `id` is the key into
@@ -378,6 +379,10 @@ pub const SESSION_DEFAULT: u64 = 0;
 pub struct TraceSessionHandle {
     /// Per-VM-unique session identifier. 0 is reserved for the default session.
     pub id: u64,
+    /// Name copied into the weak half of the strong session handle.
+    pub name: String,
+    /// Weak identity copied into the weak half of the strong session handle.
+    pub weak_id: u64,
 }
 
 impl ErasedResource for TraceSessionHandle {

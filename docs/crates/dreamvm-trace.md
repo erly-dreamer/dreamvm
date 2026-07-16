@@ -47,8 +47,8 @@ Three modules, all pure (no per-VM container, no I/O):
     created/destroyed by `erts_internal:trace_session_create/destroy`.
     Destruction returns the removed registry so the VM owner can retire its
     derived fast-path counters in the same critical section.
-  - `TraceSessionHandle` -- the opaque `ErasedResource` session handle Erlang
-    callers hold (the `id` keys into the `SessionMap`).
+  - `TraceSessionHandle` -- the opaque `ErasedResource` in a strong session
+    handle's first tuple slot (the `id` keys into the `SessionMap`).
 
 - `message` -- the pure trace-message builders + the shared verdict/snapshot
   value types:

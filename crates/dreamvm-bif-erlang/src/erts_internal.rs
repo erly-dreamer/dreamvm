@@ -1255,8 +1255,8 @@ pub fn bif_erts_internal_get_creation() -> Result<Term, Exception> {
 
 /// `erts_internal:trace_session_create(Name, Tracer, Opts) -> session()`.
 ///
-/// Allocates a new entry in the VM's per-session `SessionMap` and returns
-/// an opaque `TraceSessionHandle` resource as the Erlang session term.
+/// Allocates a new entry in the VM's per-session `SessionMap` and returns the
+/// strong `{Resource, {Name, WeakId}}` session handle.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl` NIF stub.
 /// `kernel/src/trace.erl:1431` -> `erts_internal:trace_session_create(...)`.
@@ -1294,9 +1294,9 @@ pub fn bif_erts_internal_trace_session_create(
 
 /// `erts_internal:trace_session_destroy(Session) -> true | false`.
 ///
-/// Removes the per-session registry entry for `Session`.  Returns `true` when
-/// the session is a valid `TraceSessionHandle` and the entry was removed;
-/// `false` when the term is not a session handle (OTP contract).
+/// Removes the per-session registry entry for `Session`. Returns `true` when
+/// an active session was removed and `false` when that strong handle has
+/// already been destroyed. Malformed handles raise `badarg`.
 ///
 /// OTP source: `kernel/src/trace.erl:1452` -> `erts_internal:trace_session_destroy(S)`.
 #[dreamvm_bif_macro::bif(
@@ -1306,7 +1306,7 @@ pub fn bif_erts_internal_trace_session_create(
     cost = 1
 )]
 pub fn bif_erts_internal_trace_session_destroy(session: Term) -> Result<Term, Exception> {
-    if crate::trace::trace_session_free(&session) {
+    if crate::trace::trace_session_destroy(&session)? {
         Ok(atom_true())
     } else {
         Ok(atom_false())
@@ -1345,19 +1345,13 @@ pub fn bif_erts_internal_trace_info_3(
     // Special case: `erts_internal:trace_info(any, PidPortFuncEvent, session)`
     // is the `trace:session_info/1` enumeration probe -- "which sessions trace
     // this target?". Returns `{session, [{Name, Index} | ...]}`.
-    if let ReprView::Atom(a) = item.view()
-        && a.atom().as_str() == "session"
+    if matches!(session.view(), ReprView::Atom(a) if a.atom().as_str() == "any")
+        && matches!(item.view(), ReprView::Atom(a) if a.atom().as_str() == "session")
     {
         return Ok(crate::trace::trace_info_session_list(&target));
     }
 
-    // Resolve the session ID.  `any` is the session_info probe; treat it as
-    // SESSION_DEFAULT for query purposes (no session-specific info available).
-    let session_id = match session.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "any" => dreamvm_trace::registry::SESSION_DEFAULT,
-        _ => crate::trace::session_id_from_term(&session)
-            .unwrap_or(dreamvm_trace::registry::SESSION_DEFAULT),
-    };
+    let session_id = crate::trace::live_session_id_from_term(&session)?;
 
     crate::trace::trace_info_body(Some(table), &target, &item, session_id)
 }
@@ -1366,15 +1360,18 @@ pub fn bif_erts_internal_trace_info_3(
 // erts_internal:system_monitor/1,3
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:system_monitor(legacy) -> undefined | {MonitorPid, Options}`.
+/// `erts_internal:system_monitor(Session) -> undefined | {MonitorPid, Options}`.
 ///
-/// Returns the current system monitor settings. Called by `erlang:system_monitor/0`.
+/// `legacy` selects the default session. A custom session handle must still be
+/// live; invalid and destroyed handles raise `badarg`.
 ///
-/// Reads from the shared `crate::trace::SYSTEM_MONITOR` store.
+/// Reads from the current VM's legacy monitor store. Custom-session storage is
+/// tracked separately in the backlog.
 ///
 /// OTP source: `erlang.erl::system_monitor/0` -> `erts_internal:system_monitor(legacy)`.
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "system_monitor", arity = 1, cost = 1)]
-pub fn bif_erts_internal_system_monitor_1(_tag: Term) -> Result<Term, Exception> {
+pub fn bif_erts_internal_system_monitor_1(session: Term) -> Result<Term, Exception> {
+    validate_monitor_session(&session)?;
     crate::trace::read_system_monitor()
 }
 
@@ -1383,15 +1380,17 @@ pub fn bif_erts_internal_system_monitor_1(_tag: Term) -> Result<Term, Exception>
 /// Set system monitor options. Called by `erlang:system_monitor/2` and
 /// `kernel:trace.erl`.
 ///
-/// Writes to the shared `crate::trace::SYSTEM_MONITOR` store.
+/// Writes to the current VM's legacy monitor store. Custom-session storage is
+/// tracked separately in the backlog.
 ///
 /// OTP source: `erlang.erl::system_monitor/2` -> `erts_internal:system_monitor(legacy, Pid, Opts)`.
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "system_monitor", arity = 3, cost = 1)]
 pub fn bif_erts_internal_system_monitor_3(
-    _session: Term,
+    session: Term,
     pid: Term,
     opts: Term,
 ) -> Result<Term, Exception> {
+    validate_monitor_session(&session)?;
     match pid.view() {
         ReprView::Atom(a) if a.atom().as_str() == "undefined" => {
             Ok(crate::trace::set_system_monitor(None, Term::nil()))
@@ -1401,6 +1400,14 @@ pub fn bif_erts_internal_system_monitor_3(
             opts,
         )),
         _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+fn validate_monitor_session(session: &Term) -> Result<(), Exception> {
+    if matches!(session.view(), ReprView::Atom(a) if a.atom().as_str() == "legacy") {
+        Ok(())
+    } else {
+        crate::trace::live_session_id_from_term(session).map(|_| ())
     }
 }
 
@@ -3391,16 +3398,21 @@ mod tests {
     /// `session_destroy` returns `true` when given a real session handle.
     #[test]
     fn trace_session_destroy_returns_true_for_real_handle() {
-        let handle = bif_erts_internal_trace_session_create_inner(nil(), nil(), nil()).unwrap();
+        let handle = bif_erts_internal_trace_session_create_inner(
+            atom_named("destroy_test"),
+            atom_named("undefined"),
+            nil(),
+        )
+        .unwrap();
         let r = bif_erts_internal_trace_session_destroy_inner(handle).unwrap();
         assert_eq!(r, atom_true(), "destroy a valid session must return true");
     }
 
-    /// `session_destroy` returns `false` when given a non-session term (nil).
+    /// `session_destroy` rejects a malformed handle rather than treating it as
+    /// an already-destroyed strong handle.
     #[test]
-    fn trace_session_destroy_returns_false_for_invalid_term() {
-        let r = bif_erts_internal_trace_session_destroy_inner(nil()).unwrap();
-        assert_eq!(r, atom_false(), "destroy nil must return false");
+    fn trace_session_destroy_rejects_invalid_term() {
+        assert!(bif_erts_internal_trace_session_destroy_inner(nil()).is_err());
     }
 
     // trace/4 is implemented in crate::trace (wants_process = true);
@@ -3424,7 +3436,7 @@ mod tests {
         };
         let r = bif_erts_internal_trace_info_3_inner(
             &caller,
-            nil(),
+            atom_named("any"),
             nil(),
             atom_named("session"),
             &mut table,

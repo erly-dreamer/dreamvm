@@ -90,6 +90,12 @@ retires every counter that session contributed while holding the trace-map
 write lock. This keeps short-lived profiler sessions from leaving tracing gates
 enabled and keeps counter updates ordered with session removal.
 
+Session-scoped tracing BIFs resolve only live custom sessions. Invalid terms
+and destroyed handles raise `badarg` before they can touch legacy trace state;
+`trace_session_destroy/1` separately recognizes an already-destroyed strong
+handle and returns `false`. Custom-session writes also refuse to lazily insert
+missing registry entries, closing the teardown race at the write boundary.
+
 Some host facts are intentionally process-wide, including native code,
 terminal ownership, host CPU topology, and monotonic identity sources. Moving
 state behind `VmRegistries` is not a substitute for classifying its real
@@ -215,8 +221,9 @@ The most useful focused suites are:
   compatibility;
 - `re_oracle`, `re_differential_sweep`, and
   `re_c_pcre2_differential` for regex behavior;
-- `process_introspection_differential`, `erts_internal_bifs`, tracing fixtures,
-  and CLI differential suites for scheduler-observable behavior;
+- `process_introspection_differential`, `erts_internal_bifs`,
+  `trace_session_smoke_oracle`, the other tracing fixtures, and CLI
+  differential suites for scheduler-observable behavior;
 - `prim_tty_nif_shapes` and PTY-backed CLI tests for terminal contracts.
 
 Finish cross-crate changes with `just gate`. Use `just preflight` at integration
