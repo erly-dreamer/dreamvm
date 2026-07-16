@@ -582,12 +582,15 @@ impl ProcessKernel {
         }
         for pid in pids {
             let Some(home) = self.table.resolve_home(&pid) else {
-                aggregation.fail();
-                return true;
+                // The process exited after the live-set snapshot and before
+                // owner resolution. OTP's processes()/process_info scan skips
+                // the same race.
+                aggregation.contribute(pid, None);
+                continue;
             };
             let Some(sender) = router.senders.get(home) else {
-                aggregation.fail();
-                return true;
+                aggregation.unavailable();
+                continue;
             };
             if sender
                 .send(SubstrateQuery::LargestProcessMemoryPart {
@@ -596,8 +599,8 @@ impl ProcessKernel {
                 })
                 .is_err()
             {
-                aggregation.fail();
-                return true;
+                aggregation.unavailable();
+                continue;
             }
             if let Some(notify) = router.notifies.get(home) {
                 notify.notify_one();

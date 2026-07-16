@@ -80,6 +80,7 @@ pub struct LargestProcessMemoryAggregation {
 struct LargestProcessMemoryAggregationState {
     remaining: usize,
     largest: Option<(Pid, usize)>,
+    incomplete: bool,
     requester: Pid,
     tag: dreamvm_term::OffHeapTerm,
     completion: Option<HostOpSender>,
@@ -106,6 +107,7 @@ impl LargestProcessMemoryAggregation {
             state: Mutex::new(LargestProcessMemoryAggregationState {
                 remaining: process_count,
                 largest: None,
+                incomplete: false,
                 requester,
                 tag,
                 completion: Some(completion),
@@ -158,29 +160,45 @@ impl LargestProcessMemoryAggregation {
         }
     }
 
-    /// Abort when an owning scheduler can no longer accept its lookup.
+    /// Record one lookup that an owning scheduler could not accept.
+    ///
+    /// The aggregation still waits for every already-admitted lookup, then
+    /// publishes `undefined` instead of a plausible but incomplete maximum.
+    /// This also lets the native service leave its collecting state rather
+    /// than waiting forever for a reply that cannot arrive.
     #[doc(hidden)]
-    pub fn fail(&self) {
-        self.state
+    pub fn unavailable(&self) {
+        let mut state = self
+            .state
             .lock()
-            .expect("largest-process query aggregation poisoned")
-            .completion
-            .take();
+            .expect("largest-process query aggregation poisoned");
+        if state.completion.is_none() || state.remaining == 0 {
+            return;
+        }
+        state.incomplete = true;
+        state.remaining -= 1;
+        if state.remaining == 0 {
+            Self::finish(&mut state);
+        }
     }
 
     fn finish(state: &mut LargestProcessMemoryAggregationState) {
         let Some(completion) = state.completion.take() else {
             return;
         };
-        let largest = state.largest.take().map_or_else(
-            || dreamvm_term::Term::atom(Atom::known("undefined")),
-            |(pid, bytes)| {
-                dreamvm_term::Term::tuple2(
-                    dreamvm_term::Term::pid(dreamvm_term::Pid::new(pid)),
-                    dreamvm_term::Term::int(i64::try_from(bytes).unwrap_or(i64::MAX)),
-                )
-            },
-        );
+        let largest = if state.incomplete {
+            dreamvm_term::Term::atom(Atom::known("undefined"))
+        } else {
+            state.largest.take().map_or_else(
+                || dreamvm_term::Term::atom(Atom::known("undefined")),
+                |(pid, bytes)| {
+                    dreamvm_term::Term::tuple2(
+                        dreamvm_term::Term::pid(dreamvm_term::Pid::new(pid)),
+                        dreamvm_term::Term::int(i64::try_from(bytes).unwrap_or(i64::MAX)),
+                    )
+                },
+            )
+        };
         let message = dreamvm_term::Term::tuple2(state.tag.clone().into_term(), largest);
         let requester = state.requester.clone();
         let _ = completion.send(HostOp::Send {
@@ -1134,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_largest_process_reduction_never_publishes_a_partial_answer() {
+    fn unavailable_largest_process_lookup_publishes_undefined_after_admitted_queries_finish() {
         let (tx, rx) = channel();
         let aggregation = LargestProcessMemoryAggregation::new(
             2,
@@ -1143,8 +1161,18 @@ mod tests {
             HostOpSender::without_wake(tx),
         );
         aggregation.contribute(pid(2), Some(1024));
-        aggregation.fail();
-        aggregation.contribute(pid(3), Some(2048));
         assert!(rx.try_recv().is_err());
+        aggregation.unavailable();
+
+        let HostOp::Send { msg, .. } = rx.recv().expect("failed aggregate still completes") else {
+            panic!("largest-process reduction queued the wrong host operation");
+        };
+        assert_eq!(
+            msg.into_term(),
+            dreamvm_term::Term::tuple2(
+                dreamvm_term::Term::atom(Atom::known("sample")),
+                dreamvm_term::Term::atom(Atom::known("undefined")),
+            )
+        );
     }
 }
