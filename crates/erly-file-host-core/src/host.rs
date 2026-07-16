@@ -590,12 +590,28 @@ impl<M> FileHost<M> {
             // defer the cwd/root split. See the scope doc Out-of-scope section.
             FileRequest::SetCwd => encode_posix_error(&PosixError::Enotsup),
 
-            // write_file_info: not yet implemented. Setting
-            // atime/mtime requires the `filetime` crate or libc `utimensat`;
-            // there is no std API. Reply {error, enotsup} so a
-            // gen_server:call peer fails fast instead of hanging on an
-            // unanswered request. See scope doc Known gaps.
-            FileRequest::WriteFileInfo => encode_posix_error(&PosixError::Enotsup),
+            // write_file_info: set `mode` (chmod), `uid`/`gid` (chown), and
+            // `atime`/`mtime` (utime) from the inbound `#file_info{}` record.
+            // The write gate applies first (erly's read-only stance); a
+            // badarg-shaped record (`info: None`, decoded by `decode_request`)
+            // answers `{error, badarg}` before touching the filesystem, matching
+            // OTP's `write_file_info_1/3` `catch`. Reference:
+            // `erts/preloaded/src/prim_file.erl` `write_file_info_1/3`.
+            FileRequest::WriteFileInfo { path, info } => {
+                if self.config.read_only {
+                    return encode_posix_error(&PosixError::Eacces);
+                }
+                let Some(args) = info else {
+                    return encode_badarg();
+                };
+                match self.root.resolve(&path) {
+                    Err(e) => encode_posix_error(&e),
+                    Ok(abs) => match fs_ops::write_file_info(&abs, &args) {
+                        Ok(()) => encode_ok(),
+                        Err(e) => encode_posix_error(&e),
+                    },
+                }
+            }
 
             // altname: faithful {error, enotsup} on non-Windows platforms,
             // matching OTP's unix_prim_file.c `efile_altname` which

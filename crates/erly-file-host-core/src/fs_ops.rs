@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use erly_file::{Access, FileInfo, FileTime, FileTimeFormat, FileType, PosixError};
 
 use crate::posix::io_error_to_posix;
+use crate::request::{RawFileTime, WriteFileInfoArgs};
 
 // ---------------------------------------------------------------------------
 // Read surface
@@ -272,6 +273,208 @@ pub fn make_symlink(existing: &Path, new: &Path) -> Result<(), PosixError> {
 /// Reference: `prim_file:make_link/2` -> `prim_file_nif.c:efile_link`.
 pub fn make_link(existing: &Path, new: &Path) -> Result<(), PosixError> {
     std::fs::hard_link(existing, new).map_err(|e| io_error_to_posix(&e))
+}
+
+/// Apply a decoded `write_file_info` request to `path`: set owner (`chown`),
+/// permissions (`chmod`), and times (`utime`).
+///
+/// Mirrors OTP `prim_file:write_file_info_1/3` and its NIFs
+/// (`erts/emulator/nifs/unix/unix_prim_file.c` `efile_set_owner` / `_permissions`
+/// / `_time`):
+/// - **Owner** is always set (`set_owner_nif` -> `chown`), using the `(uid_t)-1`
+///   sentinel for an `undefined` field so it is left unchanged. OTP calls
+///   `chown` unconditionally even when both are `undefined`.
+/// - **Permissions** are set only when `mode` is present (`undefined` -> skip),
+///   matching OTP's `set_permissions(_, undefined) -> ok`.
+/// - **Times** are always set via `utime(2)` with the resolved `atime`/`mtime`.
+///   OTP substitutes defaults for `undefined`: `atime` -> now, `mtime` ->
+///   `atime`, `ctime` -> `mtime`. `ctime` is not settable via `utime(2)`, so it
+///   is computed for fidelity but dropped (OTP's `efile_set_time` also ignores
+///   its `c_time` argument).
+///
+/// Each step follows OTP's `throw_on_error`, which treats `{error, enotsup}` as
+/// success (skip) and surfaces the first other error. Time-shape / range
+/// validation and the record-shape `badarg` are handled earlier in
+/// [`crate::request::decode_request`]; this function only produces filesystem
+/// (`PosixError`) outcomes.
+///
+/// On non-Unix targets there is no portable `chown`/`chmod`/`utime`, so this
+/// returns `Enotsup` (the primary supported target is Linux).
+pub fn write_file_info(path: &Path, args: &WriteFileInfoArgs) -> Result<(), PosixError> {
+    #[cfg(unix)]
+    {
+        write_file_info_unix(path, args)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, args);
+        Err(PosixError::Enotsup)
+    }
+}
+
+/// Unix implementation of [`write_file_info`] (chown / chmod / utime).
+#[cfg(unix)]
+fn write_file_info_unix(path: &Path, args: &WriteFileInfoArgs) -> Result<(), PosixError> {
+    use std::os::unix::ffi::OsStrExt;
+
+    // A NUL byte cannot appear in a real filesystem path; OTP's `encode_path`
+    // raises `badarg` on one, but a sandbox-resolved `PathBuf` never carries an
+    // interior NUL. Map defensively to `einval` rather than reach for badarg
+    // from this filesystem layer.
+    let cpath =
+        std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| PosixError::Einval)?;
+
+    // Resolve times, applying OTP's undefined-substitution chain.
+    let atime = resolve_write_time(&args.atime, args.time_type).unwrap_or_else(current_posix_time);
+    let mtime = resolve_write_time(&args.mtime, args.time_type).unwrap_or(atime);
+    // ctime is computed for fidelity but not settable via utime(2).
+    let _ctime = resolve_write_time(&args.ctime, args.time_type).unwrap_or(mtime);
+
+    // set_owner: chown(uid | -1, gid | -1). `(uid_t)-1` == `u32::MAX` leaves a
+    // field unchanged; OTP calls chown even when both are undefined.
+    let uid = args.uid.unwrap_or(u32::MAX) as libc::uid_t;
+    let gid = args.gid.unwrap_or(u32::MAX) as libc::gid_t;
+    throw_on_enotsup(chown(&cpath, uid, gid))?;
+
+    // set_permissions: chmod only when mode is present.
+    if let Some(mode) = args.mode {
+        throw_on_enotsup(chmod(&cpath, mode as libc::mode_t))?;
+    }
+
+    // set_time: utime(atime, mtime).
+    throw_on_enotsup(utime(&cpath, atime, mtime))?;
+
+    Ok(())
+}
+
+/// OTP's `throw_on_error`: `{error, enotsup}` is treated as success (the
+/// operation is skipped), any other error is surfaced.
+///
+/// Reference: `erts/preloaded/src/prim_file.erl` `throw_on_error/1`.
+#[cfg(unix)]
+fn throw_on_enotsup(res: Result<(), PosixError>) -> Result<(), PosixError> {
+    match res {
+        Ok(()) | Err(PosixError::Enotsup) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Resolve a [`RawFileTime`] to POSIX seconds, or `None` for `undefined`
+/// (the caller substitutes a default).
+#[cfg(unix)]
+fn resolve_write_time(t: &RawFileTime, time_type: FileTimeFormat) -> Option<i64> {
+    match t {
+        RawFileTime::Undefined => None,
+        RawFileTime::Posix(seconds) => Some(*seconds),
+        RawFileTime::Calendar {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+        } => Some(calendar_to_posix(
+            *year, *month, *day, *hour, *minute, *second, time_type,
+        )),
+    }
+}
+
+/// Current wall-clock time as POSIX seconds (OTP's `undefined` atime default,
+/// which resolves to the current time under every time type).
+#[cfg(unix)]
+fn current_posix_time() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        // Pre-epoch host clock is not a real scenario; 0 is a safe floor.
+        .unwrap_or(0)
+}
+
+/// Convert a `{{Y,Mo,D},{H,Mi,S}}` calendar tuple to POSIX seconds, mirroring
+/// OTP `to_posix_seconds/2`:
+/// - `universal` -> `universaltime_to_posixtime` (tuple is UTC) -> `timegm`.
+/// - `local` -> `universaltime_to_posixtime(localtime_to_universaltime(_))`
+///   (tuple is local time) -> `mktime` (interprets `struct tm` as local).
+///
+/// The decoder only ever produces a `Calendar` under a `local` / `universal`
+/// time type, so `Posix` is unreachable here; it is treated as UTC for totality
+/// (belt-and-suspenders, not a load-bearing path).
+#[cfg(unix)]
+#[allow(unsafe_code)] // audited libc FFI; see crate-root lint note.
+fn calendar_to_posix(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    time_type: FileTimeFormat,
+) -> i64 {
+    // SAFETY: `tm` is a stack local we fully own; `timegm` / `mktime` read and
+    // normalise it in place and do not retain the pointer. The `_r`-free time
+    // conversions here take a `*mut tm` but touch no shared static state beyond
+    // the zoneinfo `mktime` reads (sound provided `TZ` is not concurrently
+    // mutated -- see `broken_down_time`'s note; erly / DREAM do not mutate `TZ`).
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        tm.tm_year = (year - 1900) as libc::c_int;
+        tm.tm_mon = (month - 1) as libc::c_int;
+        tm.tm_mday = day as libc::c_int;
+        tm.tm_hour = hour as libc::c_int;
+        tm.tm_min = minute as libc::c_int;
+        tm.tm_sec = second as libc::c_int;
+        // Let libc determine DST for the local-time conversion.
+        tm.tm_isdst = -1;
+        let secs = match time_type {
+            FileTimeFormat::Local => libc::mktime(&mut tm),
+            FileTimeFormat::Universal | FileTimeFormat::Posix => libc::timegm(&mut tm),
+        };
+        secs as i64
+    }
+}
+
+/// `chown(2)` wrapper. `(uid_t)-1` / `(gid_t)-1` leave the respective id
+/// unchanged.
+#[cfg(unix)]
+#[allow(unsafe_code)] // audited libc FFI; see crate-root lint note.
+fn chown(path: &std::ffi::CStr, uid: libc::uid_t, gid: libc::gid_t) -> Result<(), PosixError> {
+    // SAFETY: `path` is a valid NUL-terminated C string that outlives the call;
+    // `chown` reads it and does not retain the pointer.
+    let rc = unsafe { libc::chown(path.as_ptr(), uid, gid) };
+    errno_result(rc)
+}
+
+/// `chmod(2)` wrapper.
+#[cfg(unix)]
+#[allow(unsafe_code)] // audited libc FFI; see crate-root lint note.
+fn chmod(path: &std::ffi::CStr, mode: libc::mode_t) -> Result<(), PosixError> {
+    // SAFETY: `path` is a valid NUL-terminated C string that outlives the call.
+    let rc = unsafe { libc::chmod(path.as_ptr(), mode) };
+    errno_result(rc)
+}
+
+/// `utime(2)` wrapper setting access and modification times.
+#[cfg(unix)]
+#[allow(unsafe_code)] // audited libc FFI; see crate-root lint note.
+fn utime(path: &std::ffi::CStr, atime: i64, mtime: i64) -> Result<(), PosixError> {
+    let buf = libc::utimbuf {
+        actime: atime as libc::time_t,
+        modtime: mtime as libc::time_t,
+    };
+    // SAFETY: `path` is a valid NUL-terminated C string and `buf` is a stack
+    // local; both outlive the call and `utime` retains neither pointer.
+    let rc = unsafe { libc::utime(path.as_ptr(), &buf) };
+    errno_result(rc)
+}
+
+/// Map a libc return code (`0` ok, `-1` error) to a `PosixError` from `errno`.
+#[cfg(unix)]
+fn errno_result(rc: libc::c_int) -> Result<(), PosixError> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io_error_to_posix(&std::io::Error::last_os_error()))
+    }
 }
 
 // ---------------------------------------------------------------------------

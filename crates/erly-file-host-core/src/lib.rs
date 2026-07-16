@@ -78,14 +78,18 @@
 //!
 //! Substrate-generic. No direct runtime dependency; the host calls
 //! `NodeSubstrate` methods for mailbox delivery, process spawning,
-//! and VM-apply. The single audited `unsafe` block is the libc
-//! `gmtime_r` / `localtime_r` FFI in `fs_ops` that renders OTP-faithful
-//! calendar tuples (see the `#[allow(unsafe_code)]` in `fs_ops`).
+//! and VM-apply. The only audited `unsafe` is the libc FFI in `fs_ops`:
+//! `gmtime_r` / `localtime_r` for reading OTP-faithful calendar tuples, and
+//! `chown` / `chmod` / `utime` / `timegm` / `mktime` for the
+//! `write_file_info` set path (see the `#[allow(unsafe_code)]` blocks in
+//! `fs_ops`).
 
-// `deny` (not `forbid`) so the single audited libc FFI in `fs_ops`
-// (`broken_down_time`, the `gmtime_r` / `localtime_r` call that renders
-// `{time, local | universal}` calendar tuples) can carry a precisely-scoped
-// `#[allow(unsafe_code)]`. Every other module stays unsafe-free.
+// `deny` (not `forbid`) so the audited libc FFI in `fs_ops` can carry
+// precisely-scoped `#[allow(unsafe_code)]` blocks: `broken_down_time`
+// (`gmtime_r` / `localtime_r`, reading `{time, local | universal}` calendar
+// tuples) and the `write_file_info` set path (`chown` / `chmod` / `utime`, plus
+// `timegm` / `mktime` for calendar-to-POSIX conversion). Every other module
+// stays unsafe-free.
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 

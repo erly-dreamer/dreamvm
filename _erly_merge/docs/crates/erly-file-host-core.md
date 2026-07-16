@@ -193,6 +193,20 @@ re-encoded to the OTP wire reply, and answered via
 - `{rename, From, To}` -> `ok | {error, Posix}`
 - `{make_symlink, Existing, New}` / `{make_link, Existing, New}` ->
   `ok | {error, Posix}`
+- `{write_file_info, Name, Info}` / `{write_file_info, Name, Info, Opts}` ->
+  `ok | {error, Reason}`. Sets `mode` (chmod), `uid`/`gid` (chown), and
+  `atime`/`mtime` (utime) from the inbound `#file_info{}` record; `undefined`
+  fields are left unchanged. Honours the `{time, posix | universal | local}`
+  option (default `local`), interpreting integer times only under `posix` and
+  `{{Y,Mo,D},{H,Mi,S}}` calendar tuples only under `local` / `universal`, per
+  OTP's `to_posix_seconds/2`. A malformed `#file_info{}` record, a non-integer
+  `mode`/`uid`/`gid`, an unknown `{time, _}` atom, or a time whose shape does
+  not match the time type all reply `{error, badarg}` (OTP's
+  `write_file_info_1/3` `catch`). `ctime` is decoded but not settable via
+  `utime(2)` (OTP's `efile_set_time` also drops it). Reference:
+  `erts/preloaded/src/prim_file.erl` `write_file_info_1/3` and
+  `erts/emulator/nifs/unix/unix_prim_file.c`
+  `efile_set_{owner,permissions,time}`.
 
 ### In scope -- the streaming device (`file_io_server`)
 
@@ -328,17 +342,6 @@ same pre-1.0 rename-freely posture as the rest of the crate. See the
 `code-host-core` `code_ops` module for the sibling pattern.
 
 ## Out of scope
-
-### Known gaps
-
-- **`{write_file_info, Name, Info}` / `{write_file_info, Name, Info, Opts}`**
-  -- in-domain (a file host serving `file_server_2` requests would be
-  expected to honour metadata writes). Not yet implemented. Setting
-  `atime`/`mtime` requires the `filetime` crate or libc `utimensat`;
-  there is no std API, but the cost is bounded (a single dependency
-  add). The host recognises and answers the request with
-  `{error, enotsup}` so a `gen_server:call` peer fails fast rather
-  than hanging.
 
 ### Deferred (with engineering reason)
 

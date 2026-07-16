@@ -59,6 +59,53 @@ fn path_binary(s: &str) -> Term {
     Term::Binary(s.as_bytes().to_vec())
 }
 
+/// A `#file_info{}` field integer in the smallest correct Term variant.
+fn int_term(n: i64) -> Term {
+    if (0..=255).contains(&n) {
+        Term::SmallInteger(n as u8)
+    } else {
+        Term::Integer(n as i32)
+    }
+}
+
+/// Build a 14-element `#file_info{}` record term. The `size` / `type` /
+/// `access` / `links` / `*_device` / `inode` fields (ignored by
+/// `write_file_info`) are filled with `undefined`.
+fn file_info_record(
+    atime: Term,
+    mtime: Term,
+    ctime: Term,
+    mode: Term,
+    uid: Term,
+    gid: Term,
+) -> Term {
+    let u = || atom(b"undefined");
+    Term::Tuple(vec![
+        atom(b"file_info"),
+        u(),   // size
+        u(),   // type
+        u(),   // access
+        atime, // atime
+        mtime, // mtime
+        ctime, // ctime
+        mode,  // mode
+        u(),   // links
+        u(),   // major_device
+        u(),   // minor_device
+        u(),   // inode
+        uid,   // uid
+        gid,   // gid
+    ])
+}
+
+/// A `[{time, T}]` Opts proplist term for the 4-arg `write_file_info` form.
+fn time_opts_term(t: &'static [u8]) -> Term {
+    Term::List {
+        elements: vec![Term::Tuple(vec![atom(b"time"), atom(t)])],
+        tail: Box::new(Term::Nil),
+    }
+}
+
 /// Feed an envelope into the host and return the recorded GenCallReply term.
 ///
 /// Panics if no GenCallReply was recorded (i.e. the host sent no reply).
@@ -1065,56 +1112,236 @@ fn posix_atom_str_round_trips() {
 }
 
 // ---------------------------------------------------------------------------
-// write_file_info -> {error, enotsup}
+// write_file_info -> ok | {error, Reason}
 // ---------------------------------------------------------------------------
 
-#[test]
-fn write_file_info_three_arg_returns_enotsup() {
-    let dir = TempDir::new().unwrap();
-    let mut substrate = make_substrate();
-    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+/// Assert a reply is the bare `ok` atom.
+fn assert_ok(reply: &Term) {
+    assert!(
+        matches!(reply, Term::Atom(a) if a.as_str() == "ok"),
+        "expected bare `ok`, got {reply:?}"
+    );
+}
 
-    // Three-arg form: {write_file_info, Name, Info}
-    let req = Term::Tuple(vec![
-        atom(b"write_file_info"),
-        path_binary("some.txt"),
-        Term::Nil,
-    ]);
-    let envelope = make_envelope(&mut substrate, req);
-    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
-
+/// Assert a reply is `{error, ReasonAtom}`.
+fn assert_error(reply: &Term, reason: &str) {
     match reply {
         Term::Tuple(elems) if elems.len() == 2 => {
             assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
-            assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "enotsup"));
+            assert!(
+                matches!(&elems[1], Term::Atom(a) if a.as_str() == reason),
+                "expected {{error, {reason}}}, got {reply:?}"
+            );
         }
-        other => panic!("expected {{error, enotsup}}, got {other:?}"),
+        other => panic!("expected {{error, {reason}}}, got {other:?}"),
     }
 }
 
 #[test]
-fn write_file_info_four_arg_returns_enotsup() {
+fn write_file_info_sets_mode_and_replies_ok() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("perm.txt");
+    std::fs::write(&path, b"x").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+
+    // {write_file_info, "perm.txt", #file_info{mode=0o640, rest undefined},
+    //  [{time, posix}]}. Times undefined -> host substitutes; posix time type
+    //  keeps integer-time validity moot (all undefined here).
+    let u = || atom(b"undefined");
+    let info = file_info_record(u(), u(), u(), int_term(0o640), u(), u());
+    let req = Term::Tuple(vec![
+        atom(b"write_file_info"),
+        path_binary("perm.txt"),
+        info,
+        time_opts_term(b"posix"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    assert_ok(&reply);
+
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640, "chmod did not take effect");
+}
+
+#[test]
+fn write_file_info_sets_posix_mtime_and_replies_ok() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("mtime.txt");
+    std::fs::write(&path, b"x").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+
+    // A fixed POSIX mtime under {time, posix}; atime undefined -> now.
+    let target: i64 = 1_600_000_000; // 2020-09-13T12:26:40Z
+    let u = || atom(b"undefined");
+    let info = file_info_record(u(), int_term(target), u(), u(), u(), u());
+    let req = Term::Tuple(vec![
+        atom(b"write_file_info"),
+        path_binary("mtime.txt"),
+        info,
+        time_opts_term(b"posix"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    assert_ok(&reply);
+
+    let mtime = std::fs::metadata(&path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert_eq!(mtime, target, "utime did not set the requested mtime");
+}
+
+#[test]
+fn write_file_info_calendar_mtime_default_local_round_trips() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("cal.txt");
+    std::fs::write(&path, b"x").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+
+    // 3-arg form: default {time, local}. A {{Y,Mo,D},{H,Mi,S}} calendar tuple
+    // is the valid shape under local; read it back and confirm the file's
+    // local broken-down mtime matches (host-TZ-independent assertion via a
+    // round-trip through the same libc localtime path).
+    let cal = Term::Tuple(vec![
+        Term::Tuple(vec![int_term(2021), int_term(6), int_term(15)]),
+        Term::Tuple(vec![int_term(12), int_term(30), int_term(0)]),
+    ]);
+    let u = || atom(b"undefined");
+    let info = file_info_record(u(), cal, u(), u(), u(), u());
+    let req = Term::Tuple(vec![atom(b"write_file_info"), path_binary("cal.txt"), info]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    assert_ok(&reply);
+
+    // Confirm the mtime is finite and was actually changed away from "now"
+    // (the write set it to a 2021 timestamp; the test runs well after 2021).
+    let mtime = std::fs::metadata(&path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    // 2021-06-15 is ~1.62e9; a "now" default would be materially larger.
+    assert!(
+        (1_600_000_000..1_650_000_000).contains(&mtime),
+        "calendar mtime not applied (got {mtime})"
+    );
+}
+
+#[test]
+fn write_file_info_read_only_returns_eacces() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ro.txt");
+    std::fs::write(&path, b"x").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), true);
+
+    let u = || atom(b"undefined");
+    let info = file_info_record(u(), u(), u(), int_term(0o600), u(), u());
+    let req = Term::Tuple(vec![atom(b"write_file_info"), path_binary("ro.txt"), info]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    // The write gate wins before any filesystem touch.
+    assert_error(&reply, "eacces");
+}
+
+#[test]
+fn write_file_info_missing_path_returns_enoent() {
     let dir = TempDir::new().unwrap();
     let mut substrate = make_substrate();
     let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
 
-    // Four-arg form: {write_file_info, Name, Info, Opts}
+    let u = || atom(b"undefined");
+    let info = file_info_record(u(), int_term(1_600_000_000), u(), u(), u(), u());
     let req = Term::Tuple(vec![
         atom(b"write_file_info"),
-        path_binary("some.txt"),
-        Term::Nil,
+        path_binary("nope.txt"),
+        info,
+        time_opts_term(b"posix"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    assert_error(&reply, "enoent");
+}
+
+#[test]
+fn write_file_info_malformed_record_returns_badarg() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("bad.txt");
+    std::fs::write(&path, b"x").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+
+    // Info is not a #file_info{} record (an empty list). OTP's record
+    // destructure fails -> {error, badarg}.
+    let req = Term::Tuple(vec![
+        atom(b"write_file_info"),
+        path_binary("bad.txt"),
         Term::Nil,
     ]);
     let envelope = make_envelope(&mut substrate, req);
     let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    assert_error(&reply, "badarg");
+}
 
-    match reply {
-        Term::Tuple(elems) if elems.len() == 2 => {
-            assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "error"));
-            assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "enotsup"));
-        }
-        other => panic!("expected {{error, enotsup}}, got {other:?}"),
-    }
+#[test]
+fn write_file_info_integer_time_under_local_is_badarg() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("shape.txt");
+    std::fs::write(&path, b"x").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+
+    // Integer mtime with the default {time, local}: OTP's to_posix_seconds has
+    // no (integer, local) clause -> clause error -> {error, badarg}.
+    let u = || atom(b"undefined");
+    let info = file_info_record(u(), int_term(1_600_000_000), u(), u(), u(), u());
+    let req = Term::Tuple(vec![
+        atom(b"write_file_info"),
+        path_binary("shape.txt"),
+        info,
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    assert_error(&reply, "badarg");
+}
+
+#[test]
+fn write_file_info_unknown_time_atom_is_badarg() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("tt.txt");
+    std::fs::write(&path, b"x").unwrap();
+
+    let mut substrate = make_substrate();
+    let mut host = make_host(&mut substrate, dir.path().to_path_buf(), false);
+
+    let u = || atom(b"undefined");
+    let info = file_info_record(u(), u(), u(), int_term(0o600), u(), u());
+    let req = Term::Tuple(vec![
+        atom(b"write_file_info"),
+        path_binary("tt.txt"),
+        info,
+        time_opts_term(b"bogus"),
+    ]);
+    let envelope = make_envelope(&mut substrate, req);
+    let reply = feed_and_get_reply(&mut host, &mut substrate, envelope);
+    assert_error(&reply, "badarg");
 }
 
 // ---------------------------------------------------------------------------

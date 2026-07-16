@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use erly_etf::{Term, term_to_u64};
+use erly_etf::{Term, term_to_i64, term_to_u64};
 use erly_file::FileTimeFormat;
 
 use crate::device::OpenModes;
@@ -49,6 +49,87 @@ pub enum TimeOption {
     /// the path, then -- if the stat succeeded -- replies `{error, badarg}`,
     /// matching OTP's `adjust_times` clause-error path.
     Badarg,
+}
+
+// ---------------------------------------------------------------------------
+// WriteFileInfo arguments
+// ---------------------------------------------------------------------------
+
+/// A single `atime` / `mtime` / `ctime` value decoded from an inbound
+/// `#file_info{}` record for `write_file_info`, before the calendar-to-POSIX
+/// conversion the host performs at apply time.
+///
+/// OTP's `prim_file:to_posix_seconds/2` accepts a bare integer only under
+/// `{time, posix}` and a `{{Y,Mo,D},{H,Mi,S}}` calendar tuple only under
+/// `{time, local}` / `{time, universal}`; any other pairing raises a
+/// clause error that `write_file_info_1`'s `catch` turns into
+/// `{error, badarg}`. The decoder therefore only ever produces a variant that
+/// is *valid for the resolved time type* -- an integer under a non-`posix`
+/// time type (or a calendar tuple under `posix`, or an out-of-range calendar
+/// field) makes the whole record decode to `None` (badarg). See
+/// [`decode_request`].
+///
+/// Reference: `erts/preloaded/src/prim_file.erl` `to_posix_seconds/2`
+/// and `file_info_convert_{a,m,c}time/2,3`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawFileTime {
+    /// The `undefined` atom -- "leave unchanged"; the host substitutes a
+    /// default at apply time (atime -> now, mtime -> atime, ctime -> mtime).
+    Undefined,
+    /// A POSIX epoch-seconds integer (only under `{time, posix}`).
+    Posix(i64),
+    /// A `{{Y,Mo,D},{H,Mi,S}}` calendar tuple (only under `{time, local}` /
+    /// `{time, universal}`). Fields are range-validated at decode.
+    Calendar {
+        /// Year (e.g. 2024).
+        year: i64,
+        /// Month (1-12).
+        month: i64,
+        /// Day (1-31).
+        day: i64,
+        /// Hour (0-23).
+        hour: i64,
+        /// Minute (0-59).
+        minute: i64,
+        /// Second (0-60; 60 accommodates a reported leap second).
+        second: i64,
+    },
+}
+
+/// A decoded, apply-ready `write_file_info` payload.
+///
+/// Produced by [`decode_request`] from a `{write_file_info, Name, Info}` /
+/// `{write_file_info, Name, Info, Opts}` request whose `Info` is a well-formed
+/// `#file_info{}` record and whose fields are valid for the resolved time type.
+/// A malformed record, a non-integer `mode`/`uid`/`gid`, an unknown `{time, _}`
+/// atom, or a time value whose shape does not match the time type all decode to
+/// `None` instead (OTP's `{error, badarg}`).
+///
+/// Only the fields `write_file_info` actually applies are retained: `mode`
+/// (chmod), `uid`/`gid` (chown), and `atime`/`mtime`/`ctime` (utime). The
+/// remaining `#file_info{}` fields (`size`, `type`, `access`, `links`,
+/// `major_device`, `minor_device`, `inode`) are ignored, exactly as OTP's
+/// `write_file_info_1/3` ignores them.
+///
+/// Reference: `erts/preloaded/src/prim_file.erl` `write_file_info_1/3`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteFileInfoArgs {
+    /// The resolved `{time, T}` option (default `Local`), governing how a
+    /// calendar tuple is interpreted at apply time.
+    pub time_type: FileTimeFormat,
+    /// New permission bits (`chmod`), or `None` for `undefined` (unchanged).
+    pub mode: Option<u32>,
+    /// New owner uid (`chown`), or `None` for `undefined` (unchanged).
+    pub uid: Option<u32>,
+    /// New owner gid (`chown`), or `None` for `undefined` (unchanged).
+    pub gid: Option<u32>,
+    /// Access time.
+    pub atime: RawFileTime,
+    /// Modification time.
+    pub mtime: RawFileTime,
+    /// Status-change / creation time. Retained for decode fidelity but not
+    /// settable via `utime(2)` on Unix (OTP's `efile_set_time` also drops it).
+    pub ctime: RawFileTime,
 }
 
 // ---------------------------------------------------------------------------
@@ -168,10 +249,23 @@ pub enum FileRequest {
     /// sandbox irreversibly. The path arg is not decoded. See `host.rs`.
     SetCwd,
     /// `{write_file_info, Name, Info}` / `{write_file_info, Name, Info, Opts}` --
-    /// set file metadata (atime/mtime). Recognised but not implemented at v0.1;
-    /// the host replies `{error, enotsup}` so callers fail fast rather than
-    /// hanging on an unanswered gen_server:call.
-    WriteFileInfo,
+    /// set file metadata (`mode`/`uid`/`gid`/`atime`/`mtime`).
+    ///
+    /// `info` is `Some(args)` when `Info` is a well-formed `#file_info{}`
+    /// record whose fields are valid for the resolved `{time, T}` option, and
+    /// `None` when it is not -- a malformed record, a non-integer
+    /// `mode`/`uid`/`gid`, an unknown `{time, _}` atom, or a time value whose
+    /// shape does not match the time type. The host answers `None` with
+    /// `{error, badarg}`, matching OTP's `write_file_info_1/3` `catch`.
+    ///
+    /// Reference: `kernel/src/file_server.erl` `handle_call({write_file_info,
+    /// ...})` and `erts/preloaded/src/prim_file.erl` `write_file_info_1/3`.
+    WriteFileInfo {
+        /// The target path (sandbox-resolved by the host).
+        path: PathBuf,
+        /// The decoded record, or `None` for a badarg-shaped request.
+        info: Option<WriteFileInfoArgs>,
+    },
     /// `{altname, Name}` -- Windows 8.3 short name. Not implemented on
     /// non-Windows platforms; the host replies `{error, enotsup}`, faithfully
     /// matching OTP's `prim_file:altname/1` behaviour on Linux (see
@@ -290,13 +384,13 @@ pub fn decode_request(request: &Term) -> Option<FileRequest> {
                     return Some(FileRequest::SetCwd);
                 }
                 // write_file_info: arity 3 ({write_file_info, Name, Info}) or
-                // arity 4 ({write_file_info, Name, Info, Opts}).
-                // Payload is intentionally not decoded: the host replies
-                // {error, enotsup} unconditionally (deferred, no std API for
-                // setting file times without the `filetime` crate or libc
-                // `utimensat`).
+                // arity 4 ({write_file_info, Name, Info, Opts}). The `#file_info{}`
+                // record is decoded here; a shape OTP would reject decodes to
+                // `info: None` (badarg), which the host answers `{error, badarg}`.
                 "write_file_info" if fields.len() == 3 || fields.len() == 4 => {
-                    return Some(FileRequest::WriteFileInfo);
+                    let path = decode_path(&fields[1])?;
+                    let info = decode_write_file_info(&fields[2], fields.get(3));
+                    return Some(FileRequest::WriteFileInfo { path, info });
                 }
                 // altname: arity 2 ({altname, Name}).
                 // Faithfully returns {error, enotsup} on non-Windows, matching
@@ -365,6 +459,178 @@ fn decode_time_option(opts: Option<&Term>) -> TimeOption {
     }
     // No `{time, _}` entry (or Opts not a list): default local.
     TimeOption::Format(FileTimeFormat::Local)
+}
+
+/// Decode a `{write_file_info, ...}` payload into apply-ready
+/// [`WriteFileInfoArgs`], or `None` for any shape OTP's `write_file_info_1/3`
+/// would answer `{error, badarg}`.
+///
+/// `None` is produced when:
+/// - the `{time, _}` option is an unrecognised atom (OTP's `to_posix_seconds`
+///   / `file_info_convert_*` have no clause for it -> clause error -> badarg,
+///   regardless of whether any time field is actually set);
+/// - `Info` is not a 14-element tuple headed by the `file_info` atom (the
+///   record destructure in `write_file_info_1/3` fails);
+/// - `mode`, `uid`, or `gid` is present but not a non-negative integer that
+///   fits its C type (the `set_permissions` / `set_owner` NIF raises badarg);
+/// - a time field's shape does not match the time type (integer under a
+///   non-`posix` time type, or calendar tuple under `posix`), or a calendar
+///   field is out of range.
+///
+/// Reference: `erts/preloaded/src/prim_file.erl` `write_file_info_1/3`.
+fn decode_write_file_info(info: &Term, opts: Option<&Term>) -> Option<WriteFileInfoArgs> {
+    // Resolve the time type first: an unknown atom is badarg on its own.
+    let time_type = resolve_write_time_type(opts)?;
+
+    // `Info` must be a 14-element tuple headed by the `file_info` atom (the
+    // record tag + 13 fields; see erly-file `file.hrl` ordering).
+    let Term::Tuple(f) = info else {
+        return None;
+    };
+    if f.len() != 14 || !matches!(&f[0], Term::Atom(a) if a.as_str() == "file_info") {
+        return None;
+    }
+
+    // Field positions (record tag at index 0): atime=4, mtime=5, ctime=6,
+    // mode=7, uid=12, gid=13. The rest are read-only in `write_file_info`.
+    let mode = decode_meta_field(&f[7])?;
+    let uid = decode_meta_field(&f[12])?;
+    let gid = decode_meta_field(&f[13])?;
+    let atime = decode_raw_file_time(&f[4], time_type)?;
+    let mtime = decode_raw_file_time(&f[5], time_type)?;
+    let ctime = decode_raw_file_time(&f[6], time_type)?;
+
+    Some(WriteFileInfoArgs {
+        time_type,
+        mode,
+        uid,
+        gid,
+        atime,
+        mtime,
+        ctime,
+    })
+}
+
+/// Resolve the `{time, T}` option for `write_file_info`.
+///
+/// Mirrors OTP `prim_file:write_file_info/2,3`:
+/// `write_file_info(Name, Info)` -> `local`;
+/// `write_file_info(Name, Info, Opts)` -> `proplist_get_value(time, Opts,
+/// local)`. Unlike the read side (where an unknown time atom only errors when
+/// a stat succeeds), an unknown time atom here always yields badarg, so this
+/// returns `None` for it rather than a coerced default.
+///
+/// Reference: `erts/preloaded/src/prim_file.erl` `write_file_info/2,3`.
+fn resolve_write_time_type(opts: Option<&Term>) -> Option<FileTimeFormat> {
+    let Some(opts) = opts else {
+        // 3-arg form: no Opts -> default local.
+        return Some(FileTimeFormat::Local);
+    };
+    if let Term::List { elements, .. } = opts {
+        for entry in elements {
+            if let Term::Tuple(pair) = entry
+                && pair.len() == 2
+                && let Term::Atom(key) = &pair[0]
+                && key.as_str() == "time"
+            {
+                return match &pair[1] {
+                    Term::Atom(v) => match v.as_str() {
+                        "local" => Some(FileTimeFormat::Local),
+                        "universal" => Some(FileTimeFormat::Universal),
+                        "posix" => Some(FileTimeFormat::Posix),
+                        // Unknown time atom -> badarg (no `to_posix_seconds` /
+                        // `file_info_convert_*` clause matches it).
+                        _ => None,
+                    },
+                    _ => None,
+                };
+            }
+        }
+    }
+    // No `{time, _}` entry (or Opts not a list): default local.
+    Some(FileTimeFormat::Local)
+}
+
+/// Decode a `#file_info{}` integer metadata field (`mode` / `uid` / `gid`).
+///
+/// Returns `Some(None)` for the `undefined` atom ("leave unchanged"),
+/// `Some(Some(v))` for a non-negative integer that fits `u32`, and `None` for
+/// any other shape (a negative / oversized integer or a non-integer term),
+/// which propagates to a `{error, badarg}` reply.
+fn decode_meta_field(t: &Term) -> Option<Option<u32>> {
+    if matches!(t, Term::Atom(a) if a.as_str() == "undefined") {
+        return Some(None);
+    }
+    let v = term_to_u64(t)?;
+    let v = u32::try_from(v).ok()?;
+    Some(Some(v))
+}
+
+/// Decode a `#file_info{}` time field (`atime` / `mtime` / `ctime`) into a
+/// [`RawFileTime`], validating its shape against `time_type`.
+///
+/// Returns `None` (badarg) when the shape does not match the time type: an
+/// integer under a non-`posix` time type, a calendar tuple under `posix`, an
+/// out-of-range calendar field, or any other term. This mirrors OTP's
+/// `to_posix_seconds/2`, which has clauses only for `(integer, posix)` and
+/// `({_,_}, universal | local)`.
+fn decode_raw_file_time(t: &Term, time_type: FileTimeFormat) -> Option<RawFileTime> {
+    match t {
+        Term::Atom(a) if a.as_str() == "undefined" => Some(RawFileTime::Undefined),
+        Term::SmallInteger(_) | Term::Integer(_) | Term::BigInt(_) => {
+            // An integer time is valid only under `{time, posix}`.
+            if time_type != FileTimeFormat::Posix {
+                return None;
+            }
+            Some(RawFileTime::Posix(term_to_i64(t)?))
+        }
+        Term::Tuple(pair) if pair.len() == 2 => {
+            // A calendar tuple is valid only under `{time, local | universal}`.
+            if time_type == FileTimeFormat::Posix {
+                return None;
+            }
+            decode_calendar_tuple(&pair[0], &pair[1])
+        }
+        _ => None,
+    }
+}
+
+/// Decode a `{{Y,Mo,D},{H,Mi,S}}` calendar tuple, range-validating each field.
+///
+/// OTP converts the tuple via `calendar`/`erlang:universaltime_to_posixtime`,
+/// which raises `badarg` on an invalid date-time; we validate the component
+/// ranges up front and return `None` (badarg) on any violation so the host
+/// never hands `libc` an out-of-range `struct tm`.
+fn decode_calendar_tuple(date: &Term, time: &Term) -> Option<RawFileTime> {
+    let (Term::Tuple(d), Term::Tuple(t)) = (date, time) else {
+        return None;
+    };
+    if d.len() != 3 || t.len() != 3 {
+        return None;
+    }
+    let year = term_to_i64(&d[0])?;
+    let month = term_to_i64(&d[1])?;
+    let day = term_to_i64(&d[2])?;
+    let hour = term_to_i64(&t[0])?;
+    let minute = term_to_i64(&t[1])?;
+    let second = term_to_i64(&t[2])?;
+    // Range-validate (leap second 60 permitted, as OTP's calendar accepts).
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    Some(RawFileTime::Calendar {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+    })
 }
 
 /// Decode a path argument from either a `Term::Binary` (UTF-8) or a charlist
@@ -761,5 +1027,201 @@ mod tests {
         };
         let req = Term::Tuple(vec![atom(b"read_file"), path]);
         assert!(decode_request(&req).is_none());
+    }
+
+    // --- write_file_info decode ---
+
+    /// Build a 14-element `#file_info{}` record term (undefined for the fields
+    /// `write_file_info` ignores).
+    fn file_info(atime: Term, mtime: Term, ctime: Term, mode: Term, uid: Term, gid: Term) -> Term {
+        let u = || atom(b"undefined");
+        Term::Tuple(vec![
+            atom(b"file_info"),
+            u(),
+            u(),
+            u(),
+            atime,
+            mtime,
+            ctime,
+            mode,
+            u(),
+            u(),
+            u(),
+            u(),
+            uid,
+            gid,
+        ])
+    }
+
+    #[test]
+    fn decode_write_file_info_posix_fields() {
+        let u = || atom(b"undefined");
+        let info = file_info(
+            u(),
+            Term::Integer(1_600_000_000),
+            u(),
+            Term::Integer(0o640),
+            Term::SmallInteger(0),
+            Term::SmallInteger(0),
+        );
+        let req = Term::Tuple(vec![
+            atom(b"write_file_info"),
+            path_binary("f"),
+            info,
+            time_opts(b"posix"),
+        ]);
+        match decode_request(&req).unwrap() {
+            FileRequest::WriteFileInfo {
+                info: Some(args), ..
+            } => {
+                assert_eq!(args.time_type, FileTimeFormat::Posix);
+                assert_eq!(args.mode, Some(0o640));
+                assert_eq!(args.uid, Some(0));
+                assert_eq!(args.gid, Some(0));
+                assert_eq!(args.mtime, RawFileTime::Posix(1_600_000_000));
+                assert_eq!(args.atime, RawFileTime::Undefined);
+            }
+            other => panic!("expected decoded WriteFileInfo, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_write_file_info_default_local_calendar() {
+        let cal = Term::Tuple(vec![
+            Term::Tuple(vec![
+                Term::Integer(2021),
+                Term::SmallInteger(6),
+                Term::SmallInteger(15),
+            ]),
+            Term::Tuple(vec![
+                Term::SmallInteger(12),
+                Term::SmallInteger(30),
+                Term::SmallInteger(0),
+            ]),
+        ]);
+        let u = || atom(b"undefined");
+        let info = file_info(u(), cal, u(), u(), u(), u());
+        // 3-arg form -> default local.
+        let req = Term::Tuple(vec![atom(b"write_file_info"), path_binary("f"), info]);
+        match decode_request(&req).unwrap() {
+            FileRequest::WriteFileInfo {
+                info: Some(args), ..
+            } => {
+                assert_eq!(args.time_type, FileTimeFormat::Local);
+                assert_eq!(
+                    args.mtime,
+                    RawFileTime::Calendar {
+                        year: 2021,
+                        month: 6,
+                        day: 15,
+                        hour: 12,
+                        minute: 30,
+                        second: 0,
+                    }
+                );
+            }
+            other => panic!("expected decoded WriteFileInfo, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_write_file_info_malformed_record_is_badarg() {
+        // Info is not a #file_info{} record.
+        let req = Term::Tuple(vec![atom(b"write_file_info"), path_binary("f"), Term::Nil]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::WriteFileInfo { info: None, .. }
+        ));
+    }
+
+    #[test]
+    fn decode_write_file_info_integer_time_under_local_is_badarg() {
+        // Integer mtime with default {time, local}: no to_posix_seconds clause.
+        let u = || atom(b"undefined");
+        let info = file_info(u(), Term::Integer(1_600_000_000), u(), u(), u(), u());
+        let req = Term::Tuple(vec![atom(b"write_file_info"), path_binary("f"), info]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::WriteFileInfo { info: None, .. }
+        ));
+    }
+
+    #[test]
+    fn decode_write_file_info_calendar_under_posix_is_badarg() {
+        let cal = Term::Tuple(vec![
+            Term::Tuple(vec![
+                Term::Integer(2021),
+                Term::SmallInteger(6),
+                Term::SmallInteger(15),
+            ]),
+            Term::Tuple(vec![
+                Term::SmallInteger(0),
+                Term::SmallInteger(0),
+                Term::SmallInteger(0),
+            ]),
+        ]);
+        let u = || atom(b"undefined");
+        let info = file_info(u(), cal, u(), u(), u(), u());
+        let req = Term::Tuple(vec![
+            atom(b"write_file_info"),
+            path_binary("f"),
+            info,
+            time_opts(b"posix"),
+        ]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::WriteFileInfo { info: None, .. }
+        ));
+    }
+
+    #[test]
+    fn decode_write_file_info_unknown_time_atom_is_badarg() {
+        let u = || atom(b"undefined");
+        let info = file_info(u(), u(), u(), Term::Integer(0o600), u(), u());
+        let req = Term::Tuple(vec![
+            atom(b"write_file_info"),
+            path_binary("f"),
+            info,
+            time_opts(b"bogus"),
+        ]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::WriteFileInfo { info: None, .. }
+        ));
+    }
+
+    #[test]
+    fn decode_write_file_info_non_integer_mode_is_badarg() {
+        // mode is an atom, not an integer -> badarg.
+        let u = || atom(b"undefined");
+        let info = file_info(u(), u(), u(), atom(b"rwx"), u(), u());
+        let req = Term::Tuple(vec![atom(b"write_file_info"), path_binary("f"), info]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::WriteFileInfo { info: None, .. }
+        ));
+    }
+
+    #[test]
+    fn decode_write_file_info_out_of_range_calendar_is_badarg() {
+        let cal = Term::Tuple(vec![
+            Term::Tuple(vec![
+                Term::Integer(2021),
+                Term::SmallInteger(13), // invalid month
+                Term::SmallInteger(15),
+            ]),
+            Term::Tuple(vec![
+                Term::SmallInteger(0),
+                Term::SmallInteger(0),
+                Term::SmallInteger(0),
+            ]),
+        ]);
+        let u = || atom(b"undefined");
+        let info = file_info(u(), cal, u(), u(), u(), u());
+        let req = Term::Tuple(vec![atom(b"write_file_info"), path_binary("f"), info]);
+        assert!(matches!(
+            decode_request(&req).unwrap(),
+            FileRequest::WriteFileInfo { info: None, .. }
+        ));
     }
 }
