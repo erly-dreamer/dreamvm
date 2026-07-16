@@ -155,7 +155,7 @@ impl Scheduler {
     /// publish an application-controller node-down result for `run_one` to
     /// surface at the next dispatch boundary.
     pub(crate) fn terminate_process_immediately(&mut self, pid: &ErlPid, reason: ExitReason) {
-        if !self.kernel.table.is_alive(pid) {
+        if self.kernel.table.get(pid).is_none() {
             return;
         }
         let reason_term = reason.term_clone(&self.env.atom_table);

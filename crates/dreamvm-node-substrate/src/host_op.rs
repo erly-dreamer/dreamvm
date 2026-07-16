@@ -524,6 +524,31 @@ pub enum HostOp {
         reason: Option<OffHeapTerm>,
     },
 
+    /// Start an orderly exit initiated by the hosted service itself.
+    ///
+    /// The scheduler keeps the process table entry alive and marks it
+    /// `Exiting`. Callback effects queued after this operation therefore run
+    /// before [`Self::CompleteHostedExit`] publishes links and monitors.
+    BeginHostedExit {
+        /// The hosted service pid.
+        pid: Pid,
+        /// The exact exit reason retained for the completion operation.
+        reason: OffHeapTerm,
+    },
+
+    /// Finish an orderly hosted-service exit.
+    ///
+    /// The drive task queues this only after `terminate` returns. Because it
+    /// uses the same FIFO lane as callback sends and timer operations, the
+    /// scheduler applies those cleanup effects before removing the process and
+    /// publishing `EXIT` and `DOWN`.
+    CompleteHostedExit {
+        /// The hosted service pid.
+        pid: Pid,
+        /// The exact reason used for link and monitor propagation.
+        reason: OffHeapTerm,
+    },
+
     /// Establish a monitor from `from` to `target`, recorded under `ref_`.
     ///
     /// The host mints `ref_` before queueing this operation. Synchronous hosts

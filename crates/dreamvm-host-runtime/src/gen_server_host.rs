@@ -20,7 +20,7 @@ use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender, SubstrateError};
 use dreamvm_process::{
     PendingMessage, PendingMessageTracker, PendingWorkLimits, PidGenerator, SpawnOpts,
 };
-use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+use dreamvm_rust_process::{ExitDisposition, RustProcess, spawn_rust_process};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::OffHeapTerm;
 use dreamvm_term::Term as DreamTerm;
@@ -112,10 +112,18 @@ impl RustProcess for SupervisedGenServer {
         Vec::new()
     }
 
-    fn handle_exit(&mut self, reason: DreamTerm) {
-        let _ = self.inbound_tx.send(GenServerInboundEvent::Exit(
-            dreamvm_term::OffHeapTerm::detach(&reason),
-        ));
+    fn handle_exit(&mut self, reason: DreamTerm) -> ExitDisposition {
+        if self
+            .inbound_tx
+            .send(GenServerInboundEvent::Exit(
+                dreamvm_term::OffHeapTerm::detach(&reason),
+            ))
+            .is_ok()
+        {
+            ExitDisposition::Deferred
+        } else {
+            ExitDisposition::Immediate
+        }
     }
 }
 
@@ -348,7 +356,7 @@ fn abort_prepared_gen_server(sched: &mut Scheduler, prepared: &PreparedGenServer
     if let Some(name_idx) = &prepared.name_idx {
         sched.process_table_mut().unregister_name(name_idx);
     }
-    sched.terminate_process(&prepared.pid, dreamvm_process::ExitReason::Normal);
+    sched.reap_failed_hosted_service_start(&prepared.pid);
 }
 
 fn startup_panic_reason(payload: Box<dyn std::any::Any + Send>) -> EtfTerm {
@@ -425,9 +433,15 @@ pub(crate) trait HostedDriver: Send + 'static {
 
     fn stop_continue(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: EtfTerm, state: Self::State);
 
-    fn terminate_from_vm_exit(atom_table: &AtomTable, reason: DreamTerm, state: Self::State);
+    fn terminate_from_vm_exit(
+        tx: &mut DreamSubstrateTx,
+        pid: &ErlPid,
+        atom_table: &AtomTable,
+        reason: DreamTerm,
+        state: Self::State,
+    );
 
-    fn shutdown(state: Self::State);
+    fn shutdown(tx: &mut DreamSubstrateTx, pid: &ErlPid, state: Self::State);
 }
 
 pub(crate) trait HostedHibernateDriver: HostedDriver {
@@ -655,7 +669,8 @@ impl<G: RawGenServer> GenServer for FacadeAdapter<G> {
     }
 
     fn terminate(reason: EtfTerm, state: Self::State) {
-        G::terminate(reason, state.inner);
+        let mut context = raw::Context::new(&state.reply_router);
+        G::terminate(reason, state.inner, &mut context);
     }
 }
 
@@ -717,18 +732,34 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
     }
 
     fn stop_continue(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: EtfTerm, state: Self::State) {
-        G::terminate(reason.clone(), state.inner);
-        exit_self_or_reclaim(tx, pid, reason);
+        let fenced = begin_hosted_exit_etf(tx, pid, reason.clone());
+        let mut context = raw::Context::new(&state.reply_router);
+        G::terminate(reason.clone(), state.inner, &mut context);
+        if fenced {
+            complete_hosted_exit_etf(tx, pid, reason);
+        }
     }
 
-    fn terminate_from_vm_exit(atom_table: &AtomTable, reason: DreamTerm, state: Self::State) {
+    fn terminate_from_vm_exit(
+        _tx: &mut DreamSubstrateTx,
+        _pid: &ErlPid,
+        atom_table: &AtomTable,
+        reason: DreamTerm,
+        state: Self::State,
+    ) {
         let reason = dream_to_etf(&reason, atom_table)
             .unwrap_or_else(|_| EtfTerm::Atom(Atom::known("shutdown")));
-        G::terminate(reason, state.inner);
+        let mut context = raw::Context::new(&state.reply_router);
+        G::terminate(reason, state.inner, &mut context);
     }
 
-    fn shutdown(state: Self::State) {
-        G::terminate(EtfTerm::Atom(Atom::known("shutdown")), state.inner);
+    fn shutdown(_tx: &mut DreamSubstrateTx, _pid: &ErlPid, state: Self::State) {
+        let mut context = raw::Context::new(&state.reply_router);
+        G::terminate(
+            EtfTerm::Atom(Atom::known("shutdown")),
+            state.inner,
+            &mut context,
+        );
     }
 }
 
@@ -1386,13 +1417,15 @@ async fn drive<D: HostedDriver>(
                 }
             }
             GenServerInboundEvent::Exit(reason) => {
-                D::terminate_from_vm_exit(&atom_table, reason.into_term(), state);
+                let reason = reason.into_term();
+                D::terminate_from_vm_exit(&mut tx, &pid, &atom_table, reason.clone(), state);
+                complete_hosted_exit_term(&mut tx, &pid, reason);
                 return;
             }
         }
     }
 
-    D::shutdown(state);
+    D::shutdown(&mut tx, &pid, state);
 }
 
 /// The hibernating drive loop: [`drive`] plus an idle deadline.
@@ -1475,7 +1508,9 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
                     match D::resume(dormant) {
                         Ok(next_state) => state = next_state,
                         Err(reason) => {
-                            exit_term_or_reclaim(&mut tx, &pid, reason);
+                            if begin_hosted_exit_term(&mut tx, &pid, reason.clone()) {
+                                complete_hosted_exit_term(&mut tx, &pid, reason);
+                            }
                             return;
                         }
                     }
@@ -1499,7 +1534,9 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
                                 // No state to hand `terminate`: the working set is
                                 // exactly what could not be rebuilt. Exit with the
                                 // author's reason and let the supervisor restart.
-                                exit_term_or_reclaim(&mut tx, &pid, reason);
+                                if begin_hosted_exit_term(&mut tx, &pid, reason.clone()) {
+                                    complete_hosted_exit_term(&mut tx, &pid, reason);
+                                }
                                 return;
                             }
                         }
@@ -1528,13 +1565,15 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
                 }
             }
             GenServerInboundEvent::Exit(reason) => {
-                D::terminate_from_vm_exit(&atom_table, reason.into_term(), state);
+                let reason = reason.into_term();
+                D::terminate_from_vm_exit(&mut tx, &pid, &atom_table, reason.clone(), state);
+                complete_hosted_exit_term(&mut tx, &pid, reason);
                 return;
             }
         }
     }
 
-    D::shutdown(state);
+    D::shutdown(&mut tx, &pid, state);
 }
 
 /// What [`serve_one`] leaves behind: the state to keep looping with, or nothing
@@ -1578,8 +1617,11 @@ pub(crate) fn serve_one_raw<G: GenServer>(
         }
         ApplyResult::Hibernate(next) => Served::Hibernate(next),
         ApplyResult::Stop { reason, state } => {
+            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone());
             G::terminate(reason.clone(), state);
-            exit_self_or_reclaim(tx, pid, reason);
+            if fenced {
+                complete_hosted_exit_etf(tx, pid, reason);
+            }
             Served::Stopped
         }
         // OTP gen_server.erl:2511-2516: terminate runs first, and the reply
@@ -1590,6 +1632,7 @@ pub(crate) fn serve_one_raw<G: GenServer>(
             reason,
             state,
         } => {
+            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone());
             let terminate_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 G::terminate(reason.clone(), state);
             }));
@@ -1597,7 +1640,9 @@ pub(crate) fn serve_one_raw<G: GenServer>(
             if let Err(payload) = terminate_result {
                 std::panic::resume_unwind(payload);
             }
-            exit_self_or_reclaim(tx, pid, reason);
+            if fenced {
+                complete_hosted_exit_etf(tx, pid, reason);
+            }
             Served::Stopped
         }
     }
@@ -1625,6 +1670,7 @@ fn serve_one_facade<G: RawGenServer>(
                 "raw_call_conversion_error",
                 error,
                 state.inner,
+                state.reply_router,
             );
         }
     };
@@ -1649,6 +1695,7 @@ fn serve_one_facade<G: RawGenServer>(
                     "raw_reply_conversion_error",
                     error,
                     reply.state,
+                    reply_router,
                 );
             }
             Served::Continue(FacadeState {
@@ -1665,6 +1712,7 @@ fn serve_one_facade<G: RawGenServer>(
                     "raw_reply_conversion_error",
                     error,
                     reply.state,
+                    reply_router,
                 );
             }
             timer.arm(tx, pid, Duration::from_millis(reply.after_ms));
@@ -1682,6 +1730,7 @@ fn serve_one_facade<G: RawGenServer>(
                     "raw_reply_conversion_error",
                     error,
                     reply.state,
+                    reply_router,
                 );
             }
             Served::Hibernate(FacadeState {
@@ -1705,8 +1754,10 @@ fn serve_one_facade<G: RawGenServer>(
             reply_router,
         }),
         raw::CallReply::Stop(reply) => {
+            let fenced = begin_hosted_exit_etf(tx, pid, reply.reason.clone());
             let terminate_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                G::terminate(reply.reason.clone(), reply.state);
+                let mut context = raw::Context::new(&reply_router);
+                G::terminate(reply.reason.clone(), reply.state, &mut context);
             }));
             if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
             {
@@ -1719,12 +1770,18 @@ fn serve_one_facade<G: RawGenServer>(
             if let Err(payload) = terminate_result {
                 std::panic::resume_unwind(payload);
             }
-            exit_self_or_reclaim(tx, pid, reply.reason);
+            if fenced {
+                complete_hosted_exit_etf(tx, pid, reply.reason);
+            }
             Served::Stopped
         }
         raw::CallReply::StopNoReply { reason, state } => {
-            G::terminate(reason.clone(), state);
-            exit_self_or_reclaim(tx, pid, reason);
+            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone());
+            let mut context = raw::Context::new(&reply_router);
+            G::terminate(reason.clone(), state, &mut context);
+            if fenced {
+                complete_hosted_exit_etf(tx, pid, reason);
+            }
             Served::Stopped
         }
     }
@@ -1777,6 +1834,7 @@ fn stop_for_term_conversion<G: RawGenServer>(
     reason_tag: &'static str,
     error: dreamvm_etf::EtfError,
     state: G::State,
+    reply_router: raw::ReplyRouter,
 ) -> Served<FacadeState<G>> {
     let (callback_reason, vm_reason) = match error {
         dreamvm_etf::EtfError::AtomTableCapExceeded => (
@@ -1797,25 +1855,45 @@ fn stop_for_term_conversion<G: RawGenServer>(
             )
         }
     };
-    G::terminate(callback_reason, state);
-    exit_term_or_reclaim(tx, pid, vm_reason);
+    let fenced = begin_hosted_exit_term(tx, pid, vm_reason.clone());
+    let mut context = raw::Context::new(&reply_router);
+    G::terminate(callback_reason, state, &mut context);
+    if fenced {
+        complete_hosted_exit_term(tx, pid, vm_reason);
+    }
     Served::Stopped
 }
 
-/// Exit a hosted process with its callback-owned reason, or at least reclaim
-/// the backing pid if that ETF value cannot cross the DREAM term boundary.
-///
-/// The ordinary path queues the exact reason. The fallback is deliberately
-/// only a lifecycle fail-safe: atom quotas and other conversion failures must
-/// not leave a live pid whose drive task has already returned.
-fn exit_self_or_reclaim(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: EtfTerm) {
-    if tx.exit(pid.clone(), reason).is_err() {
+fn begin_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: EtfTerm) -> bool {
+    if tx.begin_hosted_exit_etf(pid.clone(), reason).is_err() {
         tx.terminate_local(pid);
+        false
+    } else {
+        true
     }
 }
 
-pub(crate) fn exit_term_or_reclaim(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: DreamTerm) {
-    if tx.exit_term(pid.clone(), reason).is_err() {
+fn complete_hosted_exit_etf(tx: &mut DreamSubstrateTx, pid: &ErlPid, reason: EtfTerm) {
+    let _ = tx.complete_hosted_exit_etf(pid.clone(), reason);
+}
+
+pub(crate) fn begin_hosted_exit_term(
+    tx: &mut DreamSubstrateTx,
+    pid: &ErlPid,
+    reason: DreamTerm,
+) -> bool {
+    if tx.begin_hosted_exit(pid.clone(), reason).is_err() {
         tx.terminate_local(pid);
+        false
+    } else {
+        true
     }
+}
+
+pub(crate) fn complete_hosted_exit_term(
+    tx: &mut DreamSubstrateTx,
+    pid: &ErlPid,
+    reason: DreamTerm,
+) {
+    let _ = tx.complete_hosted_exit(pid.clone(), reason);
 }

@@ -24,8 +24,8 @@ use dreamvm_node_substrate::{
 use dreamvm_process::signal_queue::SystemTaskKind;
 use dreamvm_process::signal_queue::{Signal, down_message_with_object};
 use dreamvm_process::{
-    ExitReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef, ProcessStatus, ProcessTable,
-    RegName, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
+    ExitReason, ExitStatusReason, MailboxAwaitResolution, MailboxAwaitState, MonitorRef,
+    ProcessStatus, ProcessTable, RegName, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
 use dreamvm_resources::{ResourceOwner, ResourceOwnerRegistry};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
@@ -330,6 +330,21 @@ impl ProcessKernel {
         if !self.table.is_alive(pid) {
             return;
         }
+        if !reason.is_kill() && self.begin_hosted_exit(pid, &reason) {
+            return;
+        }
+        let reason_term = reason.term_clone(self.table.atom_table());
+        self.terminate_native_home(pid, reason_term);
+        self.exit_process(pid, reason);
+    }
+
+    /// Reap a hosted-service reservation whose drive task never started.
+    #[doc(hidden)]
+    pub fn reap_failed_hosted_service_start(&mut self, pid: &ErlPid) {
+        if self.table.get(pid).is_none() {
+            return;
+        }
+        let reason = ExitReason::Normal;
         let reason_term = reason.term_clone(self.table.atom_table());
         self.terminate_native_home(pid, reason_term);
         self.exit_process(pid, reason);
@@ -774,10 +789,51 @@ impl ProcessKernel {
             .collect()
     }
 
+    /// Start a fenced hosted-service exit when `pid` owns an asynchronous
+    /// termination callback.
+    ///
+    /// The process becomes observably `Exiting` before its terminal event is
+    /// delivered. The drive task later queues `CompleteHostedExit` on the same
+    /// FIFO lane as its cleanup effects. Hosts without that protocol return
+    /// `false` and continue through immediate teardown.
+    pub(crate) fn begin_hosted_exit(&mut self, pid: &ErlPid, reason: &ExitReason) -> bool {
+        if !self.rust_hosts.iter().any(|host| host.pid() == pid) {
+            return false;
+        }
+        if let Some(process) = self.table.get_mut(pid) {
+            process.status = ProcessStatus::Exiting(ExitStatusReason {
+                is_normal: reason.is_normal(),
+            });
+        } else {
+            return false;
+        }
+        let reason_term = reason.term_clone(self.table.atom_table());
+        let mut deferred = false;
+        for host in self.rust_hosts.iter_mut().filter(|host| host.pid() == pid) {
+            deferred |= matches!(
+                host.exit(reason_term.clone()),
+                dreamvm_rust_process::ExitDisposition::Deferred
+            );
+        }
+        self.rust_hosts.retain(|host| !host.is_closed());
+        deferred
+    }
+
+    /// Mark a callback-requested hosted exit before applying its cleanup
+    /// effects. The drive task is already running `terminate`, so this path
+    /// does not send a second terminal event.
+    pub(crate) fn mark_hosted_exit(&mut self, pid: &ErlPid, reason: &ExitReason) {
+        if let Some(process) = self.table.get_mut(pid) {
+            process.status = ProcessStatus::Exiting(ExitStatusReason {
+                is_normal: reason.is_normal(),
+            });
+        }
+    }
+
     /// Notify a native host of process exit and release closed host drivers.
     pub(crate) fn notify_rust_host_exit(&mut self, pid: &ErlPid, reason: Term) {
         for host in self.rust_hosts.iter_mut().filter(|host| host.pid() == pid) {
-            host.exit(reason.clone());
+            let _ = host.exit(reason.clone());
         }
         self.rust_hosts.retain(|host| !host.is_closed());
     }
@@ -1120,12 +1176,28 @@ impl ProcessKernel {
                 self.table.unregister_name(&AtomIndex::pack(name, 0, 0));
             }
             HostOp::TerminateLocal { pid, reason } => {
-                self.exit_process(
-                    &pid,
-                    reason.map_or(ExitReason::Normal, |term| {
-                        ExitReason::from_exit_term(term.into_term())
-                    }),
-                );
+                let reason = reason.map_or(ExitReason::Normal, |term| {
+                    ExitReason::from_exit_term(term.into_term())
+                });
+                let reason_term = reason.term_clone(self.table.atom_table());
+                self.terminate_native_home(&pid, reason_term);
+                self.exit_process(&pid, reason);
+            }
+            HostOp::BeginHostedExit { pid, reason } => {
+                let reason = ExitReason::from_exit_term(reason.into_term());
+                self.mark_hosted_exit(&pid, &reason);
+            }
+            HostOp::CompleteHostedExit { pid, reason } => {
+                if !matches!(
+                    self.table.get(&pid).map(|process| &process.status),
+                    Some(ProcessStatus::Exiting(_))
+                ) {
+                    return;
+                }
+                let reason = ExitReason::from_exit_term(reason.into_term());
+                let reason_term = reason.term_clone(self.table.atom_table());
+                self.terminate_native_home(&pid, reason_term);
+                self.exit_process(&pid, reason);
             }
             HostOp::Monitor {
                 from,
@@ -1559,7 +1631,7 @@ impl ProcessKernel {
                 crate::spawn_child::SpawnChildRequestKind::Reap { pid } => {
                     let killed = Term::atom(erly_symbols::Atom::known("killed"));
                     for host in self.rust_hosts.iter_mut().filter(|host| host.pid() == &pid) {
-                        host.exit(killed.clone());
+                        let _ = host.exit(killed.clone());
                     }
                     self.rust_hosts.retain(|host| !host.is_closed());
                     self.fibers.remove(&pid);
@@ -1723,6 +1795,10 @@ impl ProcessKernel {
                         )
                     };
                     if died {
+                        if !cascade_reason.is_kill() && self.begin_hosted_exit(pid, &cascade_reason)
+                        {
+                            continue;
+                        }
                         let reason_term = cascade_reason.term_clone(&self.atom_table);
                         self.notify_rust_host_exit(pid, reason_term);
                         self.exit_process(pid, cascade_reason);
@@ -1747,6 +1823,9 @@ impl ProcessKernel {
                         }
                         self.table.trace_message_enqueued(pid, &message);
                     } else if !reason.is_normal() {
+                        if !reason.is_kill() && self.begin_hosted_exit(pid, &reason) {
+                            continue;
+                        }
                         self.notify_rust_host_exit(pid, reason_term);
                         self.exit_process(pid, reason);
                     }

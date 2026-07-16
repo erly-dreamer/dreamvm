@@ -44,7 +44,7 @@ use dreamvm_sched::Scheduler;
 use crate::HibernateAfter;
 use crate::gen_server_host::{
     ContinueControl, HostedDriver, HostedHibernateDriver, ReceiveTimeout, Served,
-    exit_term_or_reclaim,
+    begin_hosted_exit_term, complete_hosted_exit_term,
 };
 use crate::hibernate::Hibernate;
 
@@ -723,7 +723,10 @@ pub trait TypedGenServer: Send + Sized + 'static {
     }
 
     /// Called when the service is stopping. `reason` is an open exit term.
-    fn terminate(self, _reason: OwnedTerm) {}
+    ///
+    /// Effects queued through `context` are applied before links and monitors
+    /// observe the process exit.
+    fn terminate(self, _reason: OwnedTerm, _context: &mut ServiceContext<'_>) {}
 }
 
 /// State compaction for a typed service that can hibernate.
@@ -778,7 +781,8 @@ impl<T: TypedGenServer> GenServer for TypedAdapter<T> {
         let reason = dreamvm_etf::etf_to_dream_unindexed(&reason)
             .map(|term| OwnedTerm::from_raw(&term))
             .unwrap_or_else(|_| OwnedTerm::encode_owned(Atom::known("shutdown")));
-        state.service.terminate(reason);
+        let mut context = ServiceContext::new(&state.reply_router);
+        state.service.terminate(reason, &mut context);
     }
 
     fn handle_call(
@@ -900,14 +904,25 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
         unreachable!("typed services do not expose init continue callbacks")
     }
 
-    fn terminate_from_vm_exit(_atom_table: &AtomTable, reason: DreamTerm, state: Self::State) {
-        state.service.terminate(OwnedTerm::from_raw(&reason));
-    }
-
-    fn shutdown(state: Self::State) {
+    fn terminate_from_vm_exit(
+        _tx: &mut DreamSubstrateTx,
+        _pid: &ErlPid,
+        _atom_table: &AtomTable,
+        reason: DreamTerm,
+        state: Self::State,
+    ) {
+        let mut context = ServiceContext::new(&state.reply_router);
         state
             .service
-            .terminate(OwnedTerm::encode_owned(Atom::known("shutdown")));
+            .terminate(OwnedTerm::from_raw(&reason), &mut context);
+    }
+
+    fn shutdown(_tx: &mut DreamSubstrateTx, _pid: &ErlPid, state: Self::State) {
+        let mut context = ServiceContext::new(&state.reply_router);
+        state.service.terminate(
+            OwnedTerm::encode_owned(Atom::known("shutdown")),
+            &mut context,
+        );
     }
 }
 
@@ -1382,19 +1397,24 @@ fn apply_call_dispatch<T: TypedGenServer>(
             reply,
         } => {
             let exit_reason = reason.clone().into_raw();
+            let fenced = begin_hosted_exit_term(tx, pid, exit_reason.clone());
             // OTP gen_server.erl runs terminate first and sends the reply in an
             // `after` clause. Preserve that guarantee without swallowing a Rust
             // panic: the outer process boundary still owns panic containment
             // and the resulting exit reason.
-            let termination =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.terminate(reason)));
+            let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut context = ServiceContext::new(&reply_router);
+                state.terminate(reason, &mut context)
+            }));
             if let Some((context, reply)) = reply {
                 let _ = tx.reply_term(context.reply_to, reply);
             }
             if let Err(payload) = termination {
                 std::panic::resume_unwind(payload);
             }
-            exit_term_or_reclaim(tx, pid, exit_reason);
+            if fenced {
+                complete_hosted_exit_term(tx, pid, exit_reason);
+            }
             Served::Stopped
         }
         TypedCallDispatch::Unmatched { .. } => {
@@ -1429,8 +1449,12 @@ fn apply_action<T: TypedGenServer>(
         }),
         TypedAction::Stop { reason } => {
             let exit_reason = reason.clone().into_raw();
-            service.terminate(reason);
-            exit_term_or_reclaim(tx, pid, exit_reason);
+            let fenced = begin_hosted_exit_term(tx, pid, exit_reason.clone());
+            let mut context = ServiceContext::new(&reply_router);
+            service.terminate(reason, &mut context);
+            if fenced {
+                complete_hosted_exit_term(tx, pid, exit_reason);
+            }
             Served::Stopped
         }
     }

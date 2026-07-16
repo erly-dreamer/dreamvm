@@ -229,7 +229,7 @@ impl GenServer for PanickingTerminate {
         InfoReply::Continue { state }
     }
 
-    fn terminate(_reason: EtfTerm, _state: Self::State) {
+    fn terminate(_reason: EtfTerm, _state: Self::State, _: &mut Ctx<'_>) {
         panic!("termination callback failed");
     }
 }

@@ -70,24 +70,6 @@ covers application startup and metric shapes only.
 Owner: native service runtime and `os_mon` compatibility in the
 [interop buildout](../process/backlog.md#1-the-interop-buildout).
 
-### Hosted-service termination needs a completion fence
-
-A normal hosted-service exit currently removes the process and publishes its
-`DOWN` before the drive task is guaranteed to finish `terminate`. A termination
-callback therefore cannot promise that cleanup messages or timer cancellations
-are ordered before observers see the process exit.
-
-Graceful exit needs two phases. Mark the process exiting and deliver its final
-event first; after `terminate` returns, enqueue its cleanup effects and a final
-completion operation on the same host-effect lane. Only that completion should
-remove the process and publish links and monitors. Untrappable kills, callback
-panics, and process-isolation escape paths still need an immediate teardown
-path. Until this fence exists, callback effect contexts are deliberately absent
-from `terminate`.
-
-Owner: hosted-service lifecycle in `dreamvm-host-runtime` and
-`dreamvm-sched`.
-
 ### Assembly is not hermetic; development coverage is incomplete
 
 Runtime inspection is self-contained: `dreamvm doctor` validates the selected

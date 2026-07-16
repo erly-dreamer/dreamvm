@@ -1206,7 +1206,7 @@ impl TypedGenServer for PanickingTerminate {
     type Cast = NoMessage;
     type Info = NoMessage;
 
-    fn terminate(self, _reason: OwnedTerm) {
+    fn terminate(self, _reason: OwnedTerm, _: &mut SvcCtx<'_>) {
         panic!("typed terminate fixture");
     }
 }

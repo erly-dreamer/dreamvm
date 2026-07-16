@@ -155,7 +155,7 @@ impl TypedGenServer for DefaultForeignPolicy {
     type Cast = NoMessage;
     type Info = NoMessage;
 
-    fn terminate(self, reason: OwnedTerm) {
+    fn terminate(self, reason: OwnedTerm, _: &mut SvcCtx<'_>) {
         *self.terminated.lock().expect("termination probe lock") = Some(reason);
     }
 }
@@ -364,6 +364,52 @@ impl HandleCall<Ping> for StartedEffects {
     }
 }
 
+struct TerminationEffects {
+    observer: ErlPid,
+    timer: Option<ErlRef>,
+    published_timer: Arc<Mutex<Option<ErlRef>>>,
+}
+
+impl TypedGenServer for TerminationEffects {
+    type Calls = NoMessage;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn started(&mut self, context: &mut SvcCtx<'_>) -> TypedAction {
+        let timer = context
+            .send_after(self.observer.clone(), Duration::from_secs(60), 99_i64)
+            .expect("termination probe timer queues");
+        *self.published_timer.lock().expect("timer probe lock") = Some(timer.clone());
+        self.timer = Some(timer);
+        context
+            .send(self.observer.clone(), 1_i64)
+            .expect("ready notification queues");
+        TypedAction::Continue
+    }
+
+    fn terminate(mut self, _reason: OwnedTerm, context: &mut SvcCtx<'_>) {
+        let timer = self.timer.take().expect("started installed a timer");
+        context
+            .cancel_timer(&timer)
+            .expect("termination cancellation queues");
+        context
+            .send(self.observer, 7_i64)
+            .expect("termination cleanup notification queues");
+    }
+}
+
+struct TerminationPanic;
+
+impl TypedGenServer for TerminationPanic {
+    type Calls = NoMessage;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn terminate(self, _reason: OwnedTerm, _context: &mut SvcCtx<'_>) {
+        panic!("termination callback failed");
+    }
+}
+
 // ===========================================================================
 // A service whose state renders for get_state (Inspect + inspect_state).
 // ===========================================================================
@@ -504,6 +550,14 @@ fn poll_reply(
     None
 }
 
+fn pop_message(sched: &mut Scheduler, pid: &ErlPid) -> Option<DreamTerm> {
+    let process = sched.process_table_mut().get_mut(pid)?;
+    match process.inbox.try_receive(|_| true) {
+        dreamvm_mailbox::RecvResult::Consumed(message) => Some(message),
+        _ => None,
+    }
+}
+
 /// The `{add, A, B}` request term a hand-written Elixir/Erlang caller would send
 /// (the tagged tuple `#[term(tuple)]` `Add` encodes to). Built by hand -- NOT
 /// via the codec -- so this genuinely stands in for a non-Rust caller.
@@ -577,6 +631,138 @@ fn started_runs_before_first_mailbox_and_its_effects_keep_fifo_order() {
     );
     let reply = poll_reply(&mut sched, &caller, &mref, 400).expect("typed reply");
     assert_eq!(reply.as_int(), Some(12));
+}
+
+#[test]
+fn termination_effects_finish_before_down_is_published() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let observer = spawn_caller(&mut sched);
+    let published_timer = Arc::new(Mutex::new(None));
+    let pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("termination_effects"),
+        TerminationEffects {
+            observer: observer.clone(),
+            timer: None,
+            published_timer: Arc::clone(&published_timer),
+        },
+        rt.handle(),
+    )
+    .expect("spawn termination-effect probe");
+
+    let mut ready = false;
+    for _ in 0..400 {
+        let _ = sched.run_one();
+        if pop_message(&mut sched, &observer).is_some_and(|message| message.as_int() == Some(1)) {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(ready, "started callback publishes its readiness effect");
+    let timer = published_timer
+        .lock()
+        .expect("timer probe lock")
+        .clone()
+        .expect("started callback publishes its timer ref");
+
+    let monitor = ErlRef::new(atom(NODE), 0, &[91_000, 0, 0]).expect("monitor ref");
+    assert!(
+        sched
+            .process_table_mut()
+            .monitor(&observer, &pid, monitor.clone())
+            .is_some(),
+        "observer installs a live monitor"
+    );
+
+    sched.terminate_process(&pid, ExitReason::Normal);
+    assert!(
+        matches!(
+            sched
+                .process_table()
+                .get(&pid)
+                .map(|process| &process.status),
+            Some(ProcessStatus::Exiting(_))
+        ),
+        "orderly exit retains an Exiting process until terminate completes"
+    );
+    assert!(
+        pop_message(&mut sched, &observer).is_none(),
+        "DOWN is not published when the terminal callback is merely scheduled"
+    );
+
+    let mut observed = Vec::new();
+    for _ in 0..400 {
+        let _ = sched.run_one();
+        while let Some(message) = pop_message(&mut sched, &observer) {
+            observed.push(message);
+        }
+        if sched.process_table().get(&pid).is_none() && observed.len() >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    assert_eq!(
+        observed.len(),
+        2,
+        "cleanup send and monitor DOWN should be the only observer messages: {observed:?}"
+    );
+    assert_eq!(observed[0].as_int(), Some(7), "cleanup send precedes DOWN");
+    assert!(
+        matches!(observed[1].view(), ReprView::Tuple(fields)
+            if fields.len() == 5
+                && fields[0].as_atom().is_some_and(|atom| atom.atom().as_str() == "DOWN")
+                && matches!(fields[1].view(), ReprView::Ref(reference) if reference.inner() == &monitor)),
+        "the monitor notification follows the cleanup message: {observed:?}"
+    );
+    assert!(
+        sched
+            .process_table_mut()
+            .access_native_timer(&timer, false)
+            .is_none(),
+        "termination cancellation is applied before DOWN becomes observable"
+    );
+}
+
+#[test]
+fn kill_and_termination_panics_bypass_the_orderly_completion_fence() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let killed = spawn_typed_gen_server(
+        &mut sched,
+        atom("killed_service"),
+        TrappingTypedService,
+        rt.handle(),
+    )
+    .expect("spawn killed service");
+    sched.terminate_process(&killed, ExitReason::Kill);
+    assert!(
+        sched.process_table().get(&killed).is_none(),
+        "untrappable kill removes the process synchronously without waiting for terminate"
+    );
+
+    let panicking = spawn_typed_gen_server(
+        &mut sched,
+        atom("panicking_terminate"),
+        TerminationPanic,
+        rt.handle(),
+    )
+    .expect("spawn panicking service");
+    sched.terminate_process(&panicking, ExitReason::Normal);
+    for _ in 0..400 {
+        let _ = sched.run_one();
+        if sched.process_table().get(&panicking).is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        sched.process_table().get(&panicking).is_none(),
+        "a terminate panic takes the immediate contained-panic teardown path"
+    );
 }
 
 #[test]

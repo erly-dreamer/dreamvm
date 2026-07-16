@@ -182,8 +182,9 @@ that cannot be answered from host-owned state. An idle scheduler is notified
 when new effects arrive.
 
 Raw and typed gen-server callbacks receive a borrowed effect context after the
-service pid is live. It exposes that pid, sends, and explicit one-shot timers
-without lending the callback a scheduler, substrate handle, or runtime handle.
+service pid is live, including during orderly termination. It exposes that pid,
+sends, and explicit one-shot timers without lending the callback a scheduler,
+substrate handle, or runtime handle.
 Each operation queues directly on the service's ordered `HostOp` lane and never
 waits for scheduler acknowledgement. The context is neither cloneable nor
 `Send`/`Sync`, so service state and detached work cannot retain it. Raw `init`
@@ -307,6 +308,11 @@ For a stop-with-reply result, DREAM runs `terminate` first and always attempts
 the promised reply, matching OTP's `try ... after` ordering. A termination
 panic then resumes so monitors, links, and supervisors observe the callback
 failure rather than the requested stop reason.
+An orderly exit keeps the process in `Exiting` while `terminate` runs. Cleanup
+sends, timer cancellation, the promised reply, and the final completion use one
+FIFO host-effect lane; only completion removes the pid and publishes links or
+monitors. Untrappable kill and contained-panic paths still tear down
+immediately.
 `ServiceSpec::typed` describes codec-driven request, cast, and info protocols
 without changing that lifecycle. Both paths share the receive, timeout,
 hibernation, system-message, and shutdown drivers.

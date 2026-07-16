@@ -4,8 +4,8 @@
 //! Tokio. Dropping their raw `JoinHandle` would make a panic disappear, leaving
 //! peers with a closed channel or a caller waiting for its timeout.
 //! [`spawn_supervised`] owns that handle in a watcher task, records a structured
-//! error, and can turn the panic into the backing process's ordinary
-//! `{rust_panic, Message}` exit.
+//! error, and can turn panic or cancellation into the backing process's
+//! ordinary lifecycle exit.
 //!
 //! This is not a restart supervisor. Restart policy remains with the ordinary
 //! BEAM supervision tree. When a task has a backing pid, [`HostExitRoute`]
@@ -47,13 +47,15 @@ pub(crate) struct HostTaskPanic {
 /// Owns the task's `JoinHandle` in a sibling watcher task: when the task ends
 /// in a panic, [`report`] fires (a structured `error!` log, plus the test hook)
 /// rather than the panic vanishing into a dropped handle. Normal completion and
-/// runtime-shutdown cancellation stay quiet.
+/// runtime-shutdown cancellation stays log-quiet.
 ///
 /// When `exit_route` is `Some`, a panic also pushes
 /// [`HostOp::TerminateLocal`] carrying `{rust_panic, Msg}`, so the scheduler
 /// exits the backing BEAM pid abnormally and its linked or monitoring peers see
-/// a reason. `None` keeps the log-only behaviour. Normal
-/// completion and cancellation never push an exit op regardless of the route.
+/// a reason. `None` keeps the log-only behaviour. Normal completion never
+/// pushes an exit op. Cancellation with a backing pid requests immediate
+/// normal teardown because no future remains that could finish an orderly
+/// completion fence.
 pub(crate) fn spawn_supervised<F>(
     runtime: &Handle,
     service: &'static str,
@@ -92,8 +94,17 @@ pub(crate) fn spawn_supervised<F>(
                     });
                 }
             }
-            // Cancelled: the task was aborted (runtime shutdown). Not a fault.
-            Err(_cancelled) => {}
+            // Cancellation is not a callback fault, so it stays log-quiet. A
+            // BEAM-visible task still has to release its pid immediately: no
+            // future remains which could send the orderly completion fence.
+            Err(_cancelled) => {
+                if let Some(route) = exit_route {
+                    let _ = route.host_op_tx.send(HostOp::TerminateLocal {
+                        pid: route.pid,
+                        reason: None,
+                    });
+                }
+            }
         }
     });
 }

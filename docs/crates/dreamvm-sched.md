@@ -119,6 +119,10 @@ routes, and resources, applies application policy and tracing, revokes resource
 owners, and only then removes the process. The native-only kernel performs the
 matching subset it owns. Native host panics arrive as `DriveOutcome` values so
 the host cannot bypass that policy by removing itself while being driven.
+An orderly hosted-service exit is two-phase: the scheduler marks the process
+`Exiting`, the off-thread driver runs `terminate`, and a completion operation on
+the same FIFO lane as callback effects performs removal and publishes links and
+monitors. Kill and contained-panic paths remain immediate.
 
 ## Composition
 

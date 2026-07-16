@@ -571,7 +571,11 @@ pub trait GenServer: Send + 'static {
     }
 
     /// Run just before the service stops.
-    fn terminate(_reason: EtfTerm, _state: Self::State) {}
+    ///
+    /// Effects queued through `context` are applied before links and monitors
+    /// observe the process exit. This makes cleanup notifications and timer
+    /// cancellation part of the service's orderly termination boundary.
+    fn terminate(_reason: EtfTerm, _state: Self::State, _context: &mut Context<'_>) {}
 }
 
 /// A raw service whose working state can be compacted while it is idle.

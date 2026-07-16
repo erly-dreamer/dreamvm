@@ -580,11 +580,12 @@ impl DriveRustProcess for FileDeviceDriver {
         }
     }
 
-    fn exit(&mut self, _reason: DreamTerm) {
+    fn exit(&mut self, _reason: DreamTerm) -> dreamvm_rust_process::ExitDisposition {
         // The gen_server host carrying the same supervisor pid owns callback
         // reason delivery. Reap this companion device driver with it; dropping
         // the boxed driver closes its tokio-bound sender.
         self.closed = true;
+        dreamvm_rust_process::ExitDisposition::Immediate
     }
 
     fn is_closed(&self) -> bool {

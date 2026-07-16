@@ -334,6 +334,50 @@ impl DreamSubstrateTx {
         })
     }
 
+    /// Mark a callback-requested hosted-service exit before cleanup effects.
+    #[doc(hidden)]
+    pub fn begin_hosted_exit(&mut self, pid: Pid, reason: DreamTerm) -> Result<(), SubstrateError> {
+        self.push(HostOp::BeginHostedExit {
+            pid,
+            reason: OffHeapTerm::detach(&reason),
+        })
+    }
+
+    /// ETF-boundary form of [`Self::begin_hosted_exit`].
+    #[doc(hidden)]
+    pub fn begin_hosted_exit_etf(
+        &mut self,
+        pid: Pid,
+        reason: EtfTerm,
+    ) -> Result<(), SubstrateError> {
+        let reason = self.to_dream(&reason)?;
+        self.begin_hosted_exit(pid, reason)
+    }
+
+    /// Complete a hosted-service exit after its termination callback returns.
+    #[doc(hidden)]
+    pub fn complete_hosted_exit(
+        &mut self,
+        pid: Pid,
+        reason: DreamTerm,
+    ) -> Result<(), SubstrateError> {
+        self.push(HostOp::CompleteHostedExit {
+            pid,
+            reason: OffHeapTerm::detach(&reason),
+        })
+    }
+
+    /// ETF-boundary form of [`Self::complete_hosted_exit`].
+    #[doc(hidden)]
+    pub fn complete_hosted_exit_etf(
+        &mut self,
+        pid: Pid,
+        reason: EtfTerm,
+    ) -> Result<(), SubstrateError> {
+        let reason = self.to_dream(&reason)?;
+        self.complete_hosted_exit(pid, reason)
+    }
+
     fn wait_for_timer(
         reply: std::sync::mpsc::Receiver<SubstrateTimerOutcome>,
     ) -> Result<SubstrateTimerOutcome, SubstrateError> {

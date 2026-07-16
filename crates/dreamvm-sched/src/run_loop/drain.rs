@@ -2870,6 +2870,22 @@ impl Scheduler {
                 self.terminate_process_immediately(&pid, exit_reason);
             }
 
+            HostOp::BeginHostedExit { pid, reason } => {
+                let reason = term_to_exit_reason_sched(reason.into_term());
+                self.kernel.mark_hosted_exit(&pid, &reason);
+            }
+
+            HostOp::CompleteHostedExit { pid, reason } => {
+                if !matches!(
+                    self.kernel.table.get(&pid).map(|process| &process.status),
+                    Some(ProcessStatus::Exiting(_))
+                ) {
+                    return;
+                }
+                let reason = term_to_exit_reason_sched(reason.into_term());
+                self.terminate_process_immediately(&pid, reason);
+            }
+
             HostOp::Monitor {
                 from,
                 target,

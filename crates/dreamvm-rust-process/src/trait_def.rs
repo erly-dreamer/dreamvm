@@ -3,6 +3,16 @@
 use dreamvm_process::PendingMessageTracker;
 use dreamvm_term::Term;
 
+/// Whether a native host has finished its VM-side exit callback.
+#[must_use = "a deferred exit must keep the process table entry until its completion effect"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitDisposition {
+    /// The scheduler may remove the process immediately.
+    Immediate,
+    /// The host will queue a completion effect after asynchronous cleanup.
+    Deferred,
+}
+
 // ---------------------------------------------------------------------------
 // RustProcess
 // ---------------------------------------------------------------------------
@@ -67,13 +77,18 @@ pub trait RustProcess: Send + Sync + 'static {
     ///   is known to be async-aware (e.g. a `tokio::spawn` context).
     fn handle_message(&mut self, msg: Term) -> Vec<Term>;
 
-    /// Called immediately before a fatal VM-side exit tears this native
-    /// process down.
+    /// Called immediately before a VM-side exit tears this native process
+    /// down.
     ///
     /// `reason` is the exact BEAM exit-reason term the process table uses for
     /// link and monitor propagation. Most native processes need no lifecycle
     /// callback, so the default is a no-op. Hosted behaviours use this hook to
     /// deliver the reason to their asynchronous drive task before the resource
-    /// is closed.
-    fn handle_exit(&mut self, _reason: Term) {}
+    /// is closed. Return [`ExitDisposition::Deferred`] only when that task will
+    /// queue an exit-completion effect after its cleanup has finished.
+    /// Untrappable kill and contained-panic teardown may ignore the disposition
+    /// and remove the process immediately.
+    fn handle_exit(&mut self, _reason: Term) -> ExitDisposition {
+        ExitDisposition::Immediate
+    }
 }

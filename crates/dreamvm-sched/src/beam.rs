@@ -2033,7 +2033,16 @@ impl Scheduler {
     /// ports, ETS, resources, application policy, and exit tracing.
     #[doc(hidden)]
     pub fn terminate_process(&mut self, pid: &ErlPid, reason: ExitReason) {
+        if !reason.is_kill() && self.kernel.begin_hosted_exit(pid, &reason) {
+            return;
+        }
         self.terminate_process_immediately(pid, reason);
+    }
+
+    /// Reap a hosted-service reservation whose drive task never started.
+    #[doc(hidden)]
+    pub fn reap_failed_hosted_service_start(&mut self, pid: &ErlPid) {
+        self.terminate_process_immediately(pid, ExitReason::Normal);
     }
 
     /// Mutable borrow of the `ProcessTable`.

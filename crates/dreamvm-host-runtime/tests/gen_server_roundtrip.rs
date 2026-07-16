@@ -262,7 +262,7 @@ impl GenServer for ExitReasonProbe {
         InfoReply::Continue { state }
     }
 
-    fn terminate(reason: EtfTerm, _state: Self::State) {
+    fn terminate(reason: EtfTerm, _state: Self::State, _: &mut Ctx<'_>) {
         if let Some(tx) = TERMINATE_REASON_TX.lock().expect("probe lock").take() {
             let _ = tx.send(reason);
         }
@@ -505,15 +505,20 @@ fn non_trapping_server_terminate_receives_the_exact_vm_exit_reason() {
             priority: false,
         });
 
-    for _ in 0..20 {
+    for _ in 0..200 {
         let _ = sched.run_one();
         if sched.process_table().get(&pid).is_none() {
             break;
         }
+        std::thread::sleep(Duration::from_millis(1));
     }
     assert!(
         sched.process_table().get(&pid).is_none(),
-        "the non-trapping server must die from the EXIT signal"
+        "the non-trapping server must die from the EXIT signal; status: {:?}",
+        sched
+            .process_table()
+            .get(&pid)
+            .map(|process| &process.status)
     );
 
     // Releasing the scheduler closes any remaining host sender. The callback

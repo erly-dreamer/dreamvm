@@ -8,7 +8,7 @@ use dreamvm_resources::Resource;
 use dreamvm_term::{ResourceRef, Term};
 use erly_symbols::Pid as ErlPid;
 
-use crate::trait_def::RustProcess;
+use crate::trait_def::{ExitDisposition, RustProcess};
 
 /// Remove the current message from a native process mailbox and apply the
 /// sequential trace-token semantics shared with bytecode `remove_message`.
@@ -142,13 +142,16 @@ pub trait DriveRustProcess: Send {
     /// its complete lifecycle policy.
     fn drive(&mut self, table: &mut ProcessTable) -> DriveOutcome;
 
-    /// Deliver a fatal VM-side exit reason to the native implementation, then
-    /// close its resource.
+    /// Deliver a VM-side exit reason to the native implementation, then close
+    /// its resource.
     ///
     /// The scheduler calls this while the exact reason is still available and
     /// before removing the process-table entry. Channel-backed implementations
-    /// can therefore enqueue a terminal event before closing their sender.
-    fn exit(&mut self, reason: Term);
+    /// can therefore enqueue a terminal event before closing their sender. A
+    /// host that moves termination work onto an asynchronous drive task returns
+    /// [`ExitDisposition::Deferred`]; the task must queue the corresponding
+    /// completion effect when that work finishes.
+    fn exit(&mut self, reason: Term) -> ExitDisposition;
 
     /// Returns `true` if the wrapped resource has been closed (the process
     /// exited). The scheduler reaps closed hosts from its drive registry.
@@ -188,16 +191,19 @@ impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
         }
     }
 
-    fn exit(&mut self, reason: Term) {
+    fn exit(&mut self, reason: Term) -> ExitDisposition {
         // A contained callback panic poisons and closes the resource before the
         // scheduler receives its fatal outcome. In that case there is no safe
         // value on which to run `handle_exit`; force-close remains idempotent.
-        if !self.resource.is_closed() {
+        let disposition = if self.resource.is_closed() {
+            ExitDisposition::Immediate
+        } else {
             self.resource
                 .with_value_mut(|impl_ref: &mut T| impl_ref.handle_exit(reason))
-                .expect("a live scheduler host must hold an open RustProcess resource");
-        }
+                .expect("a live scheduler host must hold an open RustProcess resource")
+        };
         self.resource.as_resource_ref().close();
+        disposition
     }
 
     fn is_closed(&self) -> bool {
