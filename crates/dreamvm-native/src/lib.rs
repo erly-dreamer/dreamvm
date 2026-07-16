@@ -429,10 +429,10 @@ pub mod process {
     //! [`SendError`] variant sets are feature-invariant, so another dependency
     //! enabling `beam` cannot invalidate native application source.
     //!
-    //! Lifecycle waits use BEAM monitor semantics. Async code can compose a
-    //! deadline around [`ProcessHandle::wait`]; an ordinary host thread can
-    //! choose either the indefinite [`ProcessHandle::wait_blocking`] form or
-    //! the bounded [`ProcessHandle::wait_timeout_blocking`] form:
+    //! Lifecycle waits use BEAM monitor semantics. Async code chooses
+    //! [`ProcessHandle::wait`] or [`ProcessHandle::wait_timeout`]; an ordinary
+    //! host thread chooses [`ProcessHandle::wait_blocking`] or
+    //! [`ProcessHandle::wait_timeout_blocking`]:
     //!
     //! ```
     //! use std::time::Duration;
