@@ -37,11 +37,12 @@ connection-driving wrapper:
   this client to the Node-owned adapter, and returns
   `(PgClient, Pid)` so the caller can `recv` on the mailbox.
   See *Identity sources* below.
-- Three typed methods, one per BIF (`which_groups`,
-  `get_members`, `get_local_members`), each of which encodes
+- Five typed methods, one per BIF -- three queries
+  (`which_groups`, `get_members`, `get_local_members`) and two
+  membership mutations (`join`, `leave`) -- each of which encodes
   its arguments via the sans-io sibling's encoder, drives the
   RPC round trip, and decodes the reply via the sibling's
-  decoder.
+  decoder. `leave` returns `LeaveOutcome::{Left, NotJoined}`.
 - `PgClientError` -- the blocking error type, with eight variants
   covering both codec-side failures (re-surfaced via
   `From<PgError>`) and blocking-only failures (`Connect`,
@@ -112,7 +113,7 @@ What this crate adds on top of the codec:
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every
   blocking method).
-- The three blocking methods that drive each BIF round trip
+- The five blocking methods that drive each BIF round trip
   through an `Adapter`.
 - The five blocking-only `PgClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`) plus the
@@ -144,9 +145,9 @@ the codec's wire shape: scopes are atoms, groups are arbitrary
 
 ## Definition of done for v0.1
 
-- The three methods (`which_groups`, `get_members`,
-  `get_local_members`) work end-to-end against a real OTP node
-  (realotp integration test).
+- The five methods (`which_groups`, `get_members`,
+  `get_local_members`, `join`, `leave`) work end-to-end against a
+  real OTP node (realotp integration test).
 - Mock-adapter lifecycle tests confirm: reentrant in sequence,
   no extra envelopes on drop, connection remains usable after
   a decoder error.
@@ -178,7 +179,7 @@ thousands of pg queries per second).
 
 - **Mock-adapter unit / lifecycle tests**
   (`tests/lifecycle.rs` (6 tests),
-  `tests/reply_unwrapping.rs` (12 tests)): drive each
+  `tests/reply_unwrapping.rs` (15 tests)): drive each
   blocking method through `erly_otp_harness::mock::MockAdapter`
   with canned replies; assert lifecycle invariants and reply-shape
   envelopes. Pure decoder edge-cases live next to the codec in
@@ -186,15 +187,18 @@ thousands of pg queries per second).
   blocking-client surface.
 - **Real-OTP integration test** (`tests/realotp.rs`, 1 test,
   self-skips via `OtpFixture::start` when `epmd`/`erl` are
-  absent): runs the three BIFs end-to-end against an ephemeral
+  absent): runs the five BIFs end-to-end against an ephemeral
   `erl` node from `erly-otp-harness::OtpFixture`. The default
   `pg` scope is started by the kernel app (`start_pg` setting in
-  `OtpNodeSpec`'s default args). The test joins a transient
-  process into a known group via `erpc:call(Node, pg, join, [...])`,
-  queries `which_groups` / `get_members` / `get_local_members`,
-  and asserts the expected shape. Per ADR 0016 (adapter-crate oracle
-  carve-out), no separate oracle file; the codec sibling's
-  pure-function tests pin the wire shape.
+  `OtpNodeSpec`'s default args). The boot eval joins a transient
+  process into a known group; the test queries
+  `which_groups` / `get_members` / `get_local_members`, then drives
+  a mutation round-trip through the client's own `join` / `leave`
+  (a peer-local pid joined into a fresh group, observed via
+  `get_members`, then `leave` returning `Left` and, on repeat,
+  `NotJoined`). Per ADR 0016 (adapter-crate oracle carve-out), no
+  separate oracle file; the codec sibling's pure-function tests pin
+  the wire shape.
 - **Inline error tests** (`src/error.rs`, 9 tests): per-variant
   `Display` and `From` impl coverage for `PgClientError`,
   including `from_pg_error_lifts_bad_rpc`,
@@ -205,7 +209,7 @@ thousands of pg queries per second).
 ## Runtime stance
 
 `Send + Sync` (all fields are `Send + Sync`; no interior
-mutability). All three BIF methods take `&mut self`, so shared
+mutability). All five BIF methods take `&mut self`, so shared
 access across threads requires wrapping in `Arc<Mutex<PgClient>>`
 -- but moving a `PgClient` to another thread is safe.
 

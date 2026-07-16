@@ -9,8 +9,8 @@ within our supported range)
 
 ## What this crate is
 
-The sans-io codec for the query-only surface of the OTP `pg`
-process-groups module:
+The sans-io codec for the OTP `pg` process-groups module -- both
+the query surface and the two membership mutations:
 
 - `pg:which_groups/0,1` -- list of groups known to the scope
   (may include transiently-empty groups in multi-node clusters;
@@ -19,6 +19,13 @@ process-groups module:
   cluster, per the scope's overlay view).
 - `pg:get_local_members/1,2` -- list of pids in a group running
   on the peer node specifically.
+- `pg:join/2,3` -- add pids to a group; returns `ok`.
+- `pg:leave/2,3` -- remove pids from a group; returns
+  `ok | not_joined` (modelled as `LeaveOutcome`). Both `join` and
+  `leave` require the pids to be **local to the node running the
+  scope** (OTP's `ensure_local`); over RPC that means the peer
+  node. A non-local pid surfaces as `BadRpc` carrying a
+  `{nolocal, _}` reason.
 
 The arity-0 and arity-1 forms differ only in the default-scope
 shortcut on the BEAM side (default scope atom is `pg`). This
@@ -55,6 +62,10 @@ References:
   - `which_groups/0,1` spec lines 403-413
   - `get_members/1,2` spec lines 357-375
   - `get_local_members/1,2` spec lines 380-398
+  - `join/2,3` spec lines 224-238 (returns `ok`)
+  - `leave/2,3` spec lines 246-267 (returns `ok | not_joined`)
+  - `ensure_local/1` lines 657-669 (raises `{nolocal, _}` for a
+    non-local pid)
   - Group / scope type definitions lines 167-169
   - Default scope macro line 180 (`?DEFAULT_SCOPE` = `?MODULE`)
 - `~/github/erlang/otp/lib/kernel/doc/references/pg.md` --
@@ -71,12 +82,20 @@ References:
 pub fn encode_which_groups_call(scope: Atom) -> RpcEnvelope;
 pub fn encode_get_members_call(scope: Atom, group: Term) -> RpcEnvelope;
 pub fn encode_get_local_members_call(scope: Atom, group: Term) -> RpcEnvelope;
+pub fn encode_join_call(scope: Atom, group: Term, pids: Vec<Pid>) -> RpcEnvelope;
+pub fn encode_leave_call(scope: Atom, group: Term, pids: Vec<Pid>) -> RpcEnvelope;
 
 pub struct RpcEnvelope {
     pub module: Atom,
     pub function: Atom,
     pub args: Term,            // proper list or Nil
     pub label: &'static str,   // diagnostic; not on the wire
+}
+
+// Typed reply shape for leave/2,3.
+pub enum LeaveOutcome {
+    Left,        // ok -- at least one pid was a member and was removed
+    NotJoined,   // not_joined -- none of the pids were members
 }
 
 // Decoders -- one per reply shape.
@@ -93,6 +112,14 @@ pub fn parse_get_members_reply(
 // a discoverable name and the encoder distinguishes the call
 // at the wire level.
 pub use parse_get_members_reply as parse_get_local_members_reply;
+
+pub fn parse_join_reply(
+    term: Term, call: &'static str,
+) -> Result<(), PgError>;
+
+pub fn parse_leave_reply(
+    term: Term, call: &'static str,
+) -> Result<LeaveOutcome, PgError>;
 
 // The default-scope atom. `Atom::from_utf8("pg")` is the
 // statically-known scope name; this helper centralises it.
@@ -112,6 +139,29 @@ Callers that statically know their groups are atoms can call
 type. Closed-typing groups as `Atom` here would force atoms-
 only callers and reject the long tail; an open `Group` enum
 adds no value over `Term`.
+
+### `join/2,3` and `leave/2,3` -- the node-local pid requirement
+
+`join` adds pids to a group and returns `ok`; `leave` removes them
+and returns `ok | not_joined` (`not_joined` only when *every* given
+pid was already absent, per `pg.erl::leave/3` lines 258-267). The
+decoder maps `leave`'s two outcomes to `LeaveOutcome::{Left,
+NotJoined}` -- both are success, not errors.
+
+Both take `pid() | [pid()]`; this codec always encodes a proper
+**list** of pids (a single pid is `vec![pid]`, which OTP treats
+identically via its internal `to_list`).
+
+**The pids must be local to the node running the scope.** OTP's
+`ensure_local` (`pg.erl` lines 657-669) raises `error({nolocal,
+Pid})` for any pid whose `node(Pid)` is not the scope node. Driven
+over RPC, that means the pids must live on the **peer** node; a
+non-local pid surfaces as a `{badrpc, {'EXIT', {{nolocal, _}, _}}}`
+envelope, decoded as `PgError::BadRpc`. This is intrinsic to `pg`
+(group membership is registered from the member's own node), not a
+limitation of this codec. Callers typically pass a pid obtained
+from the peer itself (e.g. from `get_members`, or a peer-side
+spawn).
 
 ### Error type
 
@@ -198,28 +248,19 @@ so the encode path cannot fail.
 
 ## Out of scope
 
-### Known gaps (in-domain, not yet implemented)
-
-Tracked in `docs/process/backlog.md` under "BIF codec mutation
-gap." The `Status: ready` claim is in tension with the join/leave
-gap.
-
-- **Group membership.** `join/2,3`, `leave/2,3`. Same module,
-  same RPC codec shape as the shipped query BIFs. The
-  `erly-supervisor` precedent ships mutation BIFs in its codec.
-  A tool builder using `erly-pg-blocking` to query groups on a
-  remote peer would expect to join and leave groups via the
-  same client. `start/1` and `start_link/0,1` are server
-  lifecycle boot operations (on a standard OTP node `pg` is
-  started by kernel); calling them via RPC is unusual but not
-  unreasonable. No engineering blocker.
-
 ### Out of domain
 
 - **Blocking drive loop.** `PgClient`, `connect`, `peer`, `close`, and
-  the four blocking-only error variants live in `erly-pg-blocking`.
+  the five blocking-only error variants (`Connect`, `Adapter`,
+  `RpcTimeout`, `NodeDown`, `ZeroCreation`) live in `erly-pg-blocking`.
   ADR 0017 split that surface out so the sans-io property is
   preserved by construction.
+- **Scope lifecycle (`start/1`, `start_link/0,1`).** These boot a
+  `pg` scope gen_server on a node. On a standard OTP node the default
+  scope is started by the kernel app; starting a scope on a peer via
+  RPC is a node-provisioning operation, not a process-groups query or
+  membership mutation. A provisioning-oriented crate is the right home
+  if a consumer profile surfaces; out of domain for this codec.
 - **Subscriptions (`monitor_scope`, `monitor`, `demonitor`).**
   These return a `reference()` and start sending
   `{Ref, join|leave, Group, Pids}` messages to the calling
@@ -253,23 +294,27 @@ gap.
 
 ## Definition of done for v0.1
 
-- All three encoders return correctly-shaped `RpcEnvelope`s per
+- All five encoders return correctly-shaped `RpcEnvelope`s per
   the OTP source citations above.
-- All three decoders implemented (two distinct shapes -- the
-  member-list decoder is re-exported under both names since
-  the wire shape is identical).
+- All five decoders implemented (`which_groups`, the shared
+  member-list decoder re-exported under both names, `join`, and
+  `leave`).
+- `LeaveOutcome` exposed for the `leave` `ok | not_joined` result.
 - `default_scope()` exposed and verified to round-trip with the
   OTP literal atom `pg`.
 - Encoder unit tests pin the module / function / args shape
-  (`tests/encoding.rs`).
+  (`tests/encoding.rs`), including the pid-list arg for join/leave.
 - Decoder unit tests cover happy + malformed paths
-  (`tests/decoding.rs`).
+  (`tests/decoding.rs`), including join (`ok`, non-ok, nolocal
+  badrpc) and leave (`ok`->Left, `not_joined`->NotJoined, other).
 - Differential oracle (ADR 0008 + ADR 0017): committed. The probe
   (`crates/xtask/oracles/pg/probe.erl`) starts a named `pg` scope on
   a live OTP peer, populates known groups with long-lived member pids,
-  and captures raw `rpc:call` replies. 9 scenarios cover all three
+  and captures raw `rpc:call` replies. 12 scenarios cover all five
   decoders across the populated / empty / absent-group / unknown-scope
-  branches. Oracle at `crates/erly-pg/tests/fixtures/pg_oracle.toml`;
+  branches plus join (`ok`) and leave (`ok`/`not_joined`); the
+  mutation scenarios spawn a fresh peer-local pid so `ensure_local`
+  passes. Oracle at `crates/erly-pg/tests/fixtures/pg_oracle.toml`;
   regenerated by `cargo xtask gen-pg-oracle` against the mise-pinned
   OTP. Test at `tests/oracle.rs` runs by default.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`;
@@ -302,13 +347,14 @@ panics. No DoS hardening, no adversarial-input expectations.
 
 ## Test strategy
 
-- **Unit tests of decoders** (`tests/decoding.rs`, 28 tests):
+- **Unit tests of decoders** (`tests/decoding.rs`, 37 tests):
   construct reply `Term` values directly and call `parse_*_reply`
   functions; assert typed results and per-error-variant shape.
   Sans-io; no `Adapter`, no `PgClient`.
-- **Unit tests of encoders** (`tests/encoding.rs`, 15 tests): call
+- **Unit tests of encoders** (`tests/encoding.rs`, 24 tests): call
   `encode_*_call` and assert the `(module, function, args)`
-  shape directly. Sans-io.
+  shape directly, including the pid-list third arg for join/leave.
+  Sans-io.
 - **Blocking-driven invariants** (in `erly-pg-blocking::
   tests::lifecycle` / `reply_unwrapping`): mock-adapter tests
   cover lifecycle invariants (reentrant in sequence, no extra
@@ -317,16 +363,19 @@ panics. No DoS hardening, no adversarial-input expectations.
   pure-function unit tests.
 - **Real-OTP integration** (in `erly-pg-blocking::tests::
   realotp`): end-to-end against an `OtpFixture` ephemeral
-  node. Default scope is started by the kernel app
-  (`start_pg` setting); the realotp test joins a transient
-  pid into a known group, queries it, and leaves. The
-  `-blocking` crate inherits oracle discipline per ADR 0016
-  (adapter-crate carve-out).
-- **Differential oracle** (`tests/oracle.rs`, 1 test): 9 scenarios
+  node. The boot eval starts the default scope and joins a
+  long-lived pid into a known group; the test then queries it,
+  and drives a full mutation round-trip -- `join` a peer-local
+  pid into a fresh group, observe it via `get_members`, `leave`
+  it (`Left`), and `leave` again (`NotJoined`). The `-blocking`
+  crate inherits oracle discipline per ADR 0016 (adapter-crate
+  carve-out).
+- **Differential oracle** (`tests/oracle.rs`, 1 test): 12 scenarios
   against OTP-captured wire bytes. Covers `which_groups` populated / empty /
   unknown-scope (BadRpc), `get_members` multi-member / single-member /
   absent-group / unknown-scope (empty), `get_local_members` populated /
-  absent. Runs by default; regenerate with
+  absent, `join` (`ok`), and `leave` (`ok`->Left, `not_joined`->NotJoined).
+  Runs by default; regenerate with
   `cargo xtask gen-pg-oracle`. Per ADR 0008 + ADR 0017.
 - **Round-trip property tests** (`tests/proptest_round_trip.rs`,
   3 tests): proptest generators for arbitrary group-term lists

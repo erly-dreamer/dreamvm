@@ -120,7 +120,8 @@ pub fn gen_pg_oracle() -> Result<(), String> {
 
     let header = format!(
         "# pg_oracle.toml -- committed differential oracle for erly-pg's\n\
-         # BIF decoders (which_groups, get_members, get_local_members).\n\
+         # BIF decoders (which_groups, get_members, get_local_members,\n\
+         # join, leave).\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-pg-oracle\n\

@@ -35,10 +35,14 @@ removed entirely; git log carries the history.
   `erly-persistent-term` ships `put` / `erase`. These are the
   precedent.
 
-  Closed: `erly-persistent-term` (`put/2`, `erase/1`) -- codec +
-  `-blocking` + `-tokio` clients + oracle (14 scenarios) + scope-doc
-  sync. First crate closed in this arc; the shape is the template
-  for the siblings below.
+  Closed so far in this arc (codec + `-blocking` + `-tokio` clients +
+  oracle + scope-doc sync each):
+  - `erly-persistent-term` (`put/2`, `erase/1`) -- 14 oracle scenarios.
+    First crate closed; the template for the rest.
+  - `erly-pg` (`join/3`, `leave/3`) -- 12 oracle scenarios; added the
+    `LeaveOutcome` type for `ok | not_joined`; documented the
+    `ensure_local` node-local-pid requirement. Also closed the
+    `TermDescription` re-export hole in `erly-pg-tokio`.
 
   Note: `erly-sys` partially got it right (ships suspend/resume)
   but still defers six other mutation BIFs. `erly-code` partially
@@ -50,7 +54,6 @@ removed entirely; git log carries the history.
   | erly-app-runtime | load, start, stop, ensure_all_started, ensure_started, takeover, permit, set_env, unset_env | erly-app-control (exists as a planned Wave 8 *local host*, not a remote-RPC codec; does not cover this use case) |
   | erly-global | register_name, unregister_name, re_register_name, register_name_external, unregister_name_external | erly-global-control (does not exist) |
   | erly-global | set_lock, del_lock | claimed "out of domain" (wrong; same codec shape) |
-  | erly-pg | join, leave | erly-pg-control (does not exist) |
   | erly-process-info | process_flag | erly-process-control (does not exist) |
   | erly-net-kernel | start, stop, connect_node, disconnect, setopts, set_net_ticktime, allow | erly-net-kernel-control (does not exist) |
   | erly-sys | replace_state, install, remove, no_debug, change_code, terminate | claimed "no consumer profile" despite shipping suspend/resume in the same codec |

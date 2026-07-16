@@ -23,7 +23,8 @@
 
 use erly_etf::{Term, decode_with_prefix};
 use erly_pg::{
-    PgError, parse_get_local_members_reply, parse_get_members_reply, parse_which_groups_reply,
+    LeaveOutcome, PgError, parse_get_local_members_reply, parse_get_members_reply,
+    parse_join_reply, parse_leave_reply, parse_which_groups_reply,
 };
 
 const ORACLE_TOML: &str = include_str!("fixtures/pg_oracle.toml");
@@ -93,6 +94,9 @@ fn pg_decoders_match_otp() {
             "get_members_unknown" => assert_get_members_empty(entry, reply),
             "get_local_members_pop" => assert_get_local_members_populated(entry, reply),
             "get_local_members_empty" => assert_get_local_members_empty(entry, reply),
+            "join_new" => assert_join_ok(entry, reply),
+            "leave_present" => assert_leave(entry, reply, LeaveOutcome::Left),
+            "leave_absent" => assert_leave(entry, reply, LeaveOutcome::NotJoined),
             other => panic!("unknown bif in oracle entry: {other:?}"),
         }
     }
@@ -208,5 +212,20 @@ fn assert_get_local_members_empty(entry: &Entry, reply: Term) {
         "{}: get_local_members on absent group must be empty, got {} pids",
         entry.description,
         pids.len()
+    );
+}
+
+fn assert_join_ok(entry: &Entry, reply: Term) {
+    parse_join_reply(reply, "pg:join/3")
+        .unwrap_or_else(|e| panic!("{}: parse_join_reply failed: {e:?}", entry.description));
+}
+
+fn assert_leave(entry: &Entry, reply: Term, expected: LeaveOutcome) {
+    let outcome = parse_leave_reply(reply, "pg:leave/3")
+        .unwrap_or_else(|e| panic!("{}: parse_leave_reply failed: {e:?}", entry.description));
+    assert_eq!(
+        outcome, expected,
+        "{}: leave/3 outcome must be {expected:?}",
+        entry.description
     );
 }

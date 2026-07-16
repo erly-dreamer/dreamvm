@@ -104,9 +104,10 @@ pub use erly_rpc_tokio::{ClosedReason, ShutdownResult};
 // do not need a second dep just to name `PgError`, `RpcEnvelope`, or
 // `default_scope`.
 pub use erly_pg::{
-    PgError, RpcEnvelope, default_scope, encode_get_local_members_call, encode_get_members_call,
+    LeaveOutcome, PgError, RpcEnvelope, TermDescription, default_scope,
+    encode_get_local_members_call, encode_get_members_call, encode_join_call, encode_leave_call,
     encode_which_groups_call, parse_get_local_members_reply, parse_get_members_reply,
-    parse_which_groups_reply,
+    parse_join_reply, parse_leave_reply, parse_which_groups_reply,
 };
 
 // Re-export dist / connection types callers compose with, matching the

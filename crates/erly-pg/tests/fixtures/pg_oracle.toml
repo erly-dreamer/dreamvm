@@ -1,5 +1,6 @@
 # pg_oracle.toml -- committed differential oracle for erly-pg's
-# BIF decoders (which_groups, get_members, get_local_members).
+# BIF decoders (which_groups, get_members, get_local_members,
+# join, leave).
 #
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-pg-oracle
@@ -37,13 +38,13 @@ reply_hex = "83680277066261647270636802770445584954680277066261646172676c0000000
 description = "get_members populated group returns two pids"
 bif = "get_members_populated"
 call_arg = "-"
-reply_hex = "836c0000000258771870675f6f7261636c655f70656572403132372e302e302e310000005b000000006a21e61658771870675f6f7261636c655f70656572403132372e302e302e3100000059000000006a21e6166a"
+reply_hex = "836c0000000258771870675f6f7261636c655f70656572403132372e302e302e310000005b000000006a58f7d958771870675f6f7261636c655f70656572403132372e302e302e3100000059000000006a58f7d96a"
 
 [[entry]]
 description = "get_members single member group returns one pid"
 bif = "get_members_single"
 call_arg = "-"
-reply_hex = "836c0000000158771870675f6f7261636c655f70656572403132372e302e302e3100000059000000006a21e6166a"
+reply_hex = "836c0000000158771870675f6f7261636c655f70656572403132372e302e302e3100000059000000006a58f7d96a"
 
 [[entry]]
 description = "get_members absent group returns empty list"
@@ -61,10 +62,28 @@ reply_hex = "836a"
 description = "get_local_members populated group returns pids"
 bif = "get_local_members_pop"
 call_arg = "-"
-reply_hex = "836c0000000258771870675f6f7261636c655f70656572403132372e302e302e310000005b000000006a21e61658771870675f6f7261636c655f70656572403132372e302e302e3100000059000000006a21e6166a"
+reply_hex = "836c0000000258771870675f6f7261636c655f70656572403132372e302e302e310000005b000000006a58f7d958771870675f6f7261636c655f70656572403132372e302e302e3100000059000000006a58f7d96a"
 
 [[entry]]
 description = "get_local_members absent group returns empty list"
 bif = "get_local_members_empty"
 call_arg = "-"
 reply_hex = "836a"
+
+[[entry]]
+description = "join new pid returns ok"
+bif = "join_new"
+call_arg = "-"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "leave present pid returns ok"
+bif = "leave_present"
+call_arg = "-"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "leave absent pid returns not_joined"
+bif = "leave_absent"
+call_arg = "-"
+reply_hex = "83770a6e6f745f6a6f696e6564"

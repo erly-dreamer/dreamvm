@@ -58,7 +58,7 @@ scope-doc sync (mutation moved from Known-gaps/Out-of-scope into
 Scope).
 
 Ordered smallest-first so the template is proven before the
-heavier codecs: **persistent-term (done)** -> pg (join/leave) ->
+heavier codecs: **persistent-term (done)** -> **pg (done)** ->
 global (register/unregister/re_register + set_lock/del_lock) ->
 process-info (process_flag) -> net-kernel -> sys (6 more) ->
 code (11 BIFs) -> app-runtime -> cprof. See the `backlog.md`
@@ -102,33 +102,35 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**`erly-persistent-term` `put/2` + `erase/1` -- first crate closed
-in the BIF-codec-mutation-gap arc.** The codec shipped only the
-query surface (`get/0`, `get/1`, `get/2`, `info/0`) and routed the
-two mutation BIFs to a non-existent `erly-persistent-term-control`
-sibling. Closed by landing them in the existing codec + `-blocking`
-+ `-tokio` triplet per the `erly-supervisor` / `erly-sys` precedent.
+**`erly-pg` `join/3` + `leave/3` -- second crate in the
+BIF-codec-mutation-gap arc.** The codec shipped only the query
+surface (`which_groups`, `get_members`, `get_local_members`) and
+routed membership mutations to a non-existent `erly-pg-control`
+sibling. Closed in the existing codec + `-blocking` + `-tokio`
+triplet.
 
-- **Codec:** `encode_put_call` / `encode_erase_call` encoders;
-  `parse_put_reply` (`ok` atom -> `()`) / `parse_erase_reply`
-  (`true`/`false` -> `bool`) decoders. Both check `is_badrpc` first
-  (a `put` `system_limit` crash or node-down surfaces as `BadRpc`,
-  not silent success); non-matching shapes surface as
-  `UnexpectedReply`. `erase/1` never raises `badarg` for an absent
-  key (unlike `get/1`) -- the absent case is a first-class `false`.
-- **Clients:** `PersistentTermClient::{put,erase}` (blocking) and
-  the async siblings on `PersistentTermTokioClient`.
+- **Codec:** `encode_join_call` / `encode_leave_call` (pids always
+  encoded as a proper list; a single pid is `vec![pid]`);
+  `parse_join_reply` (`ok` -> `()`) / `parse_leave_reply`
+  (`ok`/`not_joined` -> new `LeaveOutcome::{Left,NotJoined}` enum --
+  both are success outcomes, not errors). Both check `is_badrpc`
+  first.
+- **OTP faithfulness:** documented `ensure_local` (`pg.erl`
+  657-669) -- `join`/`leave` pids must be local to the scope node,
+  so over RPC they must live on the peer; a non-local pid surfaces
+  as `BadRpc { {nolocal, _} }`.
+- **Clients:** `join`/`leave` on both `PgClient`s. Also closed the
+  `TermDescription` re-export hole in `erly-pg-tokio` (CLAUDE.md
+  re-export pitfall).
 - **Tests:** encoder + decoder unit tests; mock-adapter reply tests
-  in both `-blocking` and `-tokio`; realotp now exercises a real
-  `put` -> `get` present-value round-trip and `erase` true-then-false
-  (resolving the scope doc's formerly-deferred present-value test).
-- **Oracle:** probe `invoke_bif` gained `put`/`erase` clauses; 4 new
-  scenarios (10 -> 14) regenerated against OTP 29.0.1. Wire shapes
-  confirm bare `ok` / `true` / `false` atoms.
-- **Docs:** scope doc rewritten (query-only -> six BIFs; put/erase
-  moved from Known-gaps into Scope; DoD + test-strategy synced);
-  `backlog.md` mutation-gap table row removed; this crate named as
-  the arc's template.
+  in both runtimes; realotp drives a real join -> get_members ->
+  leave(Left) -> leave(NotJoined) round-trip using a peer-local pid.
+- **Oracle:** probe gained `join`/`leave` clauses that spawn a fresh
+  peer-local pid per scenario; 3 new scenarios (9 -> 12) regenerated
+  against OTP 29.0.1. Wire shapes confirm bare `ok` / `not_joined`.
+- **Docs:** scope doc query-only -> five BIFs; Known-gaps entry
+  removed; `start`/`start_link` classified out-of-domain; DoD +
+  test-strategy synced; `backlog.md` row removed.
 
 ## Recent discoveries
 

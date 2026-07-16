@@ -3,6 +3,9 @@
 //! Entry points:
 //! - [`parse_which_groups_reply`]: decodes `which_groups(Scope)` list.
 //! - [`parse_get_members_reply`]: decodes `get_members(Scope, Group)` list of pids.
+//! - [`parse_join_reply`]: decodes `join(Scope, Group, Pids)`; expects `ok`.
+//! - [`parse_leave_reply`]: decodes `leave(Scope, Group, Pids)`; maps
+//!   `ok`/`not_joined` to [`LeaveOutcome`].
 //!
 //! `get_local_members` shares the identical wire shape with `get_members`
 //! (both return `[pid()]`); the crate re-exports `parse_get_members_reply`
@@ -14,6 +17,7 @@ use erly_rpc::is_badrpc;
 use erly_symbols::Pid;
 
 use crate::error::{PgError, describe_term};
+use crate::types::LeaveOutcome;
 
 // ---------------------------------------------------------------------------
 // which_groups
@@ -113,4 +117,67 @@ pub fn parse_get_members_reply(term: Term, call: &'static str) -> Result<Vec<Pid
         }
     }
     Ok(pids)
+}
+
+// ---------------------------------------------------------------------------
+// join
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `pg:join(Scope, Group, Pids)`.
+///
+/// OTP returns the atom `ok` unconditionally on success (`pg.erl::join/3`
+/// lines 235-238). A `{badrpc, Reason}` envelope surfaces as `Err(BadRpc)` --
+/// most notably the `{'EXIT', {{nolocal, Pid}, _}}` shape when a pid is not
+/// local to the scope node (`ensure_local`, `pg.erl` lines 657-669). Any
+/// other term surfaces as `UnexpectedReply`.
+///
+/// Reference: `lib/kernel/src/pg.erl::join/3` spec, lines 235-238.
+pub fn parse_join_reply(term: Term, call: &'static str) -> Result<(), PgError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(PgError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match term {
+        Term::Atom(ref a) if a.as_str() == "ok" => Ok(()),
+        other => Err(PgError::UnexpectedReply {
+            call,
+            term: Box::new(other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// leave
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `pg:leave(Scope, Group, Pids)`.
+///
+/// OTP returns `ok` when at least one pid was a member (and was removed), or
+/// `not_joined` when none of them were members (`pg.erl::leave/3` lines
+/// 258-267). Both are successful outcomes, mapped to [`LeaveOutcome::Left`]
+/// and [`LeaveOutcome::NotJoined`] respectively -- `not_joined` is not an
+/// error.
+///
+/// A `{badrpc, Reason}` envelope surfaces as `Err(BadRpc)` (including the
+/// non-local-pid `{nolocal, _}` crash). Any atom other than `ok`/`not_joined`
+/// (or any non-atom) surfaces as `UnexpectedReply`.
+///
+/// Reference: `lib/kernel/src/pg.erl::leave/3` spec, lines 258-267.
+pub fn parse_leave_reply(term: Term, call: &'static str) -> Result<LeaveOutcome, PgError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(PgError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match term {
+        Term::Atom(ref a) if a.as_str() == "ok" => Ok(LeaveOutcome::Left),
+        Term::Atom(ref a) if a.as_str() == "not_joined" => Ok(LeaveOutcome::NotJoined),
+        other => Err(PgError::UnexpectedReply {
+            call,
+            term: Box::new(other),
+        }),
+    }
 }

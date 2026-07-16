@@ -15,14 +15,16 @@
 use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term, proper_list};
 use erly_pg::{
-    PgError, TermDescription, parse_get_local_members_reply, parse_get_members_reply,
-    parse_which_groups_reply,
+    LeaveOutcome, PgError, TermDescription, parse_get_local_members_reply, parse_get_members_reply,
+    parse_join_reply, parse_leave_reply, parse_which_groups_reply,
 };
 use erly_symbols::Pid;
 
 const WHICH_GROUPS: &str = "pg:which_groups";
 const GET_MEMBERS: &str = "pg:get_members";
 const GET_LOCAL_MEMBERS: &str = "pg:get_local_members";
+const JOIN: &str = "pg:join/3";
+const LEAVE: &str = "pg:leave/3";
 
 fn make_pid() -> Pid {
     Pid::new(atom("nonode@nohost"), 0, 0, 1)
@@ -383,5 +385,88 @@ fn get_local_members_improper_list_surfaces_unexpected_reply() {
             }
         ),
         "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ===========================================================================
+// join
+// ===========================================================================
+
+#[test]
+fn join_ok_reply_returns_unit() {
+    parse_join_reply(atom_term("ok"), JOIN).expect("join/3 ok");
+}
+
+#[test]
+fn join_non_ok_atom_is_unexpected_reply() {
+    let err = parse_join_reply(atom_term("error"), JOIN).expect_err("should fail");
+    assert!(matches!(err, PgError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn join_non_atom_reply_is_unexpected_reply() {
+    let err = parse_join_reply(pid_term(), JOIN).expect_err("should fail");
+    assert!(matches!(err, PgError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn join_nolocal_badrpc_surfaces_bad_rpc() {
+    // A non-local pid makes ensure_local raise error({nolocal, Pid}); over
+    // rpc that arrives as {badrpc, {'EXIT', {{nolocal, _}, _}}}.
+    let reason = Term::Tuple(vec![
+        atom_term("EXIT"),
+        Term::Tuple(vec![
+            Term::Tuple(vec![atom_term("nolocal"), pid_term()]),
+            Term::Nil,
+        ]),
+    ]);
+    let err = parse_join_reply(badrpc(reason.clone()), JOIN).unwrap_err();
+    let PgError::BadRpc { call, reason: got } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(call, JOIN);
+    assert_eq!(*got, reason);
+}
+
+// ===========================================================================
+// leave
+// ===========================================================================
+
+#[test]
+fn leave_ok_reply_returns_left() {
+    let outcome = parse_leave_reply(atom_term("ok"), LEAVE).expect("leave/3 ok");
+    assert_eq!(outcome, LeaveOutcome::Left);
+}
+
+#[test]
+fn leave_not_joined_reply_returns_not_joined() {
+    let outcome = parse_leave_reply(atom_term("not_joined"), LEAVE).expect("leave/3 not_joined");
+    assert_eq!(outcome, LeaveOutcome::NotJoined);
+}
+
+#[test]
+fn leave_other_atom_is_unexpected_reply() {
+    let err = parse_leave_reply(atom_term("error"), LEAVE).expect_err("should fail");
+    assert!(matches!(err, PgError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn leave_non_atom_reply_is_unexpected_reply() {
+    let err = parse_leave_reply(Term::SmallInteger(1), LEAVE).expect_err("should fail");
+    assert!(matches!(err, PgError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn leave_badrpc_nodedown_surfaces_bad_rpc() {
+    let err = parse_leave_reply(badrpc(atom_term("nodedown")), LEAVE).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PgError::BadRpc {
+                call: "pg:leave/3",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
     );
 }

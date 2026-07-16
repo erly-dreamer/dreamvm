@@ -37,6 +37,13 @@
 %%     get_members_unknown   -- pg:get_members(no_such_scope, oracle_group_a)
 %%     get_local_members_pop -- pg:get_local_members(oracle_scope, oracle_group_a)
 %%     get_local_members_empty -- pg:get_local_members(oracle_scope, oracle_group_empty)
+%%     join_new              -- pg:join(oracle_scope, mut_group_join, Pid) -- ok
+%%     leave_present         -- pg:leave of a just-joined pid -- ok
+%%     leave_absent          -- pg:leave of a never-joined pid -- not_joined
+%%
+%%   The join/leave scenarios spawn a fresh peer-local pid inside the
+%%   scenario (so ensure_local passes) and use dedicated mutation groups so
+%%   they do not disturb the query scenarios above.
 %%
 %%   call_arg: not used by any bif; always "-".
 %%
@@ -136,7 +143,26 @@ invoke_bif(PeerNode, "get_members_unknown") ->
 invoke_bif(PeerNode, "get_local_members_pop") ->
     rpc:call(PeerNode, pg, get_local_members, [oracle_scope, oracle_group_a]);
 invoke_bif(PeerNode, "get_local_members_empty") ->
-    rpc:call(PeerNode, pg, get_local_members, [oracle_scope, oracle_group_empty]).
+    rpc:call(PeerNode, pg, get_local_members, [oracle_scope, oracle_group_empty]);
+invoke_bif(PeerNode, "join_new") ->
+    %% Spawn a fresh pid local to the peer node, then join it. Returns `ok`.
+    Pid = spawn_peer_local(PeerNode),
+    rpc:call(PeerNode, pg, join, [oracle_scope, mut_group_join, Pid]);
+invoke_bif(PeerNode, "leave_present") ->
+    %% Join a peer-local pid, then leave it. Returns `ok`.
+    Pid = spawn_peer_local(PeerNode),
+    ok = rpc:call(PeerNode, pg, join, [oracle_scope, mut_group_leave, Pid]),
+    rpc:call(PeerNode, pg, leave, [oracle_scope, mut_group_leave, Pid]);
+invoke_bif(PeerNode, "leave_absent") ->
+    %% A never-joined peer-local pid. Returns `not_joined`.
+    Pid = spawn_peer_local(PeerNode),
+    rpc:call(PeerNode, pg, leave, [oracle_scope, mut_group_absent, Pid]).
+
+%% Spawn a long-lived pid on the peer node via a real MFA (not a closure, so
+%% it crosses the dist boundary). The returned pid is local to PeerNode, so
+%% pg's ensure_local accepts it as a join/leave argument.
+spawn_peer_local(PeerNode) ->
+    rpc:call(PeerNode, erlang, spawn, [timer, sleep, [60000]]).
 
 bin2hex(B) ->
     binary_to_list(<< <<(hex_digit(N))>> || <<N:4>> <= B >>).

@@ -11,8 +11,9 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term};
 use erly_pg::{
     RpcEnvelope, default_scope, encode_get_local_members_call, encode_get_members_call,
-    encode_which_groups_call,
+    encode_join_call, encode_leave_call, encode_which_groups_call,
 };
+use erly_symbols::Pid;
 
 fn extract_list_elements(t: &Term) -> &[Term] {
     match t {
@@ -20,6 +21,10 @@ fn extract_list_elements(t: &Term) -> &[Term] {
         Term::Nil => &[],
         _ => panic!("expected list, got {t:?}"),
     }
+}
+
+fn make_pid(serial: u32) -> Pid {
+    Pid::new(atom("nonode@nohost"), 0, serial, 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -154,6 +159,102 @@ fn members_and_local_members_differ_only_in_function() {
     assert_ne!(mem.function.as_str(), loc.function.as_str());
     // Args shape should be identical (same scope + group).
     assert_eq!(mem.args, loc.args);
+}
+
+// ---------------------------------------------------------------------------
+// join
+// ---------------------------------------------------------------------------
+
+#[test]
+fn join_module_and_function() {
+    let env = encode_join_call(atom("pg"), atom_term("g"), vec![make_pid(1)]);
+    assert_eq!(env.module.as_str(), "pg");
+    assert_eq!(env.function.as_str(), "join");
+}
+
+#[test]
+fn join_args_scope_group_and_pid_list() {
+    let group = atom_term("workers");
+    let pid = make_pid(7);
+    let env = encode_join_call(atom("pg"), group.clone(), vec![pid.clone()]);
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 3, "join/3 takes 3 args (scope, group, pids)");
+    assert_eq!(elems[0], atom_term("pg"));
+    assert_eq!(elems[1], group);
+    // Third arg is always a list of pids, even for a single pid.
+    assert_eq!(
+        extract_list_elements(&elems[2]),
+        &[Term::Pid(pid)],
+        "pids arg is a proper list"
+    );
+}
+
+#[test]
+fn join_multiple_pids_preserved_in_order() {
+    let env = encode_join_call(
+        atom("pg"),
+        atom_term("g"),
+        vec![make_pid(1), make_pid(2), make_pid(3)],
+    );
+    let elems = extract_list_elements(&env.args);
+    let pids = extract_list_elements(&elems[2]);
+    assert_eq!(pids.len(), 3);
+    assert_eq!(pids[0], Term::Pid(make_pid(1)));
+    assert_eq!(pids[2], Term::Pid(make_pid(3)));
+}
+
+#[test]
+fn join_empty_pid_list_encodes_as_nil() {
+    let env = encode_join_call(atom("pg"), atom_term("g"), vec![]);
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems[2], Term::Nil, "empty pids list encodes as Nil");
+}
+
+#[test]
+fn join_label() {
+    let env = encode_join_call(atom("pg"), atom_term("g"), vec![make_pid(1)]);
+    assert_eq!(env.label, "pg:join/3");
+}
+
+// ---------------------------------------------------------------------------
+// leave
+// ---------------------------------------------------------------------------
+
+#[test]
+fn leave_module_and_function() {
+    let env = encode_leave_call(atom("pg"), atom_term("g"), vec![make_pid(1)]);
+    assert_eq!(env.module.as_str(), "pg");
+    assert_eq!(env.function.as_str(), "leave");
+}
+
+#[test]
+fn leave_args_scope_group_and_pid_list() {
+    let group = atom_term("workers");
+    let pid = make_pid(9);
+    let env = encode_leave_call(atom("pg"), group.clone(), vec![pid.clone()]);
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 3, "leave/3 takes 3 args (scope, group, pids)");
+    assert_eq!(elems[0], atom_term("pg"));
+    assert_eq!(elems[1], group);
+    assert_eq!(extract_list_elements(&elems[2]), &[Term::Pid(pid)]);
+}
+
+#[test]
+fn leave_label() {
+    let env = encode_leave_call(atom("pg"), atom_term("g"), vec![make_pid(1)]);
+    assert_eq!(env.label, "pg:leave/3");
+}
+
+#[test]
+fn join_and_leave_differ_only_in_function() {
+    let scope = atom("pg");
+    let group = atom_term("g");
+    let pids = vec![make_pid(1)];
+    let j = encode_join_call(scope.clone(), group.clone(), pids.clone());
+    let l = encode_leave_call(scope, group, pids);
+    assert_eq!(j.module.as_str(), l.module.as_str());
+    assert_ne!(j.function.as_str(), l.function.as_str());
+    assert_eq!(j.args, l.args);
 }
 
 // ---------------------------------------------------------------------------

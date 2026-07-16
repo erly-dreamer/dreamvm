@@ -15,7 +15,7 @@ use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Pid;
 use std::time::Duration;
 
-use erly_pg_tokio::{ClosedReason, PgClient, PgClientError};
+use erly_pg_tokio::{ClosedReason, LeaveOutcome, PgClient, PgClientError};
 
 fn atom(s: &str) -> erly_symbols::Atom {
     erly_symbols::Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
@@ -121,6 +121,37 @@ async fn get_local_members_pid_list_reply_returns_pids() {
         .expect("get_local_members");
     assert_eq!(pids.len(), 1);
     assert_eq!(pids[0], pid);
+}
+
+/// `join` decodes the `ok` reply to `Ok(())`.
+#[tokio::test]
+async fn join_ok_reply_returns_unit() {
+    let live = build_live(vec![atom_term("ok")]);
+    live.join(atom("pg"), atom_term("workers"), vec![make_pid()])
+        .await
+        .expect("join");
+}
+
+/// `leave` of a member decodes `ok` to `LeaveOutcome::Left`.
+#[tokio::test]
+async fn leave_ok_reply_returns_left() {
+    let live = build_live(vec![atom_term("ok")]);
+    let outcome = live
+        .leave(atom("pg"), atom_term("workers"), vec![make_pid()])
+        .await
+        .expect("leave");
+    assert_eq!(outcome, LeaveOutcome::Left);
+}
+
+/// `leave` of a non-member decodes `not_joined` to `LeaveOutcome::NotJoined`.
+#[tokio::test]
+async fn leave_not_joined_reply_returns_not_joined() {
+    let live = build_live(vec![atom_term("not_joined")]);
+    let outcome = live
+        .leave(atom("pg"), atom_term("workers"), vec![make_pid()])
+        .await
+        .expect("leave");
+    assert_eq!(outcome, LeaveOutcome::NotJoined);
 }
 
 // ---------------------------------------------------------------------------

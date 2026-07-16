@@ -1,19 +1,21 @@
 //! ETF encoding for `pg` BIF RPC envelopes.
 //!
-//! One entry point per `pg` query:
+//! One entry point per `pg` BIF:
 //!
 //! - [`encode_which_groups_call`] encodes `pg:which_groups(Scope)`
 //! - [`encode_get_members_call`] encodes `pg:get_members(Scope, Group)`
 //! - [`encode_get_local_members_call`] encodes `pg:get_local_members(Scope, Group)`
+//! - [`encode_join_call`] encodes `pg:join(Scope, Group, Pids)`
+//! - [`encode_leave_call`] encodes `pg:leave(Scope, Group, Pids)`
 //!
-//! All three always encode the explicit-scope form (`which_groups/1`,
-//! `get_members/2`, `get_local_members/2`). The no-scope shortcut
+//! All encoders always emit the explicit-scope form (`which_groups/1`,
+//! `get_members/2`, `join/3`, ...). The no-scope shortcut
 //! (`which_groups/0` etc.) is a BEAM-side convenience that adds no
 //! expressive power on the wire; [`default_scope`] exposes the atom
 //! `pg` so callers do not type the literal at every call site.
 
 use erly_etf::Term;
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Pid};
 
 pub use erly_rpc::RpcEnvelope;
 
@@ -89,6 +91,63 @@ pub fn encode_get_local_members_call(scope: Atom, group: Term) -> RpcEnvelope {
     }
 }
 
+/// Encode a `pg:join(Scope, Group, Pids)` envelope.
+///
+/// Adds each pid in `pids` to `Group`. The BIF returns the atom `ok`. A
+/// process may join a group multiple times and must then leave the same
+/// number of times.
+///
+/// The pids are always encoded as a proper list; a single pid is `vec![pid]`.
+/// `pg:join/3` accepts `pid() | [pid()]` and a one-element list is
+/// semantically identical to a bare pid.
+///
+/// **The pids must be local to the node running the `pg` scope.** OTP's
+/// `ensure_local` (`pg.erl` lines 657-669) raises `error({nolocal, Pid})`
+/// for any pid whose `node(Pid)` is not the scope node. When this codec is
+/// driven over RPC, that means the pids must live on the *peer* node; a
+/// non-local pid surfaces as a `{badrpc, {'EXIT', {{nolocal, _}, _}}}`
+/// envelope, decoded as [`crate::PgError::BadRpc`]. Callers typically pass a
+/// pid obtained from the peer itself (e.g. from `get_members` or a peer-side
+/// spawn).
+///
+/// `Group` is an arbitrary `term()` per the OTP type definition
+/// (`group() :: term()`).
+///
+/// Reference: `lib/kernel/src/pg.erl::join/3` spec, lines 235-238.
+pub fn encode_join_call(scope: Atom, group: Term, pids: Vec<Pid>) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("pg"),
+        function: Atom::known("join"),
+        args: list3(Term::Atom(scope), group, pid_list(pids)),
+        label: "pg:join/3",
+    }
+}
+
+/// Encode a `pg:leave(Scope, Group, Pids)` envelope.
+///
+/// Removes each pid in `pids` from `Group`. The BIF returns `ok` when at
+/// least one pid was a member (and was removed), or `not_joined` when none of
+/// them were members; the decoder maps this to [`crate::LeaveOutcome`].
+///
+/// The pids are always encoded as a proper list; a single pid is `vec![pid]`.
+///
+/// **The pids must be local to the node running the `pg` scope**, same as
+/// [`encode_join_call`] -- OTP's `ensure_local` (`pg.erl` lines 657-669)
+/// raises `error({nolocal, Pid})` for a non-local pid, surfacing as
+/// [`crate::PgError::BadRpc`].
+///
+/// `Group` is an arbitrary `term()` per the OTP type definition.
+///
+/// Reference: `lib/kernel/src/pg.erl::leave/3` spec, lines 258-267.
+pub fn encode_leave_call(scope: Atom, group: Term, pids: Vec<Pid>) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("pg"),
+        function: Atom::known("leave"),
+        args: list3(Term::Atom(scope), group, pid_list(pids)),
+        label: "pg:leave/3",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -105,6 +164,25 @@ fn list1(elem: Term) -> Term {
 fn list2(a: Term, b: Term) -> Term {
     Term::List {
         elements: vec![a, b],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Build a three-element proper list.
+fn list3(a: Term, b: Term, c: Term) -> Term {
+    Term::List {
+        elements: vec![a, b, c],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Build a proper list of `Term::Pid` from a `Vec<Pid>`.
+fn pid_list(pids: Vec<Pid>) -> Term {
+    if pids.is_empty() {
+        return Term::Nil;
+    }
+    Term::List {
+        elements: pids.into_iter().map(Term::Pid).collect(),
         tail: Box::new(Term::Nil),
     }
 }

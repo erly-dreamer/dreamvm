@@ -5,8 +5,9 @@ use std::time::Duration;
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_pg::{
-    encode_get_local_members_call, encode_get_members_call, encode_which_groups_call,
-    parse_get_local_members_reply, parse_get_members_reply, parse_which_groups_reply,
+    LeaveOutcome, encode_get_local_members_call, encode_get_members_call, encode_join_call,
+    encode_leave_call, encode_which_groups_call, parse_get_local_members_reply,
+    parse_get_members_reply, parse_join_reply, parse_leave_reply, parse_which_groups_reply,
 };
 use erly_rpc::{LocalCaller, Rpc};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
@@ -14,10 +15,11 @@ use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::PgClientError;
 
-/// An async connection to a remote BEAM node for querying `pg` process groups.
+/// An async connection to a remote BEAM node for `pg` process groups.
 ///
-/// Wraps `pg:which_groups/1`, `pg:get_members/2`, and
-/// `pg:get_local_members/2` via the BEAM distribution protocol.
+/// Wraps the query BIFs (`pg:which_groups/1`, `pg:get_members/2`,
+/// `pg:get_local_members/2`) and the membership mutations (`pg:join/3`,
+/// `pg:leave/3`) via the BEAM distribution protocol.
 ///
 /// A thin newtype over [`AsyncClient`] (which owns the adapter task, the RPC
 /// correlation state machine, and the per-call timeout); this type adds the
@@ -158,5 +160,54 @@ impl<A: AsyncAdapter + Send + 'static> PgClient<A> {
             .run_rpc(encode_get_local_members_call(scope, group))
             .await?;
         parse_get_local_members_reply(reply, "pg:get_local_members").map_err(Into::into)
+    }
+
+    // ----- join -----
+
+    /// Call `pg:join(Scope, Group, Pids)`.
+    ///
+    /// Adds each pid in `pids` to the group. Returns `Ok(())` on the `ok`
+    /// reply. A single pid is passed as `vec![pid]`.
+    ///
+    /// **The pids must be local to the peer node** (OTP's `ensure_local`);
+    /// a non-local pid surfaces as [`PgClientError::BadRpc`] carrying a
+    /// `{nolocal, _}` reason. Callers typically pass a pid obtained from the
+    /// peer itself (e.g. from [`get_members`](Self::get_members)).
+    ///
+    /// Reference: `lib/kernel/src/pg.erl::join/3` spec, lines 235-238.
+    pub async fn join(
+        &self,
+        scope: Atom,
+        group: Term,
+        pids: Vec<Pid>,
+    ) -> Result<(), PgClientError> {
+        let reply = self.0.run_rpc(encode_join_call(scope, group, pids)).await?;
+        parse_join_reply(reply, "pg:join/3").map_err(Into::into)
+    }
+
+    // ----- leave -----
+
+    /// Call `pg:leave(Scope, Group, Pids)`.
+    ///
+    /// Removes each pid in `pids` from the group. Returns
+    /// [`LeaveOutcome::Left`] when at least one pid was a member, or
+    /// [`LeaveOutcome::NotJoined`] when none of them were. Both are success
+    /// outcomes. A single pid is passed as `vec![pid]`.
+    ///
+    /// **The pids must be local to the peer node** (OTP's `ensure_local`),
+    /// same as [`join`](Self::join).
+    ///
+    /// Reference: `lib/kernel/src/pg.erl::leave/3` spec, lines 258-267.
+    pub async fn leave(
+        &self,
+        scope: Atom,
+        group: Term,
+        pids: Vec<Pid>,
+    ) -> Result<LeaveOutcome, PgClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_leave_call(scope, group, pids))
+            .await?;
+        parse_leave_reply(reply, "pg:leave/3").map_err(Into::into)
     }
 }

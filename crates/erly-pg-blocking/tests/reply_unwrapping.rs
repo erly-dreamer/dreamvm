@@ -16,7 +16,7 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list};
 use erly_symbols::Pid;
 
-use erly_pg_blocking::{PgClient, PgClientError};
+use erly_pg_blocking::{LeaveOutcome, PgClient, PgClientError};
 
 fn build_live(replies: Vec<Term>) -> PgClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
@@ -99,6 +99,34 @@ fn get_local_members_pid_list_reply_returns_pids() {
         .expect("get_local_members");
     assert_eq!(pids.len(), 1);
     assert_eq!(pids[0], pid);
+}
+
+/// `join` decodes the `ok` reply to `Ok(())`.
+#[test]
+fn join_ok_reply_returns_unit() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    live.join(atom("pg"), atom_term("workers"), vec![make_pid()])
+        .expect("join");
+}
+
+/// `leave` of a member decodes `ok` to `LeaveOutcome::Left`.
+#[test]
+fn leave_ok_reply_returns_left() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    let outcome = live
+        .leave(atom("pg"), atom_term("workers"), vec![make_pid()])
+        .expect("leave");
+    assert_eq!(outcome, LeaveOutcome::Left);
+}
+
+/// `leave` of a non-member decodes `not_joined` to `LeaveOutcome::NotJoined`.
+#[test]
+fn leave_not_joined_reply_returns_not_joined() {
+    let mut live = build_live(vec![atom_term("not_joined")]);
+    let outcome = live
+        .leave(atom("pg"), atom_term("workers"), vec![make_pid()])
+        .expect("leave");
+    assert_eq!(outcome, LeaveOutcome::NotJoined);
 }
 
 // ---------------------------------------------------------------------------

@@ -32,16 +32,22 @@
 //! `pg:leave/2`; any node in the cluster can query the membership.
 //!
 //! If you are coming from Rust and have not worked with OTP: `pg` is
-//! roughly Erlang's process-group registry. The three queries this
-//! codec covers:
+//! roughly Erlang's process-group registry. The BIFs this codec covers:
 //!
 //! - `which_groups/1` lists the group names known to a scope.
 //! - `get_members/2` lists the pids (cluster-wide) joined to a group.
 //! - `get_local_members/2` lists the pids on the peer node for a group.
+//! - `join/3` adds pids to a group (returns `ok`).
+//! - `leave/3` removes pids from a group (returns `ok | not_joined`,
+//!   modelled as [`LeaveOutcome`]).
 //!
 //! `get_members` and `get_local_members` share the same reply shape
 //! (`[pid()]`); the crate re-exports one decoder under both names. The
 //! encoders differ because the OTP function names differ.
+//!
+//! Note that `join`/`leave` require the pids to be **local to the node
+//! running the `pg` scope** (OTP's `ensure_local`); over RPC that means
+//! the pids must live on the peer node. See [`encode_join_call`].
 //!
 //! **Sans-io** means these are pure encode/decode functions. You call
 //! `encode_*` to build the wire term, send it through whatever
@@ -61,6 +67,9 @@
 //! - [`parse_get_members_reply`] parses the list of pids for a group.
 //! - [`parse_get_local_members_reply`] aliases [`parse_get_members_reply`]
 //!   (same wire shape).
+//! - [`parse_join_reply`] parses the `ok` reply from `join/3`.
+//! - [`parse_leave_reply`] parses the `ok | not_joined` reply from
+//!   `leave/3` into a [`LeaveOutcome`].
 //!
 //! **Errors**: [`PgError`] carries typed failures including `BadRpc`
 //! (the peer's RPC layer returned an error), `UnexpectedReply` (the
@@ -77,9 +86,9 @@
 //! ## Runtime stance
 //!
 //! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
-//! connection management, no threads, no logging. This crate covers
-//! the read-only `pg` queries; the `join/2` and `leave/2` mutations
-//! are not modelled.
+//! connection management, no threads, no logging. This crate covers the
+//! `pg` query BIFs (`which_groups`, `get_members`, `get_local_members`)
+//! and the membership mutations (`join`, `leave`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -87,13 +96,17 @@
 mod decoding;
 mod encoding;
 mod error;
+mod types;
 
-pub use decoding::{parse_get_members_reply, parse_which_groups_reply};
+pub use decoding::{
+    parse_get_members_reply, parse_join_reply, parse_leave_reply, parse_which_groups_reply,
+};
 // `get_local_members` and `get_members` share the identical wire shape;
 // the same decoder serves both.
 pub use decoding::parse_get_members_reply as parse_get_local_members_reply;
 pub use encoding::{
     RpcEnvelope, default_scope, encode_get_local_members_call, encode_get_members_call,
-    encode_which_groups_call,
+    encode_join_call, encode_leave_call, encode_which_groups_call,
 };
 pub use error::{PgError, TermDescription};
+pub use types::LeaveOutcome;

@@ -16,11 +16,17 @@ connection-driving client.
 
 A tool builder calls `PgClient::connect(...).await` and gets typed process-
 group information back without hand-assembling RPC envelopes or per-reply
-term decoding. Three async methods cover the full query-only `pg` surface:
+term decoding. Five async methods cover the `pg` query + membership-mutation
+surface:
 
 - `which_groups(scope)` -- list of group names known in the scope.
 - `get_members(scope, group)` -- all pids across the cluster in the group.
 - `get_local_members(scope, group)` -- pids on the peer node only.
+- `join(scope, group, pids)` -- add pids to a group (returns `()`).
+- `leave(scope, group, pids)` -- remove pids from a group (returns
+  `LeaveOutcome::{Left, NotJoined}`). Both mutations require the pids to be
+  local to the peer node (OTP's `ensure_local`); a non-local pid surfaces as
+  `BadRpc { {nolocal, _} }`.
 
 Caller profile: same as `erly-pg` -- deployment tooling, cluster-topology
 dashboards, HCR safety checks. The tokio client serves the same caller
@@ -29,7 +35,7 @@ available per ADR 0029.
 
 This crate is the tokio client half of the `erly-pg` capability triplet.
 The sans-io codec is `erly-pg`; the blocking sibling client is
-`erly-pg-blocking`. All three share the same wire shape and method names.
+`erly-pg-blocking`. All three share the same wire shapes and method names.
 
 See `docs/stewardship/capability-family-shape.md` for the cross-crate
 shape conventions (entry points, BadRpc lifting, group-leader handling,
@@ -42,7 +48,7 @@ Reference: `lib/kernel/src/pg.erl`.
 ### Crate-wide shape
 
 One struct (`PgClient<A: AsyncAdapter + Send + 'static>`), two entry-point
-constructors, three async BIF-wrapper methods, two timeout accessors, one
+constructors, five async BIF-wrapper methods, two timeout accessors, one
 peer accessor, one graceful shutdown method, and one error type
 (`PgClientError`).
 
@@ -67,7 +73,7 @@ peer accessor, one graceful shutdown method, and one error type
 
 ### Async BIF methods
 
-All three methods are `async fn`, taking `&self`. Each encodes via the
+All five methods are `async fn`, taking `&self`. Each encodes via the
 codec's encoder, drives the round trip via `AsyncClient::run_rpc`, and
 decodes the reply via the codec's decoder. Return types mirror the blocking
 sibling:
@@ -75,6 +81,8 @@ sibling:
 - `which_groups(&self, scope: Atom) -> Result<Vec<Term>, PgClientError>`
 - `get_members(&self, scope: Atom, group: Term) -> Result<Vec<Pid>, PgClientError>`
 - `get_local_members(&self, scope: Atom, group: Term) -> Result<Vec<Pid>, PgClientError>`
+- `join(&self, scope: Atom, group: Term, pids: Vec<Pid>) -> Result<(), PgClientError>`
+- `leave(&self, scope: Atom, group: Term, pids: Vec<Pid>) -> Result<LeaveOutcome, PgClientError>`
 
 The `which_groups` vs `get_members`/`get_local_members` unknown-scope
 asymmetry is in OTP (`pg.erl`), not in this client:
@@ -121,19 +129,7 @@ variants to `RpcTimeout`, `NodeDown`, `Adapter`, and `DriverGone`.
 
 See `docs/crates/erly-pg.md` *Out of scope*; all out-of-domain entries
 there apply here. This tokio client does not add new verbs beyond the
-codec's three.
-
-### Known gaps (in-domain, not yet implemented)
-
-Inherits `erly-pg`'s mutation gap (see `docs/crates/erly-pg.md` *Known
-gaps* and `docs/process/backlog.md` "BIF codec mutation gap"):
-`join/2,3`, `leave/2,3`, and the `start/1` / `start_link/0,1` boot
-helpers. Same OTP module, same RPC codec shape as the shipped query
-BIFs; the `erly-supervisor` precedent ships mutation BIFs in its codec.
-A tool builder using this client to query groups on a remote peer would
-expect to join and leave groups via the same async client. No
-engineering blocker; the gap is in the codec, and this client will add
-the matching async wrappers when the codec ships the encoders.
+codec's five.
 
 ### Out of domain
 
@@ -186,8 +182,9 @@ the matching async wrappers when the codec ships the encoders.
 - [x] `PgClientError` -- nine variants including `DriverGone`; implements
   `From<DriveError<A::Error>>` and `From<PgError>`; lifts `BadRpc`
   top-level from codec.
-- [x] `tests/reply_unwrapping.rs` -- 13 async tests: happy-path
-  drive-loop sanity for all three BIFs (empty + non-empty replies),
+- [x] `tests/reply_unwrapping.rs` -- 16 async tests: happy-path
+  drive-loop sanity for all five BIFs (empty + non-empty replies;
+  join `ok`, leave `ok`->Left / `not_joined`->NotJoined),
   malformed-reply paths (`UnexpectedReply`, `DecodeMember`), adapter
   send-error path (`NodeDown` in async tier), `BadRpc` surface,
   live timeout path (`RpcTimeout`), and `NodeDown` display assertion.
@@ -218,10 +215,11 @@ per second.
 ## Test strategy
 
 **`tests/reply_unwrapping.rs`** (`MockAsyncAdapter`). Happy-path
-drive-loop sanity tests for each of the three BIFs via `MockAsyncAdapter`:
+drive-loop sanity tests for each of the five BIFs via `MockAsyncAdapter`:
 empty and non-empty replies for `which_groups`, `get_members`, and
-`get_local_members`. Also covers the critical async-specific failure
-paths:
+`get_local_members`; the `ok` reply for `join`; and the `ok`/`not_joined`
+replies for `leave` (mapping to `LeaveOutcome::{Left, NotJoined}`). Also
+covers the critical async-specific failure paths:
 
 - Adapter send error surfaces as `NodeDown` (the async tier drains wakers
   on send failure; see *Notes on design choices*).
@@ -241,7 +239,7 @@ pinned by `erly-pg-blocking`'s `tests/realotp.rs` against a real OTP
 node. No committed oracle file is needed at this tier.
 
 **Test gap: real-BEAM async integration.** The blocking sibling's
-`tests/realotp.rs` covers all three BIFs round-trip against a real BEAM.
+`tests/realotp.rs` covers all five BIFs round-trip against a real BEAM.
 Adding a parallel `erly-pg-tokio` async integration test is deferred
 per the ADR-0016 adapter reasoning in *Deferred* above; lands when the
 async drive loop grows behaviour the mock cannot exercise faithfully.

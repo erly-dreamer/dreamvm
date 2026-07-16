@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use erly_etf::Term;
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
-use erly_pg_blocking::{PgClient, PgClientError, default_scope};
+use erly_pg_blocking::{LeaveOutcome, PgClient, PgClientError, default_scope};
 use erly_symbols::Atom;
 
 /// The group atom used by the realotp test.
@@ -179,11 +179,52 @@ fn pg_live_against_real_otp() {
     );
 
     let empty_local = live
-        .get_local_members(scope, unknown_group)
+        .get_local_members(scope.clone(), unknown_group)
         .expect("get_local_members(unknown)");
     assert!(
         empty_local.is_empty(),
         "get_local_members for unknown group should return empty list"
+    );
+
+    // -- mutation round-trip: join a peer-local pid into a fresh group,
+    //    observe it via get_members, then leave (Left, then NotJoined) --
+    //
+    // `join`/`leave` require pids local to the pg node. We reuse an existing
+    // member pid of `my_group`, which was spawned on the peer node and is
+    // therefore local to it.
+    let peer_pid = members[0].clone();
+    let mutation_group = Term::Atom(Atom::known("erly_pg_mutation_group"));
+
+    live.join(
+        scope.clone(),
+        mutation_group.clone(),
+        vec![peer_pid.clone()],
+    )
+    .expect("join");
+    let joined = live
+        .get_members(scope.clone(), mutation_group.clone())
+        .expect("get_members(after join)");
+    assert!(
+        joined.contains(&peer_pid),
+        "joined pid should appear in get_members; got {joined:?}"
+    );
+
+    let left = live
+        .leave(
+            scope.clone(),
+            mutation_group.clone(),
+            vec![peer_pid.clone()],
+        )
+        .expect("leave (present)");
+    assert_eq!(left, LeaveOutcome::Left, "leaving a member returns Left");
+
+    let left_again = live
+        .leave(scope, mutation_group, vec![peer_pid])
+        .expect("leave (absent)");
+    assert_eq!(
+        left_again,
+        LeaveOutcome::NotJoined,
+        "leaving an already-absent pid returns NotJoined"
     );
 
     live.close();

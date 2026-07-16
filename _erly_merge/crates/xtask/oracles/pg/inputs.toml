@@ -15,6 +15,9 @@
 #   get_local_members populated    -> Vec<Pid> -- members are local to peer
 #   get_local_members absent group -> Vec<Pid> empty
 #   get_local_members unknown scope -> Vec<Pid> empty
+#   join new pid                   -> Ok(()) (ok atom)
+#   leave present pid              -> Ok(LeaveOutcome::Left) (ok atom)
+#   leave absent pid               -> Ok(LeaveOutcome::NotJoined) (not_joined atom)
 #
 # Fields:
 #   description  -- human-readable label (echoed back in the oracle)
@@ -76,4 +79,23 @@ call_arg    = "-"
 [[input]]
 description = "get_local_members absent group returns empty list"
 bif         = "get_local_members_empty"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# join / leave scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "join new pid returns ok"
+bif         = "join_new"
+call_arg    = "-"
+
+[[input]]
+description = "leave present pid returns ok"
+bif         = "leave_present"
+call_arg    = "-"
+
+[[input]]
+description = "leave absent pid returns not_joined"
+bif         = "leave_absent"
 call_arg    = "-"
