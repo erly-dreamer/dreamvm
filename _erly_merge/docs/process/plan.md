@@ -44,27 +44,35 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**Post-arc scope-doc-audit wave + first crate buildout --
-validating.** The BIF-codec mutation-gap arc is complete (all 8
-codecs; see *Last completed*). This session ran a broad follow-on
-wave through the agent-slot pool that cleared the bulk of the
-standing scope-doc-audit / code-issue backlog and shipped the two
-crates the arc surfaced, then a full `just preflight` on
-`backlog-work` to validate the integrated tree before the branch
-advances toward `main`.
+**Actionable backlog cleared -- residue is design-/infra-/
+trigger-gated.** The mutation-gap arc, the post-arc scope-doc-audit
+wave, and the follow-on tail-clearing wave are all complete and
+`just preflight`-green on `backlog-work` (branch not yet advanced
+toward `main` -- maintainer's call). Every remaining backlog item
+is now one of three kinds, none appropriate to force autonomously:
 
-Immediately next (none yet started -- see `backlog.md`): the
-remaining tail is BEAM-oracle-bearing client gaps and host-crate
-wiring -- `erly-cprof` pause/stop/restart and `erly-fprof`
-start/stop/cpu_time (both want a differential oracle + realotp, so
-subagent writes the code/oracle-code and the orchestrator runs the
-BEAM steps at merge), `erly-genserver-{blocking,tokio}`
-continue-path / trap_exit bridge wiring, `erly-erpc-host`
-reply-mode/cast/noconnection, the `erly-cluster-tokio` parity trio
-(ets_first_keys, nodes_connected, code_which), and the
-`erly-node-blocking` `undef`-sentinel + direct-exit payload
-framing. The `erly-test-epmd` workspace-coordinator (latent
-EPMD leak) is the standing infra item.
+- **Design-escalation:** `erly-node-blocking` `undef`-sentinel
+  (the reply is observable wire behaviour to other nodes; the
+  resolution is an rex-handler-hook API per ADR 0035 -- a
+  decision with cross-node consequences, filed honestly in the
+  crate's scope doc, not a fill).
+- **Infra needing iterative BEAM validation:** the `erly-test-epmd`
+  workspace-coordinator (latent EPMD leak). Decided direction is
+  in `backlog.md`; it rewrites the shared `SHARED_EPMD` harness
+  path, so it wants a hands-on preflight-validated session, not a
+  fire-and-forget subagent.
+- **Trigger-gated:** `erly-cluster-fanout` `fan_out_to`
+  (per-query peer filter -- needs the primitive design + dist
+  testing), `MockAdapter` modes 5/7/8, the per-crate deferrals
+  below, multi-OTP fixtures, and the `-live`-tier host fleet.
+
+The tail wave shipped: `erly-cprof` pause + scoped stop/restart,
+`erly-fprof` start/stop/cpu_time, `erly-cluster-tokio` parity trio,
+`erly-genserver` bridge continue-path + tokio trap_exit,
+`erly-erpc-host` cast + typed exit shapes, `erly-node-blocking`
+`DOP_PAYLOAD_EXIT2` (exit/2) and `DOP_SEND_SENDER` outbound
+framing, and `erly-erldist-tls-tokio` up_pending classification.
+See *Last completed*.
 
 Pool workflow (`scripts/agent-pool-*.sh`,
 `ERLY_POOL_BASE=backlog-work`): up to 3 sonnet subagents +
@@ -112,11 +120,12 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**Post-arc scope-doc-audit wave + first crate buildout** (agent-
-slot pool, ~20 chunks, all merged to `backlog-work`; full
-`just preflight` green). Cleared the bulk of the standing
-scope-doc-audit / code-issue backlog and shipped the two crates
-the mutation-gap arc surfaced:
+**Post-arc scope-doc-audit wave + first buildout, then the
+tail-clearing wave** (agent-slot pool, ~30 chunks across both,
+all merged to `backlog-work`; both waves `just preflight`-green).
+Together they cleared the entire actionable backlog. Wave one
+cleared the standing scope-doc-audit / code-issue backlog and
+shipped the two crates the mutation-gap arc surfaced:
 
 - **Typed-error preservation** (CLAUDE.md stringify pitfall):
   relup/appup/app-resource `SourceParse` and beam-disasm
@@ -141,6 +150,19 @@ the mutation-gap arc surfaced:
   sys codec/blocking/tokio triple, layer 5); then
   `net_kernel:setopts` wired via erly-inet-opts, closing the last
   net-kernel mutation deferral.
+
+Wave two cleared the tail: `erly-cprof` pause + scoped
+stop/restart; `erly-fprof` start/stop/cpu_time; `erly-cluster-tokio`
+parity trio (code_which / ets_first_keys / nodes_connected);
+`erly-genserver` bridge init-continue + tokio trap_exit;
+`erly-erpc-host` cast + typed exit shapes; `erly-node-blocking`
+flag-conditional `DOP_PAYLOAD_EXIT2` (exit/2) and `DOP_SEND_SENDER`
+outbound framing; `erly-erldist-tls-tokio` up_pending
+classification; and the dormant charlist-helper truncation
+hardening. Several tasks returned honest no-ops (charlist
+wire-divergence was an inverted premise; iter-guard sweep n/a) or
+disciplined partials (erpc noconnection, genserver callback-continue
+deferred with real blockers).
 
 Each chunk: full tests + scope-doc sync; two carried regenerated
 OTP-29 oracles (compare_terms, erl-term). Pool workflow +

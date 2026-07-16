@@ -141,13 +141,16 @@ removed entirely; git log carries the history.
 
   | Crate | Missing BIFs / feature |
   |---|---|
-  | erly-cprof-blocking/tokio | pause/0,1,2,3, scoped stop/restart |
-  | erly-cluster-tokio | ets_first_keys, nodes_connected, code_which (blocking shipped which/1; tokio parity gap) |
-  | erly-cluster-fanout | fan_out_to (per-query peer filter; verified: no Ok(skip) path in the closure API -- genuine gap) |
+  | erly-cluster-fanout | fan_out_to (per-query peer filter; verified: no Ok(skip) path in the closure API -- genuine gap, needs primitive design + dist testing) |
 
-  `erly-cluster code:which/1` shipped in the post-arc wave (codec +
-  blocking + mock tests + realotp), which created the cluster-tokio
-  `code_which` parity gap now listed above.
+  Shipped in the tail wave: `erly-cprof` pause/0,1,2,3 + scoped
+  stop/restart (unscoped stop/0, restart/0 already shipped);
+  `erly-cluster-tokio` parity trio (code_which, ets_first_keys,
+  nodes_connected). `erly-cluster code:which/1` shipped in the
+  post-arc wave (codec + blocking + mock tests + realotp), which
+  had created the cluster-tokio `code_which` parity gap now also
+  closed. Only `erly-cluster-fanout fan_out_to` remains in this
+  table -- trigger-gated on the closure-primitive design.
 
 - **Additional Known gaps from full scope-doc audit.** Found during
   per-doc deep audit of all 155 scope docs. Grouped by crate.
@@ -177,36 +180,38 @@ removed entirely; git log carries the history.
     (OTP `k` sets `maps_order => ordered`). Silent divergence for
     unsorted maps.
 
-  **Host crates:**
-  - `erly-file-host-core`: `write_file_info` (cost is bounded,
-    affordable).
-  - `erly-erpc-host-blocking/tokio`: reply-mode flags / `erpc:cast`,
-    `noconnection` handling, `throw`/`exit` exit shapes.
+  **Host crates** (mostly closed in the waves):
+  - `erly-file-host-core` `write_file_info` -- **shipped.**
+  - `erly-erpc-host-blocking/tokio`: `erpc:cast` + typed
+    throw/exit/error shapes **shipped**; only `noconnection`
+    mid-call remains -- deferred on an `erly-node-substrate`
+    typed-error-seam extension (dropping all exit-delivery errors
+    would swallow genuine faults).
   - `erly-supervisor-host-core`: ~~`restart_child/2`, `delete_child/2`~~
-    (resolved: implemented in upstream commit 28910c60).
-  - `erly-genserver-{blocking,tokio}`: continue path not wired
-    through bridge (implemented in core, missing from bridges).
-    `trap_exit` not wired from async trait (tokio).
-  - `erly-erldist-tls-tokio`: `up_pending` state (adapter returns
-    InvalidConfig; incompleteness).
+    (resolved upstream).
+  - `erly-genserver-{blocking,tokio}`: init-continue + tokio
+    `trap_exit` **shipped**; only callback-triggered continue
+    (`{noreply,State,{continue,_}}`) remains -- needs a core
+    reply-enum variant (a separate core known gap).
+  - `erly-erldist-tls-tokio` `up_pending`: mis-classification
+    fixed (**shipped** -- was wrongly `InvalidConfig`); full
+    up_pending coordination deferred consistently across BOTH TLS
+    siblings (a paired change, not a one-sided tokio addition).
 
   **Client crates:**
-  - `erly-fprof-blocking/tokio`: `fprof:start/0`, `fprof:stop/0`,
-    `cpu_time` option.
-  - `erly-trace-tokio`: `max_events` / `max_duration` not enforced
-    (Limits struct stored with `#[allow(dead_code)]`; blocking
-    sibling enforces via LimitTracker).
-  - `erly-net-kernel-{blocking,tokio}`: mutation BIFs inherited
-    from codec's Known gaps.
+  - `erly-fprof-blocking/tokio` `start/0`/`stop/0` + `cpu_time` --
+    **shipped** (`stop/1` kill/custom-reason deferred).
+  - `erly-trace-tokio` `Limits` enforcement -- **shipped.**
+  - `erly-net-kernel-{blocking,tokio}` mutations (incl. `setopts`
+    via erly-inet-opts) -- **shipped.**
 
   **Other:**
-  - `erly-release`: `sys_config()` / `vm_args()` accessors
-    (erly-config exists; composition is small).
-  - `erly-project-probe`: `rebar3 tree --verbose` SCM-dep URLs
-    (SourceTag fields exist but grammar doesn't populate them).
-  - `erly-node-blocking`: outbound DFLAG_EXIT_PAYLOAD /
-    DFLAG_SEND_SENDER (admit "no engineering blocker"). `undef`
-    reply for unimplemented MFAs gives wrong reason (known
+  - `erly-release` sys_config/vm_args, `erly-project-probe` SCM
+    URLs -- **shipped.**
+  - `erly-node-blocking`: outbound DFLAG_EXIT_PAYLOAD
+    (`DOP_PAYLOAD_EXIT2` for exit/2) and DFLAG_SEND_SENDER
+    (`DOP_SEND_SENDER`) -- **shipped** (flag-conditional). The
+    `undef` reply for unimplemented MFAs gives wrong reason (known
     fabrication, not yet fixed).
   - `erly-cluster-mutate` (anticipated): `process_flag(error_handler)`
     deferred despite shipping exit/2, code:purge, application:stop.
@@ -303,29 +308,26 @@ removed entirely; git log carries the history.
     heuristic strips `//`-prefixed lines but would still inflate on
     block-commented `#[test]` (inside `/* ... */`). No instances
     currently in the tree; revisit if a test file gains one.
-  - *Test boilerplate (`atom_term`, `charlist`, `ok_reply`,
-    `proper_list`) divergence across tests.* The axis-5 sweep flagged
-    locally-divergent test helpers in `erly-app-runtime-tokio/tests/
-    reply_unwrapping.rs` (uses `Term::SmallInteger(b)` for charlist
-    bytes) vs canonical harness `charlist` (uses `Term::Integer(c as
-    i32)`). These encode *differently* on the wire; tests that pass
-    against the local helper would fail against a real OTP peer
-    decoder. Real bug class -- the sweep found ~10 similar test-
-    file-local helpers across `erly-{boot-script,appup,code,
-    app-runtime,cprof-{blocking,tokio},eprof-{blocking,tokio},fprof-
-    {blocking,tokio},instrument-blocking,core-erlang}/tests/`.
-    **Trigger:** a test asserts on a charlist round-trip and the
-    sibling diverges; or a periodic-audit sweep batches the test-
-    helper consolidation. Sweep direction: imports of harness helpers
-    where the file already depends on `erly-otp-harness`; keep local
-    only where the harness genuinely doesn't model what the test
-    needs.
-  - *`erly-cover-blocking::native::atom` visibility audit.* Currently
-    `pub fn`. The variant-named-atom sweep kept it as deliberate
-    public surface; verify whether the cross-crate usage is real
-    (only `erly-cover-tokio` is a candidate consumer) and demote to
-    `pub(crate)` if not. Mechanical 1-line change. Trigger: an
-    opportunistic touch of `erly-cover-blocking/src/native.rs`.
+  - *Test charlist-helper divergence -- INVESTIGATED, premise was
+    inverted (mostly a false alarm).* The axis-5 flag claimed the
+    local `Term::SmallInteger`-based `charlist` helpers would "fail
+    against a real OTP peer decoder" vs the canonical
+    `Term::Integer` harness helper. A read of the erly-etf codec
+    disproved it: OTP emits STRING_EXT for ASCII charlists, which
+    erly's decoder maps back to `Term::SmallInteger` -- so the local
+    `SmallInteger` helpers are in fact *more* wire-faithful, and
+    none of them touch the wire anyway (mock/unit tests). No blanket
+    swap performed (it would reduce fidelity). The one genuine
+    (dormant) defect -- four helpers using `c as u8`, which
+    truncates codepoints > 255 -- was **fixed** to the OTP-faithful
+    conditional form (`SmallInteger` <= 255, else `Integer`) in
+    `erly-{code,code-blocking,port-info,port-info-blocking}`. The
+    remaining `atom_term`/`proper_list` local helpers are wire-
+    correct; consolidation to shared harness imports stays a
+    cosmetic opportunistic touch, not a bug.
+  - *`erly-cover-blocking::native::atom` visibility audit -- MOOT.*
+    No `pub fn atom` remains in `erly-cover-blocking/src/native.rs`
+    (a prior sweep already resolved it). Entry closed.
   - *`erly-node-blocking` symmetric `_test_inject_mailbox_event`.*
     The tokio sibling has `#[doc(hidden)] Node::_test_inject_mailbox_event`
     (added to drive structured `MailboxEvent::GenCall` etc. in
