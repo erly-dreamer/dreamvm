@@ -24,10 +24,11 @@ pub struct TtbMetadata {
     /// Session config entries: `{Key :: term(), Val :: term()}` pairs,
     /// in file order.
     ///
-    /// OTP's `ttb:start_tracer/2` accepts any `{Key, Val}` 2-tuple as
-    /// a config entry (`ttb.erl:1691`: `Key :: term()`); keys are not
-    /// restricted to atoms. Atom keys (e.g. `node`, `file`) are the
-    /// common case, but non-atom keys are preserved verbatim.
+    /// OTP's `interpret_binary/3` (`ttb.erl:1684-1693`) pattern-matches
+    /// `{Key, Val}` 2-tuples and stores `Key` as the dict key without
+    /// type restriction; keys are not restricted to atoms. Atom keys
+    /// (e.g. `node`, `file`) are the common case, but non-atom keys
+    /// are preserved verbatim.
     pub config: Vec<(Term, Term)>,
     /// Pid -> process info, accumulated across `{pid, PI}` records,
     /// in file order.
@@ -179,9 +180,9 @@ fn classify_frame(term: &Term, offset: usize, out: &mut TtbMetadata) -> Result<(
     };
 
     // Dispatch on the well-known `pid` tag; everything else is a
-    // config entry. OTP's ttb accepts any `{Key :: term(), Val}`
-    // 2-tuple as a config record (ttb.erl:1691), so the key is not
-    // required to be an atom.
+    // config entry. OTP's interpret_binary/3 (ttb.erl:1684-1693)
+    // accepts any `{Key, Val}` 2-tuple as a config record, so the
+    // key is not required to be an atom.
     let is_pid_tag = matches!(&fields[0], Term::Atom(a) if a.as_str() == "pid");
 
     if is_pid_tag {

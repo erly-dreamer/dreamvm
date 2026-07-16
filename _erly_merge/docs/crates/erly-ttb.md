@@ -34,7 +34,7 @@ session directory, not a stateful subprocess.
 References:
 `~/github/erlang/otp/lib/observer/src/ttb.erl` (`name/2` at line
 468 -- per-node trace filename pattern; `do_stop/4` at line 1285
--- session-finalise path; `format/3` at line 1585 -- the
+-- session-finalise path; `format/1` at line 1549 -- the
 canonical reader entry point; `init_collector/4` and
 `collector/4` at lines 1741-1791 -- timestamp-merge logic;
 `prepare/1` at line 1636 -- `.ti` parse + pid-info table
@@ -333,11 +333,12 @@ shape, not the size byte's value.
   `observer_backend.erl:ttb_meta_tracer_loop` before writing
   to the `.ti` file; `{M, F, ArgList}` never reaches disk.
 - `{Key, Value}` -- session config or user-supplied trace
-  info. OTP's `ttb:start_tracer/2` accepts `Key :: term()`
-  (`ttb.erl:1691`), so non-atom keys are preserved verbatim.
-  Atom keys (`node`, `file`, etc.) are the common case but
-  the decoder does not restrict the type. `Value` is open
-  shape.
+  info. `interpret_binary/3` (`ttb.erl:1684-1693`) pattern-
+  matches `{Key, Val}` 2-tuples and stores `Key` as the dict
+  key without type restriction, so non-atom keys are preserved
+  verbatim. Atom keys (`node`, `file`, etc.) are the common
+  case but the decoder does not restrict the type. `Value` is
+  open shape.
 
 **Session directory layout.** Per `ttb.erl:468-471, 1368-1370,
 1675-1679`:
@@ -368,14 +369,9 @@ clock-skew correction (TTB does not do it either).
   `erly-trace-blocking` (live-node, status: ready); it
   composes `erly-rpc` for the wire layer and surfaces
   BEAM-aware tracing semantics on top.
-- **Format handler module.** TTB's `format_handler` callback
-  is a customisation point for emit-time formatting. Reading
-  the recorded events does not need it.
 - **`ttb_last_config` / autostart files.** These live outside
   the session directory and serve TTB's resume / replay
   control flow; they do not contribute to event reconstruction.
-- **Tar-archive bundling.** TTB has no tar option; not in
-  scope.
 - **Salsa, async.** ADR 0002 / 0003.
 - **Logging.** Foundation crates return data; they do not
   log.
@@ -397,18 +393,23 @@ clock-skew correction (TTB does not do it either).
   being stable enough to depend on is the concrete blocker.
   Trigger: `erly-disk-log` reaches `ready` status.
 - **Streaming merge iterator.** v0.1 returns
-  `Vec<NodeTraceEvent>` from `read_merged`. *Engineering
-  reason:* the merge requires holding one frame from each
-  node in the priority queue; the materialised Vec is
-  bounded by total events across all nodes, which for
-  realistic post-mortem recordings is well under a million.
-  When a caller surfaces with a multi-GB recording where
-  the eager Vec is the bottleneck, a `merged_iter() ->
-  impl Iterator<...>` lands.
-- **`format_handler` projection.** TTB's format handler can
-  be a custom function the user supplies. v0.1 returns the
-  raw `TraceEvent` shape; callers wanting a formatted-text
-  rendering write their own handler over the iterator.
+  `Vec<NodeTraceEvent>` from `read_merged`. *Speculative
+  ergonomics:* the eager Vec is bounded by total events
+  across all nodes, which for the declared workload (sessions
+  up to a few hundred MB; see Performance budget) is well
+  under a million events. A streaming `merged_iter() -> impl
+  Iterator<...>` would re-introduce the priority-queue merge
+  that `ttb:format/1` uses internally; it earns its place when
+  the workload ceiling moves past the declared budget, not
+  before.
+- **`format_handler` projection.** TTB's format handler is a
+  per-event text-rendering callback supplied to `ttb:format/2`.
+  v0.1 returns the typed `TraceEvent` shape, which is the
+  complete functional surface; a built-in text formatter is
+  presentation sugar layered on top. *Speculative ergonomics:*
+  callers wanting formatted-text rendering compose their own
+  handler over the typed iterator. A built-in projection earns
+  its place when a consumer anchors the output shape.
 - **Criterion benchmarks.** Per the deferred-benchmark
   pattern.
 - **Hex-comparison oracle upgrade.** The oracle currently
@@ -423,9 +424,9 @@ clock-skew correction (TTB does not do it either).
   encoding pass distinct from the decoding work in v0.1. The
   count-only oracle is a weaker but valid differential check
   for the decode-only domain this crate covers. Trigger: the
-  "format_handler projection" deferred entry lands (the same
-  change introduces the dbg-tuple bridge, at which point the
-  oracle upgrade is the natural companion).
+  dbg-tuple presentation bridge lands (the same encoding pass a
+  format_handler projection would introduce); at that point the
+  oracle upgrade is the natural companion.
 
 ## Definition of done for v0.1
 
@@ -527,11 +528,10 @@ Layer 4 composition crate. Per-file parsers are sans-io
 
 ## Open questions
 
-1. **Wrap-log support timing.** Deferred above. If a
-   caller surfaces wrap-log usage at TTB level, we land
-   the multi-segment walker over `erly-disk-log`'s
-   `.idx` reader. Until then, single-segment is the
-   v0.1 contract.
+1. **Wrap-log support timing.** Deferred above. The
+   multi-segment walker lands when `erly-disk-log`'s `.idx`
+   reader is stable enough to depend on (the deferred entry's
+   trigger). Until then, single-segment is the v0.1 contract.
 2. **Pid-info enrichment.** v0.1 surfaces raw events plus the
    pid-info map; `TtbSession::resolve_pid` joins them at
    query time. Events stay wire-faithful; the `TraceEvent`
@@ -541,9 +541,9 @@ Layer 4 composition crate. Per-file parsers are sans-io
    alternative is `Vec<(Atom, Vec<TraceEvent>)>`
    (per-node groups in timestamp-merged order). v0.1
    picks the pair shape because the canonical caller
-   ("walk every event in time order") matches it; if a
-   caller surfaces wanting per-node groups, both are
-   cheap to add.
+   ("walk every event in time order") matches it; the
+   per-node-group shape is a cheap reversible addition
+   if a workload needs it.
 
 ## Notes on design choices
 
@@ -553,8 +553,9 @@ Layer 4 composition crate. Per-file parsers are sans-io
   `'$size'` marker. Documenting this explicitly so future
   agents do not try to compose `erly-disk-log` here.
 - **Eager Vecs at the read layer.** Matches the erly-mnesia
-  shape (DCD records / DCL ops as Vecs); streaming is the
-  deferred follow-on once a workload demands it.
+  shape (DCD records / DCL ops as Vecs); streaming is
+  speculative ergonomics for workloads beyond the declared
+  budget (see the deferred entry above).
 - **No clock-skew correction.** Mirrors TTB's behaviour.
   Documented so a caller hitting cross-node timestamp
   weirdness understands it is not a erly-ttb bug.
