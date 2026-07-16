@@ -50,7 +50,7 @@ socket-alt connection; inbound-ping reply over dist; dist-startup ordering;
 monitors; growing-backoff auto-reconnect after dropped peers; node-down
 EXIT/DOWN fan-out; `mnesia` end-to-end over dist.
 
-### Observability / introspection (ADR 0016, O1-O8)
+### Observability / introspection (ADR 0016)
 
 Trace match-spec evaluation + `enable_trace`/`disable_trace` actions; trace
 timestamps + scheduler/proc events + `exception_from`; `system_monitor`

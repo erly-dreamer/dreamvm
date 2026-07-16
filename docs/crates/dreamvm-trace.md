@@ -11,14 +11,8 @@ surface (`dreamvm-bif-erlang`, L6), the interpreter (`dreamvm-interp`, L7), and
 the scheduler (`dreamvm-sched`, L7) all depend on, instead of each reaching up
 into the BIF crate for the types and constants.
 
-Before O8 these primitives were scattered: the `F_TRACE_*` constants lived in
-`dreamvm-process/src/trace_flags.rs`, and the registry types + match-spec
-storage + timestamp builders lived inside the 3700-line
-`dreamvm-bif-erlang/src/trace.rs` next to the BIF surface and the emit helpers.
-The interpreter and scheduler both needed the flag constants and (for the
-scheduler) the `SystemMonitorSnapshot` type, so they reached into
-`dreamvm-process` and `dreamvm-bif-erlang` respectively. O8 collects the pure
-primitives into this crate.
+Keeping these primitives together lets the BIF surface, interpreter, and
+scheduler share the trace model without depending upward on a VM-aware crate.
 
 ## What it owns
 
@@ -37,7 +31,7 @@ Three modules, all pure (no per-VM container, no I/O):
   - `MatchSpecValue` (`Enable` / `Disable` / `MatchSpec(Term)`) -- the stored
     per-MFA pattern; the full match spec rides as a `Term` and is evaluated at
     the call site by the L7 interpreter via the shared `dreamvm-ets` TRACE
-    dialect (O1).
+    dialect.
   - `MfaKey` -- the `{module, function, arity}` pattern-table key (`arity =
     u32::MAX` is the wildcard).
   - `TraceRegistry` -- a session's name (for the `trace:session_info/1`
@@ -111,15 +105,11 @@ All three consumer edges point downward (L6/L7 -> L5). `dreamvm-trace` has no
 upward edge and no same-layer edge, so it adds nothing to the same-layer DAG
 check. `cargo xtask check-layers` is green.
 
-## Why extract now (and not before)
+## Why this is a separate crate
 
-The earlier observability design (section 6) deferred the extraction until O1
-(match-spec evaluation) and O5 (`:dbg`/`recon` end-to-end) gave the crate *real*
-shared content -- before that, a `dreamvm-trace` crate would have been a
-single-user costume (per `simplicity.md`). With O1-O7 landed, the flag types,
-the match-spec storage, and the timestamp builders are referenced from three
-crates across two layers; the extraction is mechanical and the dep edges are
-clean. This is that extraction.
+The flag types, match-spec storage, and timestamp builders are used by three
+crates across two layers. A layer-5 home keeps those dependencies pointed
+downward and keeps VM registries and BIF dispatch out of the shared model.
 
 ## Trust + resilience posture
 
@@ -131,8 +121,8 @@ fail and have no caps to enforce.
 
 ## References
 
-- `docs/design/beam-observability-surface.md` -- O8 (this extraction) +
-  section 6 (the deferral decision this lands).
+- `docs/design/beam-observability-surface.md` -- the runtime observability
+  contract and ownership map.
 - `docs/crates/dreamvm-bif-erlang.md` -- the BIF surface + emit helpers that
   depend on this crate.
 - `docs/crates/dreamvm-process.md` -- the PCB `trace_flags` word these

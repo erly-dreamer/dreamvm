@@ -1,5 +1,5 @@
 //! Loom concurrency test for the cross-process introspection reply round-trip
-//! (observability O4a, ADR 0016 / `docs/design/observability-o4-introspection.md`).
+//! (ADR 0016 and `docs/design/observability-o4-introspection.md`).
 //!
 //! Activated by `cfg(loom)`; not compiled or run during a normal `cargo test`.
 //! To run:
@@ -12,8 +12,7 @@
 //! operations across the serve thread and the requester poll thread, catching
 //! invariant violations stress-testing would miss. See
 //! `docs/stewardship/resilience.md` for the model-checking discipline and the
-//! O4 design doc (section 6, "A loom harness for the new request/reply
-//! `IntrospectRequest` round-trip") for the scenario this models.
+//! process-introspection design for the request/reply scenario this models.
 //!
 //! # Why this lives in `dreamvm-resources`
 //!
@@ -24,7 +23,7 @@
 //!
 //! # What is modelled
 //!
-//! The O4a request/reply round-trip at the reply-cell seam. The requester (the
+//! The request/reply round-trip at the reply-cell seam. The requester (the
 //! trapped `process_info` BIF) and the target (the interpreter serving the
 //! parked request) share an [`IntrospectReply`] cell. The target `deliver`s the
 //! computed result on one thread while the requester `take`s (polls its trap)

@@ -2,9 +2,8 @@
 //!
 //! Mirrors OTP's `F_TRACE_*` bitmask constants from `erl_process.h`.
 //! These are stored in `dreamvm_process::ProcessFlags::trace_flags` (a `u32`)
-//! and tested by the interpreter's call-event hook. Extracted from
-//! `dreamvm-process/src/trace_flags.rs` into `dreamvm-trace` (observability
-//! O8) so the flag types share a home with the registry + message builders.
+//! and tested by the interpreter's call-event hook. They live beside the trace
+//! registry and message builders so every trace consumer uses the same bits.
 //!
 //! OTP source: `erts/emulator/beam/erl_process.h` lines 1731-1762.
 //!
@@ -220,7 +219,7 @@ pub fn flag_from_atom(name: &str) -> Option<u32> {
         // Timestamp-type flags occupy the low 3 bits (see `ts_type`). OTP
         // treats them as ordinary entries in the trace `FlagList`; setting one
         // turns every event tuple into the `{trace_ts, ..., Timestamp}` form.
-        // `cpu_timestamp` is v0.6-OUT per ADR 0016 -- it is NOT decoded here,
+        // `cpu_timestamp` is unsupported per ADR 0016 and is not decoded here,
         // so `erlang:trace(_, true, [cpu_timestamp])` raises `badarg`, the
         // loud-`notsup` stance the ADR records (OTP accepts it only with the
         // hardware CPU-timestamp capability; without it OTP also raises).

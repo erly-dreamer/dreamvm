@@ -6,10 +6,8 @@
 //! match-spec value ([`MatchSpecValue`]). They hold trace state but know
 //! nothing about *where* that state is owned -- the per-VM container
 //! (`VmRegistries` in `dreamvm-bif-erlang`) embeds a `SessionMap` and the
-//! BIF surface drives these types. Extracted from
-//! `dreamvm-bif-erlang/src/trace.rs` (observability O8) so the interpreter,
-//! the BIF surface, and the scheduler share one home for the types instead
-//! of reaching up into the BIF crate.
+//! BIF surface drives these types. Keeping the types here lets the interpreter,
+//! BIF surface, and scheduler share them without reaching up into the BIF crate.
 //!
 //! OTP analog: the `erts_trace_session_list` linked list rooted at
 //! `erts_trace_session_0` (`erts/emulator/beam/erl_trace.c`) plus the
@@ -28,7 +26,7 @@ use erly_symbols::Pid as ErlPid;
 ///   - `Disable` = `trace_pattern(MFA, false, ...)` -- disable tracing.
 ///   - `MatchSpec(Term)` = full match-spec list (stored for read-back, and
 ///     evaluated at the call site by the L7 interpreter via the shared
-///     `dreamvm-ets` TRACE-dialect evaluator -- O1).
+///     `dreamvm-ets` TRACE-dialect evaluator).
 #[derive(Debug, Clone)]
 pub enum MatchSpecValue {
     /// All calls to this MFA are traced.

@@ -1,11 +1,11 @@
 %% process_info_taskless: cross-process `process_info/2` over a TASK-LESS
-%% target (observability O4 / runtime_tools + observer backend sweep).
+%% target used by runtime-tool and observer-backend sweeps.
 %%
 %% Real introspection tools -- `etop`, `observer_backend:procs_info`,
 %% `observer_backend:get_port_list`, `recon` -- iterate `erlang:processes()`
 %% and call `process_info(P, Keys)` on EVERY process, including system
-%% processes that have no user-visible BEAM body. DREAM seeds an
-%% task-less runtime helper process that is
+%% processes that have no user-visible BEAM body. DREAM seeds a task-less
+%% runtime helper process that is
 %% alive + runnable but has NO interpreter `Task`: it never runs a dispatch
 %% slot, so it can never serve a parked `pending_introspect` snapshot request.
 %%

@@ -5,8 +5,7 @@
 //! These are the *pure* builders -- they take their inputs explicitly and
 //! produce `Term`s; they do not reach into any per-VM container. The
 //! `VmRegistries`-coupled emit helpers (the `emit_*_event` family that walks
-//! the session map) stay in `dreamvm-bif-erlang` and call into these. Extracted
-//! from `dreamvm-bif-erlang/src/trace.rs` (observability O8).
+//! the session map) stay in `dreamvm-bif-erlang` and call into these.
 //!
 //! OTP source: `erts/emulator/beam/erl_trace.c` (`write_timestamp`,
 //! `erts_match_set_run_trace`) + `erts/emulator/nifs/common/erl_tracer_nif.c`

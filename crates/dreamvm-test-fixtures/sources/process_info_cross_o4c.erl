@@ -1,8 +1,8 @@
-%% process_info_cross_o4c: cross-process `process_info/2` snapshot oracle for the
-%% O4c key set (observability O4c, ADR 0016 /
+%% process_info_cross_o4c: cross-process `process_info/2` snapshot oracle for
+%% current function, location, and GC information (ADR 0016 and
 %% docs/design/observability-o4-introspection.md).
 %%
-%% O4c routes three keys through the O4a introspection-signal substrate:
+%% The owner-routed introspection protocol serves three keys here:
 %%   - current_function       -> {current_function, {M, F, A}}
 %%   - current_location       -> {current_location, {M, F, A, Loc}}
 %%   - garbage_collection_info -> {garbage_collection_info, [{K, V} x 11]}
@@ -11,7 +11,7 @@
 %% (worker -> middle -> inner) and parks in a `receive` at the innermost frame,
 %% so its current_function / current_location resolve to the innermost MFA and
 %% its stack/heap are stable for the GC snapshot. While B is parked, A
-%% introspects it for the three O4c keys.
+%% introspects it for those three keys.
 %%
 %% Each value lives in B's layer-7 ProcessImpl (the live ip + call_stack for
 %% function/location) or needs a consistent point-in-time view spanning the
@@ -23,9 +23,8 @@
 %% through the self-intercept path (one builder, two entry points), proving the
 %% self route gathers the heap snapshot too.
 %%
-%% run/0 returns {ok, B, Proplist}. The oracle pins the term shapes per the O4
-%% design's section-7/8 normalisation: the function/location MFA is exact (a
-%% BEAM-semantic value); the garbage_collection_info proplist pins the 11 KEYS +
+%% run/0 returns {ok, B, Proplist}. The oracle treats the function/location MFA
+%% as an exact BEAM value; the garbage_collection_info proplist pins the 11 KEYS +
 %% fixed ORDER + integer types, not the allocator-dependent byte counts.
 -module(process_info_cross_o4c).
 -export([run/0, worker/1]).

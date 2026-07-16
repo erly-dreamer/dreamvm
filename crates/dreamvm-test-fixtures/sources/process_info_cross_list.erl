@@ -1,8 +1,8 @@
 %% process_info_cross_list: cross-process `process_info(Pid, [Key, ...])` LIST
-%% form oracle (observability O4a, ADR 0016; DT-CT-3).
+%% form oracle (ADR 0016).
 %%
 %% The SINGLE-key cross-process form (`process_info(B, current_stacktrace)`) is
-%% routed through the O4a introspection-signal substrate and covered by
+%% routed through the owner-routed introspection protocol and covered by
 %% `process_info_cross_stacktrace`. The LIST form
 %% (`process_info(B, [current_stacktrace, dictionary, ...])`) was NOT routed
 %% through that substrate -- it fell to the layer-6 BIF stub, which returns an
@@ -32,7 +32,7 @@
 %%    {registered_name, []},
 %%    {status, waiting}]
 %%
-%% The MFA chain + the dictionary contents are the load-bearing parts; the
+%% The MFA chain and dictionary contents are the compatibility assertions; the
 %% per-frame `[{file,_},{line,_}]` location is layout-dependent (DREAM emits
 %% `[]`, a documented additive structural difference).
 %%

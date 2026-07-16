@@ -931,14 +931,12 @@ registration -- no `HostOp` change, no trait change.
   under `&mut` and get the result back -- the push-only `HostOp` channel
   cannot). Both are flagged, neither faked.
 
-  **`soft_purge` / `check_process_code` -> O4d.** The erly `CodeHost`
-  exposes no purge op, so C7 wires no purge path and neither regresses
-  nor relies on `CodeServer::soft_purge`'s known-non-conservative
-  `spawn_intent` proxy (`registry.rs` module doc). The live-frame-correct
-  scan that purge depends on is **O4d** (the introspection substrate);
-  when the dynamic surface eventually moves onto the host per the C10
-  hatch, the purge path wires the O4d call. Until then, purge stays on
-  the BIF-side `CodeServer` path with today's proxy.
+  **`soft_purge` / `check_process_code`.** The erly `CodeHost` exposes no purge
+  operation, so purge remains on the BIF and interpreter path. The target's
+  scheduler performs the live-frame scan through the process-introspection
+  request protocol; the code-server registry only applies the resulting
+  decision. If dynamic code operations move onto the host, they must preserve
+  that owner-routed scan rather than replace it with a registry proxy.
 
   Runnable-bytecode proof: `code_server_roundtrip.rs` serves the committed
   `arith` fixture through the host over the `{code_call, ...}` protocol, then

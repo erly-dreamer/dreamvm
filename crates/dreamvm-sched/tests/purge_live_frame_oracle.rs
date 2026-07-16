@@ -1,5 +1,5 @@
 //! `soft_purge` / `check_process_code` live-frame correctness oracle
-//! (observability O4d, ADR 0016 / `docs/design/observability-o4-introspection.md`).
+//! (ADR 0016 and `docs/design/observability-o4-introspection.md`).
 //!
 //! # What this proves (the Phoenix-rolling-reload correctness fix)
 //!
@@ -14,12 +14,11 @@
 //! code:soft_purge(Mod) -> true    once no process does (old generation dropped)
 //! ```
 //!
-//! The prior DREAM `spawn_intent` proxy was a FALSE NEGATIVE: it returned `true`
-//! while a long-running process still held old-code frames, dropping the old
-//! generation under live code (silently breaking Phoenix rolling reload, `meck`,
-//! and `cover`). O4d replaces it with a real per-process `is_CP` frame scan --
-//! self-served at each process's next slot via the O4a introspection substrate,
-//! fanned out and collected by the interpreter-layer purge orchestrator.
+//! A `spawn_intent` proxy can return `true` while a long-running process still
+//! holds old-code frames, dropping the old generation under live code. DREAM
+//! instead uses a per-process `is_CP` frame scan, served by each process through
+//! the introspection protocol and collected by the interpreter-layer purge
+//! orchestrator.
 //!
 //! # The scenario (staged in Rust; the BIF call runs through the real path)
 //!
@@ -32,7 +31,7 @@
 //! 3. Reload: load a fresh v2 `Arc` -> the registry demotes v1 to `old`. The
 //!    parked worker's frames now point into the OLD instance.
 //! 4. A driver process calls `code:soft_purge(purge_live_frame)`. The real BIF
-//!    routes through the O4d orchestrator: it fans the `check_process_code`
+//!    routes through the purge orchestrator: it fans the `check_process_code`
 //!    scan out to every process, the parked worker self-reports `true` (it holds
 //!    a v1 = `entry.old` frame), and the orchestrator returns `false` (refuse).
 //!    => ASSERT `false`. This is the correctness proof.
@@ -424,10 +423,10 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
     );
 }
 
-/// R1: `erlang:check_process_code(Pid, Module)` must DETECT a process holding a
+/// `erlang:check_process_code(Pid, Module)` must detect a process holding a
 /// live frame in the OLD instance of `Module` (the relup `load`/`purge`
-/// pre-flight surface). Before R1 the BIF returned `false` unconditionally (a
-/// stale pre-O4d stub) -- a silent BEAM-compat divergence.
+/// pre-flight surface). Returning `false` unconditionally would silently
+/// diverge from BEAM behavior.
 ///
 /// OTP 29.0.1 contract (`beam_bif_load.c::erts_check_process_code`):
 /// - a process WITH a live old-instance frame -> `true`
@@ -477,7 +476,7 @@ fn check_process_code_detects_a_process_holding_a_live_old_frame() {
     );
 }
 
-/// R1: `code:purge(Module)` must KILL the processes still running old code and
+/// `code:purge(Module)` must kill processes still running old code and
 /// drop the old generation, returning `true` iff a process was killed.
 ///
 /// OTP 29.0.1 contract (`code.erl::purge/1`): "Returns true if successful and

@@ -5289,14 +5289,14 @@ fn bif_process_info(
         // OTP: returns `{current_stacktrace, [{M, F, A, [{file, F}, {line, L}]}...]}`.
         // The target's saved stacktrace requires its `ProcessImpl` execution
         // state (layer 7), not reachable from here. BOTH cross-process forms are
-        // served correctly by the interpreter's O4a introspection-signal
-        // substrate before this BIF arm is reached: the SINGLE-key atom form via
+        // served correctly by the interpreter's owner-routed introspection
+        // protocol before this BIF arm is reached: the SINGLE-key atom form via
         // `try_process_info_cross_intercept` -> `serve_introspect_items`, and the
-        // LIST-of-keys form (`process_info(Pid, [current_stacktrace, ...])`, which
-        // `test_server:get_loc/1` uses) via the `IntrospectItems::KeyList` route
-        // (DT-CT-3). This arm is therefore a fallback for cases that bypass the
-        // intercept (constructed-unit dispatch with no proc-ctx); return an
-        // empty-list stacktrace -- well-formed and non-crashing.
+        // LIST-of-keys form (`process_info(Pid, [current_stacktrace, ...])`, used
+        // by `test_server:get_loc/1`) via the `IntrospectItems::KeyList` route.
+        // This arm is therefore a fallback for cases that bypass the intercept
+        // (constructed-unit dispatch with no proc-ctx); return an empty-list
+        // stacktrace -- well-formed and non-crashing.
         //
         // OTP source: `erts/emulator/beam/erl_bif_info.c` `current_stacktrace`.
         Ok(Term::tuple(vec![key, Term::nil()]))

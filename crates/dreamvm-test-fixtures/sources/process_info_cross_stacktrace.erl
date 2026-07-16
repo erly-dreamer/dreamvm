@@ -1,11 +1,11 @@
 %% process_info_cross_stacktrace: cross-process `process_info/2` snapshot oracle
-%% (observability O4a, ADR 0016).
+%% (ADR 0016).
 %%
 %% Process A spawns worker B, which descends through a known NON-TAIL call chain
 %% (worker_loop/1 -> deeper/1 -> innermost/1) and parks in a `receive`. A then
 %% calls `process_info(B, current_stacktrace)` -- a cross-process snapshot key
-%% that DREAM serves via the O4a introspection-signal substrate (the value lives
-%% in B's layer-7 ProcessImpl, reachable only from B's own dispatch context).
+%% that DREAM serves through the owner-routed introspection protocol. The value
+%% lives in B's layer-7 ProcessImpl and is available only to B's scheduler.
 %%
 %% The non-tail call chain is deliberate: each caller has a continuation after
 %% the call (`R = f(...), {tag, R}`), so the frames are retained on the stack
@@ -20,10 +20,10 @@
 %%     {process_info_cross_stacktrace, deeper,      1, [{file, _}, {line, _}]},
 %%     {process_info_cross_stacktrace, worker_loop, 1, [{file, _}, {line, _}]}]}
 %%
-%% The MFA chain is the load-bearing, exact part; the `[{file,_},{line,_}]`
-%% location is layout-dependent (DREAM emits `[]`, having no source locations at
-%% v0.6 -- a documented additive structural difference, not a BEAM-semantic one).
-%% The differential oracle pins the MFA sequence + the wrapper shape.
+%% The MFA chain is the exact compatibility assertion; the `[{file,_},{line,_}]`
+%% location is layout-dependent. DREAM currently emits `[]` because it has no
+%% source-location metadata; the differential oracle pins the MFA sequence and
+%% wrapper shape instead.
 %%
 %% `run/0` returns `{ok, B, Stacktrace}` so the scheduler-driven test can pin the
 %% reply structurally (B's pid by position, the MFA chain exactly).

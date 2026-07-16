@@ -1,7 +1,7 @@
-%% End-to-end :dbg / recon-style trace smoke (observability O5).
+%% End-to-end :dbg / recon-style trace smoke.
 %%
-%% Proves that O1 (match-spec evaluation) + O2 (event completeness) + O4e
-%% (caller / process_dump actions) COMPOSE into a working `:dbg` / `:recon`
+%% Covers match-spec evaluation, event completeness, and the caller and
+%% process_dump actions through a working `:dbg` / `:recon`
 %% surface driven entirely through the real BIFs from BEAM bytecode -- not from
 %% Rust harness setup. The fixture itself plays the role `:dbg` / `recon_trace`
 %% play: it spawns a dedicated tracer process, installs a trace pattern carrying
@@ -22,7 +22,7 @@
 %%
 %% Workload: `work/0` calls `step/1` three times (5, 0, -3) returning a tag
 %% atom, so the traced sequence is deterministic and the `{return_trace}` action
-%% carries an observable value (design section 7: single-order workloads).
+%% carries an observable value.
 %%
 %% Match spec: `[{'_', [], [{return_trace}, {message, traced}]}]`
 %%   - `{message, traced}` appends the atom `traced` as the call tuple's 5th
@@ -38,7 +38,7 @@
 %%   {trace, W, call, {dbg_trace_smoke, step, [-3]}, traced}
 %%   {trace, W, return_from, {dbg_trace_smoke, step, 1}, negative}
 %%
-%% The O5 differential oracle (`dreamvm-sched/tests/dbg_trace_smoke_oracle.rs`)
+%% The differential oracle (`dreamvm-sched/tests/dbg_trace_smoke_oracle.rs`)
 %% runs this fixture and asserts the collected sequence message-for-message
 %% (pids pinned structurally per the design's oracle strategy, section 7).
 %%

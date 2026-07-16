@@ -350,7 +350,7 @@ fn dispatch_entry(entry: &OracleEntry) -> Option<String> {
             }
         }
 
-        // ----- Purge (registry decision-free legs; observability O4d) -----
+        // ----- Purge registry operations -----
         // The live-frame DECISION lives in the interpreter-layer orchestrator
         // and is proven by the `purge_live_frame` differential oracle. Here the
         // registry's `remove_old` is exercised for the "nothing live in old"

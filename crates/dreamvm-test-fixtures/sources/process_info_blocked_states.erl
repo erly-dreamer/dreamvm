@@ -1,6 +1,6 @@
 %% process_info_blocked_states: cross-process `process_info/2` over a HIBERNATED
 %% target and a plain receive-parked (WAITING) target, exercising the
-%% introspection serve path (observability O4, ADR 0016).
+%% owner-routed introspection serve path (ADR 0016).
 %%
 %% Why this fixture exists: `erlang:hibernate/3` collapses the call stack and
 %% points the process at its resume MFA's entry, then DREAM parks it `Waiting`.

@@ -479,8 +479,8 @@ impl Scheduler {
     }
 
     /// Reap parked introspection requests on a task-less process by delivering
-    /// the frame-less fallback (observability O4 / runtime_tools + observer
-    /// backend sweep).
+    /// the frame-less fallback used by runtime-tool and observer-backend
+    /// sweeps.
     ///
     /// A process with no BEAM `Task` (the `application_controller` placeholder
     /// `<0.1.0>` ghost, or any Rust-side process) never runs a dispatch slot, so
@@ -499,7 +499,7 @@ impl Scheduler {
     /// (`{current_function, undefined}`, `{current_stacktrace, []}`,
     /// `{dictionary, []}`, `{catchlevel, 0}`, ...). `CheckProcessCode` is a
     /// boolean frame scan -> unconditionally `false` (no live frame in any module
-    /// instance). Delivering these here lets the trapped requester (or the O4d
+    /// instance). Delivering these here lets the trapped requester (or the
     /// purge orchestrator) resolve instead of hanging.
     ///
     /// Called from `run_one` when a dequeued pid turns out to be a ghost (no
@@ -513,8 +513,8 @@ impl Scheduler {
         }
         let parked = proc.drain_pending_introspect();
         for req in parked {
-            // K-A 5f: the frame-less fallback is built from constant atoms /
-            // empties (heap-independent), so it is safe to route cross-scheduler.
+            // The frame-less fallback is built from constant atoms and empty
+            // values, so it is safe to route cross-scheduler.
             // Local requester -> the poll-cell; sibling requester -> its home.
             let result = Self::frameless_introspect_reply(&req.items);
             self.kernel.table.route_or_deliver_introspect_reply(
@@ -1509,7 +1509,7 @@ impl Scheduler {
                 }
             }
 
-            // K-A 5f: the cross-scheduler introspection REPLY leg. The target's
+            // For a cross-scheduler introspection reply, the target's
             // owning scheduler computed the snapshot/boolean and routed it back to
             // the requester's home (here). Fill the requester's per-`req_ref`
             // reply slot directly -- the EXACT mechanism the `{io_reply, Ref, _}`

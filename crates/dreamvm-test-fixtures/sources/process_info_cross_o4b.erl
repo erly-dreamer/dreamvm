@@ -1,5 +1,5 @@
-%% process_info_cross_o4b: cross-process `process_info/2` snapshot oracle for the
-%% O4b key set (observability O4b, ADR 0016 /
+%% process_info_cross_o4b: cross-process `process_info/2` snapshot oracle for
+%% dictionary, stack, catch, label, and backtrace keys (ADR 0016 and
 %% docs/design/observability-o4-introspection.md).
 %%
 %% Process A spawns worker B. B:
@@ -10,17 +10,16 @@
 %%      frame is live on B's stack while it is parked (catchlevel >= 1), and
 %%   3. waits for the `stop` message.
 %%
-%% While B is parked, A introspects it for the O4b snapshot keys. Each value
-%% lives in B's layer-7 ProcessImpl (pdict / catch_stack / y_stack / call_stack),
+%% While B is parked, A introspects it for those execution-state keys. Each
+%% value lives in B's layer-7 ProcessImpl (pdict / catch_stack / y_stack / call_stack),
 %% reachable only from B's own dispatch context, so DREAM serves them via the
-%% O4a introspection-signal substrate (parked request, B serves at its next slot
+%% owner-routed introspection protocol (parked request, B serves at its next slot
 %% via the shared process_info_self_exec_state builder, A traps and resumes).
 %%
 %% run/0 returns a tagged proplist so the scheduler-driven differential oracle
 %% can pin each reply against live OTP 29.0.1. The pid/ref-bearing parts (B's
-%% pid) are pinned by position; the term shapes are pinned per the O4 design's
-%% section-7/8 normalisation (semantic values exact; layout-dependent counts --
-%% stack_size -- pinned structurally).
+%% pid) are pinned by position. Semantic values are exact; layout-dependent
+%% values such as stack_size are pinned structurally.
 -module(process_info_cross_o4b).
 -export([run/0, worker/1]).
 

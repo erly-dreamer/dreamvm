@@ -749,7 +749,7 @@ pub enum Expr {
     Caller,
 
     /// `{process_dump}` -- a binary holding the text backtrace of the traced
-    /// process, the same dump `process_info(P, backtrace)` produces (O4b). A
+    /// process, the same dump `process_info(P, backtrace)` produces. A
     /// VALUE-producing form: it pushes the binary onto the value stack.
     ///
     /// Runs in the traced process's own context (the running process dumping
@@ -1049,7 +1049,7 @@ pub struct MatchEnv {
     caller_mfa: Option<Term>,
     /// The text backtrace binary for the `{process_dump}` trace action,
     /// pre-built by the interpreter from the running process's live call stack
-    /// via the same builder `process_info(P, backtrace)` uses (O4b). `None`
+    /// via the same builder `process_info(P, backtrace)` uses. `None`
     /// when there is no trace context.
     ///
     /// OTP's `matchProcessDump` (`erl_db_util.c:2756`) calls

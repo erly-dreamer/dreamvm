@@ -1,9 +1,9 @@
-//! Cross-process `process_info/2` snapshot differential oracle (observability
-//! O4a, ADR 0016 / `docs/design/observability-o4-introspection.md`).
+//! Cross-process `process_info/2` snapshot differential oracle (ADR 0016 and
+//! `docs/design/observability-o4-introspection.md`).
 //!
 //! # What this covers
 //!
-//! The O4a introspection-signal substrate end-to-end through the real
+//! The owner-routed introspection protocol end-to-end through the real
 //! interpreter + scheduler: process A calls `process_info(B, current_stacktrace)`
 //! on a *live, non-self* process B. The value lives in B's layer-7 `ProcessImpl`
 //! (`call_stack` / `ip`), reachable only from B's own dispatch context, so the
@@ -11,7 +11,7 @@
 //! snapshot at its next slot via the SAME `process_info_self_exec_state` builder
 //! the self-case uses, and A resumes with the reply.
 //!
-//! This exercises every O4a moving part: the requester-side trap+resume, the
+//! This exercises the requester-side trap and resume,
 //! parked-request deferral, the yield-safe serve point, and the N=1 inbox-hop
 //! elision (A and B share one scheduler; the request is parked directly onto B).
 //!
@@ -28,18 +28,16 @@
 //!   {process_info_cross_stacktrace, worker_loop, 1, [{file, _}, {line, _}]}]}
 //! ```
 //!
-//! The oracle pins the term STRUCTURALLY per the observability doc's section-7
-//! normalisation:
+//! The oracle pins the stable structure while allowing volatile and
+//! layout-dependent fields to differ:
 //!
 //! - the `current_stacktrace` wrapper tuple,
-//! - the MFA chain `[innermost/1, deeper/1, worker_loop/1]` EXACTLY (the
-//!   load-bearing part -- the call chain),
-//! - B's pid pinned by POSITION (the fixture returns `{ok, B, Stacktrace}`; B is
+//! - the exact MFA chain `[innermost/1, deeper/1, worker_loop/1]`;
+//! - B's pid pinned by position (the fixture returns `{ok, B, Stacktrace}`; B is
 //!   asserted to be a live pid that differs from A, not by exact value),
 //! - the per-frame location slot is a list (DREAM emits `[]`, OTP emits
 //!   `[{file,_},{line,_}]`; line/file are layout-dependent and DREAM has no
-//!   source locations at v0.6 -- a documented additive structural difference,
-//!   not a BEAM-semantic divergence; the oracle pins the MFA, not the location
+//!   source-location metadata; the oracle pins the MFA rather than the location
 //!   contents).
 
 use std::sync::Arc;
@@ -147,7 +145,7 @@ fn frame_mfa(frame: &Term) -> (String, String, i64, Term) {
 #[test]
 fn process_info_cross_current_stacktrace_matches_otp() {
     // The fixture returns `{ok, B, Stacktrace}` where Stacktrace is the reply of
-    // `process_info(B, current_stacktrace)` served via the O4a substrate.
+    // `process_info(B, current_stacktrace)` served through owner routing.
     let result = run_fixture("process_info_cross_stacktrace");
 
     let top = match result.view() {
@@ -161,8 +159,8 @@ fn process_info_cross_current_stacktrace_matches_otp() {
         other => panic!("expected leading `ok`, got {other:?}"),
     }
 
-    // elems[1] = B's pid, pinned by POSITION: a live pid distinct from A. We do
-    // not assert its exact value (pid/ref structural pinning, section-7 rule).
+    // elems[1] = B's pid, pinned by position: a live pid distinct from A. We do
+    // not assert its volatile exact value.
     let b_pid = match top[1].view() {
         ReprView::Pid(_) => top[1].clone(),
         other => panic!("expected B to be a pid, got {other:?}"),
@@ -183,8 +181,8 @@ fn process_info_cross_current_stacktrace_matches_otp() {
         .iter()
         .map(|f| {
             let (m, fun, a, loc) = frame_mfa(f);
-            // Per the section-7 normalisation: the location slot is a LIST
-            // (DREAM emits `[]`; OTP emits `[{file,_},{line,_}]`). Assert it is
+            // The location slot is a list (DREAM emits `[]`; OTP emits
+            // `[{file,_},{line,_}]`). Assert the structure
             // a list -- DREAM's structural shape is well-formed -- without
             // pinning the layout-dependent contents.
             assert!(
@@ -196,7 +194,7 @@ fn process_info_cross_current_stacktrace_matches_otp() {
         })
         .collect();
 
-    // The load-bearing assertion: the MFA chain EXACTLY matches OTP 29.0.1.
+    // The compatibility assertion: the MFA chain exactly matches OTP 29.0.1.
     // Innermost (parked in receive) first, then its non-tail callers.
     let expected: Vec<(String, String, i64)> = vec![
         (
@@ -223,8 +221,8 @@ fn process_info_cross_current_stacktrace_matches_otp() {
 }
 
 // ---------------------------------------------------------------------------
-// O4b: dictionary / {dictionary, Key} / stack_size / catchlevel / label /
-// backtrace -- the stack + dictionary snapshot keys.
+// Stack and dictionary snapshot keys: dictionary / {dictionary, Key} /
+// stack_size / catchlevel / label / backtrace.
 // ---------------------------------------------------------------------------
 
 /// Construct an atom term from a string (test-local convenience).
@@ -286,8 +284,9 @@ fn dict_pairs_sorted(list: &Term) -> Vec<(String, String)> {
 #[test]
 fn process_info_cross_o4b_keys_match_otp() {
     // The fixture returns `{ok, B, Proplist}` where Proplist carries the reply of
-    // `process_info(B, Key)` for each O4b key (B parked in a `receive` inside a
-    // live `try`, pdict seeded), plus two self-introspection probes. Reference
+    // `process_info(B, Key)` for each stack or dictionary key. B is parked in a
+    // `receive` inside a live `try` with its pdict seeded. The fixture also
+    // carries two self-introspection probes. Reference
     // values captured live from OTP 29.0.1.
     let result = run_fixture("process_info_cross_o4b");
 
@@ -296,7 +295,7 @@ fn process_info_cross_o4b_keys_match_otp() {
         other => panic!("run/0 must return {{ok, B, Proplist}}, got {other:?}"),
     };
     assert_eq!(atom_str(&top[0], "leading tag"), "ok");
-    // B pinned by position: a live pid (pid/ref structural pinning, section-7).
+    // B is a live pid; its volatile value is pinned only by position.
     assert!(
         matches!(top[1].view(), ReprView::Pid(_)),
         "expected B to be a pid, got {:?}",
@@ -363,7 +362,7 @@ fn process_info_cross_o4b_keys_match_otp() {
 
     // stack_size: {stack_size, N}. N is layout-dependent (DREAM's y_top vs OTP's
     // STACK_START - stop); pin the SHAPE + a non-negative integer, not the exact
-    // count (section-8 normalisation: same rule as garbage_collection_info).
+    // count, using the same structural rule as garbage_collection_info.
     let (k, ss_val) = key_value(&proplist_get(pl, "stack_size"), "stack_size reply");
     assert_eq!(k, "stack_size");
     match ss_val.view() {
@@ -397,8 +396,8 @@ fn process_info_cross_o4b_keys_match_otp() {
     }
 
     // backtrace: {backtrace, Bin}. OTP emits an allocator/layout-flavoured text
-    // dump; pin that it is a NON-EMPTY binary containing the expected MFA names
-    // (section-8: backtrace asserts text presence + names, not byte-exact).
+    // dump; pin a non-empty binary containing the expected MFA names rather
+    // than allocator-dependent bytes.
     let (k, bt_val) = key_value(&proplist_get(pl, "backtrace"), "backtrace reply");
     assert_eq!(k, "backtrace");
     let bt_bytes: Vec<u8> = match bt_val.view() {
@@ -441,8 +440,7 @@ fn process_info_cross_o4b_keys_match_otp() {
 }
 
 // ---------------------------------------------------------------------------
-// O4c: current_function / current_location / garbage_collection_info -- the
-// function/location/GC snapshot keys.
+// Function, location, and GC snapshot keys.
 // ---------------------------------------------------------------------------
 
 /// Pull `{M, F, A}` out of a 3-tuple MFA term. Panics on the wrong shape.
@@ -463,7 +461,7 @@ fn mfa_3tuple(term: &Term, what: &str) -> (String, String, i64) {
 #[test]
 fn process_info_cross_o4c_keys_match_otp() {
     // The fixture returns `{ok, B, Proplist}` where Proplist carries the reply of
-    // `process_info(B, Key)` for each O4c key (B parked in a `receive` at the
+    // `process_info(B, Key)` for each key (B parked in a `receive` at the
     // innermost frame of the worker -> middle -> inner tail chain), plus a self
     // garbage_collection_info probe. Reference values captured live from OTP
     // 29.0.1:
@@ -481,7 +479,7 @@ fn process_info_cross_o4c_keys_match_otp() {
         other => panic!("run/0 must return {{ok, B, Proplist}}, got {other:?}"),
     };
     assert_eq!(atom_str(&top[0], "leading tag"), "ok");
-    // B pinned by position: a live pid (pid/ref structural pinning, section-7).
+    // B is a live pid; its volatile value is pinned only by position.
     assert!(
         matches!(top[1].view(), ReprView::Pid(_)),
         "expected B to be a pid, got {:?}",
@@ -506,8 +504,8 @@ fn process_info_cross_o4c_keys_match_otp() {
     // current_location: {current_location, {M, F, A, Loc}}. The MFA is pinned
     // exactly; Loc is a LIST (DREAM emits `[]`, OTP emits `[{file,_},{line,_}]` --
     // the documented additive structural difference: DREAM has no source
-    // locations at v0.6; the oracle pins the MFA + that Loc is a list, not the
-    // layout-dependent location contents, per section-7 normalisation).
+    // source-location metadata; the oracle pins the MFA and list shape rather
+    // than layout-dependent location contents).
     let (k, cl_val) = key_value(
         &proplist_get(pl, "current_location"),
         "current_location reply",
@@ -536,13 +534,12 @@ fn process_info_cross_o4c_keys_match_otp() {
         other => panic!("current_location value must be a {{M,F,A,Loc}} 4-tuple, got {other:?}"),
     }
 
-    // garbage_collection_info: {garbage_collection_info, [{K, V} x 11]}. Per the
-    // section-8 normalisation, pin the 11 KEYS in OTP's FIXED order with integer
-    // values present -- NOT the exact byte counts (allocator-dependent; DREAM's
+    // garbage_collection_info: {garbage_collection_info, [{K, V} x 11]}. Pin
+    // the 11 keys in OTP's fixed order with integer values present, not the
+    // exact byte counts (allocator-dependent; DREAM's
     // generational-Vec heap legitimately differs, and several values are
     // documented DREAM-specific approximations -- mbuf_size/recent_size/the
-    // bin-vheap quartet). This is the same rule the O4 design applies to
-    // `large_heap`.
+    // bin-vheap quartet).
     let expected_gc_keys = [
         "old_heap_block_size",
         "heap_block_size",
@@ -580,7 +577,7 @@ fn process_info_cross_o4c_keys_match_otp() {
         }
     };
 
-    // Cross-process B (served via the O4a snapshot signal + shared builder).
+    // Cross-process B, served by the snapshot signal and shared builder.
     assert_gc_proplist(
         &proplist_get(pl, "garbage_collection_info"),
         "cross gc_info",
@@ -591,9 +588,9 @@ fn process_info_cross_o4c_keys_match_otp() {
 }
 
 // ---------------------------------------------------------------------------
-// DT-CT-3: the cross-process LIST form `process_info(B, [Key, ...])`.
+// The cross-process list form `process_info(B, [Key, ...])`.
 //
-// The single-key cross-process path routes snapshot keys through the O4a
+// The single-key cross-process path routes snapshot keys through the
 // substrate; the LIST form previously fell to the layer-6 BIF stub, which
 // returns an EMPTY `current_stacktrace` / `dictionary` for a non-self target.
 // `test_server:get_loc/1` (every CT timetrap) reads
@@ -627,7 +624,7 @@ fn process_info_cross_list_form_matches_otp() {
 
     // The result is a PROPER LIST of `{Key, Value}` 2-tuples, in REQUEST order
     // (current_stacktrace, dictionary, messages, registered_name, status). The
-    // ordering is OTP-load-bearing: the list form preserves the requested key
+    // ordering is part of the OTP contract: the list form preserves the requested key
     // order (erl_bif_info.c::process_info_bif builds the result by descending
     // item_ix, yielding the request order).
     let entries = list_elems(&top[2]);
@@ -651,9 +648,9 @@ fn process_info_cross_list_form_matches_otp() {
          ALWAYS_WRAP (every entry a {{Key, Value}} tuple, B = {b_pid:?})"
     );
 
-    // current_stacktrace: the LOAD-BEARING assertion. Before the fix, this was
+    // current_stacktrace is the compatibility assertion. Before the fix, this was
     // the layer-6 stub's EMPTY list -> the CT timetrap-reason divergence. After
-    // the fix it carries B's live three-frame MFA chain via the O4a substrate.
+    // the fix it carries B's live three-frame MFA chain through owner routing.
     let st_val = proplist_get(&top[2], "current_stacktrace");
     let frames = list_elems(&st_val);
     let mfa_chain: Vec<(String, String, i64)> = frames
@@ -679,10 +676,10 @@ fn process_info_cross_list_form_matches_otp() {
             ),
         ],
         "list-form current_stacktrace must carry B's live MFA chain (NOT the \
-         empty layer-6 stub) -- this is the DT-CT-3 regression"
+         empty layer-6 stub) -- this is the list-form regression"
     );
 
-    // dictionary: B's live pdict via the O4a substrate (NOT the empty stub).
+    // dictionary: B's live pdict through owner routing, not the empty stub.
     let dict_val = proplist_get(&top[2], "dictionary");
     assert_eq!(
         dict_pairs_sorted(&dict_val),
@@ -771,8 +768,8 @@ fn process_info_taskless_target_does_not_hang() {
     let n_list = int_at(3, "NList");
 
     // The ghost is one of the swept processes, so NProcs is at least the worker
-    // + the placeholder + the runner; the load-bearing assertion is that EVERY
-    // process answered both forms (no wedge, no dropped reply).
+    // + the placeholder + the runner. Every process must answer both forms
+    // without a wedge or dropped reply.
     assert!(
         n_procs >= 2,
         "the sweep must see at least the runner + the task-less placeholder, got {n_procs}"

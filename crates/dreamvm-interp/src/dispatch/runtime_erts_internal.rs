@@ -135,7 +135,7 @@ pub(crate) fn dispatch_erts_internal_bif(
         // DREAM's `code:soft_purge/1` / `code:purge/1` do NOT route through
         // OTP's `erts_code_purger` gen_server; the interpreter intercepts them
         // and runs its own real per-process live-frame scan
-        // (`try_purge_orchestrate`, observability O4d). So this BIF is the
+        // (`try_purge_orchestrate`). So this BIF is the
         // direct-call surface (OTP code or tests invoking
         // `erts_internal:purge_module/2` straight). The contract above is the
         // observable one a direct caller checks via `check_old_code/1`; the C

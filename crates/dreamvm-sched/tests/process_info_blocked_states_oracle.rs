@@ -1,5 +1,5 @@
 //! Cross-process `process_info/2` over OFF-SLOT parked states differential
-//! oracle (observability O4 / ADR 0016).
+//! oracle (ADR 0016).
 //!
 //! # What this covers
 //!
@@ -28,14 +28,14 @@
 //!             {message_queue_len, 0}]
 //! ```
 //!
-//! The load-bearing divergence this pins: HIBERNATE `current_function` is
-//! `{erlang, hibernate, 3}` (the BIF), NOT the resume MFA the collapsed saved
-//! frame would otherwise report; `status` is `waiting` (NOT `suspended`); and
+//! The compatibility assertion is that hibernated `current_function` is
+//! `{erlang, hibernate, 3}` (the BIF), not the resume MFA the collapsed saved
+//! frame would otherwise report; `status` is `waiting`, not `suspended`; and
 //! `current_stacktrace` is `[]`. The receive-infinity (plain WAITING) case is
 //! the always-correct baseline.
 //!
-//! The per-frame location slot is normalised per the O4 doc's section-7 rule
-//! (DREAM emits `[]`, OTP emits `[{file,_},{line,_}]`); the MFA is the pinned,
+//! The per-frame location slot is normalised: DREAM emits `[]` and OTP emits
+//! `[{file,_},{line,_}]`; the MFA is the pinned,
 //! BEAM-semantic part.
 
 use std::sync::Arc;
@@ -175,8 +175,8 @@ fn process_info_blocked_states_match_otp() {
     let hib = &top[1];
     let wait = &top[2];
 
-    // --- HIBERNATE: the load-bearing divergence ---------------------------
-    // current_function = {erlang, hibernate, 3} (the BIF, NOT the resume MFA).
+    // --- HIBERNATE ---------------------------------------------------------
+    // current_function = {erlang, hibernate, 3} (the BIF, not the resume MFA).
     assert_eq!(
         mfa_3tuple(
             &proplist_get(hib, "current_function"),

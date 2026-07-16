@@ -1,4 +1,4 @@
-//! Differential trace oracle for trace match-spec EVALUATION (observability O1).
+//! Differential oracle for trace match-spec evaluation.
 //!
 //! DREAM stores trace match-specs (`erlang:trace_pattern/3`) AND now evaluates
 //! them at the traced call site, reusing the shared `dreamvm-ets` match-spec
@@ -34,15 +34,14 @@
 //! | return_trace    | `[{'_',[],[{return_trace}]}]`            | 6: call+return_from x3 |
 //! | message         | `[{'_',[],[{message,matched}]}]`         | 3: call,...,matched (5-tuple) |
 //! | message_false   | `[{['$1'],[{'<','$1',0}],[{message,false}]}]` | 0 (false suppresses) |
-//! | caller (O4e)    | `[{'_',[],[{message,{caller}}]}]`        | 3: each appends `{trace_matchspec,run_classify,0}` |
-//! | process_dump (O4e) | `[{'_',[],[{message,{process_dump}}]}]` | 3: each appends a backtrace binary |
+//! | caller          | `[{'_',[],[{message,{caller}}]}]`        | 3: each appends `{trace_matchspec,run_classify,0}` |
+//! | process_dump    | `[{'_',[],[{message,{process_dump}}]}]` | 3: each appends a backtrace binary |
 //!
-//! The O4e actions `{caller}` and `{process_dump}` are SELF-reads of the
-//! traced process at the call site (not cross-process snapshots): `{caller}`
+//! The `{caller}` and `{process_dump}` actions read the traced process's live
+//! stack at the call site, not through a cross-process snapshot. `{caller}`
 //! is the MFA of the frame making the call (probed against OTP 29.0.1:
 //! `{trace_matchspec, run_classify, 0}`), `{process_dump}` is that process's
-//! live backtrace binary (pinned by content per the design's section-8
-//! normalisation, same as `process_info(P, backtrace)`).
+//! live backtrace binary, pinned by content like `process_info(P, backtrace)`.
 //!
 //! OTP source: `erts/emulator/beam/erl_db_util.c` (`db_prog_match`),
 //! `erl_trace.c` (`erts_call_trace` / `erts_trace_return`),
@@ -435,7 +434,7 @@ fn ms_message_false() -> Term {
 
 fn ms_caller() -> Term {
     // [{'_', [], [{message, {caller}}]}]
-    // The `{caller}` action (O4e) yields the {M,F,Arity} of the function that
+    // The `{caller}` action yields the {M,F,Arity} of the function that
     // CALLED the traced classify/1 -- here run_classify/0.
     let head = atom("_");
     let guard = Term::nil();
@@ -477,7 +476,7 @@ fn ms_exception_trace() -> Term {
 
 fn ms_process_dump() -> Term {
     // [{'_', [], [{message, {process_dump}}]}]
-    // The `{process_dump}` action (O4e) yields a text-backtrace binary.
+    // The `{process_dump}` action yields a text-backtrace binary.
     let head = atom("_");
     let guard = Term::nil();
     let body = list(vec![tuple(vec![
@@ -750,7 +749,7 @@ fn oracle_message_false_suppresses_call_event() {
     );
 }
 
-/// `{caller}` (O4e) appends the `{M, F, Arity}` of the function that CALLED the
+/// `{caller}` appends the `{M, F, Arity}` of the function that called the
 /// traced `classify/1`. The workload calls `classify/1` only from
 /// `run_classify/0`, so every appended caller is `{trace_matchspec,
 /// run_classify, 0}` -- the SELF-read of the running caller frame at the call
@@ -881,16 +880,15 @@ fn oracle_fprof_cp_annotation_and_return_to() {
     }
 }
 
-/// `{process_dump}` (O4e) appends a text-backtrace BINARY of the traced
-/// process. Per the design's section-8 normalisation (the dump is a debug
-/// blob, allocator/layout-flavoured -- OTP itself documents it so), the oracle
-/// pins it as a NON-EMPTY binary CONTAINING the expected live-frame MFA names,
-/// not byte-for-byte (the same rule O4b applies to `process_info(P,
-/// backtrace)`). The live caller chain at the trace point is
+/// `{process_dump}` appends a text-backtrace binary of the traced
+/// process. Because the dump is allocator- and layout-dependent, the oracle
+/// pins a non-empty binary containing the expected live-frame MFA names,
+/// not byte-for-byte, matching `process_info(P, backtrace)`. The live caller
+/// chain at the trace point is
 /// `run_classify/0 -> classify/1`, so both frame names must appear.
 ///
 /// OTP source: `erl_db_util.c:2756` `matchProcessDump` dumps `c_p` itself via
-/// `print_process_info`; DREAM reuses the O4b backtrace builder.
+/// `print_process_info`; DREAM reuses the process-info backtrace builder.
 #[test]
 fn oracle_process_dump_action_appends_backtrace_binary() {
     let msgs = run_scenario(ms_process_dump());
@@ -908,7 +906,7 @@ fn oracle_process_dump_action_appends_backtrace_binary() {
 }
 
 // ---------------------------------------------------------------------------
-// `{exception_trace}` on-raise (`exception_from`) -- O1 follow-on
+// `{exception_trace}` on-raise (`exception_from`)
 // ---------------------------------------------------------------------------
 
 /// Run a `boom/1`-tracing scenario: install the `{exception_trace}` pattern on

@@ -2304,7 +2304,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // Timer wheel: deps dreamvm-term (L4) + erly-symbols only. Consumed by
         // dreamvm-process (L6), which owns the per-node wheel.
         ("dreamvm-timer", 5),
-        // v0.6 observability O8: shared trace primitives. Deps dreamvm-term (L4)
+        // Shared trace primitives. Deps dreamvm-term (L4)
         // + erly-symbols only -- the container-independent core (F_TRACE_* flag
         // types, per-MFA match-spec storage + session registries, trace-message
         // timestamp builders). Consumed by dreamvm-bif-erlang (L6), dreamvm-interp

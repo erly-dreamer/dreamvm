@@ -1,18 +1,17 @@
-//! End-to-end `:dbg` / `recon`-style trace oracle (observability O5).
+//! End-to-end `:dbg` / `recon`-style trace oracle.
 //!
-//! This is the O5 VALIDATION chunk: it proves O1 (match-spec evaluation),
-//! O2 (event completeness / the trace tuple shapes), and O4e (the trace
-//! match-spec actions) COMPOSE into a working `:dbg` / `:recon` surface that is
-//! driven through the real public BIFs from BEAM bytecode -- not pre-installed
-//! into the registry by the Rust harness (the way `trace_matchspec_oracle.rs`
-//! does for the O1 engine in isolation).
+//! This proves that match-spec evaluation, trace tuple completeness, and trace
+//! match-spec actions compose into a working `:dbg` / `:recon` surface that is
+//! driven through the real public BIFs from BEAM bytecode. The focused
+//! `trace_matchspec_oracle.rs` suite installs registry state directly to test
+//! the evaluator in isolation.
 //!
-//! ## What "end-to-end" means here, and why it is stronger than O1's oracle
+//! ## End-to-end boundary
 //!
-//! The O1 oracle (`trace_matchspec_oracle.rs`) installs a trace pattern + the
+//! `trace_matchspec_oracle.rs` installs a trace pattern and the
 //! tracee's PCB flags directly from Rust, then asserts the engine's output. It
-//! proves the *evaluator* is correct. This O5 oracle instead loads a single
-//! `.beam` (`dbg_trace_smoke`) whose `run/0` plays the role `:dbg` / `recon`
+//! covers the evaluator. This oracle instead loads a single `.beam`
+//! (`dbg_trace_smoke`) whose `run/0` plays the role `:dbg` / `recon`
 //! play in production:
 //!   1. spawns a dedicated tracer process (the `recon_trace` receiver model),
 //!   2. installs a call-trace pattern carrying a match-spec with actions via
@@ -25,20 +24,20 @@
 //! Every step runs as real interpreter dispatch through the actual BIF surface
 //! (`erlang:trace_pattern/3` + `erlang:trace/3`, which forward to the
 //! `erts_internal:*` substrate). The oracle asserts the collected sequence the
-//! FIXTURE returns matches what OTP 29.0.1 produces for the SAME fixture,
-//! message-for-message (pids pinned structurally, design section 7).
+//! fixture returns matches what the pinned OTP produces for the same fixture,
+//! message-for-message, with pids pinned structurally.
 //!
-//! ## The session-tracer gap this chunk fixed
+//! ## Session-tracer coverage
 //!
 //! The full `:dbg` smoke (`dreamvm/tests/dbg_tracer_probe.rs`
-//! `dbg_tracer_tpl_and_traced_call`) surfaced the real O5 gap:
-//! `erts_internal:trace_session_create/3` ignored its `Tracer` argument, so
-//! when `dbg:p(all,[call])` called `trace:process(Session, all, true, [call])`
-//! -- with no `{tracer,_}` in the flag list -- the events fell through to the
-//! API caller (the `dbg` server itself) rather than the session's dedicated
-//! tracer process. The `dbg` server then reported "** dbg got garbage" for
-//! every (otherwise well-formed) trace message. The fix stores the session
-//! tracer at create time and resolves it in `apply_trace_spec`. This oracle
+//! `dbg_tracer_tpl_and_traced_call`) covers session tracer selection.
+//! `erts_internal:trace_session_create/3` must retain its `Tracer` argument.
+//! When `dbg:p(all,[call])` calls
+//! `trace:process(Session, all, true, [call])`, the flag list contains no
+//! `{tracer, _}` entry. Ignoring the session tracer would route events to the
+//! API caller, the `dbg` server itself, which reports "** dbg got garbage" for
+//! otherwise well-formed trace messages. DREAM stores the session tracer at
+//! create time and resolves it in `apply_trace_spec`. This oracle
 //! exercises the same delivery path via the legacy `{tracer, Pid}` flag (the
 //! `recon_trace` model), which the same change keeps green.
 //!
@@ -56,8 +55,8 @@
 //! | 4 | `{trace, W, call, {dbg_trace_smoke, step, [-3]}, traced}`       |
 //! | 5 | `{trace, W, return_from, {dbg_trace_smoke, step, 1}, negative}` |
 //!
-//! Captured live from OTP 29.0.1 by running the committed fixture under
-//! `escript` (see the chunk's commit message). DREAM must reproduce it.
+//! Captured live from the pinned OTP by running the committed fixture under
+//! `escript`. DREAM must reproduce it.
 //!
 //! OTP source: `lib/runtime_tools/src/dbg.erl` (tpl/4 -> trace_pattern,
 //! p/2 -> trace), `erts/emulator/beam/erl_db_util.c` (db_prog_match),

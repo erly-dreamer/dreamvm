@@ -478,7 +478,7 @@ impl PendingApplyFun {
     }
 }
 
-/// A parked cross-process introspection request (observability O4a, ADR 0016 /
+/// A parked cross-process introspection request (ADR 0016 and
 /// `docs/design/observability-o4-introspection.md`).
 ///
 /// `process_info(OtherPid, Key)` for a snapshot key (`current_stacktrace`, ...)
@@ -501,8 +501,7 @@ impl PendingApplyFun {
 /// is elided (the routing function returns `SchedulerId::FIRST` for every pid).
 /// At N>1 the drain of `CrossSchedSignal::IntrospectRequest` creates the parked
 /// entry on the target's scheduler, and the reply routes back via a mailbox
-/// message (the R6 pickup); the `reply` cell is the N=1-correct on-thread
-/// transport.
+/// internal reply signal; the `reply` cell is the same-scheduler transport.
 #[derive(Debug)]
 pub struct PendingIntrospect {
     /// The process that gets the reply (the trapped requester). Carried for the
@@ -564,8 +563,8 @@ pub struct PendingSystemCodeCheck {
     pub module: AtomIndex,
 }
 
-/// The in-flight fan-out state of a `soft_purge` / `purge` orchestration
-/// (observability O4d, ADR 0016 / `docs/design/observability-o4-introspection.md`).
+/// The in-flight fan-out state of a `soft_purge` / `purge` orchestration (ADR
+/// 0016 and `docs/design/observability-o4-introspection.md`).
 ///
 /// `soft_purge` / `purge` cannot answer "does any process hold a live frame in
 /// the old instance of M?" synchronously: each candidate's live frames live in
@@ -649,8 +648,8 @@ pub enum PurgeReturnShape {
     HardPurgeTuple,
 }
 
-/// A point-in-time snapshot of the layer-6 GC counters
-/// `process_info(Pid, garbage_collection_info)` reports (observability O4c).
+/// A point-in-time snapshot of the layer-6 GC counters reported by
+/// `process_info(Pid, garbage_collection_info)`.
 ///
 /// OTP serves `garbage_collection_info` as an 11-key proplist computed in one
 /// `erts_process_gc_info` pass (`erl_gc.c:3627-3695`). Five of the eleven keys
@@ -659,19 +658,18 @@ pub enum PurgeReturnShape {
 /// layer-7 interp Y-stack; the remaining five are binary-vheap / message-buffer
 /// counters DREAM does not separately track. Because one element (`stack_size`)
 /// is only reachable from the target's own dispatch context, the whole key is
-/// served via the O4a introspection snapshot for a consistent point-in-time view
-/// (the O4 design's section-4 `**` note: "do not split it across a lock
-/// boundary"). This struct carries the heap-derived values gathered at the serve
-/// point (where the layer-6 `Process` is in hand); the interp threads `y_top`
-/// alongside for the `stack_size` element.
+/// served through one owner-routed introspection snapshot for a consistent
+/// point-in-time view. This struct carries the heap-derived values gathered at
+/// the serve point, where the layer-6 `Process` is in hand; the interpreter
+/// threads `y_top` alongside for the `stack_size` element.
 ///
 /// # Necessarily-approximate values (flagged, never silently wrong)
 ///
 /// DREAM's `ProcessHeap` is a generational `Vec` model, not OTP's contiguous
 /// word arena, so several OTP counters have no exact DREAM analogue. Each maps to
 /// the closest faithful DREAM value; the differential oracle pins the 11 KEYS +
-/// fixed ORDER + integer types, NOT the exact counts (allocator-dependent, the
-/// same rule the O4 design applies to `large_heap`). The approximations:
+/// fixed order and integer types, not the allocator-dependent exact counts. The
+/// approximations are:
 ///
 /// - `mbuf_size` -> `0`: DREAM has no off-heap message-buffer (`MBUF`) chain.
 /// - `recent_size` -> `young_len`: DREAM has no `HIGH_WATER` mark; the young
@@ -2602,7 +2600,7 @@ pub struct ProcessRareState {
     /// waiters (the N>1 RESUME leg). At N=1 this is never populated.
     pub introspect_reply_waiters: HashMap<ErlRef, Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>>,
 
-    /// In-flight `soft_purge` / `purge` fan-out state (observability O4d).
+    /// In-flight `soft_purge` / `purge` fan-out state.
     /// `Some` only while this process is trapped mid-purge.
     pub pending_purge_scan: Option<PendingPurgeScan>,
 
@@ -3627,7 +3625,7 @@ impl Process {
     }
 
     /// Snapshot the layer-6 GC counters for
-    /// `process_info(Pid, garbage_collection_info)` (observability O4c).
+    /// `process_info(Pid, garbage_collection_info)`.
     ///
     /// Gathers the heap-derived values from this process's [`ProcessHeap`] plus
     /// the configured `min_bin_vheap_size`. The interp threads `y_top` alongside

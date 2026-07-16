@@ -34,13 +34,13 @@ pub(crate) fn dispatch_code_loading_bif(
 
     match (func_name, arity) {
         // erlang:check_process_code/{2,3} is NOT handled here. It is intercepted
-        // BEFORE this dispatcher by `try_intercept_check_process_code` (R1),
+        // BEFORE this dispatcher by `try_intercept_check_process_code`,
         // which runs the real per-process live old-frame scan
         // (`scan_process_code`) -- self served in-hand, a non-self
         // live local pid trapped until it self-reports. The old arm here
-        // returned `false` unconditionally (a stale pre-O4d stub from when there
-        // was no old-code tracking); with the two-version model in place that
-        // was a silent BEAM-compat divergence.
+        // returned `false` unconditionally before old-code tracking existed;
+        // with the two-version model in place that would be a silent
+        // BEAM-compat divergence.
 
         // erlang:module_loaded(Module) -> boolean()
         //

@@ -230,7 +230,7 @@ pub fn build_updated_record(
 
 /// The running process's own caller-frame context, threaded into
 /// [`maybe_emit_call_trace`] so the `{caller}` and `{process_dump}` trace
-/// match-spec actions (O4e) can resolve against the live call stack.
+/// match-spec actions can resolve against the live call stack.
 ///
 /// Both actions are SELF-reads at the trace dispatch site (mid-`op_call`), not
 /// cross-process snapshots: `{caller}` yields the `{M, F, Arity}` of the frame
@@ -276,7 +276,7 @@ impl TraceCallerContext<'_> {
     }
 
     /// Build the `{process_dump}` action's value: the live backtrace binary,
-    /// via the same builder `process_info(P, backtrace)` uses (O4b). One
+    /// via the same builder `process_info(P, backtrace)` uses. One
     /// builder, two callers.
     fn backtrace(&self) -> Term {
         build_backtrace_text(self.cur_module, self.cur_ip, self.call_stack)
@@ -357,7 +357,7 @@ fn maybe_emit_call_trace(
     // The interpreter is the only layer that can see `dreamvm-ets` (L7) AND
     // the L6 trace registry, so the evaluation closure lives here.
     // Attach the trace-only context the `{caller}` / `{process_dump}` actions
-    // read (O4e). Both are SELF-reads of the running (traced) process at the
+    // read. Both are SELF-reads of the running (traced) process at the
     // call site: `{caller}` is the MFA of the frame making this call, and
     // `{process_dump}` is that process's live backtrace. The interpreter holds
     // the call stack here (the trace dispatch site, mid-`op_call`), so it
@@ -6232,7 +6232,7 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         // code:purge(Module) / code:soft_purge(Module) -> boolean()
         //
         // NOT handled here: `try_intercept_code` intercepts both BEFORE
-        // `dispatch_code_bif` and routes them through the O4d live-frame purge
+        // `dispatch_code_bif` and routes them through the live-frame purge
         // orchestrator (`try_purge_orchestrate`), which fans a real
         // `check_process_code` `is_CP` frame scan out to every process, traps,
         // collects the verdicts, and then drives the registry's decision-free
@@ -12005,7 +12005,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.materialize_native_recursion(cont);
         }
 
-        // Serve parked cross-process introspection requests (observability O4a)
+        // Serve parked cross-process introspection requests
         // before running the slot body. This is the yield-safe serve point: the
         // target's live `call_stack` / `pdict` / `ip` are in hand here (the
         // self-intercept reads the same fields), and the snapshot reflects the
@@ -12021,7 +12021,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         // Finish a parked `code:purge` / `soft_purge` live-frame scan whose
-        // cross-process verdicts have now all been collected (observability O4d).
+        // cross-process verdicts have now all been collected.
         // The scan was parked + trapped in `try_purge_orchestrate` pass 1; the
         // trap future gated this resume on every reply cell being delivered, so
         // the verdicts are in hand. Compute + apply them and write the result into
@@ -15287,8 +15287,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .collect();
         let cur_pid = self.process.pid.inner().clone();
         // The caller frame is the running position `(cur_module, ip)`: the
-        // function making this traced call. O4e `{caller}` / `{process_dump}`
-        // self-read it here.
+        // function making this traced call. The `{caller}` and `{process_dump}`
+        // actions read it here.
         let trace_ctx = TraceCallerContext {
             cur_module: &self.cur_module,
             cur_ip: self.process.ip,
@@ -16249,7 +16249,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             _ => None,
         };
-        // O4d: `soft_purge/1` and `purge/1` cannot answer synchronously whether
+        // `soft_purge/1` and `purge/1` cannot answer synchronously whether
         // any process holds a live frame in the OLD instance of the module --
         // every candidate's frames live in its own layer-7 `ProcessImpl`,
         // reachable only at that process's next slot. The orchestrator fans out
@@ -16417,9 +16417,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// Orchestrate a `soft_purge/1` / `purge/1` over a real per-process
-    /// live-frame scan (observability O4d -- the Phoenix rolling-reload
-    /// correctness fix). Replaces the `spawn_intent`-proxy FALSE NEGATIVE.
+    /// Orchestrate a `soft_purge/1` / `purge/1` over a per-process live-frame
+    /// scan. This avoids using `spawn_intent` as a proxy for old-code frames.
     ///
     /// `is_hard` selects hard `purge` (kill processes with live old frames) vs
     /// soft `soft_purge` (refuse if any live old frame exists). Returns:
@@ -16601,8 +16600,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(self.bif_trap_step(trap_future, is_tail))
     }
 
-    /// Collect the per-process verdicts and advance the purge lifecycle
-    /// (observability O4d). See [`Self::try_purge_orchestrate`].
+    /// Collect the per-process verdicts and advance the purge lifecycle.
+    /// See [`Self::try_purge_orchestrate`].
     ///
     /// Called from the slot-entry finisher [`Self::finish_pending_purge_scan`] once
     /// the trap future has gated the resume on every cross-process reply cell
@@ -16847,7 +16846,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// Slot-entry finisher for a parked `code:purge` / `soft_purge` live-frame
-    /// scan or hard-purge completion batch (observability O4d). A completed
+    /// scan or hard-purge completion batch. A completed
     /// operation writes its return value into `X[0]`; an unfinished hard purge
     /// returns another trap future. Runs BEFORE the slot body in [`Self::run`]
     /// so the caller cannot execute beyond `code:purge` until its victims are
@@ -19483,8 +19482,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(list)
     }
 
-    /// Serve any parked cross-process introspection requests against THIS
-    /// process's live execution state (observability O4a).
+    /// Serve parked cross-process introspection requests against this process's
+    /// live execution state.
     ///
     /// Runs at the top of every slot (`Dispatcher::run`), the yield-safe serve
     /// point: this process's `call_stack` / `pdict` / `ip` are in hand here.
@@ -19501,7 +19500,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Owned copy: the `self` destructure below moves out `self.process`,
         // which would conflict with an immutable `self.process.pid` borrow.
         let self_erl = self.process.pid.inner().clone();
-        // Clone the code-server handle up front: the O4d `CheckProcessCode` op
+        // Clone the code-server handle up front: the `CheckProcessCode` op
         // resolves the OLD-instance `Arc<DreamModule>` from it, and cloning the
         // `Arc` releases the `ctx` borrow before the per-request loop reborrows
         // `ctx.table`. Cheap refcount bump; `None` when no code server is wired
@@ -19511,7 +19510,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .as_deref()
             .and_then(|ctx| ctx.code_server.clone());
         // Destructure `self` into disjoint field borrows: the `KeyList` arm
-        // (DT-CT-3) needs `&mut ctx.table` (for the layer-6 `process_info` BIF)
+        // needs `&mut ctx.table` (for the layer-6 `process_info` BIF)
         // ALONGSIDE a shared snapshot of `process` / `cur_module` (for the
         // exec-state builder). Reborrowing both off `self` via method calls
         // would alias the whole struct; the explicit destructure keeps the
@@ -19554,7 +19553,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let mut scan_reductions = 0u32;
         for req in parked {
-            // O4d: the `check_process_code` live-frame scan is a BOOLEAN op, not
+            // The `check_process_code` live-frame scan is a boolean op, not
             // a `process_info` key-term build, and needs the OLD-instance Arc
             // (resolved from the code server) plus this process's running module
             // -- so it is served here rather than in the term-only
@@ -19570,7 +19569,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     scan_reductions = scan_reductions.saturating_add(reductions);
                     result
                 }
-                // DT-CT-3 + hibernate: serve the snapshot / LIST form via the
+                // For hibernated processes, serve the snapshot or list form via the
                 // shared hibernate-aware builder. DREAM parks `erlang:hibernate/3`
                 // as `Waiting` at the resume MFA entry, so a hibernated process
                 // is woken to serve at its OWN slot here (not the off-slot
@@ -19596,7 +19595,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // byte-identical.
             #[cfg(feature = "unsafe-arena")]
             let result = result.copy_into(&mut dreamvm_term::Arena::off_heap());
-            // K-A 5f: deliver to the requester. For a SELF-OWNED requester (every
+            // Deliver to the requester. For a same-scheduler requester (every
             // N=1 case, and a same-scheduler N>1 pair) this fills the request's
             // in-process `IntrospectReply` poll-cell -- byte-identical to the
             // pre-5f path. No explicit wakeup needed there: `resume_completed_traps`
@@ -19604,7 +19603,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // boundary (it scans `iter_pids`, independent of the wakeup list), so
             // the requester's trap resolves on the next slot; pushing it onto
             // `wakeups` would risk waking a `TrapWaiting` process out of band, which
-            // the K1 trap contract forbids.
+            // the trap contract forbids.
             //
             // For a SIBLING-OWNED requester (N>1 cross-scheduler introspect) the
             // local poll-cell is unobservable across threads, so the helper routes
@@ -19667,8 +19666,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         process.charge_raw_reductions(reductions);
     }
 
-    /// Serve a `check_process_code` live-frame request against THIS process's
-    /// own frames (observability O4d). Resolves the OLD-instance
+    /// Serve a `check_process_code` live-frame request against this process's
+    /// own frames. Resolves the old-instance
     /// `Arc<DreamModule>` for `module` from the code server, scans this
     /// process's continuation-pointer surface via
     /// [`scan_process_code`], and returns `true` / `false` as a
@@ -19719,7 +19718,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// Try the `erlang:process_info(OtherPid, Key)` cross-process snapshot
-    /// intercept (observability O4a). Returns `Some(Err(Trapped))` when the
+    /// intercept. Returns `Some(Err(Trapped))` when the
     /// MFA is `process_info/2`, the target is a *live, non-self* pid, and `Key`
     /// is a snapshot key the interpreter serves cross-process. The request is
     /// parked onto the target and this process traps until the reply lands.
@@ -19737,8 +19736,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// directly onto the local target `Process` -- the
     /// `CrossSchedSignal::IntrospectRequest` inbox hop is elided (the routing
     /// function returns `SchedulerId::FIRST` for every pid). The drain arm that
-    /// would carry it cross-scheduler lies dormant at N=1 and becomes live at
-    /// R6 with no change here.
+    /// would carry it cross-scheduler lies dormant at N=1.
     fn try_process_info_cross_intercept(
         &mut self,
         module_name: &str,
@@ -19757,16 +19755,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ReprView::Pid(p) => p.inner().clone(),
             _ => return None,
         };
-        // Map the key to a snapshot item. O4a: current_stacktrace. O4b adds
-        // dictionary / {dictionary, Key} / stack_size / catchlevel / label /
-        // backtrace -- the keys whose values live in the layer-7 `ProcessImpl`
+        // Map execution-state keys such as current_stacktrace, dictionary,
+        // stack_size, catchlevel, label, and backtrace to snapshot items. Their
+        // values live in the layer-7 `ProcessImpl`
         // (call_stack / pdict / y_stack / catch_stack) and so cannot be read by
         // the layer-6 BIF. Local keys (status, heap_size, reductions, ...) are
         // NOT mapped here: they fall through to the generic BIF, which reads the
         // layer-6 `Process` directly (OTP's fast/slow split).
         use dreamvm_resources::cross_sched::IntrospectItems;
         let key_term = self.process.x_regs[1].clone();
-        // List-of-keys form `process_info(B, [K1, K2, ...])` (DT-CT-3)? Collect
+        // For `process_info(B, [K1, K2, ...])`, collect
         // the requested key TERMS in order, validating each shape (bare atom or
         // `{dictionary, Key}` 2-tuple). A malformed element / improper list is
         // `badarg`: return `None` so generic dispatch raises the canonical
@@ -19808,7 +19806,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let target_pid_term = self.process.x_regs[0].clone();
         let ctx = self.proc_ctx.as_deref_mut()?;
 
-        // Locality decides the whole strategy (K-A 5f). A LOCAL target's record
+        // Locality decides the transport. A local target's record
         // is in THIS table, so layer-6 keys are read here and the request parks
         // directly onto the target (the N=1 fast path -- byte-identical, no outbox
         // installed). A SIBLING-owned target's record lives in another scheduler's
@@ -19998,8 +19996,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.bif_trap_step(trap_future, is_tail)
     }
 
-    /// Park the `process_info` BIF on a CROSS-SCHEDULER reply slot (the N>1
-    /// sibling-target path, K-A 5f): the trap future resolves once the owner's
+    /// Park the `process_info` BIF on a cross-scheduler reply slot. The trap
+    /// future resolves once the owner's
     /// `CrossSchedSignal::IntrospectReply` drain fills this requester-side
     /// `introspect_reply_waiters` slot. Same `bif_trap_step` tail-vs-non-tail
     /// discipline as [`Self::park_on_introspect_reply_cell`]; only the reply
@@ -20022,17 +20020,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.bif_trap_step(trap_future, is_tail)
     }
 
-    /// Try the `erlang:check_process_code/{2,3}` intercept (R1 -- the relup
-    /// code-swap surface). Returns `Some` when the MFA is
+    /// Try the `erlang:check_process_code/{2,3}` intercept used by release code
+    /// swaps. Returns `Some` when the MFA is
     /// `erlang:check_process_code/2` or `/3`; `None` otherwise.
     ///
     /// OTP: `erlang:check_process_code(Pid, Module[, OptionList])` answers
     /// "does process `Pid` hold a live reference to the OLD instance of
     /// `Module`?" -- the exact `is_CP` frame scan
-    /// `scan_process_code` performs and the O4d
-    /// `code:soft_purge` / `code:purge` orchestrator already drives. The
+    /// `scan_process_code` performs and the
+    /// `code:soft_purge` / `code:purge` orchestrator drives. The
     /// hard-coded `false` that previously answered here was a stale stub from
-    /// the pre-O4d era (no old-code tracking); with the two-version model and
+    /// the period before old-code tracking; with the two-version model and
     /// the live-frame scan in place it is a silent BEAM-compat divergence the
     /// stewardship docs flag as the "stub returns wrong value" anti-pattern.
     /// `release_handler:check_install_release` and any direct caller observe
@@ -20049,8 +20047,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// - live non-self local `Pid` -> fan one `CheckProcessCode` request out to
     ///   the target and TRAP until it self-reports its verdict at its own slot
     ///   (the only place its layer-7 `call_stack` is in hand), mirroring OTP's
-    ///   CPC system task (and reusing the O4a introspect substrate the purge
-    ///   orchestrator fans out over).
+    ///   CPC system task and reusing the introspection transport the purge
+    ///   orchestrator fans out over.
     ///
     /// The `/3` `OptionList` is validated as a proper list (OTP raises
     /// `bad_option` otherwise); `{allow_gc, _}` / `{async, _}` are advisory for
@@ -22327,8 +22325,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // The caller frame is the
                     // running `(cur_module, ip)`
                     // making this cross-module
-                    // call -- O4e `{caller}` /
-                    // `{process_dump}` self-read.
+                    // call; `{caller}` and `{process_dump}` read it directly.
                     let trace_ctx = TraceCallerContext {
                         cur_module: &self.cur_module,
                         cur_ip: self.process.ip,
@@ -29279,8 +29276,8 @@ fn find_function_entry_ip(
 /// `Mod:Fun/Arity\n` line per frame, most-recent first, capped at the default
 /// backtrace depth.
 ///
-/// One builder, two callers: the `process_info(P, backtrace)` self-intercept
-/// (O4b) and the `{process_dump}` trace match-spec action (O4e). Both reach the
+/// One builder serves the `process_info(P, backtrace)` self-intercept and the
+/// `{process_dump}` trace match-spec action. Both reach the
 /// running process's live call stack at a yield-safe / call-dispatch point and
 /// want the same dump shape, so the formatting lives here -- mirroring OTP,
 /// where `process_info`'s `backtrace` item and the `process_dump` match-spec
@@ -29290,8 +29287,8 @@ fn find_function_entry_ip(
 /// v0.6); OTP's dump is a richer crash-dump block, but the observable contract
 /// the oracle pins is "a non-empty binary containing the live frames' MFA
 /// names" (the backtrace text is a debug dump, allocator/layout-flavoured, so
-/// it is matched by content not byte-for-byte -- the same normalisation O4b
-/// applies; see `docs/design/observability-o4-introspection.md`).
+/// it is matched by content rather than byte-for-byte; see
+/// `docs/design/observability-o4-introspection.md`).
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c` `ERTS_PI_IX_BACKTRACE`
 /// (`erts_print_stack`) and `erts/emulator/beam/erl_db_util.c:2756`
@@ -29751,8 +29748,8 @@ fn rewrite_boot_driver_tail(frames: &mut Vec<Term>, cap: usize) {
 /// reads -- a cohesive bundle that always travels together (the
 /// self-intercept's `&self.process` reads and the cross-process serve point's
 /// drained-target reads), so they ride one borrow rather than seven positional
-/// args (the O4c grouping that keeps both entry points and the builder under
-/// clippy's arg cap).
+/// arguments. This also keeps both entry points and the builder under Clippy's
+/// argument-count limit.
 struct ExecStateSnapshot<'a> {
     /// The running module (the function that *called* `process_info`).
     cur_module: &'a DreamModule,
@@ -29923,7 +29920,7 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
             // `erts_print_stack` which iterates `rp->stop` upward.
             //
             // The text-building logic lives in `build_backtrace_text` so the
-            // `{process_dump}` trace action (O4e) reuses the exact same builder
+            // `{process_dump}` trace action reuses the same builder
             // -- one backtrace builder, two callers (this self-intercept and the
             // trace dispatch site), mirroring OTP's shared `erts_stack_dump`.
             let bin = build_backtrace_text(cur_module, cur_ip, call_stack);
@@ -29947,8 +29944,7 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
             // (`beam_common.c:2347`). DREAM tracks each active catch/try frame in
             // `ProcessImpl::catch_stack`, so its depth is the DREAM `p->catches`.
             // The `{catchlevel, N}` term is identical to OTP; DREAM serves it via
-            // the snapshot because the catch stack lives at layer 7 (see the O4
-            // design's catchlevel placement note). OTP source:
+            // the snapshot because the catch stack lives at layer 7. OTP source:
             // `erl_bif_info.c:2168` `ERTS_PI_IX_CATCHLEVEL`.
             Some(Term::tuple(vec![
                 key.clone(),
@@ -29998,7 +29994,7 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
             // proplist in OTP's EXACT fixed order (`erl_gc.c:3627-3695`,
             // `erts_process_gc_info`). OTP computes the whole proplist in one pass;
             // DREAM does too, here, so the point-in-time view is consistent (no
-            // split across a lock boundary -- the O4 design's section-4 `**` note).
+            // split across an ownership boundary).
             //
             // One element (`stack_size`) is the layer-7 Y-stack watermark `y_top`
             // (OTP `STACK_START - stop`); the rest come from the layer-6
@@ -30054,8 +30050,8 @@ fn process_info_self_exec_state(key: &Term, state: &ExecStateSnapshot<'_>) -> Op
     }
 }
 
-/// Scan a process's live frames for a continuation pointer into the OLD
-/// instance of a module (observability O4d -- `soft_purge` / `check_process_code`).
+/// Scan a process's live frames for a continuation pointer into the old
+/// instance of a module for `soft_purge` and `check_process_code`.
 ///
 /// This is the DREAM analogue of OTP's `check_process_code`
 /// (`beam_bif_load.c:1149-1217`): it answers "does this process hold a live
@@ -30146,8 +30142,8 @@ pub const fn process_code_lookup_reductions() -> u32 {
     1
 }
 
-/// Serve one [`IntrospectItems`] request against the *target's own* live
-/// execution state (observability O4a).
+/// Serve one [`IntrospectItems`] request against the target's own live
+/// execution state.
 ///
 /// This is the cross-process responder's per-item builder. It runs inside the
 /// target process's dispatch slot (the only place its `call_stack` / `pdict` /
@@ -30158,10 +30154,9 @@ pub const fn process_code_lookup_reductions() -> u32 {
 /// tuple, identical in shape to `process_info/2`'s single-key form so the
 /// trapped requester BIF returns it directly.
 ///
-/// O4a ships the `current_stacktrace` item; O4b adds `dictionary`,
-/// `{dictionary, Key}`, `stack_size`, `catchlevel`, `label`, `backtrace`; O4c
-/// adds the rest -- all by extending this match alongside `IntrospectItems` and
-/// `process_info_self_exec_state` (the one builder, two entry points).
+/// Every supported execution-state key is mapped here alongside
+/// `IntrospectItems` and `process_info_self_exec_state`, keeping one builder for
+/// the self and cross-process entry points.
 fn serve_introspect_items(
     items: &dreamvm_resources::cross_sched::IntrospectItems,
     state: &ExecStateSnapshot<'_>,
@@ -30218,7 +30213,7 @@ fn serve_introspect_items(
             erly_symbols::Atom::from_utf8(b"garbage_collection_info")
                 .expect("garbage_collection_info is a valid ASCII atom"),
         ),
-        // O4d `check_process_code` is a BOOLEAN frame scan, not a `process_info`
+        // `check_process_code` is a boolean frame scan, not a `process_info`
         // key-term build: it is served by `serve_check_process_code` BEFORE this
         // term-builder is reached (see `serve_pending_introspect`), so it never
         // arrives here. Degrade to `false` rather than panic on user-facing
@@ -30228,13 +30223,13 @@ fn serve_introspect_items(
                 erly_symbols::Atom::from_utf8(b"false").expect("false is a valid ASCII atom"),
             );
         }
-        // DT-CT-3: the LIST form is served by `serve_introspect_key_list` (it
+        // The list form is served by `serve_introspect_key_list` (it
         // needs the layer-6 `process_info` BIF for the non-snapshot keys, which
         // this term-only builder cannot reach), so it never arrives here.
         // Degrade to `[]` rather than panic on user-facing infrastructure
         // (resilience.md) if a future path ever routes it here.
         IntrospectItems::KeyList(_) => return Term::nil(),
-        // K-A 5f: a single LAYER-6 key routed to a sibling owner is resolved at
+        // A single layer-6 key routed to a sibling owner is resolved at
         // the owner's `IntrospectRequest` drain arm (against the parked Process
         // record) and replied IMMEDIATELY -- it is never parked, so it never
         // reaches this layer-7-only term builder. Degrade to `[]` rather than
@@ -30246,8 +30241,8 @@ fn serve_introspect_items(
     process_info_self_exec_state(&key, state).unwrap_or_else(|| Term::tuple(vec![key, Term::nil()]))
 }
 
-/// Map a `process_info/2` key TERM to the [`IntrospectItems`] snapshot variant
-/// the O4 substrate serves cross-process, or `None` when the key is a *layer-6*
+/// Map a `process_info/2` key term to the [`IntrospectItems`] snapshot variant
+/// served cross-process, or `None` when the key is a layer-6
 /// key (`messages`, `registered_name`, `status`, `links`, `reductions`,
 /// `heap_size`, ...) whose value the layer-6 `process_info` BIF reads directly
 /// from the target's `Process`.
@@ -30255,7 +30250,7 @@ fn serve_introspect_items(
 /// The single source of truth for "which keys live in the layer-7 `ProcessImpl`
 /// and so must route through the introspection signal": shared by the
 /// single-key cross-process intercept and the [`serve_introspect_key_list`]
-/// LIST-form serve point (DT-CT-3), so the two paths classify keys identically.
+/// list-form serve point, so the two paths classify keys identically.
 /// Mint a fresh correlation ref for a cross-process introspection request (the
 /// same 3-word shape as `erlang:make_ref/0`). Used as both the parked request's
 /// `req_ref` and the requester-side `introspect_reply_waiters` slot key.
@@ -30372,7 +30367,7 @@ fn key_term_to_snapshot_item(
     }
 }
 
-/// Serve the cross-process `process_info(B, [Key, ...])` LIST form (DT-CT-3)
+/// Serve the cross-process `process_info(B, [Key, ...])` list form
 /// at B's own serve point, assembling the OTP-ordered `[{Key, Value}, ...]`
 /// list.
 ///
@@ -30406,7 +30401,7 @@ fn serve_introspect_key_list(
         let entry = match item {
             KeyListItem::Snapshot(snap) => serve_introspect_items(snap, state),
             KeyListItem::Resolved(term) => term.as_term().clone(),
-            // K-A 5f: `OwnerResolve` layer-6 entries are pre-resolved to
+            // `OwnerResolve` layer-6 entries are pre-resolved to
             // `Resolved` by the owner's `IntrospectRequest` drain arm before the
             // request is parked, so the serve point never sees one. Emit the raw
             // key wrapped as `{Key, []}` defensively rather than panic.
@@ -30521,7 +30516,7 @@ fn serve_introspect_items_hibernate_aware(
                     KeyListItem::Resolved(term) => term.as_term().clone(),
                     KeyListItem::Snapshot(snap) => hibernated_introspect_override(snap)
                         .unwrap_or_else(|| serve_introspect_items(snap, state)),
-                    // K-A 5f: pre-resolved at the owner drain before parking;
+                    // Pre-resolved at the owner drain before parking;
                     // unreachable here. Emit `{Key, []}` defensively.
                     KeyListItem::OwnerResolve(key) => {
                         Term::tuple(vec![key.as_term().clone(), Term::nil()])

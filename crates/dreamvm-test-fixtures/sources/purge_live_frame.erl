@@ -1,21 +1,20 @@
 %% purge_live_frame: soft_purge / check_process_code live-frame correctness
-%% oracle (observability O4d, ADR 0016 /
+%% oracle (ADR 0016 and
 %% docs/design/observability-o4-introspection.md).
 %%
-%% This is the Phoenix-rolling-reload correctness proof. After a hot reload
-%% (the current generation demoted to `old`), a process still parked WITH a
+%% This covers the live-frame rule used by rolling code reload. After a hot
+%% reload demotes the current generation to `old`, a process still parked with a
 %% live frame in the old instance must keep `code:soft_purge/1` from succeeding:
 %% OTP's contract (verified on OTP 29.0.1) is
 %%
 %%   code:soft_purge(Mod) -> false   while any process holds a live old frame
 %%   code:soft_purge(Mod) -> true    once no process does (old generation dropped)
 %%
-%% The old `spawn_intent` proxy was a FALSE NEGATIVE -- it returned `true` while
-%% a long-running process (a supervisor / gen_server across a hot swap) still
-%% held old-code frames, dropping the old generation under live code and
-%% crashing the process when it returned into freed code. O4d replaces that
-%% proxy with a real per-process `is_CP` frame scan (the DREAM analogue of OTP's
-%% `check_process_code`), so soft_purge now refuses correctly.
+%% A `spawn_intent` proxy can return `true` while a long-running process still
+%% holds old-code frames, dropping the old generation under live code. DREAM
+%% instead uses a
+%% per-process `is_CP` frame scan, the analogue of OTP's
+%% `check_process_code`, so soft_purge refuses while a frame is live.
 %%
 %% The scenario is staged by the Rust oracle
 %% (`crates/dreamvm-sched/tests/purge_live_frame_oracle.rs`), which has the
@@ -37,13 +36,12 @@
 %%   - `worker/0` -> `park/0`: the parked process; while suspended it holds two
 %%     live continuation pointers into this module (`worker/0` + `park/0`).
 %%   - `check/1`: calls `code:soft_purge(Mod)` and exits with the boolean
-%%     verdict, exercising the real BIF dispatch + the O4d purge orchestrator.
+%%     verdict, exercising the real BIF dispatch and purge orchestrator.
 %%   - `check_cpc/2`: calls `erlang:check_process_code(Pid, Mod)` against a
-%%     target pid and exits with the boolean verdict (R1: proves the BIF detects
-%%     a process holding a live frame in the OLD instance, vs the old
-%%     hard-coded `false`).
+%%     target pid and exits with the boolean verdict, proving the BIF detects a
+%%     process holding a live frame in the old instance.
 %%   - `do_purge/1`: calls `code:purge(Mod)` and exits with the boolean verdict
-%%     (R1: brutal purge -- `true` iff a process holding old code was killed).
+%%     (`true` iff a process holding old code was killed).
 %%   - `bootstrap_self_purger/0`: starts `self_purger/0` through the module
 %%     registry before reload. After its generation becomes old, the harness
 %%     tells it to purge its own module and verifies that hard purge kills the
