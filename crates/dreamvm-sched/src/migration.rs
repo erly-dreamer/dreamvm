@@ -281,11 +281,12 @@ impl StealState {
 
     /// Probe sibling positions from the rotating cursor for stealable backlog.
     ///
-    /// The method examines at most `N - 1` cursor positions and skips its own
-    /// home. It stops at the first sibling with a lane over
-    /// [`STEAL_MIN_VICTIM_LEN`]. Candidate selection checks `normal`, then
-    /// `high`, then `max`, and takes up to half of the first qualifying lane,
-    /// capped by [`STEAL_BATCH_CAP`]. Queue lengths are concurrent snapshots;
+    /// The method examines each of the `N - 1` siblings at most once; its own
+    /// home does not consume the probe budget. It stops at the first sibling
+    /// with a lane over [`STEAL_MIN_VICTIM_LEN`]. Candidate selection checks
+    /// `normal`, then `high`, then `max`, and takes up to half of the first
+    /// qualifying lane, capped by [`STEAL_BATCH_CAP`]. Queue lengths are
+    /// concurrent snapshots;
     /// `Steal::Retry` or a lane that drains during selection ends that attempt.
     ///
     /// Stealing here removes only run-queue tokens. The source scheduler still
@@ -296,8 +297,11 @@ impl StealState {
     /// Returns `None` when the inspected positions yield no candidates.
     pub fn probe_for_victim(&mut self) -> Option<(usize, Vec<ErlPid>)> {
         let n = self.n();
-        // Bounded probe budget: inspect at most N-1 cursor positions, then park.
-        for _ in 0..n.saturating_sub(1) {
+        // Bounded probe budget: inspect each sibling at most once. The cursor
+        // may point at home, but skipping self must not consume sibling budget.
+        let sibling_budget = n.saturating_sub(1);
+        let mut siblings_probed = 0;
+        while siblings_probed < sibling_budget {
             let victim = self.probe_cursor % n;
             // Advance the cursor every probe so the next idle tick starts at the
             // following sibling (round-robin, staggered per scheduler).
@@ -305,6 +309,7 @@ impl StealState {
             if victim == self.home {
                 continue; // never steal from self.
             }
+            siblings_probed += 1;
             if let Some(candidates) = select_candidates(&self.stealers[victim]) {
                 return Some((victim, candidates));
             }
@@ -463,5 +468,68 @@ where
         None
     } else {
         Some(candidates)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use erly_symbols::Atom;
+
+    use super::*;
+    use crate::queue::{Priority, PriorityQueue};
+
+    fn make_pid(id: u32) -> ErlPid {
+        ErlPid::new(
+            "nonode@nohost"
+                .parse::<Atom>()
+                .expect("static node name is valid"),
+            id,
+            0,
+            0,
+        )
+    }
+
+    fn state_with_normal_backlog(
+        home: usize,
+        scheduler_count: usize,
+        backlog_home: usize,
+    ) -> (StealState, Vec<PriorityQueue>) {
+        let mut queues: Vec<_> = (0..scheduler_count)
+            .map(|_| PriorityQueue::new())
+            .collect();
+        for id in 1..=3 {
+            queues[backlog_home].enqueue(make_pid(id), Priority::Normal);
+        }
+        let stealers = queues.iter().map(PriorityQueue::stealers).collect();
+        let notifies = (0..scheduler_count)
+            .map(|_| Arc::new(tokio::sync::Notify::new()))
+            .collect();
+        (StealState::new(home, stealers, notifies), queues)
+    }
+
+    #[test]
+    fn two_scheduler_first_probe_considers_the_only_sibling() {
+        let (mut state, _queues) = state_with_normal_backlog(0, 2, 1);
+
+        let (victim, candidates) = state
+            .probe_for_victim()
+            .expect("the only sibling has stealable backlog");
+
+        assert_eq!(victim, 1);
+        assert!(!candidates.is_empty());
+    }
+
+    #[test]
+    fn wrapped_probe_considers_every_sibling_without_charging_self() {
+        // Home 2 starts at itself, then must wrap through 3 and 0 before it
+        // reaches the only busy sibling at 1.
+        let (mut state, _queues) = state_with_normal_backlog(2, 4, 1);
+
+        let (victim, candidates) = state
+            .probe_for_victim()
+            .expect("a full sibling probe must reach home 1 after wrapping");
+
+        assert_eq!(victim, 1);
+        assert!(!candidates.is_empty());
     }
 }

@@ -4016,7 +4016,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn high_priority_strictly_preempts_normal_v0_2_limitation() {
+    fn high_priority_strictly_preempts_normal() {
         let atom_table = AtomTable::default();
         let (module_normal, func_normal) = trivial_module(&atom_table, "normal_proc", 1);
         let (module_high, func_high) = trivial_module(&atom_table, "high_proc", 2);
