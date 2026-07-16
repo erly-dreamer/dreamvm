@@ -60,6 +60,23 @@ removed entirely; git log carries the history.
     `re_register_name/3` (caller `Resolve` fun cannot cross the dist
     wire), `register_name_external` / `unregister_name_external` (undoc'd
     C-node API, non-BEAM peer -- out of domain).
+  - `erly-net-kernel` (`set_net_ticktime/1,2`, `allow/1`) -- 16 oracle
+    scenarios; added `NetTicktimeChange` (Unchanged/ChangeInitiated/
+    OngoingChangeTo/Ignored, modeling OTP's discard-caller-T-and-echo-
+    in-progress-target behavior) and `AllowOutcome`. Deferred with real
+    blockers: `connect_node`/`disconnect` (needs a real second node),
+    `start`/`stop` (self-defeating over dist / trivial-error-only
+    oracle), `setopts` (see new item below). Replaces the row's prior
+    "no engineering blocker" claim.
+
+- **No typed `inet:socket_setopt()` surface in the workspace.** Surfaced
+  while deferring `erly-net-kernel::setopts/2`: nothing in the workspace
+  models Erlang inet socket options as typed values, so a faithful
+  `setopts` encoder has nowhere to draw its argument type from. A small
+  `erly-inet-opts` (or similar) sans-io type crate would unblock
+  `setopts` and any future socket-option-carrying BIF. **Trigger:** a
+  second consumer needs typed inet options, or `setopts` is pulled into
+  active work.
 
   Note: `erly-sys` partially got it right (ships suspend/resume)
   but still defers six other mutation BIFs. `erly-code` partially
@@ -69,7 +86,7 @@ removed entirely; git log carries the history.
   | Crate | Missing BIFs | Ghost routing target |
   |---|---|---|
   | erly-app-runtime | load, start, stop, ensure_all_started, ensure_started, takeover, permit, set_env, unset_env | erly-app-control (exists as a planned Wave 8 *local host*, not a remote-RPC codec; does not cover this use case) |
-  | erly-net-kernel | start, stop, connect_node, disconnect, setopts, set_net_ticktime, allow | erly-net-kernel-control (does not exist) |
+  | erly-net-kernel | connect_node, disconnect, setopts, start, stop (deferred with real blockers -- see below) | erly-net-kernel-control (does not exist) |
   | erly-sys | replace_state, install, remove, no_debug, change_code, terminate | claimed "no consumer profile" despite shipping suspend/resume in the same codec |
   | erly-code | add_path, set_path, del_path, load_file, load_binary, load_abs, ensure_loaded, ensure_modules_loaded | claimed "separate control crate" despite shipping purge/soft_purge in the same codec |
 

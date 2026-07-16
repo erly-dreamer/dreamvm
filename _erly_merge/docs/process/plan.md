@@ -59,10 +59,10 @@ Scope).
 
 Ordered smallest-first so the template is proven before the
 heavier codecs: **persistent-term (done)** -> **pg (done)** ->
-**process-info (done)** -> **global (done: register/2 family +
-set_lock/del_lock; externals deferred)** -> net-kernel (in
-flight) -> sys (6 more) -> code (11 BIFs) -> app-runtime ->
-cprof.
+**process-info (done)** -> **global (done)** -> **net-kernel
+(done: set_net_ticktime + allow; connect/disconnect/setopts/
+start/stop deferred with blockers)** -> sys (6 more) -> code
+(11 BIFs) -> app-runtime -> cprof.
 See the `backlog.md` table for the full per-crate BIF lists.
 
 Now run via the agent-slot pool (`scripts/agent-pool-*.sh`,
