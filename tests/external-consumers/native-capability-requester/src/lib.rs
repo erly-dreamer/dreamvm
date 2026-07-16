@@ -695,4 +695,43 @@ mod tests {
         ));
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
+
+    #[test]
+    fn native_process_unlink_is_idempotent() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start native VM");
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let target = vm
+            .node()
+            .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+                ctx.ready();
+                release_rx.recv().expect("release target");
+                Ok(())
+            }))
+            .expect("start live target");
+
+        let target_pid = target.pid().clone();
+        let absent = Pid::new(atom("nonode@nohost"), u32::MAX - 1, 0, 0);
+        vm.node()
+            .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+                ctx.unlink(absent)
+                    .await
+                    .expect("unlinking an absent peer succeeds");
+                ctx.unlink(target_pid.clone())
+                    .await
+                    .expect("unlinking a never-linked live peer succeeds");
+
+                ctx.link(target_pid.clone()).await.expect("link live peer");
+                ctx.unlink(target_pid.clone())
+                    .await
+                    .expect("unlink live peer");
+                ctx.unlink(target_pid)
+                    .await
+                    .expect("repeating unlink succeeds");
+                Ok(())
+            }))
+            .expect("run unlink assertions");
+
+        release_tx.send(()).expect("release target");
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
 }

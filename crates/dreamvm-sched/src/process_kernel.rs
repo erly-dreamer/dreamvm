@@ -1204,10 +1204,9 @@ impl ProcessKernel {
                     Err(ProcessEffectError::ProcessGone)
                 } else if !self.table.is_local_node(to.node()) {
                     Err(ProcessEffectError::RemoteUnsupported)
-                } else if self.table.unlink(&from, &to) {
-                    Ok(ProcessEffectOutcome::Done)
                 } else {
-                    Err(ProcessEffectError::NoProcess)
+                    let _ = self.table.unlink(&from, &to);
+                    Ok(ProcessEffectOutcome::Done)
                 };
                 if let Some(ack) = ack {
                     ack.complete(outcome);
