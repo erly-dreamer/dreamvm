@@ -43,6 +43,13 @@ removed entirely; git log carries the history.
     `LeaveOutcome` type for `ok | not_joined`; documented the
     `ensure_local` node-local-pid requirement. Also closed the
     `TermDescription` re-export hole in `erly-pg-tokio`.
+  - `erly-process-info` (`process_flag/3`) -- 16 oracle scenarios.
+    Split decision: shipped `process_flag/3` (`save_calls`, peer-local
+    pid, `ensure_local` shape) and **reclassified `process_flag/2` as
+    out-of-domain** -- it takes no `Pid` and mutates the calling process,
+    which over `rpc:call` is the ephemeral one-shot `rex` worker torn
+    down microseconds later (rpc.erl spawns a fresh process per call).
+    A backlog correction, not just a fill.
 
   Note: `erly-sys` partially got it right (ships suspend/resume)
   but still defers six other mutation BIFs. `erly-code` partially
@@ -54,7 +61,6 @@ removed entirely; git log carries the history.
   | erly-app-runtime | load, start, stop, ensure_all_started, ensure_started, takeover, permit, set_env, unset_env | erly-app-control (exists as a planned Wave 8 *local host*, not a remote-RPC codec; does not cover this use case) |
   | erly-global | register_name, unregister_name, re_register_name, register_name_external, unregister_name_external | erly-global-control (does not exist) |
   | erly-global | set_lock, del_lock | claimed "out of domain" (wrong; same codec shape) |
-  | erly-process-info | process_flag | erly-process-control (does not exist) |
   | erly-net-kernel | start, stop, connect_node, disconnect, setopts, set_net_ticktime, allow | erly-net-kernel-control (does not exist) |
   | erly-sys | replace_state, install, remove, no_debug, change_code, terminate | claimed "no consumer profile" despite shipping suspend/resume in the same codec |
   | erly-code | add_path, set_path, del_path, load_file, load_binary, load_abs, ensure_loaded, ensure_modules_loaded | claimed "separate control crate" despite shipping purge/soft_purge in the same codec |

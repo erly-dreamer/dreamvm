@@ -59,10 +59,18 @@ Scope).
 
 Ordered smallest-first so the template is proven before the
 heavier codecs: **persistent-term (done)** -> **pg (done)** ->
-global (register/unregister/re_register + set_lock/del_lock) ->
-process-info (process_flag) -> net-kernel -> sys (6 more) ->
-code (11 BIFs) -> app-runtime -> cprof. See the `backlog.md`
-table for the full per-crate BIF lists.
+**process-info (done: shipped `process_flag/3`, reclassified
+`/2` out-of-domain)** -> global + net-kernel (in flight, agent
+pool) -> sys (6 more) -> code (11 BIFs) -> app-runtime -> cprof.
+See the `backlog.md` table for the full per-crate BIF lists.
+
+Now run via the agent-slot pool (`scripts/agent-pool-*.sh`,
+`ERLY_POOL_BASE=backlog-work`): up to 3 sonnet subagents in
+parallel do codec + clients + tests + scope-doc sync + oracle
+*code*; the orchestrator runs the BEAM steps (oracle regen +
+realotp) serially at merge and cherry-picks each `agent-slot-N`
+onto `backlog-work`. Keeping BEAM single-threaded avoids the
+epmd/pid-ceiling contention.
 
 ## Up next
 
