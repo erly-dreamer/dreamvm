@@ -703,9 +703,9 @@ impl DistEvent {
     /// Process directly targeted by this event, when the wire operation names a
     /// pid rather than a registered name, alias, or node-wide resource.
     ///
-    /// Multi-scheduler ingress uses this only as an initial shard choice. The
-    /// scheduler remains responsible for re-resolving ownership at apply time
-    /// so migration racing this lookup cannot strand a delivery.
+    /// A coordinator may use this to choose an initial scheduler. The receiving
+    /// scheduler resolves ownership again before applying the event so a
+    /// concurrent migration cannot strand the delivery.
     pub fn target_pid(&self) -> Option<&Pid> {
         match self {
             Self::Send { to, .. }

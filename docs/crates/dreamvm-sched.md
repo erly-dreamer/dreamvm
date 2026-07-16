@@ -56,7 +56,7 @@ thread:
 - Per-scheduler caches, scratch buffers, slot counters, profiling state,
   migration state, and async-BIF caller attribution.
 
-`Task` contains interpreter execution state, loaded code, entry information,
+`Task` contains interpreter execution state, its loaded code-generation anchor,
 priority, and scheduler bookkeeping. It deliberately does not contain a second
 `Process`. Mailbox, heap, links, monitors, signals, flags, and lifecycle status
 live once, in `ProcessTable`.
