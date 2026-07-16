@@ -10,8 +10,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use dreamvm_process::{
-    OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistMonitor,
-    PendingDistRelationshipNoproc,
+    OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit,
+    PendingDistMonitor, PendingDistRelationshipNoproc,
 };
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient};
 use dreamvm_sched::{RunResult, Scheduler};
@@ -35,13 +35,15 @@ pub(crate) struct DetachedDistSend {
 /// One scheduler-independent outbound operation from a sibling worker.
 ///
 /// The variants follow the same ordering as [`DreamNode::drive_scheduler_once`]:
-/// monitor setup precedes ordinary sends, and monitor teardown follows them.
-/// Keeping the operations on one FIFO prevents separate worker channels from
-/// reordering a same-cycle monitor/send/demonitor sequence at the coordinator.
+/// monitor setup precedes ordinary sends, monitor teardown follows them, and
+/// best-effort exits run after relationship teardown. Keeping the operations on
+/// one FIFO prevents separate worker channels from reordering a same-cycle
+/// monitor/send/demonitor/exit sequence at the coordinator.
 pub(crate) enum WorkerDistOp {
     Monitors(Vec<PendingDistMonitor>),
     Sends(Vec<DetachedDistSend>),
     Demonitors(Vec<PendingDistDemonitor>),
+    Exits(Vec<PendingDistExit>),
 }
 
 pub(crate) fn detach_dist_sends(
@@ -190,7 +192,7 @@ async fn maybe_pump_dial<F: Future>(pump: bool, scheduler: &mut Scheduler, fut: 
     }
 }
 
-async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler: &mut Scheduler) {
+pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let connect_state = scheduler.connect_state();
     for req in dreamvm_bif_erlang::lifecycle::drain_connect_requests_on(&connect_state) {
         let peer_node = req.node.clone();
@@ -757,9 +759,18 @@ fn deliver_noconnection_link_exit(
 /// bookkeeping; an unreachable peer (`Ok(false)`) silently drops the signal
 /// (OTP `exit/2` is best-effort and always returned `true` to the caller).
 async fn flush_pending_dist_exits(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler.process_table_mut().take_pending_dist_exits();
+    flush_dist_exits(node, pending).await;
+}
+
+/// Send best-effort exit signals collected from any scheduler worker.
+///
+/// `PendingDistExit` owns a detached reason and creates no local relationship,
+/// so delivery has no process-owner completion. A missing or failed connection
+/// is logged and dropped, matching remote `erlang:exit/2`.
+pub(crate) async fn flush_dist_exits(node: &mut DreamNode, pending: Vec<PendingDistExit>) {
     use dreamvm_process::DistExitTarget;
 
-    let pending = scheduler.process_table_mut().take_pending_dist_exits();
     if pending.is_empty() {
         return;
     }

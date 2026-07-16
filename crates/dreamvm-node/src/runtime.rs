@@ -248,6 +248,13 @@ impl SchedulerRuntimeService for DistributionRuntime {
         runtime.block_on(async {
             trace_listener_event(self.service_listener().await);
             let peer_queries = self.drive_control().await;
+            // A worker can publish an operation immediately after its BIF
+            // queues the shared auto-connect request. Resolve those requests
+            // before touching the worker FIFO so the operation sees the new
+            // connection rather than producing a premature `noconnection`.
+            // `drive_scheduler_once` repeats this drain as the ordinary
+            // scheduler-facing backstop.
+            crate::driver::drain_beam_connect_requests(&mut self.node, scheduler).await;
             self.flush_worker_ops(scheduler, WORKER_DIST_OPS_PER_DRIVE)
                 .await;
             if let Err(error) = self.node.drive_scheduler_once(scheduler).await {
@@ -302,6 +309,9 @@ impl DistributionRuntime {
                 }
                 WorkerDistOp::Demonitors(batch) => {
                     crate::driver::flush_dist_demonitors(&mut self.node, batch).await;
+                }
+                WorkerDistOp::Exits(batch) => {
+                    crate::driver::flush_dist_exits(&mut self.node, batch).await;
                 }
             }
         }
@@ -369,6 +379,11 @@ impl DistributionWorkerRuntime {
         let demonitors = scheduler.process_table_mut().take_pending_dist_demonitors();
         if !demonitors.is_empty() {
             published |= self.ops.send(WorkerDistOp::Demonitors(demonitors)).is_ok();
+        }
+
+        let exits = scheduler.process_table_mut().take_pending_dist_exits();
+        if !exits.is_empty() {
+            published |= self.ops.send(WorkerDistOp::Exits(exits)).is_ok();
         }
 
         if published && let Some(notify) = &self.coordinator_notify {

@@ -285,10 +285,10 @@ fn named_distribution_rejects_multi_scheduler_topology_before_service_boot() {
     let error = boot_error(
         VmConfig::new()
             .scheduler_topology(topology)
-            // The invalid identity would be the first build-time error. Seeing
-            // the topology error proves the checked service stopped before its
-            // resource-building callback ran.
-            .named_node(private_node("missing_host", unused_address())),
+            // The unused EPMD address would fail during resource acquisition.
+            // Seeing the topology error proves the checked service stopped
+            // before its resource-building callback ran.
+            .named_node(private_node("missing_host@127.0.0.1", unused_address())),
     );
 
     assert!(matches!(
