@@ -94,6 +94,14 @@ fn owned_three_node_cluster_is_a_full_mesh_with_isolated_vm_state() -> Result<()
     );
 
     for name in ["alpha@127.0.0.1", "beta@127.0.0.1", "gamma@127.0.0.1"] {
+        assert_eq!(
+            cluster
+                .node(name)
+                .expect("cluster member exists")
+                .name()
+                .as_str(),
+            name
+        );
         let (observed, alive, cookie, creation, net_kernel): (Atom, bool, Atom, i64, bool) =
             cluster
                 .node(name)

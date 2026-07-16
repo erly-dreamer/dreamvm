@@ -77,6 +77,11 @@ fn named_source(error: &BootError) -> &NamedNodeBootError {
 }
 
 fn assert_identity(vm: &Vm, expected: &str) {
+    assert_eq!(vm.node().name().as_str(), expected);
+    assert_eq!(
+        format!("{:?}", vm.node()),
+        format!("Node {{ name: {expected:?}, .. }}")
+    );
     let (node, alive, cookie, creation, net_kernel): (Atom, bool, Atom, i64, bool) = vm
         .node()
         .eval_blocking(
@@ -241,6 +246,25 @@ fn invalid_identity_and_listener_conflict_preserve_typed_sources() {
         named_source(&conflict),
         NamedNodeBootError::Node(_)
     ));
+}
+
+#[test]
+fn a_second_named_node_is_a_typed_boot_conflict() {
+    let _serial = serial_test();
+    let first_epmd = unused_address();
+    let second_epmd = unused_address();
+    let error = boot_error(
+        VmConfig::new()
+            .named_node(private_node("duplicate_first@127.0.0.1", first_epmd))
+            .named_node(private_node("duplicate_second@127.0.0.1", second_epmd)),
+    );
+
+    assert!(matches!(
+        named_source(&error),
+        NamedNodeBootError::NetKernelAlreadyRegistered
+    ));
+    TcpListener::bind(first_epmd).expect("boot conflict released the first named-node service");
+    TcpListener::bind(second_epmd).expect("the rejected service did not retain its EPMD address");
 }
 
 #[test]

@@ -245,6 +245,7 @@ fn build_named_node(
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&registries, true);
         dreamvm_bif_erlang::lifecycle::seed_live_node(&registries, &config.name);
         dreamvm_bif_erlang::lifecycle::seed_node_creation(&registries, node.node_creation());
+        scheduler.assign_live_node(node_name.clone());
         // The VM booted before distribution selected its public node name, so
         // local pids and refs remain keyed under the internal nonode identity.
         // Teach every process-table lookup boundary that the configured name is

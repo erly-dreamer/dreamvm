@@ -145,6 +145,12 @@ fibers, timers, resource-owner cleanup, and host/query ingress. `run_one`
 performs a bounded pass and returns `Progress` or `Drained`. It does not pretend
 to provide BEAM code, distribution, ports, or OTP services.
 
+The process kernel also owns a synchronized public node-name cell shared by
+its off-VM eval handles and every sibling scheduler. It starts from the process
+table's local identity. A distribution runtime may publish the VM's final name
+without rewriting process identities; the process table's wire alias remains
+the authority for routing pre-distribution pids.
+
 ## Scheduler slots and run queues
 
 `LatencyPolicy::SLOT_BUDGET` is 4,000 reductions, matching OTP's

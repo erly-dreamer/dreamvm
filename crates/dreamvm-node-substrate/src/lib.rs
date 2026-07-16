@@ -41,7 +41,7 @@ use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use dreamvm_messaging::ReplyTo;
 pub use dreamvm_messaging::{ProcessEffectError, ReplyScope};
-pub use eval::{EvalDispatchError, EvalHandle, EvalPending};
+pub use eval::{EvalDispatchError, EvalHandle, EvalPending, LiveNodeIdentity};
 pub use host_op::{
     HostOp, HostOpSendError, HostOpSender, MonitorTarget as HostMonitorTarget, ProcessEffectAck,
     ProcessEffectOutcome, QuiescenceAck, SendDest, SpawnReplyResponse, SubstrateTimerAck,

@@ -20,7 +20,7 @@
 //! parked VM observes the request promptly.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use dreamvm_messaging::ReplyScope;
 use dreamvm_process::CompletionSender;
@@ -39,6 +39,41 @@ use crate::{HostOp, SendDest};
 /// Shared `Arc` so the handle (any tokio thread / OS thread) and the scheduler
 /// thread both reach it. Empty for every scheduler with no eval consumer.
 pub type EvalPending = Arc<Mutex<HashMap<Ref, CompletionSender>>>;
+
+/// The live, VM-local node name observed by off-VM handles.
+///
+/// Embedded runtimes construct their host handles before an optional
+/// distribution service assigns the VM's final name. Clones of this value let
+/// those already-constructed handles observe that assignment without changing
+/// the process table's internal pid identity.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct LiveNodeIdentity(Arc<RwLock<Atom>>);
+
+impl LiveNodeIdentity {
+    /// Start with the process table's current local-node identity.
+    #[must_use]
+    pub fn new(name: Atom) -> Self {
+        Self(Arc::new(RwLock::new(name)))
+    }
+
+    /// Return the VM's current public node name.
+    #[must_use]
+    pub fn name(&self) -> Atom {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Publish the node name selected by the VM's distribution service.
+    pub fn assign(&self, name: Atom) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = name;
+    }
+}
 
 /// Why an eval could not be dispatched onto the scheduler's ingress lane.
 #[derive(Debug)]
@@ -74,7 +109,7 @@ pub struct EvalHandle {
     ingress: tokio::sync::mpsc::Sender<HostOp>,
     cleanup: std::sync::mpsc::Sender<HostOp>,
     pending: EvalPending,
-    node: Atom,
+    live_node: LiveNodeIdentity,
     caller: Pid,
     notify: Arc<tokio::sync::Notify>,
     reply_scope: ReplyScope,
@@ -130,11 +165,33 @@ impl EvalHandle {
         notify: Arc<tokio::sync::Notify>,
         reply_scope: ReplyScope,
     ) -> Self {
+        Self::with_live_node(
+            ingress,
+            cleanup,
+            pending,
+            LiveNodeIdentity::new(node),
+            caller,
+            notify,
+            reply_scope,
+        )
+    }
+
+    /// Build a handle which shares a VM's live node identity.
+    #[doc(hidden)]
+    pub fn with_live_node(
+        ingress: tokio::sync::mpsc::Sender<HostOp>,
+        cleanup: std::sync::mpsc::Sender<HostOp>,
+        pending: EvalPending,
+        live_node: LiveNodeIdentity,
+        caller: Pid,
+        notify: Arc<tokio::sync::Notify>,
+        reply_scope: ReplyScope,
+    ) -> Self {
         Self {
             ingress,
             cleanup,
             pending,
-            node,
+            live_node,
             caller,
             notify,
             reply_scope,
@@ -180,16 +237,25 @@ impl EvalHandle {
         self.caller.node()
     }
 
-    /// Mint a fresh channel-alias ref for one eval: the reply route and
-    /// cancel key. The creation-0 `local_ref` shape (`make_ref/0` / monitor /
-    /// timer refs share the node-wide counter), stamped with the live node so it
-    /// resolves as a local alias on this node -- identical to
-    /// [`DreamSubstrateTx::local_ref`](crate::DreamSubstrateTx) so the drain and
-    /// the alias registry treat it exactly like any locally-minted ref.
+    /// The VM's live public node name.
+    ///
+    /// This starts as `nonode@nohost` for an ordinary embedded VM and changes
+    /// when an attached distribution service assigns a named identity.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn live_node(&self) -> Atom {
+        self.live_node.name()
+    }
+
+    /// Mint a fresh channel-alias ref for one eval: the reply route and cancel
+    /// key. The creation-0 `local_ref` shape (`make_ref/0` / monitor / timer
+    /// refs share the node-wide counter) keeps the process table's internal
+    /// local node. A VM named after construction resolves it through the same
+    /// wire alias as existing pids and refs.
     pub fn mint_alias(&self) -> Ref {
         let counter = next_ref_counter();
         let (lo, hi) = ref_counter_words(counter);
-        Ref::new(self.node.clone(), 0, &[lo, hi, 0])
+        Ref::new(self.node().clone(), 0, &[lo, hi, 0])
             .expect("3-word local ref is always constructible")
     }
 

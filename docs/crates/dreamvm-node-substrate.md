@@ -170,6 +170,13 @@ process and returns its ETF-encoded `catch` result. Callers await that result on
 their own task. A slot-scoped thread-local makes the correct VM's handle
 available to native BIF code and is cleared at the end of the slot.
 
+`EvalHandle` clones also share the VM's live public node identity. An embedded
+runtime creates its host handle while the process table still uses
+`nonode@nohost`; named distribution publishes the final canonical atom through
+that shared cell before startup returns. It changes host diagnostics without
+rewriting existing pids or channel aliases, leaving the process table's wire
+alias as the routing boundary.
+
 ## Failure and ordering contracts
 
 - A closed trusted-effect channel is reported as `SubstrateError::ChannelClosed`

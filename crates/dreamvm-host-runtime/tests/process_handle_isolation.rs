@@ -123,6 +123,7 @@ fn colliding_pids_never_cross_vm_process_handles() {
 
     assert_eq!(node_a, node_a_clone);
     assert_ne!(node_a, node_b);
+    assert_eq!(node_a.name().as_str(), "nonode@nohost");
     assert_eq!(
         format!("{node_a:?}"),
         "Node { name: \"nonode@nohost\", .. }"

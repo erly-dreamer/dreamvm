@@ -445,7 +445,7 @@ pub struct SupervisorChildCounts {
 impl std::fmt::Debug for Node {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Node")
-            .field("name", &self.eval.node().as_str())
+            .field("name", &self.name().as_str())
             .finish_non_exhaustive()
     }
 }
@@ -1224,6 +1224,17 @@ impl Node {
 
     pub(crate) fn vm_scope_id(&self) -> VmScopeId {
         VmScopeId(self.eval.vm_ingress_identity() as usize)
+    }
+
+    /// Return this VM's current BEAM node name.
+    ///
+    /// An ordinary local VM reports `nonode@nohost`. When embedded
+    /// distribution is configured, the handle reports the canonical name as
+    /// soon as startup completes. The returned [`Atom`] is an inexpensive,
+    /// owned clone and remains valid after the VM stops.
+    #[must_use]
+    pub fn name(&self) -> Atom {
+        self.eval.live_node()
     }
 
     /// Create or look up a dynamic atom in this VM.

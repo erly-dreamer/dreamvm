@@ -17,8 +17,8 @@ use dreamvm_node_substrate::{
     ProcessListQueryAggregation, SystemInfoQueryAggregation, SystemInfoShared,
 };
 use dreamvm_node_substrate::{
-    EvalHandle, EvalPending, HostMonitorTarget, HostOp, ProcessEffectError, ProcessEffectOutcome,
-    ReplyScope, SendDest, SubstrateQuery,
+    EvalHandle, EvalPending, HostMonitorTarget, HostOp, LiveNodeIdentity, ProcessEffectError,
+    ProcessEffectOutcome, ReplyScope, SendDest, SubstrateQuery,
 };
 #[cfg(feature = "beam")]
 use dreamvm_process::signal_queue::SystemTaskKind;
@@ -29,6 +29,8 @@ use dreamvm_process::{
 };
 use dreamvm_resources::{ResourceOwner, ResourceOwnerRegistry};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
+#[cfg(any(feature = "beam", test))]
+use erly_symbols::Atom;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 use futures_util::task::noop_waker_ref;
 
@@ -116,6 +118,7 @@ pub struct ProcessKernel {
     rust_hosts: Vec<Box<dyn dreamvm_rust_process::DriveRustProcess>>,
     fibers: HashMap<ErlPid, NativeFiber>,
     eval_pending: EvalPending,
+    live_node: LiveNodeIdentity,
     external_ingress_notify: Arc<tokio::sync::Notify>,
     reply_scope: ReplyScope,
     resource_owner_registry: Arc<ResourceOwnerRegistry>,
@@ -199,6 +202,7 @@ impl ProcessKernel {
         table: ProcessTable,
         reply_scope: ReplyScope,
     ) -> Self {
+        let live_node = LiveNodeIdentity::new(table.local_node().clone());
         let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
         let (bounded_tx, bounded_rx) = tokio::sync::mpsc::channel(EXTERNAL_INGRESS_BOUND);
         let (query_tx, query_rx) = std::sync::mpsc::channel();
@@ -224,12 +228,30 @@ impl ProcessKernel {
             rust_hosts: Vec::new(),
             fibers: HashMap::new(),
             eval_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            live_node,
             external_ingress_notify: Arc::new(tokio::sync::Notify::new()),
             reply_scope,
             resource_owner_registry: Arc::new(ResourceOwnerRegistry::new()),
             #[cfg(feature = "beam")]
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
         }
+    }
+
+    /// Publish the public node name selected by this VM's distribution layer.
+    #[doc(hidden)]
+    #[cfg(any(feature = "beam", test))]
+    pub(crate) fn assign_live_node(&self, name: Atom) {
+        self.live_node.assign(name);
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn share_live_node_identity(&mut self, identity: LiveNodeIdentity) {
+        self.live_node = identity;
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn live_node_identity(&self) -> LiveNodeIdentity {
+        self.live_node.clone()
     }
 
     /// Install the collection accounting shared by every scheduler in this VM.
@@ -661,11 +683,11 @@ impl ProcessKernel {
     #[must_use]
     pub fn eval_handle(&self) -> EvalHandle {
         self.external_ingress_active.store(true, Ordering::Relaxed);
-        EvalHandle::new(
+        EvalHandle::with_live_node(
             self.bounded_tx.clone(),
             self.host_op_tx.clone(),
             Arc::clone(&self.eval_pending),
-            self.table.local_node().clone(),
+            self.live_node.clone(),
             self.table.arc_pid_gen().next(),
             Arc::clone(&self.external_ingress_notify),
             self.reply_scope.clone(),
@@ -2553,6 +2575,21 @@ mod tests {
 
     impl Request for MultiPing {
         type Reply = MultiPong;
+    }
+
+    #[test]
+    fn existing_eval_handles_observe_live_node_assignment() {
+        let kernel = ProcessKernel::new();
+        let before = kernel.eval_handle();
+        let assigned = erly_symbols::Atom::known("embedded@host");
+
+        kernel.assign_live_node(assigned.clone());
+        let after = kernel.eval_handle();
+
+        assert_eq!(before.live_node(), assigned);
+        assert_eq!(after.live_node(), assigned);
+        assert_eq!(before.node().as_str(), "nonode@nohost");
+        assert_eq!(before.mint_alias().node().as_str(), "nonode@nohost");
     }
 
     #[test]

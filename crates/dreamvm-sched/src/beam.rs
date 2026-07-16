@@ -1088,6 +1088,7 @@ impl Scheduler {
             table,
             self.kernel.reply_scope(),
         );
+        kernel.share_live_node_identity(self.kernel.live_node_identity());
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
         let io = SchedulerIo::new(io_accounting, environment, port_id_generator);
@@ -2000,6 +2001,12 @@ impl Scheduler {
     /// the table reference through the call site.
     pub fn process_table(&self) -> &ProcessTable {
         &self.kernel.table
+    }
+
+    /// Publish the public node name selected by this VM's distribution layer.
+    #[doc(hidden)]
+    pub fn assign_live_node(&self, name: erly_symbols::Atom) {
+        self.kernel.assign_live_node(name);
     }
 
     /// Capture a VM-scoped resource owner for a live process homed on this

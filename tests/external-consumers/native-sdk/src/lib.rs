@@ -988,6 +988,11 @@ pub fn assert_node_identity_contract() {
     assert_identity::<Node>();
 }
 
+/// Read a VM's canonical public name through the one-dependency facade.
+pub fn node_name(node: &Node) -> Atom {
+    node.name()
+}
+
 /// Prove an SDK-only consumer can inspect dynamic eval-name failures without
 /// depending on `erly-symbols` directly.
 pub fn invalid_eval_target(error: &EvalError) -> bool {
@@ -1506,6 +1511,14 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "the blocking caller must not wait past its deadline"
         );
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
+    fn local_node_name_is_available_through_the_renamed_facade() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start external consumer VM");
+
+        assert_eq!(crate::node_name(vm.node()).as_str(), "nonode@nohost");
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 

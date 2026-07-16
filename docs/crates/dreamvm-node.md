@@ -72,18 +72,26 @@ this coordinator crate to inspect those results.
 ### Construction and configuration
 
 Application embedders use `VmConfig::named_node` after importing
-`VmConfigNodeExt`. `NamedNodeConfig::new` requires a complete `name@host`
-identity and a non-empty cookie. Its defaults are visible distribution, an
-ephemeral listener, a 60-second tick time, and `EpmdStrategy::Auto` at
-`127.0.0.1:4369`. Builders select a different EPMD strategy/address, listener
-address, visibility, long-name mode, or tick time.
+`VmConfigNodeExt`. `NamedNodeConfig::new` takes a `name@host` identity and
+cookie; startup rejects an invalid name or empty cookie with a typed
+`NamedNodeBootError`. Its defaults are visible distribution, an ephemeral
+listener, a 60-second tick time, and `EpmdStrategy::Auto` at `127.0.0.1:4369`.
+Builders select a different EPMD strategy/address, listener address,
+visibility, long-name mode, or tick time.
 
 The service factory validates configuration, acquires EPMD, listens, seeds the
 VM-local name/cookie/creation registries, and installs `net_kernel` before OTP
 applications start. This matches static OTP distribution startup: application
-callbacks observe the final node identity. If application boot subsequently
-fails, host-runtime invokes the service abort path and waits for listener and
-owned-EPMD release before returning the boot error.
+callbacks and the host-facing `Node::name` accessor observe the final node
+identity. If application boot subsequently fails, host-runtime invokes the
+service abort path and waits for listener and owned-EPMD release before
+returning the boot error.
+
+One VM may own only one named-distribution service. Attaching
+`VmConfig::named_node` twice is accepted by the infallible builder, then fails
+startup with the typed `NamedNodeBootError::NetKernelAlreadyRegistered`
+conflict. The first service is aborted and releases its listener and EPMD
+lease before the error returns.
 
 The implementation attaches this service through host-runtime's doc-hidden
 assembly seam. That seam is not re-exported by `dreamvm-native`; application

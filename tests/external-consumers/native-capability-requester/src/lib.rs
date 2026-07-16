@@ -223,6 +223,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_only_node_exposes_its_canonical_name() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start native VM");
+
+        assert_eq!(vm.node().name().as_str(), "nonode@nohost");
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
     fn one_public_bound_composes_every_process_home() {
         let vm = Vm::start_blocking(VmConfig::new()).expect("start native VM");
         let node = vm.node();
