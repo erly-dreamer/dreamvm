@@ -506,10 +506,26 @@ Raw ETF services receive `raw::Context` with the same lifetime and ordering
 contract. Its messages and destinations are `EtfTerm` values, and its timer
 delays are integer milliseconds.
 
-Both callback contexts provide `start_timer`, `send_after`, and `cancel_timer`.
-Cancellation is enqueue-only and idempotent; it does not return the remaining
-time. Process-home contexts provide the acknowledged timer surface below when
-the caller needs that result.
+Both callback contexts can monitor a pid. The typed context returns a
+`ProcessMonitor`; the raw context returns the canonical `Ref` found in the
+five-element ETF `DOWN` tuple. The handle is returned as soon as installation
+is queued. A dead target is reported later with reason `noproc`, and a lost
+remote connection uses `noconnection`. `demonitor` is enqueue-only and
+idempotent: it does not say whether the monitor was active and does not flush a
+`DOWN` already waiting in the mailbox. An unnamed native-only VM returns a
+remote-capability error instead of accepting a monitor it cannot route.
+
+The callback contexts do not try to reproduce every process-home operation.
+In particular, `link` has a historical synchronous `noproc` case on the BEAM,
+and timer reads, timer cancellation status, and demonitor status require state
+owned by the scheduler. Those operations live on `AsyncCtx`, `ThreadCtx`, and
+`Fiber`, where the wait is explicit. A service stops itself with its callback
+stop action rather than sending an exit effect to its own pid.
+
+Both callback contexts also provide `start_timer`, `send_after`, and
+`cancel_timer`. Cancellation is enqueue-only and idempotent; it does not return
+the remaining time. Process-home contexts provide the acknowledged timer
+surface below when the caller needs that result.
 
 `AsyncCtx`, `ThreadCtx`, and `Fiber` share four one-shot timer methods:
 

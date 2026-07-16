@@ -260,7 +260,7 @@ impl GenServer for CpuSup {
         .rev()
         .fold(DreamTerm::nil(), |tail, head| DreamTerm::cons(head, tail));
         if !state.clients.contains_key(&call.caller) {
-            let Ok(monitor_ref) = context.monitor_pid(&call.caller) else {
+            let Ok(monitor_ref) = context.monitor(call.caller.clone()) else {
                 return call.stop(atom_term("ok"), atom_term("vm_stopped"), state);
             };
             state.clients.insert(

@@ -44,6 +44,22 @@ use crate::hibernate::{Hibernate, HibernateAfter};
 use crate::process_tier::{InitAck, duration_to_relative_ms};
 use crate::raw_gen_server::{self as raw, GenServer as RawGenServer};
 
+/// Whether an enqueue-only callback effect can honestly accept `target`.
+///
+/// Ordinary embedded VMs retain `nonode@nohost` and have no distribution
+/// carrier. Starting named distribution publishes the selected node through
+/// the shared live identity before application services start.
+pub(crate) fn callback_can_route_pid(
+    host_op_tx: &HostOpSender,
+    service_pid: &ErlPid,
+    target: &ErlPid,
+) -> bool {
+    let live_node = host_op_tx.live_node();
+    target.node() == service_pid.node()
+        || target.node().as_str() == live_node.as_str()
+        || live_node.as_str() != "nonode@nohost"
+}
+
 /// The `RustProcess` that supervises a hosted gen_server's drive task.
 ///
 /// Its `ProcessTable` pid is the identity the gen_server's registered name

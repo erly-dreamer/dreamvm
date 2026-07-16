@@ -52,14 +52,6 @@ ADR 0029 owns the architecture. Task guides live in
   timers, calls, replies, and eval behind scheduler-owned effects. Audit new
   native APIs for scheduler state leaking into host tasks. In-process shutdown
   deadlines remain cooperative; hard preemption requires a process boundary.
-- **Callback-effect parity.** Design one acknowledged effect contract for typed
-  and raw service callbacks before adding their missing peer lifecycle and
-  state-reporting timer operations (`exit`, link/unlink, monitor/demonitor, and
-  timer read/cancel). It must report native-only remote capability honestly,
-  preserve exact timer cancellation state, and give fatal self-exit terminal
-  callback control flow; an enqueue-only method that returns before those
-  outcomes are known is not sufficient. Keep callback stop actions as the
-  self-termination API until that shared design lands.
 - **Resource budgets.** Design Rust-owned memory and scheduling limits only
   after process homes have real attribution and preemption semantics. BEAM heap
   size and reductions do not account for Tokio tasks or OS threads, and an

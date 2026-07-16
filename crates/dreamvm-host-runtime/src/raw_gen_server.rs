@@ -14,9 +14,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(feature = "beam")]
-use dreamvm_node_substrate::HostMonitorTarget;
-use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender, SendDest, SubstrateError};
+use dreamvm_node_substrate::{
+    DreamSubstrateTx, HostMonitorTarget, HostOp, HostOpSender, SendDest, SubstrateError,
+};
 use dreamvm_process::PidGenerator;
 use dreamvm_term::{OffHeapTerm, Term as DreamTerm, next_ref_counter, ref_counter_words};
 use erly_etf::Term as EtfTerm;
@@ -204,26 +204,53 @@ impl<'a> Context<'a> {
         })
     }
 
-    /// Monitor a BEAM process from this service.
+    /// Monitor a process and return the reference carried by its later `DOWN`.
     ///
-    /// The monitor is queued on the same ordered lane as replies, so a service
-    /// can install it before returning a reply that makes the tracked state
-    /// observable. The scheduler delivers the ordinary five-element `DOWN`
-    /// tuple when the process exits, including when it lives on another local
-    /// scheduler or a connected node.
-    #[cfg(feature = "beam")]
-    pub(crate) fn monitor_pid(&mut self, target: &Pid) -> Result<Ref, EffectError> {
+    /// The reference is valid once the effect is queued. A missing target is
+    /// reported asynchronously by an ordinary five-element `DOWN` tuple with
+    /// reason `noproc`; a disconnected remote node uses `noconnection`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError::RemoteUnsupported`] when an unnamed VM has no
+    /// distribution carrier, or [`EffectError::VmStopped`] when the VM closes
+    /// its effect lane.
+    pub fn monitor(&mut self, target: Pid) -> Result<Ref, EffectError> {
+        if !crate::gen_server_host::callback_can_route_pid(
+            self.host_op_tx,
+            self.service_pid,
+            &target,
+        ) {
+            return Err(EffectError::RemoteUnsupported);
+        }
         let (low, high) = ref_counter_words(next_ref_counter());
         let reference = Ref::new(self.service_pid.node().clone(), 0, &[low, high, 0])
             .expect("fresh callback monitor ref uses valid words");
         self.queue(HostOp::Monitor {
             from: self.service_pid.clone(),
-            target: HostMonitorTarget::Pid(target.clone()),
+            target: HostMonitorTarget::Pid(target),
             ref_: reference.clone(),
             deferred: false,
             ack: None,
         })?;
         Ok(reference)
+    }
+
+    /// Stop a monitor owned by this service.
+    ///
+    /// This is an idempotent, enqueue-only command. It does not report whether
+    /// the monitor was active and does not flush a `DOWN` tuple already in the
+    /// mailbox. A reference created by another process is not in this
+    /// service's monitor set and is therefore a no-op.
+    pub fn demonitor(&mut self, monitor: &Ref) -> Result<(), EffectError> {
+        if monitor.node() != self.service_pid.node() {
+            return Err(EffectError::ForeignMonitor(monitor.clone()));
+        }
+        self.queue(HostOp::Demonitor {
+            from: self.service_pid.clone(),
+            ref_: monitor.clone(),
+            ack: None,
+        })
     }
 
     fn arm_timer(
@@ -274,6 +301,12 @@ pub enum EffectError {
     /// A timer reference belongs to a different node.
     #[error("timer reference belongs to a different node: {0:?}")]
     ForeignTimer(Ref),
+    /// A monitor reference belongs to a different node.
+    #[error("monitor reference belongs to a different node: {0:?}")]
+    ForeignMonitor(Ref),
+    /// This VM has no distribution carrier for the remote monitor.
+    #[error("this VM cannot monitor a remote process")]
+    RemoteUnsupported,
     /// The VM has stopped accepting service effects.
     #[error("VM stopped before the effect could be queued")]
     VmStopped,
@@ -690,19 +723,23 @@ mod context_tests {
         Atom::from_utf8(name.as_bytes()).expect("valid atom")
     }
 
-    fn router() -> (ReplyRouter, mpsc::Receiver<HostOp>) {
+    fn router_on(node: &str) -> (ReplyRouter, mpsc::Receiver<HostOp>) {
         let (tx, rx) = mpsc::channel();
-        let live_node = erly_symbols::NodeName::parse(NODE).expect("valid node name");
+        let live_node = erly_symbols::NodeName::parse(node).expect("valid node name");
         let mut router = ReplyRouter {
             host_op_tx: HostOpSender::without_wake_on_node(tx, live_node),
-            pid_gen: Arc::new(PidGenerator::new(atom(NODE))),
+            pid_gen: Arc::new(PidGenerator::new(atom(node))),
             atom_table: Arc::new(AtomTable::new(1_024)),
             #[cfg(feature = "beam")]
             os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
             service_pid: None,
         };
-        router.bind_pid(&Pid::new(atom(NODE), 7, 0, 0));
+        router.bind_pid(&Pid::new(atom(node), 7, 0, 0));
         (router, rx)
+    }
+
+    fn router() -> (ReplyRouter, mpsc::Receiver<HostOp>) {
+        router_on(NODE)
     }
 
     #[test]
@@ -714,17 +751,16 @@ mod context_tests {
         context
             .send_self(EtfTerm::Atom(atom("first")))
             .expect("send queues");
-        #[cfg(feature = "beam")]
         let monitor = context
-            .monitor_pid(&Pid::new(atom(NODE), 9, 0, 0))
+            .monitor(Pid::new(atom(NODE), 9, 0, 0))
             .expect("monitor queues");
+        context.demonitor(&monitor).expect("demonitor queues");
         let timer = context
             .send_after(destination, 5, EtfTerm::Atom(atom("second")))
             .expect("timer queues");
         context.cancel_timer(&timer).expect("cancel queues");
 
         assert!(matches!(rx.recv().expect("send"), HostOp::Send { .. }));
-        #[cfg(feature = "beam")]
         assert!(matches!(
             rx.recv().expect("monitor"),
             HostOp::Monitor {
@@ -733,6 +769,10 @@ mod context_tests {
                 ack: None,
                 ..
             } if ref_ == monitor
+        ));
+        assert!(matches!(
+            rx.recv().expect("demonitor"),
+            HostOp::Demonitor { ref_, ack: None, .. } if ref_ == monitor
         ));
         assert!(matches!(
             rx.recv().expect("arm"),
@@ -775,5 +815,17 @@ mod context_tests {
             context.send_self(EtfTerm::Nil),
             Err(EffectError::VmStopped)
         ));
+    }
+
+    #[test]
+    fn unnamed_vm_rejects_remote_monitor_without_queueing() {
+        let (router, rx) = router_on("nonode@nohost");
+        let mut context = Context::new(&router);
+
+        assert!(matches!(
+            context.monitor(Pid::new(atom("peer@host"), 1, 0, 0)),
+            Err(EffectError::RemoteUnsupported)
+        ));
+        assert!(rx.try_recv().is_err(), "rejected monitor must not queue");
     }
 }

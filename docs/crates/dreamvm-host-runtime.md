@@ -186,13 +186,26 @@ when new effects arrive.
 
 Raw and typed gen-server callbacks receive a borrowed effect context after the
 service pid is live, including during orderly termination. It exposes that pid,
-sends, and explicit one-shot timers without lending the callback a scheduler,
-substrate handle, or runtime handle.
+sends, process monitoring, and explicit one-shot timers without lending the
+callback a scheduler, substrate handle, or runtime handle.
 Each operation queues directly on the service's ordered `HostOp` lane and never
 waits for scheduler acknowledgement. The context is neither cloneable nor
 `Send`/`Sync`, so service state and detached work cannot retain it. Raw `init`
 and typed constructors remain state-only; raw `handle_continue` and typed
 `started` provide the first context-aware callback before mailbox delivery.
+
+Callback monitoring follows the BEAM's asynchronous contract: the context
+mints a canonical monitor ref immediately, queues installation, and reports a
+missing process through the later `DOWN` message. `demonitor` is the
+idempotent, enqueue-only `demonitor/1` form; it neither reports active state nor
+flushes an existing `DOWN`. An unnamed native-only VM rejects remote targets
+before queueing because it has no distribution carrier. Link is deliberately
+absent: OTP's otherwise asynchronous `link/1` retains a synchronous local
+`noproc` exception, which an off-scheduler synchronous callback cannot
+reproduce honestly without blocking. Self-termination stays in callback stop
+actions. Applied timer state, demonitor status, and the acknowledged lifecycle
+verbs remain on `AsyncCtx`, `ThreadCtx`, and `Fiber`, where awaiting, blocking,
+or cooperative parking is explicit in the process-home API.
 
 The native `memsup` service requests the node-wide largest process through its
 ordered effect lane. The scheduler snapshots the shared live-pid set and sends
@@ -682,14 +695,14 @@ load can still have installed the module before its reply was dropped. Sends
 complete once the scheduler accepts the message; they do not wait for the
 receiver to consume it.
 
-`ProcessHandle::wait` has no built-in timeout. Async callers can wrap it in
-`tokio::time::timeout`; dropping the future unregisters its local monitor or
-sends a distribution demonitor after remote establishment. A registered waiter
-receives the later exact reason. If exit wins the registration race, the result
-is `noproc`. `wait_timeout_blocking` gives host threads a single deadline across
-monitor registration and the exit wait; timeout performs the same monitor
-cleanup and leaves the target running. This is monitor behavior, not a retained
-process tombstone.
+`ProcessHandle::wait` has no built-in timeout. `wait_timeout` gives async callers
+one deadline across monitor registration and the exit wait; dropping either
+future unregisters its local monitor or sends a distribution demonitor after
+remote establishment. A registered waiter receives the later exact reason. If
+exit wins the registration race, the result is `noproc`.
+`wait_timeout_blocking` provides the same bounded contract for host threads.
+Timeout performs monitor cleanup and leaves the target running. This is monitor
+behavior, not a retained process tombstone.
 
 The blocking call, eval, source-compilation, introspection, lifecycle, and spawn
 variants park their calling thread. They run directly on ordinary OS threads

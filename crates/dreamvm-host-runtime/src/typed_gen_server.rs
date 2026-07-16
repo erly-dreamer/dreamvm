@@ -27,11 +27,13 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::{dream_to_etf, dream_to_etf_for_format};
-use dreamvm_messaging::{IntoDest, ProcessEffectError, ReplyTo, Request};
+use dreamvm_messaging::{IntoDest, ProcessEffectError, ProcessMonitor, ReplyTo, Request};
 use dreamvm_nif::{ConvError, Decode, Encode, Inspect, OwnedTerm, TermRef, encode_owned_to_term};
 #[cfg(feature = "beam")]
 use dreamvm_nif::{ConvErrorKind, encode_to_term};
-use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender, SubstrateError};
+use dreamvm_node_substrate::{
+    DreamSubstrateTx, HostMonitorTarget, HostOp, HostOpSender, SubstrateError,
+};
 use dreamvm_process::PidGenerator;
 use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
@@ -138,6 +140,58 @@ impl<'a> ServiceContext<'a> {
     /// Queue a typed message back to this service.
     pub fn send_self(&mut self, message: impl Encode) -> Result<(), ProcessEffectError> {
         self.send(self.service_pid, message)
+    }
+
+    /// Monitor a process and return the handle carried by its later `DOWN`.
+    ///
+    /// Monitoring is asynchronous, as it is on the BEAM: the returned handle
+    /// is valid once the effect is queued, and a missing process is reported
+    /// through an ordinary `DOWN` message with reason `noproc`. A disconnected
+    /// remote node reports `noconnection` through the same path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::RemoteUnsupported`] when an unnamed VM
+    /// has no distribution carrier, or [`ProcessEffectError::VmStopped`] when
+    /// the VM closes its effect lane.
+    pub fn monitor(&mut self, target: ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
+        if !crate::gen_server_host::callback_can_route_pid(
+            self.host_op_tx,
+            self.service_pid,
+            &target,
+        ) {
+            return Err(ProcessEffectError::RemoteUnsupported);
+        }
+        let reference = crate::process_tier::fresh_process_ref(self.service_pid.node());
+        self.host_op_tx
+            .send(HostOp::Monitor {
+                from: self.service_pid.clone(),
+                target: HostMonitorTarget::Pid(target),
+                ref_: reference.clone(),
+                deferred: false,
+                ack: None,
+            })
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        Ok(ProcessMonitor::new(reference))
+    }
+
+    /// Stop a monitor owned by this service.
+    ///
+    /// This is the enqueue-only `demonitor/1` shape: it is idempotent, does
+    /// not report whether the monitor was active, and does not flush a `DOWN`
+    /// message already in the mailbox. A handle created by another process is
+    /// simply not present in this service's monitor set.
+    pub fn demonitor(&mut self, monitor: &ProcessMonitor) -> Result<(), ProcessEffectError> {
+        if monitor.reference().node() != self.service_pid.node() {
+            return Err(ProcessEffectError::RemoteUnsupported);
+        }
+        self.host_op_tx
+            .send(HostOp::Demonitor {
+                from: self.service_pid.clone(),
+                ref_: monitor.reference().clone(),
+                ack: None,
+            })
+            .map_err(|_| ProcessEffectError::VmStopped)
     }
 
     /// Queue a one-shot timer that sends `{timeout, Ref, Message}`.
@@ -1461,5 +1515,71 @@ fn apply_action<T: TypedGenServer>(
             }
             Served::Stopped
         }
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn atom(name: &str) -> Atom {
+        Atom::from_utf8(name.as_bytes()).expect("valid atom")
+    }
+
+    fn router_on(node: &str) -> (TypedReplyRouter, mpsc::Receiver<HostOp>) {
+        let (tx, rx) = mpsc::channel();
+        let (lifetime, _lifetime_rx) = tokio::sync::watch::channel(());
+        let pid = ErlPid::new(atom(node), 7, 0, 0);
+        (
+            TypedReplyRouter {
+                runtime: Handle::current(),
+                host_op_tx: HostOpSender::without_wake_on_node(
+                    tx,
+                    erly_symbols::NodeName::parse(node).expect("valid node name"),
+                ),
+                pid_gen: Arc::new(PidGenerator::new(atom(node))),
+                atom_table: Arc::new(AtomTable::new(1_024)),
+                service_pid: Some(pid),
+                lifetime,
+            },
+            rx,
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn monitor_and_demonitor_queue_without_acknowledgement() {
+        let (router, rx) = router_on("callback@host");
+        let mut context = ServiceContext::new(&router);
+        let monitor = context
+            .monitor(ErlPid::new(atom("callback@host"), 9, 0, 0))
+            .expect("monitor queues");
+        context.demonitor(&monitor).expect("demonitor queues");
+
+        assert!(matches!(
+            rx.recv().expect("monitor"),
+            HostOp::Monitor {
+                ref_,
+                deferred: false,
+                ack: None,
+                ..
+            } if &ref_ == monitor.reference()
+        ));
+        assert!(matches!(
+            rx.recv().expect("demonitor"),
+            HostOp::Demonitor { ref_, ack: None, .. } if &ref_ == monitor.reference()
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unnamed_vm_rejects_remote_monitor_without_queueing() {
+        let (router, rx) = router_on("nonode@nohost");
+        let mut context = ServiceContext::new(&router);
+
+        assert_eq!(
+            context.monitor(ErlPid::new(atom("peer@host"), 1, 0, 0)),
+            Err(ProcessEffectError::RemoteUnsupported)
+        );
+        assert!(rx.try_recv().is_err(), "rejected monitor must not queue");
     }
 }

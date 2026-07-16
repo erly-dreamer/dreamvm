@@ -34,7 +34,7 @@ use sdk::process::{
     register_native_typed_gen_server,
 };
 use sdk::process::raw::{
-    Call, CallReply, CastReply, EtfTerm, GenServer, InfoReply, NativeFiber,
+    Call, CallReply, CastReply, EffectError, EtfTerm, GenServer, InfoReply, NativeFiber,
     register_native_fiber, register_native_gen_server,
 };
 use sdk::resources::{
@@ -120,6 +120,23 @@ pub fn exit_thread(ctx: &mut ThreadCtx, target: Pid) -> Result<(), ProcessEffect
 
 pub fn exit_fiber(fiber: &mut Fiber<'_>, target: Pid) -> Result<(), ProcessEffectError> {
     fiber.exit(target, (atom("shutdown"), 42_i64))
+}
+
+/// Monitor cleanup keeps the same canonical identity on typed callbacks.
+pub fn typed_callback_monitor(
+    context: &mut SvcCtx<'_>,
+    target: Pid,
+) -> Result<ProcessMonitor, ProcessEffectError> {
+    let monitor = context.monitor(target)?;
+    context.demonitor(&monitor)?;
+    Ok(monitor)
+}
+
+/// Raw callbacks use the canonical `Ref` carried by the ETF `DOWN` tuple.
+pub fn raw_callback_monitor(context: &mut Ctx<'_>, target: Pid) -> Result<Ref, EffectError> {
+    let monitor = context.monitor(target)?;
+    context.demonitor(&monitor)?;
+    Ok(monitor)
 }
 
 /// Build the checked VM and per-service pending-work API through the renamed
