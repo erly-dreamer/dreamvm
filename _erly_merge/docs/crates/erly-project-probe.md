@@ -74,6 +74,12 @@ spawning a subprocess.
 /// `ProbeError` (any failure, including "no project here").
 pub fn mix_deps_tree(root: &Path) -> Result<DepTree, ProbeError>;
 pub fn rebar3_tree(root: &Path) -> Result<DepTree, ProbeError>;
+/// `rebar3 tree --verbose`: prints the bare SCM URL for git/hg
+/// deps in place of the `git repo` / `hg repo` marker. Populates
+/// `SourceTag::Git.url`. Trade-off: verbose output drops the
+/// VCS-kind marker, so hg deps report as `Git` and `ref_` is
+/// `None`; use the non-verbose `rebar3_tree` for git-vs-hg.
+pub fn rebar3_tree_verbose(root: &Path) -> Result<DepTree, ProbeError>;
 pub fn gleam_deps_tree(root: &Path) -> Result<DepTree, ProbeError>;
 
 /// Flat resolved-package list (Gleam only). Cheaper than tree
@@ -150,11 +156,17 @@ pub enum VersionSpec {
 pub enum SourceTag {
     /// Hex package (default for Mix and rebar3 hex deps).
     Hex,
-    /// Git dep. URL/ref populated when the tool emits them
-    /// (rebar3 verbose mode for git deps, Mix git deps).
+    /// Git dep. `url` populated when the tool emits it (Mix git
+    /// deps carry url + ref; `rebar3 tree --verbose` carries the
+    /// url only). rebar3's verbose output prints the bare source
+    /// URL for both git AND hg deps with no VCS-kind marker, so a
+    /// verbose URL folds into this variant; `ref_` stays `None`
+    /// because verbose output does not carry the ref.
     Git { url: Option<String>, ref_: Option<String> },
-    /// Mercurial dep (rebar3 hg source). Distinct from Git so
-    /// downstream callers can dispatch on VCS kind.
+    /// Mercurial dep. Populated only from rebar3's non-verbose
+    /// `hg repo` marker (verbose output is indistinguishable from
+    /// git and lands in `Git`). Distinct from Git so downstream
+    /// callers can dispatch on VCS kind.
     Hg { url: Option<String>, ref_: Option<String> },
     /// Local path dep. The `PathBuf` is whatever the build tool
     /// emits verbatim; for Mix's `(path repo)` tag the parser
@@ -279,28 +291,37 @@ pub struct ParseError {
   crate's scope doc); the combiner cannot be designed here
   before the upstream question is answered.
 
-### Known gaps
+### Implemented: `rebar3 tree --verbose` SCM URLs
 
-- **`rebar3 tree --verbose`.** The verbose flag makes rebar3
-  emit git/hg URL and ref for SCM deps (e.g. `(git /url ref)`
-  instead of `(git repo)`). The `SourceTag::Git` and
-  `SourceTag::Hg` variants already carry optional `url` and
-  `ref_` fields, but the non-verbose grammar the v0.1 parser
-  handles never populates them. A supply-chain auditor
-  probing rebar3 projects with git deps would expect the URLs
-  from the tree. The gap has a workaround (read `rebar.lock`
-  via `erly-project-lock`, or `rebar.config`), but the tree
-  output itself is incomplete for SCM deps. Adding verbose
-  support is a grammar extension in `parse_rebar3_source_tag`
-  plus a subprocess-flag option; the cost is moderate, not
-  blocking.
+`rebar3 tree --verbose` prints the bare source URL for git/hg
+deps in place of the `git repo` / `hg repo` marker (verified
+against `rebar_prv_deps_tree:type/2`, which emits
+`io_lib:format("~ts", [element(2, Source)])` -- the URL only --
+under `--verbose`). `parse_rebar3_source_tag` recognises a
+URL-shaped tag (via the shared `scm_url::has_scm_uri_scheme`
+helper) and populates `SourceTag::Git { url: Some(_), ref_: None }`;
+the `rebar3_tree_verbose` subprocess wrapper drives the flag
+end-to-end. The earlier framing (verbose emits `(git /url ref)`
+and the fix is "moderate, not blocking") was inaccurate on two
+counts: the real verbose tag is URL-only (no VCS-kind marker, no
+ref), and the wiring is small, so per the scope-and-completeness
+discipline it is done in-release, not deferred.
+
+Two consequences of rebar3's lossy verbose output, documented on
+the `SourceTag` variants and the `rebar3_tree_verbose` wrapper:
+verbose output cannot distinguish git from hg (both print a bare
+URL), so an hg dep under `--verbose` reports as `Git`; and the ref
+(`{branch, _}` / `{tag, _}` / `{ref, _}`, i.e. `element(3, Source)`)
+is dropped, so `ref_` stays `None`. The non-verbose `rebar3_tree`
+remains the only path that classifies a dep as `SourceTag::Hg`.
 
 ## Definition of done for v0.1
 
 - `DepTree`, `DepNode`, `VersionSpec`, `SourceTag`,
   `ResolvedDep`, `ToolKind`, `ProbeError`, `ParseError` types.
-- `mix_deps_tree`, `rebar3_tree`, `gleam_deps_tree`,
-  `gleam_deps_list`, `probe_deps` subprocess wrappers.
+- `mix_deps_tree`, `rebar3_tree`, `rebar3_tree_verbose`,
+  `gleam_deps_tree`, `gleam_deps_list`, `probe_deps` subprocess
+  wrappers.
 - `parse_mix_deps_tree`, `parse_rebar3_tree`,
   `parse_gleam_deps_tree`, `parse_gleam_deps_list` pure
   parsers.
@@ -363,8 +384,9 @@ correctness bounds, not security limits.
 
 ## Test strategy
 
-- **`tests/unit.rs`** (47 tests). Per-parser happy-path and
-  per-error-variant tests using small constructed inputs.
+- **`tests/unit.rs`** (49 tests). Per-parser happy-path and
+  per-error-variant tests using small constructed inputs,
+  including the `rebar3 tree --verbose` SCM-URL cases.
 - **`tests/parse.rs`** (4 tests, ADR 0008 oracle). Loads committed
   oracle output from `tests/fixtures/oracle/`, feeds it through the
   pure parsers, and asserts the resulting `DepTree` structure.

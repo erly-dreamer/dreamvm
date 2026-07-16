@@ -5,6 +5,7 @@ use std::process::Command;
 
 use crate::error::{ParseError, ProbeError};
 use crate::rebar3::strip_ansi;
+use crate::scm_url::has_scm_uri_scheme;
 use crate::types::{DepNode, DepTree, SourceTag, ToolKind, VersionSpec};
 
 // Depth cap: correctness bound, not a security limit (trust model: user's own
@@ -348,14 +349,14 @@ fn parse_mix_source_tag(tag: &str) -> SourceTag {
     // ~/github/elixir-lang/elixir/lib/mix/lib/mix/scm/git.ex:15-21). The URI
     // is already redacted by redact_uri/1 for `user:password@host` shapes.
     if let Some((url, rev)) = tag.rsplit_once(" - ")
-        && has_git_uri_scheme(url)
+        && has_scm_uri_scheme(url)
     {
         return SourceTag::Git {
             url: Some(url.to_string()),
             ref_: Some(rev.to_string()),
         };
     }
-    if has_git_uri_scheme(tag) {
+    if has_scm_uri_scheme(tag) {
         return SourceTag::Git {
             url: Some(tag.to_string()),
             ref_: None,
@@ -370,16 +371,4 @@ fn parse_mix_source_tag(tag: &str) -> SourceTag {
     }
 
     SourceTag::Unknown(tag.to_string())
-}
-
-/// Recognise the URI shapes Mix's `redact_uri/1` can produce for git deps:
-/// explicit git-capable schemes (`https://`, `http://`, `git://`, `ssh://`)
-/// and SCP-style git (`git@host:path`). Used to disambiguate Git source tags
-/// from path tags that happen to contain `/` or `.`.
-fn has_git_uri_scheme(s: &str) -> bool {
-    s.starts_with("https://")
-        || s.starts_with("http://")
-        || s.starts_with("git://")
-        || s.starts_with("ssh://")
-        || s.starts_with("git@")
 }

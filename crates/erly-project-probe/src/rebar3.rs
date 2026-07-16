@@ -5,6 +5,7 @@ use std::process::Command;
 
 use crate::error::{ParseError, ProbeError};
 use crate::latin1_escape::decode_latin1_escapes;
+use crate::scm_url::has_scm_uri_scheme;
 use crate::types::{DepNode, DepTree, SourceTag, ToolKind, VersionSpec};
 
 const REBAR3_EMPTY_INPUT_DETAIL: &str = "empty input (possibly not a rebar3 project)";
@@ -25,9 +26,37 @@ const PARSER_DEPTH_CAP: usize = 128;
 /// returns `ProbeError::NotARebar3Project` because rebar3 exits 0 even when
 /// the directory is not a rebar3 project; the absence of the project-app root
 /// line is the distinguishing signal.
+///
+/// This runs the non-verbose form: git and hg deps carry a `git repo` /
+/// `hg repo` marker (classified as [`SourceTag::Git`] / [`SourceTag::Hg`]) but
+/// no URL. Use [`rebar3_tree_verbose`] when you need the SCM URL instead.
 pub fn rebar3_tree(root: &Path) -> Result<DepTree, ProbeError> {
-    let output = Command::new("rebar3")
-        .arg("tree")
+    run_rebar3_tree(root, false)
+}
+
+/// Run `rebar3 tree --verbose` in `root` and parse the output.
+///
+/// Identical to [`rebar3_tree`] except it passes `--verbose`, which makes
+/// rebar3 print the bare source URL for git and hg deps in place of the
+/// `git repo` / `hg repo` marker (see `rebar_prv_deps_tree:type/2`). The URL
+/// populates [`SourceTag::Git`]`.url`.
+///
+/// Trade-off: verbose output carries the URL but drops the VCS-kind marker, so
+/// an hg dep is indistinguishable from a git dep and is reported as
+/// [`SourceTag::Git`] (never [`SourceTag::Hg`]); the ref is not emitted either,
+/// so `ref_` stays `None`. Callers needing the git-vs-hg distinction use the
+/// non-verbose [`rebar3_tree`]; callers needing SCM URLs use this.
+pub fn rebar3_tree_verbose(root: &Path) -> Result<DepTree, ProbeError> {
+    run_rebar3_tree(root, true)
+}
+
+fn run_rebar3_tree(root: &Path, verbose: bool) -> Result<DepTree, ProbeError> {
+    let mut command = Command::new("rebar3");
+    command.arg("tree");
+    if verbose {
+        command.arg("--verbose");
+    }
+    let output = command
         .current_dir(root)
         .output()
         .map_err(|e| ProbeError::Spawn {
@@ -316,12 +345,30 @@ fn parse_rebar3_source_tag(tag: &str) -> SourceTag {
         "project app" => SourceTag::ProjectApp,
         "checkout app" => SourceTag::CheckoutApp,
         "hex package" => SourceTag::Hex,
+        // Non-verbose markers: the VCS kind is known but the URL is not emitted.
         "git repo" => SourceTag::Git {
             url: None,
             ref_: None,
         },
         "hg repo" => SourceTag::Hg {
             url: None,
+            ref_: None,
+        },
+        // `rebar3 tree --verbose` replaces the `git repo` / `hg repo` marker
+        // with the bare source URL: `rebar_prv_deps_tree:type/2` emits
+        // `io_lib:format("~ts", [element(2, Source)])` for both git and hg
+        // sources, printing only `element(2, Source)` (the URL). The VCS-kind
+        // atom (`element(1, Source)`) and the ref tuple (`element(3, Source)`,
+        // e.g. `{branch, _}` / `{tag, _}` / `{ref, _}`) are dropped, so verbose
+        // output carries the URL but neither the git-vs-hg distinction nor the
+        // ref. A URL-shaped tag therefore populates `Git { url, ref_: None }`:
+        // git is rebar3's dominant SCM, and this matches the `SourceTag::Git`
+        // doc, which folds "rebar3 verbose mode for git/hg" into this variant.
+        // An hg dep under `--verbose` is indistinguishable from git and lands
+        // here too; the `hg repo` (non-verbose) marker remains the only signal
+        // that classifies as `SourceTag::Hg`.
+        other if has_scm_uri_scheme(other) => SourceTag::Git {
+            url: Some(other.to_string()),
             ref_: None,
         },
         other => SourceTag::Unknown(other.to_string()),

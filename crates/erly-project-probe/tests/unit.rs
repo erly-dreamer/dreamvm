@@ -169,6 +169,44 @@ fn rebar3_hg_repo_classified_as_hg_not_git() {
 }
 
 #[test]
+fn rebar3_verbose_git_url_populates_source_url() {
+    // `rebar3 tree --verbose` replaces the `git repo` marker with the bare
+    // source URL (`rebar_prv_deps_tree:type/2` prints `element(2, Source)`).
+    // The URL populates `SourceTag::Git.url`; the ref is not emitted in verbose
+    // output, so `ref_` stays `None`.
+    let input = "└─ my_app─0.1.0 (project app)\n   \
+        └─ cowboy─2.10.0 (https://github.com/ninenines/cowboy.git)\n";
+    let tree = parse_rebar3_tree(input).expect("should parse");
+    let dep = &tree.root.children[0];
+    match &dep.source {
+        SourceTag::Git { url, ref_ } => {
+            assert_eq!(
+                url.as_deref(),
+                Some("https://github.com/ninenines/cowboy.git")
+            );
+            assert_eq!(*ref_, None);
+        }
+        other => panic!("expected Git with url, got {other:?}"),
+    }
+}
+
+#[test]
+fn rebar3_verbose_scp_style_git_url_populates_source_url() {
+    // SCP-style git URLs (`git@host:path`) are recognised too.
+    let input = "└─ my_app─0.1.0 (project app)\n   \
+        └─ dep─1.0.0 (git@github.com:foo/bar.git)\n";
+    let tree = parse_rebar3_tree(input).expect("should parse");
+    let dep = &tree.root.children[0];
+    match &dep.source {
+        SourceTag::Git { url, ref_ } => {
+            assert_eq!(url.as_deref(), Some("git@github.com:foo/bar.git"));
+            assert_eq!(*ref_, None);
+        }
+        other => panic!("expected Git with url, got {other:?}"),
+    }
+}
+
+#[test]
 fn mix_parse_no_source_tag_errors() {
     // A line without a source tag in parentheses.
     let input = "my_app\n|-- broken_line_no_tag\n";

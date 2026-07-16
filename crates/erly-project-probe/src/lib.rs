@@ -82,6 +82,7 @@ mod latin1_escape;
 mod mix;
 mod probe;
 mod rebar3;
+mod scm_url;
 
 // Public re-exports: types.
 pub use types::{DepNode, DepTree, ResolvedDep, SourceTag, ToolKind, VersionSpec};
@@ -93,7 +94,7 @@ pub use error::{ParseError, ProbeError};
 pub use gleam::{gleam_deps_list, gleam_deps_tree};
 pub use mix::mix_deps_tree;
 pub use probe::probe_deps;
-pub use rebar3::rebar3_tree;
+pub use rebar3::{rebar3_tree, rebar3_tree_verbose};
 
 // Public re-exports: pure parsers.
 pub use gleam::{parse_gleam_deps_list, parse_gleam_deps_tree};

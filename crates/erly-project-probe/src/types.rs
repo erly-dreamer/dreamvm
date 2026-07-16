@@ -59,16 +59,22 @@ pub enum VersionSpec {
 pub enum SourceTag {
     /// Hex package (default for Mix and rebar3 hex deps).
     Hex,
-    /// Git dep. URL/ref populated when the tool emits them (rebar3 verbose
-    /// mode for git/hg, Mix git deps).
+    /// Git dep. `url` is populated when the tool emits it: Mix git deps carry
+    /// both url and ref (`ref_`), while `rebar3 tree --verbose` carries the url
+    /// only. rebar3's verbose output (`rebar_prv_deps_tree:type/2`) prints the
+    /// bare source URL for BOTH git and hg deps with no VCS-kind marker, so a
+    /// verbose URL folds into this variant; `ref_` stays `None` because verbose
+    /// output does not carry the ref.
     Git {
         url: Option<String>,
         ref_: Option<String>,
     },
     /// Local path dep.
     Path(PathBuf),
-    /// Mercurial dep (rebar3 `hg` source). Distinct from `Git` because some
-    /// downstream callers will dispatch differently on VCS kind.
+    /// Mercurial dep. Populated only from rebar3's non-verbose `hg repo` marker
+    /// (`rebar3 tree --verbose` prints a bare URL indistinguishable from a git
+    /// dep, which lands in `Git`). Distinct from `Git` because some downstream
+    /// callers will dispatch differently on VCS kind.
     Hg {
         url: Option<String>,
         ref_: Option<String>,
