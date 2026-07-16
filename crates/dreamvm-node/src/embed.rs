@@ -13,6 +13,8 @@ use crate::{
     DistributionRuntime, DreamNode, EpmdLease, EpmdStartError, EpmdStrategy, NodeCoordError,
 };
 
+const MAX_NET_TICKTIME_SECONDS: u32 = i32::MAX as u32 / 1_000;
+
 /// Configuration for one named, VM-local distribution service.
 ///
 /// The default uses visible distribution, an ephemeral distribution listener,
@@ -113,6 +115,9 @@ impl NamedNodeConfig {
     }
 
     /// Set the network tick time, in seconds.
+    ///
+    /// The value controls the actual inbound and outbound distribution
+    /// connection deadlines as well as `net_kernel:get_net_ticktime/0`.
     #[must_use]
     pub fn net_ticktime(mut self, seconds: u32) -> Self {
         self.net_ticktime = seconds;
@@ -195,10 +200,10 @@ fn build_named_node(
     }
     let net_ticktime = i32::try_from(config.net_ticktime)
         .ok()
-        .filter(|seconds| *seconds > 0)
+        .filter(|seconds| *seconds > 0 && config.net_ticktime <= MAX_NET_TICKTIME_SECONDS)
         .ok_or(NamedNodeBootError::InvalidNetTicktime {
             seconds: config.net_ticktime,
-            max: i32::MAX as u32,
+            max: MAX_NET_TICKTIME_SECONDS,
         })?;
 
     let net_kernel = Atom::from_utf8(b"net_kernel").expect("net_kernel is a valid atom");
@@ -227,6 +232,9 @@ fn build_named_node(
         ) {
             Ok(node) => node
                 .with_io_accounting(scheduler.io_accounting())
+                .with_net_ticktime(std::time::Duration::from_secs(u64::from(
+                    config.net_ticktime,
+                )))
                 .with_visibility(config.visible)
                 .with_native_callback_handle(scheduler.native_callback_handle())
                 .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit()),

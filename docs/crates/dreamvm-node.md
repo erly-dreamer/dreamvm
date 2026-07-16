@@ -77,7 +77,15 @@ cookie; startup rejects an invalid name or empty cookie with a typed
 `NamedNodeBootError`. Its defaults are visible distribution, an ephemeral
 listener, a 60-second tick time, and `EpmdStrategy::Auto` at `127.0.0.1:4369`.
 Builders select a different EPMD strategy/address, listener address,
-visibility, long-name mode, or tick time.
+visibility, long-name mode, or tick time. The tick time controls both inbound
+and outbound distribution deadlines and the value reported by
+`net_kernel:get_net_ticktime/0`.
+
+`NamedNodeConfig` is deliberately an infallible value builder. Validation and
+resource acquisition happen together at `Vm::start`, so embedders have one
+typed boot-error path rather than a mix of constructor and startup errors.
+Invalid names, empty cookies, and unsupported tick times are still rejected
+before the service opens a listener or installs `net_kernel`.
 
 The service factory validates configuration, acquires EPMD, listens, seeds the
 VM-local name/cookie/creation registries, and installs `net_kernel` before OTP
@@ -124,6 +132,7 @@ Configure the node before listening or connecting:
 
 - `with_visibility` selects visible or hidden distribution;
 - `with_tls` selects TLS distribution for both inbound and outbound peers;
+- `with_net_ticktime` sets the maximum silence interval for both directions;
 - `with_dist_buf_busy_limit` sets the distribution queue watermark;
 - `with_io_accounting` installs the VM-owned wire accounting handle;
 - `with_erl_dist_port` selects DREAM's fixed-port EPMD bypass;

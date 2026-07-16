@@ -29,6 +29,9 @@ to the rest of the runtime.
   the node name and creation returned by the first peer.
 - `DistServer` binds an acceptor, optionally registers it with EPMD, and
   performs the receiver side of the handshake.
+- `DistClient::with_net_ticktime` and `DistServer::with_net_ticktime` apply the
+  same maximum-silence interval to future outbound and inbound connections.
+  Both default to OTP's 60-second interval.
 - `DistTransport` and `DistListenerHandle` present the same interface for plain
   TCP and TLS distribution.
 - `DistTlsConfig` and `PeerVerifyMode` build the rustls configuration for
@@ -129,6 +132,11 @@ Plain and TLS transports report complete framed reads and writes through the
 VM's shared `IoAccounting`. Distribution traffic therefore contributes to the
 owning VM's `statistics(io)` values without relying on ambient thread-local
 state.
+
+The client and server pass their configured net tick time into every plain or
+TLS transport they create, including direct-address and EPMD-free paths. The
+node coordinator is responsible for giving both sides the same value and for
+keeping it consistent with the value exposed through `net_kernel`.
 
 ## Ownership boundaries
 

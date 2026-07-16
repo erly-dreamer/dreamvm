@@ -2081,6 +2081,8 @@ pub struct DistClient {
     atom_table: Arc<AtomTable>,
     /// EPMD daemon address (default: 127.0.0.1:4369).
     epmd_addr: SocketAddr,
+    /// How long a peer may remain silent before the connection times out.
+    net_ticktime: std::time::Duration,
     /// TLS material for node-to-node distribution. `None` selects plaintext;
     /// `Some` dials peers over TLS with mutual-TLS node
     /// auth, the `-proto_dist inet_tls` equivalent. Set via
@@ -2144,6 +2146,7 @@ impl DistClient {
             connections: HashMap::new(),
             atom_table,
             epmd_addr,
+            net_ticktime: std::time::Duration::from_secs(60),
             tls: None,
             dist_buf_busy_limit: crate::dist_out_queue::DEFAULT_DIST_BUF_BUSY_LIMIT,
             io_accounting: Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
@@ -2195,6 +2198,15 @@ impl DistClient {
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         self.io_accounting = io_accounting;
+        self
+    }
+
+    /// Set the net tick time used by future outbound connections.
+    ///
+    /// The transport validates the duration when a connection is opened.
+    #[must_use]
+    pub fn with_net_ticktime(mut self, net_ticktime: std::time::Duration) -> Self {
+        self.net_ticktime = net_ticktime;
         self
     }
 
@@ -2343,6 +2355,7 @@ impl DistClient {
             None => {
                 let options = ConnectOptions {
                     epmd_address: self.epmd_addr,
+                    net_ticktime: self.net_ticktime,
                     ..ConnectOptions::default()
                 };
                 DistTransport::plain(
@@ -2353,6 +2366,7 @@ impl DistClient {
             Some(tls) => {
                 let options = TlsConnectOptions {
                     epmd_address: self.epmd_addr,
+                    net_ticktime: self.net_ticktime,
                     tls: tls.build_client()?,
                     ..TlsConnectOptions::default()
                 };
@@ -2412,6 +2426,7 @@ impl DistClient {
 
         let options_no_epmd = ConnectOptions {
             epmd_address: self.epmd_addr,
+            net_ticktime: self.net_ticktime,
             ..ConnectOptions::default()
         };
 
@@ -2430,6 +2445,7 @@ impl DistClient {
             Some(tls) => {
                 let tls_options = TlsConnectOptions {
                     epmd_address: self.epmd_addr,
+                    net_ticktime: self.net_ticktime,
                     tls: tls.build_client()?,
                     ..TlsConnectOptions::default()
                 };
@@ -2605,6 +2621,16 @@ impl DistClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn net_ticktime_builder_changes_future_connection_configuration() {
+        let client = DistClient::new("client@localhost", "cookie", Arc::new(AtomTable::default()))
+            .expect("valid client identity");
+        assert_eq!(client.net_ticktime, std::time::Duration::from_secs(60));
+
+        let client = client.with_net_ticktime(std::time::Duration::from_secs(7));
+        assert_eq!(client.net_ticktime, std::time::Duration::from_secs(7));
+    }
 
     async fn connected_test_peer() -> (PeerConnection, erly_erldist_tokio::DistConnection) {
         use std::net::SocketAddr;

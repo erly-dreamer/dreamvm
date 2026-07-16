@@ -132,6 +132,8 @@ pub struct DistServer {
     /// an ephemeral port, and by the node coordinator when a non-default EPMD
     /// address is configured.
     epmd_addr: SocketAddr,
+    /// How long an accepted peer may remain silent before the connection times out.
+    net_ticktime: std::time::Duration,
     /// Connections accepted by this server, keyed by peer node name string.
     ///
     /// Keyed the same way as `DistClient::connections` so a future unified pool
@@ -235,6 +237,7 @@ impl DistServer {
             cookie: cookie.to_owned(),
             atom_table,
             epmd_addr,
+            net_ticktime: std::time::Duration::from_secs(60),
             accepted: std::collections::HashMap::new(),
             tls: None,
             dist_buf_busy_limit: crate::dist_out_queue::DEFAULT_DIST_BUF_BUSY_LIMIT,
@@ -249,6 +252,15 @@ impl DistServer {
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         self.io_accounting = io_accounting;
+        self
+    }
+
+    /// Set the net tick time used by future accepted connections.
+    ///
+    /// The transport validates the duration when the listener is bound.
+    #[must_use]
+    pub fn with_net_ticktime(mut self, net_ticktime: std::time::Duration) -> Self {
+        self.net_ticktime = net_ticktime;
         self
     }
 
@@ -309,6 +321,7 @@ impl DistServer {
             None => {
                 let options = AcceptOptions {
                     epmd_address: self.epmd_addr,
+                    net_ticktime: self.net_ticktime,
                     ..AcceptOptions::default()
                 };
                 let listener = bind(&self.identity, &self.cookie, listen_addr, options).await?;
@@ -317,6 +330,7 @@ impl DistServer {
             Some(tls) => {
                 let options = TlsAcceptOptions {
                     epmd_address: self.epmd_addr,
+                    net_ticktime: self.net_ticktime,
                     tls: tls.build_server()?,
                     ..TlsAcceptOptions::default()
                 };
@@ -355,6 +369,7 @@ impl DistServer {
                     // epmd_address is not used for bind_without_epmd but keep a
                     // coherent value in case AcceptOptions is inspected.
                     epmd_address: self.epmd_addr,
+                    net_ticktime: self.net_ticktime,
                     ..AcceptOptions::default()
                 };
                 let listener =
@@ -364,6 +379,7 @@ impl DistServer {
             Some(tls) => {
                 let options = TlsAcceptOptions {
                     epmd_address: self.epmd_addr,
+                    net_ticktime: self.net_ticktime,
                     tls: tls.build_server()?,
                     ..TlsAcceptOptions::default()
                 };
@@ -622,5 +638,15 @@ mod tests {
             server.is_published(),
             "with_epmd(published = true) must advertise DFLAG_PUBLISHED"
         );
+    }
+
+    #[test]
+    fn net_ticktime_builder_changes_future_connection_configuration() {
+        let server = DistServer::new("dream@localhost", "cookie", Arc::new(AtomTable::default()))
+            .expect("valid server identity");
+        assert_eq!(server.net_ticktime, std::time::Duration::from_secs(60));
+
+        let server = server.with_net_ticktime(std::time::Duration::from_secs(7));
+        assert_eq!(server.net_ticktime, std::time::Duration::from_secs(7));
     }
 }

@@ -382,6 +382,12 @@ pub struct DreamNode {
     /// Runs the receiver-side handshake; `accept_peer` hands the established
     /// connection to the coordinator, which folds it into [`DreamNode::pool`].
     acceptor: Option<DistServer>,
+    /// Maximum silence interval used by future distribution connections.
+    ///
+    /// The same value is applied to the outbound dialer and every listener, so
+    /// inbound and outbound peers agree with the value exposed by
+    /// `net_kernel:get_net_ticktime/0`.
+    net_ticktime: std::time::Duration,
     /// The `+zdbbl` distribution buffer busy limit (bytes) stamped onto every
     /// peer this node dials or accepts.
     ///
@@ -665,6 +671,7 @@ impl DreamNode {
             pool: HashMap::new(),
             dialer,
             acceptor: None,
+            net_ticktime: std::time::Duration::from_secs(60),
             dist_buf_busy_limit: DEFAULT_DIST_BUF_BUSY_LIMIT,
             listener: None,
             registered_identity: None,
@@ -714,7 +721,8 @@ impl DreamNode {
                 name: local_name,
                 reason: e.to_string(),
             })?
-            .with_io_accounting(Arc::clone(&node.io_accounting));
+            .with_io_accounting(Arc::clone(&node.io_accounting))
+            .with_net_ticktime(node.net_ticktime);
         node.dynamic_name = true;
         node.published = false;
         Ok(node)
@@ -739,6 +747,18 @@ impl DreamNode {
     #[must_use]
     pub fn io_accounting(&self) -> Arc<dreamvm_resources::io_accounting::IoAccounting> {
         Arc::clone(&self.io_accounting)
+    }
+
+    /// Set the maximum silence interval for future distribution connections.
+    ///
+    /// This affects both peers dialed by this node and peers accepted by its
+    /// listener. Existing connections keep the interval negotiated when they
+    /// were established.
+    #[must_use]
+    pub fn with_net_ticktime(mut self, net_ticktime: std::time::Duration) -> Self {
+        self.net_ticktime = net_ticktime;
+        self.dialer = self.dialer.with_net_ticktime(net_ticktime);
+        self
     }
 
     /// Enable TLS for node-to-node distribution.
@@ -785,7 +805,8 @@ impl DreamNode {
             )
             .expect("local_name validated at DreamNode construction")
         }
-        .with_io_accounting(Arc::clone(&self.io_accounting));
+        .with_io_accounting(Arc::clone(&self.io_accounting))
+        .with_net_ticktime(self.net_ticktime);
         if !self.dynamic_name {
             dialer.set_visibility(self.published);
         }
@@ -1133,7 +1154,8 @@ impl DreamNode {
             self.published,
             self.epmd_addr,
         )?
-        .with_io_accounting(Arc::clone(&self.io_accounting));
+        .with_io_accounting(Arc::clone(&self.io_accounting))
+        .with_net_ticktime(self.net_ticktime);
         // TLS-distribution node: the acceptor binds a TLS listener so inbound
         // peers must complete the TLS handshake (mutual-TLS node auth) before
         // the dist acceptor handshake. Plaintext otherwise (the C1-C4 path).
@@ -1277,7 +1299,8 @@ impl DreamNode {
             self.published,
             self.epmd_addr,
         )?
-        .with_io_accounting(Arc::clone(&self.io_accounting));
+        .with_io_accounting(Arc::clone(&self.io_accounting))
+        .with_net_ticktime(self.net_ticktime);
         if let Some(tls) = &self.tls {
             server = server.with_tls(tls.clone());
         }
@@ -3953,6 +3976,12 @@ mod tests {
         let at = atom_table();
         let node = DreamNode::start("mynode@myhost", "cookie", at).unwrap();
         assert_eq!(node.local_name().as_str(), "mynode@myhost");
+    }
+
+    #[test]
+    fn net_ticktime_builder_updates_the_node() {
+        let node = dream_node(&atom_table()).with_net_ticktime(Duration::from_secs(7));
+        assert_eq!(node.net_ticktime, Duration::from_secs(7));
     }
 
     // -----------------------------------------------------------------------

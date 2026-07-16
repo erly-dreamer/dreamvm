@@ -1,7 +1,8 @@
 -module(named_boot_probe).
 -behaviour(application).
 
--export([connected_nodes/0, identity/0, put_state/1, start/2, state/0, stop/1]).
+-export([connected_nodes/0, identity/0, net_ticktime/0, put_state/1, start/2,
+         state/0, stop/1]).
 
 connected_nodes() ->
     nodes().
@@ -9,6 +10,9 @@ connected_nodes() ->
 identity() ->
     {node(), is_alive(), erlang:get_cookie(), erlang:system_info(creation),
      is_pid(whereis(net_kernel))}.
+
+net_ticktime() ->
+    net_kernel:get_net_ticktime().
 
 put_state(Value) ->
     persistent_term:put({?MODULE, state}, Value).
