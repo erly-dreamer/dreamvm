@@ -300,6 +300,9 @@ impl DistributionRuntime {
                 break;
             };
             match op {
+                WorkerDistOp::Links(batch) => {
+                    crate::driver::flush_dist_links(&mut self.node, batch, scheduler).await;
+                }
                 WorkerDistOp::Monitors(batch) => {
                     crate::driver::flush_dist_monitors(&mut self.node, batch, scheduler).await;
                 }
@@ -312,6 +315,12 @@ impl DistributionRuntime {
                 }
                 WorkerDistOp::Exits(batch) => {
                     crate::driver::flush_dist_exits(&mut self.node, batch).await;
+                }
+                WorkerDistOp::LinkExits(batch) => {
+                    crate::driver::flush_dist_link_exits(&mut self.node, batch).await;
+                }
+                WorkerDistOp::Unlinks(batch) => {
+                    crate::driver::flush_dist_unlinks(&mut self.node, batch).await;
                 }
             }
         }
@@ -358,6 +367,16 @@ impl DistributionWorkerRuntime {
             self.identity_installed = true;
         }
         let mut published = false;
+        let links = scheduler
+            .process_table_mut()
+            .take_pending_dist_links()
+            .into_iter()
+            .filter(|entry| scheduler.process_table().is_alive(&entry.local))
+            .collect::<Vec<_>>();
+        if !links.is_empty() {
+            published |= self.ops.send(WorkerDistOp::Links(links)).is_ok();
+        }
+
         let monitors = scheduler
             .process_table_mut()
             .take_pending_dist_monitors()
@@ -384,6 +403,16 @@ impl DistributionWorkerRuntime {
         let exits = scheduler.process_table_mut().take_pending_dist_exits();
         if !exits.is_empty() {
             published |= self.ops.send(WorkerDistOp::Exits(exits)).is_ok();
+        }
+
+        let link_exits = scheduler.process_table_mut().take_pending_dist_link_exits();
+        if !link_exits.is_empty() {
+            published |= self.ops.send(WorkerDistOp::LinkExits(link_exits)).is_ok();
+        }
+
+        let unlinks = scheduler.process_table_mut().take_pending_dist_unlinks();
+        if !unlinks.is_empty() {
+            published |= self.ops.send(WorkerDistOp::Unlinks(unlinks)).is_ok();
         }
 
         if published && let Some(notify) = &self.coordinator_notify {
@@ -494,6 +523,13 @@ mod tests {
         assert_eq!(demonitors.len(), 1);
         assert_eq!(demonitors[0].ref_, ref_);
         assert_eq!(demonitors[0].target, target);
+        let WorkerDistOp::LinkExits(link_exits) =
+            queued.recv_timeout(Duration::from_secs(1)).unwrap()
+        else {
+            panic!("process link cleanup must follow monitor teardown in the worker FIFO");
+        };
+        assert_eq!(link_exits.len(), 1);
+        assert_eq!(link_exits[0].pid, watcher);
         assert!(queued.try_recv().is_err());
     }
 }

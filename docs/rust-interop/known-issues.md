@@ -21,16 +21,19 @@ or acquires EPMD and listener resources.
 
 The runtime service drives a lightweight instance on every worker and keeps one
 primary coordinator alive until those workers finish. Ordinary remote sends,
-monitor setup, demonitor teardown, and best-effort `exit/2` now use that seam:
+link and monitor setup, unlink and demonitor teardown, reverse link-exit fanout,
+and best-effort `exit/2` now use that seam:
 each worker stages ordered work and wakes the primary service, which alone
 mutates the peer pool. Shared auto-connect requests drain before the worker
 FIFO. Real two-worker named-node tests prove that scheduler 2 can connect an
 initially disconnected peer before installing a monitor, send ordinary
-messages, receive `DOWN`, tear a monitor down, and emit pid- and alias-targeted
-exit signals through a real peer.
+messages, receive `DOWN`, tear a monitor down, emit pid- and alias-targeted exit
+signals, complete an unlink handshake, and receive a linked peer exit through a
+real peer. Failed link setup returns a targeted `noconnection` exit through the
+migration-aware inbox rather than mutating the coordinator's process table.
 
-Extend the same ownership shape to links, spawn requests and replies,
-name-monitor binding, and the remaining relationship and disconnect cleanup.
+Extend the same ownership shape to spawn requests and replies, name-monitor
+binding, queued relationship `noproc` replies, and disconnect cleanup.
 Some of those operations need a typed completion routed back to the originating
 process owner rather than a send-only batch. Route pid-targeted
 inbound work through the migration-stable process producer, not pid modulo or a

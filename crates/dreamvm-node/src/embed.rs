@@ -298,8 +298,8 @@ mod multi_scheduler_tests {
         SchedulerRuntimeService, SchedulerTopology, ShutdownOutcome, Vm, VmConfig, runtime_assembly,
     };
     use dreamvm_process::{
-        DistExitTarget, MonitorObject, PendingDistDemonitor, PendingDistExit, PendingDistMonitor,
-        ProcessStatus, SpawnOpts, signal_queue::Signal,
+        DistExitTarget, MonitorObject, PendingDistDemonitor, PendingDistExit, PendingDistLink,
+        PendingDistMonitor, PendingDistUnlink, ProcessStatus, SpawnOpts, signal_queue::Signal,
     };
     use dreamvm_resources::{DistInbox, connect_queue::ConnectReq};
     use dreamvm_sched::Scheduler;
@@ -358,6 +358,22 @@ mod multi_scheduler_tests {
         source: mpsc::Sender<u32>,
         worker: bool,
         queued: bool,
+    }
+
+    struct LinkLifecycleProducer {
+        trigger: Arc<AtomicBool>,
+        unlink: Arc<AtomicBool>,
+        unlink_target: Pid,
+        exit_target: Pid,
+        setup: mpsc::Sender<(u32, Pid, Pid)>,
+        unlink_ack: mpsc::Sender<u32>,
+        peer_exit: mpsc::Sender<u32>,
+        worker: bool,
+        unlinker: Option<Pid>,
+        exit_receiver: Option<Pid>,
+        unlink_queued: bool,
+        reported_ack: bool,
+        reported_exit: bool,
     }
 
     impl SchedulerRuntimeService for SendProducer {
@@ -651,6 +667,153 @@ mod multi_scheduler_tests {
             self.source
                 .send(scheduler.scheduler_id().get())
                 .expect("test still awaits the exit producer");
+        }
+
+        fn begin_shutdown(
+            &mut self,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+
+        fn finish_shutdown(
+            self: Box<Self>,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+    }
+
+    impl SchedulerRuntimeService for LinkLifecycleProducer {
+        fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+            Some(Box::new(Self {
+                trigger: Arc::clone(&self.trigger),
+                unlink: Arc::clone(&self.unlink),
+                unlink_target: self.unlink_target.clone(),
+                exit_target: self.exit_target.clone(),
+                setup: self.setup.clone(),
+                unlink_ack: self.unlink_ack.clone(),
+                peer_exit: self.peer_exit.clone(),
+                worker: true,
+                unlinker: None,
+                exit_receiver: None,
+                unlink_queued: false,
+                reported_ack: false,
+                reported_exit: false,
+            }))
+        }
+
+        fn drive(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+            if !self.worker || !self.trigger.load(Ordering::Acquire) {
+                return;
+            }
+
+            if self.unlinker.is_none() {
+                let unlinker = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                let exit_receiver = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                for (local, remote) in [
+                    (&unlinker, &self.unlink_target),
+                    (&exit_receiver, &self.exit_target),
+                ] {
+                    let process = scheduler
+                        .process_table_mut()
+                        .get_mut(local)
+                        .expect("new linker remains resident on scheduler 2");
+                    process.status = ProcessStatus::Suspended;
+                    process.flags.trap_exit = true;
+                    process.rare_mut().links.insert(remote.clone());
+                    scheduler
+                        .process_table_mut()
+                        .pending_dist_links
+                        .push(PendingDistLink {
+                            target_node: NodeName::parse(remote.node().as_str()).unwrap(),
+                            local: local.clone(),
+                            remote: remote.clone(),
+                        });
+                }
+                self.setup
+                    .send((
+                        scheduler.scheduler_id().get(),
+                        unlinker.clone(),
+                        exit_receiver.clone(),
+                    ))
+                    .expect("test still awaits link setup");
+                self.unlinker = Some(unlinker);
+                self.exit_receiver = Some(exit_receiver);
+            }
+
+            let unlinker = self.unlinker.as_ref().expect("unlinker was initialized");
+            if self.unlink.load(Ordering::Acquire) && !self.unlink_queued {
+                self.unlink_queued = true;
+                const UNLINK_ID: u64 = 73;
+                scheduler
+                    .process_table_mut()
+                    .get_mut(unlinker)
+                    .expect("suspended unlinker remains resident")
+                    .rare_mut()
+                    .links_unlinking
+                    .insert(self.unlink_target.clone(), UNLINK_ID);
+                scheduler
+                    .process_table_mut()
+                    .pending_dist_unlinks
+                    .push(PendingDistUnlink {
+                        target_node: NodeName::parse(self.unlink_target.node().as_str()).unwrap(),
+                        id: UNLINK_ID,
+                        local: unlinker.clone(),
+                        remote: self.unlink_target.clone(),
+                    });
+            }
+
+            if !self.reported_ack
+                && scheduler
+                    .process_table()
+                    .get(unlinker)
+                    .is_some_and(|process| {
+                        let queued = process.inbox.signal_iter().any(|signal| {
+                            matches!(signal, Signal::UnlinkAck { from, id }
+                            if from.inner().node() == self.unlink_target.node()
+                                && from.inner().id() == self.unlink_target.id()
+                                && *id == 73)
+                        });
+                        let applied = process.rare_opt().is_some_and(|rare| {
+                            !rare.links.contains(&self.unlink_target)
+                                && !rare.links_unlinking.contains_key(&self.unlink_target)
+                        });
+                        queued || applied
+                    })
+            {
+                self.reported_ack = true;
+                self.unlink_ack
+                    .send(scheduler.scheduler_id().get())
+                    .expect("test still awaits unlink ack");
+            }
+
+            let exit_receiver = self
+                .exit_receiver
+                .as_ref()
+                .expect("exit receiver was initialized");
+            if !self.reported_exit
+                && scheduler
+                    .process_table()
+                    .get(exit_receiver)
+                    .is_some_and(|process| {
+                        let queued = process.inbox.signal_iter().any(|signal| {
+                            matches!(signal, Signal::Exit { from, reason: dreamvm_process::ExitReason::Abnormal(reason), link_exit: true, .. }
+                                if from.inner().node() == self.exit_target.node()
+                                    && from.inner().id() == self.exit_target.id()
+                                    && reason.as_atom().is_some_and(|atom| atom.atom().as_str() == "peer_finished"))
+                        });
+                        let applied = process
+                            .rare_opt()
+                            .is_some_and(|rare| !rare.links.contains(&self.exit_target));
+                        queued || applied
+                    })
+            {
+                self.reported_exit = true;
+                self.peer_exit
+                    .send(scheduler.scheduler_id().get())
+                    .expect("test still awaits peer exit");
+            }
         }
 
         fn begin_shutdown(
@@ -1202,6 +1365,178 @@ mod multi_scheduler_tests {
             down_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("returned DOWN reaches the owning worker"),
+            2
+        );
+
+        runtime.block_on(peer.close()).ok();
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    /// A non-primary scheduler owns both link endpoints. The coordinator must
+    /// preserve the worker's LINK-before-UNLINK publication order, while EXIT
+    /// and UNLINK_ID_ACK completions return to the actual process owner.
+    #[test]
+    fn named_runtime_routes_worker_link_unlink_and_peer_exit_lifecycle() {
+        let epmd_address = unused_address();
+        let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
+        let unlink_target = Pid::new(PEER.parse().unwrap(), 120, 0, 1);
+        let exit_target = Pid::new(PEER.parse().unwrap(), 121, 0, 1);
+        let trigger = Arc::new(AtomicBool::new(false));
+        let unlink = Arc::new(AtomicBool::new(false));
+        let (setup_tx, setup_rx) = mpsc::channel();
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let producer_trigger = Arc::clone(&trigger);
+        let producer_unlink = Arc::clone(&unlink);
+        let producer_unlink_target = unlink_target.clone();
+        let producer_exit_target = exit_target.clone();
+        let config = runtime_assembly::attach_runtime_service(
+            VmConfig::new().scheduler_topology(topology),
+            move |_, _| {
+                Ok::<_, Infallible>(LinkLifecycleProducer {
+                    trigger: Arc::clone(&producer_trigger),
+                    unlink: Arc::clone(&producer_unlink),
+                    unlink_target: producer_unlink_target.clone(),
+                    exit_target: producer_exit_target.clone(),
+                    setup: setup_tx.clone(),
+                    unlink_ack: ack_tx.clone(),
+                    peer_exit: exit_tx.clone(),
+                    worker: false,
+                    unlinker: None,
+                    exit_receiver: None,
+                    unlink_queued: false,
+                    reported_ack: false,
+                    reported_exit: false,
+                })
+            },
+        );
+
+        let (control_tx, control_rx) = mpsc::sync_channel(1);
+        let named = NamedNodeConfig::new(NodeName::parse(NODE).unwrap(), COOKIE)
+            .epmd(EpmdStrategy::Embedded, epmd_address)
+            .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .publish_control(control_tx);
+        let config = runtime_assembly::attach_runtime_service(config, move |scheduler, runtime| {
+            build_named_node(named.clone(), scheduler, runtime)
+        });
+        let vm = Vm::start_blocking(config).expect("internal two-worker named VM boots");
+        let control = control_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("named runtime publishes its control handle");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("peer runtime");
+        let mut peer = runtime.block_on(async {
+            connect(
+                &dreamvm_test_epmd::initiator_identity(PEER),
+                &NodeName::parse(NODE).unwrap(),
+                COOKIE,
+                &ConnectOptions {
+                    epmd_address,
+                    ..ConnectOptions::default()
+                },
+            )
+            .await
+            .expect("real distribution peer connects")
+        });
+        for _ in 0..50 {
+            if control
+                .connected_nodes(Duration::from_millis(100))
+                .is_ok_and(|nodes| nodes.iter().any(|node| node.as_str() == PEER))
+            {
+                break;
+            }
+        }
+
+        trigger.store(true, Ordering::Release);
+        let (worker, unlinker, exit_receiver) = setup_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker publishes both link owners");
+        assert_eq!(worker, 2, "both links originate on scheduler 2");
+
+        let (wire_unlinker, wire_exit_receiver) = runtime.block_on(async {
+            let mut wire_unlinker = None;
+            let mut wire_exit_receiver = None;
+            for _ in 0..100 {
+                for event in peer
+                    .poll_with_timeout(Duration::from_millis(50))
+                    .await
+                    .expect("real peer poll succeeds")
+                {
+                    if let DistEvent::Message(message) = event
+                        && let DistMessage::Link { from, to } = *message
+                    {
+                        if to == unlink_target {
+                            wire_unlinker = Some(from);
+                        } else if to == exit_target {
+                            wire_exit_receiver = Some(from);
+                        }
+                    }
+                }
+                if wire_unlinker.is_some() && wire_exit_receiver.is_some() {
+                    break;
+                }
+            }
+            (wire_unlinker, wire_exit_receiver)
+        });
+        let wire_unlinker = wire_unlinker.expect("peer receives worker unlink link");
+        let wire_exit_receiver = wire_exit_receiver.expect("peer receives worker peer-exit link");
+        assert_eq!(wire_unlinker.id(), unlinker.id());
+        assert_eq!(wire_exit_receiver.id(), exit_receiver.id());
+        assert_eq!(wire_unlinker.node().as_str(), NODE);
+        assert_eq!(wire_exit_receiver.node().as_str(), NODE);
+
+        runtime
+            .block_on(peer.send(DistMessage::Exit {
+                from: exit_target.clone(),
+                to: wire_exit_receiver,
+                reason: EtfTerm::Atom("peer_finished".parse().unwrap()),
+                trace_token: None,
+            }))
+            .expect("peer sends linked exit to worker owner");
+        unlink.store(true, Ordering::Release);
+
+        let unlink_frame = runtime.block_on(async {
+            for _ in 0..100 {
+                for event in peer
+                    .poll_with_timeout(Duration::from_millis(50))
+                    .await
+                    .expect("real peer poll succeeds")
+                {
+                    if let DistEvent::Message(message) = event
+                        && let DistMessage::UnlinkId { id, from, to } = *message
+                        && from == wire_unlinker
+                        && to == unlink_target
+                    {
+                        return Some((id, from, to));
+                    }
+                }
+            }
+            None
+        });
+        let (unlink_id, from, to) = unlink_frame.expect("peer receives worker unlink");
+        assert_eq!(unlink_id, 73);
+        runtime
+            .block_on(peer.send(DistMessage::UnlinkIdAck {
+                id: unlink_id,
+                from: to,
+                to: from,
+            }))
+            .expect("peer acknowledges worker unlink");
+
+        assert_eq!(
+            exit_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("peer exit returns to owning worker"),
+            2
+        );
+        assert_eq!(
+            ack_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("unlink ack returns to owning worker"),
             2
         );
 

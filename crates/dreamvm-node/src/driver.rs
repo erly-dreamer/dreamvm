@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use dreamvm_process::{
     OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit,
-    PendingDistMonitor, PendingDistRelationshipNoproc,
+    PendingDistLink, PendingDistLinkExit, PendingDistMonitor, PendingDistRelationshipNoproc,
+    PendingDistUnlink,
 };
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient};
 use dreamvm_sched::{RunResult, Scheduler};
@@ -35,15 +36,18 @@ pub(crate) struct DetachedDistSend {
 /// One scheduler-independent outbound operation from a sibling worker.
 ///
 /// The variants follow the same ordering as [`DreamNode::drive_scheduler_once`]:
-/// monitor setup precedes ordinary sends, monitor teardown follows them, and
-/// best-effort exits run after relationship teardown. Keeping the operations on
-/// one FIFO prevents separate worker channels from reordering a same-cycle
-/// monitor/send/demonitor/exit sequence at the coordinator.
+/// link and monitor setup precede ordinary sends, relationship teardown follows
+/// them, and link-death fanout precedes unlink. Keeping the operations on one
+/// FIFO prevents separate worker channels from reordering a same-cycle
+/// link/send/exit/unlink sequence at the coordinator.
 pub(crate) enum WorkerDistOp {
+    Links(Vec<PendingDistLink>),
     Monitors(Vec<PendingDistMonitor>),
     Sends(Vec<DetachedDistSend>),
     Demonitors(Vec<PendingDistDemonitor>),
     Exits(Vec<PendingDistExit>),
+    LinkExits(Vec<PendingDistLinkExit>),
+    Unlinks(Vec<PendingDistUnlink>),
 }
 
 pub(crate) fn detach_dist_sends(
@@ -700,18 +704,30 @@ pub(crate) async fn flush_dist_demonitors(
 /// `erts_proc_sig_send_link_exit_noconnection` path. The stale local link half
 /// is inert and is cleared by a later relink or process exit.
 async fn flush_pending_dist_links(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.process_table_mut().take_pending_dist_links();
-    if pending.is_empty() {
-        return;
-    }
-    for entry in pending {
+    let pending = scheduler
+        .process_table_mut()
+        .take_pending_dist_links()
+        .into_iter()
         // Skip if the linker has already exited between the BIF queue and this
         // drain -- its exit-cleanup already walked its links, and there is no
         // dist_links entry yet to clean up (this PendingDistLink never reached
         // the wire). Mirrors the `flush_pending_dist_monitors` dead-watcher skip.
-        if !scheduler.process_table_mut().is_alive(&entry.local) {
-            continue;
-        }
+        .filter(|entry| scheduler.process_table().is_alive(&entry.local))
+        .collect();
+    flush_dist_links(node, pending, scheduler).await;
+}
+
+/// Send link setups collected from any scheduler worker.
+///
+/// A failed setup is applied as a targeted distribution event. The scheduler's
+/// owner check forwards that completion through the destination inbox if the
+/// linker belongs to another worker or migrated after publishing the intent.
+pub(crate) async fn flush_dist_links(
+    node: &mut DreamNode,
+    pending: Vec<PendingDistLink>,
+    scheduler: &mut Scheduler,
+) {
+    for entry in pending {
         let delivered = matches!(
             node.send_link(&entry.target_node, &entry.local, &entry.remote)
                 .await,
@@ -729,29 +745,18 @@ fn deliver_noconnection_link_exit(
     remote: &erly_symbols::Pid,
     scheduler: &mut Scheduler,
 ) {
-    use dreamvm_process::signal_queue::Signal;
-    use dreamvm_process::{ExitReason, ProcessStatus};
     use dreamvm_term::Pid as DreamPid;
 
     let noconnection = dreamvm_term::Term::atom(
         erly_symbols::Atom::from_utf8(b"noconnection").expect("noconnection is a valid atom"),
     );
-    let table = scheduler.process_table_mut();
-    if let Some(linker) = table.get_mut(local) {
-        linker.push_signal(Signal::Exit {
-            from: DreamPid::new(remote.clone()),
-            reason: ExitReason::Abnormal(noconnection),
-            link_exit: true,
-            normal_kills: false,
-            trace_token: None,
-            // Link-exit priority is re-derived at the receiver from its own
-            // priority_links, not carried on a nodedown teardown.
-            priority: false,
-        });
-        if linker.status == ProcessStatus::Waiting {
-            table.pending_wakeups.push(local.clone());
-        }
-    }
+    scheduler.apply_dist_events(vec![DistEvent::Exit {
+        to: DreamPid::new(local.clone()),
+        from: DreamPid::new(remote.clone()),
+        reason: dreamvm_term::OffHeapTerm::detach(&noconnection),
+        link_exit: true,
+        trace_token: None,
+    }]);
 }
 
 /// Drain `pending_dist_exits` and route each via `DreamNode::send_exit2`
@@ -847,6 +852,11 @@ async fn flush_pending_dist_relationship_noprocs(node: &mut DreamNode, scheduler
 /// one peer is logged, not fatal (the other peers were still notified).
 async fn flush_pending_dist_link_exits(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler.process_table_mut().take_pending_dist_link_exits();
+    flush_dist_link_exits(node, pending).await;
+}
+
+/// Send reverse link-death fanout collected from any scheduler worker.
+pub(crate) async fn flush_dist_link_exits(node: &mut DreamNode, pending: Vec<PendingDistLinkExit>) {
     if pending.is_empty() {
         return;
     }
@@ -870,6 +880,11 @@ async fn flush_pending_dist_link_exits(node: &mut DreamNode, scheduler: &mut Sch
 /// is torn down by the eventual nodedown `noconnection` path.
 async fn flush_pending_dist_unlinks(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler.process_table_mut().take_pending_dist_unlinks();
+    flush_dist_unlinks(node, pending).await;
+}
+
+/// Send unlink handshakes collected from any scheduler worker.
+pub(crate) async fn flush_dist_unlinks(node: &mut DreamNode, pending: Vec<PendingDistUnlink>) {
     if pending.is_empty() {
         return;
     }
@@ -1342,6 +1357,57 @@ mod tests {
         monitor_establishment_failure_probe(bytes, "explicit_unalias").await;
     }
 
+    #[tokio::test]
+    async fn failed_remote_link_returns_noconnection_through_the_inbox() {
+        use dreamvm_process::{PendingDistLink, ProcessStatus, SpawnOpts, signal_queue::Signal};
+
+        let mut scheduler = new_test_scheduler();
+        scheduler
+            .process_table_mut()
+            .set_wire_node_alias(erly_symbols::Atom::known("dream@host"));
+        let linker = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let remote = erly_symbols::Pid::new("peer@host".parse().unwrap(), 9, 0, 1);
+        let process = scheduler.process_table_mut().get_mut(&linker).unwrap();
+        process.status = ProcessStatus::Suspended;
+        process.flags.trap_exit = true;
+        process.rare_mut().links.insert(remote.clone());
+        scheduler
+            .process_table_mut()
+            .pending_dist_links
+            .push(PendingDistLink {
+                target_node: NodeName::parse("peer@host").unwrap(),
+                local: linker.clone(),
+                remote: remote.clone(),
+            });
+
+        let mut node = DreamNode::start(
+            NodeName::parse("dream@host").unwrap(),
+            "cookie",
+            scheduler.arc_atom_table(),
+        )
+        .expect("construct disconnected node");
+        flush_pending_dist_links(&mut node, &mut scheduler).await;
+
+        let process = scheduler
+            .process_table()
+            .get(&linker)
+            .expect("trap-exit linker remains alive");
+        let signals = process.inbox.signal_iter().collect::<Vec<_>>();
+        assert!(
+            signals.iter().any(|signal| {
+                matches!(signal,
+                Signal::Exit {
+                    from,
+                    reason: dreamvm_process::ExitReason::Abnormal(reason),
+                    link_exit: true,
+                    ..
+                } if from.inner() == &remote
+                    && reason.as_atom().is_some_and(|atom| atom.atom().as_str() == "noconnection"))
+            }),
+            "failed link signals: {signals:?}"
+        );
+    }
+
     /// The regression for the `erpc:multicall` noconnection hang:
     /// a `spawn_request` whose recorded `reply_state` carries a CUSTOM
     /// `reply_tag` (a per-call ref `T`, exactly the erpc multicall shape) must
@@ -1513,13 +1579,9 @@ mod tests {
         let mut scheduler = new_test_scheduler();
         let requester = scheduler.process_table_mut().spawn(Default::default());
         let child = erly_symbols::Pid::new("peer@host".parse().unwrap(), 90, 0, 0);
-        scheduler
-            .process_table_mut()
-            .get_mut(&requester)
-            .unwrap()
-            .rare_mut()
-            .links
-            .insert(child.clone());
+        let process = scheduler.process_table_mut().get_mut(&requester).unwrap();
+        process.status = dreamvm_process::ProcessStatus::Suspended;
+        process.rare_mut().links.insert(child.clone());
         scheduler
             .process_table_mut()
             .pending_dist_spawn_links

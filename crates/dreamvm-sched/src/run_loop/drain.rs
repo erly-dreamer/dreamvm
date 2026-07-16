@@ -1982,6 +1982,22 @@ impl Scheduler {
     fn holds_scheduler_local_state(&self, pid: &ErlPid) -> bool {
         self.io.port_table.any_owned_by(pid)
             || apply_result_routes_pin_pid(&self.io.apply_result_routes, pid)
+            // Link setup and unlink are published by the current worker. Do not
+            // hand the process to another scheduler until that publication has
+            // happened: the coordinator FIFO must observe setup before a later
+            // unlink or process-exit operation produced by the new owner.
+            || self
+                .kernel
+                .table
+                .pending_dist_links
+                .iter()
+                .any(|entry| &entry.local == pid)
+            || self
+                .kernel
+                .table
+                .pending_dist_unlinks
+                .iter()
+                .any(|entry| &entry.local == pid)
     }
 
     /// Grant a migration request while holding the victim scheduler's state.
