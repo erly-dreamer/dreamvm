@@ -76,7 +76,10 @@
 //!
 //! [`Request`](crate::messaging::Request) associates the request term with its
 //! reply type. A [`Node`](crate::process::Node), a native service, or Erlang and
-//! Elixir code can all use that term protocol.
+//! Elixir code can all use that term protocol. Typed callbacks are synchronous;
+//! keep them short and use
+//! [`TypedCallReply::defer`](crate::process::TypedCallReply::defer) when
+//! preparing a reply requires asynchronous work.
 //!
 //! ## Features
 //!
@@ -90,8 +93,9 @@
 //!
 //! That build retains pids, mailboxes, links, monitors, supervision, and the
 //! async-task, OS-thread, and scheduler-fiber process homes. It omits bytecode
-//! execution, BIFs, ETS, ports, distribution, code loading, and runtime
-//! bundles.
+//! execution, BIF implementations, ETS and port runtime support, distribution,
+//! code loading, and runtime bundles. Canonical identity types such as
+//! [`Port`](crate::process::Port) remain available for shared protocol types.
 //!
 //! ## Choose an API
 //!
@@ -105,8 +109,7 @@
 //!   scheduler-fiber, and bounded OS-thread process homes.
 //! - [`embed`] runs DREAM inside a Rust program.
 //! - [`resources`] stores shared Rust state behind BEAM resource handles.
-//! - [`introspection`] reads process and memory information. BEAM-capable
-//!   builds also expose ETS information.
+//! - [`introspection`] reads process and memory information.
 //!
 //! With the default `beam` feature, the `bif`, `env`, `imports`, `interception`,
 //! and `config` modules add the BEAM-facing authoring APIs.
@@ -168,7 +171,11 @@ mod fixed_atom {
     /// [`Node::intern_atom`](crate::process::Node::intern_atom) path, where the
     /// owning VM can enforce its atom quota. As with
     /// [`Atom::known`](erly_symbols::Atom::known), a name longer than OTP's
-    /// 255-character limit is a programmer error and panics.
+    /// 255-character limit is a programmer error.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `name` contains more than 255 Unicode characters.
     pub fn atom(name: &'static str) -> erly_symbols::Atom {
         erly_symbols::Atom::known(name)
     }
@@ -657,15 +664,42 @@ pub mod imports {
     //!
     //! **Stability: experimental.**
     //!
-    //! [`macro@beam_module`] over a `mod` of `#[import]` / `#[import(inline)]`
-    //! signatures turns each into a typed call into a BEAM MFA. Plain
-    //! `#[import]` generates an async wrapper with the declared name plus
+    //! [`macro@beam_module`] turns body-less Rust signatures into typed calls to
+    //! a BEAM module.
+    //!
+    //! # Examples
+    //!
+    //! ```no_run
+    //! use std::time::Duration;
+    //! use dreamvm_native::imports::{ImportError, beam_module};
+    //! use dreamvm_native::process::Node;
+    //!
+    //! #[beam_module("erlang")]
+    //! mod erlang {
+    //!     #[import]
+    //!     pub fn length(values: Vec<u64>) -> u64;
+    //! }
+    //!
+    //! async fn list_length(node: &Node) -> Result<u64, ImportError> {
+    //!     erlang::length(node, vec![10, 20, 30], Duration::from_secs(2)).await
+    //! }
+    //! ```
+    //!
+    //! # Generated API
+    //!
+    //! Plain `#[import]` generates an async wrapper with the declared name plus
     //! explicit `_blocking` and `_fiber` wrappers. Each takes a timeout and
-    //! uses an isolated BEAM process through
-    //! [`Node`](crate::process::Node). `#[import(inline)]` generates only the
-    //! immediate wrapper and requires [`EnvImportHost`], constructed from a BIF
-    //! body's `&mut dyn `[`EnvOps`](crate::env::EnvOps). Every wrapper returns
-    //! `Result<T, `[`ImportError`]`>` because the boundary can fail.
+    //! uses an isolated BEAM process through [`Node`](crate::process::Node).
+    //! `#[import(inline)]` generates only the declared function and requires an
+    //! [`EnvImportHost`], constructed from a BIF body's
+    //! [`EnvOps`](crate::env::EnvOps) call context. Every wrapper returns
+    //! `Result<T, `[`ImportError`]`>`. The macro also registers each target for
+    //! boot and reload validation.
+    //!
+    //! Dropping an async call or exiting a waiting fiber cancels its isolated
+    //! helper process. Inline imports instead share the current BEAM process
+    //! and return [`ImportError::InlineSuspended`] if the callee tries to
+    //! suspend.
     //!
     //! Import targets are checked when the VM starts. A loaded module that is
     //! missing an imported export fails boot. A module that is not loaded yet
@@ -715,6 +749,13 @@ pub mod config {
     //! }
     //! ```
     //!
+    //! # Generated API
+    //!
+    //! Each `#[env]` declaration becomes a function with the same visibility
+    //! and name. The generated function takes `&mut dyn EnvOps` and returns
+    //! `Result<T, AppEnvError>`, where `T` is the declaration's return type.
+    //! The macro also registers the application and key for boot diagnostics.
+    //!
     //! Accessors return [`AppEnvError::Undefined`] for an unset key,
     //! [`AppEnvError::Decode`] when the BEAM value does not match the declared
     //! Rust type, and [`AppEnvError::Lookup`] when the VM cannot read the live
@@ -741,6 +782,26 @@ pub mod resources {
     //! ambient interpreter state.
     //! [`ResourceRef`] is the type-erased handle stored in a BEAM term;
     //! [`ResourceError`] reports closed, poisoned, and mismatched handles.
+    //!
+    //! # Examples
+    //!
+    //! ```
+    //! use std::sync::atomic::{AtomicU64, Ordering};
+    //! use dreamvm_native::resources::{Resource, ResourceError, resource};
+    //!
+    //! #[resource(name = "request_counter")]
+    //! struct RequestCounter(AtomicU64);
+    //!
+    //! let counter = Resource::new(RequestCounter(AtomicU64::new(0)));
+    //! counter.with_value(|state| {
+    //!     state.0.fetch_add(1, Ordering::Relaxed);
+    //! })?;
+    //! assert_eq!(
+    //!     counter.with_value(|state| state.0.load(Ordering::Relaxed))?,
+    //!     1,
+    //! );
+    //! # Ok::<(), ResourceError>(())
+    //! ```
     pub use dreamvm_nif::{
         NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
         ResourceRef, ResourceState,
@@ -768,8 +829,9 @@ pub mod introspection {
 ///
 /// This is the small common path for defining typed protocols and services,
 /// running receive-loop processes, and embedding a VM. More specialized APIs
-/// remain available through `bif`, [`embed`], `imports`, [`process`],
-/// [`resources`], and the other named modules.
+/// remain available through [`embed`], [`process`], [`resources`], and the
+/// other named modules. BEAM-capable builds additionally provide `bif`,
+/// `imports`, `config`, and `interception`.
 pub mod prelude {
     pub use crate::codec::{ByteList, Bytes, Decode, DecodeRef, Encode, OwnedTerm, TermRef};
     pub use crate::embed::{ShutdownError, ShutdownOutcome, Vm, VmConfig};
