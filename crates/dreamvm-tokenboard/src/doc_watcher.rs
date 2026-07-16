@@ -91,7 +91,8 @@ impl NativeFiber for DocWatcher {
         loop {
             // This receive suspends the coroutine without blocking an OS
             // thread. The deadline provides the periodic sweep above.
-            let Ok(delivery) = fib.recv_for::<WatchCall>(Duration::from_millis(SWEEP_MS)) else {
+            let Ok(delivery) = fib.recv_timeout::<WatchCall>(Duration::from_millis(SWEEP_MS))
+            else {
                 sweeps += 1;
                 continue;
             };

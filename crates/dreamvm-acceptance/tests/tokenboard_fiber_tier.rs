@@ -18,7 +18,7 @@
 //! `GenServer.call(:doc_watcher, :stats)`, so a 200 on the dead render already
 //! requires the child to start and answer a plain Elixir call.
 //!
-//! The body blocks on `recv_for(250ms)` and bumps a `sweeps` counter on every
+//! The body blocks on `recv_timeout(250ms)` and bumps a `sweeps` counter on every
 //! receive timeout, so `sweeps` climbs only while the scheduler keeps polling the
 //! coroutine over wall-clock time. This test reads it twice, seconds apart, and
 //! requires it to increase.

@@ -487,10 +487,10 @@ pub mod process {
     //!
     //! Async and thread bodies receive [`Delivery`](crate::messaging::Delivery)
     //! values through [`AsyncCtx`] or [`ThreadCtx`]. Both provide `try_recv`
-    //! for draining queued work without waiting; the thread context also
-    //! provides [`recv_timeout`](ThreadCtx::recv_timeout) and [`RecvTimeout`].
+    //! for draining queued work without waiting, and both provide
+    //! [`recv_timeout`](AsyncCtx::recv_timeout) with [`RecvTimeout`].
     //! A fiber body receives a [`Fiber`] with straight-line `recv`,
-    //! [`recv_for`](Fiber::recv_for), `recv_refs`, and `sleep` operations. Use
+    //! [`recv_timeout`](Fiber::recv_timeout), `recv_refs`, and `sleep` operations. Use
     //! any context's `send` method for typed pid or registered-name messages;
     //! all three also provide `reply`, local-pid link and monitor effects, and
     //! scheduler-owned one-shot timers. Timer delays use [`Duration`](std::time::Duration);

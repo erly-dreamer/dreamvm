@@ -347,17 +347,17 @@ fn fiber_global_and_via_destinations_run_beam_resolvers_then_resume() {
 }
 
 // ===========================================================================
-// recv_for: the deadline arm resolves as a typed timeout.
+// recv_timeout: the deadline arm resolves as a typed timeout.
 // ===========================================================================
 #[test]
-fn sync_recv_for_times_out_when_no_message_arrives() {
+fn sync_recv_timeout_times_out_when_no_message_arrives() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let (tx, rx) = channel::<&'static str>();
 
     let spec = ProcessSpec::fiber(move |fib| {
         // No one sends: the 50ms deadline elapses -> Err(RecvTimeout).
-        match fib.recv_for::<i64>(Duration::from_millis(50)) {
+        match fib.recv_timeout::<i64>(Duration::from_millis(50)) {
             Err(_timeout) => {
                 let _ = tx.send("timeout");
                 Ok(())
@@ -373,8 +373,8 @@ fn sync_recv_for_times_out_when_no_message_arrives() {
     node.spawn_process_blocking(spec).expect("spawn waiter");
     let outcome = rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("the fiber reported its recv_for outcome");
-    assert_eq!(outcome, "timeout", "recv_for must resolve to a timeout");
+        .expect("the fiber reported its recv_timeout outcome");
+    assert_eq!(outcome, "timeout", "recv_timeout must resolve to a timeout");
     drop(vm);
 }
 
@@ -628,7 +628,9 @@ fn fiber_context_unlink_is_idempotent_and_stops_exit_delivery() {
         armed_tx.send(()).expect("report unlink complete");
 
         assert!(
-            fiber.recv_for::<i64>(Duration::from_millis(200)).is_err(),
+            fiber
+                .recv_timeout::<i64>(Duration::from_millis(200))
+                .is_err(),
             "the unlinked exit must not be delivered"
         );
         done_tx.send(()).expect("report quiet mailbox");
@@ -673,7 +675,7 @@ fn fiber_context_owns_scheduler_timers() {
                 .send_after(own, Duration::from_millis(10), 42_u64)
                 .expect("arm firing timer");
             if let Delivery::Info(value) = fiber
-                .recv_for::<u64>(Duration::from_millis(1_000))
+                .recv_timeout::<u64>(Duration::from_millis(1_000))
                 .expect("timer message arrives")
             {
                 seen_tx.send(value).expect("report timer message");

@@ -158,7 +158,7 @@ let spec = ProcessSpec::fiber(move |fiber| {
 let worker = node.spawn_process_blocking(spec)?;
 ```
 
-`Fiber` methods such as `recv`, `recv_for`, `sleep`, `send`, and `call` park the
+`Fiber` methods such as `recv`, `recv_timeout`, `sleep`, `send`, and `call` park the
 coroutine so the scheduler can run another process. Ordinary blocking I/O,
 `std::thread::sleep`, and blocking FFI do not cooperate; they block the
 scheduler thread. Put blocking work in a thread process and async work in an

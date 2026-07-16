@@ -62,7 +62,7 @@ pub(crate) type ThreadBody = Box<dyn FnOnce(ThreadCtx) -> Result<(), ExitReason>
 
 /// A fiber body's boxed closure: `FnOnce(&mut Fiber) -> Result<(), ExitReason>`
 /// The body's argument is `&mut Fiber`;
-/// it waits on its mailbox with the `Fiber` receive verbs (`recv` / `recv_for`
+/// it waits on its mailbox with the `Fiber` receive verbs (`recv` / `recv_timeout`
 /// / `recv_refs` / `sleep`) and returns `Result<(), ExitReason>` -- the
 /// closure's return is the exit reason, like the async and thread homes.
 pub(crate) type FiberBody =
@@ -1905,7 +1905,7 @@ impl ProcessSpec<crate::home::Fiber> {
     ///
     /// The body uses blocking-style Rust while cooperating with the scheduler.
     /// It waits on its mailbox with the [`Fiber`] receive methods
-    /// (`fib.recv()` / `recv_for` / `recv_refs` / `sleep`) and returns
+    /// (`fib.recv()` / `recv_timeout` / `recv_refs` / `sleep`) and returns
     /// `Result<(), ExitReason>`. Choose this home for short, latency-coupled
     /// receive loops that benefit from a straight-line
     /// stack rather than a callback state machine.

@@ -320,7 +320,7 @@ Concrete remote pids are supported.
 Fibers provide the native `receive ... after` shape:
 
 ```rust
-match fiber.recv_for::<Message>(Duration::from_millis(500)) {
+match fiber.recv_timeout::<Message>(Duration::from_millis(500)) {
     Ok(delivery) => handle(delivery),
     Err(FiberRecvTimeout) => handle_idle(),
 }

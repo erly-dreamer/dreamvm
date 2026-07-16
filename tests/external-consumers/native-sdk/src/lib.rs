@@ -727,6 +727,14 @@ pub fn fiber_timeout_contract(duration: std::time::Duration) -> (Timeout, Timeou
     (duration.into(), Timeout::infinity())
 }
 
+/// Use the same receive-deadline verb as the async and thread process homes.
+pub fn receive_from_fiber_with_timeout<T: Decode>(
+    fiber: &mut Fiber<'_>,
+    timeout: std::time::Duration,
+) -> Result<Delivery<T>, FiberRecvTimeout> {
+    fiber.recv_timeout(timeout)
+}
+
 /// Run an explicitly inline import from a native BIF context.
 pub fn inline_abs(env: &mut dyn EnvOps, value: i64) -> Result<i64, ImportError> {
     beam::abs(&EnvImportHost::new(env), value)

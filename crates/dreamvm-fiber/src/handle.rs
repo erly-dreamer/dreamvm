@@ -2,7 +2,7 @@
 //!
 //! A `ProcessSpec::fiber` body receives `&mut Fiber`. The handle provides
 //! [`recv`](Fiber::recv),
-//! [`try_recv`](Fiber::try_recv), [`recv_for`](Fiber::recv_for),
+//! [`try_recv`](Fiber::try_recv), [`recv_timeout`](Fiber::recv_timeout),
 //! [`recv_refs`](Fiber::recv_refs), and [`sleep`](Fiber::sleep). Each verb
 //! records a [`Desire`] on the per-poll channel, yields the coroutine, and reads
 //! the scheduler's result when it resumes.
@@ -102,7 +102,7 @@ fn duration_to_relative_ms(duration: Duration) -> u64 {
     u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
-/// The deadline of a [`Fiber::recv_for`] / [`Fiber::recv_refs`] elapsed with no
+/// The deadline of a [`Fiber::recv_timeout`] / [`Fiber::recv_refs`] elapsed with no
 /// matching message. (A fiber's mailbox never "closes" -- the fiber IS the
 /// process -- so a timeout is the only non-delivery outcome, unlike the
 /// channel-backed async/thread tiers whose `RecvTimeout` also carries `Closed`.)
@@ -392,9 +392,9 @@ impl<'y> Fiber<'y> {
 
     /// Park for at most `timeout` for the next message (the native
     /// `receive .. after`), classified into a typed [`Delivery`], or
-    /// `Err(RecvTimeout)` if the timeout elapses first. The first `recv_for`
+    /// `Err(RecvTimeout)` if the timeout elapses first. The first `recv_timeout`
     /// acks init.
-    pub fn recv_for<T: Decode>(
+    pub fn recv_timeout<T: Decode>(
         &mut self,
         timeout: impl Into<Timeout>,
     ) -> Result<Delivery<T>, RecvTimeout> {
@@ -406,7 +406,9 @@ impl<'y> Fiber<'y> {
         match channel::take_resume() {
             Resume::Message(term) => Ok(self.classify(term)),
             Resume::TimedOut => Err(RecvTimeout),
-            other => unreachable!("recv_for resumed with {other:?}, expected Message | TimedOut"),
+            other => {
+                unreachable!("recv_timeout resumed with {other:?}, expected Message | TimedOut")
+            }
         }
     }
 
@@ -1407,9 +1409,9 @@ mod tests {
     }
 
     #[test]
-    fn recv_for_maps_the_deadline_arm_to_err_recv_timeout() {
-        let mut fut = FiberFuture::from_body(build("recv_for", None), |fib| -> FiberOutcome {
-            match fib.recv_for::<i64>(Duration::from_millis(50)) {
+    fn recv_timeout_maps_the_deadline_arm_to_err_recv_timeout() {
+        let mut fut = FiberFuture::from_body(build("recv_timeout", None), |fib| -> FiberOutcome {
+            match fib.recv_timeout::<i64>(Duration::from_millis(50)) {
                 Err(RecvTimeout) => Ok(normal_result_term()),
                 Ok(_) => panic!("expected a timeout"),
             }

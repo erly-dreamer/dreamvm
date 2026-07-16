@@ -46,7 +46,7 @@ holds a borrowed `Process` or scheduler reference across a suspension.
 
 Mailbox waits use two paths:
 
-- `recv`, `try_recv`, and `recv_for` consume the first mailbox message.
+- `recv`, `try_recv`, and `recv_timeout` consume the first mailbox message.
 - `recv_refs` and call replies use the scheduler's selective reference wait.
 
 Messages delivered to the body are detached values. This keeps a suspended
@@ -57,7 +57,7 @@ Fiber processes also use off-heap message queues for the same ownership reason.
 
 `Fiber` currently provides:
 
-- `recv`, `try_recv`, `recv_for`, and `recv_refs`;
+- `recv`, `try_recv`, `recv_timeout`, and `recv_refs`;
 - `sleep`;
 - a cached `self_pid` query;
 - fire-and-forget `send` to local or remote pids, local registered names, and

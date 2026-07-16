@@ -118,7 +118,7 @@ pub enum Desire {
     /// Park on the mailbox until any message arrives (head of queue).
     MailboxAny {
         /// Relative timeout in monotonic milliseconds, or `None` for an
-        /// `infinity` `recv`. `Some(ms)` is a `recv_for` resolving to
+        /// `infinity` `recv`. `Some(ms)` is a `recv_timeout` resolving to
         /// [`Resume::TimedOut`].
         deadline_ms: Option<u64>,
     },
