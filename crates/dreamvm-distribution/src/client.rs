@@ -39,7 +39,7 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::dist_link_table::{
-    DistLinkTable, DistLocalMonitorRecipient, DistLocalMonitorTable, DistMonitorTable,
+    DistLinkTable, DistLocalMonitorRecipient, DistLocalMonitorTable, DistMonitorTable, exit_signal,
 };
 use crate::dist_out_queue::DistOutQueue;
 use crate::error::DistError;
@@ -1479,28 +1479,39 @@ impl PeerConnection {
     ) -> Result<(), DistError> {
         let reason = resolve_local(dream_to_etf(reason)?, local_id);
         self.dist_links.remove(requester, child);
+        // Pick `DOP_PAYLOAD_EXIT` vs the legacy `DOP_EXIT` from the peer's
+        // negotiated `DFLAG_EXIT_PAYLOAD` (the encoder assigns a fixed opcode
+        // per variant, so the sender chooses). Mirrors OTP `erts_dsig_send_exit`
+        // (`dist.c:1772-1784`).
+        let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
         self.conn
-            .send(DistMessage::Exit {
-                from: resolve_local_pid(requester.clone(), local_id),
-                to: child.clone(),
+            .send(exit_signal(
+                exit_payload,
+                resolve_local_pid(requester.clone(), local_id),
+                child.clone(),
                 reason,
-                trace_token: None,
-            })
+                None,
+            ))
             .await
     }
 
     /// Send `DOP_EXIT2` to the peer (a direct `erlang:exit/2` to a remote pid).
     ///
-    /// The wire op is `{DOP_EXIT2, From, To, Reason}` (or the
-    /// `DOP_PAYLOAD_EXIT2` variant when `DFLAG_EXIT_PAYLOAD` is negotiated --
-    /// the encoder picks the opcode). `exit/2` is NOT link-propagated and
+    /// The wire op is `{DOP_EXIT2, From, To, Reason}`, or the
+    /// `DOP_PAYLOAD_EXIT2` variant (reason carried as a separate, fragmentable
+    /// payload) when the peer negotiated `DFLAG_EXIT_PAYLOAD`. The
+    /// `erly-erldist` encoder assigns a fixed opcode per `DistMessage` variant,
+    /// so the SENDER -- not the codec -- selects the variant from the negotiated
+    /// flag (see [`choose_exit2_signal`]). `exit/2` is NOT link-propagated and
     /// creates no connection-level bookkeeping: it is a one-directional exit
     /// signal. `local_id` resolves the locally-minted `from` pid.
     ///
     /// # OTP citation
     ///
     /// `erts/emulator/beam/bif.c::exit_2` (line 1862) -> `erts_dsig_send_exit2`
-    /// (`dist.c:1787`): `{DOP_EXIT2, FromPid, ToPid, Reason}`.
+    /// (`dist.c:1787-1802`): the `dflags & DFLAG_EXIT_PAYLOAD` branch at
+    /// `dist.c:1794` emits `{DOP_PAYLOAD_EXIT2, From, To}` + reason payload; the
+    /// `else` at `dist.c:1798` the legacy `{DOP_EXIT2, From, To, Reason}`.
     pub async fn send_exit2(
         &mut self,
         from: &ErlPid,
@@ -1510,13 +1521,15 @@ impl PeerConnection {
     ) -> Result<(), DistError> {
         let wire_from = resolve_local_pid(from.clone(), local_id);
         let reason_etf = resolve_local(dream_to_etf(reason)?, local_id);
+        let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
         self.conn
-            .send(DistMessage::Exit2 {
-                from: wire_from,
-                to: to.clone(),
-                reason: reason_etf,
-                trace_token: None,
-            })
+            .send(choose_exit2_signal(
+                exit_payload,
+                wire_from,
+                to.clone(),
+                reason_etf,
+                None,
+            ))
             .await?;
         Ok(())
     }
@@ -1622,7 +1635,11 @@ impl PeerConnection {
         let noproc = EtfTerm::Atom(
             erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
         );
-        let Some(message) = self.dist_links.take_exit(local, remote, noproc) else {
+        let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
+        let Some(message) = self
+            .dist_links
+            .take_exit(local, remote, noproc, exit_payload)
+        else {
             return Ok(false);
         };
         self.conn
@@ -1644,7 +1661,8 @@ impl PeerConnection {
         let noproc = EtfTerm::Atom(
             erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
         );
-        let Some(message) = self.dist_monitors.take_down(ref_, noproc) else {
+        let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
+        let Some(message) = self.dist_monitors.take_down(ref_, noproc, exit_payload) else {
             return Ok(false);
         };
         self.conn
@@ -1913,10 +1931,13 @@ impl PeerConnection {
         reason: &EtfTerm,
         local_id: Option<&LocalNodeIdentity>,
     ) -> Result<(), DistError> {
-        let exits = self.dist_links.links_to_notify(local_pid, reason.clone());
+        let exit_payload = self.negotiated_flags.contains(DFlag::ExitPayload);
+        let exits = self
+            .dist_links
+            .links_to_notify(local_pid, reason.clone(), exit_payload);
         let downs = self
             .dist_monitors
-            .monitors_to_notify(local_pid, reason.clone());
+            .monitors_to_notify(local_pid, reason.clone(), exit_payload);
 
         for msg in exits.into_iter().chain(downs) {
             self.conn.send(resolve_local_from(msg, local_id)).await?;
@@ -2171,6 +2192,43 @@ fn choose_alias_send_form(priority: bool, flags: DFlags) -> AliasSendForm {
         AliasSendForm::Alias
     } else {
         AliasSendForm::Drop
+    }
+}
+
+/// Build the outbound `exit/2` control message, selecting the
+/// `DFLAG_EXIT_PAYLOAD` wire variant.
+///
+/// Pure decision seam for [`PeerConnection::send_exit2`] (mirroring
+/// [`choose_alias_send_form`]) so the OTP encode choice is unit-testable without
+/// a live transport. When `exit_payload` is set the message is the
+/// `DOP_PAYLOAD_EXIT2` variant (op 26, reason carried as a separate payload);
+/// otherwise the legacy `DOP_EXIT2` (op 8, reason inlined). The `erly-erldist`
+/// encoder assigns a fixed opcode per variant, so the sender picks it.
+///
+/// OTP: `erts_dsig_send_exit2` (`erts/emulator/beam/dist.c:1787-1802`); the
+/// `dflags & DFLAG_EXIT_PAYLOAD` branch at `dist.c:1794` selects
+/// `DOP_PAYLOAD_EXIT2`, the `else` at `dist.c:1798` the legacy `DOP_EXIT2`.
+fn choose_exit2_signal(
+    exit_payload: bool,
+    from: ErlPid,
+    to: ErlPid,
+    reason: EtfTerm,
+    trace_token: Option<EtfTerm>,
+) -> DistMessage {
+    if exit_payload {
+        DistMessage::PayloadExit2 {
+            from,
+            to,
+            reason,
+            trace_token,
+        }
+    } else {
+        DistMessage::Exit2 {
+            from,
+            to,
+            reason,
+            trace_token,
+        }
     }
 }
 
@@ -2961,9 +3019,11 @@ mod tests {
                 && target == &child
                 && ref_.ids() == request_ref.ids()
         ));
+        // The test peer negotiated `DFLAG_EXIT_PAYLOAD` (in `DFlags::default()`),
+        // so the spawn-link reject exit is the `DOP_PAYLOAD_EXIT` variant.
         assert!(matches!(
             &messages[1],
-            DistMessage::Exit { from, to, reason, .. }
+            DistMessage::PayloadExit { from, to, reason, .. }
                 if from.id() == requester.id()
                     && to == &child
                     && matches!(reason, EtfTerm::Atom(atom) if atom.as_str() == "abandoned")
@@ -3079,20 +3139,24 @@ mod tests {
         }
         assert_eq!(messages.len(), 4, "one terminal control per relationship");
 
+        // The test peer negotiates `DFlags::default()`, which includes
+        // `DFLAG_EXIT_PAYLOAD`, so every reverse exit / monitor-down crosses
+        // the wire as the payload variant (`DOP_PAYLOAD_EXIT` /
+        // `DOP_PAYLOAD_MONITOR_P_EXIT`), not the legacy inline-reason op.
         let is_atom = |term: &EtfTerm, expected: &str| matches!(term, EtfTerm::Atom(atom) if atom.as_str() == expected);
         assert!(messages.iter().any(|message| matches!(
             message,
-            DistMessage::Exit { to, reason, .. }
+            DistMessage::PayloadExit { to, reason, .. }
                 if to == &queued_linker && is_atom(reason, "noproc")
         )));
         assert!(messages.iter().any(|message| matches!(
             message,
-            DistMessage::Exit { to, reason, .. }
+            DistMessage::PayloadExit { to, reason, .. }
                 if to == &established_linker && is_atom(reason, "boom")
         )));
         assert!(messages.iter().any(|message| matches!(
             message,
-            DistMessage::MonitorPExit {
+            DistMessage::PayloadMonitorPExit {
                 from: MonitorTarget::Name(name),
                 to,
                 ref_,
@@ -3104,7 +3168,7 @@ mod tests {
         )));
         assert!(messages.iter().any(|message| matches!(
             message,
-            DistMessage::MonitorPExit {
+            DistMessage::PayloadMonitorPExit {
                 from: MonitorTarget::Pid(target),
                 to,
                 ref_,
@@ -3158,15 +3222,17 @@ mod tests {
                 break;
             }
         }
+        // The test peer negotiated `DFLAG_EXIT_PAYLOAD` (in `DFlags::default()`),
+        // so both spawn-link reject exits are the `DOP_PAYLOAD_EXIT` variant.
         let is_atom = |term: &EtfTerm, expected: &str| matches!(term, EtfTerm::Atom(atom) if atom.as_str() == expected);
         assert!(messages.iter().any(|message| matches!(
             message,
-            DistMessage::Exit { to, reason, .. }
+            DistMessage::PayloadExit { to, reason, .. }
                 if to == &linked_child && is_atom(reason, "shutdown")
         )));
         assert!(messages.iter().any(|message| matches!(
             message,
-            DistMessage::Exit { to, reason, .. }
+            DistMessage::PayloadExit { to, reason, .. }
                 if to == &abandoned_child && is_atom(reason, "abandoned")
         )));
         assert!(peer.dist_links.is_empty());
@@ -3892,6 +3958,29 @@ mod tests {
         // Neither flag negotiated -> silent drop, no wire send.
         assert_eq!(choose_alias_send_form(true, neither), AliasSendForm::Drop);
         assert_eq!(choose_alias_send_form(false, neither), AliasSendForm::Drop);
+    }
+
+    /// `choose_exit2_signal` (the `send_exit2` decision seam) picks the
+    /// `DOP_PAYLOAD_EXIT2` variant (op 26) when the peer negotiated
+    /// `DFLAG_EXIT_PAYLOAD` and the legacy `DOP_EXIT2` (op 8) otherwise. This
+    /// is the parity-audit fix: dreamvm advertises `DFLAG_EXIT_PAYLOAD` but
+    /// previously always built `Exit2`. OTP: `erts_dsig_send_exit2`
+    /// (`dist.c:1787-1802`); same discipline as `erly-node-blocking`'s
+    /// `PayloadExit2` vs `Exit2` selection.
+    #[test]
+    fn exit2_signal_selection_matches_otp() {
+        let from = ErlPid::new("dream@host".parse().unwrap(), 1, 0, 1);
+        let to = ErlPid::new("otp@host".parse().unwrap(), 2, 0, 1);
+        let reason = EtfTerm::Atom(Atom::from_utf8(b"kill").unwrap());
+
+        assert!(matches!(
+            choose_exit2_signal(true, from.clone(), to.clone(), reason.clone(), None),
+            DistMessage::PayloadExit2 { .. }
+        ));
+        assert!(matches!(
+            choose_exit2_signal(false, from, to, reason, None),
+            DistMessage::Exit2 { .. }
+        ));
     }
 
     /// The EEP-76 priority alias send `PeerConnection::send_alias` emits for the

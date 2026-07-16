@@ -210,6 +210,11 @@ Important invariants include:
 - a peer's stale creation cannot address a process, alias, or monitor from the
   current incarnation;
 - fragmented and atom-cached frames are transparent to the router; and
+- every outbound exit signal (`exit/2`, reverse link-death, reverse
+  monitor-death, and queued-relationship `noproc`) is emitted as the
+  `DOP_PAYLOAD_*` variant when the peer negotiated `DFLAG_EXIT_PAYLOAD` and the
+  legacy inline-reason op otherwise; the shared codec assigns a fixed opcode per
+  variant, so the sender chooses; and
 - a registered local identity is stamped on every node-bearing value sent over
   distribution, including values nested inside compound terms.
 

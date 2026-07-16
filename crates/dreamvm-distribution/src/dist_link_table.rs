@@ -51,6 +51,78 @@ fn same_local_pid(left: &ErlPid, right: &ErlPid) -> bool {
     left.id() == right.id() && left.serial() == right.serial()
 }
 
+/// Build a link-death / spawn-link-reject exit control message, selecting the
+/// `DFLAG_EXIT_PAYLOAD` wire variant.
+///
+/// When the peer negotiated `DFLAG_EXIT_PAYLOAD`, OTP sends `DOP_PAYLOAD_EXIT`
+/// (op 24) carrying the reason as a separate, fragmentable payload term;
+/// otherwise it sends the legacy `DOP_EXIT` (op 3) with the reason inlined in
+/// the control tuple. The `erly-erldist` encoder assigns a fixed opcode per
+/// `DistMessage` variant, so the sender -- not the codec -- picks the variant
+/// from the negotiated flag.
+///
+/// OTP: `erts_dsig_send_exit` (`erts/emulator/beam/dist.c:1772-1784`); the
+/// `dflags & DFLAG_EXIT_PAYLOAD` branch at `dist.c:1776` selects
+/// `DOP_PAYLOAD_EXIT`, the `else` at `dist.c:1780` the legacy `DOP_EXIT`.
+pub(crate) fn exit_signal(
+    exit_payload: bool,
+    from: ErlPid,
+    to: ErlPid,
+    reason: EtfTerm,
+    trace_token: Option<EtfTerm>,
+) -> DistMessage {
+    if exit_payload {
+        DistMessage::PayloadExit {
+            from,
+            to,
+            reason,
+            trace_token,
+        }
+    } else {
+        DistMessage::Exit {
+            from,
+            to,
+            reason,
+            trace_token,
+        }
+    }
+}
+
+/// Build a monitor-death exit control message, selecting the
+/// `DFLAG_EXIT_PAYLOAD` wire variant.
+///
+/// With `DFLAG_EXIT_PAYLOAD` negotiated OTP sends `DOP_PAYLOAD_MONITOR_P_EXIT`
+/// (op 28) carrying the reason as a separate payload; otherwise the legacy
+/// `DOP_MONITOR_P_EXIT` (op 21) inlines the reason. Same sender-picks-variant
+/// discipline as [`exit_signal`].
+///
+/// OTP: `erts_dsig_send_m_exit` (`erts/emulator/beam/dist.c:1498-1520`); the
+/// `dflags & DFLAG_EXIT_PAYLOAD` branch at `dist.c:1510` selects
+/// `DOP_PAYLOAD_MONITOR_P_EXIT`, the `else` at `dist.c:1514` the legacy op.
+pub(crate) fn monitor_exit_signal(
+    exit_payload: bool,
+    from: MonitorTarget,
+    to: ErlPid,
+    ref_: ErlRef,
+    reason: EtfTerm,
+) -> DistMessage {
+    if exit_payload {
+        DistMessage::PayloadMonitorPExit {
+            from,
+            to,
+            ref_,
+            reason,
+        }
+    } else {
+        DistMessage::MonitorPExit {
+            from,
+            to,
+            ref_,
+            reason,
+        }
+    }
+}
+
 /// Distribution-level link table for one peer connection.
 ///
 /// Stores `(local_pid, remote_pid)` pairs for every link established across
@@ -111,16 +183,20 @@ impl DistLinkTable {
     /// link death (`erts_proc_sig_send_dist_link_exit`).  The caller (node
     /// coordinator) flushes these over the peer connection and then removes
     /// the entries.
-    pub fn links_to_notify(&self, local_pid: &ErlPid, reason: EtfTerm) -> Vec<DistMessage> {
+    ///
+    /// `exit_payload` is the peer's negotiated `DFLAG_EXIT_PAYLOAD`: when set,
+    /// each message is the `DOP_PAYLOAD_EXIT` variant, otherwise the legacy
+    /// `DOP_EXIT` (see [`exit_signal`]).
+    pub fn links_to_notify(
+        &self,
+        local_pid: &ErlPid,
+        reason: EtfTerm,
+        exit_payload: bool,
+    ) -> Vec<DistMessage> {
         self.links
             .iter()
             .filter(|(local, _)| same_local_pid(local, local_pid))
-            .map(|(l, r)| DistMessage::Exit {
-                from: l.clone(),
-                to: r.clone(),
-                reason: reason.clone(),
-                trace_token: None,
-            })
+            .map(|(l, r)| exit_signal(exit_payload, l.clone(), r.clone(), reason.clone(), None))
             .collect()
     }
 
@@ -130,23 +206,23 @@ impl DistLinkTable {
     /// signal queue but lost to an older exit. OTP removes that exact
     /// distribution link and replies with `noproc` before established links
     /// receive the process's actual exit reason.
+    ///
+    /// `exit_payload` selects the `DOP_PAYLOAD_EXIT` vs legacy `DOP_EXIT`
+    /// variant from the peer's negotiated `DFLAG_EXIT_PAYLOAD` (see
+    /// [`exit_signal`]).
     pub fn take_exit(
         &mut self,
         local_pid: &ErlPid,
         remote_pid: &ErlPid,
         reason: EtfTerm,
+        exit_payload: bool,
     ) -> Option<DistMessage> {
         let index = self
             .links
             .iter()
             .position(|(local, remote)| same_local_pid(local, local_pid) && remote == remote_pid)?;
         let (local, remote) = self.links.swap_remove(index);
-        Some(DistMessage::Exit {
-            from: local,
-            to: remote,
-            reason,
-            trace_token: None,
-        })
+        Some(exit_signal(exit_payload, local, remote, reason, None))
     }
 
     /// The local-side exit notifications to deliver when this connection drops.
@@ -272,7 +348,16 @@ impl DistMonitorTable {
     /// (local) process, `to` is the remote watcher, matching OTP's
     /// `erts_proc_sig_send_dist_monitor_down`.  The caller flushes these and
     /// removes the entries.
-    pub fn monitors_to_notify(&self, local_pid: &ErlPid, reason: EtfTerm) -> Vec<DistMessage> {
+    ///
+    /// `exit_payload` selects the `DOP_PAYLOAD_MONITOR_P_EXIT` vs legacy
+    /// `DOP_MONITOR_P_EXIT` variant from the peer's negotiated
+    /// `DFLAG_EXIT_PAYLOAD` (see [`monitor_exit_signal`]).
+    pub fn monitors_to_notify(
+        &self,
+        local_pid: &ErlPid,
+        reason: EtfTerm,
+        exit_payload: bool,
+    ) -> Vec<DistMessage> {
         self.monitors
             .iter()
             .filter(|entry| {
@@ -281,11 +366,14 @@ impl DistMonitorTable {
                     .as_ref()
                     .is_some_and(|target| same_local_pid(target, local_pid))
             })
-            .map(|entry| DistMessage::MonitorPExit {
-                from: entry.wire_target.clone(),
-                to: entry.remote_watcher.clone(),
-                ref_: entry.ref_.clone(),
-                reason: reason.clone(),
+            .map(|entry| {
+                monitor_exit_signal(
+                    exit_payload,
+                    entry.wire_target.clone(),
+                    entry.remote_watcher.clone(),
+                    entry.ref_.clone(),
+                    reason.clone(),
+                )
             })
             .collect()
     }
@@ -296,15 +384,25 @@ impl DistMonitorTable {
     /// queued registered-name monitor can echo that name in
     /// `DOP_MONITOR_P_EXIT` even though the process signal carries only the
     /// reference and watcher pid.
-    pub fn take_down(&mut self, ref_: &ErlRef, reason: EtfTerm) -> Option<DistMessage> {
+    ///
+    /// `exit_payload` selects the `DOP_PAYLOAD_MONITOR_P_EXIT` vs legacy
+    /// `DOP_MONITOR_P_EXIT` variant from the peer's negotiated
+    /// `DFLAG_EXIT_PAYLOAD` (see [`monitor_exit_signal`]).
+    pub fn take_down(
+        &mut self,
+        ref_: &ErlRef,
+        reason: EtfTerm,
+        exit_payload: bool,
+    ) -> Option<DistMessage> {
         let index = self.monitors.iter().position(|entry| &entry.ref_ == ref_)?;
         let entry = self.monitors.swap_remove(index);
-        Some(DistMessage::MonitorPExit {
-            from: entry.wire_target,
-            to: entry.remote_watcher,
-            ref_: entry.ref_,
+        Some(monitor_exit_signal(
+            exit_payload,
+            entry.wire_target,
+            entry.remote_watcher,
+            entry.ref_,
             reason,
-        })
+        ))
     }
 
     /// Snapshot local monitor relationships to remove when this connection
@@ -609,10 +707,10 @@ mod tests {
         table.insert(internal.clone(), remote.clone());
 
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
-        assert_eq!(table.links_to_notify(&wire, reason.clone()).len(), 1);
+        assert_eq!(table.links_to_notify(&wire, reason.clone(), false).len(), 1);
         let recycled = ErlPid::new("dream@host".parse().unwrap(), 7, 4, 41);
         assert!(
-            table.links_to_notify(&recycled, reason).is_empty(),
+            table.links_to_notify(&recycled, reason, false).is_empty(),
             "a recycled pid with a new serial is a different process"
         );
         assert!(table.contains(&wire, &remote));
@@ -679,7 +777,7 @@ mod tests {
         t.insert(other, r1.clone()); // unrelated local pid
 
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"shutdown").unwrap());
-        let msgs = t.links_to_notify(&local, reason);
+        let msgs = t.links_to_notify(&local, reason, false);
         assert_eq!(msgs.len(), 2, "one DOP_EXIT per remote peer of `local`");
         for m in &msgs {
             match m {
@@ -701,7 +799,7 @@ mod tests {
         t.insert(ref_.clone(), local.clone(), watcher.clone());
 
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
-        let msgs = t.monitors_to_notify(&local, reason);
+        let msgs = t.monitors_to_notify(&local, reason, false);
         assert_eq!(msgs.len(), 1);
         match &msgs[0] {
             DistMessage::MonitorPExit {
@@ -725,7 +823,7 @@ mod tests {
         table.insert(ref_, wire, watcher);
 
         let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
-        assert_eq!(table.monitors_to_notify(&internal, reason).len(), 1);
+        assert_eq!(table.monitors_to_notify(&internal, reason, false).len(), 1);
 
         table.remove_local(&internal);
         assert!(table.is_empty());
@@ -742,11 +840,13 @@ mod tests {
 
         table.insert_named(ref_.clone(), name.clone(), watcher.clone());
         assert!(
-            table.monitors_to_notify(&target, reason.clone()).is_empty(),
+            table
+                .monitors_to_notify(&target, reason.clone(), false)
+                .is_empty(),
             "an unresolved name monitor is not attached to an arbitrary pid"
         );
         assert!(table.bind_named(&ref_, target.clone()));
-        let messages = table.monitors_to_notify(&target, reason);
+        let messages = table.monitors_to_notify(&target, reason, false);
         assert!(matches!(
             messages.as_slice(),
             [DistMessage::MonitorPExit {
@@ -1011,5 +1111,149 @@ mod tests {
             downs.is_empty(),
             "drained entries must not appear in nodedown down list"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // DFLAG_EXIT_PAYLOAD variant selection (parity-audit regression guards)
+    //
+    // OTP gates the payload-carrying exit ops on the peer's negotiated
+    // DFLAG_EXIT_PAYLOAD: erts_dsig_send_exit (dist.c:1776) and
+    // erts_dsig_send_m_exit (dist.c:1510). The erly-erldist encoder assigns a
+    // fixed opcode per DistMessage variant, so the sender must pick the variant
+    // from the flag -- these tests pin that choice.
+    // -----------------------------------------------------------------------
+
+    /// The pure `exit_signal` seam maps `DFLAG_EXIT_PAYLOAD` to
+    /// `DOP_PAYLOAD_EXIT` (op 24) and its absence to the legacy `DOP_EXIT`
+    /// (op 3). OTP: `erts_dsig_send_exit` (`dist.c:1772-1784`).
+    #[test]
+    fn exit_signal_selects_payload_variant_from_flag() {
+        let from = pid("dream@host", 1);
+        let to = pid("otp@host", 2);
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"boom").unwrap());
+
+        assert!(matches!(
+            exit_signal(true, from.clone(), to.clone(), reason.clone(), None),
+            DistMessage::PayloadExit { .. }
+        ));
+        assert!(matches!(
+            exit_signal(false, from, to, reason, None),
+            DistMessage::Exit { .. }
+        ));
+    }
+
+    /// The pure `monitor_exit_signal` seam maps `DFLAG_EXIT_PAYLOAD` to
+    /// `DOP_PAYLOAD_MONITOR_P_EXIT` (op 28) and its absence to the legacy
+    /// `DOP_MONITOR_P_EXIT` (op 21). OTP: `erts_dsig_send_m_exit`
+    /// (`dist.c:1498-1520`).
+    #[test]
+    fn monitor_exit_signal_selects_payload_variant_from_flag() {
+        let watched = pid("dream@host", 1);
+        let watcher = pid("otp@host", 2);
+        let ref_ = mref(5);
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
+
+        assert!(matches!(
+            monitor_exit_signal(
+                true,
+                MonitorTarget::Pid(watched.clone()),
+                watcher.clone(),
+                ref_.clone(),
+                reason.clone(),
+            ),
+            DistMessage::PayloadMonitorPExit { .. }
+        ));
+        assert!(matches!(
+            monitor_exit_signal(false, MonitorTarget::Pid(watched), watcher, ref_, reason),
+            DistMessage::MonitorPExit { .. }
+        ));
+    }
+
+    /// `links_to_notify` threads the flag through to every reverse link-death
+    /// exit: payload variant when set, legacy otherwise.
+    #[test]
+    fn links_to_notify_honours_exit_payload_flag() {
+        let mut t = DistLinkTable::new();
+        let local = pid("dream@host", 1);
+        let remote = pid("otp@host", 2);
+        t.insert(local.clone(), remote);
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"boom").unwrap());
+
+        assert!(matches!(
+            t.links_to_notify(&local, reason.clone(), true).as_slice(),
+            [DistMessage::PayloadExit { .. }]
+        ));
+        assert!(matches!(
+            t.links_to_notify(&local, reason, false).as_slice(),
+            [DistMessage::Exit { .. }]
+        ));
+    }
+
+    /// `take_exit` (queued-link `noproc` reply) selects the payload variant
+    /// from the flag.
+    #[test]
+    fn take_exit_honours_exit_payload_flag() {
+        let local = pid("dream@host", 1);
+        let remote = pid("otp@host", 2);
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"noproc").unwrap());
+
+        let mut t = DistLinkTable::new();
+        t.insert(local.clone(), remote.clone());
+        assert!(matches!(
+            t.take_exit(&local, &remote, reason.clone(), true),
+            Some(DistMessage::PayloadExit { .. })
+        ));
+
+        let mut t = DistLinkTable::new();
+        t.insert(local.clone(), remote.clone());
+        assert!(matches!(
+            t.take_exit(&local, &remote, reason, false),
+            Some(DistMessage::Exit { .. })
+        ));
+    }
+
+    /// `monitors_to_notify` threads the flag through to every reverse
+    /// monitor-death exit.
+    #[test]
+    fn monitors_to_notify_honours_exit_payload_flag() {
+        let mut t = DistMonitorTable::new();
+        let local = pid("dream@host", 1);
+        let watcher = pid("otp@host", 2);
+        t.insert(mref(7), local.clone(), watcher);
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"normal").unwrap());
+
+        assert!(matches!(
+            t.monitors_to_notify(&local, reason.clone(), true)
+                .as_slice(),
+            [DistMessage::PayloadMonitorPExit { .. }]
+        ));
+        assert!(matches!(
+            t.monitors_to_notify(&local, reason, false).as_slice(),
+            [DistMessage::MonitorPExit { .. }]
+        ));
+    }
+
+    /// `take_down` (queued-monitor `noproc` reply) selects the payload variant
+    /// from the flag.
+    #[test]
+    fn take_down_honours_exit_payload_flag() {
+        let local = pid("dream@host", 1);
+        let watcher = pid("otp@host", 2);
+        let ref_ = mref(7);
+        let reason = EtfTerm::Atom(ErlAtom::from_utf8(b"noproc").unwrap());
+
+        let mut t = DistMonitorTable::new();
+        t.insert(ref_.clone(), local.clone(), watcher.clone());
+        assert!(matches!(
+            t.take_down(&ref_, reason.clone(), true),
+            Some(DistMessage::PayloadMonitorPExit { .. })
+        ));
+
+        let mut t = DistMonitorTable::new();
+        t.insert(ref_.clone(), local, watcher);
+        assert!(matches!(
+            t.take_down(&ref_, reason, false),
+            Some(DistMessage::MonitorPExit { .. })
+        ));
     }
 }
