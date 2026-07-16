@@ -1,64 +1,26 @@
-//! The `erpc` spawn-request host drive task + supervisor (ADR 0015 C9).
+//! VM-local host for incoming `erpc` spawn requests.
 //!
-//! This is the C9 leg of the `NodeSubstrate`-over-`ProcessTable` seam: it wires
-//! erly's [`erly_erpc_host_tokio::ErpcHost`] (the substrate-generic
-//! `erpc:execute_call/4` spawn-request handler) onto DREAM's
-//! [`dreamvm_node_substrate::DreamSubstrateTx`] so an inbound cluster
-//! `erpc:call(Node, M, F, A)` -- which lowers to a `DOP_SPAWN_REQUEST` of
-//! `erpc:execute_call/4` -- is accepted, run, and answered with the OTP erpc
-//! wire result the requester's `erpc:call` unwraps.
+//! A remote `erpc:call(Node, M, F, A)` arrives as a distribution
+//! `DOP_SPAWN_REQUEST` for `erpc:execute_call/4`. [`ErpcHostHandle`] forwards
+//! that typed request to a Tokio drive task backed by
+//! [`erly_erpc_host_tokio::ErpcHost`]. The host validates the request, creates a
+//! node-valid work pid, runs the configured async handler, and returns the OTP
+//! spawn-request result through [`DreamSubstrateTx`].
 //!
-//! # The seam capability C9 forces: the real-requester SPAWN_REPLY (Decision 2b)
+//! The spawn reply retains the pid of the process that issued the request; the
+//! correlation reference alone is not enough to route OTP's
+//! `DOP_SPAWN_REPLY`. After acceptance, the requester monitors the work pid.
+//! Completion exits that pid with `{Ref, return, Value}` or the corresponding
+//! error tuple, which `erpc:call` decodes from the monitor result.
 //!
-//! OTP's spawn-reply control frame is `{DOP_SPAWN_REPLY, Ref, To, Flags, From}`,
-//! where `To` is the pid that issued the `spawn_request` and is now parked in
-//! `receive {spawn_reply, Ref, ...}` (`erpc.erl:308`). `To` is NOT recoverable
-//! from the correlation `Ref` alone, so the host threads it through erly's
-//! widened `NodeSubstrate::reply_spawn_request(request_ref, requester, response)`
-//! (erly ADR 0035), which DREAM's `DreamSubstrateTx` forwards into the widened
-//! [`HostOp::SpawnReply { requester, .. }`](dreamvm_node_substrate::HostOp).
-//! C2's drain fills `PendingDistSpawnReply.to` with that real requester pid (its
-//! `peer_node` is the requester's node), so the reply routes back to the parked
-//! requester instead of the node-local sentinel the C2-reserved seam stood in --
-//! the exact hang Decision 2b kills on the cluster path.
+//! [`SupervisedErpcHost`] owns lifecycle only; `erpc` has no singleton
+//! gen-server name. Dropping the supervisor closes the request channel and ends
+//! the drive task. The task drains completions after each request and on a short
+//! periodic tick so a result does not wait for another inbound call.
 //!
-//! # The result delivery: `exit(work_pid, {Ref, return, V})`
-//!
-//! erpc accepts with a freshly-minted work-result pid (`local_pid`, Decision 1's
-//! shared `PidGenerator` so the pid is node-valid and collision-free), which the
-//! requester monitors. When the call completes the host signals
-//! `exit(work_pid, {Ref, return, V})` (or `{Ref, error, Reason, Stack}` on a
-//! panic) -- the OTP monitor-down delivery (`erpc.erl:1262,1271`) the requester's
-//! `erpc:call` decodes as the return value. DREAM routes that through
-//! [`HostOp::Exit`](dreamvm_node_substrate::HostOp), the C2 `Signal::Exit` path.
-//!
-//! # The shape (mirrors `SupervisedNetKernelHost`, C11)
-//!
-//! The erly `ErpcHost` is NOT a [`dreamvm_rust_process::RustProcess`]; its
-//! SUPERVISOR is. Unlike the gen_call hosts, an erpc spawn request is a
-//! dist-protocol *event*, not a mailbox message -- so the inbound is a typed
-//! [`SpawnRequest`] channel (the [`ErpcHostHandle`] producer), not the
-//! `RustProcess` mailbox. The scheduler's inbound-`DOP_SPAWN_REQUEST` drain, on
-//! seeing an `erpc:execute_call/4` MFA, forwards the request onto this channel
-//! instead of applying it BEAM-natively (the same producer/consumer split C11
-//! uses for node events). Wiring that scheduler-side forward into the daemon's
-//! dist drain is the follow-on the design doc records; the host + the seam it
-//! drives land here, proven end-to-end by the roundtrip test against a real
-//! `Scheduler`.
-//!
-//! - [`SupervisedErpcHost`] -- a `RustProcess` whose only job is lifecycle: on
-//!   exit, `Drop` closes the inbound channel so the drive loop ends. It owns no
-//!   registered name (erpc has no singleton gen_server; it is a per-request
-//!   spawn handler).
-//!
-//! - The tokio drive task ([`drive`], private) -- owns the erly `ErpcHost` + a
-//!   [`DreamSubstrateTx`]. It `recv().await`s each inbound [`SpawnRequest`],
-//!   feeds it to `ErpcHost::handle_event` (which decodes the erpc MFA, allocates
-//!   the work pid, dispatches the consumer's async handler via `tokio::spawn`,
-//!   and replies `Accepted`/`Refused` via `reply_spawn_request`), then drains any
-//!   completed results via `ErpcHost::drain_results` (-> `exit(work_pid, ...)`).
-//!   A periodic drain also fires on a short tick so a result that completes
-//!   between inbound events is still delivered promptly.
+//! The standard installer does not replace DREAM's complete BEAM-native
+//! `erpc:execute_call/4` path with a partial Rust handler. Requests reach this
+//! host only when a caller explicitly forwards them through [`ErpcHostHandle`].
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -226,10 +188,9 @@ impl dreamvm_rust_process::RustProcess for SupervisedErpcHost {
     }
 }
 
-/// Boot the erpc host into a live [`Scheduler`] as an INERT, registered presence
-/// (ADR 0015 C9; K-C C-1).
+/// Install the optional erpc host without replacing BEAM-native dispatch.
 ///
-/// # The fall-through contract (why this install is deliberately inert)
+/// # Dispatch contract
 ///
 /// An inbound cluster `erpc:call(Node, M, F, A)` lowers to a
 /// `DOP_SPAWN_REQUEST` of `erpc:execute_call/4`. DREAM already serves that
@@ -238,20 +199,17 @@ impl dreamvm_rust_process::RustProcess for SupervisedErpcHost {
 /// surface (every `M:F(A)`) round-trips correctly today
 /// (`crates/dreamvm-acceptance/tests/rpc_erpc_surface_diff.rs`).
 ///
-/// This install therefore does NOT intercept the inbound spawn request: it
-/// spawns the [`SupervisedErpcHost`] as a driven `RustProcess` (so the host is
-/// present + supervised + its drive task is live) and returns the
-/// [`ErpcHostHandle`], but it wires NOTHING onto the scheduler's dist drain.
+/// This install therefore does not intercept inbound spawn requests. It spawns
+/// the [`SupervisedErpcHost`] as a driven `RustProcess` and returns the
+/// [`ErpcHostHandle`], but does not wire that handle into the distribution
+/// drain.
 /// With no producer forwarding inbound `erpc:execute_call` spawn requests onto
 /// the handle, the BEAM-native path stays the front door for every MFA -- the
 /// host can only ever serve what is explicitly forwarded to it, and nothing is.
 ///
-/// This is the safe shape the K-C re-dispatch mandates: a PARTIAL host that
-/// forks `erpc:execute_call/4` to a handler answering only a subset returns
-/// `{badrpc, undef}` for everything else, regressing the surface diff. An inert
-/// presence cannot regress: the host is installed/registered/available for a
-/// future scheduler-side forward to consume, while the working BEAM-native
-/// dispatch is untouched.
+/// A partial handler would turn otherwise valid calls into `{badrpc, undef}`.
+/// Keeping forwarding explicit preserves the complete BEAM-native behavior
+/// until a Rust handler can cover the same request surface.
 ///
 /// The `RESULT_DRAIN_TICK` self-heals an empty drive loop (no inbound, no
 /// results), so the task idles cheaply until the supervisor drops.
@@ -289,7 +247,7 @@ pub fn install_erpc_host(
             host_op_tx: sched.host_op_sender(),
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
-            // Push-only host; no authoritative-read hatch (ADR 0015 C10).
+            // This host sends effects but does not query scheduler-owned state.
             query_tx: None,
         },
         |_call: ErpcCall| async move {
@@ -331,9 +289,8 @@ async fn drive(
                 };
                 // handle_event decodes the erpc MFA, allocates the work pid,
                 // dispatches the handler via tokio::spawn, and replies
-                // Accepted/Refused via reply_spawn_request -> HostOp::SpawnReply
-                // { requester } -> C2's drain (PendingDistSpawnReply with the real
-                // requester `to`). An Err is a closed HostOp channel (scheduler
+                // Accepted or Refused through a SpawnReply operation carrying
+                // the real requester pid. An error is a closed host-operation channel (scheduler
                 // gone); the next recv() then also ends the loop.
                 if host.handle_event(&mut tx, SubstrateEvent::SpawnRequest { request: Box::new(request) }).is_err() {
                     break;

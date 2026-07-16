@@ -1,22 +1,12 @@
-//! The command / event vocabulary crossing the async-host <-> sync-DREAM seam.
+//! Commands and events exchanged with the asynchronous `pg` host.
 //!
-//! # The two halves of the seam
+//! [`HostCommand`] carries membership operations and peer lifecycle changes
+//! from DREAM into the Tokio host task. Commands that return a value include a
+//! one-shot reply channel. [`HostEvent`] carries membership notifications back
+//! over the scheduler-drained event channel.
 //!
-//! [`HostCommand`] flows *in* (sync DREAM -> async host task): the pg BIFs
-//! (`join` / `leave` / `monitor_scope` / ...) and the node coordinator (peer
-//! connect / disconnect) push a command onto a tokio channel the host task
-//! drains. Commands that return a value carry a oneshot reply channel.
-//!
-//! [`HostEvent`] flows *out* (async host task -> sync DREAM): pg membership
-//! notifications (`{Ref, join|leave, Group, Pids}`) that the host task harvests
-//! from its own erly mailbox and forwards over a [`std::sync::mpsc`] the
-//! scheduler drains -- the same async-task-feeds-a-std-mpsc bridge A7 uses for
-//! active-mode socket delivery (`dreamvm_resources::socket_delivery`).
-//!
-//! The payload values are erly-layer types (`erly_etf::Term`,
-//! `erly_symbols::Pid` / `Ref`): this crate is the supervision/bridge seam, not
-//! the term-conversion seam. `dreamvm-bif-pg` (C7) converts to / from DREAM
-//! terms on each side.
+//! Payloads use erly's ETF and identity types. The `dreamvm-bif-pg` boundary is
+//! responsible for converting to and from DREAM terms.
 
 use dreamvm_process::PendingMessage;
 use erly_etf::Term as EtfTerm;
@@ -152,7 +142,7 @@ pub enum HostCommand {
     /// Register the scope under its name and probe connected peers
     /// (`PgHost::enable_peer_broadcast`).
     ///
-    /// Driven once at host start by C7's wiring, *after* the DREAM-side scope
+    /// Driven once at host start, after the DREAM-side scope
     /// name is registered in the `ProcessTable` (so inbound REG_SEND to the
     /// scope name reaches this host). Maps to `PgHost::enable_peer_broadcast`.
     /// Fire-and-forget: the discover/local_data exchange completes
@@ -219,8 +209,8 @@ pub enum HostCommand {
     /// the host fans this out to every scope registry (each scope's
     /// `data_publisher` sends its own `discover` on nodeup, `pg.erl`).
     ///
-    /// Driven by the node coordinator's peer-connect path (C3 pool /
-    /// C4 nodedown seam). Maps to `PgHost::handle_peer_connected`.
+    /// Driven by the node coordinator's peer-connect path. Maps to
+    /// `PgHost::handle_peer_connected`.
     PeerConnected {
         /// The peer node name string (e.g. `"dream2@host"`).
         peer_node: String,
@@ -230,7 +220,7 @@ pub enum HostCommand {
     /// Node-level (no scope): a node going down drops its contribution from
     /// every scope's overlay, so the host fans this out to every scope registry.
     ///
-    /// Driven by the node coordinator's nodedown path (C4). Maps to
+    /// Driven by the node coordinator's node-down path. Maps to
     /// `PgHost::handle_peer_disconnected`.
     PeerDisconnected {
         /// The departed peer node name string.
@@ -295,7 +285,7 @@ pub struct HostEvent {
     pub subscriber: ErlPid,
     /// The notification term, exactly as OTP `pg` builds it:
     /// `{Ref, join, Group, Pids}` or `{Ref, leave, Group, Pids}`
-    /// (`pg.erl::notify/5`). Carried as an `erly_etf::Term`; C7 converts it to
-    /// the DREAM term enqueued into the subscriber's mailbox.
+    /// (`pg.erl::notify/5`). Carried as an `erly_etf::Term` and converted to the
+    /// DREAM term enqueued into the subscriber's mailbox.
     pub notification: EtfTerm,
 }

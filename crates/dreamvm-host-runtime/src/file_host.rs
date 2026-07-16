@@ -1,132 +1,28 @@
-//! The `file_server_2` drive task + supervisor (ADR 0015 C3) and the
-//! `file_io_server` streaming-device drive (Chain-A).
+//! VM-local hosts for OTP's `file_server_2` and file device processes.
 //!
-//! This is the C3 half of the `NodeSubstrate`-over-`ProcessTable` seam: it
-//! wires erly's [`erly_file_host_core::FileHost`] (the substrate-generic
-//! `file_server_2` host) onto DREAM's [`dreamvm_node_substrate::DreamSubstrateTx`]
-//! so a DREAM-local `gen_server:call(file_server_2, Req)` round-trips.
+//! [`SupervisedFileHost`] owns the registered `file_server_2` pid. It forwards
+//! gen-server requests from the scheduler-owned mailbox to a Tokio drive task,
+//! where [`erly_file_host_core::FileHost`] performs filesystem work through
+//! [`DreamSubstrateTx`]. Filesystem calls therefore do not block the scheduler
+//! thread.
 //!
-//! # The shape (and why)
+//! # File devices
 //!
-//! The erly `FileHost` is NOT a [`dreamvm_rust_process::RustProcess`]; its
-//! SUPERVISOR is. The split mirrors `SupervisedPgHost`:
+//! Opening a file returns a distinct local pid, matching OTP's
+//! `file_io_server` model. [`DeviceObservingTx`] records each device birth and
+//! termination requested by the erly host. [`FileDeviceDriver`] turns those
+//! identities into scheduler-owned process slots, drains their `io_request`
+//! and `file_request` messages, and sends the work back to the Tokio task. The
+//! erly host retains the open handle and sends `io_reply` or `file_reply` to the
+//! original caller.
 //!
-//! - [`SupervisedFileHost`] -- a `RustProcess` whose `ProcessTable` pid is the
-//!   one `file_server_2` resolves to. A DREAM caller's
-//!   `gen_server:call(file_server_2, Req)` resolves the name via
-//!   `whereis_name` to this pid and `ProcessTable::send`s the
-//!   `{'$gen_call', {From, Tag}, Req}` envelope into this process's mailbox.
-//!   The scheduler drives the mailbox through `RustProcessHost::drive`, which
-//!   calls [`SupervisedFileHost::handle_message`]; that forwards the raw
-//!   envelope term to the tokio drive task. On exit, `Drop` closes the inbound
-//!   channel so the task ends (lifecycle tie, exactly as `SupervisedPgHost`).
+//! Device creation is ordered before the `{ok, DevicePid}` reply on the host
+//! lanes. The scheduler installs the device slot before the unparked caller can
+//! send its first request. Closing a device or observing its owner exit removes
+//! the process slot through the ordinary host-operation path.
 //!
-//! - The tokio drive task ([`drive`], private) -- owns the erly `FileHost` and
-//!   a [`DreamSubstrateTx`]. It `recv().await`s each inbound envelope term,
-//!   decodes it with `erly_node_substrate::GenCallEnvelope::try_from_term`
-//!   (handling BOTH the bare-`Mref` and `[alias | Mref]` tag shapes -- never
-//!   hand-rolled), lifts it to `SubstrateEvent::GenCall`, and calls
-//!   `FileHost::handle_event(&mut tx, ev)`. The host serves the fs op on this
-//!   tokio task (so the `std::fs` call never blocks the scheduler thread, the
-//!   `Handle::block_on` ban) and calls `tx.reply_gen_call(envelope, reply)`,
-//!   which pushes `HostOp::Reply { from: server_pid, to: caller_pid, ... }` onto the
-//!   scheduler's `HostOp` channel. C2's `drain_host_ops` delivers `{Tag, Reply}`
-//!   into the caller's mailbox and unparks it; the parked
-//!   `receive {Tag, Reply}` re-runs.
-//!
-//! # The streaming device (Chain-A): `{open, Name, Modes}` -> a device pid
-//!
-//! OTP's `file_server_2` answers `{open, Name, ModeList}` by spawning a
-//! `file_io_server` process (a distinct pid that owns one open file handle) and
-//! replying `{ok, DevicePid}`; the caller (`file:read/2`, `file:read_line/1`,
-//! `io:get_line/2`, the `file:path_consult/2` / `file:consult/1` stack) then
-//! drives that pid with `{io_request, From, ReplyAs, Req}` /
-//! `{file_request, ...}` and matches `{io_reply, ReplyAs, Reply}`.
-//!
-//! In erly's sans-io substrate model the device is a *normal local pid* and the
-//! [`FileHost`] owns the device state behind it; the host has no per-process
-//! driver of its own, so the consumer's drive loop must read each device pid's
-//! mailbox and route the messages back through
-//! [`FileHost::handle_device_event`]. That routing is the DREAM-side gap this
-//! module closes, and the reason `{open, ...}` previously hung.
-//!
-//! The shape:
-//!
-//! - `open_device` (inside the host's `handle_event`) mints the device pid via
-//!   `substrate.spawn_local()`. In DREAM that mints a node-valid pid from the
-//!   shared [`PidGenerator`] but allocates **no** `ProcessTable` slot -- so a
-//!   caller's `{io_request, ...}` to the bare pid would be dropped. The drive
-//!   task therefore serves `handle_event` through a [`DeviceObservingTx`]
-//!   wrapper that delegates every op to the real [`DreamSubstrateTx`] but
-//!   captures each `spawn_local` (device birth) and each `terminate_local`
-//!   (device death) onto a lifecycle channel.
-//!
-//! - [`FileDeviceDriver`] -- a second installed [`DriveRustProcess`] that runs
-//!   each scheduler slot under `&mut ProcessTable`. It (1) drains the lifecycle
-//!   channel and creates a real mailbox slot at each new device pid
-//!   (`ProcessTable::install_migrated` with a fresh [`Process`]), so caller
-//!   `{io_request, ...}` sends land; (2) drains each live device pid's mailbox
-//!   and ships every message to the tokio drive task over `device_msg_tx`; (3)
-//!   forgets device pids the table no longer owns (the host's `terminate_local`
-//!   already reclaimed the slot via `HostOp::TerminateLocal`).
-//!
-//! - Back on the tokio task, each `(device_pid, message)` is converted to
-//!   `erly_etf` and routed through `host.handle_device_event(&mut tx,
-//!   &device_pid, SubstrateEvent::Message(msg))`. The host serves the
-//!   `io_request` / `file_request` against the open handle and `substrate.send`s
-//!   `{io_reply, ...}` / `{file_reply, ...}` back to the request's `From` (a
-//!   `HostOp::Send` the scheduler's `drain_host_ops` delivers + unparks). On
-//!   `close` / owner-DOWN the host `terminate_local`s the device pid; the driver
-//!   then forgets it on the next slot.
-//!
-//! ## Ordering (why the slot exists before the caller sends)
-//!
-//! `open_device` runs `spawn_local` (birth announced) *before* the host's
-//! `reply_gen_call` queues the `{ok, DevicePid}` `HostOp::Reply`. Both land in
-//! their channels in that order on the tokio task. In the scheduler slot that
-//! drains the reply (unparking the caller), `drive_rust_hosts` runs immediately
-//! after `drain_host_ops` and before `pool.dequeue`, so [`FileDeviceDriver`]
-//! creates the device slot in the same slot prologue -- before the unparked
-//! caller runs and sends its first `{io_request, ...}`.
-//!
-//! # Why an inbound channel and not the scheduler reading the host's mailbox
-//!
-//! `ProcessTable` is owned by the scheduler thread by value (ADR 0014); the
-//! tokio task cannot hold `&mut ProcessTable`, so it cannot read a mailbox.
-//! The inbound envelope therefore crosses scheduler -> tokio over a
-//! `tokio::sync::mpsc` the drive loop `recv().await`s -- the mirror of the
-//! outbound `HostOp` `std::sync::mpsc` the scheduler drains. The supervisor's
-//! `RustProcess::handle_message` is the scheduler-side push end of that bridge.
-//! The device mailbox messages cross the same way, over a second
-//! scheduler -> tokio channel the drive loop selects on alongside the envelopes.
-//!
-//! # Construction order + the mint-then-Register window
-//!
-//! `file_server_2`'s name must be bound to the SUPERVISOR's pid (the one with
-//! the driven mailbox), not the host's internally-minted self-pid. The
-//! supervisor pid is only known after `dreamvm_rust_process::spawn_rust_process`
-//! registers the process, so construction is two steps:
-//!
-//! 1. [`SupervisedFileHost::new`] builds the inbound channel and returns the
-//!    `RustProcess` plus a [`FileHostInbound`] (the receiver half). Pass the
-//!    `RustProcess` to `spawn_rust_process` to get the supervisor pid.
-//! 2. [`SupervisedFileHost::start`] takes that pid + the [`FileHostInbound`],
-//!    pushes a `HostOp::Register { file_server_2 -> supervisor_pid }`, spawns
-//!    the tokio drive task, and returns the [`FileDeviceDriver`] the caller
-//!    installs into the scheduler.
-//!
-//! Inside `start`, the drive task's `FileHost::with_substrate` issues the
-//! host's OWN `spawn_local_named("file_server_2", _)`, which queues a SECOND
-//! `HostOp::Register` to the host's minted self-pid. That one loses: it is
-//! pushed AFTER `start`'s register, so C2's `register_name` returns
-//! `Err(AlreadyRegistered)` for the duplicate and `apply_host_op` drops it.
-//! The name stays bound to the supervisor. Both registers drain at the next
-//! slot boundary, after the supervisor pid already exists in the table, so a
-//! caller send that beats the drain simply finds the name unregistered (the
-//! `gen_server` monitor fires `noproc`, BEAM-faithful); once the drain runs,
-//! every subsequent call resolves the name to the live supervisor pid. Boot
-//! registers the host before user code runs, so the register drains first in
-//! practice.
+//! The registered server and device bridges share the same lifecycle: closing
+//! their process-side channels ends the drive task and drops its open handles.
 
 use std::sync::Arc;
 use std::sync::mpsc::{
@@ -199,8 +95,8 @@ pub struct SubstrateWiring {
     pub pid_gen: Arc<PidGenerator>,
     /// The shared node atom table (for etf <-> DREAM term conversion).
     pub atom_table: Arc<AtomTable>,
-    /// The scheduler's authoritative-read query sender (ADR 0015 C10), or `None`
-    /// for a push-only host.
+    /// The scheduler's authoritative-read query sender, or `None` for a
+    /// push-only host.
     ///
     /// `Some(sched.substrate_query_sender())` for the global host: its
     /// `DreamSubstrateTx` is built with `with_query` so `is_process_alive` /
@@ -216,7 +112,7 @@ impl SupervisedFileHost {
     ///
     /// No tokio task runs yet: the supervisor pid is not known until
     /// `spawn_rust_process` registers the returned `RustProcess`. Call
-    /// [`Self::start`] with that pid + the returned [`FileHostInbound`] to
+    /// [`Self::start`] with that pid and the returned [`FileHostInbound`] to
     /// launch the drive task.
     #[must_use]
     pub fn new() -> (Self, FileHostInbound) {
@@ -234,19 +130,16 @@ impl SupervisedFileHost {
     /// return the [`FileDeviceDriver`] to install into the scheduler.
     ///
     /// `supervisor_pid` is the pid `spawn_rust_process` registered the
-    /// `RustProcess` under -- the one with the driven mailbox, so the name
-    /// binds to where inbound envelopes actually land (see the module doc on
-    /// the mint-then-Register window). `inbound` is the receiver half from
-    /// [`Self::new`].
+    /// `RustProcess` under, which is the process whose mailbox receives inbound
+    /// envelopes. `inbound` is the receiver half from [`Self::new`].
     ///
-    /// `wiring` bundles the three scheduler-side inputs (`host_op_tx` /
-    /// `pid_gen` / `atom_table`); the drive task builds its `DreamSubstrateTx`
-    /// from them and this fn reuses `host_op_tx` for the authoritative name
-    /// registration. `root` is the sandbox the host serves files from; `config`
+    /// The drive task builds its `DreamSubstrateTx` from `wiring` and uses the
+    /// same host-operation sender for name registration. `root` is the sandbox
+    /// the host serves files from; `config`
     /// gates writes (`FileHostConfig::default()` is read-only). `runtime` is the
     /// tokio handle the drive task is spawned onto.
     ///
-    /// The returned [`FileDeviceDriver`] MUST be installed into the same
+    /// The returned [`FileDeviceDriver`] must be installed into the same
     /// scheduler (`Scheduler::install_rust_host`) for the `{open, ...}`
     /// streaming-device path to work: it is the per-slot driver that gives each
     /// spawned device pid a `ProcessTable` mailbox and routes its
@@ -265,14 +158,12 @@ impl SupervisedFileHost {
             host_op_tx,
             pid_gen,
             atom_table,
-            // The file host is push-only: it answers reads from the Tx snapshot,
-            // so the authoritative-read query channel (ADR 0015 C10) is ignored.
+            // The file host is push-only and answers from its own state.
             query_tx: _,
         } = wiring;
 
-        // Bind file_server_2 -> the supervisor's (real, mailbox-backed) pid
-        // FIRST, so it wins the registration race against the host's own
-        // spawn_local_named (queued later, inside the drive task). A closed
+        // Bind file_server_2 to the real mailbox-backed pid before the drive
+        // task performs its internal setup. A closed
         // channel here means the scheduler is already gone; the host is then
         // inert, the correct degraded behaviour.
         let name = Atom::from_utf8(b"file_server_2").expect("static atom 'file_server_2'");
@@ -289,9 +180,8 @@ impl SupervisedFileHost {
         let (device_msg_tx, device_msg_rx) =
             tokio_unbounded_channel::<(ErlPid, dreamvm_term::OffHeapTerm)>();
 
-        // P2 exit-to-peers: the supervisor pid was minted (spawn_rust_process)
-        // before this task starts, so the watcher can exit it abnormally on a
-        // panic. Clone the pid + host-op channel for the route before both are
+        // The pid exists before the task starts, so the watcher can exit it
+        // abnormally on panic. Clone the pid and host-operation sender before both are
         // moved into `drive` / the device driver below.
         let exit_route = Some(crate::supervise::HostExitRoute {
             pid: supervisor_pid.clone(),
@@ -317,12 +207,12 @@ impl SupervisedFileHost {
     }
 }
 
-/// Boot `file_server_2` into a live [`Scheduler`] end-to-end (ADR 0015 host seam).
+/// Install `file_server_2` and its device driver into a live [`Scheduler`].
 ///
 /// Performs the full `SupervisedFileHost::new` -> `spawn_rust_process` ->
 /// [`SupervisedFileHost::start`] -> `Scheduler::install_rust_host` sequence so a
 /// booted scheduler has a `file_server_2` that actually serves
-/// `gen_server:call(file_server_2, Req)` under the normal `run_one` loop, AND
+/// `gen_server:call(file_server_2, Req)` under the normal `run_one` loop, and
 /// installs the [`FileDeviceDriver`] so the `{open, ...}` streaming-device path
 /// works (a `file:open/2` -> device-pid caller can `file:read/2` /
 /// `file:read_line/1` / `io:get_line/2` against the returned pid). The
@@ -330,10 +220,6 @@ impl SupervisedFileHost {
 /// pass), forwarding each inbound `'$gen_call'` envelope to the drive task, and
 /// drives the device driver each slot, which gives each spawned device pid a
 /// mailbox and routes its `io_request`s to the host.
-///
-/// This closes the Chain-A `file_server_2` gate end-to-end: before it, the host
-/// adapter existed and round-tripped whole-file ops, but `{open, ...}` decoded
-/// to a device pid the caller could not drive.
 ///
 /// # The `dreamvm-sched` edge
 ///
@@ -374,7 +260,7 @@ pub fn install_file_server_2(
             host_op_tx: sched.host_op_sender(),
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
-            // Push-only host: answers reads from the Tx snapshot (ADR 0015 C10).
+            // This host answers reads from its own state.
             query_tx: None,
         },
         root,
@@ -406,14 +292,10 @@ impl dreamvm_rust_process::RustProcess for SupervisedFileHost {
 
     /// Forward an inbound `'$gen_call'` envelope to the drive task.
     ///
-    /// `msg` is the raw mailbox term a DREAM caller's `gen_server:call`
-    /// delivered (`{'$gen_call', {From, Tag}, Request}`). We do NOT decode it
-    /// here: decoding (and the etf conversion) belongs on the tokio task, next
-    /// to the host, so the scheduler thread does the least work. A send failure
-    /// means the drive task already ended (the host is shutting down), so the
-    /// message is dropped -- BEAM-faithful (`gen_server:call` to a dead server
-    /// fires the caller's monitor `noproc`). Returns no inline replies: the
-    /// reply path is the `HostOp::Reply` channel, not a `handle_message` return.
+    /// `msg` is the raw mailbox term delivered by `gen_server:call`. Decoding
+    /// and ETF conversion stay on the Tokio task so the scheduler does minimal
+    /// work. A send failure means the drive task has ended, so the message is
+    /// dropped. Replies return through the host-operation channel.
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
         let _ = self
             .inbound_tx
@@ -423,7 +305,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedFileHost {
 }
 
 // ---------------------------------------------------------------------------
-// Streaming-device drive (Chain-A)
+// Streaming-device drive
 // ---------------------------------------------------------------------------
 
 /// A device-pid lifecycle event captured by [`DeviceObservingTx`] and replayed
@@ -501,7 +383,7 @@ impl FileDeviceDriver {
                 Ok(DeviceLifecycle::Spawned(pid)) => {
                     // Give the host-minted device pid a real mailbox slot so a
                     // caller's `{io_request, ...}` lands. The pid came from the
-                    // SAME `PidGenerator` the table spawns from (ADR 0015 C6), so
+                    // same `PidGenerator` the table spawns from, so
                     // it is unique and node-valid; `install_migrated` seats a
                     // bare `Process` at exactly that pid.
                     if !table.owns(&pid) {
@@ -601,12 +483,12 @@ impl DriveRustProcess for FileDeviceDriver {
 /// captures device-pid births/deaths for [`FileDeviceDriver`].
 ///
 /// The drive task serves the host's `handle_event` / `handle_device_event`
-/// through this wrapper so the ONE op that needs scheduler-side follow-up --
+/// through this wrapper so the operations that need scheduler-side follow-up --
 /// `open_device`'s `spawn_local` (a device birth) and the device teardown's
 /// `terminate_local` (a death) -- is observed and forwarded over `lifecycle_tx`.
 /// Every other op delegates verbatim to the inner `DreamSubstrateTx`.
 ///
-/// `spawn_local` is the precise discriminator: the host's OWN self-pid is minted
+/// `spawn_local` is the precise discriminator: the host's own self-pid is minted
 /// via `spawn_local_named` (the registered `file_server_2`), so an unnamed
 /// `spawn_local` is always a device pid.
 struct DeviceObservingTx<'a> {
@@ -644,7 +526,7 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
         name: Atom,
         options: SpawnOptions,
     ) -> Result<(ErlPid, Self::Mailbox), Self::Error> {
-        // The host's self-pid: NOT a device, so it is not announced.
+        // The host's self-pid is not a device, so it is not announced.
         self.inner.spawn_local_named(name, options)
     }
 
@@ -768,7 +650,7 @@ async fn drive(
     // with_substrate mints the host's self-pid and queues its own
     // HostOp::Register for file_server_2 (which loses to the supervisor's
     // earlier one). Served through the observing wrapper so the host's
-    // self-pid (a spawn_local_named, NOT a device) is not mistaken for a device.
+    // self-pid (a spawn_local_named rather than a device) is not mistaken for a device.
     let mut host = {
         let mut obs = DeviceObservingTx {
             inner: &mut tx,

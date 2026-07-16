@@ -1,74 +1,24 @@
-//! The `global_name_server` registry host drive task + supervisor (ADR 0015
-//! C10).
+//! VM-local host for the registered `global_name_server` process.
 //!
-//! This is the C10 leg of the `NodeSubstrate`-over-`ProcessTable` seam: it wires
-//! erly's [`erly_global_host_core::GlobalHost`] (the substrate-generic local
-//! `global` name registry) onto DREAM's
-//! [`dreamvm_node_substrate::DreamSubstrateTx`] so a `gen_server:call(
-//! global_name_server, Req)` round-trips for the registry-transaction protocol
-//! (`{register, ...}` / `{unregister, ...}` / `{whereis_name, ...}` /
-//! `{send, ...}`).
+//! [`SupervisedGlobalHost`] forwards gen-server requests to a Tokio drive task
+//! backed by [`erly_global_host_core::GlobalHost`]. It serves local registration,
+//! unregistration, lookup, and send operations through
+//! [`DreamSubstrateTx`]. The erly host owns protocol state; DREAM owns the
+//! process identity, mailbox, and routing effects.
 //!
-//! # The one new seam capability: the authoritative-read query hatch
+//! # Authoritative process queries
 //!
-//! `global` is the first host whose registry logic gates on an **authoritative**
-//! `is_process_alive` / `whereis` for an arbitrary pid/name -- OTP's
-//! `global:where/1` (`global.erl:2070-2082`) treats a name registered to a
-//! since-dead pid as free, which the push-only Tx snapshot (the host's own
-//! names) cannot detect. So this host's `DreamSubstrateTx` is built with
-//! [`DreamSubstrateTx::with_query`](dreamvm_node_substrate::DreamSubstrateTx::with_query):
-//! its `is_process_alive` / `whereis` round-trip a
-//! [`SubstrateQuery`](dreamvm_node_substrate::SubstrateQuery) to the scheduler
-//! drain (`drain_substrate_queries`) and block on the reply, reading the real
-//! `ProcessTable`. The drive task runs on the tokio thread; the scheduler
-//! answers on its own thread, so blocking the drive task is safe (different
-//! threads, no deadlock) -- the request/reply mirror of the `HostOp` effect
-//! channel.
+//! OTP treats a name whose owner has died as available. The host therefore
+//! cannot rely only on its registry snapshot. Its substrate uses a query channel
+//! to ask the scheduler's live process table about liveness and registered
+//! names. The Tokio task may wait for that reply without blocking the scheduler
+//! thread that answers it.
 //!
-//! # The shape (mirrors `SupervisedCodeHost`, C7)
-//!
-//! The erly `GlobalHost` is a **pure registry struct** -- unlike the file / code
-//! / io hosts it has no `with_substrate` / `handle_event` gen_server loop; it
-//! exposes direct methods (`register_name` / `unregister_name` / `whereis_name`
-//! / `send`) the runtime bridge calls. So THIS drive task owns the
-//! gen_server-protocol decode: it lifts each inbound `'$gen_call'` envelope to a
-//! [`GlobalRequest`], dispatches to the core method (passing the query-wired
-//! `DreamSubstrateTx` as the substrate the core consults for liveness /
-//! routing), and replies via `reply_gen_call`.
-//!
-//! The supervisor split is identical to the code / file / io hosts:
-//!
-//! - [`SupervisedGlobalHost`] -- a `RustProcess` whose `ProcessTable` pid is the
-//!   one `global_name_server` resolves to. A caller's `gen_server:call(
-//!   global_name_server, Req)` resolves the name via `whereis_name` to this pid
-//!   and `ProcessTable::send`s the `{'$gen_call', {From, Tag}, Req}` envelope
-//!   into this process's mailbox; the scheduler drives the mailbox through
-//!   `RustProcessHost::drive` -> [`SupervisedGlobalHost::handle_message`], which
-//!   forwards the raw term to the tokio drive task. On exit, `Drop` closes the
-//!   inbound channel so the task ends.
-//!
-//! - The tokio drive task ([`drive`], private) -- owns the erly `GlobalHost` and
-//!   a query-wired `DreamSubstrateTx`. It `recv().await`s each inbound term,
-//!   decodes the gen_call envelope + request, runs the registry op, and replies
-//!   via `tx.reply_gen_call`. C2's `drain_host_ops` delivers the reply into the
-//!   caller's mailbox + unparks it.
-//!
-//! # What lands vs what is deferred
-//!
-//! The erly `GlobalHost` core is a **local-node** registry (per its module doc:
-//! "the full OTP `global` protocol maintains a cluster-wide registry via a
-//! distributed lock-set protocol... this crate is local-node only"). So this
-//! host serves the local registry transaction set -- `register_name` (with the
-//! `where/1` liveness-aware stale-entry overwrite + the
-//! `global_multi_name_action` dup-pid rule), `unregister_name`, `whereis_name`,
-//! and `send` -- which is the registry surface a single-node DREAM uses. The
-//! cluster-wide distributed-lock protocol (`{registrar, Fun}` /
-//! `trans_all_known` / `lock_set` / name-collision resolution,
-//! `global.erl:1058-1075`) is NOT served: it is an erly-side extension (the
-//! erly core defers it), gated on the erly cluster-global work, and flagged here
-//! rather than faked. The high-level-trace / get_known / get_synced / sync
-//! introspection calls are likewise out (cluster-protocol state this local host
-//! does not hold). See `docs/design/node-substrate-over-process-table.md` C10.
+//! This is a local-node registry host. OTP's cluster-wide lock, synchronization,
+//! conflict-resolution, and tracing protocols require shared cluster state and
+//! are not represented by [`GlobalHost`]. Unsupported requests receive an
+//! explicit protocol error rather than mutating incomplete state. Dropping the
+//! registered host closes its inbound channel and ends the drive task.
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender as StdSender;
@@ -122,7 +72,7 @@ impl SupervisedGlobalHost {
     ///
     /// No tokio task runs yet: the supervisor pid is not known until
     /// `spawn_rust_process` registers the returned `RustProcess`. Call
-    /// [`Self::start`] with that pid + the returned [`GlobalHostInbound`] to
+    /// [`Self::start`] with that pid and the returned [`GlobalHostInbound`] to
     /// launch the drive task.
     #[must_use]
     pub fn new() -> (Self, GlobalHostInbound) {
@@ -139,19 +89,17 @@ impl SupervisedGlobalHost {
     /// Register `global_name_server -> supervisor_pid` and launch the drive task.
     ///
     /// `supervisor_pid` is the pid `spawn_rust_process` registered the
-    /// `RustProcess` under -- the one with the driven mailbox, so the name binds
-    /// where inbound envelopes actually land (the mint-then-Register window, as
-    /// in the code / file / io hosts). `inbound` is the receiver half from
-    /// [`Self::new`].
+    /// `RustProcess` under, which is the process whose mailbox receives inbound
+    /// envelopes. `inbound` is the receiver half from [`Self::new`].
     ///
-    /// `wiring` bundles the scheduler-side inputs. **The global host requires
-    /// `wiring.query_tx = Some(sched.substrate_query_sender())`**: its
+    /// `wiring` bundles the scheduler-side inputs. The global host requires
+    /// `wiring.query_tx = Some(sched.substrate_query_sender())`: its
     /// `DreamSubstrateTx` is built with `with_query` so the registry's liveness
     /// gate reads the authoritative table. If `query_tx` is `None`, the host
     /// falls back to the snapshot path (correct for a single-incarnation node
     /// where the host's own-name view suffices, but it loses the
-    /// dead-pid-frees-the-name `where/1` semantics) -- callers wiring the global
-    /// host SHOULD pass the query sender.
+    /// dead-pid-frees-the-name `where/1` semantics). Production callers should
+    /// pass the query sender.
     pub fn start(
         supervisor_pid: ErlPid,
         inbound: GlobalHostInbound,
@@ -165,9 +113,8 @@ impl SupervisedGlobalHost {
             query_tx,
         } = wiring;
 
-        // Bind global_name_server -> the supervisor's (real, mailbox-backed) pid
-        // FIRST, so it wins the registration race against any host-side
-        // self-registration. A closed channel here means the scheduler is
+        // Bind global_name_server to the real mailbox-backed pid before the
+        // drive task performs its internal setup. A closed channel means the scheduler is
         // already gone; the host is then inert, the correct degraded behaviour.
         let name = Atom::from_utf8(GLOBAL_NAME_SERVER).expect("static atom 'global_name_server'");
         let _ = host_op_tx.send(HostOp::Register {
@@ -175,8 +122,8 @@ impl SupervisedGlobalHost {
             pid: supervisor_pid.clone(),
         });
 
-        // P2 exit-to-peers: the supervisor pid was minted before this task
-        // starts, so the watcher can exit it abnormally on a panic.
+        // The pid exists before the task starts, so the watcher can exit it
+        // abnormally if the task panics.
         let exit_route = Some(crate::supervise::HostExitRoute {
             pid: supervisor_pid,
             host_op_tx: host_op_tx.clone(),
@@ -191,9 +138,7 @@ impl SupervisedGlobalHost {
 }
 
 impl Drop for SupervisedGlobalHost {
-    /// On process exit, drop the inbound sender so the drive task's
-    /// `recv().await` returns `None` and the loop ends -- tying the host task's
-    /// lifetime to this process (exactly as the code / file / io hosts).
+    /// Dropping the process-side sender ends the drive task.
     fn drop(&mut self) {
         // Dropping `inbound_tx` is the signal; the struct holds the only sender,
         // so this closes the channel.
@@ -207,12 +152,10 @@ impl dreamvm_rust_process::RustProcess for SupervisedGlobalHost {
 
     /// Forward an inbound `'$gen_call'` envelope to the drive task.
     ///
-    /// We do NOT decode here: decoding + the etf conversion + the registry op
-    /// belong on the tokio task, next to the host, so the scheduler thread does
-    /// the least work. A send failure means the drive task already ended (the
-    /// host is shutting down), so the message is dropped -- BEAM-faithful
-    /// (`gen_server:call` to a dead server fires the caller's monitor `noproc`).
-    /// Returns no inline replies: the reply path is the `HostOp` channel.
+    /// Decoding, ETF conversion, and registry work stay on the Tokio task so the
+    /// scheduler does minimal work. A send failure means the drive task has
+    /// ended, so the message is dropped. Replies return through the
+    /// host-operation channel.
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
         let _ = self
             .inbound_tx
@@ -221,13 +164,13 @@ impl dreamvm_rust_process::RustProcess for SupervisedGlobalHost {
     }
 }
 
-/// Install the `global_name_server` local-registry host (K-C C-4) and return
-/// the supervisor pid.
+/// Install the local `global_name_server` registry and return its supervisor
+/// pid.
 ///
 /// Wires the query hatch (`sched.substrate_query_sender()`) so the global
 /// host's liveness gate (`where/1` dead-pid check) reads the authoritative
 /// `ProcessTable`. The host is additive: it registers the name and runs the
-/// registry protocol, but does NOT interfere with existing `global` usage that
+/// registry protocol, but does not interfere with existing `global` usage that
 /// happens to be running through OTP's own gen_server.
 ///
 /// Follows the same 4-step pattern as the other host installers.
@@ -364,8 +307,8 @@ async fn drive(
         };
 
         let reply = serve(&mut host, &mut tx, &envelope);
-        // reply_gen_call -> HostOp::Reply, which C2 delivers into the caller's
-        // mailbox + unparks it. An Err is only a closed HostOp channel (scheduler
+        // reply_gen_call queues a HostOp::Reply, which the scheduler delivers
+        // into the caller's mailbox and uses to wake it. An error is only a closed channel (scheduler
         // gone); the next recv() then also ends the loop, so continue.
         let _ = tx.reply_gen_call(&envelope, reply);
     }
