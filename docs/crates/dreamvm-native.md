@@ -247,6 +247,9 @@ messages; start it with `ServiceSpec::gen_server`. Raw calls carry a consuming,
 VM-bound `ReplyTo`, so delayed replies can move to another task without
 exposing OTP's reply-tag representation. Immediate and delayed replies both
 preserve the complete tag used by `gen_server:multi_call/4`.
+For a stop-with-reply result, `terminate` runs before the reply is queued. The
+reply is still attempted if `terminate` panics, and the panic remains the
+service's observable exit reason.
 Registration is an explicit `.registered(name)` builder on `ProcessSpec`,
 `ServiceSpec`, or `ServiceStart`.
 When a helper or supervisor factory needs to name its return type, use

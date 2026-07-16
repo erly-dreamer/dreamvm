@@ -199,6 +199,39 @@ impl GenServer for FailsInit {
     }
 }
 
+/// Exercises OTP's stop-with-reply `try ... after` contract through the public
+/// raw facade. The promised reply must survive a failing termination callback;
+/// the callback panic must still become the service's exit reason.
+struct PanickingTerminate;
+
+impl GenServer for PanickingTerminate {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        call.stop(
+            EtfTerm::Integer(42),
+            EtfTerm::Atom(atom("requested_stop")),
+            state,
+        )
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+
+    fn terminate(_reason: EtfTerm, _state: Self::State) {
+        panic!("termination callback failed");
+    }
+}
+
 /// `{A, B}` -> the codec tuple the `Sum` server matches; reply is an `i64`.
 #[derive(Encode, Decode, Request, Clone)]
 #[term(tuple)]
@@ -622,6 +655,36 @@ fn node_spawn_preserves_the_gen_server_init_reason() {
         matches!(result, Err(SpawnError::InitFailed { ref reason }) if *reason == expected),
         "the Node boundary must retain the exact BEAM init reason; got {result:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_stop_reply_survives_a_terminate_panic() {
+    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
+    let service = vm
+        .node()
+        .spawn_service(registered_raw_service::<PanickingTerminate>(atom(
+            "panicking_terminate",
+        )))
+        .await
+        .expect("raw service starts");
+
+    // Poll the monitor registration before the call so it observes the real
+    // panic reason rather than `noproc` after the process is reclaimed.
+    let waiter = service.clone();
+    let (reason, reply) = tokio::join!(
+        biased;
+        waiter.wait(),
+        service.call(SumReq { a: 20, b: 22 }, std::time::Duration::from_secs(2),),
+    );
+
+    assert_eq!(reply.expect("the stop reply is still delivered"), 42);
+    let (tag, message) = reason
+        .expect("the registered monitor observes service exit")
+        .decode::<(Atom, String)>()
+        .expect("native panic reason");
+    assert_eq!(tag.as_str(), "rust_panic");
+    assert_eq!(message, "termination callback failed");
 }
 
 #[test]

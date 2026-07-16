@@ -76,7 +76,11 @@ impl Call {
         })
     }
 
-    /// Reply, then stop the service with `reason`.
+    /// Stop the service with `reason` and reply to the caller.
+    ///
+    /// As in OTP, DREAM calls [`GenServer::terminate`] before queuing the
+    /// reply. The reply is still attempted if `terminate` panics, then the
+    /// panic becomes the service's exit reason.
     pub fn stop<S>(self, reply_term: EtfTerm, reason: EtfTerm, state: S) -> CallReply<S> {
         CallReply::Stop(StopWithReply {
             reply_to: self.reply_to,
@@ -223,7 +227,7 @@ pub enum CallReply<S> {
         /// State retained across hibernation.
         state: S,
     },
-    /// Reply, then stop the service with `reason`.
+    /// Stop after running `terminate` and queuing the promised reply.
     Stop(StopWithReply<S>),
     /// Stop without replying.
     StopNoReply {

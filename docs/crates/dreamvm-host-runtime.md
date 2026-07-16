@@ -255,9 +255,14 @@ named-node configuration built on this lower-layer seam.
 
 ### Services and supervision
 
-The raw `ServiceSpec::gen_server` path runs an
-`erly_genserver_core::GenServer` with ordinary gen_call, cast, info,
+The raw `ServiceSpec::gen_server` path exposes the ETF-level
+`raw_gen_server::GenServer` callbacks and adapts them onto the shared
+`erly-genserver-core` lifecycle. It supports ordinary gen_call, cast, info,
 continuation, timeout, system-message, link, monitor, and termination behavior.
+For a stop-with-reply result, DREAM runs `terminate` first and always attempts
+the promised reply, matching OTP's `try ... after` ordering. A termination
+panic then resumes so monitors, links, and supervisors observe the callback
+failure rather than the requested stop reason.
 `ServiceSpec::typed` describes codec-driven request, cast, and info protocols
 without changing that lifecycle. Both paths share the receive, timeout,
 hibernation, system-message, and shutdown drivers.

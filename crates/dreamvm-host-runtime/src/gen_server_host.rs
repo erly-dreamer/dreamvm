@@ -1550,16 +1550,21 @@ pub(crate) fn serve_one_raw<G: GenServer>(
             exit_self_or_reclaim(tx, pid, reason);
             Served::Stopped
         }
-        // OTP gen_server.erl:2511-2516: terminate runs FIRST, the reply fires
-        // in the `after` clause whether or not terminate raises.
+        // OTP gen_server.erl:2511-2516: terminate runs first, and the reply
+        // still fires from the `after` clause if terminate raises.
         ApplyResult::StopWithReply {
             envelope,
             reply_term,
             reason,
             state,
         } => {
-            G::terminate(reason.clone(), state);
+            let terminate_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                G::terminate(reason.clone(), state);
+            }));
             let _ = tx.reply_gen_call(&envelope, reply_term);
+            if let Err(payload) = terminate_result {
+                std::panic::resume_unwind(payload);
+            }
             exit_self_or_reclaim(tx, pid, reason);
             Served::Stopped
         }
@@ -1664,7 +1669,9 @@ fn serve_one_facade<G: RawGenServer>(
             reply_router,
         }),
         raw::CallReply::Stop(reply) => {
-            G::terminate(reply.reason.clone(), reply.state);
+            let terminate_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                G::terminate(reply.reason.clone(), reply.state);
+            }));
             if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
             {
                 tracing::error!(
@@ -1672,6 +1679,9 @@ fn serve_one_facade<G: RawGenServer>(
                     error = %error,
                     "raw gen_server stop reply could not be converted; callback stop reason wins"
                 );
+            }
+            if let Err(payload) = terminate_result {
+                std::panic::resume_unwind(payload);
             }
             exit_self_or_reclaim(tx, pid, reply.reason);
             Served::Stopped
