@@ -46,16 +46,29 @@ pub enum PrintableRange {
 /// Rendering mode selector.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
-    /// `~w` / `io_lib:write`: no string detection.
-    Write,
+    /// `~w` / `io_lib:write`: no string detection. `sort_map_keys` is the
+    /// `k` modifier (`maps_order => ordered`).
+    Write { sort_map_keys: bool },
     /// `~p`: printable lists/binaries render as strings; `strings`
     /// controls whether detection is enabled (the `l` modifier disables it);
     /// `list_range` is the *effective* range for printable-list detection
-    /// (already combined with the `t` modifier -- see [`print_single_line`]).
+    /// (already combined with the `t` modifier -- see [`print_single_line`]);
+    /// `sort_map_keys` is the `k` modifier (`maps_order => ordered`).
     Print {
         strings: bool,
         list_range: PrintableRange,
+        sort_map_keys: bool,
     },
+}
+
+impl Mode {
+    /// Whether map entries render sorted by key (the `k` modifier).
+    fn sort_map_keys(self) -> bool {
+        match self {
+            Mode::Write { sort_map_keys } => sort_map_keys,
+            Mode::Print { sort_map_keys, .. } => sort_map_keys,
+        }
+    }
 }
 
 /// Render a term with no depth limit in write mode (`io_lib:write/1`).
@@ -68,12 +81,22 @@ pub fn write(term: &Term) -> String {
 /// `depth < 0` is unlimited; `depth == 0` renders `"..."` (matching OTP's
 /// `write(Term, 0, ...)` short-circuit).
 pub fn write_limited(term: &Term, depth: i32) -> String {
+    write_mode(term, depth, false)
+}
+
+/// `io_lib:write/2` with the `k` modifier (`maps_order => ordered`) exposed.
+///
+/// Backs the `~w`/`~W` directives: `sort_map_keys` renders map entries
+/// sorted by key in Erlang term order. The public [`write_limited`] wraps
+/// this with `sort_map_keys = false` (the OTP default, `Term::Map`
+/// iteration order).
+pub(crate) fn write_mode(term: &Term, depth: i32, sort_map_keys: bool) -> String {
     let mut out = String::new();
     if depth == 0 {
         out.push_str("...");
         return out;
     }
-    write_term(&mut out, term, depth, Mode::Write);
+    write_term(&mut out, term, depth, Mode::Write { sort_map_keys });
     out
 }
 
@@ -91,6 +114,7 @@ pub(crate) fn print_single_line(
     depth: i32,
     strings: bool,
     unicode: bool,
+    sort_map_keys: bool,
     range: PrintableRange,
 ) -> String {
     let mut out = String::new();
@@ -110,6 +134,7 @@ pub(crate) fn print_single_line(
         Mode::Print {
             strings,
             list_range,
+            sort_map_keys,
         },
     );
     out
@@ -213,6 +238,7 @@ fn write_list(out: &mut String, elements: &[Term], tail: &Term, depth: i32, mode
     if let Mode::Print {
         strings: true,
         list_range,
+        ..
     } = mode
         && matches!(tail, Term::Nil)
         && let Some(codepoints) = as_printable_codepoints(elements, list_range)
@@ -296,13 +322,25 @@ fn write_map(out: &mut String, pairs: &[(Term, Term)], depth: i32, mode: Mode) {
     //   emits ",..." and returns WITHOUT checking whether more pairs exist.
     // - The counter is not re-initialised per pair: one shared countdown.
     let d0 = depth - 1;
+    // Render order: under the `k` modifier (`maps_order => ordered`) the
+    // entries sort by key in Erlang standard term order via
+    // `erly_etf::compare_terms`; otherwise they keep the `Term::Map`
+    // iteration order (OTP's default). A map holds at most one entry per
+    // key, so the sort needs no tie-break.
+    let ordered: Vec<&(Term, Term)> = if mode.sort_map_keys() {
+        let mut v: Vec<&(Term, Term)> = pairs.iter().collect();
+        v.sort_by(|a, b| erly_etf::compare_terms(&a.0, &b.0));
+        v
+    } else {
+        pairs.iter().collect()
+    };
     out.push_str("#{");
-    let (first, rest) = pairs.split_first().expect("non-empty checked above");
+    let (first, rest) = ordered.split_first().expect("non-empty checked above");
     write_term(out, &first.0, d0, mode);
     out.push_str(" => ");
     write_term(out, &first.1, d0, mode);
     let mut d = d0;
-    for (k, v) in rest {
+    for entry in rest {
         if d == 1 {
             // Depth counter hit 1: OTP write_map_body emits ",...".
             // OTP checks the counter BEFORE the iterator, so ",..." is
@@ -312,9 +350,9 @@ fn write_map(out: &mut String, pairs: &[(Term, Term)], depth: i32, mode: Mode) {
             return;
         }
         out.push(',');
-        write_term(out, k, d0, mode);
+        write_term(out, &entry.0, d0, mode);
         out.push_str(" => ");
-        write_term(out, v, d0, mode);
+        write_term(out, &entry.1, d0, mode);
         d -= 1;
     }
     // OTP write_map_body checks D == 1 before maps:next/1, so ",...}" is
@@ -601,7 +639,7 @@ mod tests {
         let pid = Term::Pid(Pid::new(node(), 42, 0, 0));
         assert_eq!(write(&pid), "<0.42.0>");
         assert_eq!(
-            print_single_line(&pid, -1, true, false, PrintableRange::Latin1),
+            print_single_line(&pid, -1, true, false, false, PrintableRange::Latin1),
             "<0.42.0>"
         );
     }
@@ -651,7 +689,7 @@ mod tests {
         let f = local_new_fun("clop", 42, 130_099_583);
         assert_eq!(write(&f), "#Fun<clop.42.130099583>");
         assert_eq!(
-            print_single_line(&f, -1, true, false, PrintableRange::Latin1),
+            print_single_line(&f, -1, true, false, false, PrintableRange::Latin1),
             "#Fun<clop.42.130099583>"
         );
     }
@@ -685,18 +723,18 @@ mod tests {
         let cjk = charlist(&[0x4E2D]); // 中
         // ~tp under +pc unicode: detected as a printable string.
         assert_eq!(
-            print_single_line(&cjk, -1, true, true, PrintableRange::Unicode),
+            print_single_line(&cjk, -1, true, true, false, PrintableRange::Unicode),
             "\"\u{4E2D}\""
         );
         // ~tp under +pc latin1: CJK is not Latin-1 printable -> raw list.
         assert_eq!(
-            print_single_line(&cjk, -1, true, true, PrintableRange::Latin1),
+            print_single_line(&cjk, -1, true, true, false, PrintableRange::Latin1),
             "[20013]"
         );
         // Plain ~p (no `t` modifier) is always Latin-1, even when the host
         // range is Unicode -- the routing fold in `print_single_line`.
         assert_eq!(
-            print_single_line(&cjk, -1, true, false, PrintableRange::Unicode),
+            print_single_line(&cjk, -1, true, false, false, PrintableRange::Unicode),
             "[20013]"
         );
     }
@@ -707,11 +745,11 @@ mod tests {
     fn latin1_printable_char_is_string_under_both_ranges() {
         let e_acute = charlist(&[0xE9]); // é
         assert_eq!(
-            print_single_line(&e_acute, -1, true, true, PrintableRange::Unicode),
+            print_single_line(&e_acute, -1, true, true, false, PrintableRange::Unicode),
             "\"\u{E9}\""
         );
         assert_eq!(
-            print_single_line(&e_acute, -1, true, true, PrintableRange::Latin1),
+            print_single_line(&e_acute, -1, true, true, false, PrintableRange::Latin1),
             "\"\u{E9}\""
         );
     }
@@ -723,7 +761,7 @@ mod tests {
     fn non_character_codepoint_not_printable_under_unicode() {
         let non_char = charlist(&[0xFFFF, 0x41]); // 0xFFFF is a non-character
         assert_eq!(
-            print_single_line(&non_char, -1, true, true, PrintableRange::Unicode),
+            print_single_line(&non_char, -1, true, true, false, PrintableRange::Unicode),
             "[65535,65]"
         );
     }

@@ -23,8 +23,9 @@ enum Adjust {
     Right,
 }
 
-/// A parsed control sequence (OTP's `format_spec` map, minus the
-/// out-of-scope `maps_order`).
+/// A parsed control sequence (OTP's `format_spec` map). The `k` modifier
+/// maps to [`Spec::map_sort`] (`maps_order => ordered`); `K` (a custom
+/// ordering fun / `reversed`) remains out of scope.
 struct Spec {
     width: Option<i32>,
     adjust: Adjust,
@@ -35,6 +36,10 @@ struct Spec {
     unicode: bool,
     /// `false` when the `l` modifier disables `~p` string detection.
     strings: bool,
+    /// `true` for the `k` modifier (`maps_order => ordered`): map entries in
+    /// `~w`/`~W`/`~p`/`~P` render sorted by key in Erlang term order rather
+    /// than in the `Term::Map` iteration order.
+    map_sort: bool,
     control: char,
 }
 
@@ -166,11 +171,13 @@ fn collect_cseq(
         }
     }
 
-    // Modifiers: `t` (unicode), `l` (no string detection). `k`/`K` are
-    // out of scope (maps_order); reject `K` since it consumes an argument we
-    // cannot interpret, and treat `k` as a no-op default (decode order).
+    // Modifiers: `t` (unicode), `l` (no string detection), `k` (maps_order
+    // => ordered). `K` (a custom ordering fun / `reversed`) stays out of
+    // scope; it consumes an argument we cannot interpret, so it falls through
+    // as an unrecognised control char and errors.
     let mut unicode = false;
     let mut strings = true;
+    let mut map_sort = false;
     loop {
         if i >= bytes.len() {
             break;
@@ -185,8 +192,9 @@ fn collect_cseq(
                 i += 1;
             }
             b'k' => {
-                // maps_order => ordered; Term::Map is already in decode order
-                // and we do not reorder. No-op.
+                // maps_order => ordered: sort map entries by key in Erlang
+                // term order (via `erly_etf::compare_terms`) at render time.
+                map_sort = true;
                 i += 1;
             }
             _ => break,
@@ -208,6 +216,7 @@ fn collect_cseq(
             pad,
             unicode,
             strings,
+            map_sort,
             control,
         },
         i,
@@ -291,7 +300,7 @@ fn render_control(
         }
         'w' => {
             let arg = take_arg(args, arg_idx, 'w')?;
-            let s = write::write_limited(arg, -1);
+            let s = write::write_mode(arg, -1, spec.map_sort);
             out.push_str(&term_field(&s, spec));
         }
         'W' => {
@@ -302,12 +311,13 @@ fn render_control(
                 control: 'W',
                 value: dv,
             })?;
-            let s = write::write_limited(arg, depth);
+            let s = write::write_mode(arg, depth, spec.map_sort);
             out.push_str(&term_field(&s, spec));
         }
         'p' => {
             let arg = take_arg(args, arg_idx, 'p')?;
-            let s = write::print_single_line(arg, -1, spec.strings, spec.unicode, range);
+            let s =
+                write::print_single_line(arg, -1, spec.strings, spec.unicode, spec.map_sort, range);
             out.push_str(&term_field(&s, spec));
         }
         'P' => {
@@ -318,7 +328,14 @@ fn render_control(
                 control: 'P',
                 value: dv,
             })?;
-            let s = write::print_single_line(arg, depth, spec.strings, spec.unicode, range);
+            let s = write::print_single_line(
+                arg,
+                depth,
+                spec.strings,
+                spec.unicode,
+                spec.map_sort,
+                range,
+            );
             out.push_str(&term_field(&s, spec));
         }
         'e' => {

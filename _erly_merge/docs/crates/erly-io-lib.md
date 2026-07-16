@@ -70,10 +70,20 @@ dispatch.
 `~c ~f ~e ~g ~s ~w ~p ~W ~P ~B ~b ~x ~X ~# ~+ ~n ~i ~~`, plus
 the field-width / precision / pad-char / `-` left-adjust
 modifiers, the `~*` argument-supplied numeric modifier, and the
-`t` (unicode) / `l` (no-string-detection) format modifiers.
+`t` (unicode) / `l` (no-string-detection) / `k` (map-key sort)
+format modifiers.
 
 `~p`/`~P` are depth-limited pretty-printing (printable-list and
 printable-binary detection); `~w`/`~W` are the non-pretty form.
+
+The `k` modifier (`maps_order => ordered`) sorts a map's entries
+by key in Erlang standard term order before rendering, via the
+canonical `erly_etf::compare_terms` comparator (oracle-backed
+against OTP 29). It applies to every term-formatting control
+(`~kw`, `~kW`, `~kp`, `~kP`); without `k` the `Term::Map`
+iteration order is preserved (OTP's default). The uppercase `K`
+modifier, which takes a custom comparator-fun argument, stays
+out of scope (see below).
 
 The `t` modifier affects `~c` (no latin1 byte-masking: codepoints
 > 255 are rendered as the full Unicode character) and `~s` (a UTF-8
@@ -139,15 +149,13 @@ no quadratic blowups. Benchmark deferred with trigger per ADR
   and a fresh oracle curve covering the budget boundaries.
   `write_limited`'s *depth* limit (the common case) is
   implemented.
-- **`maps_order` `K` comparator modifier** (deferred,
-  engineering-bounded). The `K` control consumes a
-  comparator-fun argument that the sans-io renderer cannot
-  evaluate (Term carries no Rust closure). The lowercase `k`
-  modifier sets `maps_order => ordered` in OTP, which sorts map
-  entries ascending by key; the current renderer parses `k`
-  without error but does not reorder `Term::Map` entries, so
-  `~kp` matches OTP only when the decoded map was already in
-  sorted key order. See Known gaps.
+- **`maps_order` `K` comparator modifier** (out-of-domain). The
+  uppercase `K` control consumes a comparator-fun argument that
+  the sans-io renderer cannot evaluate (a `Term` carries no Rust
+  closure). The lowercase `k` modifier (`maps_order => ordered`,
+  the ascending-key sort) *is* implemented, via
+  `erly_etf::compare_terms` -- see Scope. Only the custom-fun
+  `K` variant remains unsupported.
 - **Record pretty-printing via a `RecDefFun`** (out-of-domain;
   no record-definition source is available to a sans-io renderer;
   `Term::NativeRecord` renders structurally).
@@ -157,18 +165,6 @@ no quadratic blowups. Benchmark deferred with trigger per ADR
   values, with a continuation-passing variant for stream
   scenarios. Different problem shape (input scanner, not output
   renderer); lives in a different crate when it lands.
-
-## Known gaps
-
-- **`~k` modifier is parsed but not honoured.** OTP's `k` sets
-  `maps_order => ordered`, which sorts `Term::Map` entries
-  ascending by key before rendering. The current renderer
-  accepts the modifier without error and renders the map in
-  decode order. Output matches OTP only when the decoded map
-  happens to already be in sorted key order; an unsorted map
-  renders divergently. Flagged for library-side resolution
-  (either implement the sort, or reject `k` until sorting
-  ships).
 
 ## Definition of done
 
@@ -184,7 +180,7 @@ no quadratic blowups. Benchmark deferred with trigger per ADR
 
 ## Test strategy
 
-**`tests/api.rs`** (22 tests). Per-control-sequence and per-API-entry
+**`tests/api.rs`** (23 tests). Per-control-sequence and per-API-entry
 happy-path tests for `format`, `write`, and `write_limited`. Covers
 all implemented directive groups plus error paths for malformed
 format strings, argument count/type mismatches, unsupported

@@ -519,3 +519,33 @@ fn chardata_accepts_bigint_codepoint() {
         "a bignum surrogate codepoint should be WrongArgumentType"
     );
 }
+
+#[test]
+fn k_modifier_sorts_map_entries_by_key() {
+    // The `k` modifier (`maps_order => ordered`) renders a map's entries
+    // sorted by key in Erlang standard term order (via
+    // `erly_etf::compare_terms`); without it the `Term::Map` iteration order
+    // is preserved. Keys inserted out of order: integer 3, then 1, then 2.
+    let map = Term::Map(vec![
+        (i(3), atom("c")),
+        (i(1), atom("a")),
+        (i(2), atom("b")),
+    ]);
+
+    // `~p` without `k`: iteration (insertion) order, unchanged.
+    assert_eq!(
+        format("~p", std::slice::from_ref(&map)).unwrap(),
+        "#{3 => c,1 => a,2 => b}"
+    );
+    // `~kp`: entries sorted ascending by key term order.
+    assert_eq!(
+        format("~kp", std::slice::from_ref(&map)).unwrap(),
+        "#{1 => a,2 => b,3 => c}"
+    );
+    // `~w` / `~kw` honour the same modifier.
+    assert_eq!(
+        format("~w", std::slice::from_ref(&map)).unwrap(),
+        "#{3 => c,1 => a,2 => b}"
+    );
+    assert_eq!(format("~kw", &[map]).unwrap(), "#{1 => a,2 => b,3 => c}");
+}
