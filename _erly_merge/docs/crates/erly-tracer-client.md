@@ -176,20 +176,32 @@ pub enum TracerError {
 
 - **Reconnect / backoff.** If the remote side drops, the
   iterator yields `Err(Io)` and stops. Reconnection is the
-  caller's concern. A future helper that wraps a
-  `TracerClient` with exponential backoff lands when a
-  monitoring tool needs it.
-- **Async / tokio adapter.** Per ADR 0002 the protocol
-  layer stays sans-io; an async wrapper lives in a
-  caller-side crate or a future `erly-tracer-client-async`
-  if a CLI tool surfaces the need.
+  caller's concern today. *Engineering reason:* a backoff
+  wrapper is an ergonomics layer, not a completeness gap --
+  the base client surfaces a typed `Io` error and stops
+  cleanly, so a monitoring tool can compose its own retry
+  loop without loss of correctness. The wrapper would
+  duplicate per-deployment policy (cap, jitter, give-up) that
+  has no OTP-faithful default; the right shape is not obvious
+  without a concrete consumer.
+- **Direct async-`Read` adapter (no `spawn_blocking`).** The
+  tokio-side wrapper `erly-trace-tokio` already drives this
+  crate inside `tokio::task::spawn_blocking`, satisfying the
+  public async contract. A native async-`Read` rewrite would
+  duplicate the framing logic this crate owns and add an
+  `AsyncRead` dependency. *Engineering reason:* the
+  `spawn_blocking` path is observably async to the caller
+  (`erly-trace-tokio::TraceTokioSession::next_event().await`
+  does not block the runtime); the thread-pool hop is
+  measurable only when the blocking pool saturates, which has
+  not been demonstrated on the realistic per-event workload.
 - **Live integration test against a running BEAM node.** v0.1
   ships unit tests that drive a `TcpListener` in a thread
   and feed bytes from existing erly-trace-events fixtures
   through the framing reader; full live integration with a
   `dbg:trace_port(ip, ...)` server requires spawning an
   Erlang escript and synchronising trace generation with
-  the client read. Engineering reason: the wire-format
+  the client read. *Engineering reason:* the wire-format
   oracle is already covered by erly-trace-events; the
   delta this crate adds is "buffered framing from a Read
   source," and that is exercised end-to-end via the
@@ -298,10 +310,11 @@ panics on user input or socket bytes.
    pattern would mirror `gen-trace-events-fixtures` with an
    Erlang escript that runs `dbg:trace_port(ip, ...)` and
    captures the wire bytes via a small client.
-3. **Async wrapper crate.** The `tokio` / `async-std`
-   question across erly (open question 3 in plan.md) is
-   not specific to this crate but will surface here when a
-   long-running server caller arrives.
+3. **Async wrapper crate.** Resolved in favour of tokio: the
+   async wrapper is `erly-trace-tokio`, which drives this
+   crate inside `tokio::task::spawn_blocking`. A native
+   async-`Read` adapter (no `spawn_blocking`) remains
+   deferred; see *Out of scope*.
 
 ## Notes on design choices
 
