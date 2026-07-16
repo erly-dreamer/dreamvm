@@ -965,6 +965,37 @@ impl PendingDistLinkExit {
     }
 }
 
+/// One queued inbound distribution relationship that lost to process exit.
+///
+/// OTP admits `DOP_LINK` and `DOP_MONITOR_P` into the target's signal queue.
+/// When the target begins exiting before it handles that signal, the peer must
+/// receive `noproc`, not the target's exit reason. The daemon drains these
+/// exact records before the ordinary exit fanout so it can remove only the
+/// not-yet-established connection-table entry.
+///
+/// OTP source: `erts_proc_sig_handle_exit` in
+/// `erts/emulator/beam/erl_proc_sig_queue.c` (the queued `MONITOR` and `LINK`
+/// arms), and the `DOP_LINK` / `DOP_MONITOR_P` handlers in `dist.c`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingDistRelationshipNoproc {
+    /// A remote process tried to link to the exiting local process.
+    Link {
+        /// The exiting local link target.
+        local: ErlPid,
+        /// The remote process that requested the link.
+        remote: ErlPid,
+    },
+    /// A remote process tried to monitor the exiting local process.
+    Monitor {
+        /// The exiting local monitor target.
+        local: ErlPid,
+        /// The remote process that requested the monitor.
+        watcher: ErlPid,
+        /// The exact connection-owned monitor reference to retire.
+        ref_: ErlRef,
+    },
+}
+
 /// One pending outbound `DOP_UNLINK_ID` to a remote pid.
 ///
 /// Produced by `erlang:unlink/1` when the target pid lives on a remote node.
@@ -1596,6 +1627,11 @@ pub struct ProcessTable {
     /// [`ProcessTable::take_pending_dist_link_exits`].
     pub pending_dist_link_exits: Vec<PendingDistLinkExit>,
 
+    /// Exact queued remote link/monitor operations that must receive `noproc`
+    /// before the dying process's established relationships receive its actual
+    /// exit reason.
+    pub pending_dist_relationship_noprocs: Vec<PendingDistRelationshipNoproc>,
+
     /// Pending outbound `DOP_UNLINK_ID` requests accumulated by
     /// `erlang:unlink/1` when the target pid lives on a remote node. The link
     /// stays in the caller's `links` set until the inbound `UNLINK_ID_ACK`
@@ -1952,6 +1988,7 @@ impl ProcessTable {
             pending_dist_links: Vec::new(),
             pending_dist_exits: Vec::new(),
             pending_dist_link_exits: Vec::new(),
+            pending_dist_relationship_noprocs: Vec::new(),
             pending_dist_unlinks: Vec::new(),
             pending_dist_spawn_requests: Vec::new(),
             pending_dist_spawn_req_replies: Vec::new(),
@@ -2063,6 +2100,7 @@ impl ProcessTable {
             pending_dist_links: Vec::new(),
             pending_dist_exits: Vec::new(),
             pending_dist_link_exits: Vec::new(),
+            pending_dist_relationship_noprocs: Vec::new(),
             pending_dist_unlinks: Vec::new(),
             pending_dist_spawn_requests: Vec::new(),
             pending_dist_spawn_req_replies: Vec::new(),
@@ -2549,6 +2587,12 @@ impl ProcessTable {
     /// [`ProcessTable::exit_process`].
     pub fn take_pending_dist_link_exits(&mut self) -> Vec<PendingDistLinkExit> {
         std::mem::take(&mut self.pending_dist_link_exits)
+    }
+
+    /// Drain queued inbound distribution relationships that must receive an
+    /// exact `noproc` response before the ordinary local-exit fanout.
+    pub fn take_pending_dist_relationship_noprocs(&mut self) -> Vec<PendingDistRelationshipNoproc> {
+        std::mem::take(&mut self.pending_dist_relationship_noprocs)
     }
 
     /// Drain accumulated `PendingDistUnlink` entries. Daemon-side counterpart:
@@ -4081,6 +4125,15 @@ impl ProcessTable {
             match signal {
                 Signal::Link { from } => {
                     let from = from.into_inner();
+                    if !self.is_local_node(from.node()) {
+                        self.pending_dist_relationship_noprocs.push(
+                            PendingDistRelationshipNoproc::Link {
+                                local: pid.clone(),
+                                remote: from,
+                            },
+                        );
+                        continue;
+                    }
                     let noproc = Term::atom_indexed(
                         self.atom_table.intern("noproc").expect("atom table cap"),
                     );
@@ -4152,6 +4205,16 @@ impl ProcessTable {
                 Signal::UnlinkAck { .. } => {}
                 Signal::Monitor { ref_id, by } => {
                     let by = by.into_inner();
+                    if !self.is_local_node(by.node()) {
+                        self.pending_dist_relationship_noprocs.push(
+                            PendingDistRelationshipNoproc::Monitor {
+                                local: pid.clone(),
+                                watcher: by,
+                                ref_: ref_id,
+                            },
+                        );
+                        continue;
+                    }
                     let noproc = Term::atom_indexed(
                         self.atom_table.intern("noproc").expect("atom table cap"),
                     );
@@ -11072,6 +11135,51 @@ mod tests {
                             && *reason == Term::atom_indexed(t.atom_table().intern("noproc").expect("atom cap"))
                 )),
             "the queued monitor receives the target's terminal DOWN"
+        );
+    }
+
+    #[test]
+    fn exit_cleanup_queues_exact_noproc_for_remote_relationships() {
+        let mut t = table();
+        t.set_wire_node_alias(erly_symbols::Atom::known("dream@host"));
+        let target = t.spawn(SpawnOpts::default());
+        let remote_node = erly_symbols::Atom::known("peer@host");
+        let remote_linker = ErlPid::new(remote_node.clone(), 41, 0, 1);
+        let remote_watcher = ErlPid::new(remote_node, 42, 0, 1);
+        let monitor_ref =
+            ErlRef::new(remote_watcher.node().clone(), 1, &[79]).expect("valid monitor ref");
+        let target_process = t.get_mut(&target).expect("target is alive");
+        target_process.push_signal(Signal::Link {
+            from: Pid::new(remote_linker.clone()),
+        });
+        target_process.push_signal(Signal::Monitor {
+            ref_id: monitor_ref.clone(),
+            by: Pid::new(remote_watcher.clone()),
+        });
+
+        t.exit_process(
+            &target,
+            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+        );
+
+        assert_eq!(
+            t.take_pending_dist_relationship_noprocs(),
+            vec![
+                PendingDistRelationshipNoproc::Link {
+                    local: target.clone(),
+                    remote: remote_linker,
+                },
+                PendingDistRelationshipNoproc::Monitor {
+                    local: target.clone(),
+                    watcher: remote_watcher,
+                    ref_: monitor_ref,
+                },
+            ]
+        );
+        assert_eq!(
+            t.take_pending_dist_link_exits().len(),
+            1,
+            "the generic exit intent remains for already-established remote relationships"
         );
     }
 

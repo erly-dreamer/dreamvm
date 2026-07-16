@@ -1467,6 +1467,52 @@ impl PeerConnection {
         Ok(())
     }
 
+    /// Reply `noproc` to one inbound link that never became established.
+    ///
+    /// The exact connection-table pair is removed before the write so the
+    /// ordinary local-exit fanout cannot later send the process's actual exit
+    /// reason for the same queued operation. A failed write is resolved by
+    /// connection teardown rather than by reviving the retired relationship.
+    pub async fn send_queued_link_noproc(
+        &mut self,
+        local: &ErlPid,
+        remote: &ErlPid,
+        local_id: Option<&LocalNodeIdentity>,
+    ) -> Result<bool, DistError> {
+        let noproc = EtfTerm::Atom(
+            erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
+        );
+        let Some(message) = self.dist_links.take_exit(local, remote, noproc) else {
+            return Ok(false);
+        };
+        self.conn
+            .send(resolve_local_from(message, local_id))
+            .await?;
+        Ok(true)
+    }
+
+    /// Reply `noproc` to one inbound monitor that never became established.
+    ///
+    /// The monitor table supplies the original watched pid or registered name
+    /// and the remote watcher. Removing the ref before transport keeps the
+    /// later actual-reason fanout from observing the queued monitor.
+    pub async fn send_queued_monitor_noproc(
+        &mut self,
+        ref_: &ErlRef,
+        local_id: Option<&LocalNodeIdentity>,
+    ) -> Result<bool, DistError> {
+        let noproc = EtfTerm::Atom(
+            erly_symbols::Atom::from_utf8(b"noproc").expect("noproc is a valid atom"),
+        );
+        let Some(message) = self.dist_monitors.take_down(ref_, noproc) else {
+            return Ok(false);
+        };
+        self.conn
+            .send(resolve_local_from(message, local_id))
+            .await?;
+        Ok(true)
+    }
+
     /// Reply to an inbound `DOP_MONITOR_P` whose target pid is absent.
     ///
     /// Sends `DOP_MONITOR_P_EXIT reason=noproc` back to the remote watcher and
@@ -2532,6 +2578,11 @@ impl DistClient {
     ///
     /// `reason` is the exit reason already converted to ETF by the caller (the
     /// node coordinator, which owns the `ExitReason` -> `Term` -> ETF path).
+    /// A standalone caller that also drives a [`ProcessTable`] must first drain
+    /// [`ProcessTable::take_pending_dist_relationship_noprocs`] through
+    /// [`PeerConnection::send_queued_link_noproc`] and
+    /// [`PeerConnection::send_queued_monitor_noproc`]. `DreamNode` performs
+    /// that ordering automatically.
     ///
     /// # OTP citation
     ///
@@ -2611,6 +2662,112 @@ mod tests {
             crate::DEFAULT_DIST_BUF_BUSY_LIMIT,
         );
         (peer, server_connection)
+    }
+
+    #[tokio::test]
+    async fn queued_remote_relationships_receive_noproc_before_established_exit_fanout() {
+        use std::time::Duration;
+
+        let (mut peer, mut server_connection) = connected_test_peer().await;
+        let local_node: Atom = "client@127.0.0.1".parse().unwrap();
+        let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
+        let local = ErlPid::new(local_node.clone(), 40, 0, 0);
+        let queued_linker = ErlPid::new(remote_node.clone(), 51, 0, 2);
+        let established_linker = ErlPid::new(remote_node.clone(), 52, 0, 2);
+        let queued_watcher = ErlPid::new(remote_node.clone(), 53, 0, 2);
+        let established_watcher = ErlPid::new(remote_node.clone(), 54, 0, 2);
+        let queued_ref = ErlRef::new(remote_node.clone(), 2, &[61]).unwrap();
+        let established_ref = ErlRef::new(remote_node, 2, &[62]).unwrap();
+        let watched_name: Atom = "queued_name".parse().unwrap();
+        let local_id = LocalNodeIdentity::new("client@127.0.0.1", 1).unwrap();
+
+        peer.dist_links.insert(local.clone(), queued_linker.clone());
+        peer.dist_links
+            .insert(local.clone(), established_linker.clone());
+        peer.dist_monitors.insert_named(
+            queued_ref.clone(),
+            watched_name.clone(),
+            queued_watcher.clone(),
+        );
+        assert!(peer.dist_monitors.bind_named(&queued_ref, local.clone()));
+        peer.dist_monitors.insert(
+            established_ref.clone(),
+            local.clone(),
+            established_watcher.clone(),
+        );
+
+        assert!(
+            peer.send_queued_link_noproc(&local, &queued_linker, Some(&local_id))
+                .await
+                .unwrap()
+        );
+        assert!(
+            peer.send_queued_monitor_noproc(&queued_ref, Some(&local_id))
+                .await
+                .unwrap()
+        );
+        peer.notify_local_exit(
+            &local,
+            &EtfTerm::Atom("boom".parse().unwrap()),
+            Some(&local_id),
+        )
+        .await
+        .unwrap();
+
+        let mut messages = Vec::new();
+        for _ in 0..8 {
+            for event in server_connection
+                .poll_with_timeout(Duration::from_millis(250))
+                .await
+                .expect("poll relationship exits")
+            {
+                if let DistEvent::Message(message) = event {
+                    messages.push(*message);
+                }
+            }
+            if messages.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(messages.len(), 4, "one terminal control per relationship");
+
+        let is_atom = |term: &EtfTerm, expected: &str| matches!(term, EtfTerm::Atom(atom) if atom.as_str() == expected);
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            DistMessage::Exit { to, reason, .. }
+                if to == &queued_linker && is_atom(reason, "noproc")
+        )));
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            DistMessage::Exit { to, reason, .. }
+                if to == &established_linker && is_atom(reason, "boom")
+        )));
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            DistMessage::MonitorPExit {
+                from: MonitorTarget::Name(name),
+                to,
+                ref_,
+                reason,
+            } if name == &watched_name
+                && to == &queued_watcher
+                && ref_ == &queued_ref
+                && is_atom(reason, "noproc")
+        )));
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            DistMessage::MonitorPExit {
+                from: MonitorTarget::Pid(target),
+                to,
+                ref_,
+                reason,
+            } if target.id() == local.id()
+                && to == &established_watcher
+                && ref_ == &established_ref
+                && is_atom(reason, "boom")
+        )));
+        assert!(peer.dist_links.is_empty());
+        assert!(peer.dist_monitors.is_empty());
     }
 
     #[test]

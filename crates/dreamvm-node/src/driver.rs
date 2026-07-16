@@ -9,7 +9,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use dreamvm_process::{OffVmRemoteAction, OffVmRemoteChannelTarget};
+use dreamvm_process::{OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistRelationshipNoproc};
 use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Term};
 
@@ -57,6 +57,7 @@ impl DreamNode {
         flush_pending_dist_spawn_requests(self, scheduler).await;
         flush_pending_dist_spawn_req_replies(self, scheduler).await;
         flush_pending_dist_name_monitor_binds(self, scheduler);
+        flush_pending_dist_relationship_noprocs(self, scheduler).await;
         flush_pending_dist_link_exits(self, scheduler).await;
         flush_pending_dist_unlinks(self, scheduler).await;
         flush_pending_dist_noproc_replies(self, scheduler).await;
@@ -677,6 +678,36 @@ async fn flush_pending_dist_exits(node: &mut DreamNode, scheduler: &mut Schedule
                     "send_exit2 transport error; remote exit signal not delivered"
                 );
             }
+        }
+    }
+}
+
+/// Resolve queued inbound links and monitors with `noproc` before the generic
+/// local-exit fanout reads the same connection tables. OTP handles these
+/// queued relationship signals in `erts_proc_sig_handle_exit`; established
+/// relationships remain for the following actual-reason fanout.
+async fn flush_pending_dist_relationship_noprocs(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler
+        .process_table_mut()
+        .take_pending_dist_relationship_noprocs();
+    for entry in pending {
+        let result = match &entry {
+            PendingDistRelationshipNoproc::Link { local, remote } => {
+                node.send_queued_link_noproc(local, remote).await
+            }
+            PendingDistRelationshipNoproc::Monitor {
+                local: _,
+                watcher,
+                ref_,
+            } => node.send_queued_monitor_noproc(watcher, ref_).await,
+        };
+        if let Err(error) = result {
+            tracing::debug!(
+                target: "dreamvm_node::dist_exit",
+                relationship = ?entry,
+                %error,
+                "queued distribution relationship noproc transport failed"
+            );
         }
     }
 }

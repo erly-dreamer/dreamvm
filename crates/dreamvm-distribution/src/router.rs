@@ -30,8 +30,8 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{
-    DistSpawnOutcome, ExitReason, MonitorNodesOpts, MonitorObject, ProcessTable, RegName,
-    SeqTraceToken, signal_queue::Signal,
+    DistSpawnOutcome, ExitReason, MonitorNodesOpts, MonitorObject, PendingDistRelationshipNoproc,
+    ProcessTable, RegName, SeqTraceToken, signal_queue::Signal,
 };
 use dreamvm_resources::{
     DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject, DistMonitorRecipient,
@@ -1728,12 +1728,20 @@ pub fn apply_events_to_table(
 
             DistEvent::Link { to, from } => {
                 // `Signal::Link.from` is `dreamvm_term::Pid`.
-                let signal = Signal::Link { from };
+                let signal = Signal::Link { from: from.clone() };
                 // Already stripped at collect time; unwrap wrapper only.
                 let key = to.into_inner();
                 if let Some(proc) = table.get_mut(&key) {
                     proc.push_signal(signal);
                     table.pending_wakeups.push(key);
+                    outcome.delivered += 1;
+                } else {
+                    table.pending_dist_relationship_noprocs.push(
+                        PendingDistRelationshipNoproc::Link {
+                            local: key,
+                            remote: from.into_inner(),
+                        },
+                    );
                     outcome.delivered += 1;
                 }
             }

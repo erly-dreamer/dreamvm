@@ -268,6 +268,12 @@ belong above this layer. A `ProcessTable` may decide that a target is remote and
 emit a typed pending operation; it must not open a socket or block on transport
 work.
 
+Inbound distribution links and monitors remain queued signals until the local
+target handles them. If target exit wins first, the table emits an exact
+pending `noproc` outcome for that pair or reference. The node driver retires
+those connection records before it fans the target's actual exit reason out to
+relationships that were already established.
+
 Locally minted identities are normalized carefully when a value has made a wire
 round trip or the node has acquired a distributed name. Locality is determined
 from canonical node identity and creation semantics, not from string equality

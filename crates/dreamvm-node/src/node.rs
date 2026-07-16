@@ -3349,6 +3349,40 @@ impl DreamNode {
         }
     }
 
+    /// Send `DOP_EXIT` with reason `noproc` for one queued inbound link and
+    /// retire only that connection-table pair.
+    pub async fn send_queued_link_noproc(
+        &mut self,
+        local: &ErlPid,
+        remote: &ErlPid,
+    ) -> Result<bool, NodeCoordError> {
+        let local_id = self.local_identity();
+        let Some(peer) = self.pool.get_mut(remote.node().as_str()) else {
+            return Ok(false);
+        };
+        peer.conn
+            .send_queued_link_noproc(local, remote, local_id.as_ref())
+            .await
+            .map_err(NodeCoordError::Transport)
+    }
+
+    /// Send `DOP_MONITOR_P_EXIT` with reason `noproc` for one queued inbound
+    /// monitor and retire its exact connection-table reference.
+    pub async fn send_queued_monitor_noproc(
+        &mut self,
+        watcher: &ErlPid,
+        ref_: &ErlRef,
+    ) -> Result<bool, NodeCoordError> {
+        let local_id = self.local_identity();
+        let Some(peer) = self.pool.get_mut(watcher.node().as_str()) else {
+            return Ok(false);
+        };
+        peer.conn
+            .send_queued_monitor_noproc(ref_, local_id.as_ref())
+            .await
+            .map_err(NodeCoordError::Transport)
+    }
+
     // -----------------------------------------------------------------------
     // Poll (drive receive loop)
     // -----------------------------------------------------------------------

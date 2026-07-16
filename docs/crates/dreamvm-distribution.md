@@ -70,6 +70,14 @@ its own. Connection teardown also exposes every inbound monitor's local target
 and reference so the coordinator can remove stale `monitors_in` relationships;
 the remote watcher is gone and receives no notification.
 
+An inbound link or monitor is recorded before its process signal reaches the
+owning scheduler. If that queued signal loses to an older process exit, the
+connection removes the exact pair or reference and sends `noproc`. Only the
+records left afterward participate in the ordinary actual-reason exit fanout.
+`DreamNode` drains that ordering automatically. A direct `ProcessTable` driver
+must drain `take_pending_dist_relationship_noprocs` and call the matching
+`PeerConnection` helpers before `notify_local_exit`.
+
 The local side of a connection's link and monitor tables is keyed by a pid's
 `(id, serial)`. A process can enter through an inbound wire message under the
 registered node name or through the scheduler under its internal node name;

@@ -254,6 +254,11 @@ cleanup and sends reverse exit and monitor signals to remote peers.
 `flush_local_link_exit` is the narrower form used when the scheduler already
 performed local cleanup.
 
+The scheduler can also report inbound links and monitors that were queued but
+not established before exit. The drive step resolves those exact relationships
+with `noproc` first, then runs the ordinary exit fanout for the connection
+records that remain.
+
 Peer creations are tracked across reconnects, but cleanup follows physical
 connection ownership rather than creation alone. Replacing a pooled connection
 retires its links and monitors even when the new handshake reports the same

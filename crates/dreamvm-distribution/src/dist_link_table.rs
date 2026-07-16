@@ -124,6 +124,31 @@ impl DistLinkTable {
             .collect()
     }
 
+    /// Remove one exact link and build its link-exit control message.
+    ///
+    /// Used when an inbound `DOP_LINK` was admitted to a local process's
+    /// signal queue but lost to an older exit. OTP removes that exact
+    /// distribution link and replies with `noproc` before established links
+    /// receive the process's actual exit reason.
+    pub fn take_exit(
+        &mut self,
+        local_pid: &ErlPid,
+        remote_pid: &ErlPid,
+        reason: EtfTerm,
+    ) -> Option<DistMessage> {
+        let index = self
+            .links
+            .iter()
+            .position(|(local, remote)| same_local_pid(local, local_pid) && remote == remote_pid)?;
+        let (local, remote) = self.links.swap_remove(index);
+        Some(DistMessage::Exit {
+            from: local,
+            to: remote,
+            reason,
+            trace_token: None,
+        })
+    }
+
     /// The local-side exit notifications to deliver when this connection drops.
     ///
     /// Links are symmetric: every `(local, remote)` pair recorded over this
@@ -263,6 +288,23 @@ impl DistMonitorTable {
                 reason: reason.clone(),
             })
             .collect()
+    }
+
+    /// Remove one exact inbound monitor and build its terminal control message.
+    ///
+    /// The connection record retains the original pid-or-name target, so a
+    /// queued registered-name monitor can echo that name in
+    /// `DOP_MONITOR_P_EXIT` even though the process signal carries only the
+    /// reference and watcher pid.
+    pub fn take_down(&mut self, ref_: &ErlRef, reason: EtfTerm) -> Option<DistMessage> {
+        let index = self.monitors.iter().position(|entry| &entry.ref_ == ref_)?;
+        let entry = self.monitors.swap_remove(index);
+        Some(DistMessage::MonitorPExit {
+            from: entry.wire_target,
+            to: entry.remote_watcher,
+            ref_: entry.ref_,
+            reason,
+        })
     }
 
     /// Snapshot local monitor relationships to remove when this connection

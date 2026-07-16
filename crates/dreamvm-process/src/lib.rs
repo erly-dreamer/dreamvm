@@ -99,7 +99,8 @@ pub use table::{
     DistExitTarget, DistSendTarget, DistSpawnOutcome, DistSpawnReplyState, FastSend, LocalPidKey,
     NameRegError, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor,
     PendingDistExit, PendingDistLink, PendingDistLinkExit, PendingDistMonitor,
-    PendingDistNameMonitorBind, PendingDistSend, PendingDistSpawnReply, PendingDistSpawnRequest,
-    PendingDistUnlink, PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor,
-    ProcessSnapshot, ProcessTable, RegName, SendError, SpawnLimitError,
+    PendingDistNameMonitorBind, PendingDistRelationshipNoproc, PendingDistSend,
+    PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
+    PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, ProcessSnapshot,
+    ProcessTable, RegName, SendError, SpawnLimitError,
 };

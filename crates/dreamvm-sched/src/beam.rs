@@ -4956,10 +4956,11 @@ mod tests {
         );
     }
 
-    /// `apply_dist_events` with `DistEvent::Link` to a dead pid is a silent
-    /// no-op.
+    /// `apply_dist_events` with `DistEvent::Link` to a dead pid parks an exact
+    /// `noproc` response for the daemon.
     #[test]
-    fn apply_link_dead_target_is_noop() {
+    fn apply_link_dead_target_queues_noproc_response() {
+        use dreamvm_process::PendingDistRelationshipNoproc;
         use dreamvm_term::Pid as DreamPid;
 
         let atom_table = AtomTable::default();
@@ -4972,13 +4973,22 @@ mod tests {
         sched.process_table_mut().take_pending_wakeups();
 
         sched.apply_dist_events(vec![DistEvent::Link {
-            to: DreamPid::new(dead),
-            from: DreamPid::new(from),
+            to: DreamPid::new(dead.clone()),
+            from: DreamPid::new(from.clone()),
         }]);
 
         assert!(
             sched.process_table_mut().take_pending_wakeups().is_empty(),
             "Link to dead pid must not record a wakeup"
+        );
+        assert_eq!(
+            sched
+                .process_table_mut()
+                .take_pending_dist_relationship_noprocs(),
+            vec![PendingDistRelationshipNoproc::Link {
+                local: dead,
+                remote: from,
+            }]
         );
     }
 

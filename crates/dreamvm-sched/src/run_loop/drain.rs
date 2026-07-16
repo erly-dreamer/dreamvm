@@ -18,9 +18,10 @@ use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::{MonitorObject, Signal, SystemTaskKind};
 use dreamvm_process::{
     ExitReason, FiberCallTarget, FiberDeliver, FiberPark, MailboxAwaitResolution, MailboxAwaitState,
-    MonitorRef, MsgToken, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistLink,
-    PendingDistMonitor, PendingDistSpawnReply, PendingDistUnlink, PendingOffVmRemoteChannelMonitor,
-    ProcessStatus, RegName, SeqTraceToken, SpawnOpts,
+    MonitorRef, MsgToken, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor,
+    PendingDistLink, PendingDistMonitor, PendingDistRelationshipNoproc, PendingDistSpawnReply,
+    PendingDistUnlink, PendingOffVmRemoteChannelMonitor, ProcessStatus, RegName, SeqTraceToken,
+    SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{
@@ -4456,12 +4457,22 @@ impl Scheduler {
 
                 DistEvent::Link { to, from } => {
                     // `Signal::Link.from` is `dreamvm_term::Pid`.
-                    let signal = Signal::Link { from };
+                    let signal = Signal::Link { from: from.clone() };
                     // Already stripped at collect time; unwrap wrapper only.
                     let key = to.into_inner();
                     if let Some(proc) = self.kernel.table.get_mut(&key) {
                         proc.push_signal(signal);
                         self.kernel.table.pending_wakeups.push(key);
+                    } else {
+                        // OTP `dist.c`'s DOP_LINK arm replies with `noproc` when
+                        // the local target is already gone and retires the exact
+                        // connection-owned link entry.
+                        self.kernel.table.pending_dist_relationship_noprocs.push(
+                            PendingDistRelationshipNoproc::Link {
+                                local: key,
+                                remote: from.into_inner(),
+                            },
+                        );
                     }
                 }
 
