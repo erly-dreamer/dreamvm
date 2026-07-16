@@ -269,6 +269,7 @@ pub fn trace_session_free(session_term: &Term) -> bool {
     let vm = trace_vm();
     let mut map = vm.trace.write().unwrap();
     let removed = map.destroy(id);
+    let was_active = removed.is_some();
 
     // The four atomics count sessions, not individual MFAs. Pattern updates
     // maintain their 0->1 and 1->0 transitions while a session is live;
@@ -299,7 +300,7 @@ pub fn trace_session_free(session_term: &Term) -> bool {
     // we released it first, a racing update could increment before this path
     // decremented and leave an active session hidden behind a zero fast path.
     drop(map);
-    true
+    was_active
 }
 
 fn decrement_session_counter(counter: &AtomicU64) {
@@ -6006,6 +6007,10 @@ mod tests {
 
         // Destroy and verify gone.
         assert!(trace_session_free(&session));
+        assert!(
+            !trace_session_free(&session),
+            "destroying an inactive session returns false"
+        );
         {
             let vm = trace_vm();
             let map = vm.trace.read().unwrap();
