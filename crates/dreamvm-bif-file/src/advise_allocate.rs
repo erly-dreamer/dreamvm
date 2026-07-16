@@ -44,7 +44,7 @@
 //! `posix_fadvise(2)` and `fallocate(2)` can block (the latter writes zero
 //! extents, the former may evict cache); OTP marks both NIFs
 //! `ERL_NIF_DIRTY_JOB_IO_BOUND`. Both shims use `NativeOutcome::Trap(future)` via
-//! `spawn_blocking`, mirroring `sync_datasync.rs`.
+//! the shared blocking-worker helper, mirroring `sync_datasync.rs`.
 
 use std::fs::File;
 

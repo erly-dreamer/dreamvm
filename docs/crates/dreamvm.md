@@ -92,8 +92,10 @@ ordinary errors, not panics.
 
 `Vm::call` and `Vm::run_scheduled` execute synchronously on the calling thread.
 `Vm` enters its current-thread Tokio runtime so leaf async operations can find
-an ambient runtime handle. This facade is not the application embedding
-lifecycle and does not start a distributed node.
+an ambient runtime handle. Attributed blocking BIFs use that runtime's blocking
+pool and resume as scheduler traps; they do not occupy the calling scheduler
+thread. This facade is not the application embedding lifecycle and does not
+start a distributed node.
 
 Application-owned background execution, graceful shutdown, borrowed Tokio
 runtimes, multiple VM instances, Rust process homes, and application startup

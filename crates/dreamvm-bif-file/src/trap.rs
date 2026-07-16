@@ -1,19 +1,18 @@
-//! Shared dirty-I/O trap helper for the prim_file BIFs (NIF-4).
+//! Shared dirty-I/O trap helper for the `prim_file` BIFs.
 //!
 //! Two shapes, chosen by op cost:
 //!
 //! - **Long-blocking ops** (`sync`, `datasync`, `advise`, `allocate`, and
-//!   `pread`/`pwrite`) offload to the tokio blocking pool and PARK the process
-//!   on a trap ([`trap_io_cancellable`]) -- freeing the scheduler thread pays
-//!   for the park. `sync_datasync`, `advise_allocate`, and `pread_pwrite` each
-//!   carried a byte-identical `trap_io` helper before NIF-4; this module unifies
-//!   them onto one cancellable helper.
-//! - **Cheap, high-frequency ops** (`read_pos`'s `seek`/`truncate`) run INLINE
-//!   and NEVER park ([`run_io_inline`]). `read_pos` was always inline
-//!   (`block_in_place`); NIF-4 briefly folded it into the parking path, which
-//!   regressed DETS (thousands of small seeks -> per-op trap floor ~100x + a
-//!   mid-operation yield that diverged the on-disk layout from OTP). The inline
-//!   behavior is load-bearing, not drift.
+//!   `pread`/`pwrite`) offload to a worker and park the process on a trap
+//!   ([`trap_io_cancellable`]) -- freeing the scheduler thread pays for the
+//!   park. Tokio supplies its blocking pool when present; a no-runtime
+//!   scheduler drive uses a standard worker thread. `sync_datasync`,
+//!   `advise_allocate`, and `pread_pwrite` share this cancellable helper.
+//! - **Cheap, high-frequency ops** (`read_pos`'s `seek`/`truncate`) run inline
+//!   and do not park ([`run_io_inline`]). Parking these calls regressed DETS:
+//!   thousands of small seeks paid the trap handoff cost and yielded in the
+//!   middle of an operation, changing the on-disk layout from OTP. The inline
+//!   behavior is therefore deliberate.
 //!
 //! ## What "cancellable" adds
 //!
@@ -21,42 +20,41 @@
 //! and installs a [`CancelOnDrop`] guard on the trap future. When the parked
 //! process is killed the scheduler drops `pending_trap`, which drops the guard,
 //! which flips the token -- so a *checkpointing* closure bails promptly instead
-//! of squatting a pool thread to natural completion (see
+//! of occupying a worker until natural completion (see
 //! `dreamvm_resources::cancel` for the full lifecycle and the cooperative-only
 //! limit). The prim_file closures are single, uninterruptible syscalls, so they
-//! ignore the token; the plumbing exists for the dirty-CPU consumers (NIF-4
-//! macro codegen, `zstd`) that run long, checkpointable closures.
+//! ignore the token. Checkpointable native work uses the same cancellation
+//! primitive for longer closures.
 //!
-//! ## BEAM deviation (documented, differential-excluded)
+//! ## Exit interruption behavior
 //!
-//! When an exit signal interrupts a trap-parked process mid-op
-//! (`dreamvm-sched`'s `interrupt_trap_with_exit_signal`), DREAM abandons the op
-//! and delivers `{error, closed}` -- the shape a real socket/fd close yields --
-//! rather than OTP's "deliver the op's result to a `trap_exit` survivor." Kept
-//! for signal promptness; NIF-4's cancel-on-drop makes the abandoned closure's
-//! pool thread reclaim promptly. Excluded from the differential suites.
+//! A fatal or direct exit polls a pending trap once before interruption. A
+//! completed operation keeps its real result; an operation that is still
+//! pending is abandoned and resolves as `{error, closed}`. Linked exits remain
+//! queued until the operation finishes, matching OTP ordering. The pending
+//! fatal/direct case is an explicit prompt-shutdown deviation described by ADR
+//! 0030 and excluded from the differential suites.
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
 use dreamvm_resources::cancel::{CancelOnDrop, CancelToken};
 use dreamvm_term::{OffHeapTerm, Term};
 
-/// Offload a blocking prim_file op to the tokio blocking pool behind a
-/// cancellable trap.
+/// Offload a blocking prim_file op to a worker behind a cancellable trap.
 ///
 /// `op` is the synchronous blocking work; it receives a [`CancelToken`] it may
 /// poll at checkpoints to bail early on cancellation. prim_file's closures are
 /// single syscalls and ignore it.
 ///
-/// - **Under the multi-thread daemon runtime + a scheduler slot** (see
-///   [`should_offload`]): the op runs on `spawn_blocking` and the process parks
-///   on [`NativeOutcome::Trap`]. The trap future owns a [`CancelOnDrop`] guard,
-///   so dropping it (process kill / exit-signal interrupt) cancels the token. A
-///   `JoinError` (the blocking closure panicked) resolves to `{error, closed}`.
-/// - **Otherwise** (no runtime -- escript/epp; a current-thread `run_scheduled`
-///   drive; or an off-slot unit test): the op runs synchronously on the current
-///   thread with a never-cancelled token and returns directly via
-///   [`NativeOutcome::Return`]. No tokio runtime is required.
+/// - **Under a scheduler slot**: the process parks on
+///   [`NativeOutcome::Trap`]. Tokio-backed drives use `spawn_blocking` for both
+///   runtime flavors; a drive without Tokio uses a named standard worker. The
+///   trap future owns a [`CancelOnDrop`] guard, so dropping it (process kill /
+///   exit-signal interrupt) cancels the token. A worker panic or failure to
+///   create the standard worker resolves to `{error, closed}`.
+/// - **Outside a scheduler slot** (focused unit tests and native re-entry): the
+///   op runs synchronously on the current thread with a never-cancelled token
+///   and returns directly via [`NativeOutcome::Return`].
 pub(crate) fn trap_io_cancellable<F>(op: F) -> Result<NativeOutcome, Exception>
 where
     F: FnOnce(CancelToken) -> Term + Send + 'static,
@@ -70,8 +68,8 @@ where
     )
 }
 
-/// A cancellable dirty-I/O trap that SPLITS the blocking op from the result-term
-/// BUILD (task #47 / #53).
+/// A cancellable dirty-I/O trap that separates the blocking operation from
+/// result-term construction.
 ///
 /// `op` runs the blocking I/O on the pool and yields plain data `T`; `build`
 /// maps it into the `{ok, _}` / `{error, _}` term at resume, in-slot (via
@@ -90,34 +88,25 @@ where
     F: FnOnce(CancelToken) -> T + Send + 'static,
     B: FnOnce(T) -> Term + Send + 'static,
 {
-    // Offload to the blocking pool ONLY under the multi-thread daemon runtime
-    // AND a scheduler slot. The interp runs in three drive modes:
-    //   - no runtime (escript / dream_erl / epp): sync -- there's no reactor.
-    //   - current-thread runtime driven by a manual poll loop (the embedded
-    //     `Vm::run_scheduled` facade): sync -- a current-thread drive does not
-    //     pump the blocking pool, so a `spawn_blocking` trap never resolves
-    //     there, and with only one thread there is nothing to free anyway.
-    //   - multi-thread daemon runtime: OFFLOAD -- free the scheduler thread so
-    //     other BEAM processes run concurrently while the op blocks.
-    // The gate collapses the first two into "run inline" and only the third into
-    // "trap"; the attribution check keeps an off-slot caller (a unit test with a
-    // multi-thread runtime but no scheduler to resume the trap) synchronous. See
-    // `docs/crates/dreamvm-bif-zstd.md` for the rule.
-    if on_multi_thread_runtime() && async_bif::owning_pid_attribution().is_some() {
-        let handle = tokio::runtime::Handle::current();
+    // Genuine blocking work never runs inline under a scheduler attribution.
+    // The shared slot helper selects Tokio's blocking pool for either runtime
+    // flavor or a standard worker when no runtime handle is present. The
+    // attribution check keeps an off-slot caller synchronous because no
+    // scheduler exists to retain and resume a trap.
+    if async_bif::owning_pid_attribution().is_some() {
         // Construct the `CancelOnDrop` guard OUTSIDE any async block so it is
         // captured into the trap future's state at creation, not on first poll.
         // The scheduler can drop `pending_trap` before it ever polls the future
         // (a kill that races ahead of the first resume poll); the guard must
         // already exist in that window so cancellation still fires (a
-        // checkpointing closure bails instead of squatting a pool thread -- the
-        // NIF-4 lifecycle). The shared `trap_blocking_slot` holds the guard in
-        // the `poll_fn` and threads the store-before-wake + slot-resolve.
+        // checkpointing closure bails instead of occupying a worker until
+        // natural completion -- the
+        // cancellation lifecycle). The shared `trap_blocking_slot` holds the
+        // guard in the `poll_fn` and threads the store-before-wake + slot-resolve.
         let token = CancelToken::new();
         let closure_token = token.clone();
         let guard = CancelOnDrop::new(token);
         Ok(dreamvm_bif_inet::trap_blocking_slot(
-            &handle,
             move || op(closure_token),
             guard,
             build,
@@ -128,31 +117,26 @@ where
     }
 }
 
-/// Whether we are running under a multi-thread tokio runtime (the daemon).
+/// Whether we are running under a multi-thread Tokio runtime.
 ///
-/// The gate for BOTH offload decisions:
-/// - [`trap_io_cancellable`] offloads+parks ONLY here (a current-thread drive
-///   does not pump the blocking pool, so a `spawn_blocking` trap would never
-///   resolve, and with one thread there is nothing to free). Shared rule with
-///   the `#[bif(schedule="dirty_*")]` macro shim.
-/// - [`run_io_inline`] uses it to choose `block_in_place` (valid only on a
-///   multi-thread runtime) vs a direct sync call.
+/// Used only by [`run_io_inline`] to choose `block_in_place` (valid only on a
+/// multi-thread runtime) versus a direct synchronous call.
 fn on_multi_thread_runtime() -> bool {
     tokio::runtime::Handle::try_current()
         .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
         .unwrap_or(false)
 }
 
-/// Run a CHEAP, high-frequency blocking op INLINE -- never parking the BEAM
-/// process on a trap.
+/// Run a cheap, high-frequency blocking operation inline without parking the
+/// BEAM process on a trap.
 ///
 /// This is the correct shape for `read_pos`'s `seek`/`truncate` (and any op that
 /// fires thousands of times in a tight loop, e.g. DETS random access): parking
-/// each one on a `spawn_blocking` trap would (a) pay the per-op trap floor
-/// ~100x, and (b) YIELD the process mid-operation so file writes interleave
-/// differently from OTP -- diverging the on-disk layout. Only genuinely
-/// long-blocking ops (fsync, copy, sendfile, fadvise/fallocate) earn the park;
-/// those keep using [`trap_io_cancellable`].
+/// each one on a `spawn_blocking` trap would pay the per-operation handoff and
+/// yield the process mid-operation, allowing file writes to interleave
+/// differently from OTP. Longer operations such as `fsync`, `copy`,
+/// `sendfile`, `fadvise`, and `fallocate` keep using
+/// [`trap_io_cancellable`].
 ///
 /// On a multi-thread runtime the op runs under `block_in_place` so a slow disk
 /// syscall does not starve the tokio event loop; off it (`Vm::run_scheduled`'s
@@ -175,8 +159,12 @@ where
 mod tests {
     use super::*;
     use erly_symbols::Atom;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
     fn test_pid() -> dreamvm_term::Pid {
@@ -188,12 +176,94 @@ mod tests {
         Term::atom(Atom::from_utf8(b"ok").expect("atom"))
     }
 
-    /// The NIF-4 correctness gate.
-    ///
+    type Trap = Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>>;
+
+    fn poll_without_async_driver(mut trap: Trap) -> Result<Term, Exception> {
+        let waker = std::task::Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match trap.as_mut().poll(&mut context) {
+                Poll::Ready(result) => return result,
+                Poll::Pending if Instant::now() < deadline => std::thread::yield_now(),
+                Poll::Pending => panic!("blocking trap did not complete"),
+            }
+        }
+    }
+
+    fn prove_attributed_blocking_work_traps(current_thread_runtime: bool) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let accounting = Arc::new(
+            dreamvm_resources::blocking_pool::BlockingPoolAccounting::with_known_pool_size(1),
+        );
+        let caller_accounting = Arc::clone(&accounting);
+
+        let caller = std::thread::spawn(move || {
+            async_bif::set_current_pid(test_pid());
+            dreamvm_resources::blocking_pool::set_current(caller_accounting);
+            let runtime = current_thread_runtime.then(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("build current-thread runtime")
+            });
+            let op = move |_token| {
+                entered_tx.send(()).expect("report worker entry");
+                release_rx.recv().expect("release blocking worker");
+                ok_term()
+            };
+            let outcome = match runtime.as_ref() {
+                Some(runtime) => {
+                    // This is the embedded shape: a current-thread runtime is
+                    // entered on the scheduler's ordinary OS thread.
+                    let _entered = runtime.enter();
+                    trap_io_cancellable(op)
+                }
+                None => trap_io_cancellable(op),
+            }
+            .expect("attributed blocking op is accepted");
+            returned_tx.send(()).expect("report helper return");
+
+            let result = match outcome {
+                NativeOutcome::Trap(trap) => poll_without_async_driver(trap)
+                    .map_err(|error| format!("blocking trap raised: {error:?}"))
+                    .map(|term| term == ok_term()),
+                other => Err(format!("attributed blocking op returned inline: {other:?}")),
+            };
+
+            dreamvm_resources::blocking_pool::clear_current();
+            async_bif::clear_current_pid();
+            result_tx.send(result).expect("report trap result");
+        });
+
+        let returned_before_release = returned_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let body_started = entered_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let tracked_while_blocked = accounting.in_flight() == 1;
+        release_tx.send(()).expect("release blocking worker");
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocking trap completes after release");
+        caller.join().expect("blocking trap caller exits");
+
+        assert!(
+            returned_before_release,
+            "blocking file helper occupied its attributed scheduler slot"
+        );
+        assert!(body_started, "blocking file worker did not start");
+        assert!(
+            tracked_while_blocked,
+            "blocking file worker bypassed per-VM accounting"
+        );
+        assert!(result.expect("blocking trap succeeds"));
+        assert_eq!(accounting.in_flight(), 0);
+    }
+
     /// Many processes each parked on a dirty, *checkpointing* closure are all
     /// killed at once (their trap futures dropped, exactly as the scheduler does
     /// on `pending_trap = None`). Every closure must observe cancellation and
-    /// bail -- NOT run to natural completion squatting a blocking-pool thread --
+    /// bail rather than occupy a blocking-pool thread until natural completion,
     /// and the pool must drain promptly afterwards.
     ///
     /// Without the cancel-on-drop token, the closures spin to their (multi-
@@ -274,7 +344,7 @@ mod tests {
         );
 
         // Prompt-drain proof: the blocking pool is free again, so a fresh
-        // offload runs without queueing behind squatting closures.
+        // offload runs without queueing behind cancelled closures.
         let drain_start = Instant::now();
         tokio::task::spawn_blocking(|| ())
             .await
@@ -285,49 +355,96 @@ mod tests {
         );
     }
 
-    /// Regression: the SYNCHRONOUS no-runtime interp mode (escript / dream_erl /
-    /// epp) stamps `owning_pid_attribution()` = `Some` but has NO tokio runtime.
-    /// Gating the trap on attribution alone and calling `Handle::current()`
-    /// panics there ("there is no reactor running"); it must gate on
-    /// `try_current()` and fall back to running the op synchronously. This is a
-    /// fast local guard for the invariant the dreamvm-crate `beam_lib_epp` tests
-    /// exercise end to end.
     #[test]
-    fn attributed_but_no_runtime_runs_synchronously() {
-        // Attribution Some (as under a scheduler slot) but this is a plain test
-        // thread with no tokio runtime -- the no-runtime mode's shape.
-        async_bif::set_current_pid(test_pid());
-
-        let outcome = trap_io_cancellable(move |token| {
-            assert!(
-                !token.is_cancelled(),
-                "sync path hands a never-cancelled token"
-            );
-            ok_term()
-        })
-        .expect("must not error");
-
-        match outcome {
-            NativeOutcome::Return(t) => assert_eq!(t, ok_term()),
-            other => panic!("no-runtime mode must run synchronously, got {other:?}"),
-        }
-
-        async_bif::clear_current_pid();
+    fn attributed_current_thread_runtime_returns_before_blocking_body() {
+        prove_attributed_blocking_work_traps(true);
     }
 
-    /// #52 prompt-resume seam: a completing cancellable file trap must poke the
-    /// socket-delivery waker so an idle-parked scheduler resumes it within one
-    /// loop trip instead of waiting out the `park_for_io(10)` backstop.
+    #[test]
+    fn attributed_no_runtime_returns_before_blocking_body() {
+        prove_attributed_blocking_work_traps(false);
+    }
+
+    #[test]
+    fn dropping_no_runtime_trap_cancels_standard_worker() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let worker_entered = Arc::clone(&entered);
+        let worker_observed = Arc::clone(&observed);
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_io_cancellable(move |token| {
+            worker_entered.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if token.is_cancelled() {
+                    worker_observed.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            ok_term()
+        })
+        .expect("no-runtime attributed op traps");
+        async_bif::clear_current_pid();
+        let trap = match outcome {
+            NativeOutcome::Trap(trap) => trap,
+            other => panic!("expected no-runtime Trap, got {other:?}"),
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "standard worker did not start"
+        );
+        drop(trap);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !observed.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "dropping the trap did not cancel its standard worker"
+        );
+    }
+
+    #[test]
+    fn no_runtime_worker_panic_keeps_closed_error_shape() {
+        async_bif::set_current_pid(test_pid());
+        let outcome =
+            trap_io_cancellable(move |_token| -> Term { panic!("injected file worker panic") })
+                .expect("no-runtime attributed op traps");
+        async_bif::clear_current_pid();
+        let trap = match outcome {
+            NativeOutcome::Trap(trap) => trap,
+            other => panic!("expected no-runtime Trap, got {other:?}"),
+        };
+        let term = poll_without_async_driver(trap).expect("worker panic returns closed value");
+        let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
+            panic!("expected {{error, closed}}, got {term:?}");
+        };
+        assert_eq!(elements.len(), 2);
+        let dreamvm_term::ReprView::Atom(kind) = elements[0].view() else {
+            panic!("expected error atom, got {:?}", elements[0]);
+        };
+        let dreamvm_term::ReprView::Atom(reason) = elements[1].view() else {
+            panic!("expected closed atom, got {:?}", elements[1]);
+        };
+        assert_eq!(kind.atom().as_str(), "error");
+        assert_eq!(reason.atom().as_str(), "closed");
+    }
+
+    /// A completing cancellable file trap must poke the socket-delivery waker
+    /// so an idle scheduler resumes it within one loop trip instead of waiting
+    /// out the `park_for_io(10)` backstop.
     ///
-    /// The socket trap path fires `socket_delivery::waker()` on completion; the
-    /// pre-#52 file/pg producers fired nothing, so a file trap that completed
-    /// while the scheduler was idle-parked waited up to the full 10 ms park
-    /// interval before `resume_completed_traps` re-polled it (a latency gap, NOT
-    /// the "wedges forever" the eval-path doc posited -- a tokio `JoinHandle`
-    /// does NOT latch on re-poll in the pinned tokio, and every park path is
-    /// bounded; see the run doc). Routing file traps through the shared
-    /// slot+wake helper closes the gap. RED before the fix (no wake ever fires),
-    /// GREEN after.
+    /// The socket trap path fires `socket_delivery::waker()` on completion. A
+    /// file trap that does not fire it can wait for the scheduler's bounded
+    /// 10 ms park interval before `resume_completed_traps` polls again. The
+    /// shared slot-and-wake helper avoids that latency.
     ///
     /// The trap arms on this test thread, so `socket_delivery::waker()` shares
     /// this thread's fallback registry's callback list -- registering the
@@ -371,7 +488,7 @@ mod tests {
         assert!(
             fired.load(Ordering::SeqCst),
             "a completing file trap must poke the socket-delivery waker so a \
-             parked scheduler resumes it promptly (pre-#52 no wake fired)"
+             parked scheduler resumes it promptly"
         );
 
         async_bif::clear_current_pid();

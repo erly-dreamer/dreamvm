@@ -1,14 +1,14 @@
 //! Trap-completion helpers shared by networking, file, and process-group BIFs.
 //!
 //! A wait-bearing native operation must not block a scheduler thread. It runs
-//! on the Tokio runtime and returns `NativeOutcome::Trap`; the interpreter
-//! parks the calling process and resumes it when the trap resolves.
+//! on a runtime or blocking worker and returns `NativeOutcome::Trap`; the
+//! interpreter parks the calling process and resumes it when the trap resolves.
 //!
 //! Every producer follows one completion rule: store the result, then wake the
 //! scheduler. The trap future resolves from the shared result slot rather than
-//! from the Tokio join handle, so a scheduler awakened for that completion
-//! always observes the stored value. A task that panics or is aborted without
-//! filling the slot resolves through the caller-supplied `dead` result.
+//! from the producer handle, so a scheduler awakened for that completion always
+//! observes the stored value. A task or thread that ends without filling the
+//! slot resolves through the caller-supplied `dead` result.
 //!
 //! [`trap_io_build`] also separates host work from BEAM term construction.
 //! The worker returns owned Rust data; the resumed process builds the final
@@ -92,6 +92,20 @@ fn poll_slot<T>(slot: &Mutex<Option<T>>, is_finished: impl Fn() -> bool) -> Slot
     SlotPoll::Pending
 }
 
+enum TrapProducer {
+    Tokio(tokio::task::JoinHandle<()>),
+    Thread(std::thread::JoinHandle<()>),
+}
+
+impl TrapProducer {
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Tokio(handle) => handle.is_finished(),
+            Self::Thread(handle) => handle.is_finished(),
+        }
+    }
+}
+
 /// Build the trap future that resolves off `slot` (the anti-latch core).
 ///
 /// `build` maps the slot payload into the resume term and runs HERE -- inside
@@ -104,7 +118,7 @@ fn poll_slot<T>(slot: &Mutex<Option<T>>, is_finished: impl Fn() -> bool) -> Slot
 /// preserved for the dirty-CPU checkpointing closures.
 fn finish_slot_trap<T, B>(
     slot: Arc<Mutex<Option<T>>>,
-    join_handle: tokio::task::JoinHandle<()>,
+    producer: TrapProducer,
     guard: Option<CancelOnDrop>,
     build: B,
     dead: fn() -> TrapResult,
@@ -123,7 +137,7 @@ where
         // This mirrors the pre-consolidation `let _guard = guard;` an async
         // block held across the await point.
         let _keep_guard = &guard;
-        match poll_slot(&slot, || join_handle.is_finished()) {
+        match poll_slot(&slot, || producer.is_finished()) {
             SlotPoll::Ready(data) => {
                 let build = build.take().expect("trap build consumed twice");
                 Poll::Ready(build(data))
@@ -190,7 +204,13 @@ where
             store_and_wake(&store, &wake, data);
         });
         tracing::trace!(target: "dreamvm_resources::trap", "trap_future_armed");
-        Ok(finish_slot_trap(slot, join_handle, None, build, dead))
+        Ok(finish_slot_trap(
+            slot,
+            TrapProducer::Tokio(join_handle),
+            None,
+            build,
+            dead,
+        ))
     } else {
         // Off-slot (unit test / HO-BIF re-entry): drive synchronously + build.
         match build(handle.block_on(io)) {
@@ -201,21 +221,19 @@ where
 }
 
 /// Drive a blocking closure as a trap behind the slot+wake seam and a
-/// [`CancelOnDrop`] guard -- the `spawn_blocking` arm for `prim_file`.
+/// [`CancelOnDrop`] guard -- the worker arm for `prim_file`.
 ///
-/// The caller (`dreamvm-bif-file`) owns the runtime-flavour gate, the
-/// `CancelToken` creation (threaded into `op`), and the inline fallback; it
-/// reaches this only on the multi-thread-daemon offload arm, where `handle` is
-/// the current runtime. `op` runs on `spawn_blocking`; its result flows through
-/// `build` at resume (identity for single-result ops, an in-slot list cons for
-/// `pread/2`). `guard` is dropped with the trap future, cancelling the token so
-/// a checkpointing closure bails on a process kill.
-pub fn trap_blocking_slot<T, OP, B>(
-    handle: &tokio::runtime::Handle,
-    op: OP,
-    guard: CancelOnDrop,
-    build: B,
-) -> NativeOutcome
+/// `op` runs on Tokio's blocking pool when a runtime handle is present,
+/// including a current-thread runtime. Without a Tokio handle it runs on a
+/// named standard worker thread. Both producers use the same result slot,
+/// completion wake, per-VM blocking-pool accounting, and dead-producer
+/// `{error, closed}` result. Failure to create the standard worker resolves the
+/// trap through that same dead-producer result without running `op`.
+///
+/// `build` runs at resume (identity for single-result ops, an in-slot list cons
+/// for `pread/2`). `guard` is dropped with the trap future, cancelling the token
+/// so a checkpointing closure bails on a process kill.
+pub fn trap_blocking_slot<T, OP, B>(op: OP, guard: CancelOnDrop, build: B) -> NativeOutcome
 where
     T: Send + 'static,
     OP: FnOnce() -> T + Send + 'static,
@@ -225,15 +243,36 @@ where
     let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
     let store = Arc::clone(&slot);
     let blocking_pool = dreamvm_resources::blocking_pool::current();
-    let join_handle = handle.spawn_blocking(move || {
+    let work = move || {
         dreamvm_resources::blocking_pool::run_tracked(blocking_pool.as_deref(), move || {
             store_and_wake(&store, &wake, op())
         })
-    });
+    };
+    let producer = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => TrapProducer::Tokio(handle.spawn_blocking(work)),
+        Err(_) => match std::thread::Builder::new()
+            .name(String::from("dreamvm-blocking-trap"))
+            .spawn(work)
+        {
+            Ok(handle) => TrapProducer::Thread(handle),
+            Err(error) => {
+                tracing::warn!(
+                    target: "dreamvm_resources::trap",
+                    %error,
+                    "could not create blocking trap worker; resolving as closed"
+                );
+                let trap: TrapFuture = Box::pin(async move {
+                    let _guard = guard;
+                    closed_dead()
+                });
+                return NativeOutcome::Trap(trap);
+            }
+        },
+    };
     tracing::trace!(target: "dreamvm_resources::trap", "trap_blocking_armed");
     finish_slot_trap(
         slot,
-        join_handle,
+        producer,
         Some(guard),
         move |t| Ok(build(t)),
         closed_dead,

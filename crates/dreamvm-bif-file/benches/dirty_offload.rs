@@ -1,4 +1,4 @@
-//! B5 diagnostic bench for the NIF-4 dirty-scheduler trap spine.
+//! Measures the cost of handing blocking file work to a worker.
 //!
 //! Self-relative guidance numbers, NOT a pass/fail gate. Three questions a
 //! dirty-BIF author needs answered:
@@ -18,10 +18,12 @@
 //!    thread free wins. Measured here as inline compute at a few work sizes so
 //!    the crossover can be read against the round-trip floor.
 //!
-//! These mirror `trap_io_cancellable`'s two arms (trap vs synchronous) using the
-//! public `CancelToken` + `tokio::task::spawn_blocking`; the crate-internal
+//! These compare the Tokio-backed trap arm with direct synchronous work using
+//! the public `CancelToken` + `tokio::task::spawn_blocking`; the crate-internal
 //! wrapper adds only a token clone and a `CancelOnDrop`, both negligible against
-//! the spawn_blocking handoff.
+//! the spawn_blocking handoff. Scheduler-safety tests cover the no-runtime
+//! standard-thread fallback; this benchmark measures only the Tokio-backed
+//! implementation.
 
 use std::hint::black_box;
 use std::time::Duration;

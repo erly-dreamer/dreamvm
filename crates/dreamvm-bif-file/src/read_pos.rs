@@ -21,15 +21,13 @@
 //!   Truncates the file at the current seek position. OTP reference:
 //!   `prim_file.erl:265` `truncate/1` -> `truncate_nif/1`.
 //!
-//! ## Async dispatch
+//! ## Scheduler behavior
 //!
-//! All three may block on slow/remote storage. They follow the established
-//! `NativeOutcome::Trap(future)` pattern from `sendfile.rs` / `copy.rs`:
-//! the I/O work is offloaded to the tokio blocking pool so the scheduler
-//! thread is not wedged.
-//!
-//! The off-slot path (unit tests without a scheduler) drives the future
-//! synchronously via `block_on`.
+//! These frequent raw-handle operations stay synchronous. `position/2` and
+//! `truncate/1` use the shared inline path, which applies `block_in_place` only
+//! under a multithreaded Tokio runtime. Parking every small DETS seek yielded
+//! mid-operation and changed its on-disk layout, so this is deliberately
+//! separate from the long-blocking dirty-I/O operations in `trap.rs`.
 
 use std::fs::File;
 
@@ -266,10 +264,6 @@ fn blocking_truncate(file: &File) -> Term {
         Err(e) => error_term(errno_to_atom(e)),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Async dispatch helper
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Term constructors

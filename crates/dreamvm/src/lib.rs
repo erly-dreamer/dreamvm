@@ -369,11 +369,11 @@ pub struct Vm {
     /// That makes `Handle::current()` resolve while keeping the executing
     /// thread a non-worker thread, where `block_on` is valid.
     ///
-    /// A `current_thread` runtime is sufficient because this facade does not
-    /// spawn work onto a Tokio worker pool. Each async BIF drives its own leaf
-    /// future on the scheduler thread. `block_on` on a
-    /// `current_thread` runtime entered via its `Handle` is valid on this
-    /// non-worker thread and drives the future inline.
+    /// A `current_thread` runtime is sufficient for async I/O because the
+    /// scheduler drives its leaf futures on this thread. Blocking BIF work uses
+    /// Tokio's separate blocking pool and resumes through the scheduler's trap
+    /// path. `block_on` on a `current_thread` runtime entered via its `Handle`
+    /// is valid on this non-worker thread and drives a future inline.
     runtime: tokio::runtime::Runtime,
     /// Code search path for lazy module loading in `run_scheduled`.
     ///

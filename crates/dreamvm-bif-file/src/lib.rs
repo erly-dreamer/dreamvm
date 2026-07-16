@@ -36,8 +36,9 @@
 //! `std::fs` and `rustix`; they never call `Handle::block_on` on a scheduler
 //! thread. Operations that may block for a long time, including `pread`,
 //! `pwrite`, `sync`, `datasync`, `advise`, `allocate`, `copy`, and `sendfile`,
-//! use the dirty-I/O trap path and Tokio's blocking pool. The scheduler parks
-//! the calling BEAM process and continues running other work.
+//! use the dirty-I/O trap path. Tokio-backed drives use Tokio's blocking pool;
+//! drives without Tokio use a standard worker. The scheduler parks the calling
+//! BEAM process and continues running other work.
 //!
 //! ## Layer
 //!
@@ -47,8 +48,8 @@
 //! `dreamvm-resources` (the async-BIF trap substrate), `dreamvm-bif-inet`
 //! (same-layer, for `sendfile/8`'s socket-fd extraction), plus
 //! `erly-file-host-core` / `erly-file` / `erly-symbols` (external erly tiers).
-//! The longer file operations are Tokio-backed and trap off the scheduler slot.
-//! This crate has no process-table dependency.
+//! Longer file operations trap and run off the scheduler slot. This crate has
+//! no process-table dependency.
 
 #![forbid(unsafe_code)]
 

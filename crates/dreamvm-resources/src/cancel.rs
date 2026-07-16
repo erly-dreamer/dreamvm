@@ -1,28 +1,24 @@
-//! Cooperative cancellation for dirty-scheduler / blocking-pool closures
-//! (NIF-4).
+//! Cooperative cancellation for offloaded native closures.
 //!
 //! # The problem
 //!
-//! A blocking BIF offloads its work to the tokio blocking pool via
-//! `spawn_blocking` and parks the calling process on a trap
-//! (`NativeOutcome::Trap`, held in `Process.pending_trap`). When the process is
-//! killed -- an `exit(Pid, kill)`, a `max_heap_size` kill, or a supervisor
-//! shutdown routed through `interrupt_trap_with_exit_signal` -- the scheduler
-//! drops `pending_trap`. Dropping the trap future drops the spawned task's
-//! `JoinHandle`, but a `spawn_blocking` closure that has already begun runs to
-//! its **natural completion** on the pool thread regardless: dropping a
-//! `JoinHandle` detaches, it does not interrupt. A short file syscall finishes
-//! in microseconds so this never mattered, but a long dirty-CPU closure (a
-//! multi-megabyte `zstd` compress) squats a blocking-pool thread for its whole
-//! duration after its owner is already dead. A kill storm turns that into
-//! submission latency for every subsequent dirty/file op once the pool
-//! saturates.
+//! A blocking BIF offloads its work to a worker and parks the calling process
+//! on a trap (`NativeOutcome::Trap`, held in `Process.pending_trap`). When the
+//! process is killed -- an `exit(Pid, kill)`, a `max_heap_size` kill, or a
+//! supervisor shutdown routed through `interrupt_trap_with_exit_signal` -- the
+//! scheduler drops `pending_trap`. Dropping the trap future detaches its worker,
+//! but a closure that has already begun still runs to its **natural completion**:
+//! dropping a Tokio task or standard-thread handle does not interrupt it. A
+//! short file syscall usually finishes quickly, but a long dirty-CPU closure
+//! can occupy a worker for its whole duration after its owner is already dead.
+//! Enough abandoned work can exhaust the pool and delay later native or file
+//! operations.
 //!
 //! # The mechanism
 //!
 //! Cancellation is necessarily **cooperative**: there is no safe way to abort a
-//! running native closure mid-flight, so a well-behaved dirty closure polls a
-//! shared flag at checkpoints and bails early when it is set. [`CancelToken`] is
+//! running native closure mid-flight, so a checkpointable dirty closure polls a
+//! shared flag and returns early when it is set. [`CancelToken`] is
 //! that flag ([`Arc`]-shared `AtomicBool`). [`CancelOnDrop`] is the RAII half:
 //! the trap future owns one, so *dropping the trap future sets the flag*. The
 //! existing teardown (`pending_trap = None`) therefore drives cancellation with
@@ -34,10 +30,10 @@
 //!                 ->  closure sees is_cancelled() at its next checkpoint  ->  bails
 //! ```
 //!
-//! # The limit (documented, not a bug)
+//! # The limit
 //!
 //! A purely CPU-bound closure that never checks the token cannot be
-//! interrupted; it still runs to completion. The token narrows the squat window
+//! interrupted; it still runs to completion. The token narrows the worker-use window
 //! to "one checkpoint interval," it does not eliminate it for a non-cooperating
 //! closure. Author-visible dirty closures are expected to checkpoint; the
 //! kill-storm correctness gate uses checkpointing closures.
@@ -45,15 +41,16 @@
 //! # Layer
 //!
 //! std-only (an `Arc<AtomicBool>` and a `Drop` impl). No tokio, no async: ADR
-//! 0002 keeps this layer-5 crate sans-IO. The tokio glue that spawns the
-//! blocking closure and builds the guarded trap future lives at the BIF tier
-//! (`dreamvm-bif-file`'s `trap_io_cancellable`), where tokio is permitted.
+//! 0002 keeps this layer-5 crate sans-IO. The glue that spawns the blocking
+//! closure and builds the guarded trap future lives at the BIF tier
+//! (`dreamvm-bif-file`'s `trap_io_cancellable`), where runtime-specific work is
+//! permitted.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// A cooperative cancellation flag shared between a blocking-pool closure and
-/// the scheduler that parked it.
+/// A cooperative cancellation flag shared between an offloaded closure and the
+/// scheduler that parked it.
 ///
 /// Clone-shares the underlying flag: the trap future's [`CancelOnDrop`] guard
 /// and the closure running on the pool hold clones of the same token. The
@@ -88,7 +85,7 @@ impl CancelToken {
     /// A dirty closure polls this at checkpoints and returns early when it reads
     /// `true`. `Relaxed` is sufficient: the flag guards no other memory, the
     /// closure only needs to *eventually* observe the store, and the tokio
-    /// blocking-pool handoff already establishes the happens-before edge for the
+    /// worker handoff already establishes the happens-before edge for the
     /// closure's own captured state.
     #[inline]
     pub fn is_cancelled(&self) -> bool {
@@ -115,7 +112,7 @@ impl Default for CancelToken {
 /// the scheduler does on kill / exit-signal interrupt by setting
 /// `pending_trap = None` -- drops this guard, which flips the token so the
 /// still-running blocking closure bails at its next checkpoint instead of
-/// squatting a pool thread to natural completion.
+/// occupying a worker until natural completion.
 ///
 /// A normal completion also drops the guard (the future resolved), which flips
 /// a flag nothing reads anymore -- a harmless no-op, since the closure has
@@ -190,7 +187,7 @@ mod tests {
     #[test]
     fn cancellation_is_visible_across_threads() {
         // The real flip crosses a thread boundary: the guard drops on the
-        // scheduler thread, the closure polls on a blocking-pool thread.
+        // scheduler thread, the closure polls on a worker thread.
         let token = CancelToken::new();
         let closure_side = token.clone();
         let guard = CancelOnDrop::new(token);

@@ -124,7 +124,9 @@ synchronous because no scheduler can resume a trap.
 First-party BIF code can also produce a trap with the lower-level helpers. The
 future must be `Send + 'static`, and polling it must not block. Move blocking
 work to the appropriate pool before returning the future rather than hiding a
-blocking operation inside `Future::poll`.
+blocking operation inside `Future::poll`. DREAM's blocking file helper follows
+the same scheduler rule across Tokio-backed and no-runtime drives; runtime
+availability is never permission to run attributed blocking work inline.
 
 ### `AwaitMailbox` resumes one internal continuation
 

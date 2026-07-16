@@ -127,7 +127,7 @@ pub(crate) fn pread2(fd_term: &Term, loc_nums_term: &Term) -> Result<NativeOutco
         return Ok(NativeOutcome::Return(closed_einval_term()));
     };
 
-    // Split the I/O from the BUILD (#53): the blocking op yields RAW read data
+    // Split I/O from term construction: the blocking op yields raw read data
     // (`Vec<PreadItem>`), and the `{ok, [eof | Bin]}` list spine is consed at
     // resume via `build_pread_list_term` -- in-slot, on the resuming process's
     // young `Region`, so the cons spine is GC-reclaimable instead of the
