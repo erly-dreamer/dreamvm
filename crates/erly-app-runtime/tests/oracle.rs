@@ -1,4 +1,4 @@
-//! Differential oracle: erly-app-runtime BIF decoders vs the real OTP
+//! Differential oracle: erly-app-runtime BIF codec vs the real OTP
 //! `application` module.
 //!
 //! The committed oracle (`tests/fixtures/app_runtime_oracle.toml`,
@@ -8,6 +8,15 @@
 //! - `reply_hex` -- `term_to_binary` hex of the raw `rpc:call/4` reply.
 //! - `bif`       -- which top-level decoder to invoke.
 //! - `call_arg`  -- the atom arg passed (for provenance and dispatch).
+//!
+//! Query scenarios (`which_applications` through `get_key_undefined`) load
+//! a synthetic `oracle_app` with known values. Mutation scenarios (`load`
+//! through `unset_env`) drive the real `sasl` application through an
+//! explicit load -> start -> stop -> unload -> reload lifecycle -- see the
+//! state-machine comment at the top of `probe.erl`. Because `load` and
+//! `unload` each have both an ok-branch and an error-branch scenario
+//! sharing the same `bif` string, the dispatcher below distinguishes them
+//! by `description` content.
 //!
 //! The oracle loads a synthetic `oracle_app` with known values:
 //!   description = "Oracle test application"
@@ -32,9 +41,10 @@
 //! See ADR 0008 for the oracle discipline.
 
 use erly_app_runtime::{
-    ApplicationKey, ApplicationKeyValue, IntegerOrInfinity, parse_get_all_env_reply,
-    parse_get_all_key_reply, parse_get_application_reply, parse_get_key_reply,
-    parse_loaded_applications_reply, parse_which_applications_reply,
+    AppRuntimeError, ApplicationKey, ApplicationKeyValue, IntegerOrInfinity,
+    parse_ensure_all_started_reply, parse_get_all_env_reply, parse_get_all_key_reply,
+    parse_get_application_reply, parse_get_key_reply, parse_loaded_applications_reply,
+    parse_mutation_reply, parse_ok_reply, parse_which_applications_reply,
 };
 use erly_etf::{Term, decode_with_prefix};
 
@@ -110,6 +120,23 @@ fn app_runtime_decoders_match_otp() {
             "get_key_env" => assert_get_key(entry, reply, ApplicationKey::Env),
             "get_key_mod" => assert_get_key(entry, reply, ApplicationKey::Mod),
             "get_key_undefined" => assert_get_key_undefined(entry, reply),
+            "load" if entry.description.contains("already_loaded") => {
+                assert_mutation_failed_contains(entry, reply, "already_loaded")
+            }
+            "load" => assert_mutation_ok(entry, reply),
+            "unload" if entry.description.contains("not_loaded") => {
+                assert_mutation_failed_contains(entry, reply, "not_loaded")
+            }
+            "unload" => assert_mutation_ok(entry, reply),
+            "start" => assert_mutation_ok(entry, reply),
+            "ensure_started" => assert_mutation_ok(entry, reply),
+            "stop" => assert_mutation_ok(entry, reply),
+            "ensure_all_started" => assert_ensure_all_started_ok(entry, reply),
+            "ensure_all_started_unknown" => assert_ensure_all_started_failed(entry, reply),
+            "permit_true" => assert_mutation_ok(entry, reply),
+            "permit_false" => assert_mutation_ok(entry, reply),
+            "set_env_kv" => assert_ok_reply_ok(entry, reply),
+            "unset_env" => assert_ok_reply_ok(entry, reply),
             other => panic!("unknown bif in oracle entry: {other:?}"),
         }
     }
@@ -554,4 +581,93 @@ fn assert_get_key_undefined(entry: &Entry, reply: Term) {
         "{}: get_key for unknown app must return None, got {result:?}",
         entry.description
     );
+}
+
+// ---------------------------------------------------------------------------
+// Mutation BIF assertions
+// ---------------------------------------------------------------------------
+
+/// `parse_mutation_reply` must decode `Ok(())` -- the `load`/`unload`/
+/// `start`/`ensure_started`/`stop`/`permit` happy-path branch.
+fn assert_mutation_ok(entry: &Entry, reply: Term) {
+    parse_mutation_reply(reply, "application:mutation").unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_mutation_reply expected Ok, got Err: {e:?}",
+            entry.description
+        )
+    });
+}
+
+/// `parse_mutation_reply` must decode `Err(MutationFailed)` whose `Debug`
+/// rendering of the reason term contains `needle` (e.g. `already_loaded`,
+/// `not_loaded`) -- confirms both the error-branch decode path and that
+/// OTP's reason atom matches the grep-verified `application_controller.erl`
+/// source citations in the encoder docs.
+fn assert_mutation_failed_contains(entry: &Entry, reply: Term, needle: &str) {
+    let err = parse_mutation_reply(reply, "application:mutation")
+        .expect_err(&format!("{}: expected MutationFailed", entry.description));
+    match err {
+        AppRuntimeError::MutationFailed { reason, .. } => {
+            let rendered = format!("{reason:?}");
+            assert!(
+                rendered.contains(needle),
+                "{}: reason {rendered} does not contain {needle:?}",
+                entry.description
+            );
+        }
+        other => panic!(
+            "{}: expected MutationFailed, got {other:?}",
+            entry.description
+        ),
+    }
+}
+
+/// `parse_ensure_all_started_reply` must decode `Ok(Started)` containing
+/// `sasl`.
+fn assert_ensure_all_started_ok(entry: &Entry, reply: Term) {
+    let started = parse_ensure_all_started_reply(reply, "application:ensure_all_started")
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}: parse_ensure_all_started_reply expected Ok, got Err: {e:?}",
+                entry.description
+            )
+        });
+    assert!(
+        started.iter().any(|a| a.as_str() == "sasl"),
+        "{}: expected sasl in Started list, got {started:?}",
+        entry.description
+    );
+}
+
+/// `parse_ensure_all_started_reply` must decode
+/// `Err(EnsureAllStartedFailed { app: oracle_nonexistent_app, .. })`.
+fn assert_ensure_all_started_failed(entry: &Entry, reply: Term) {
+    let err = parse_ensure_all_started_reply(reply, "application:ensure_all_started").expect_err(
+        &format!("{}: expected EnsureAllStartedFailed", entry.description),
+    );
+    match err {
+        AppRuntimeError::EnsureAllStartedFailed { app, .. } => {
+            assert_eq!(
+                app.as_str(),
+                "oracle_nonexistent_app",
+                "{}: failed-app mismatch",
+                entry.description
+            );
+        }
+        other => panic!(
+            "{}: expected EnsureAllStartedFailed, got {other:?}",
+            entry.description
+        ),
+    }
+}
+
+/// `parse_ok_reply` must decode `Ok(())` -- the `set_env`/`unset_env`
+/// bare-`ok` branch.
+fn assert_ok_reply_ok(entry: &Entry, reply: Term) {
+    parse_ok_reply(reply, "application:ok_reply").unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_ok_reply expected Ok, got Err: {e:?}",
+            entry.description
+        )
+    });
 }

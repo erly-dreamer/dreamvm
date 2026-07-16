@@ -3,11 +3,18 @@
 use std::time::Duration;
 
 use erly_app_runtime::{
-    AppKeys, AppTimeout, ApplicationEntry, ApplicationKey, ApplicationKeyValue, PidOrModule,
-    encode_get_all_env_call, encode_get_all_key_call, encode_get_application_call,
-    encode_get_key_call, encode_loaded_applications_call, encode_which_applications_call,
-    encode_which_applications_with_timeout_call, parse_get_all_env_reply, parse_get_all_key_reply,
-    parse_get_application_reply, parse_get_key_reply, parse_loaded_applications_reply,
+    AppEnv, AppKeys, AppTimeout, ApplicationEntry, ApplicationKey, ApplicationKeyValue, AppsArg,
+    PidOrModule, RestartType, SetEnvOpts, StartMode, encode_ensure_all_started_call,
+    encode_ensure_all_started_with_mode_call, encode_ensure_all_started_with_type_call,
+    encode_ensure_started_call, encode_ensure_started_with_type_call, encode_get_all_env_call,
+    encode_get_all_key_call, encode_get_application_call, encode_get_key_call, encode_load_call,
+    encode_loaded_applications_call, encode_permit_call, encode_set_env_call,
+    encode_set_env_kv_call, encode_set_env_kv_with_opts_call, encode_set_env_with_opts_call,
+    encode_start_call, encode_start_with_type_call, encode_stop_call, encode_unload_call,
+    encode_unset_env_call, encode_unset_env_with_opts_call, encode_which_applications_call,
+    encode_which_applications_with_timeout_call, parse_ensure_all_started_reply,
+    parse_get_all_env_reply, parse_get_all_key_reply, parse_get_application_reply,
+    parse_get_key_reply, parse_loaded_applications_reply, parse_mutation_reply, parse_ok_reply,
     parse_which_applications_reply,
 };
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
@@ -230,5 +237,267 @@ impl<A: AsyncAdapter + Send + 'static> AppRuntimeClient<A> {
     ) -> Result<Option<ApplicationKeyValue>, AppRuntimeClientError> {
         let reply = self.0.run_rpc(encode_get_key_call(app, key)).await?;
         parse_get_key_reply(reply, key, "application:get_key").map_err(Into::into)
+    }
+
+    // ----- load -----
+
+    /// Call `application:load(Application)`.
+    ///
+    /// Loads the application specification (found via the remote node's
+    /// code path) into the application controller. Does not start it.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::load/1` spec, lines
+    /// 210-213.
+    pub async fn load(&self, app: Atom) -> Result<(), AppRuntimeClientError> {
+        let reply = self.0.run_rpc(encode_load_call(app)).await?;
+        parse_mutation_reply(reply, "application:load").map_err(Into::into)
+    }
+
+    // ----- unload -----
+
+    /// Call `application:unload(Application)`.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::unload/1` spec, lines
+    /// 289-291.
+    pub async fn unload(&self, app: Atom) -> Result<(), AppRuntimeClientError> {
+        let reply = self.0.run_rpc(encode_unload_call(app)).await?;
+        parse_mutation_reply(reply, "application:unload").map_err(Into::into)
+    }
+
+    // ----- start -----
+
+    /// Call `application:start(Application)` with the default `temporary`
+    /// restart type.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::start/1` spec, lines
+    /// 485-487.
+    pub async fn start(&self, app: Atom) -> Result<(), AppRuntimeClientError> {
+        let reply = self.0.run_rpc(encode_start_call(app)).await?;
+        parse_mutation_reply(reply, "application:start").map_err(Into::into)
+    }
+
+    /// Call `application:start(Application, RestartType)`.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::start/2` spec, lines
+    /// 538-541.
+    pub async fn start_with_type(
+        &self,
+        app: Atom,
+        restart_type: RestartType,
+    ) -> Result<(), AppRuntimeClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_start_with_type_call(app, restart_type))
+            .await?;
+        parse_mutation_reply(reply, "application:start/2").map_err(Into::into)
+    }
+
+    // ----- stop -----
+
+    /// Call `application:stop(Application)`.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::stop/1` spec, lines
+    /// 702-704.
+    pub async fn stop(&self, app: Atom) -> Result<(), AppRuntimeClientError> {
+        let reply = self.0.run_rpc(encode_stop_call(app)).await?;
+        parse_mutation_reply(reply, "application:stop").map_err(Into::into)
+    }
+
+    // ----- ensure_started -----
+
+    /// Call `application:ensure_started(Application)`.
+    ///
+    /// Like [`start`](Self::start) except an already-running application
+    /// returns `Ok(())` instead of a `MutationFailed { already_started, _ }`.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::ensure_started/1` spec,
+    /// lines 566-568.
+    pub async fn ensure_started(&self, app: Atom) -> Result<(), AppRuntimeClientError> {
+        let reply = self.0.run_rpc(encode_ensure_started_call(app)).await?;
+        parse_mutation_reply(reply, "application:ensure_started").map_err(Into::into)
+    }
+
+    /// Call `application:ensure_started(Application, RestartType)`.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::ensure_started/2` spec,
+    /// lines 578-581.
+    pub async fn ensure_started_with_type(
+        &self,
+        app: Atom,
+        restart_type: RestartType,
+    ) -> Result<(), AppRuntimeClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_ensure_started_with_type_call(app, restart_type))
+            .await?;
+        parse_mutation_reply(reply, "application:ensure_started/2").map_err(Into::into)
+    }
+
+    // ----- ensure_all_started -----
+
+    /// Call `application:ensure_all_started(Applications)`.
+    ///
+    /// Starts `Applications` and every not-yet-started dependency, `serial`
+    /// mode, default `temporary` restart type. Returns the list of
+    /// applications actually started (already-running dependencies are
+    /// omitted).
+    ///
+    /// Reference: `lib/kernel/src/application.erl::ensure_all_started/1`
+    /// spec, lines 300-303.
+    pub async fn ensure_all_started(
+        &self,
+        apps: AppsArg,
+    ) -> Result<Vec<Atom>, AppRuntimeClientError> {
+        let reply = self.0.run_rpc(encode_ensure_all_started_call(apps)).await?;
+        parse_ensure_all_started_reply(reply, "application:ensure_all_started").map_err(Into::into)
+    }
+
+    /// Call `application:ensure_all_started(Applications, Type)`.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::ensure_all_started/2`
+    /// spec, lines 310-314.
+    pub async fn ensure_all_started_with_type(
+        &self,
+        apps: AppsArg,
+        restart_type: RestartType,
+    ) -> Result<Vec<Atom>, AppRuntimeClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_ensure_all_started_with_type_call(apps, restart_type))
+            .await?;
+        parse_ensure_all_started_reply(reply, "application:ensure_all_started/2")
+            .map_err(Into::into)
+    }
+
+    /// Call `application:ensure_all_started(Applications, Type, Mode)`.
+    ///
+    /// OTP-26.0+; on an older peer this surfaces as
+    /// [`AppRuntimeClientError::BadRpc`] carrying an `undef` exit reason.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::ensure_all_started/3`
+    /// spec, lines 344-349.
+    pub async fn ensure_all_started_with_mode(
+        &self,
+        apps: AppsArg,
+        restart_type: RestartType,
+        mode: StartMode,
+    ) -> Result<Vec<Atom>, AppRuntimeClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_ensure_all_started_with_mode_call(
+                apps,
+                restart_type,
+                mode,
+            ))
+            .await?;
+        parse_ensure_all_started_reply(reply, "application:ensure_all_started/3")
+            .map_err(Into::into)
+    }
+
+    // ----- permit -----
+
+    /// Call `application:permit(Application, Permission)`.
+    ///
+    /// Changes whether `Application` is permitted to run at the current
+    /// node. The application must already be loaded (via
+    /// [`load`](Self::load)) for this to have effect.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::permit/2` spec, lines
+    /// 659-662.
+    pub async fn permit(&self, app: Atom, permission: bool) -> Result<(), AppRuntimeClientError> {
+        let reply = self.0.run_rpc(encode_permit_call(app, permission)).await?;
+        parse_mutation_reply(reply, "application:permit").map_err(Into::into)
+    }
+
+    // ----- set_env -----
+
+    /// Call `application:set_env(Config)`.
+    ///
+    /// Sets the environment for multiple applications in one call.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::set_env/1` spec, lines
+    /// 762-765.
+    pub async fn set_env(&self, config: Vec<AppEnv>) -> Result<(), AppRuntimeClientError> {
+        let reply = self.0.run_rpc(encode_set_env_call(config)).await?;
+        parse_ok_reply(reply, "application:set_env").map_err(Into::into)
+    }
+
+    /// Call `application:set_env(Config, Opts)`.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::set_env/2` spec, lines
+    /// 799-803.
+    pub async fn set_env_with_opts(
+        &self,
+        config: Vec<AppEnv>,
+        opts: SetEnvOpts,
+    ) -> Result<(), AppRuntimeClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_set_env_with_opts_call(config, opts))
+            .await?;
+        parse_ok_reply(reply, "application:set_env/2").map_err(Into::into)
+    }
+
+    /// Call `application:set_env(Application, Par, Val)`.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::set_env/3` spec, lines
+    /// 812-815.
+    pub async fn set_env_kv(
+        &self,
+        app: Atom,
+        key: Atom,
+        val: Term,
+    ) -> Result<(), AppRuntimeClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_set_env_kv_call(app, key, val))
+            .await?;
+        parse_ok_reply(reply, "application:set_env/3").map_err(Into::into)
+    }
+
+    /// Call `application:set_env(Application, Par, Val, Opts)`.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::set_env/4` spec, lines
+    /// 844-848.
+    pub async fn set_env_kv_with_opts(
+        &self,
+        app: Atom,
+        key: Atom,
+        val: Term,
+        opts: SetEnvOpts,
+    ) -> Result<(), AppRuntimeClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_set_env_kv_with_opts_call(app, key, val, opts))
+            .await?;
+        parse_ok_reply(reply, "application:set_env/4").map_err(Into::into)
+    }
+
+    // ----- unset_env -----
+
+    /// Call `application:unset_env(Application, Par)`.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::unset_env/2` spec, lines
+    /// 858-860.
+    pub async fn unset_env(&self, app: Atom, key: Atom) -> Result<(), AppRuntimeClientError> {
+        let reply = self.0.run_rpc(encode_unset_env_call(app, key)).await?;
+        parse_ok_reply(reply, "application:unset_env").map_err(Into::into)
+    }
+
+    /// Call `application:unset_env(Application, Par, Opts)`.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::unset_env/3` spec, lines
+    /// 884-887.
+    pub async fn unset_env_with_opts(
+        &self,
+        app: Atom,
+        key: Atom,
+        opts: SetEnvOpts,
+    ) -> Result<(), AppRuntimeClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_unset_env_with_opts_call(app, key, opts))
+            .await?;
+        parse_ok_reply(reply, "application:unset_env/3").map_err(Into::into)
     }
 }

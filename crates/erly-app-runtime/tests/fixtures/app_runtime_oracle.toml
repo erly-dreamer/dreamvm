@@ -1,6 +1,8 @@
 # app_runtime_oracle.toml -- committed differential oracle for
-# erly-app-runtime's BIF decoders (which_applications, loaded_applications,
-# get_all_env, get_all_key, get_application, get_key).
+# erly-app-runtime's BIF codec: the query decoders (which_applications,
+# loaded_applications, get_all_env, get_all_key, get_application, get_key)
+# and the mutation decoders (load, unload, start, ensure_started, stop,
+# ensure_all_started, permit, set_env, unset_env).
 #
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-app-runtime-oracle
@@ -26,7 +28,7 @@ reply_hex = "836c00000002680377067374646c69626b001045525453202043584320313338203
 description = "loaded_applications includes oracle_app"
 bif = "loaded_applications"
 call_arg = "-"
-reply_hex = "836c00000003680377067374646c69626b0010455254532020435843203133382031306b0003382e30680377066b65726e656c6b0010455254532020435843203133382031306b000631312e302e316803770a6f7261636c655f6170706b00174f7261636c652074657374206170706c69636174696f6e6b0005312e322e336a"
+reply_hex = "836c00000003680377066b65726e656c6b0010455254532020435843203133382031306b000631312e302e31680377067374646c69626b0010455254532020435843203133382031306b0003382e306803770a6f7261636c655f6170706b00174f7261636c652074657374206170706c69636174696f6e6b0005312e322e336a"
 
 [[entry]]
 description = "get_all_env known app returns proplist"
@@ -99,3 +101,81 @@ description = "get_key unknown app returns undefined"
 bif = "get_key_undefined"
 call_arg = "-"
 reply_hex = "837709756e646566696e6564"
+
+[[entry]]
+description = "load sasl (not yet loaded) returns ok"
+bif = "load"
+call_arg = "sasl"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "load sasl again returns already_loaded error"
+bif = "load"
+call_arg = "sasl"
+reply_hex = "83680277056572726f726802770e616c72656164795f6c6f6164656477047361736c"
+
+[[entry]]
+description = "start sasl (loaded, not started) returns ok"
+bif = "start"
+call_arg = "sasl"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "ensure_started sasl (already running) returns ok"
+bif = "ensure_started"
+call_arg = "sasl"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "stop sasl (running) returns ok"
+bif = "stop"
+call_arg = "sasl"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "unload sasl (stopped, loaded) returns ok"
+bif = "unload"
+call_arg = "sasl"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "unload sasl again returns not_loaded error"
+bif = "unload"
+call_arg = "sasl"
+reply_hex = "83680277056572726f726802770a6e6f745f6c6f6164656477047361736c"
+
+[[entry]]
+description = "ensure_all_started sasl (unloaded) returns ok with started list"
+bif = "ensure_all_started"
+call_arg = "sasl"
+reply_hex = "83680277026f6b6c0000000177047361736c6a"
+
+[[entry]]
+description = "ensure_all_started unknown app returns error"
+bif = "ensure_all_started_unknown"
+call_arg = "-"
+reply_hex = "83680277056572726f72680277166f7261636c655f6e6f6e6578697374656e745f61707068026b00196e6f20737563682066696c65206f72206469726563746f72796b001a6f7261636c655f6e6f6e6578697374656e745f6170702e617070"
+
+[[entry]]
+description = "permit sasl true (running) returns ok"
+bif = "permit_true"
+call_arg = "sasl"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "permit sasl false (running) returns ok and stops it"
+bif = "permit_false"
+call_arg = "sasl"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "set_env sasl kv returns bare ok"
+bif = "set_env_kv"
+call_arg = "sasl"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "unset_env sasl kv returns bare ok"
+bif = "unset_env"
+call_arg = "sasl"
+reply_hex = "8377026f6b"

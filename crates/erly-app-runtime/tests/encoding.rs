@@ -4,9 +4,16 @@
 //! `RpcEnvelope`. The args list is decoded to confirm element shape.
 
 use erly_app_runtime::{
-    AppTimeout, ApplicationKey, PidOrModule, encode_get_all_env_call, encode_get_all_key_call,
-    encode_get_application_call, encode_get_key_call, encode_loaded_applications_call,
-    encode_which_applications_call, encode_which_applications_with_timeout_call,
+    AppEnv, AppTimeout, ApplicationKey, AppsArg, PidOrModule, RestartType, SetEnvOpts, StartMode,
+    encode_ensure_all_started_call, encode_ensure_all_started_with_mode_call,
+    encode_ensure_all_started_with_type_call, encode_ensure_started_call,
+    encode_ensure_started_with_type_call, encode_get_all_env_call, encode_get_all_key_call,
+    encode_get_application_call, encode_get_key_call, encode_load_call,
+    encode_loaded_applications_call, encode_permit_call, encode_set_env_call,
+    encode_set_env_kv_call, encode_set_env_kv_with_opts_call, encode_set_env_with_opts_call,
+    encode_start_call, encode_start_with_type_call, encode_stop_call, encode_unload_call,
+    encode_unset_env_call, encode_unset_env_with_opts_call, encode_which_applications_call,
+    encode_which_applications_with_timeout_call,
 };
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
@@ -330,4 +337,289 @@ fn get_key_start_phases() {
 fn rpc_envelope_is_clone() {
     let env = encode_which_applications_call();
     let _clone = env.clone();
+}
+
+// ---------------------------------------------------------------------------
+// load / unload
+// ---------------------------------------------------------------------------
+
+#[test]
+fn load_module_function_and_args() {
+    let env = encode_load_call(Atom::known("kernel"));
+    assert_eq!(env.module.as_str(), "application");
+    assert_eq!(env.function.as_str(), "load");
+    assert_eq!(env.label, "application:load");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args, &[atom_term("kernel")]);
+}
+
+#[test]
+fn unload_module_function_and_args() {
+    let env = encode_unload_call(Atom::known("kernel"));
+    assert_eq!(env.module.as_str(), "application");
+    assert_eq!(env.function.as_str(), "unload");
+    assert_eq!(env.label, "application:unload");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args, &[atom_term("kernel")]);
+}
+
+// ---------------------------------------------------------------------------
+// start / stop
+// ---------------------------------------------------------------------------
+
+#[test]
+fn start_module_function_and_args() {
+    let env = encode_start_call(Atom::known("kernel"));
+    assert_eq!(env.module.as_str(), "application");
+    assert_eq!(env.function.as_str(), "start");
+    assert_eq!(env.label, "application:start");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args, &[atom_term("kernel")]);
+}
+
+#[test]
+fn start_with_type_args_carry_restart_type() {
+    let env = encode_start_with_type_call(Atom::known("kernel"), RestartType::Permanent);
+    assert_eq!(env.function.as_str(), "start");
+    assert_eq!(env.label, "application:start/2");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args, &[atom_term("kernel"), atom_term("permanent")]);
+}
+
+#[test]
+fn stop_module_function_and_args() {
+    let env = encode_stop_call(Atom::known("kernel"));
+    assert_eq!(env.module.as_str(), "application");
+    assert_eq!(env.function.as_str(), "stop");
+    assert_eq!(env.label, "application:stop");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args, &[atom_term("kernel")]);
+}
+
+// ---------------------------------------------------------------------------
+// ensure_started
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ensure_started_module_function_and_args() {
+    let env = encode_ensure_started_call(Atom::known("kernel"));
+    assert_eq!(env.module.as_str(), "application");
+    assert_eq!(env.function.as_str(), "ensure_started");
+    assert_eq!(env.label, "application:ensure_started");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args, &[atom_term("kernel")]);
+}
+
+#[test]
+fn ensure_started_with_type_args_carry_restart_type() {
+    let env = encode_ensure_started_with_type_call(Atom::known("kernel"), RestartType::Transient);
+    assert_eq!(env.label, "application:ensure_started/2");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args, &[atom_term("kernel"), atom_term("transient")]);
+}
+
+// ---------------------------------------------------------------------------
+// ensure_all_started
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ensure_all_started_one_app_is_bare_atom() {
+    let env = encode_ensure_all_started_call(AppsArg::One(Atom::known("kernel")));
+    assert_eq!(env.module.as_str(), "application");
+    assert_eq!(env.function.as_str(), "ensure_all_started");
+    assert_eq!(env.label, "application:ensure_all_started");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args, &[atom_term("kernel")]);
+}
+
+#[test]
+fn ensure_all_started_many_apps_is_proper_list() {
+    let env = encode_ensure_all_started_call(AppsArg::Many(vec![
+        Atom::known("kernel"),
+        Atom::known("stdlib"),
+    ]));
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args.len(), 1);
+    let apps = extract_list_elements(&args[0]);
+    assert_eq!(apps, &[atom_term("kernel"), atom_term("stdlib")]);
+}
+
+#[test]
+fn ensure_all_started_with_type_args() {
+    let env = encode_ensure_all_started_with_type_call(
+        AppsArg::One(Atom::known("kernel")),
+        RestartType::Temporary,
+    );
+    assert_eq!(env.label, "application:ensure_all_started/2");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args, &[atom_term("kernel"), atom_term("temporary")]);
+}
+
+#[test]
+fn ensure_all_started_with_mode_args() {
+    let env = encode_ensure_all_started_with_mode_call(
+        AppsArg::One(Atom::known("kernel")),
+        RestartType::Temporary,
+        StartMode::Concurrent,
+    );
+    assert_eq!(env.label, "application:ensure_all_started/3");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(
+        args,
+        &[
+            atom_term("kernel"),
+            atom_term("temporary"),
+            atom_term("concurrent")
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// permit
+// ---------------------------------------------------------------------------
+
+#[test]
+fn permit_true_args() {
+    let env = encode_permit_call(Atom::known("kernel"), true);
+    assert_eq!(env.module.as_str(), "application");
+    assert_eq!(env.function.as_str(), "permit");
+    assert_eq!(env.label, "application:permit");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args, &[atom_term("kernel"), atom_term("true")]);
+}
+
+#[test]
+fn permit_false_args() {
+    let env = encode_permit_call(Atom::known("kernel"), false);
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args, &[atom_term("kernel"), atom_term("false")]);
+}
+
+// ---------------------------------------------------------------------------
+// set_env
+// ---------------------------------------------------------------------------
+
+#[test]
+fn set_env_config_shape() {
+    let env = encode_set_env_call(vec![AppEnv {
+        application: Atom::known("kernel"),
+        env: vec![(Atom::known("logger_level"), atom_term("debug"))],
+    }]);
+    assert_eq!(env.module.as_str(), "application");
+    assert_eq!(env.function.as_str(), "set_env");
+    assert_eq!(env.label, "application:set_env");
+    // args is [Config] -- one argument to set_env/1, itself a list.
+    let call_args = extract_list_elements(&env.args);
+    assert_eq!(call_args.len(), 1);
+    let config = extract_list_elements(&call_args[0]);
+    assert_eq!(config.len(), 1);
+    let Term::Tuple(entry) = &config[0] else {
+        panic!("expected {{App, Env}} tuple, got {:?}", config[0]);
+    };
+    assert_eq!(entry[0], atom_term("kernel"));
+    let env_pairs = extract_list_elements(&entry[1]);
+    assert_eq!(env_pairs.len(), 1);
+}
+
+#[test]
+fn set_env_with_opts_carries_opts() {
+    let env = encode_set_env_with_opts_call(
+        vec![],
+        SetEnvOpts {
+            timeout: Some(AppTimeout::Millis(1000)),
+            persistent: Some(true),
+        },
+    );
+    assert_eq!(env.label, "application:set_env/2");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args.len(), 2);
+    assert!(matches!(args[0], Term::Nil), "empty Config -> Nil");
+    let opts = extract_list_elements(&args[1]);
+    assert_eq!(opts.len(), 2);
+    let Term::Tuple(timeout_pair) = &opts[0] else {
+        panic!("expected {{timeout, _}} tuple");
+    };
+    assert_eq!(timeout_pair[0], atom_term("timeout"));
+    assert_eq!(timeout_pair[1], Term::Integer(1000));
+    let Term::Tuple(persistent_pair) = &opts[1] else {
+        panic!("expected {{persistent, _}} tuple");
+    };
+    assert_eq!(persistent_pair[0], atom_term("persistent"));
+    assert_eq!(persistent_pair[1], atom_term("true"));
+}
+
+#[test]
+fn set_env_with_opts_omits_unset_fields() {
+    let env = encode_set_env_with_opts_call(vec![], SetEnvOpts::default());
+    let args = extract_list_elements(&env.args);
+    assert!(
+        matches!(args[1], Term::Nil),
+        "no opts set -> empty proplist"
+    );
+}
+
+#[test]
+fn set_env_kv_args() {
+    let env = encode_set_env_kv_call(Atom::known("kernel"), Atom::known("k"), Term::Integer(1));
+    assert_eq!(env.module.as_str(), "application");
+    assert_eq!(env.function.as_str(), "set_env");
+    assert_eq!(env.label, "application:set_env/3");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(
+        args,
+        &[atom_term("kernel"), atom_term("k"), Term::Integer(1)]
+    );
+}
+
+#[test]
+fn set_env_kv_with_opts_args() {
+    let env = encode_set_env_kv_with_opts_call(
+        Atom::known("kernel"),
+        Atom::known("k"),
+        Term::Integer(1),
+        SetEnvOpts {
+            timeout: Some(AppTimeout::Infinity),
+            persistent: None,
+        },
+    );
+    assert_eq!(env.label, "application:set_env/4");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args.len(), 4);
+    let opts = extract_list_elements(&args[3]);
+    assert_eq!(opts.len(), 1, "only timeout was set");
+}
+
+// ---------------------------------------------------------------------------
+// unset_env
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unset_env_args() {
+    let env = encode_unset_env_call(Atom::known("kernel"), Atom::known("k"));
+    assert_eq!(env.module.as_str(), "application");
+    assert_eq!(env.function.as_str(), "unset_env");
+    assert_eq!(env.label, "application:unset_env");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args, &[atom_term("kernel"), atom_term("k")]);
+}
+
+#[test]
+fn unset_env_with_opts_args() {
+    let env = encode_unset_env_with_opts_call(
+        Atom::known("kernel"),
+        Atom::known("k"),
+        SetEnvOpts {
+            timeout: None,
+            persistent: Some(false),
+        },
+    );
+    assert_eq!(env.label, "application:unset_env/3");
+    let args = extract_list_elements(&env.args);
+    assert_eq!(args.len(), 3);
+    let opts = extract_list_elements(&args[2]);
+    assert_eq!(opts.len(), 1);
+    let Term::Tuple(persistent_pair) = &opts[0] else {
+        panic!("expected {{persistent, _}} tuple");
+    };
+    assert_eq!(persistent_pair[1], atom_term("false"));
 }

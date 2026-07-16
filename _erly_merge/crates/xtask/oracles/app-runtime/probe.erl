@@ -38,9 +38,44 @@
 %%     get_key_mod          -- application:get_key(App, mod)
 %%     get_key_undefined    -- application:get_key(UnknownApp, description) = undefined
 %%
+%%   Mutation bifs (all drive the `sasl` application, which the standard OTP
+%%   distribution ships but a bare `peer` boot does not auto-start, through
+%%   an explicit load -> start -> stop -> unload -> reload lifecycle so each
+%%   scenario's precondition is exactly what the previous scenario left
+%%   behind -- see the `sasl` state-machine comment below):
+%%     load                    -- application:load(App)
+%%     unload                  -- application:unload(App)
+%%     start                   -- application:start(App)
+%%     ensure_started          -- application:ensure_started(App)
+%%     stop                    -- application:stop(App)
+%%     ensure_all_started      -- application:ensure_all_started(App)
+%%     ensure_all_started_unknown -- ensure_all_started(oracle_nonexistent_app)
+%%     permit_true             -- application:permit(App, true)
+%%     permit_false            -- application:permit(App, false)
+%%     set_env_kv              -- application:set_env(App, oracle_test_key, oracle_test_val)
+%%     unset_env               -- application:unset_env(App, oracle_test_key)
+%%
 %%   call_arg: the atom name for the app or `-` when unused.
 %%
-%% OTP source: lib/kernel/src/application.erl
+%% `sasl` state machine (inputs.toml scenarios run in this exact order;
+%% each mutation scenario's precondition is the previous mutation
+%% scenario's postcondition):
+%%   1. load(sasl)            unloaded         -> ok                    loaded, not started
+%%   2. load(sasl)            loaded           -> {error,{already_loaded,sasl}}   unchanged
+%%   3. start(sasl)           loaded, !started -> ok                    started
+%%   4. ensure_started(sasl)  started          -> ok                    unchanged
+%%   5. stop(sasl)            started          -> ok                    loaded, !started
+%%   6. unload(sasl)          loaded, !started -> ok                    unloaded
+%%   7. unload(sasl)          unloaded         -> {error,{not_loaded,sasl}}       unchanged
+%%   8. ensure_all_started(sasl) unloaded      -> {ok,[sasl]}            started
+%%   9. ensure_all_started(oracle_nonexistent_app) -> {error,{oracle_nonexistent_app, _}}
+%%  10. permit(sasl, true)    started          -> ok                    unchanged
+%%  11. permit(sasl, false)   started          -> ok                    stopped (permission false)
+%%  12. set_env(sasl, oracle_test_key, oracle_test_val) -> ok            (independent of run state)
+%%  13. unset_env(sasl, oracle_test_key)                -> ok            (independent of run state)
+%%
+%% OTP source: lib/kernel/src/application.erl,
+%% lib/kernel/src/application_controller.erl
 %% See ADR 0008 for the oracle discipline.
 
 -mode(compile).
@@ -137,7 +172,39 @@ invoke_bif(PeerNode, "get_key_mod", AppStr) ->
     App = list_to_atom(AppStr),
     rpc:call(PeerNode, application, get_key, [App, 'mod']);
 invoke_bif(PeerNode, "get_key_undefined", _) ->
-    rpc:call(PeerNode, application, get_key, [oracle_nonexistent_app, description]).
+    rpc:call(PeerNode, application, get_key, [oracle_nonexistent_app, description]);
+invoke_bif(PeerNode, "load", AppStr) ->
+    App = list_to_atom(AppStr),
+    rpc:call(PeerNode, application, load, [App]);
+invoke_bif(PeerNode, "unload", AppStr) ->
+    App = list_to_atom(AppStr),
+    rpc:call(PeerNode, application, unload, [App]);
+invoke_bif(PeerNode, "start", AppStr) ->
+    App = list_to_atom(AppStr),
+    rpc:call(PeerNode, application, start, [App]);
+invoke_bif(PeerNode, "ensure_started", AppStr) ->
+    App = list_to_atom(AppStr),
+    rpc:call(PeerNode, application, ensure_started, [App]);
+invoke_bif(PeerNode, "stop", AppStr) ->
+    App = list_to_atom(AppStr),
+    rpc:call(PeerNode, application, stop, [App]);
+invoke_bif(PeerNode, "ensure_all_started", AppStr) ->
+    App = list_to_atom(AppStr),
+    rpc:call(PeerNode, application, ensure_all_started, [App]);
+invoke_bif(PeerNode, "ensure_all_started_unknown", _) ->
+    rpc:call(PeerNode, application, ensure_all_started, [oracle_nonexistent_app]);
+invoke_bif(PeerNode, "permit_true", AppStr) ->
+    App = list_to_atom(AppStr),
+    rpc:call(PeerNode, application, permit, [App, true]);
+invoke_bif(PeerNode, "permit_false", AppStr) ->
+    App = list_to_atom(AppStr),
+    rpc:call(PeerNode, application, permit, [App, false]);
+invoke_bif(PeerNode, "set_env_kv", AppStr) ->
+    App = list_to_atom(AppStr),
+    rpc:call(PeerNode, application, set_env, [App, oracle_test_key, oracle_test_val]);
+invoke_bif(PeerNode, "unset_env", AppStr) ->
+    App = list_to_atom(AppStr),
+    rpc:call(PeerNode, application, unset_env, [App, oracle_test_key]).
 
 bin2hex(B) ->
     binary_to_list(<< <<(hex_digit(N))>> || <<N:4>> <= B >>).

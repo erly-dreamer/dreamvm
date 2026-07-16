@@ -228,6 +228,125 @@ pub struct AppKeys {
 }
 
 // ---------------------------------------------------------------------------
+// RestartType
+// ---------------------------------------------------------------------------
+
+/// OTP's `restart_type()`: the application-restart classification passed to
+/// `start/2`, `ensure_started/2`, and `ensure_all_started/2,3`.
+///
+/// Reference: `lib/kernel/src/application.erl` type export
+/// `-export_type([start_type/0, restart_type/0])` at line 65; used in specs
+/// throughout (e.g. `start/2` at lines 538-541).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartType {
+    /// If the application terminates, this is reported but no other
+    /// applications are terminated.
+    Temporary,
+    /// If the application terminates with `Reason == normal`, this is
+    /// reported but no other applications are terminated. Terminating
+    /// abnormally terminates the entire node.
+    Transient,
+    /// If the application terminates, all other applications and the
+    /// entire node are also terminated.
+    Permanent,
+}
+
+impl RestartType {
+    /// The atom name OTP expects for this restart type on the wire.
+    pub(crate) fn atom_name(self) -> &'static str {
+        match self {
+            Self::Temporary => "temporary",
+            Self::Transient => "transient",
+            Self::Permanent => "permanent",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// StartMode
+// ---------------------------------------------------------------------------
+
+/// The `Mode` argument to `ensure_all_started/3`: whether dependencies start
+/// one at a time or concurrently.
+///
+/// OTP-26.0+. Reference: `lib/kernel/src/application.erl::ensure_all_started/3`
+/// spec, lines 344-349.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartMode {
+    /// Start dependencies one at a time (the default).
+    Serial,
+    /// Build a dependency graph and start the leaves concurrently.
+    Concurrent,
+}
+
+impl StartMode {
+    /// The atom name OTP expects for this mode on the wire.
+    pub(crate) fn atom_name(self) -> &'static str {
+        match self {
+            Self::Serial => "serial",
+            Self::Concurrent => "concurrent",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AppsArg
+// ---------------------------------------------------------------------------
+
+/// The `Applications` argument to `ensure_all_started/1,2,3`.
+///
+/// OTP spec: `Applications :: atom() | [atom()]` (a single application name
+/// or a list of names). Reference:
+/// `lib/kernel/src/application.erl::ensure_all_started/1` spec, lines
+/// 300-303.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppsArg {
+    /// A single application name, sent as a bare atom on the wire.
+    One(Atom),
+    /// Multiple application names, sent as a proper list on the wire.
+    Many(Vec<Atom>),
+}
+
+// ---------------------------------------------------------------------------
+// SetEnvOpts
+// ---------------------------------------------------------------------------
+
+/// The `Opts` argument shared by `set_env/2`, `set_env/4`, `unset_env/3`.
+///
+/// OTP spec: `Opts :: [{timeout, timeout()} | {persistent, boolean()}]`.
+/// Both fields are independently optional; a field left `None` is omitted
+/// from the wire proplist so the peer applies its own internal default
+/// (`timeout`: the standard 5000 ms gen_server call; `persistent`: `false`).
+///
+/// Reference: `lib/kernel/src/application.erl::set_env/4` spec, lines
+/// 844-848.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SetEnvOpts {
+    /// `{timeout, timeout()}`: the gen_server call deadline for the
+    /// underlying `application_controller` request.
+    pub timeout: Option<AppTimeout>,
+    /// `{persistent, boolean()}`: whether the value survives an application
+    /// reload / re-`load/1`.
+    pub persistent: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// AppEnv
+// ---------------------------------------------------------------------------
+
+/// One `{Application, Env}` entry in the `Config` list for `set_env/1,2`.
+///
+/// Reference: `lib/kernel/src/application.erl::set_env/1` spec, lines
+/// 762-765.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppEnv {
+    /// The application whose environment this entry configures.
+    pub application: Atom,
+    /// `[{Par, Val}]`: the key/value pairs to set for this application.
+    pub env: Vec<(Atom, Term)>,
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -283,5 +402,39 @@ mod tests {
             matches!(term, Term::BigInt(_)),
             "expected BigInt, got {term:?}"
         );
+    }
+
+    // ---- RestartType / StartMode atom names ----
+
+    #[test]
+    fn restart_type_atom_names() {
+        assert_eq!(RestartType::Temporary.atom_name(), "temporary");
+        assert_eq!(RestartType::Transient.atom_name(), "transient");
+        assert_eq!(RestartType::Permanent.atom_name(), "permanent");
+    }
+
+    #[test]
+    fn start_mode_atom_names() {
+        assert_eq!(StartMode::Serial.atom_name(), "serial");
+        assert_eq!(StartMode::Concurrent.atom_name(), "concurrent");
+    }
+
+    // ---- SetEnvOpts default ----
+
+    #[test]
+    fn set_env_opts_default_has_no_fields_set() {
+        let opts = SetEnvOpts::default();
+        assert_eq!(opts.timeout, None);
+        assert_eq!(opts.persistent, None);
+    }
+
+    // ---- AppsArg ----
+
+    #[test]
+    fn apps_arg_variants_are_distinct() {
+        let one = AppsArg::One(Atom::known("kernel"));
+        let many = AppsArg::Many(vec![Atom::known("kernel"), Atom::known("stdlib")]);
+        assert_ne!(one, AppsArg::One(Atom::known("stdlib")));
+        assert_ne!(many, AppsArg::Many(vec![Atom::known("kernel")]));
     }
 }

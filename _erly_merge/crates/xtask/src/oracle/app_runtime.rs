@@ -1,11 +1,15 @@
-//! app_runtime oracle (erly-app-runtime BIF decoders vs the real OTP
+//! app_runtime oracle (erly-app-runtime BIF codec vs the real OTP
 //!                     `application` module)
 //!
 //! The probe (`oracles/app-runtime/probe.erl`) starts one real OTP peer
-//! node via the `peer` module. Before running scenarios it loads a
-//! synthetic `oracle_app` application via `application:load/1` with a
+//! node via the `peer` module. Before running the query scenarios it loads
+//! a synthetic `oracle_app` application via `application:load/1` with a
 //! known inline AppSpec so that `get_all_key`, `get_key`, and
-//! `get_all_env` return controlled, stable values.
+//! `get_all_env` return controlled, stable values. The mutation scenarios
+//! that follow drive the real `sasl` application (part of every standard
+//! OTP distribution, not auto-started by a bare `peer` boot) through an
+//! explicit load -> start -> stop -> unload -> reload lifecycle -- see the
+//! state-machine comment at the top of probe.erl.
 //!
 //! For each scenario the probe:
 //!
@@ -16,8 +20,9 @@
 //!
 //! The Rust oracle test (`crates/erly-app-runtime/tests/oracle.rs`) decodes
 //! the captured `reply_hex` bytes with erly-etf, feeds them through the
-//! matching `parse_*_reply` decoder, and asserts typed results against the
-//! scenario's declared inputs.
+//! matching `parse_*_reply` / `parse_mutation_reply` / `parse_ok_reply` /
+//! `parse_ensure_all_started_reply` decoder, and asserts typed results
+//! against the scenario's declared inputs.
 //!
 
 use serde::{Deserialize, Serialize};
@@ -110,8 +115,10 @@ pub fn gen_app_runtime_oracle() -> Result<(), String> {
 
     let header = format!(
         "# app_runtime_oracle.toml -- committed differential oracle for\n\
-         # erly-app-runtime's BIF decoders (which_applications, loaded_applications,\n\
-         # get_all_env, get_all_key, get_application, get_key).\n\
+         # erly-app-runtime's BIF codec: the query decoders (which_applications,\n\
+         # loaded_applications, get_all_env, get_all_key, get_application, get_key)\n\
+         # and the mutation decoders (load, unload, start, ensure_started, stop,\n\
+         # ensure_all_started, permit, set_env, unset_env).\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-app-runtime-oracle\n\

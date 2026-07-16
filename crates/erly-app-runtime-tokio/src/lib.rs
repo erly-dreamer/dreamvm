@@ -55,6 +55,14 @@
 //! - **Query methods** (all `async`): `which_applications`,
 //!   `which_applications_with_timeout`, `loaded_applications`,
 //!   `get_all_env`, `get_all_key`, `get_application`, `get_key`.
+//! - **Lifecycle mutations** (all `async`): `load`, `unload`, `start`,
+//!   `start_with_type`, `stop`, `ensure_started`,
+//!   `ensure_started_with_type`, `ensure_all_started`,
+//!   `ensure_all_started_with_type`, `ensure_all_started_with_mode`,
+//!   `permit`.
+//! - **Environment mutations** (all `async`): `set_env`,
+//!   `set_env_with_opts`, `set_env_kv`, `set_env_kv_with_opts`,
+//!   `unset_env`, `unset_env_with_opts`.
 //! - `close` - async shutdown.
 //!
 //! The codec types are re-exported from [`erly_app_runtime`] so you do
@@ -86,9 +94,9 @@ pub use error::AppRuntimeClientError;
 // do not need a second dep just to name `ApplicationEntry` etc. Per
 // ADR 0017's API-stability commitment.
 pub use erly_app_runtime::{
-    AppKeys, AppRuntimeError, AppTimeout, ApplicationEntry, ApplicationKey, ApplicationKeyValue,
-    ErrorKey, IntegerOrInfinity, ModCallback, PidOrModule, RpcEnvelope, StartPhase,
-    TermDescription,
+    AppEnv, AppKeys, AppRuntimeError, AppTimeout, ApplicationEntry, ApplicationKey,
+    ApplicationKeyValue, AppsArg, ErrorKey, IntegerOrInfinity, ModCallback, PidOrModule,
+    RestartType, RpcEnvelope, SetEnvOpts, StartMode, StartPhase, TermDescription,
 };
 
 // Re-export upstream dist / connection types callers compose with.

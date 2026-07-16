@@ -123,3 +123,75 @@ fn node_down_error_displays_call_name() {
         "NodeDown should display the call name: {msg}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Mutation BIFs: envelope-through-drive-loop sanity + typed error surfacing
+// ---------------------------------------------------------------------------
+
+/// `ok` reply flows through the drive loop for a mutation BIF.
+#[test]
+fn load_ok_flows_through_drive_loop() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    live.load(atom("kernel")).expect("load");
+}
+
+/// `{error, Reason}` reply surfaces as `MutationFailed` with the reason
+/// preserved.
+#[test]
+fn start_error_reply_surfaces_mutation_failed() {
+    let reason = Term::Tuple(vec![atom_term("not_started"), atom_term("stdlib")]);
+    let reply = Term::Tuple(vec![atom_term("error"), reason.clone()]);
+    let mut live = build_live(vec![reply]);
+    let err = live.start(atom("kernel")).unwrap_err();
+    match err {
+        AppRuntimeClientError::MutationFailed { call, reason: got } => {
+            assert_eq!(call, "application:start");
+            assert_eq!(*got, reason);
+        }
+        other => panic!("expected MutationFailed, got {other:?}"),
+    }
+}
+
+/// `{ok, Started}` reply flows through the drive loop for
+/// `ensure_all_started`.
+#[test]
+fn ensure_all_started_ok_returns_started_list() {
+    use erly_app_runtime_blocking::AppsArg;
+    let list = proper_list(vec![atom_term("crypto"), atom_term("asn1")]);
+    let reply = ok_reply(list);
+    let mut live = build_live(vec![reply]);
+    let started = live
+        .ensure_all_started(AppsArg::One(atom("crypto")))
+        .expect("ensure_all_started");
+    assert_eq!(started, vec![atom("crypto"), atom("asn1")]);
+}
+
+/// `{error, {AppName, Reason}}` reply surfaces as `EnsureAllStartedFailed`.
+#[test]
+fn ensure_all_started_error_surfaces_typed_error() {
+    use erly_app_runtime_blocking::AppsArg;
+    let inner = Term::Tuple(vec![atom_term("crypto"), atom_term("bad_application")]);
+    let reply = Term::Tuple(vec![atom_term("error"), inner]);
+    let mut live = build_live(vec![reply]);
+    let err = live
+        .ensure_all_started(AppsArg::One(atom("crypto")))
+        .unwrap_err();
+    assert!(
+        matches!(err, AppRuntimeClientError::EnsureAllStartedFailed { .. }),
+        "expected EnsureAllStartedFailed, got {err:?}"
+    );
+}
+
+/// A bare `ok` reply flows through the drive loop for `set_env`.
+#[test]
+fn set_env_ok_flows_through_drive_loop() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    live.set_env(vec![]).expect("set_env");
+}
+
+/// A bare `ok` reply flows through the drive loop for `permit`.
+#[test]
+fn permit_ok_flows_through_drive_loop() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    live.permit(atom("kernel"), true).expect("permit");
+}

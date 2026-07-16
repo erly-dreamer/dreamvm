@@ -36,19 +36,26 @@ connection-driving wrapper:
   wires this client to the Node-owned adapter, and returns
   `(AppRuntimeClient, Pid)` so the caller can `recv` on the
   mailbox. See *Identity sources* below.
-- Seven typed methods covering the six-BIF family plus the
+- Seven query methods covering the six-BIF query family plus the
   timeout-aware arity-1 form (`which_applications`,
   `which_applications_with_timeout`, `loaded_applications`,
   `get_all_env`, `get_all_key`, `get_application`, `get_key`),
-  each of which encodes its arguments via the sans-io sibling's
-  encoder, drives the RPC round trip, and decodes the reply via
-  the sibling's decoder.
-- `AppRuntimeClientError` -- the blocking error type, with eight
+  plus seventeen lifecycle-mutation methods (`load`, `unload`,
+  `start`, `start_with_type`, `stop`, `ensure_started`,
+  `ensure_started_with_type`, `ensure_all_started`,
+  `ensure_all_started_with_type`, `ensure_all_started_with_mode`,
+  `permit`, `set_env`, `set_env_with_opts`, `set_env_kv`,
+  `set_env_kv_with_opts`, `unset_env`, `unset_env_with_opts`) --
+  twenty-four methods total. Each encodes its arguments via the
+  sans-io sibling's encoder, drives the RPC round trip, and
+  decodes the reply via the sibling's decoder.
+- `AppRuntimeClientError` -- the blocking error type, with ten
   variants covering both codec-side failures (re-surfaced via
   `From<AppRuntimeError>`: `BadRpc`, `UnexpectedReply`,
-  `DecodeKey`) and blocking-only failures (`Connect`, `Adapter`,
-  `RpcTimeout`, `NodeDown`, `ZeroCreation`). These come from
-  the `erly-rpc-blocking::BlockingError` trait surface shared with
+  `DecodeKey`, `MutationFailed`, `EnsureAllStartedFailed`) and
+  blocking-only failures (`Connect`, `Adapter`, `RpcTimeout`,
+  `NodeDown`, `ZeroCreation`). These come from the
+  `erly-rpc-blocking::BlockingError` trait surface shared with
   the other live-node `-blocking` wrappers.
 
 This crate is the blocking client half of the `erly-app-runtime`
@@ -116,33 +123,31 @@ What this crate adds on top of the codec:
 - Per-client RPC timeout accessors: `pub fn rpc_timeout(&self) ->
   Duration` and `pub fn set_rpc_timeout(&mut self, timeout:
   Duration)` (default 5 s; applies to every blocking method).
-- The seven blocking methods that drive each BIF round trip through
-  an `Adapter` (`which_applications`, `which_applications_with_timeout`,
-  `loaded_applications`, `get_all_env`, `get_all_key`,
-  `get_application`, `get_key`).
+- The seven blocking query methods that drive each query BIF round
+  trip through an `Adapter` (`which_applications`,
+  `which_applications_with_timeout`, `loaded_applications`,
+  `get_all_env`, `get_all_key`, `get_application`, `get_key`).
+- The seventeen blocking mutation methods (`load`, `unload`,
+  `start`, `start_with_type`, `stop`, `ensure_started`,
+  `ensure_started_with_type`, `ensure_all_started`,
+  `ensure_all_started_with_type`, `ensure_all_started_with_mode`,
+  `permit`, `set_env`, `set_env_with_opts`, `set_env_kv`,
+  `set_env_kv_with_opts`, `unset_env`, `unset_env_with_opts`).
 - The five blocking-only `AppRuntimeClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`).
 - `From<AppRuntimeError> for AppRuntimeClientError` so codec
   errors flatten naturally into the blocking error during `?`
-  propagation.
+  propagation, including the two mutation-only variants
+  (`MutationFailed`, `EnsureAllStartedFailed`).
 
 ## Out of scope
 
-### Known gaps (in-domain, not yet implemented)
+### Deferred (mirrors the codec)
 
 BIF coverage mirrors `erly-app-runtime`; the codec doc is the
-authority for the full list. See `docs/crates/erly-app-runtime.md`
-*Known gaps* and `docs/process/backlog.md` "BIF codec mutation
-gap." The `Status: ready` claim is in tension with these gaps.
-
-- **Mutation BIFs.** `application:load/1,2`, `unload/1`,
-  `start/1,2`, `stop/1`, `ensure_all_started/1,2,3`,
-  `ensure_started/1,2`, `takeover/2`, `permit/2`,
-  `set_env/1,2,3,4`, `unset_env/2,3`. Same module, same RPC
-  codec shape as the shipped query BIFs. A tool builder using
-  this client to query applications on a remote peer would expect
-  to `start` / `stop` them via the same client. No engineering
-  blocker.
+authority for the full list, including the deferred `load/2`
+(distributed-nodes form), `load/1`'s raw `AppSpec` tuple form, and
+`takeover/2`. See `docs/crates/erly-app-runtime.md` *Deferred*.
 
 ### Out of domain
 
@@ -162,18 +167,24 @@ gap." The `Status: ready` claim is in tension with these gaps.
 
 ## Definition of done for v0.1
 
-- The seven methods (`which_applications`,
+- The seven query methods (`which_applications`,
   `which_applications_with_timeout`, `loaded_applications`,
   `get_all_env`, `get_all_key`, `get_application`, `get_key`)
   work end-to-end against a real OTP node (realotp integration
   test).
+- The seventeen mutation methods flow reply envelopes through the
+  drive loop correctly (mock-adapter coverage in
+  `tests/reply_unwrapping.rs`); ok-branch and error-branch
+  (`MutationFailed`, `EnsureAllStartedFailed`) both exercised.
 - Mock-adapter lifecycle tests confirm: reentrant in sequence,
   no extra envelopes on drop, connection remains usable after
   a decoder error.
 - Reply-unwrapping tests cover `undefined` / `{ok, _}` /
-  malformed paths for each BIF.
-- `From<AppRuntimeError>` flattens each codec variant into the
-  matching blocking variant.
+  malformed paths for each query BIF and ok / error paths for
+  each mutation BIF.
+- `From<AppRuntimeError>` flattens each codec variant (including
+  `MutationFailed` and `EnsureAllStartedFailed`) into the matching
+  blocking variant.
 - All five workspace gates green.
 - Scope-doc Status = `ready`, table row + ADR 0017 reference
   in `02-roadmap.md`.

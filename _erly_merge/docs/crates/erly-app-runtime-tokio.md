@@ -29,15 +29,23 @@ the async connection-driving wrapper:
   shutdown of the background driver task. Unlike the blocking sibling's
   `close(self) -> ()`, the tokio client can report whether the task exited
   cleanly or panicked.
-- One typed async method per BIF: `which_applications`,
+- One typed async method per query BIF: `which_applications`,
   `which_applications_with_timeout`, `loaded_applications`, `get_all_env`,
-  `get_all_key`, `get_application`, and `get_key`. Each encodes via the
-  sans-io sibling's encoder, drives the async RPC round trip via
-  `AsyncClient::run_rpc`, and decodes the reply via the sibling's decoder.
+  `get_all_key`, `get_application`, and `get_key`. Plus seventeen async
+  lifecycle-mutation methods: `load`, `unload`, `start`, `start_with_type`,
+  `stop`, `ensure_started`, `ensure_started_with_type`,
+  `ensure_all_started`, `ensure_all_started_with_type`,
+  `ensure_all_started_with_mode`, `permit`, `set_env`, `set_env_with_opts`,
+  `set_env_kv`, `set_env_kv_with_opts`, `unset_env`, `unset_env_with_opts`
+  -- twenty-four methods total. Each encodes via the sans-io sibling's
+  encoder, drives the async RPC round trip via `AsyncClient::run_rpc`, and
+  decodes the reply via the sibling's decoder.
 - `AppRuntimeClientError` -- the async error type, mirroring the blocking
-  sibling's variants with `DistTokioError` in place of `DistBlockingError`
-  and `DriverGone` added for async driver-task failure. Implements
-  `From<DriveError<A::Error>>` and `From<AppRuntimeError>`.
+  sibling's variants (including the mutation-only `MutationFailed` and
+  `EnsureAllStartedFailed`) with `DistTokioError` in place of
+  `DistBlockingError` and `DriverGone` added for async driver-task
+  failure. Implements `From<DriveError<A::Error>>` and
+  `From<AppRuntimeError>`.
 
 Per ADR 0017, the sans-io codec is `erly-app-runtime`. The blocking
 alternative is `erly-app-runtime-blocking`.
@@ -47,35 +55,33 @@ Reference: `lib/kernel/src/application.erl`.
 ## In scope
 
 - `AppRuntimeClient<A: AsyncAdapter>` with the same BIF surface as the
-  blocking sibling (`which_applications`, `which_applications_with_timeout`,
-  `loaded_applications`, `get_all_env`, `get_all_key`, `get_application`,
-  `get_key`).
+  blocking sibling: the seven query methods (`which_applications`,
+  `which_applications_with_timeout`, `loaded_applications`, `get_all_env`,
+  `get_all_key`, `get_application`, `get_key`) plus the seventeen
+  lifecycle-mutation methods (`load`, `unload`, `start`,
+  `start_with_type`, `stop`, `ensure_started`, `ensure_started_with_type`,
+  `ensure_all_started`, `ensure_all_started_with_type`,
+  `ensure_all_started_with_mode`, `permit`, `set_env`,
+  `set_env_with_opts`, `set_env_kv`, `set_env_kv_with_opts`,
+  `unset_env`, `unset_env_with_opts`).
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
 - `peer(&self) -> &PeerInfo` and `close(self).await -> ShutdownResult`.
 - Async connect via `erly-erldist-tokio`.
 - `AppRuntimeClientError` with `From<DriveError<A::Error>>` and
-  `From<AppRuntimeError>`.
+  `From<AppRuntimeError>`, including the mutation-only `MutationFailed`
+  and `EnsureAllStartedFailed` variants.
 - `MockAsyncAdapter`-backed unit tests mirroring the blocking sibling's
-  `reply_unwrapping.rs` test file.
+  `reply_unwrapping.rs` test file, covering both query and mutation BIFs.
 
 ## Out of scope
 
-### Known gaps (in-domain, not yet implemented)
+### Deferred (mirrors the codec)
 
 BIF coverage mirrors `erly-app-runtime`; the codec doc is the
-authority for the full list. See `docs/crates/erly-app-runtime.md`
-*Known gaps* and `docs/process/backlog.md` "BIF codec mutation
-gap." The `Status: ready` claim is in tension with these gaps.
-
-- **Mutation BIFs.** `application:load/1,2`, `unload/1`,
-  `start/1,2`, `stop/1`, `ensure_all_started/1,2,3`,
-  `ensure_started/1,2`, `takeover/2`, `permit/2`,
-  `set_env/1,2,3,4`, `unset_env/2,3`. Same module, same RPC
-  codec shape as the shipped query BIFs. A tool builder using
-  this client to query applications on a remote peer would expect
-  to `start` / `stop` them via the same client. No engineering
-  blocker.
+authority for the full list, including the deferred `load/2`
+(distributed-nodes form), `load/1`'s raw `AppSpec` tuple form, and
+`takeover/2`. See `docs/crates/erly-app-runtime.md` *Deferred*.
 
 ### Out of domain
 
@@ -102,16 +108,21 @@ gap." The `Status: ready` claim is in tension with these gaps.
 
 ## Definition of done for v0.1
 
-- The seven methods (`which_applications`,
+- The seven query methods (`which_applications`,
   `which_applications_with_timeout`, `loaded_applications`,
   `get_all_env`, `get_all_key`, `get_application`, `get_key`)
   work end-to-end against a real OTP node (realotp integration
   test in `tests/realotp.rs`).
+- The seventeen mutation methods flow reply envelopes through the
+  async drive loop correctly (mock-adapter coverage in
+  `tests/reply_unwrapping.rs`); ok-branch and error-branch
+  (`MutationFailed`, `EnsureAllStartedFailed`) both exercised.
 - `MockAsyncAdapter`-backed unit tests cover the reply-unwrapping
   surface (`tests/reply_unwrapping.rs`) and lifecycle / driver-boundary
   surface (`tests/lifecycle.rs`).
-- `From<AppRuntimeError>` flattens each codec variant into the
-  matching client error variant.
+- `From<AppRuntimeError>` flattens each codec variant (including
+  `MutationFailed` and `EnsureAllStartedFailed`) into the matching
+  client error variant.
 - `From<DriveError<E>>` maps every async drive-error variant to
   the appropriate `AppRuntimeClientError` variant.
 - All five workspace gates green.
@@ -136,18 +147,21 @@ application-runtime queries per second).
 
 ## Test strategy
 
-- **Mock-adapter unit tests** (`tests/reply_unwrapping.rs`):
-  drive each async method through `erly_otp_harness::mock_async::MockAsyncAdapter`
-  with canned replies; assert reply-shape envelopes and error
-  conversion paths. Pure decoder edge-cases live next to the
-  codec in `erly-app-runtime::tests::decoding` (re-homed
-  post-ADR-0017); this crate covers the async-driven surface.
+- **Mock-adapter unit tests** (`tests/reply_unwrapping.rs`, 32 tests):
+  drive each async method (query and mutation) through
+  `erly_otp_harness::mock_async::MockAsyncAdapter` with canned
+  replies; assert reply-shape envelopes (`undefined` / `{ok, _}`
+  for queries; ok / `MutationFailed` / `EnsureAllStartedFailed`
+  for mutations) and error conversion paths. Pure decoder
+  edge-cases live next to the codec in
+  `erly-app-runtime::tests::decoding` (re-homed post-ADR-0017);
+  this crate covers the async-driven surface.
 - **Real-OTP integration test** (`tests/realotp.rs`): runs the
-  seven BIF methods end-to-end against an ephemeral `erl` node
-  from `erly-otp-harness::OtpFixture`. Self-skips when the OTP
-  toolchain is absent. Per ADR 0016 (adapter-crate oracle carve-out),
-  no separate oracle file; the codec sibling's oracle pins the wire
-  shape.
+  seven query BIF methods end-to-end against an ephemeral `erl`
+  node from `erly-otp-harness::OtpFixture`. Self-skips when the
+  OTP toolchain is absent. Per ADR 0016 (adapter-crate oracle
+  carve-out), no separate oracle file; the codec sibling's oracle
+  pins the wire shape.
 
 ## Runtime stance
 

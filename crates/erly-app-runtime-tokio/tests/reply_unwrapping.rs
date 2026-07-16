@@ -314,3 +314,167 @@ async fn which_applications_badrpc_surfaces_bad_rpc() {
         "expected BadRpc, got {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Mutation BIFs
+// ---------------------------------------------------------------------------
+
+/// `load` with `ok` reply flows through the async drive loop.
+#[tokio::test]
+async fn load_ok_flows_through_drive_loop() {
+    let live = build_live(vec![atom_term("ok")]);
+    live.load(Atom::known("kernel")).await.expect("load");
+}
+
+/// `unload` with `ok` reply flows through the async drive loop.
+#[tokio::test]
+async fn unload_ok_flows_through_drive_loop() {
+    let live = build_live(vec![atom_term("ok")]);
+    live.unload(Atom::known("kernel")).await.expect("unload");
+}
+
+/// `start` with `ok` reply flows through the async drive loop.
+#[tokio::test]
+async fn start_ok_flows_through_drive_loop() {
+    let live = build_live(vec![atom_term("ok")]);
+    live.start(Atom::known("kernel")).await.expect("start");
+}
+
+/// `start` with `{error, Reason}` surfaces as `MutationFailed`, reason
+/// preserved verbatim.
+#[tokio::test]
+async fn start_error_reply_surfaces_mutation_failed() {
+    let reason = Term::Tuple(vec![atom_term("not_started"), atom_term("stdlib")]);
+    let reply = Term::Tuple(vec![atom_term("error"), reason.clone()]);
+    let live = build_live(vec![reply]);
+    let err = live.start(Atom::known("kernel")).await.unwrap_err();
+    match err {
+        AppRuntimeClientError::MutationFailed { call, reason: got } => {
+            assert_eq!(call, "application:start");
+            assert_eq!(*got, reason);
+        }
+        other => panic!("expected MutationFailed, got {other:?}"),
+    }
+}
+
+/// `start_with_type` with `ok` reply flows through the async drive loop.
+#[tokio::test]
+async fn start_with_type_ok_flows_through_drive_loop() {
+    use erly_app_runtime_tokio::RestartType;
+    let live = build_live(vec![atom_term("ok")]);
+    live.start_with_type(Atom::known("kernel"), RestartType::Permanent)
+        .await
+        .expect("start_with_type");
+}
+
+/// `stop` with `ok` reply flows through the async drive loop.
+#[tokio::test]
+async fn stop_ok_flows_through_drive_loop() {
+    let live = build_live(vec![atom_term("ok")]);
+    live.stop(Atom::known("kernel")).await.expect("stop");
+}
+
+/// `ensure_started` with `ok` reply flows through the async drive loop.
+#[tokio::test]
+async fn ensure_started_ok_flows_through_drive_loop() {
+    let live = build_live(vec![atom_term("ok")]);
+    live.ensure_started(Atom::known("kernel"))
+        .await
+        .expect("ensure_started");
+}
+
+/// `ensure_all_started` with `{ok, Started}` reply decodes the started list.
+#[tokio::test]
+async fn ensure_all_started_ok_returns_started_list() {
+    use erly_app_runtime_tokio::AppsArg;
+    let list = proper_list(vec![atom_term("crypto"), atom_term("asn1")]);
+    let reply = ok_reply(list);
+    let live = build_live(vec![reply]);
+    let started = live
+        .ensure_all_started(AppsArg::One(Atom::known("crypto")))
+        .await
+        .expect("ensure_all_started");
+    assert_eq!(started, vec![Atom::known("crypto"), Atom::known("asn1")]);
+}
+
+/// `ensure_all_started` with `{error, {AppName, Reason}}` surfaces as
+/// `EnsureAllStartedFailed`.
+#[tokio::test]
+async fn ensure_all_started_error_surfaces_typed_error() {
+    use erly_app_runtime_tokio::AppsArg;
+    let inner = Term::Tuple(vec![atom_term("crypto"), atom_term("bad_application")]);
+    let reply = Term::Tuple(vec![atom_term("error"), inner]);
+    let live = build_live(vec![reply]);
+    let err = live
+        .ensure_all_started(AppsArg::One(Atom::known("crypto")))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AppRuntimeClientError::EnsureAllStartedFailed { .. }),
+        "expected EnsureAllStartedFailed, got {err:?}"
+    );
+}
+
+/// `ensure_all_started_with_mode` with `{ok, Started}` reply flows through.
+#[tokio::test]
+async fn ensure_all_started_with_mode_ok_flows_through_drive_loop() {
+    use erly_app_runtime_tokio::{AppsArg, RestartType, StartMode};
+    let reply = ok_reply(Term::Nil);
+    let live = build_live(vec![reply]);
+    let started = live
+        .ensure_all_started_with_mode(
+            AppsArg::One(Atom::known("kernel")),
+            RestartType::Temporary,
+            StartMode::Concurrent,
+        )
+        .await
+        .expect("ensure_all_started_with_mode");
+    assert!(started.is_empty());
+}
+
+/// `permit` with `ok` reply flows through the async drive loop.
+#[tokio::test]
+async fn permit_ok_flows_through_drive_loop() {
+    let live = build_live(vec![atom_term("ok")]);
+    live.permit(Atom::known("kernel"), true)
+        .await
+        .expect("permit");
+}
+
+/// `set_env` with a bare `ok` reply flows through the async drive loop.
+#[tokio::test]
+async fn set_env_ok_flows_through_drive_loop() {
+    let live = build_live(vec![atom_term("ok")]);
+    live.set_env(vec![]).await.expect("set_env");
+}
+
+/// `set_env_kv` with a bare `ok` reply flows through the async drive loop.
+#[tokio::test]
+async fn set_env_kv_ok_flows_through_drive_loop() {
+    let live = build_live(vec![atom_term("ok")]);
+    live.set_env_kv(Atom::known("kernel"), Atom::known("k"), Term::Integer(1))
+        .await
+        .expect("set_env_kv");
+}
+
+/// `unset_env` with a bare `ok` reply flows through the async drive loop.
+#[tokio::test]
+async fn unset_env_ok_flows_through_drive_loop() {
+    let live = build_live(vec![atom_term("ok")]);
+    live.unset_env(Atom::known("kernel"), Atom::known("k"))
+        .await
+        .expect("unset_env");
+}
+
+/// `set_env` with a non-`ok` reply surfaces `UnexpectedReply` -- the spec's
+/// return type is bare `ok`, so a value reply that is not `ok` (and not a
+/// badrpc envelope) has no documented shape.
+#[tokio::test]
+async fn set_env_unexpected_reply_is_unexpected_reply() {
+    let live = build_live(vec![atom_term("not_ok")]);
+    let err = live.set_env(vec![]).await.unwrap_err();
+    assert!(
+        matches!(err, AppRuntimeClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}

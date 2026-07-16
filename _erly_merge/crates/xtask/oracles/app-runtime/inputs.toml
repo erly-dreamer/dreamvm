@@ -21,6 +21,15 @@
 #   get_key(_, mod)          -> Some(ApplicationKeyValue::Mod(Some(_)))
 #   get_key unknown app      -> None (undefined)
 #
+#   load/unload/start/ensure_started/stop -> parse_mutation_reply ok branch
+#   load/unload (repeat)     -> parse_mutation_reply MutationFailed branch
+#     (already_loaded / not_loaded reasons)
+#   ensure_all_started (known/unknown app) -> parse_ensure_all_started_reply
+#     ok branch (Started list) and EnsureAllStartedFailed branch
+#   permit true/false        -> parse_mutation_reply ok branch (bool arg
+#     direction)
+#   set_env_kv / unset_env   -> parse_ok_reply bare-ok branch
+#
 # Fields:
 #   description  -- human-readable label (echoed back in the oracle)
 #   bif          -- see probe.erl for the full bif name set
@@ -115,3 +124,77 @@ call_arg    = "oracle_app"
 description = "get_key unknown app returns undefined"
 bif         = "get_key_undefined"
 call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# Mutation BIFs
+#
+# All scenarios below drive the `sasl` application through an explicit
+# load -> start -> stop -> unload -> reload lifecycle. Order matters: each
+# scenario's precondition is the previous scenario's postcondition. See the
+# state-machine comment at the top of probe.erl for the full sequence.
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "load sasl (not yet loaded) returns ok"
+bif         = "load"
+call_arg    = "sasl"
+
+[[input]]
+description = "load sasl again returns already_loaded error"
+bif         = "load"
+call_arg    = "sasl"
+
+[[input]]
+description = "start sasl (loaded, not started) returns ok"
+bif         = "start"
+call_arg    = "sasl"
+
+[[input]]
+description = "ensure_started sasl (already running) returns ok"
+bif         = "ensure_started"
+call_arg    = "sasl"
+
+[[input]]
+description = "stop sasl (running) returns ok"
+bif         = "stop"
+call_arg    = "sasl"
+
+[[input]]
+description = "unload sasl (stopped, loaded) returns ok"
+bif         = "unload"
+call_arg    = "sasl"
+
+[[input]]
+description = "unload sasl again returns not_loaded error"
+bif         = "unload"
+call_arg    = "sasl"
+
+[[input]]
+description = "ensure_all_started sasl (unloaded) returns ok with started list"
+bif         = "ensure_all_started"
+call_arg    = "sasl"
+
+[[input]]
+description = "ensure_all_started unknown app returns error"
+bif         = "ensure_all_started_unknown"
+call_arg    = "-"
+
+[[input]]
+description = "permit sasl true (running) returns ok"
+bif         = "permit_true"
+call_arg    = "sasl"
+
+[[input]]
+description = "permit sasl false (running) returns ok and stops it"
+bif         = "permit_false"
+call_arg    = "sasl"
+
+[[input]]
+description = "set_env sasl kv returns bare ok"
+bif         = "set_env_kv"
+call_arg    = "sasl"
+
+[[input]]
+description = "unset_env sasl kv returns bare ok"
+bif         = "unset_env"
+call_arg    = "sasl"

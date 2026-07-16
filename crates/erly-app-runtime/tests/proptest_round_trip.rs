@@ -26,8 +26,10 @@ use erly_symbols::{Atom, Pid};
 use proptest::prelude::*;
 
 use erly_app_runtime::{
-    AppTimeout, ApplicationEntry, ApplicationKey, encode_get_all_env_call, encode_get_key_call,
-    encode_which_applications_call, encode_which_applications_with_timeout_call,
+    AppTimeout, ApplicationEntry, ApplicationKey, AppsArg, RestartType,
+    encode_ensure_all_started_call, encode_get_all_env_call, encode_get_key_call,
+    encode_start_with_type_call, encode_which_applications_call,
+    encode_which_applications_with_timeout_call, parse_ensure_all_started_reply,
     parse_get_all_env_reply, parse_get_application_reply, parse_which_applications_reply,
 };
 
@@ -121,6 +123,27 @@ fn build_get_application_term(app: &Option<Atom>) -> Term {
         Some(a) => Term::Tuple(vec![atom_term("ok"), Term::Atom(a.clone())]),
         None => atom_term("undefined"),
     }
+}
+
+/// Build an `ensure_all_started` success reply: `{ok, Started}`.
+fn build_ensure_all_started_term(started: &[Atom]) -> Term {
+    let list = if started.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: started.iter().cloned().map(Term::Atom).collect(),
+            tail: Box::new(Term::Nil),
+        }
+    };
+    Term::Tuple(vec![atom_term("ok"), list])
+}
+
+fn arb_restart_type() -> impl Strategy<Value = RestartType> {
+    prop_oneof![
+        Just(RestartType::Temporary),
+        Just(RestartType::Transient),
+        Just(RestartType::Permanent),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -335,5 +358,71 @@ proptest! {
             }
             other => panic!("expected single-arg list, got {other:?}"),
         }
+    }
+
+    /// `encode_start_with_type_call` structural check: arbitrary app atom x
+    /// all `RestartType` variants -> args=[app_atom, restart_type_atom].
+    #[test]
+    fn structural_start_with_type(app in arb_atom(), restart_type in arb_restart_type()) {
+        let expected_atom = match restart_type {
+            RestartType::Temporary => "temporary",
+            RestartType::Transient => "transient",
+            RestartType::Permanent => "permanent",
+        };
+        let env = encode_start_with_type_call(app.clone(), restart_type);
+        assert_mf(&env, "application", "start");
+        match &env.args {
+            Term::List { elements, tail } if elements.len() == 2 => {
+                assert!(matches!(tail.as_ref(), Term::Nil));
+                assert_eq!(elements[0], Term::Atom(app.clone()));
+                assert_eq!(elements[1], Term::Atom(Atom::known(expected_atom)));
+            }
+            other => panic!("expected two-element args, got {other:?}"),
+        }
+    }
+
+    /// `encode_ensure_all_started_call` structural check: `AppsArg::One` ->
+    /// args=[bare_atom]; `AppsArg::Many` -> args=[[atom, ...]].
+    #[test]
+    fn structural_ensure_all_started_apps_arg(
+        apps in prop_oneof![
+            arb_atom().prop_map(AppsArg::One),
+            prop::collection::vec(arb_atom(), 0..=5).prop_map(AppsArg::Many),
+        ]
+    ) {
+        let env = encode_ensure_all_started_call(apps.clone());
+        assert_mf(&env, "application", "ensure_all_started");
+        match &env.args {
+            Term::List { elements, tail } if elements.len() == 1 => {
+                assert!(matches!(tail.as_ref(), Term::Nil));
+                match &apps {
+                    AppsArg::One(a) => prop_assert_eq!(&elements[0], &Term::Atom(a.clone())),
+                    AppsArg::Many(names) => {
+                        let expected = if names.is_empty() {
+                            Term::Nil
+                        } else {
+                            Term::List {
+                                elements: names.iter().cloned().map(Term::Atom).collect(),
+                                tail: Box::new(Term::Nil),
+                            }
+                        };
+                        prop_assert_eq!(&elements[0], &expected);
+                    }
+                }
+            }
+            other => panic!("expected single-arg list, got {other:?}"),
+        }
+    }
+
+    /// `parse_ensure_all_started_reply` round-trip: arbitrary `Vec<Atom>` ->
+    /// `{ok, Started}` term -> parse -> assert recovered.
+    #[test]
+    fn roundtrip_ensure_all_started(
+        started in prop::collection::vec(arb_atom(), 0..=6)
+    ) {
+        let term = build_ensure_all_started_term(&started);
+        let decoded = parse_ensure_all_started_reply(term, "application:ensure_all_started")
+            .unwrap_or_else(|e| panic!("decode failed: {e}"));
+        prop_assert_eq!(decoded, started);
     }
 }

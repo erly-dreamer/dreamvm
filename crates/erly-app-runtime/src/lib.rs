@@ -39,6 +39,11 @@
 //! - `get_application/1` finds the application a pid or module belongs to.
 //! - `get_key/2` returns one spec key for an app.
 //!
+//! Alongside the queries, this codec also covers the application-lifecycle
+//! mutation BIFs: `load/1`, `unload/1`, `start/1,2`, `stop/1`,
+//! `ensure_started/1,2`, `ensure_all_started/1,2,3`, `permit/2`,
+//! `set_env/1,2,3,4`, and `unset_env/2,3`.
+//!
 //! **Sans-io** means these are pure encode/decode functions. You call
 //! `encode_*` to build the wire term, send it through whatever transport
 //! you use, and pass the reply term to `parse_*` for a typed result. The
@@ -50,23 +55,42 @@
 //! [`encode_which_applications_with_timeout_call`],
 //! [`encode_loaded_applications_call`], [`encode_get_all_env_call`],
 //! [`encode_get_all_key_call`], [`encode_get_application_call`],
-//! [`encode_get_key_call`].
+//! [`encode_get_key_call`], [`encode_load_call`], [`encode_unload_call`],
+//! [`encode_start_call`], [`encode_start_with_type_call`],
+//! [`encode_stop_call`], [`encode_ensure_started_call`],
+//! [`encode_ensure_started_with_type_call`],
+//! [`encode_ensure_all_started_call`],
+//! [`encode_ensure_all_started_with_type_call`],
+//! [`encode_ensure_all_started_with_mode_call`], [`encode_permit_call`],
+//! [`encode_set_env_call`], [`encode_set_env_with_opts_call`],
+//! [`encode_set_env_kv_call`], [`encode_set_env_kv_with_opts_call`],
+//! [`encode_unset_env_call`], [`encode_unset_env_with_opts_call`].
 //!
 //! **Decoding** (parse reply terms): [`parse_which_applications_reply`],
 //! [`parse_loaded_applications_reply`], [`parse_get_all_env_reply`],
 //! [`parse_get_all_key_reply`], [`parse_get_application_reply`],
-//! [`parse_get_key_reply`].
+//! [`parse_get_key_reply`], [`parse_mutation_reply`] (the shared
+//! `ok | {error, Reason}` decoder for `load`/`unload`/`start`/`stop`/
+//! `ensure_started`/`permit`), [`parse_ok_reply`] (the shared bare-`ok`
+//! decoder for `set_env`/`unset_env`), [`parse_ensure_all_started_reply`].
 //!
 //! **Types**: [`ApplicationEntry`] (one running-app row), [`AppKeys`] (the
 //! full spec key set), [`ApplicationKeyValue`] (one key's value),
 //! [`ApplicationKey`] (the closed key enum), [`AppTimeout`] (the
 //! `which_applications/1` timeout argument), [`PidOrModule`] (the
-//! `get_application/1` argument).
+//! `get_application/1` argument), [`RestartType`] (`start`/`ensure_started`/
+//! `ensure_all_started`'s restart classification), [`StartMode`]
+//! (`ensure_all_started/3`'s serial/concurrent mode), [`AppsArg`]
+//! (`ensure_all_started`'s one-or-many application argument),
+//! [`SetEnvOpts`] (the shared `set_env`/`unset_env` options),
+//! [`AppEnv`] (one `set_env/1,2` config entry).
 //!
 //! **Errors**: [`AppRuntimeError`] carries typed failures including
 //! `BadRpc` (the peer's RPC layer returned an error), `UnexpectedReply`
-//! (the reply did not match the expected shape), and `DecodeKey` for a
-//! specific key value that did not decode.
+//! (the reply did not match the expected shape), `DecodeKey` for a
+//! specific key value that did not decode, `MutationFailed` for a
+//! mutation BIF's `{error, Reason}` reply, and `EnsureAllStartedFailed`
+//! for `ensure_all_started`'s `{error, {AppName, Reason}}` reply.
 //!
 //! ## Related crates
 //!
@@ -90,17 +114,24 @@ mod keys;
 mod types;
 
 pub use decoding::{
-    parse_get_all_env_reply, parse_get_all_key_reply, parse_get_application_reply,
-    parse_get_key_reply, parse_loaded_applications_reply, parse_which_applications_reply,
+    parse_ensure_all_started_reply, parse_get_all_env_reply, parse_get_all_key_reply,
+    parse_get_application_reply, parse_get_key_reply, parse_loaded_applications_reply,
+    parse_mutation_reply, parse_ok_reply, parse_which_applications_reply,
 };
 pub use encoding::{
-    RpcEnvelope, encode_get_all_env_call, encode_get_all_key_call, encode_get_application_call,
-    encode_get_key_call, encode_loaded_applications_call, encode_which_applications_call,
+    RpcEnvelope, encode_ensure_all_started_call, encode_ensure_all_started_with_mode_call,
+    encode_ensure_all_started_with_type_call, encode_ensure_started_call,
+    encode_ensure_started_with_type_call, encode_get_all_env_call, encode_get_all_key_call,
+    encode_get_application_call, encode_get_key_call, encode_load_call,
+    encode_loaded_applications_call, encode_permit_call, encode_set_env_call,
+    encode_set_env_kv_call, encode_set_env_kv_with_opts_call, encode_set_env_with_opts_call,
+    encode_start_call, encode_start_with_type_call, encode_stop_call, encode_unload_call,
+    encode_unset_env_call, encode_unset_env_with_opts_call, encode_which_applications_call,
     encode_which_applications_with_timeout_call,
 };
 pub use error::{AppRuntimeError, ErrorKey, TermDescription};
 pub use keys::ApplicationKey;
 pub use types::{
-    AppKeys, AppTimeout, ApplicationEntry, ApplicationKeyValue, IntegerOrInfinity, ModCallback,
-    PidOrModule, StartPhase,
+    AppEnv, AppKeys, AppTimeout, ApplicationEntry, ApplicationKeyValue, AppsArg, IntegerOrInfinity,
+    ModCallback, PidOrModule, RestartType, SetEnvOpts, StartMode, StartPhase,
 };

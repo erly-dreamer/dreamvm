@@ -421,6 +421,154 @@ pub fn parse_get_key_reply(
 }
 
 // ---------------------------------------------------------------------------
+// Mutation replies: load / unload / start / stop / ensure_started / permit
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from a mutation BIF whose OTP spec is
+/// `'ok' | {'error', Reason}`.
+///
+/// `ok` -> `Ok(())`.
+/// `{error, Reason}` -> `Err(AppRuntimeError::MutationFailed)`, `Reason`
+/// preserved verbatim (see [`AppRuntimeError::MutationFailed`] for why it is
+/// not typed further).
+///
+/// Returns `Err(AppRuntimeError::BadRpc)` for a `{badrpc, Reason}` envelope.
+/// Returns `Err(AppRuntimeError::UnexpectedReply)` for any other shape.
+///
+/// Shared by `load/1`, `unload/1`, `start/1,2`, `stop/1`,
+/// `ensure_started/1,2`, `permit/2`.
+pub fn parse_mutation_reply(term: Term, call: &'static str) -> Result<(), AppRuntimeError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(AppRuntimeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        Term::Tuple(fields) if fields.len() == 2 => match &fields[0] {
+            Term::Atom(a) if a.as_str() == "error" => Err(AppRuntimeError::MutationFailed {
+                call,
+                reason: Box::new(fields[1].clone()),
+            }),
+            _ => Err(AppRuntimeError::UnexpectedReply {
+                call,
+                term: Box::new(term.clone()),
+            }),
+        },
+        _ => Err(AppRuntimeError::UnexpectedReply {
+            call,
+            term: Box::new(term.clone()),
+        }),
+    }
+}
+
+/// Parse the reply from a mutation BIF whose OTP spec is a bare `'ok'`
+/// with no `{error, _}` arm.
+///
+/// `ok` -> `Ok(())`. Any other non-badrpc shape -> `Err(UnexpectedReply)`,
+/// since the spec makes no provision for it (a validation failure raises
+/// `erlang:error/2` on the peer, which `rpc:call/4` wraps as a badrpc
+/// envelope rather than a value this decoder would see).
+///
+/// Returns `Err(AppRuntimeError::BadRpc)` for a `{badrpc, Reason}` envelope.
+///
+/// Shared by `set_env/1,2,3,4` and `unset_env/2,3`.
+pub fn parse_ok_reply(term: Term, call: &'static str) -> Result<(), AppRuntimeError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(AppRuntimeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(()),
+        _ => Err(AppRuntimeError::UnexpectedReply {
+            call,
+            term: Box::new(term.clone()),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ensure_all_started
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `application:ensure_all_started/1,2,3`.
+///
+/// `{ok, Started}` -> `Ok(Vec<Atom>)`, the list of applications actually
+/// started by this call (already-running dependencies are omitted).
+/// `{error, {AppName, Reason}}` -> `Err(AppRuntimeError::EnsureAllStartedFailed)`.
+///
+/// Returns `Err(AppRuntimeError::BadRpc)` for a `{badrpc, Reason}` envelope.
+/// Returns `Err(AppRuntimeError::DecodeKey)` with `ErrorKey::EnsureAllStarted`
+/// when the `Started` list contains a non-atom element or the `{error, _}`
+/// payload is not the documented `{AppName, Reason}` shape.
+/// Returns `Err(AppRuntimeError::UnexpectedReply)` for any other shape.
+///
+/// All three arities funnel through the same `ensure_all_started/3`
+/// implementation at runtime (`application.erl:304-305,315-316`), so one
+/// decoder covers all three.
+///
+/// Reference: `lib/kernel/src/application.erl::ensure_all_started/2` spec,
+/// lines 310-314.
+pub fn parse_ensure_all_started_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<Vec<Atom>, AppRuntimeError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(AppRuntimeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    let unexpected = || AppRuntimeError::UnexpectedReply {
+        call,
+        term: Box::new(term.clone()),
+    };
+    let Term::Tuple(fields) = &term else {
+        return Err(unexpected());
+    };
+    if fields.len() != 2 {
+        return Err(unexpected());
+    }
+    match &fields[0] {
+        Term::Atom(a) if a.as_str() == "ok" => {
+            let elems = expect_list_ref(&fields[1]).map_err(|got| AppRuntimeError::DecodeKey {
+                call,
+                key: ErrorKey::EnsureAllStarted,
+                got,
+            })?;
+            let mut started = Vec::with_capacity(elems.len());
+            for e in elems {
+                started.push(expect_atom(e).map_err(|got| AppRuntimeError::DecodeKey {
+                    call,
+                    key: ErrorKey::EnsureAllStarted,
+                    got,
+                })?);
+            }
+            Ok(started)
+        }
+        Term::Atom(a) if a.as_str() == "error" => match &fields[1] {
+            Term::Tuple(inner) if inner.len() == 2 => {
+                let app = expect_atom(&inner[0]).map_err(|got| AppRuntimeError::DecodeKey {
+                    call,
+                    key: ErrorKey::EnsureAllStarted,
+                    got,
+                })?;
+                Err(AppRuntimeError::EnsureAllStartedFailed {
+                    call,
+                    app,
+                    reason: Box::new(inner[1].clone()),
+                })
+            }
+            _ => Err(unexpected()),
+        },
+        _ => Err(unexpected()),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Per-key value decoder
 // ---------------------------------------------------------------------------
 
@@ -848,6 +996,157 @@ mod tests {
         assert!(
             !msg.contains("which_applications"),
             "error label should not contain 'which_applications': {msg}"
+        );
+    }
+
+    // ---- parse_mutation_reply ----
+
+    #[test]
+    fn mutation_reply_ok_atom_is_ok() {
+        let result = parse_mutation_reply(atom_term("ok"), "application:start");
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn mutation_reply_error_tuple_is_mutation_failed() {
+        let reason = Term::Tuple(vec![atom_term("not_started"), atom_term("kernel")]);
+        let term = Term::Tuple(vec![atom_term("error"), reason.clone()]);
+        let result = parse_mutation_reply(term, "application:start");
+        match result {
+            Err(AppRuntimeError::MutationFailed { call, reason: got }) => {
+                assert_eq!(call, "application:start");
+                assert_eq!(*got, reason);
+            }
+            other => panic!("expected MutationFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mutation_reply_badrpc_returns_bad_rpc() {
+        let term = badrpc(atom_term("nodedown"));
+        let result = parse_mutation_reply(term, "application:load");
+        assert!(
+            matches!(result, Err(AppRuntimeError::BadRpc { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn mutation_reply_unexpected_shape_is_unexpected_reply() {
+        let result = parse_mutation_reply(Term::Integer(42), "application:stop");
+        assert!(
+            matches!(result, Err(AppRuntimeError::UnexpectedReply { .. })),
+            "{result:?}"
+        );
+    }
+
+    // ---- parse_ok_reply ----
+
+    #[test]
+    fn ok_reply_ok_atom_is_ok() {
+        let result = parse_ok_reply(atom_term("ok"), "application:set_env");
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn ok_reply_error_tuple_is_unexpected_reply() {
+        // set_env/unset_env's spec has no {error, _} arm: a value reply that
+        // is not bare `ok` (post is_badrpc) is unexpected, not a typed
+        // mutation failure.
+        let term = Term::Tuple(vec![atom_term("error"), atom_term("badarg")]);
+        let result = parse_ok_reply(term, "application:set_env");
+        assert!(
+            matches!(result, Err(AppRuntimeError::UnexpectedReply { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn ok_reply_badrpc_returns_bad_rpc() {
+        let reason = exit_tuple(atom_term("badarg"));
+        let term = badrpc(reason.clone());
+        let Err(AppRuntimeError::BadRpc { reason: got, .. }) =
+            parse_ok_reply(term, "application:set_env")
+        else {
+            panic!("expected BadRpc");
+        };
+        assert_eq!(*got, reason);
+    }
+
+    // ---- parse_ensure_all_started_reply ----
+
+    #[test]
+    fn ensure_all_started_ok_decodes_started_list() {
+        let list = Term::List {
+            elements: vec![atom_term("crypto"), atom_term("asn1")],
+            tail: Box::new(Term::Nil),
+        };
+        let term = Term::Tuple(vec![atom_term("ok"), list]);
+        let result = parse_ensure_all_started_reply(term, "application:ensure_all_started")
+            .expect("expected Ok");
+        assert_eq!(result, vec![Atom::known("crypto"), Atom::known("asn1")]);
+    }
+
+    #[test]
+    fn ensure_all_started_ok_empty_list_decodes_empty_vec() {
+        let term = Term::Tuple(vec![atom_term("ok"), Term::Nil]);
+        let result = parse_ensure_all_started_reply(term, "application:ensure_all_started")
+            .expect("expected Ok");
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn ensure_all_started_error_decodes_app_and_reason() {
+        let inner = Term::Tuple(vec![atom_term("crypto"), atom_term("bad_application")]);
+        let term = Term::Tuple(vec![atom_term("error"), inner]);
+        let result = parse_ensure_all_started_reply(term, "application:ensure_all_started");
+        match result {
+            Err(AppRuntimeError::EnsureAllStartedFailed { call, app, reason }) => {
+                assert_eq!(call, "application:ensure_all_started");
+                assert_eq!(app, Atom::known("crypto"));
+                assert_eq!(*reason, atom_term("bad_application"));
+            }
+            other => panic!("expected EnsureAllStartedFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ensure_all_started_badrpc_returns_bad_rpc() {
+        let term = badrpc(atom_term("nodedown"));
+        let result = parse_ensure_all_started_reply(term, "application:ensure_all_started");
+        assert!(
+            matches!(result, Err(AppRuntimeError::BadRpc { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn ensure_all_started_malformed_started_list_is_decode_key() {
+        let list = Term::List {
+            elements: vec![Term::Integer(1)],
+            tail: Box::new(Term::Nil),
+        };
+        let term = Term::Tuple(vec![atom_term("ok"), list]);
+        let result = parse_ensure_all_started_reply(term, "application:ensure_all_started");
+        assert!(
+            matches!(
+                result,
+                Err(AppRuntimeError::DecodeKey {
+                    key: ErrorKey::EnsureAllStarted,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn ensure_all_started_malformed_error_shape_is_unexpected_reply() {
+        let term = Term::Tuple(vec![atom_term("error"), atom_term("not_a_tuple")]);
+        let result = parse_ensure_all_started_reply(term, "application:ensure_all_started");
+        assert!(
+            matches!(result, Err(AppRuntimeError::UnexpectedReply { .. })),
+            "{result:?}"
         );
     }
 }

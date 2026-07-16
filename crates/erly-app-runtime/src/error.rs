@@ -36,6 +36,9 @@ pub enum ErrorKey {
     GetApplication,
     /// Error decoding the value for a specific `get_key` call.
     GetKey(ApplicationKey),
+    /// Error decoding the `Started` list in an `ensure_all_started` reply,
+    /// or the `AppName` half of its `{error, {AppName, Reason}}` shape.
+    EnsureAllStarted,
 }
 
 // ---------------------------------------------------------------------------
@@ -86,6 +89,41 @@ pub enum AppRuntimeError {
         key: ErrorKey,
         /// Description of the unexpected term shape.
         got: TermDescription,
+    },
+
+    /// A mutation BIF returned `{error, Reason}` -- a real (non-badrpc)
+    /// failure reported by `application_controller`.
+    ///
+    /// `Reason` is `term()` in every covered mutation's OTP spec (not a
+    /// small closed set: `{already_loaded, Name}`, `{not_started, App}`,
+    /// `{bad_application, App}`, and other shapes all occur), so it is
+    /// carried verbatim rather than typed into a per-reason enum.
+    ///
+    /// Covers `load/1`, `unload/1`, `start/1,2`, `stop/1`,
+    /// `ensure_started/1,2`, `permit/2`.
+    #[error("{call} failed: {{error, {reason:?}}}")]
+    MutationFailed {
+        /// The remote call that returned the error tuple.
+        call: &'static str,
+        /// The `Reason` term from `{error, Reason}`. Boxed so this variant
+        /// stays the same size as the others.
+        reason: Box<Term>,
+    },
+
+    /// `ensure_all_started/1,2,3` failed partway through with
+    /// `{error, {AppName, Reason}}` -- `AppName` identifies which
+    /// dependency failed to start.
+    ///
+    /// Reference: `lib/kernel/src/application.erl::ensure_all_started/2`
+    /// spec, lines 310-314 (`AppReason :: {atom(), term()}`).
+    #[error("ensure_all_started failed starting {app}: {reason:?}")]
+    EnsureAllStartedFailed {
+        /// The remote call that returned the error tuple.
+        call: &'static str,
+        /// The application that failed to start.
+        app: erly_symbols::Atom,
+        /// The failure reason for that application.
+        reason: Box<Term>,
     },
 }
 
@@ -180,5 +218,42 @@ mod tests {
             got: TermDescription::Atom("garbage".to_owned()),
         };
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn mutation_failed_displays_call_and_reason() {
+        let err = AppRuntimeError::MutationFailed {
+            call: "application:start",
+            reason: Box::new(Term::Tuple(vec![
+                Term::Atom(Atom::known("not_started")),
+                Term::Atom(Atom::known("kernel")),
+            ])),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("application:start"), "{msg}");
+        assert!(msg.contains("not_started"), "{msg}");
+    }
+
+    #[test]
+    fn ensure_all_started_failed_displays_app_and_reason() {
+        let err = AppRuntimeError::EnsureAllStartedFailed {
+            call: "application:ensure_all_started",
+            app: Atom::known("crypto"),
+            reason: Box::new(Term::Atom(Atom::known("bad_application"))),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("crypto"), "{msg}");
+        assert!(msg.contains("bad_application"), "{msg}");
+    }
+
+    #[test]
+    fn decode_key_ensure_all_started_displays_variant() {
+        let err = AppRuntimeError::DecodeKey {
+            call: "application:ensure_all_started",
+            key: ErrorKey::EnsureAllStarted,
+            got: TermDescription::OtherShape,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("EnsureAllStarted"), "{msg}");
     }
 }

@@ -68,6 +68,29 @@ pub enum AppRuntimeClientError {
         got: TermDescription,
     },
 
+    /// A mutation BIF returned `{error, Reason}`. Propagated from
+    /// `erly_app_runtime::AppRuntimeError::MutationFailed`.
+    #[error("{call} failed: {{error, {reason:?}}}")]
+    MutationFailed {
+        /// The remote call that returned the error tuple.
+        call: &'static str,
+        /// The `Reason` term from `{error, Reason}`.
+        reason: Box<Term>,
+    },
+
+    /// `ensure_all_started` failed partway through with
+    /// `{error, {AppName, Reason}}`. Propagated from
+    /// `erly_app_runtime::AppRuntimeError::EnsureAllStartedFailed`.
+    #[error("ensure_all_started failed starting {app}: {reason:?}")]
+    EnsureAllStartedFailed {
+        /// The remote call that returned the error tuple.
+        call: &'static str,
+        /// The application that failed to start.
+        app: erly_symbols::Atom,
+        /// The failure reason for that application.
+        reason: Box<Term>,
+    },
+
     /// Round-trip exceeded the per-call timeout.
     #[error("rpc round-trip timed out for {call}")]
     RpcTimeout {
@@ -113,6 +136,12 @@ impl From<AppRuntimeError> for AppRuntimeClientError {
             AppRuntimeError::BadRpc { call, reason } => Self::BadRpc { call, reason },
             AppRuntimeError::UnexpectedReply { call, term } => Self::UnexpectedReply { call, term },
             AppRuntimeError::DecodeKey { call, key, got } => Self::DecodeKey { call, key, got },
+            AppRuntimeError::MutationFailed { call, reason } => {
+                Self::MutationFailed { call, reason }
+            }
+            AppRuntimeError::EnsureAllStartedFailed { call, app, reason } => {
+                Self::EnsureAllStartedFailed { call, app, reason }
+            }
         }
     }
 }
@@ -186,6 +215,39 @@ mod tests {
                 assert_eq!(call, "application:get_all_key");
             }
             other => panic!("expected DecodeKey, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_app_runtime_error_flattens_mutation_failed() {
+        let codec_err = AppRuntimeError::MutationFailed {
+            call: "application:start",
+            reason: Box::new(atom_term("not_started")),
+        };
+        let live_err: AppRuntimeClientError = codec_err.into();
+        match live_err {
+            AppRuntimeClientError::MutationFailed { call, .. } => {
+                assert_eq!(call, "application:start");
+            }
+            other => panic!("expected MutationFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_app_runtime_error_flattens_ensure_all_started_failed() {
+        use erly_symbols::Atom;
+        let codec_err = AppRuntimeError::EnsureAllStartedFailed {
+            call: "application:ensure_all_started",
+            app: Atom::known("crypto"),
+            reason: Box::new(atom_term("bad_application")),
+        };
+        let live_err: AppRuntimeClientError = codec_err.into();
+        match live_err {
+            AppRuntimeClientError::EnsureAllStartedFailed { call, app, .. } => {
+                assert_eq!(call, "application:ensure_all_started");
+                assert_eq!(app.as_str(), "crypto");
+            }
+            other => panic!("expected EnsureAllStartedFailed, got {other:?}"),
         }
     }
 }
