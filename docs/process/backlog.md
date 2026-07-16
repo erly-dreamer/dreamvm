@@ -259,7 +259,8 @@ Current quality-of-life candidates:
   normal continuation paths. It still treats a higher-order callback outcome
   as a normal child exit because the scheduler-level entry has no interpreter
   callback frame. No known registered spawn target currently exercises those
-  shapes, but adding one requires a real process task rather than silently
+  shapes. Adding one requires either synthesizing that callback frame or
+  entering through the interpreter's ordinary apply path rather than silently
   discarding the continuation.
 - **Runtime boundary follow-ups.** Keep the maintainer detail in
   `docs/rust-interop/known-issues.md`. Process-home lifecycle, node monitoring,

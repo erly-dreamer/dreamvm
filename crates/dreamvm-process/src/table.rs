@@ -4232,9 +4232,10 @@ impl ProcessTable {
     ///
     /// Returns `None` (leaving the process in place) when the pid is absent or
     /// the process is not [`Process::is_migratable`] (a system process, trap-
-    /// parked, or mid-introspect). The scheduler ANDs this with its own port-pin
-    /// check (port ownership lives in the per-scheduler `PortTable`, not on
-    /// `Process`) before granting a `MigrateRequest`.
+    /// parked, resolving a native mailbox await, or mid-introspect). The
+    /// scheduler ANDs this with its own port-pin check (port ownership lives in
+    /// the per-scheduler `PortTable`, not on `Process`) before granting a
+    /// `MigrateRequest`.
     ///
     /// The override directory write (`pid -> thief_home`) and the `Task` pack are
     /// the caller's responsibility -- this method moves only the `Process` record;

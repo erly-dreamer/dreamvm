@@ -65,6 +65,8 @@ A task may be installed already parked when its initial MFA is a native BIF
 that returns an async trap. Trap futures, yielding native continuations, and
 native mailbox awaits remain process-owned and resume through the same slot
 boundaries as those outcomes reached from bytecode.
+Mailbox-await state stays migration-pinned through its runnable initial scan
+because its optional deadline is owned by the current scheduler's timer wheel.
 
 Sibling schedulers share one `Arc<Environment>`. The environment contains
 per-VM state such as atoms, immutable BIF dispatch tables, module and code

@@ -2971,6 +2971,10 @@ impl Process {
     ///   invariant #5: "Trap futures never cross schedulers"). It is never in a
     ///   run queue, so a steal candidate (drawn from the run queue) is never
     ///   `TrapWaiting` -- this is belt-and-braces.
+    /// - **Not resolving a native mailbox await.** The initial scan runs while
+    ///   the process is runnable, but its optional timeout is still owned by
+    ///   this scheduler's timer wheel. Once the await resolves, the state is
+    ///   cleared and ordinary migration eligibility returns.
     /// - **Not mid-introspect.** A process with a parked `pending_introspect`
     ///   request is mid-request; it stays put until it serves the reply, so the
     ///   requester's trapped poll-cell resolves on the expected scheduler.
@@ -2985,6 +2989,7 @@ impl Process {
         !self.flags.system_process
             && !self.flags.migration_pinned
             && self.status != ProcessStatus::TrapWaiting
+            && self.mailbox_await.is_none()
             && self.pending_introspect_is_empty()
     }
 
@@ -4277,12 +4282,10 @@ mod tests {
         );
     }
 
-    /// M1 migration eligibility: an ordinary runnable process is migratable; a
-    /// system process, a trap-parked process, and a mid-introspect process are
-    /// each pinned (the OTP ERTS_RUNQ_BOUND_FLAG analogue + the trap-future and
-    /// in-flight-request constraints).
+    /// M1 migration eligibility: an ordinary runnable process is migratable;
+    /// scheduler-owned transient state keeps its process on the current worker.
     #[test]
-    fn is_migratable_pins_system_trap_and_introspect_processes() {
+    fn is_migratable_pins_scheduler_owned_process_state() {
         let mut p = Process::new(make_pid(), SpawnOpts::default());
         p.status = ProcessStatus::Runnable;
         assert!(
@@ -4299,6 +4302,29 @@ mod tests {
         let mut trap = Process::new(make_pid(), SpawnOpts::default());
         trap.status = ProcessStatus::TrapWaiting;
         assert!(!trap.is_migratable(), "a trap-parked process is pinned");
+
+        // Native mailbox await: its first resolution scan is runnable, but an
+        // armed await timeout still belongs to this scheduler's timer wheel.
+        let mut awaiting = Process::new(make_pid(), SpawnOpts::default());
+        awaiting.status = ProcessStatus::Runnable;
+        awaiting.trap_wants_mailbox = true;
+        awaiting.mailbox_await = Some(Box::new(crate::MailboxAwaitState {
+            spec: dreamvm_error::MailboxAwait::new([], Some(10)),
+            watermark: 0,
+            removals_snapshot: 0,
+            timed_out: false,
+            timeout_ref: None,
+        }));
+        assert!(
+            !awaiting.is_migratable(),
+            "a runnable native mailbox await stays with its timer wheel"
+        );
+        awaiting.mailbox_await = None;
+        awaiting.trap_wants_mailbox = false;
+        assert!(
+            awaiting.is_migratable(),
+            "resolving the mailbox await restores migration eligibility"
+        );
 
         // Mid-introspect: pinned until it serves the parked request.
         let mut introspecting = Process::new(make_pid(), SpawnOpts::default());
