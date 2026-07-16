@@ -55,6 +55,45 @@ impl<'a> DetsFile<'a> {
         ObjectIter::new(self)
     }
 
+    /// Look up every object whose key equals `key`.
+    ///
+    /// The key is compared under Erlang exact equality (`=:=`): two
+    /// terms match only when they are structurally identical, so the
+    /// integer `1` never matches the float `1.0`. [`Term`]'s derived
+    /// `PartialEq` already models `=:=` (it is structural, not term-
+    /// order), so this is a plain `==` on the extracted key term --
+    /// there is no term-ordering comparison involved.
+    ///
+    /// Results preserve slot order. For a `set` table at most one
+    /// object can match; for `bag` / `duplicate_bag` several may, and
+    /// all are returned in the order [`DetsFile::objects`] yields
+    /// them. A key that is absent returns an empty vector.
+    ///
+    /// This is a linear scan over [`DetsFile::objects`]; it does not
+    /// consult the on-disk hash slot for the key. That is adequate
+    /// for a forensic reader and keeps the traversal identical to the
+    /// full-file walk callers already trust.
+    ///
+    /// # Errors
+    ///
+    /// Surfaces the first object-level decode error encountered while
+    /// scanning, exactly as [`DetsFile::objects`] would. A malformed
+    /// record is not skipped: it might carry the requested key, so
+    /// treating it as a miss would fabricate a negative answer.
+    /// Returns the same variants as iteration ([`DetsError::Etf`],
+    /// [`DetsError::ObjectNotTuple`], [`DetsError::KeyposOutOfRange`],
+    /// and the structural pointer / overflow errors).
+    pub fn lookup(&self, key: &Term) -> Result<Vec<DetsObject>, DetsError> {
+        let mut hits = Vec::new();
+        for object in self.objects() {
+            let object = object?;
+            if &object.key == key {
+                hits.push(object);
+            }
+        }
+        Ok(hits)
+    }
+
     /// Verify the v9(c) header MD5 digest.
     ///
     /// v9(a) and v9(b) files store all-zero bytes at the MD5 field.

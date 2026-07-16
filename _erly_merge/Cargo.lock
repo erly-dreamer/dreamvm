@@ -1095,6 +1095,7 @@ name = "erly-dets"
 version = "0.0.0"
 dependencies = [
  "erly-etf",
+ "erly-symbols",
  "md-5",
  "proptest",
  "serde",

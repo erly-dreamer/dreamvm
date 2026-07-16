@@ -18,6 +18,10 @@ thiserror = { workspace = true }
 md-5 = { workspace = true }
 
 [dev-dependencies]
+# erly-symbols is dev-only: the lookup tests construct Atom keys to
+# query fixtures. It is not a public-surface dependency (see the note
+# on [dependencies] above); nothing in erly-dets's API names it.
+erly-symbols = { path = "../erly-symbols" }
 proptest = "1"
 toml = { workspace = true }
 serde = { version = "1", features = ["derive"] }

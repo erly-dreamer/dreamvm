@@ -116,6 +116,20 @@ impl<'a> DetsFile<'a> {
     /// needed. Per ADR 0013, uses `md-5` (RustCrypto).
     pub fn verify_header_md5(&self)
         -> Result<(), DetsError>;
+
+    /// Look up every object whose key equals `key` under Erlang
+    /// exact equality (`=:=`). `Term`'s derived `PartialEq` is
+    /// structural (not term-order), so `=:=` is a plain `==` on
+    /// the extracted key -- the integer `1` never matches the
+    /// float `1.0`. Results preserve slot order: a `set` table
+    /// returns at most one object, `bag` / `duplicate_bag`
+    /// possibly several. An absent key returns an empty vector.
+    /// Linear scan over `objects()`; does not consult the on-disk
+    /// hash slot. Surfaces the first object-level decode error
+    /// exactly as `objects()` would (a malformed record is not
+    /// skipped -- it might carry the requested key).
+    pub fn lookup(&self, key: &erly_etf::Term)
+        -> Result<Vec<DetsObject>, DetsError>;
 }
 
 /// One DETS object plus its key. The key is the tuple element
@@ -194,9 +208,12 @@ pub enum TableType {
     DuplicateBag,
 }
 
-/// Hash function recorded in the file header. v0.1 surfaces
-/// the value but does not implement the function; lookup by
-/// key requires reproducing the hash (see Known gaps).
+/// Hash function recorded in the file header. Surfaced as a
+/// raw field; the crate does not implement the hash. Lookup by
+/// key ([`DetsFile::lookup`]) uses a linear scan rather than
+/// hash-slot derivation, so reproducing the hash is only needed
+/// for the optional slot-narrowing optimization (see Known
+/// gaps).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashMethod {
     /// `0`. R8 / R9 portable-hash. Deprecated; rare in modern
@@ -475,17 +492,21 @@ output with the 131 prefix preserved (`dets_v9.erl` lines 656,
 
 ## Known gaps
 
-- **Lookup by key.** A `lookup(&self, key: &Term)
-  -> Result<Vec<Term>, DetsError>` API is in domain: a tool
-  builder or service developer reaching for a DETS reader
-  expects `dets:lookup/2` equivalent, not just full-file
-  traversal. The work is bounded (reproduce `erlang:phash2`
-  mixing constants, implement `slot_position` slot derivation
-  with the `n`/`m` split semantics from `dets_v9.erl:2439`),
-  but has not been done. `Status: ready` is in tension with
-  this gap; v0.1 ships full traversal as a correct-but-slow
-  substitute. The gap should close before the crate is cited
-  as lookup-complete.
+- **Hash-slot-narrowed lookup (optional optimization).**
+  [`DetsFile::lookup`] ships as a linear scan over `objects()`,
+  which is correct for every table type and adequate for a
+  forensic reader. It does *not* reproduce `erlang:phash2` and
+  the `slot_position` slot derivation (`n`/`m` split semantics
+  from `dets_v9.erl:2439`) to consult only the target key's
+  slot. *Engineering reason:* narrowing is a pure performance
+  optimization, not a correctness or surface gap -- the public
+  API and its results are identical either way. DETS reads are
+  a cold path (see the *Performance budget* deferred-benchmark
+  reasoning); a linear scan over a cold-path file is well
+  inside the "don't be embarrassing" bar. The optimization
+  waits for a caller whose read pattern (many point lookups
+  over one large file) makes the hash reproduction pay for its
+  differential-test cost against OTP's mixing constants.
 
 ## Definition of done for v0.1
 
@@ -629,11 +650,12 @@ Four load-bearing decisions:
   representation. We parse big-endian throughout. Pinning this
   decision here so a future "should we follow host endianness"
   proposal has the prior reasoning at hand.
-- **Read-only, traversal-only.** The toolbox-test for DETS
-  reads is "give me the tuples". Repair, write, and
-  bchunk are write-shape concerns or live-node concerns
-  that don't fit a sans-io reader. v0.1 ships traversal
-  complete; lookup-by-key is an in-domain gap (see Known
+- **Read-only.** The toolbox-test for DETS reads is "give me
+  the tuples". Repair, write, and bchunk are write-shape
+  concerns or live-node concerns that don't fit a sans-io
+  reader. The crate ships full traversal (`objects()`) and
+  by-key lookup (`lookup()`, a linear scan); only the optional
+  hash-slot-narrowing optimization remains deferred (see Known
   gaps above).
 - **Pair `(key, object)` instead of raw tuples.** DETS's
   on-disk model already separates the key-prefixed
