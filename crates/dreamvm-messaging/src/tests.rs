@@ -2,7 +2,7 @@
 //! wire protocol the crate speaks: a `$gen_call` envelope in, a typed
 //! `Delivery::Call` out, a `{Ref, Reply}` back on the wire.
 //!
-//! `ReplyTo::reply` and `gen_call_send` need an `Env`, so they run against a
+//! `ReplyTo::reply_in_env` and `gen_call_send` need an `Env`, so they run against a
 //! recording [`MockProc`] (a `BifProcess` that captures every `send` and mints
 //! a fixed monitor ref) -- the same harness pattern `dreamvm-bif-traits`'s own
 //! `Env` tests use. The end-to-end mailbox-await proof lives on a real
@@ -271,7 +271,7 @@ fn as_foreign_term_is_some_only_for_foreign() {
 }
 
 // ---------------------------------------------------------------------------
-// ReplyTo::reply  (pole-generic: runs against a NoSuspend BifEnv)
+// ReplyTo::reply_in_env  (pole-generic: runs against a NoSuspend BifEnv)
 // ---------------------------------------------------------------------------
 
 /// Extract the `from` ReplyTo out of a classified plain/alias `$gen_call`.
@@ -289,7 +289,8 @@ fn reply_plain_form_sends_ref_reply_tuple_to_the_caller_pid() {
     let from = reply_to(false);
     {
         let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
-        from.reply(&mut env, &Pong { seq: 1 }).expect("reply sends");
+        from.reply_in_env(&mut env, &Pong { seq: 1 })
+            .expect("reply sends");
     }
     assert_eq!(mock.sends.len(), 1, "exactly one reply send");
     let (to, msg) = &mock.sends[0];
@@ -313,7 +314,8 @@ fn reply_alias_form_sends_alias_tagged_tuple_to_the_alias_ref() {
     let from = reply_to(true);
     {
         let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
-        from.reply(&mut env, &Pong { seq: 2 }).expect("reply sends");
+        from.reply_in_env(&mut env, &Pong { seq: 2 })
+            .expect("reply sends");
     }
     let (to, msg) = &mock.sends[0];
     // Alias form: send to the alias ref, which routes to its owner.
@@ -345,7 +347,8 @@ fn reply_multi_call_form_preserves_the_complete_tag() {
     let mut ctx = ();
     {
         let mut env = Env::new_bif(&mut mock, &mut ctx, erl_pid(1));
-        from.reply(&mut env, &Pong { seq: 2 }).expect("reply sends");
+        from.reply_in_env(&mut env, &Pong { seq: 2 })
+            .expect("reply sends");
     }
     let (to, msg) = &mock.sends[0];
     assert!(matches!(to.view(), ReprView::Ref(r) if r.inner() == &erl_ref(7)));

@@ -413,6 +413,17 @@ pub fn reply_from_detached_work_blocking(
     node.reply_blocking(from, value)
 }
 
+/// A reply capability parsed from a raw gen-call envelope inside a BIF uses
+/// the explicitly Env-only path. Process-home deliveries instead reply through
+/// their context or a detached `Node` handle.
+pub fn reply_from_bif_env(
+    env: &mut dyn EnvOps,
+    from: ReplyTo,
+    value: Pong,
+) -> Result<(), ReplyError> {
+    from.reply_in_env(env, value)
+}
+
 #[derive(Debug, DecodeRef)]
 pub struct BorrowedLabel<'a> {
     pub label: &'a str,

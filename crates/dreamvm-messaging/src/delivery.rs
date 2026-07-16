@@ -25,7 +25,10 @@ pub enum Delivery<T> {
     Call {
         /// The decoded request payload.
         msg: T,
-        /// The typed reply capability (answer with [`ReplyTo::reply`]).
+        /// The typed reply capability. Answer through the receiving process
+        /// context, or move it into detached work and use the VM's `Node`
+        /// handle. [`ReplyTo::reply_in_env`] is only for an unscoped envelope
+        /// parsed inside an in-scheduler native call.
         from: ReplyTo,
     },
     /// A `{'$gen_cast', Msg}` -- a fire-and-forget request.

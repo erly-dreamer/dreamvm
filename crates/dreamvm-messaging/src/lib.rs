@@ -26,9 +26,10 @@
 //! its original detached term intact. [`classify_with_kernel`] additionally
 //! recognizes node, signal, and pg notifications selected by a [`KernelMask`].
 //!
-//! [`ReplyTo`] answers a received call through an in-scheduler
-//! [`EnvOps`](dreamvm_bif_traits::EnvOps), a native process context, or the
-//! VM-scoped host facade.
+//! [`ReplyTo`] answers a received call through its native process context or
+//! the VM-scoped host facade. A capability parsed from a raw envelope inside
+//! an in-scheduler native call uses
+//! [`ReplyTo::reply_in_env`] with [`EnvOps`](dreamvm_bif_traits::EnvOps).
 //! [`Dest`] and [`IntoDest`] represent the destination forms accepted by OTP
 //! calls. [`ProcessMonitor`] and [`ProcessEffectError`] are shared by the
 //! native process homes.

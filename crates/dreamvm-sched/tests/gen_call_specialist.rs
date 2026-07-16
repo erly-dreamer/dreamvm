@@ -13,7 +13,8 @@
 //! - the SERVER unwraps its inbound request with `dreamvm_messaging::classify`
 //!   -> `Delivery::Call { msg: Ping, from }` (the real service-side classify);
 //! - the reply wire `{Mref, encode(Pong)}` is built by the real `ReplyTo`
-//!   (`ReplyTo::into_reply_message`, the shared core of `ReplyTo::reply`);
+//!   (`ReplyTo::into_reply_message`, the shared core of
+//!   `ReplyTo::reply_in_env`);
 //! - the client resumes off the A5 await and the reply decodes to `Pong`.
 //!
 //! This test drives the wire operations directly against the real

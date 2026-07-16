@@ -29,7 +29,7 @@ use crate::{
 /// method is the exact `Env` inherent method of the same name -- consult
 /// [`Env`] for the per-verb semantics; this trait adds no behaviour of its own.
 ///
-/// The messaging vocabulary (`gen_call_send`, `ReplyTo::reply`,
+/// The messaging vocabulary (`gen_call_send`, `ReplyTo::reply_in_env`,
 /// `Dest::resolve`) is generic over `E: EnvOps + ?Sized`, so it is callable
 /// from a BIF body (`dyn EnvOps`) and from a native process home (a concrete
 /// `Env`) with one spelling.

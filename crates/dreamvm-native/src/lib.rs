@@ -229,7 +229,10 @@ pub mod messaging {
     //! [`classify`] turns an owned mailbox term into a [`Delivery`] such as a
     //! call, cast, info message, lifecycle event, topology event, or foreign
     //! term. [`Request`] and its `#[reply(T)]` derive associate a call shape
-    //! with its reply. [`ReplyTo`] is the capability used to answer that call.
+    //! with its reply. [`ReplyTo`] is the capability answered through the
+    //! receiving process context or a VM-scoped [`Node`](crate::process::Node).
+    //! Its `reply_in_env` method is only for a raw envelope classified inside
+    //! an in-scheduler native call.
     //! [`Dest`] and [`IntoDest`] describe destinations inside a VM; off-VM
     //! [`Node`](crate::process::Node) operations use VM-scoped
     //! [`NodeDest`](crate::process::NodeDest) values instead.

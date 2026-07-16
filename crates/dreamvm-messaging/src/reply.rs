@@ -47,6 +47,12 @@ impl std::fmt::Debug for ReplyScope {
 /// or Elixir. Keep the value to reply later. A reply sent after the caller's
 /// alias expires is dropped, matching OTP's gen_call behavior.
 ///
+/// A native process answers through its async, thread, or fiber context. Move
+/// the capability into detached work only when that work also has the
+/// originating VM's `Node` handle. [`Self::reply_in_env`] is the narrower path
+/// for a raw gen-call envelope parsed inside an in-scheduler native call; it
+/// rejects capabilities received through a process home.
+///
 /// The capability contains an alias-or-pid reply target and its correlation
 /// ref. [`classify`](crate::classify) constructs it from a valid gen_call
 /// envelope.
@@ -66,8 +72,9 @@ pub struct ReplyTo {
     /// tag sent back at element 0 of `{Tag, Reply}`.
     alias: bool,
     /// The VM whose process-home receive path classified this capability.
-    /// `None` is reserved for the immediate in-scheduler [`Self::reply`] path,
-    /// where the caller classified a raw envelope against its current `Env`.
+    /// `None` is reserved for the immediate in-scheduler
+    /// [`Self::reply_in_env`] path, where the caller classified a raw envelope
+    /// against its current `Env`.
     scope: Option<ReplyScope>,
 }
 
@@ -116,7 +123,7 @@ impl std::fmt::Display for ReplyScopeError {
 
 impl std::error::Error for ReplyScopeError {}
 
-/// Why [`ReplyTo::reply`] could not deliver.
+/// Why [`ReplyTo::reply_in_env`] could not deliver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplyError {
     /// The reply target was structurally invalid. A dead pid or spent alias is
@@ -179,10 +186,11 @@ impl ReplyTo {
         }
     }
 
-    /// Reply through an in-scheduler environment.
+    /// Reply to an unscoped raw envelope through an in-scheduler environment.
     ///
-    /// The method consumes the capability, allowing one reply. It does not
-    /// suspend, so it is available from non-suspending callbacks.
+    /// The method consumes the capability, allowing one reply. It is for a
+    /// capability obtained by applying [`crate::classify`] to a raw gen-call
+    /// envelope in the current native call. It does not suspend.
     ///
     /// On the wire this sends `{Tag, Reply}` -- to the caller pid for the plain
     /// form, or to the alias ref (which routes to the owner) for the alias form
@@ -196,7 +204,7 @@ impl ReplyTo {
     /// reply target as structurally invalid. A capability received through a
     /// process home returns [`ReplyError::ProcessHomeCapability`]; answer it
     /// through that process context or its `Node` instead.
-    pub fn reply<E: EnvOps + ?Sized>(
+    pub fn reply_in_env<E: EnvOps + ?Sized>(
         self,
         env: &mut E,
         value: impl Encode,

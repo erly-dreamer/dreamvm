@@ -73,7 +73,6 @@ process body should reply through its local context:
 - `AsyncCtx::reply`
 - `ThreadCtx::reply`
 - `Fiber::reply`
-- `ReplyTo::reply` when an in-scheduler `Env` is already available
 
 Those paths preserve the receiving process as the sender for tracing and
 sequential-trace propagation. Async detached work uses `Node::reply`; an
@@ -81,6 +80,10 @@ ordinary OS thread uses `Node::reply_blocking`. Both wait for VM ingress
 capacity. Process-home receive paths bind `ReplyTo` to their VM; a process
 context or `Node` rejects a capability from another VM before routing its
 canonical pid or alias values.
+
+`ReplyTo::reply_in_env` is the separate non-suspending path for an unscoped
+capability parsed from a raw gen-call envelope inside an in-scheduler `Env`.
+It rejects the VM-scoped capabilities returned by process-home receive APIs.
 
 ## Kernel events
 

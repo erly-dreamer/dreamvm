@@ -154,7 +154,9 @@ let _ = ctx.reply(from, response);
 Async and thread bodies reply through their context; fibers use
 `fiber.reply(from, response)`. This keeps the process pid as the sender for
 tracing and sequential-trace propagation. Code that already has an in-VM
-`Env` can use `from.reply(env, response)`.
+`Env` can use `from.reply_in_env(env, response)`. This method accepts only a
+capability parsed from a raw envelope in that same in-scheduler path; received
+process-home capabilities stay on the context or `Node` routes above.
 
 If ownership of the reply leaves the receiving process, move the `ReplyTo`
 into that work and use `node.reply(from, response).await`. The node waits for
