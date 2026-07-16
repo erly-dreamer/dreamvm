@@ -20,9 +20,11 @@
 //! Run with `--features unsafe-arena` to measure the shipped (flip-ON) path.
 
 use std::hint::black_box;
+use std::sync::Arc;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use dreamvm_process::{Process, SpawnDefaultsStore, SpawnOpts};
+use dreamvm_atom_table::AtomTable;
+use dreamvm_process::{Process, ProcessTable, SpawnDefaultsStore, SpawnOpts};
 use dreamvm_term::Pid;
 use erly_symbols::Pid as ErlPid;
 
@@ -56,6 +58,35 @@ fn bench_spawn_footprint(c: &mut Criterion) {
     group.finish();
 }
 
+/// Measure the complete process-table admission path.
+///
+/// Unlike `spawn_footprint`, this includes PID generation, process
+/// construction, and insertion into the local-pid map. The table is prepared
+/// outside the timed region and dropped after it. This is the comparison row
+/// for changes to table value ownership, such as storing a `Process` behind a
+/// box: those changes do not appear in a `Process::new`-only benchmark.
+fn bench_table_spawn(c: &mut Criterion) {
+    let mut group = c.benchmark_group("process_table_spawn");
+
+    for batch in [1usize, 64, 256, 1024] {
+        group.throughput(criterion::Throughput::Elements(batch as u64));
+        group.bench_function(format!("batch_{batch}"), |b| {
+            b.iter_batched(
+                || ProcessTable::new(Arc::new(AtomTable::default())),
+                |mut table| {
+                    for _ in 0..batch {
+                        black_box(table.spawn(SpawnOpts::default()));
+                    }
+                    black_box(table)
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
+
+    group.finish();
+}
+
 /// Isolate the `SpawnDefaultsStore::get` read path -- the per-spawn cost that was
 /// a `Mutex::lock` and is now a lock-free `ArcSwap` load. The throughput
 /// element is one `get()`. A/B this against the prior Mutex form to see the
@@ -79,5 +110,10 @@ fn bench_spawn_defaults_get(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_spawn_footprint, bench_spawn_defaults_get);
+criterion_group!(
+    benches,
+    bench_spawn_footprint,
+    bench_table_spawn,
+    bench_spawn_defaults_get
+);
 criterion_main!(benches);
