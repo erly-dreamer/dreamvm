@@ -26,6 +26,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
@@ -38,20 +39,6 @@ impl AtomLowerer for TableLowerer<'_> {
     fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
         self.0.intern(atom.as_str()).expect("atom table cap")
     }
-}
-
-fn unique_tmpdir(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push(format!(
-        "dreamvm-{tag}-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&p).expect("mkdir tmpdir");
-    p
 }
 
 fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
@@ -95,17 +82,21 @@ fn run_arm(fixture_dir: &Path, extra_ebins: &[PathBuf], arm: &str) -> Term {
         SpawnOpts::default(),
     );
 
-    for _ in 0..50_000 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => return value,
             RunResult::Exception(pid, exc) if pid == entry => {
                 panic!("arm {arm} raised: {exc:?}")
             }
-            RunResult::Drained => panic!("arm {arm}: scheduler drained without exit"),
+            // Explicit code operations prepare filesystem work off the
+            // scheduler thread. A temporarily empty run queue is therefore a
+            // park point, not evidence that the caller disappeared.
+            RunResult::Drained => std::thread::sleep(Duration::from_millis(1)),
             _ => {}
         }
     }
-    panic!("arm {arm} did not reach a terminal state")
+    panic!("arm {arm} did not reach a terminal state within 5 seconds")
 }
 
 fn as_atom(term: &Term) -> Option<String> {
@@ -146,7 +137,11 @@ fn code_module_management_ops_match_otp_contracts() {
         }
     };
 
-    let dir = unique_tmpdir("cs-mgmt");
+    let dir = tempfile::Builder::new()
+        .prefix("dreamvm-cs-mgmt-")
+        .tempdir()
+        .expect("create code-server fixture directory");
+    let dir = dir.path();
 
     // Each arm drives one or a small chain of code:* calls and returns a value
     // shaped so the Rust side can assert the OTP contract directly.
@@ -166,38 +161,38 @@ fn code_module_management_ops_match_otp_contracts() {
         f(modified_modules) -> code:modified_modules();\n\
         f(compiler_dir_is_list) -> is_list(code:compiler_dir());\n\
         f(objfile_extension) -> code:objfile_extension().\n";
-    compile(&erlc, &dir, "cs_mgmt_caller", src);
+    compile(&erlc, dir, "cs_mgmt_caller", src);
 
     let stdlib_ebins = vec![stdlib.clone()];
 
     // is_sticky on an unloaded module: false (the flag-OR-loaded contract).
     assert_eq!(
-        as_atom(&run_arm(&dir, &stdlib_ebins, "is_sticky_unloaded")).as_deref(),
+        as_atom(&run_arm(dir, &stdlib_ebins, "is_sticky_unloaded")).as_deref(),
         Some("false"),
         "code:is_sticky/1 on an unloaded module must be false"
     );
 
     // stick_dir / unstick_dir on a missing directory: the bare atom `error`.
     assert_eq!(
-        as_atom(&run_arm(&dir, &stdlib_ebins, "stick_missing_dir")).as_deref(),
+        as_atom(&run_arm(dir, &stdlib_ebins, "stick_missing_dir")).as_deref(),
         Some("error"),
         "code:stick_dir/1 on a missing dir must return the bare atom error"
     );
     assert_eq!(
-        as_atom(&run_arm(&dir, &stdlib_ebins, "unstick_missing_dir")).as_deref(),
+        as_atom(&run_arm(dir, &stdlib_ebins, "unstick_missing_dir")).as_deref(),
         Some("error"),
         "code:unstick_dir/1 on a missing dir must return the bare atom error"
     );
 
     // del_path on a directory not on the path: false.
     assert_eq!(
-        as_atom(&run_arm(&dir, &stdlib_ebins, "del_path_missing")).as_deref(),
+        as_atom(&run_arm(dir, &stdlib_ebins, "del_path_missing")).as_deref(),
         Some("false"),
         "code:del_path/1 on a dir not on the path must be false"
     );
 
     // del_path on a directory on the path: {true, false} -- removed and gone.
-    let r = run_arm(&dir, &stdlib_ebins, "del_path_present");
+    let r = run_arm(dir, &stdlib_ebins, "del_path_present");
     match r.view() {
         ReprView::Tuple(es) if es.len() == 2 => {
             assert_eq!(
@@ -216,13 +211,13 @@ fn code_module_management_ops_match_otp_contracts() {
 
     // set_path with the current path: true.
     assert_eq!(
-        as_atom(&run_arm(&dir, &stdlib_ebins, "set_path_ok")).as_deref(),
+        as_atom(&run_arm(dir, &stdlib_ebins, "set_path_ok")).as_deref(),
         Some("true"),
         "code:set_path/1 with the current path must return true"
     );
 
     // set_path with a non-path element: {error, bad_directory}.
-    let bad = run_arm(&dir, &stdlib_ebins, "set_path_bad");
+    let bad = run_arm(dir, &stdlib_ebins, "set_path_bad");
     match bad.view() {
         ReprView::Tuple(es) if es.len() == 2 => {
             assert_eq!(as_atom(&es[0]).as_deref(), Some("error"));
@@ -236,7 +231,7 @@ fn code_module_management_ops_match_otp_contracts() {
     }
 
     // modified_modules with no drift: [].
-    let mm = run_arm(&dir, &stdlib_ebins, "modified_modules");
+    let mm = run_arm(dir, &stdlib_ebins, "modified_modules");
     assert!(
         matches!(mm.view(), ReprView::Nil),
         "code:modified_modules/0 with no on-disk drift must be the empty list, got {:?}",
@@ -251,17 +246,15 @@ fn code_module_management_ops_match_otp_contracts() {
         with_compiler.push(comp);
     }
     assert_eq!(
-        as_atom(&run_arm(&dir, &with_compiler, "compiler_dir_is_list")).as_deref(),
+        as_atom(&run_arm(dir, &with_compiler, "compiler_dir_is_list")).as_deref(),
         Some("true"),
         "is_list(code:compiler_dir()) must be true"
     );
 
     // objfile_extension: the charlist ".beam".
-    let ext = run_arm(&dir, &stdlib_ebins, "objfile_extension");
+    let ext = run_arm(dir, &stdlib_ebins, "objfile_extension");
     assert!(
         is_proper_list(&ext),
         "code:objfile_extension/0 must be a charlist"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
