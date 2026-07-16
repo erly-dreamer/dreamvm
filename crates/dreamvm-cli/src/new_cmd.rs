@@ -372,6 +372,7 @@ impl HandleCall<CalculatorCall> for Calculator {
     fn handle_call(
         &mut self,
         request: CalculatorCall,
+        _context: &mut ServiceContext<'_>,
     ) -> TypedCallReply<CalculatorReply> {
         let CalculatorCall::Add(left, right) = request;
         TypedCallReply::Reply(CalculatorReply::Sum(left + right))
