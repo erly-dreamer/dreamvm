@@ -186,6 +186,11 @@ re-surfaces these five variants and adds the five blocking-only variants
 `RpcEncode` variant is gone: `Rpc::new` is infallible
 (`LocalCaller::creation` is `NonZeroU32`; ADR 0012).
 
+`TermDescription` (the `got` field of `DecodeKey`) is re-exported from
+`erly-etf` via `pub use erly_etf::TermDescription;` in `error.rs`, so
+consumers pattern-matching `DecodeKey` can name the type without a
+direct `erly-etf` dependency.
+
 ### Behavioural guarantees
 
 1. **Pure functions.** Encoders + decoders are pure.
@@ -226,18 +231,18 @@ re-surfaces these five variants and adds the five blocking-only variants
   (`{Alloc, Version, Features, Settings}` for
   `{allocator, Alloc}` and a blocks proplist for
   `{allocator_sizes, Alloc}`) and the nested topology record
-  shape (`{cpu_topology, Variant}`) are rich caller-specific
-  structures with no single canonical typing. Typed decoding
-  earns its place when a caller profile surfaces.
+  shape (`{cpu_topology, Variant}`) are rich structures with
+  version-dependent nesting. OpaqueTerm preserves the raw term;
+  the codec does not lose information.
 - **`memory(Type)` typed enum coverage for newer OTP
   releases.** *Engineering reason:* `MemoryType` enumerates
   the OTP-28 categories; newer atoms surface as `DecodeKey`
-  rather than panicking. Earns its place at the next bump-OTP
-  cycle.
+  rather than panicking. Coverage tracks OTP version bumps:
+  the next oracle regeneration cycle adds new atoms.
 - **`statistics(scheduler_wall_time_all)` typed shape.** v0.1
   ships the proplist verbatim in `StatisticsValue`.
-  *Engineering reason:* caller profile that needs typed
-  per-scheduler breakdown has not surfaced.
+  *Engineering reason:* the raw list preserves all information;
+  typed per-scheduler decoding is a convenience layer on top.
 
 ## Definition of done for v0.1
 
@@ -311,7 +316,9 @@ the live client. Sans-io per ADR 0002.
 
 1. **Streaming `nodes_with_info`.** A cluster-of-thousands
    workload may want incremental enumeration. *Engineering
-   reason:* no caller profile yet; deferred.
+   reason:* the current shape returns a `Vec`; incremental
+   enumeration would need a fundamentally different transport
+   shape (streamed RPC rather than single round trip).
 2. **Per-scheduler `scheduler_wall_time` typed shape.** See
    *Deferred*.
 
@@ -320,7 +327,7 @@ the live client. Sans-io per ADR 0002.
 - **`SystemInfoValue` union over per-key typed structs.** A
   union type lets the decoder return a single shape that
   the caller matches on; per-key typed structs would force
-  N return types or an enum of N variants -- same shape with
+  N return types or an enum of N variants, same shape with
   more friction.
 - **`memory()` snapshot vs `memory(Type)` single-value.**
   Both are useful and have different costs (snapshot does
