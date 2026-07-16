@@ -1,122 +1,72 @@
-# The erly / DREAM boundary
+# The erly and DREAM boundary
 
-Where functionality lives -- in erly or in DREAM -- and the policy for
-deciding. This is a load-bearing axis: DREAM is built *on* erly, and a
-wrong placement either forks an erly primitive (the pitfall ADR 0004
-guards) or buries a reusable BEAM-world primitive inside the VM where no
-other consumer can reach it.
+erly provides reusable BEAM ecosystem primitives. DREAM assembles those
+primitives into a particular VM and exposes its Rust SDK. Keeping that split
+clear avoids two implementations of the same identity, codec, or protocol.
 
-## The two shapes
+## Ownership test
 
-- **erly = composable, runtime-agnostic BEAM-world primitives.** Format
-  parsers, identity types, protocol state machines, OTP-equivalent
-  libraries, node/cluster participation. erly's consumers are plural
-  and hypothetical: an analysis tool, a bespoke Rust server that joins a
-  cluster, *a* VM. erly is bring-your-own-runtime by design -- it ships
-  sans-io codecs and state machines and lets the consumer supply the
-  scheduler, the I/O loop, the process model. erly's own
-  concurrency-direction work names DREAM's exact profile as a target
-  consumer: a custom BEAM-equivalent runtime in Rust that brings its own
-  scheduler and process model and consumes erly's sans-io codecs and
-  state machines without inheriting a runtime.
+Ask whether a Rust project that is not DREAM would want the functionality
+without adopting DREAM's scheduler and process model.
 
-- **DREAM = one opinionated assembly of erly primitives.** A faithful
-  OTP-compatible BEAM VM whose distinguishing bet is **first-class Rust
-  processes that get the full BEAM treatment** (scheduling, reductions,
-  links/monitors, GC, introspection). DREAM is not a toolbox; it is a
-  decision about how the toolbox is wired into a running node.
+- If yes, the reusable primitive belongs in erly.
+- If it decides how this VM schedules, owns, executes, or exposes the primitive,
+  it belongs in DREAM.
 
-## The test for where X lives
+Apply the test to the underlying responsibility, not to the first consumer.
+DREAM often discovers an erly requirement because it is the most demanding
+consumer.
 
-> "Would a Rust developer building something that *isn't* DREAM want X
-> as a primitive?"
+## Typical ownership
 
-- Yes -> **erly.** It is a reusable BEAM-world primitive.
-- "Is X a decision about how DREAM-the-VM is built?" -> **DREAM.**
+erly owns runtime-independent formats, identity types, sans-I/O protocol state
+machines, and reusable OTP-compatible algorithms. Examples include ETF, BEAM
+format parsing, distribution framing, cookies, EPMD, and canonical node
+identities.
 
-Apply the test to the thing's *essence*, not to who happens to need it
-first. DREAM is frequently the triggering consumer for an erly
-primitive (it is the most demanding consumer in the ecosystem); being
-the trigger does not make the primitive DREAM's to own.
+DREAM owns its interpreter and JIT, scheduler and reduction model, process and
+mailbox integration, heap representation and GC, native traps, VM lifecycle,
+and the adapters that connect erly protocols to DREAM-owned processes.
 
-## The sorting
+An algorithm being pure does not automatically make it an erly crate. Runtime
+cost accounting, traps, process dictionaries, VM-owned tables, and exception
+construction may be essential parts of a BIF's contract. Extract the reusable
+calculation only when it has a useful boundary of its own.
 
-- **Leaf primitives -> erly.** Format / term parsing, ETF,
-  `.app` / `.boot` / `sys.config` / `vm.args`, **pure BIF computation**
-  (lists / maps / binary / string / crypto), **`io_lib:format`**,
-  **file / `prim_file`**. None of these need a runtime; all are wanted
-  by non-DREAM consumers.
+## Working across the boundary
 
-- **VM substrate -> DREAM.** The interpreter, the scheduler + reduction
-  model, the process table, the mailbox, GC, term packing, the JIT, the
-  daemon / node assembly, the trap/resume convention, distribution
-  wired into DREAM's own process table, and the code-server's in-VM
-  two-version / purge model. These are decisions about how *this* VM is
-  built; another consumer would make them differently.
+For a generic primitive, change erly first and then consume it from DREAM. Keep
+the DREAM layer thin, but let it own conversions, scheduling cost, cancellation,
+and BEAM exception mapping. `dreamvm-etf` wrapping `erly-etf` is the intended
+shape.
 
-- **OTP-service runtimes -> erly long-term, OTP `.beam` for now.** The
-  supervisor / gen_server / `application_controller` *logic*. These are
-  reusable (a non-DREAM Rust server wants a supervisor), so their long-
-  term home is erly -- but only once erly's host-tier crates are generic
-  over the process substrate rather than bound to a concrete erly node.
-  The canonical OTP path is used until that seam lands (ADR 0012);
-  the Rust application controller (`dreamvm-application`) was superseded.
+If DREAM already contains a generic primitive, move it when active work provides
+a real reason to touch the area. Do not create churn only to make the crate map
+look theoretically pure, and do not preserve a fork merely because it already
+exists.
 
-## The policy: erly-first for generic primitives
+Coordinate cross-workspace changes as one design. A temporary adapter is fine
+while both sides move; a second long-lived identity or wire model is not.
 
-When functionality is generic BEAM/OTP semantics, **build or own it in
-erly; DREAM keeps a thin dispatch / cost / trap wrapper.** The canonical
-shape is `dreamvm-etf` wrapping `erly-etf`: a thin conversion layer, not
-a fork. The slogan is **"wrap erly, don't fork."**
+## OTP services
 
-This applies in both directions:
+Use the canonical OTP `.beam` implementation for supervisors, `gen_server`, the
+application controller, and similar services unless a reusable Rust host has a
+clear consumer and an explicit process-substrate seam. DREAM's retired Rust
+application controller is not the default path; ADR 0012 records that decision.
 
-- **New generic functionality** lands in erly first, then DREAM
-  consumes it. File I/O is the live example: there is no local
-  file-server / `prim_file` *host* in erly (only a codec + a blocking
-  client), so the host gets built in erly (`erly-file-host`) and DREAM
-  wraps it -- it does not grow a DREAM-native file subsystem as the
-  default. (A DREAM-native fallback is allowed only if the erly-first
-  route demonstrably cannot absorb the headline schedule; the default
-  is erly-first.)
+This keeps BEAM semantics authoritative while leaving room for reusable native
+services where they provide a concrete benefit.
 
-- **Existing DREAM code that is really a generic primitive** migrates to
-  erly when a forcing function touches it. DREAM's
-  `dreamvm-bif-erlang/src/io_format.rs` is an explicit *subset* of
-  `io_lib:format/2`; `erly-io-lib` is the complete oracle-tested port,
-  and it is on the boot path (every crash report and error message). The
-  erly-first call is to consume `erly-io-lib` and delete the subset.
-  Other candidates already noted: `phash2` (pure OTP-spec hash, erly has
-  no hashing crate yet), pure binary bit-math helpers, the ASN.1 codec.
-  No churn without a forcing function, but the *direction* is into erly.
+## Review questions
 
-## Why this is cheap to get right now
+Before adding a crate or wrapper, ask:
 
-Pre-1.0, zero users, nothing on crates.io -> **no backcompat obligation
-whatsoever.** Refactors are done cleanly, now, with no compat shims. A
-boundary correction (move X from DREAM to erly, or land a seam erly's
-hosts depend on) is a coordinated path-dep change across the two
-workspaces, not a versioned migration. This is load-bearing for the
-OTP-service-host convergence (the north star in ADR 0011 and the
-roadmap): the seam gets done right rather than retrofitted later. The
-moment DREAM goes 1.0 and erly has external consumers, the cost of a
-boundary correction jumps; getting the sorting right pre-1.0 is the
-discipline.
+- Does erly already provide the identity, format, or state machine?
+- Could the missing piece improve erly without importing a runtime?
+- Which behaviour is generic, and which part is DREAM scheduling or ownership?
+- Are conversions thin and explicit, or are they hiding a forked model?
+- Is there a real consumer for the abstraction being introduced?
 
-## Common shapes -> outcomes
-
-- "Reimplement an erly codec/parser inside DREAM for convenience" ->
-  decline; consume erly's, wrap thinly (ADR 0004 for identity types;
-  this doc for everything else).
-- "Grow a DREAM-native subsystem for a generic BEAM primitive (file I/O,
-  io_lib, a hash)" -> default to erly-first; build it in erly, wrap in
-  DREAM. DREAM-native only as a documented fallback with an engineering
-  reason.
-- "Bury a reusable primitive in a DREAM crate because DREAM is the only
-  consumer today" -> the boundary test asks about the essence, not the
-  current consumer count; if a non-DREAM consumer would want it, its
-  home is erly.
-- "Revive `dreamvm-application` as a permanent Rust controller" ->
-  decline; superseded by ADR 0012 in favour of the canonical OTP path.
-  The Rust-AC shape is preserved on the `rust-ac` branch; revival needs
-  a fresh ADR with a real trigger.
+The answer may be a coordinated erly change, a DREAM-owned runtime component,
+or no new abstraction at all.

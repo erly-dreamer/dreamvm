@@ -1,264 +1,98 @@
 # Resilience
 
-How DREAM's runtime behaves when things go wrong. Errors-as-values
-at boundaries; fail-fast on invariant violations; the interpreter
-stays in defined states across all valid bytecode.
+DREAM treats malformed input and expected runtime failure as data. Panics are
+reserved for broken internal invariants. The goal is a useful error or a normal
+BEAM process exit while the rest of the VM remains healthy.
 
-This is the things-go-wrong axis, not the adversary axis. See
-`trust-model.md` for the adversary axis.
+The [trust model](trust-model.md) separately defines which inputs may be
+hostile. Resilience does not turn the in-process VM into a security boundary.
 
-## Errors at format boundaries
+## Errors at boundaries
 
-`dreamvm-loader` and the erly format crates it consumes treat
-malformed inputs as data, not as exceptional control flow. Decode
-errors surface as typed errors carrying enough diagnostic detail
-to identify what went wrong:
+Parsers, loaders, configuration, and public Rust APIs return typed errors for
+failures caused by their inputs. Diagnostics should identify the operation and
+the relevant field, chunk, path, or protocol state. Foundation crates return
+errors rather than logging them; the application or CLI decides how to present
+them.
 
-- The chunk or term that failed to parse.
-- The byte offset (when applicable).
-- The expected shape vs the observed shape.
+At the Rust/BEAM boundary, a Rust error is translated into the Erlang exception
+class and reason required by OTP. For example, an invalid BIF argument raises
+`error:badarg`; it does not return `{error, badarg}`. Translation points should
+be explicit and differential-tested because an exception class, reason, and
+stack trace are observable BEAM behaviour.
 
-A malformed `.beam` file produces `Err(LoadError::...)`, not a
-panic. The caller decides whether to abort, log, or surface the
-error to the user.
+## Process failure and VM failure
 
-## Errors at the BEAM-Rust boundary
+An Erlang `error`, `exit`, or `throw` belongs to the process model. It follows
+OTP rules for catching, links, monitors, and termination. Resource limits also
+end the affected operation or process using the documented BEAM reason.
 
-Where DREAM crosses between Rust code and Erlang-level execution
-(BIFs, the interpreter, error-model unwinding), errors take both
-shapes simultaneously:
+A panic while executing valid bytecode, corrupt runtime state, or starvation
+caused by broken reduction accounting is a DREAM bug. Do not hide such an
+invariant failure behind a generic user error.
 
-- **Rust side**: `Result<T, E>` with a typed error enum.
-- **BEAM side**: an Erlang exception (`{badarg, ...}`, `{badmap,
-  ...}`, etc.) with the canonical shape OTP defines.
+Hard limits on heaps, queues, atoms, trap admission, and encoded sizes provide
+bounded, testable failure modes. They are correctness backstops rather than
+hostile-tenant quotas; document the unit being limited and the exact failure
+seen by Rust and BEAM callers.
 
-A BIF that returns `Err(BifError::BadArg)` from Rust converts to
-`{error, badarg}` on the Erlang side before the interpreter
-observes it. The two shapes are isomorphic and the conversion
-points are explicit, not implicit.
+## Native panics
 
-## State machines stay in defined states
+Native code can panic. When the build uses unwinding, DREAM contains a panic at
+the BIF, Rust-process, supervised-task, and resource-destruction boundaries:
 
-The interpreter is a state machine. Across all valid bytecode (any
-`.beam` the loader accepts), the interpreter:
+- a BIF or Rust-process panic becomes a process-level `rust_panic` failure;
+- a Rust-process message is bounded before it is copied into exit signals;
+- a supervised host task reports its panic instead of losing it with a dropped
+  join handle;
+- a resource poisoned during mutation is unavailable to later callers; and
+- resource destruction cannot unwind through the collector or close path.
 
-- Never reaches `unreachable!()` in release builds.
-- Never panics on a malformed instruction stream.
-- Never corrupts a process's heap.
-- Never violates reduction accounting in a way that starves other
-  processes.
+Caught dispatch panics do not run the daemon's fatal-crash reporting path. A
+genuine uncaught panic still does. An abort cannot be contained, so host startup
+must reject an incompatible panic strategy where containment is promised.
 
-These are non-negotiable invariants. Violations are bugs, not
-hardening opportunities.
+Containment is not recovery from arbitrary unsafe code. A native component that
+violates memory safety can compromise the whole process.
 
-## Hard caps as correctness bounds
+## Async work must not block a scheduler
 
-Per-process and per-VM hard caps exist to give the runtime a clean
-failure mode under pathological inputs, not as security limits and
-not as performance targets:
+Do not call `tokio::runtime::Handle::block_on` from a BIF body. It blocks the
+scheduler thread and stalls unrelated BEAM processes.
 
-- Max heap size per process: terminates the process with a
-  `system_limit` exit reason, matching OTP.
-- Max pending-message and pending-signal counts: terminate the owner with
-  `{message_queue_overflow, N}` or `{signal_queue_overflow, N}`. Pending counts
-  include cross-scheduler staging and native process-home bridges.
-- Max atom table size: matches the OTP default (and is configurable
-  per the atom-table design).
+Use the synchronous standard-library operation when the syscall is actually
+synchronous, such as querying an address or closing an owned socket. Operations
+that wait—receive, send with backpressure, accept, or a database query—return a
+`BifReturn::Trap` and resume through the scheduler. Every trap must define
+completion, cancellation, owner exit, and late-result behaviour.
 
-These caps exist so that pathological behaviour terminates the
-offending unit (process, module load) cleanly rather than
-destabilizing the VM. They are correctness bounds, not resource-
-quota primitives.
+## `unwrap` and `panic!`
 
-## Fail-fast at framework invariants
+An `unwrap` is reasonable after a nearby check establishes an invariant the
+type system cannot express, and in tests where failure should stop the test. It
+is not appropriate for bytecode, CLI arguments, configuration, network data,
+or another user-controlled boundary.
 
-Some invariants cannot be violated by valid bytecode and only fire
-when DREAM's own code violates an internal contract:
+Use `panic!` for an impossible state caused by a DREAM programming error. Use a
+typed error or BEAM exception for an operation that can fail during ordinary
+use.
 
-- A layer-rule violation (a layer-N crate calling layer-N+1).
-  Caught by `cargo xtask check-layers` at CI; a runtime
-  manifestation indicates a missing dep declaration.
-- An identity-type misuse that the type system cannot rule out.
-  (E.g., constructing an `AtomIndex` outside the
-  `dreamvm-atom-table` crate; the constructor is private.)
-- A `Repr` variant whose discriminant got corrupted (e.g., by a
-  GC bug). Falls into the same "DREAM bug" category as a heap
-  corruption.
+## Concurrent state
 
-These are panic-worthy. The runtime's job is to surface them loud
-and fast so a debug build catches them under test, not to mask them
-with a fallback path.
+Every shared runtime structure must remain correct with at least two scheduler
+owners. A global pending trap, process-wide current pid, or unqualified
+thread-local registry can silently reintroduce a single-scheduler assumption.
+Make ownership explicit and test cross-scheduler handoff, cancellation, and
+shutdown.
 
-## Degrade gracefully on user-facing input
+Use loom for small concurrent primitives whose meaningful interleavings fit a
+model test. Keep the model focused on the owned state machine rather than booting
+the VM. Stress and differential tests still cover the integrated scheduler;
+loom complements them and does not replace them.
 
-DREAM is user-facing infrastructure. A crashing VM is worse than a
-typed error reported to the user. So:
+## Review through user journeys
 
-- The CLI surfaces structured errors with actionable messages,
-  not stack traces.
-- The library API returns `Result<T, E>` for any operation that
-  can fail on user input.
-- The interpreter converts Rust panics inside BIFs into Erlang-
-  level exceptions (`{error, {panic, ...}}` matching OTP's NIF
-  panic-isolation discipline).
-
-## `unwrap` discipline
-
-- `unwrap` after a length / shape guard the type system can't
-  express is fine; the guard documents the invariant.
-- `unwrap` on user-supplied input (loaded bytecode, CLI args,
-  config files) is never fine -- use `Result` with a structured
-  error.
-- `unwrap` in tests is fine; tests are not user-facing.
-- `unwrap` in `xtask` build-time code is fine; xtask is dev-
-  tooling.
-
-## No logging from foundation crates
-
-Foundation crates (`dreamvm-term`, the erly format crates) return
-data and errors. They do not log. Logging is a higher-tier concern
-that lives in the application crates (`dreamvm`, `dreamvm-cli`)
-and the v0.5+ observability crates (`dreamvm-logging`,
-`dreamvm-observability`).
-
-This keeps the foundation layer composable: a test driver, a
-library consumer, and the CLI binary all decide how to surface
-errors; none of them inherit logging machinery they didn't ask
-for.
-
-## Crashing a process vs crashing the VM
-
-A crashing **process** is normal BEAM behaviour: `error`, `exit`,
-or `throw` propagates through links and monitors. DREAM matches
-this exactly.
-
-A crashing **VM** is a DREAM bug. The interpreter has no business
-panicking on valid bytecode. If it does, that is a P1 fix that
-ships before the next release.
-
-## The native panic contract (P1-P7)
-
-A Rust `panic!` inside DREAM's native surface (a BIF body, a native
-`RustProcess`, a resource destructor) must never take the VM down. The
-contract turns such a panic into a *contained, typed* fault. Its seven
-provisions:
-
-- **P1** -- the interpreter / scheduler never unwinds on a caught native
-  panic: the `#[bif]` dispatch and `RustProcessHost::drive` wrap the body
-  in `catch_unwind`, isolating a panic to a process-level exit.
-- **P2** -- a panicked *supervised host task* dies loudly, not silently:
-  `dreamvm-host-runtime::supervise::spawn_supervised` owns the task's
-  `JoinHandle` and surfaces the panic (`tracing::error!` + service label)
-  rather than letting it vanish into a dropped handle.
-- **P3** -- a **poisoned** `Resource<T>` (a holder panicked mid-mutation)
-  behaves as dead: `with_value` / `with_value_mut` return
-  `ResourceError::Poisoned` and `is_closed()` reports it closed, rather
-  than handing back torn state. `dreamvm-resources::resource`.
-- **P4** -- a caught native-process panic surfaces to BEAM as
-  `{rust_panic, Msg}`, with `Msg` the panic message as a binary
-  **hard-capped at `MAX_PANIC_MSG_BYTES` (256)** so a runaway payload
-  cannot bloat the exit signal every linked / monitoring process
-  receives. The cap is a correctness bound.
-  `dreamvm-resources::native_panic::rust_panic_reason`. (The pure-BEAM
-  BIF tier keeps the bare `error:rust_panic` reason;
-  `{rust_panic, Msg}` is the additive native-process-tier form.)
-- **P5** -- a backtrace is captured **only on the genuine crash path**,
-  never on a caught + recovered panic (which would pay stack-walk cost on
-  a hot recovery path and leave a misleading trace).
-  `dreamvm-logging::capture_crash_backtrace`.
-- **P6** -- the daemon panic hook (`std::panic::set_hook`) is **gated**:
-  a panic that is about to be caught + isolated must not overwrite the
-  crash dump or spam stderr with a PANIC banner meant for a genuine
-  crash. The synchronous catch sites hold a thread-local
-  `dreamvm-resources::CaughtDispatch` guard across their `catch_unwind`;
-  the hook (which runs on the panicking thread before the stack unwinds)
-  consults `in_caught_dispatch()` and stays quiet when it is set.
-- **P7** -- a panicking `T::drop` on a native resource is caught, never
-  unwound into the GC collector or the explicit-close call site: both the
-  `force_close` and the natural (`Arc`-drop) paths run the destructor
-  inside `catch_unwind`. `dreamvm-resources::resource::drop_caught`.
-
-## Sync `Handle::block_on` in a BIF body is an anti-pattern
-
-A BIF body that calls `tokio::runtime::Handle::block_on(future)`
-synchronously blocks the scheduler thread for the duration of the
-async call, freezing every other BEAM process. The trap+resume
-substrate (the `Trap` BIF return + scheduler-side polling) exists
-specifically to avoid this. The sync `block_on` pattern shouldn't
-coexist with it.
-
-Most sync-`block_on` BIFs exist because the underlying op uses
-tokio types (`TcpStream`, `TlsListener`) for syscalls that are
-actually synchronous (`close`, `peer_addr`, `local_addr`, `bind`).
-The fix is to use `std::net` types directly -- no runtime needed,
-no scheduler blocked. The existing `bif_listen_2_inner` shim shows
-the pattern (`std::net::TcpListener::bind` + `from_std`).
-
-For BIFs that ARE genuinely async (recv, send, accept, pg query):
-return `BifReturn::Trap(future)` and let the scheduler drive it
-without blocking other processes.
-
-The old `run_blocking_io` helper combined `block_in_place` with
-`Handle::block_on`; it has been removed. Each new BIF must still classify its
-operation explicitly: use the synchronous standard-library API when the work is
-synchronous, or return a trap for work that genuinely waits on asynchronous I/O.
-`dreamvm-resources::native_trap` owns the shared completion and cancellation
-mechanism. The networking and file trap adapters document their
-boundary-specific result shapes.
-
-## Review substrate decisions through user journeys
-
-Substrate refactors can change application behavior even when their types stay
-internal. Use the [user-journey smoke test](../process/smoke-test-discipline.md)
-while designing them: check the effect on an application using the process
-model, an embedder driving lifecycle, and an operator diagnosing failure. This
-brings API and operational consequences into the design before they become
-compatibility bugs.
-
-## Model-checking with loom
-
-`loom` is the concurrency model-checking harness for DREAM's multi-scheduler
-substrate. It replaces `std::sync::Mutex` and `std::sync::Arc` with
-instrumented equivalents that explore every possible interleaving of lock
-acquire/release and reference-count operations across threads.
-
-Loom tests live in `tests/loom_*.rs` in the crates they exercise, gated on
-`#[cfg(loom)]`. The run command is:
-
-```text
-RUSTFLAGS="--cfg loom" cargo test -p <crate> --test loom_<name>
-```
-
-Loom complements cargo-fuzz (which exercises single-threaded format inputs).
-Use loom for any concurrent primitive that DREAM owns:
-
-- `SocketDeliveryRegistry` concurrent `register` + `drain` (v0.5 Phase 2).
-- MPSC signal queue (v0.6 multi-scheduler substrate).
-- `DistInboxRouter` sharding (v0.6-CONTINGENT).
-- `PortTable` `Send + Sync` guarantees (v0.6-CONTINGENT).
-
-Production source files wire the cfg gate in their import block:
-
-```rust
-#[cfg(not(loom))]
-use std::sync::{Arc, Mutex};
-#[cfg(loom)]
-use loom::sync::{Arc, Mutex};
-```
-
-Thread-local slot machinery (`set_current_registry`, the scheduler-slot
-`thread_local!` shims) is excluded from loom compilation with
-`#[cfg(not(loom))]`; loom tests exercise the concurrent data structure
-directly via `Arc<Registry>`.
-
-## Single-scheduler assumptions accrete silently
-
-DREAM now ships the multi-scheduler design that this rule anticipated. The
-lesson still applies to new substrate work: a global trap registry, a
-thread-local `pending_trap`, or one process-wide `current_pid` silently restores
-a single-scheduler invariant. Catch that assumption before it reaches another
-release.
-
-Ask whether a design remains correct when two scheduler owners run at once.
-The answer "yes" can stay simple. If the answer is "no" and the ownership-safe
-shape costs the same to build now, use it now.
+Internal substrate changes can alter application behaviour without changing a
+public type. Apply the [user-journey smoke test](../process/smoke-test-discipline.md):
+consider an application using the process model, an embedder controlling VM
+lifecycle, and an operator diagnosing a failure.
