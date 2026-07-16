@@ -2442,13 +2442,13 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    // N1 (ADR 0013): lib body routes construction through `Term::*`; the
-    // remaining `Repr::` sites here are test-only match patterns (N3
-    // exception). Import scoped to tests so module-top stays Repr-free.
+    // The library body routes construction through `Term::*`; the remaining
+    // `ReprView` sites are test-only match patterns. Keep the import scoped to
+    // tests so the module's production surface stays representation-free.
     use dreamvm_term::ReprView;
 
     #[test]
-    fn stock_cli_links_no_demo_native_surface() {
+    fn stock_cli_links_only_platform_native_services() {
         let table = build_bif_table();
         assert!(
             table.lookup("Elixir.ExTokenize", "version", 0).is_none(),
@@ -2459,14 +2459,20 @@ mod unit_tests {
         // registers `boot_action_fiber` in daemon_cmd's test module to prove
         // synchronous boot can drive a native fiber. That registration is
         // behind `cfg(test)` and cannot enter the stock executable.
-        let unexpected_native_types: Vec<_> =
+        let mut native_types: Vec<_> =
             dreamvm_host_runtime::inventory::iter::<dreamvm_host_runtime::NativeChildType>()
                 .map(|registration| registration.name)
-                .filter(|name| *name != "boot_action_fiber")
                 .collect();
-        assert!(
-            unexpected_native_types.is_empty(),
-            "the stock CLI must not carry demo native child types: {unexpected_native_types:?}"
+        native_types.sort_unstable();
+        assert_eq!(
+            native_types,
+            [
+                "boot_action_fiber",
+                "dreamvm_os_mon_cpu_sup",
+                "dreamvm_os_mon_disksup",
+                "dreamvm_os_mon_memsup",
+            ],
+            "the stock CLI may link platform services, but not application-specific child types"
         );
         assert!(
             dreamvm_resources::build_info().is_none(),
