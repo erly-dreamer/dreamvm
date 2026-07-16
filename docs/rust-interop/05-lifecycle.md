@@ -245,9 +245,12 @@ A `TypedGenServer` normally returns `TypedCallReply::Reply` from a call and a
 `Duration`. Stop variants carry an open `OwnedTerm` reason, which is passed to
 `terminate` and becomes the process exit reason without an ETF conversion. The
 `stop`, `stop_no_reply`, and `TypedAction::stop` constructors encode ordinary
-Rust values for convenience. A stop-without-reply leaves the caller waiting
-only until its monitor observes the service exit; the call returns
-`ServerDown(reason)` rather than waiting out its timeout.
+Rust values for convenience. A stop-with-reply follows OTP's ordering:
+`terminate` runs first, but the reply is still sent if that callback panics;
+the panic then follows DREAM's ordinary contained process-exit path. A
+stop-without-reply leaves the caller waiting only until its monitor observes
+the service exit; the call returns `ServerDown(reason)` rather than waiting out
+its timeout.
 
 Typed services do not trap linked exits by default. This matches an ordinary
 OTP `gen_server`: an abnormal linked exit stops the service. Override

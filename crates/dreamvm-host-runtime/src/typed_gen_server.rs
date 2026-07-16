@@ -103,7 +103,11 @@ pub enum TypedCallReply<R> {
     ///
     /// Construct this action with [`TypedCallReply::defer_hibernate`].
     DeferHibernate(TypedDeferredReply<R>),
-    /// Reply now, then stop (OTP `{stop, Reason, R, S}`).
+    /// Stop with a reply (OTP `{stop, Reason, R, S}`).
+    ///
+    /// DREAM runs [`TypedGenServer::terminate`] first, matching OTP, and still
+    /// sends the reply if that callback panics. The panic then follows the
+    /// ordinary process-containment path.
     Stop {
         /// The typed reply, encoded back through the envelope.
         reply: R,
@@ -1132,9 +1136,17 @@ fn apply_call_dispatch<T: TypedGenServer>(
             reply,
         } => {
             let exit_reason = reason.clone().into_raw();
-            state.terminate(reason);
+            // OTP gen_server.erl runs terminate first and sends the reply in an
+            // `after` clause. Preserve that guarantee without swallowing a Rust
+            // panic: the outer process boundary still owns panic containment
+            // and the resulting exit reason.
+            let termination =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.terminate(reason)));
             if let Some((context, reply)) = reply {
                 let _ = tx.reply_term(context.reply_to, reply);
+            }
+            if let Err(payload) = termination {
+                std::panic::resume_unwind(payload);
             }
             exit_term_or_reclaim(tx, pid, exit_reason);
             Served::Stopped

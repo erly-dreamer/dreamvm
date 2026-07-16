@@ -147,6 +147,10 @@ asynchronous reply is prepared. DREAM encodes the future's result and routes it
 through the original gen_call alias; callers that already timed out do not
 receive stale mailbox messages.
 
+`TypedCallReply::stop(reply, reason)` follows OTP's stop-with-reply guarantee:
+the service's `terminate` callback runs first, the typed reply is still routed
+if that callback panics, and the panic remains the service's contained exit.
+
 Both `Node::call` and `ProcessHandle::call` require a `Duration`. Their blocking
 twins require the same explicit deadline for ordinary OS-thread callers. A call
 timeout releases its reply alias without stopping the target service.

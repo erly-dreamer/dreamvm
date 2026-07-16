@@ -1113,6 +1113,32 @@ impl HandleCall<Ping> for Counter {
     }
 }
 
+#[cfg(test)]
+struct PanickingTerminate;
+
+#[cfg(test)]
+impl TypedGenServer for PanickingTerminate {
+    type Calls = calls![Ping];
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn terminate(self, _reason: OwnedTerm) {
+        panic!("typed terminate fixture");
+    }
+}
+
+#[cfg(test)]
+impl HandleCall<Ping> for PanickingTerminate {
+    fn handle_call(&mut self, request: Ping) -> TypedCallReply<Pong> {
+        TypedCallReply::stop(
+            Pong {
+                sequence: request.sequence,
+            },
+            atom("normal"),
+        )
+    }
+}
+
 /// A typed callback can hand asynchronous work to the VM runtime without
 /// exposing a raw gen_call call.
 pub fn deferred_pong(sequence: u64) -> TypedCallReply<Pong> {
@@ -1200,8 +1226,8 @@ mod tests {
     use std::time::Duration;
 
     use crate::{
-        ByteShapes, Envelope, NestedNumbers, Ping, Pong, RawAdd, binary_wrapper_contract,
-        borrow_open_envelope, is_first_row_value, unique_terms,
+        ByteShapes, Envelope, NestedNumbers, PanickingTerminate, Ping, Pong, RawAdd,
+        binary_wrapper_contract, borrow_open_envelope, is_first_row_value, unique_terms,
     };
     use sdk::prelude::*;
     use sdk::bif::Term;
@@ -1401,6 +1427,22 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "the blocking caller must not wait past its deadline"
         );
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
+    fn stop_reply_survives_a_panicking_terminate_callback() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start external consumer VM");
+        let service = vm
+            .node()
+            .spawn_service_blocking(ServiceSpec::typed(|| PanickingTerminate))
+            .expect("start typed service through renamed facade");
+
+        let reply = service
+            .call_blocking(Ping { sequence: 42 }, Duration::from_secs(2))
+            .expect("OTP stop-with-reply survives terminate panic");
+        assert_eq!(reply.sequence, 42);
+
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 

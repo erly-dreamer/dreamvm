@@ -275,6 +275,10 @@ An unknown typed call stops with `{bad_call, Request}` by default, which gives
 a monitored caller a prompt terminal result. Unknown casts and info messages
 are dropped. Channel-specific foreign callbacks let an intentionally open
 service choose a different reply, stop, or continuation policy.
+Typed stop-with-reply actions run `terminate` first and guarantee the reply in
+the same way as OTP's `after` clause. A panicking terminate callback therefore
+does not replace the declared reply with a call failure; the panic still
+becomes the process exit through the ordinary containment boundary.
 
 Hibernating services can replace working state with a smaller dormant
 representation while retaining their pid and mailbox. They may do so after an
