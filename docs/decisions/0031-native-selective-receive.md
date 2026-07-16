@@ -43,12 +43,12 @@ element 0 of a 2-tuple
 (`{Ref, Reply}`), element 1 of a 3-or-more-tuple (`{'DOWN', Ref, ..}`,
 `{timeout, Ref, ..}`). No user predicate runs in the inbox path.
 
-**Two refs, not one** -- gen_call's monitor-alias idiom watches the
-reply-ref and the monitor-ref together; a `SmallVec<[Ref; 2]>` keeps the
-common case allocation-free. The `recv_refs` naming is reserved for the
-C2 surface; a general `recv_matching` is a widen-later posture, deferred
-until a real consumer forces it (a predicate-bearing surface would need a
-different, non-scheduler-path mechanism).
+**One shared gen_call ref.** The same `Mref` identifies the server monitor,
+the reply tag, and a possible `DOWN` message, matching OTP's gen-call
+protocol. A single call therefore watches that ref once. `SmallVec<[Ref; 2]>`
+keeps small reference sets inline while still supporting multi-call. A general
+predicate-based receive remains outside this scheduler path; it would need a
+different fairness and execution contract.
 
 **Mechanism, per the shipped seams:**
 
