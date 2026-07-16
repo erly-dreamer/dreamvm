@@ -1,15 +1,10 @@
-//! The object-safe environment facade for `#[bif(wants_env = true)]`.
+//! Non-suspending VM effects for `#[bif(wants_env = true)]` functions.
 //!
-//! The interpreter's concrete [`Env`](crate::Env) names process and context
-//! types that lower-layer BIF crates cannot depend on. [`EnvOps`] erases those
-//! types into a normal function-pointer shape that inventory can register.
-//! It exposes the non-suspending environment effects without changing their
-//! behavior.
-//!
-//! Suspend methods are not on this trait. A BIF body holding
-//! `&mut dyn EnvOps` therefore cannot name a suspend method. The internal
-//! concrete `Env` compile-test probe separately checks the marker constraint
-//! reserved for a possible suspendable activation.
+//! A BIF body receives `&mut dyn `[`EnvOps`] when it requests an environment.
+//! The runtime supplies the implementation; application code does not construct
+//! one. Suspension methods are deliberately absent. Use a dirty BIF for long
+//! blocking work and a native process home for work which needs to wait and
+//! resume.
 
 use std::sync::Arc;
 
@@ -22,17 +17,13 @@ use crate::{
     BifProcess, Env, MemoryStats, NativeSpawner, Priority, ProcessSummary, RegisterError, Sig,
 };
 
-/// The object-safe `Env` surface: every non-suspending VM effect, reachable
-/// from a BIF body that holds `&mut dyn EnvOps`.
+/// Non-suspending VM operations available to a native BIF body.
 ///
-/// Implemented once, for [`Env`] at every pole (see the module doc). Each
-/// method is the exact `Env` inherent method of the same name -- consult
-/// [`Env`] for the per-verb semantics; this trait adds no behaviour of its own.
-///
-/// The messaging vocabulary (`gen_call_send`, `ReplyTo::reply_in_env`,
-/// `Dest::resolve`) is generic over `E: EnvOps + ?Sized`, so it is callable
-/// from a BIF body (`dyn EnvOps`) and from a native process home (a concrete
-/// `Env`) with one spelling.
+/// Request this context with `#[bif(..., wants_env = true)]` and accept
+/// `&mut dyn EnvOps` as the function's first argument. The methods expose the
+/// executing process's identity, messaging and relationship effects, timers,
+/// application environment, atom interning, and point-in-time introspection.
+/// Consult the linked [`Env`] methods for each operation's BEAM semantics.
 pub trait EnvOps {
     // --- self-directed tier ----------------------------------------------
 

@@ -71,6 +71,28 @@ The [process homes guide](01-tiers.md) explains the execution tradeoffs.
 [Coming from Rust](11-coming-from-rust.md) walks through the SDK from startup
 to testing.
 
+## Own the VM and runtime
+
+`Vm` is the application owner. Call `Vm::stop` for a bounded graceful drain;
+dropping it performs immediate teardown. `Node` and `ProcessHandle` are
+non-owning routes into that VM. They are cheap to clone, and dropping them does
+not stop a process or keep the VM alive.
+
+Each VM creates and owns a Tokio runtime by default. A Tokio application can
+lend its runtime with `VmConfig::tokio_handle`; the borrowed runtime must
+outlive the VM and DREAM never shuts it down. The host declares its own Tokio
+dependency because the SDK does not re-export Tokio. See
+[Embedding DREAM](14-embedding.md) for the async lifecycle and multiple-VM
+ownership rules.
+
+Async operations clean up according to what they own. Cancelling a spawn reaps
+an unclaimed child. Cancelling a call or process wait removes caller-side reply
+or monitor state without stopping the target. Cancelling a send before VM
+ingress accepts it sends nothing; an accepted message cannot be recalled.
+Once `Vm::stop` is polled, shutdown continues even if its awaiting task is
+cancelled. [Failures and cancellation](05-lifecycle.md) lists the exact commit
+boundary for each operation family.
+
 ## Pick the first API
 
 | Start with | When it fits |

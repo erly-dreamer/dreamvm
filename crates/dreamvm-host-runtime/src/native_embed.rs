@@ -33,7 +33,11 @@ pub struct VmConfig {
 }
 
 impl VmConfig {
-    /// Start from the native process defaults.
+    /// Configure a native process VM with DREAM-owned runtime resources.
+    ///
+    /// The VM owns its Tokio runtime unless [`Self::tokio_handle`] supplies a
+    /// host-owned runtime. No BEAM code path or distribution service is
+    /// available in this feature configuration.
     #[must_use]
     pub fn new() -> Self {
         Self {

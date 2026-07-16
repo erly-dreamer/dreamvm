@@ -1,23 +1,20 @@
-//! The public Rust SDK for running Rust code as part of a DREAM node.
+//! Rust SDK for embedding DREAM and running Rust services as BEAM processes.
 //!
-//! Add this crate as the runtime dependency for a Rust service. [`prelude`]
-//! provides the common typed protocol, service, receive-loop, and embedding
-//! vocabulary. Named modules expose the complete facade, including resources,
-//! introspection, supervision policy, raw ETF callbacks, and, in BEAM-capable
-//! builds, BIF authoring, typed imports, application configuration, NIF
-//! interception, and runtime bundles.
+//! Most applications depend only on this crate. [`prelude`] contains the common
+//! protocol, service, process, and VM types; named modules contain specialized
+//! APIs such as resources, raw ETF callbacks, typed BEAM imports, and runtime
+//! bundles.
 //!
-//! Start with [`VmConfig::new`](crate::embed::VmConfig::new) when the
-//! application needs only native Rust processes:
+//! ## Start a VM
+//!
+//! A VM with no configured code path can run native Rust processes:
 //!
 //! ```no_run
 //! use dreamvm_native::prelude::*;
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let vm = Vm::start_blocking(VmConfig::new())?;
-//!     let node = vm.node().clone();
-//!     // Clone `node` into the threads or tasks that need the VM.
-//!     drop(node);
+//!     assert_eq!(vm.node().name().as_str(), "nonode@nohost");
 //!     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 //!     Ok(())
 //! }
@@ -28,7 +25,7 @@
 //! `RuntimeBundle` or filesystem library directories when the VM should load
 //! Erlang, Elixir, Gleam, or application modules.
 //!
-//! ## A typed service
+//! ## Define a typed service
 //!
 //! Typed requests let Rust callers and BEAM code share the same protocol:
 //!
@@ -85,22 +82,6 @@
 //! [`TypedCallReply::defer`](crate::process::TypedCallReply::defer) when
 //! preparing a reply requires asynchronous work.
 //!
-//! ## Features
-//!
-//! The default `beam` feature includes BEAM execution and implies
-//! `native-processes`. To compile only DREAM's Rust process model:
-//!
-//! ```toml
-//! # From a sibling DREAM checkout; the crates are not published yet.
-//! dreamvm-native = { path = "../dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
-//! ```
-//!
-//! That build retains pids, mailboxes, links, monitors, supervision, and the
-//! async-task, OS-thread, and scheduler-fiber process homes. It omits bytecode
-//! execution, BIF implementations, ETS and port runtime support, distribution,
-//! code loading, and runtime bundles. Canonical identity types such as
-//! [`Port`](crate::process::Port) remain available for shared protocol types.
-//!
 //! ## Choose an API
 //!
 //! - [`codec`] converts Rust values to and from BEAM terms. Use
@@ -121,6 +102,70 @@
 //! Use [`process::TypedGenServer`] for request/reply services. Use
 //! [`process::ProcessSpec`] when the work is better expressed as a receive loop,
 //! async task, or blocking thread. The process module documents the tradeoffs.
+//!
+//! ## Runtime ownership and shutdown
+//!
+//! [`Vm`](crate::embed::Vm) owns one VM, its scheduler threads, and its
+//! configured runtime resources. [`Node`](crate::process::Node) and
+//! [`ProcessHandle`](crate::process::ProcessHandle) are cloneable, non-owning
+//! routes into that VM: dropping either handle does not stop a process or keep
+//! the VM alive.
+//!
+//! By default each `Vm` owns a Tokio runtime for native async work. An async
+//! host can lend a runtime with
+//! [`VmConfig::tokio_handle`](crate::embed::VmConfig::tokio_handle); that
+//! runtime must outlive the VM and DREAM never shuts it down. `dreamvm-native`
+//! does not re-export Tokio, so a host that lends a handle declares its own
+//! Tokio dependency.
+//!
+//! Call [`Vm::stop`](crate::embed::Vm::stop) for a bounded graceful drain.
+//! Dropping `Vm` performs immediate teardown instead. The explicit
+//! `*_blocking` methods are for ordinary OS threads; they panic on a Tokio
+//! current-thread runtime or from a DREAM scheduler slot or fiber. Prefer the
+//! async sibling in async code.
+//!
+//! ## Cancellation
+//!
+//! Dropping an unfinished facade future cleans up the operation it owns:
+//!
+//! - spawn futures reap an unclaimed child;
+//! - call and wait futures remove their reply alias or monitor without stopping
+//!   the target process;
+//! - send, cast, and detached-reply futures enqueue nothing if cancelled before
+//!   VM ingress accepts them, but cannot recall an accepted message; and
+//! - BEAM eval futures also stop their temporary runner.
+//!
+//! Once [`Vm::stop`](crate::embed::Vm::stop) is polled, shutdown continues even
+//! if its awaiting task is cancelled. Deferred typed replies are owned by their
+//! service and are cancelled when that service or VM stops. See the individual
+//! method's `Cancellation` section for its exact commit boundary.
+//!
+//! ## Features
+//!
+//! The default `beam` feature includes BEAM execution and implies
+//! `native-processes`. To compile only DREAM's Rust process model:
+//!
+//! ```toml
+//! # From a sibling DREAM checkout; the crates are not published yet.
+//! dreamvm-native = { path = "../dreamvm/crates/dreamvm-native", default-features = false, features = ["native-processes"] }
+//! ```
+//!
+//! That build retains pids, mailboxes, links, monitors, supervision, and the
+//! async-task, OS-thread, and scheduler-fiber process homes. It omits bytecode
+//! execution, BIF implementations, ETS and port runtime support, distribution,
+//! code loading, and runtime bundles. Canonical identity types such as
+//! [`Port`](crate::process::Port) remain available for shared protocol types.
+//!
+//! ## Guides
+//!
+//! - [Coming from Rust](../../../docs/rust-interop/11-coming-from-rust.md)
+//!   introduces services, process homes, ownership, and testing.
+//! - [Embedding DREAM](../../../docs/rust-interop/14-embedding.md) covers runtime
+//!   bundles, host-owned Tokio runtimes, multiple VMs, and shutdown.
+//! - [Failures and cancellation](../../../docs/rust-interop/05-lifecycle.md)
+//!   lists timeout and cancellation behavior for each operation family.
+//! - [SDK surface inventory](../../../docs/rust-interop/16-surface-inventory.md)
+//!   lists the prelude and every named-module export.
 //!
 //! ## Testing
 //!
@@ -358,6 +403,38 @@ pub mod embed {
     //! connections. `LocalCluster` composes several such VMs into an explicit
     //! in-process full mesh with shared EPMD ownership.
     //!
+    //! # Examples
+    //!
+    //! ```no_run
+    //! use dreamvm_native::prelude::*;
+    //!
+    //! fn main() -> Result<(), Box<dyn std::error::Error>> {
+    //!     let vm = Vm::start_blocking(VmConfig::new())?;
+    //!     let node = vm.node().clone();
+    //!     // Give `node` to host threads or tasks which need to reach the VM.
+    //!     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    //!     assert_eq!(node.name().as_str(), "nonode@nohost");
+    //!     Ok(())
+    //! }
+    //! ```
+    //!
+    //! `Node` clones are non-owning. They remain valid values after shutdown,
+    //! but operations which need the stopped VM return their typed `VmStopped`
+    //! error.
+    //!
+    //! # Runtime ownership and shutdown
+    //!
+    //! Each [`Vm`] owns its scheduler threads and VM state. By default it also
+    //! owns the Tokio runtime used for async process homes and VM services.
+    //! [`VmConfig::tokio_handle`] borrows a host runtime instead; the host must
+    //! keep that runtime alive until the VM stops, and DREAM never shuts it down.
+    //!
+    //! [`Vm::stop`] consumes the owner and performs the configured graceful
+    //! drain. Dropping `Vm` performs immediate teardown. Once the async stop is
+    //! polled, it continues to stop the VM even when the awaiting task is
+    //! cancelled. Blocking lifecycle methods panic on a Tokio current-thread
+    //! runtime or from a DREAM scheduler slot or fiber.
+    //!
     //! The Cargo feature selects which capabilities can be configured; the
     //! [`VmConfig`] selects what each VM actually loads. A fresh config has
     //! an empty code path and is ready for native Rust processes. Runtime
@@ -446,6 +523,12 @@ pub mod process {
     //! ```
     //!
     //! A timeout unregisters the monitor and leaves the target process alone.
+    //! Dropping an unfinished call or wait future performs the same caller-side
+    //! cleanup and does not stop the target. Spawn futures instead own their
+    //! provisional child and reap it if the caller cancels before receiving a
+    //! handle. Send, cast, and detached-reply futures have an ingress commit
+    //! point: cancellation before acceptance sends nothing; an accepted message
+    //! cannot be recalled. Individual methods document their exact boundary.
     //!
     //! ## Receive-loop processes
     //!

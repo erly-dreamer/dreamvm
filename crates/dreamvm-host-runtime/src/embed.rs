@@ -342,7 +342,9 @@ struct RuntimeServiceFactory {
 /// [`VmConfig::new`] starts with one local scheduler and an empty BEAM code
 /// path. It snapshots the host environment at [`Vm::start`]. Builder methods
 /// select the host runtime, code path, BEAM environment, atom and process
-/// limits, and shutdown policy the application needs.
+/// limits, and shutdown policy the application needs. By default the resulting
+/// [`Vm`] owns its Tokio runtime; [`VmConfig::tokio_handle`] borrows one from
+/// the host instead.
 #[derive(Clone)]
 pub struct VmConfig {
     /// Checked BEAM scheduler-worker counts for this VM.
@@ -759,8 +761,9 @@ impl Default for VmConfig {
 ///
 /// Obtained from [`Vm::start`]. Hand [`Vm::node`] clones to as many host
 /// threads or Tokio tasks as need to reach the VM. Each `Vm` owns its
-/// scheduler and configured runtime resources independently. Dropping it or
-/// calling [`Vm::stop`] stops only that instance.
+/// scheduler and configured runtime resources independently. [`Vm::stop`]
+/// performs a bounded graceful drain. Dropping `Vm` stops and joins only that
+/// instance, but skips the kernel hooks and application-master drain.
 pub struct Vm {
     runtime: SchedulerRuntime,
     shutdown_timeout: Option<Duration>,

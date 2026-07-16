@@ -704,7 +704,11 @@ impl ProcessHandle {
     /// process has already exited before the monitor is registered, the result
     /// is `noproc`; a monitor registered first observes the process's later
     /// reason. Use [`Self::wait_timeout`] when the wait needs a deadline.
-    /// Dropping either future unregisters its monitor.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping this future unregisters its monitor and does not stop the
+    /// target process.
     pub async fn wait(&self) -> Result<OwnedTerm, WaitError> {
         let eval = self.node.eval.clone();
         let alias = eval.mint_alias();
@@ -835,7 +839,12 @@ impl ProcessHandle {
         })
     }
 
-    /// Call this process and decode its typed reply.
+    /// Call this process and decode its typed reply within `timeout`.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping this future unregisters its reply alias and monitor. A late
+    /// reply is discarded; the target process keeps running.
     pub async fn call<R: Request>(&self, req: R, timeout: Duration) -> Result<R::Reply, CallError> {
         self.node.call(self, req, timeout).await
     }
@@ -854,6 +863,11 @@ impl ProcessHandle {
     }
 
     /// Send a message to this process without waiting for a reply.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping this future before VM ingress accepts the send abandons it.
+    /// After `Ok(())`, the message is queued and cannot be recalled.
     pub async fn send(&self, msg: impl Encode) -> Result<(), SendError> {
         self.node.send(self, msg).await
     }
@@ -871,6 +885,11 @@ impl ProcessHandle {
     ///
     /// A gen_server receives the encoded payload through `handle_cast`, unlike
     /// [`Self::send`], which delivers a bare message through `handle_info`.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping this future before VM ingress accepts the cast abandons it.
+    /// After `Ok(())`, the cast is queued and cannot be recalled.
     pub async fn cast(&self, msg: impl Encode) -> Result<(), SendError> {
         self.node.cast(self, msg).await
     }
