@@ -36,7 +36,7 @@ Identity types and their construction / conversion helpers:
     returns `AtomError::TooLong` past the cap.
   - `Atom::known(&str) -> Atom` is the infallible convenience for
     statically-known atom literals (`"ok"`, `"reply"`, `"badrpc"`
-    and similar short keyword atoms). Panics past the cap -- the
+    and similar short keyword atoms). Panics past the cap; the
     contract is "the caller has pre-validated the length." Used
     pervasively across BIF-wrapper codec crates to keep the call
     sites compact; for user-supplied or wire-decoded input the
@@ -71,7 +71,7 @@ Identity types and their construction / conversion helpers:
   local_node: Atom) -> Option<Self>` parses `<NodeIndex.Id.Serial>`
   text from `erl_crash.dump` files; discards the node-index slot,
   uses the caller-supplied `local_node` atom, and sets `creation = 1`
-  (the erly-crashdump convention -- see Notes section).
+  (the erly-crashdump convention; see Notes section).
 - **`Port`** -- canonical OTP-26 `V4_PORT_EXT` shape (tag 120).
   Fields private; construct via `Port::new(node: Atom, id: u64,
   creation: u32) -> Self`. All creation values including 0 are
@@ -160,6 +160,12 @@ per ADR 0004:
   sequences. Used by `erly-erl-ast`, `erly-erl-term`, `erly-spec`,
   and `erly-appup` (consolidated from per-crate copies that had
   drifted).
+- `write_atom_name<W: Write>(out: &mut W, name: &str) -> fmt::Result`
+  -- the `fmt::Write`-generic variant of `push_atom_name`, for callers
+  that write to a `Formatter` rather than a `String`.
+- `parse_atom_name(input: &str) -> Option<(String, &str)>` -- parse a
+  quoted or bare atom from source text, returning the decoded name and
+  the remaining input. Inverse of `push_atom_name`.
 
 OTP versions targeted: OTP 23+, matching the dist-version-6 stance
 of `erly-erldist` (see `02-roadmap.md` phase 3).
@@ -213,10 +219,10 @@ implemented or classified as out-of-domain above.
 
 ## Definition of done for v0.1
 
-- All ten types (`Atom`, `ModuleRef`, `Pid`, `Port`, `Ref`,
-  `NodeName`, `FunctionRef`, `TypeRef`, `MonitorTarget`, plus the
-  `AtomError` / `NodeNameError`) implemented with the surface
-  described above.
+- All identity types (`Atom`, `ModuleRef`, `Pid`, `Port`, `Ref`,
+  `NodeName`, `FunctionRef`, `TypeRef`, `MonitorTarget`, `Mfa`) and
+  their error types (`AtomError`, `NodeNameError`, `ConstructionError`)
+  implemented with the surface described above.
 - All four module conversion helpers implemented and verified
   against the committed Elixir oracle: `elixir_module_to_erlang_atom`,
   `erlang_atom_to_elixir_module`, `gleam_module_to_erlang_atom`,
@@ -236,7 +242,7 @@ implemented or classified as out-of-domain above.
   constructor -> accessor round-trip (field values survive the
   `new()`/accessor cycle); `Ref` length preservation
   (`ids.len()` is preserved exactly, so `[1, 2]` and
-  `[1, 2, 0, 0, 0]` are DISTINCT -- OTP rejects refs whose
+  `[1, 2, 0, 0, 0]` are DISTINCT. OTP rejects refs whose
   `len != ERTS_PID_REF_NUMBERS`, so wire arity is significant);
   `NodeName` `parse` -> `name()`/`host()`/`as_str()` round-trip.
   ETF byte-level round-trip (encoding `Pid`/`Port`/`Ref` and
@@ -253,7 +259,7 @@ implemented or classified as out-of-domain above.
   because `ids` length can fail. `Ref` preserves the input `ids`
   length exactly; trailing zero words are NOT stripped. Equality and
   hashing compare only `ids[..len]` (the significant prefix) via
-  manual `PartialEq` and `Hash` impls -- two refs with the same
+  manual `PartialEq` and `Hash` impls. Two refs with the same
   prefix but different lengths are NOT equal.
   Manual `PartialEq`, `Hash`, `Clone`, and `Debug` impls on `Ref`
   operate on the significant slice rather than the full fixed array.
@@ -330,7 +336,7 @@ implemented or classified as out-of-domain above.
   | eq (same len/diff) |  --          |  1.42 ns      |  --          |
 
   Clone is dominated by the atomic increment and cache-line effects,
-  not content length -- consistent with `Arc<str>` semantics.
+  not content length, consistent with `Arc<str>` semantics.
   Equality benefits from slice length short-circuit; hashing scales
   linearly with byte count as expected.
 - Benchmarks: Criterion target in `benches/atom.rs`. Re-run when
@@ -469,7 +475,7 @@ alternatives are tempting:
 - **`Arc<str>` backing, no global interner.** A foundation crate
   should not impose process-global mutable state on its
   callers. `Arc<str>` is `Send + Sync + 'static`, cheap to
-  clone, and content-equal across construction paths -- which
+  clone, and content-equal across construction paths, which
   is what every realistic caller in phases 1-9 needs. Hash-
   consing is a future opt-in if a profiled workload (likely the
   deferred analyzer pipeline) demands sub-nanosecond equality.
