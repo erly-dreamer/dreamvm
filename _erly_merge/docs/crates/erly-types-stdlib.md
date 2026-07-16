@@ -205,9 +205,10 @@ documented function; none is needed today.
 - **Full Elixir / Gleam stdlib parity with the Erlang surface.** The
   Erlang/OTP surface lands first (it is the canonical reference per
   AGENTS.md, and Elixir compiles through it). Elixir and Gleam stdlib
-  coverage follows as the multi-language analysis story is exercised.
+  coverage follows as the multi-language analysis story matures.
   Asymmetric depth is by design, not a gap (per AGENTS.md). Trigger:
-  Elixir / Gleam analysis callers in active work.
+  the multi-language analysis substrate exercising Elixir / Gleam
+  signatures in real analysis paths.
 - **Multi-OTP-version corpora.** v0.1 generates against the single
   `mise.toml`-pinned OTP major. Version-tagged corpora ride the
   multi-OTP fixture infrastructure (`docs/stewardship/multi-otp-fixtures.md`)
@@ -391,14 +392,16 @@ no benchmark gate at v0.1.
   set, and an empirical sweep confirmed it is complete for documented
   functions (see Completeness). Elixir / Gleam stdlib follow as the
   multi-language story matures (Deferred, above).
-- **`register_stdlib_types` is silently lossy if not called (deferred
+- **`register_stdlib_types` is silently lossy if not called (speculative
   ergonomics).** Transparent aliases (and `erlang`'s `term()` / `string()`)
   resolve only after the caller calls `register_stdlib_types(ctx)` once;
   forget it and they stay nominal `user_type` tokens -- no error, just
   imprecision. A handle-based API (`StdlibTypes::loaded(ctx) -> Handle`,
   with lookups on the handle) would make the precondition unforgeable.
-  Deferred: pre-1.0 shape is cheap, and the right ergonomics want a real
-  caller to anchor them. Revisit when the first analyser caller wires up.
+  *Speculative ergonomics:* the current shape is correct (calling
+  `register_stdlib_types` is documented in the crate docs and quick
+  start); the handle-based shape is sugar that earns its place when a
+  consumer anchors the ergonomics.
 - **Union/intersection/map member emission is canonically sorted.**
   The emitter sorts union and intersection member strings, and required /
   optional map entry strings, before joining. This makes regeneration diffs
