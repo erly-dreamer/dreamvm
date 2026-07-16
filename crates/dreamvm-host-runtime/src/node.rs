@@ -2146,7 +2146,7 @@ impl Node {
     fn resolve_dest_blocking(
         &self,
         dest: NodeDest,
-        deadline: BlockingDeadline,
+        _deadline: BlockingDeadline,
     ) -> Result<SendDest, ResolveDestError> {
         match dest {
             NodeDest::Process(handle) => {
@@ -2164,10 +2164,10 @@ impl Node {
             NodeDest::NameOnNode(name, node) => Ok(name_to_send_dest(name, node, self.eval.node())),
             #[cfg(feature = "beam")]
             NodeDest::Global(name) => {
-                self.resolve_whereis_blocking(Atom::known("global"), &name, deadline)
+                self.resolve_whereis_blocking(Atom::known("global"), &name, _deadline)
             }
             #[cfg(feature = "beam")]
-            NodeDest::Via(module, name) => self.resolve_whereis_blocking(module, &name, deadline),
+            NodeDest::Via(module, name) => self.resolve_whereis_blocking(module, &name, _deadline),
         }
     }
 

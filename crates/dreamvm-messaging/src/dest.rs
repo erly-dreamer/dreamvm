@@ -98,7 +98,7 @@ impl IntoDest for (&Atom, &Atom) {
 pub enum DestError {
     /// A registered name resolved to nothing (`whereis` returned `undefined`).
     NotRegistered,
-    /// The destination needs the async resolver available through `Node`.
+    /// The destination needs a runtime resolver such as `Node`.
     NeedsResolver,
 }
 
@@ -106,7 +106,7 @@ impl std::fmt::Display for DestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotRegistered => f.write_str("registered process name was not found"),
-            Self::NeedsResolver => f.write_str("destination requires the async resolver"),
+            Self::NeedsResolver => f.write_str("destination requires a runtime resolver"),
         }
     }
 }
@@ -135,7 +135,7 @@ impl Dest {
     /// A [`Pid`](Dest::Pid) is returned unchanged, including a remote pid. A
     /// local [`Name`](Dest::Name) goes through `erlang:whereis/1`.
     /// [`NameOnNode`](Dest::NameOnNode), [`Global`](Dest::Global), and
-    /// [`Via`](Dest::Via) require the async resolver and return
+    /// [`Via`](Dest::Via) require a runtime resolver and return
     /// [`DestError::NeedsResolver`] here.
     ///
     /// The generic accepts both a concrete environment and `&mut dyn EnvOps`.
