@@ -8,12 +8,15 @@ Peer-OTP: 26.0+ (inherits from `erly-system-info`)
 
 ## What this crate is
 
-The async tokio client half of ADR 0017's sans-io / -tokio pair for the OTP
-`erlang:system_info/1`, `erlang:statistics/1`, `erlang:memory/0,1`,
-`erlang:nodes/0,1,2`, and `erlang:system_flag/2` BIF surface. The async
-counterpart of `erly-system-info-blocking`; pairs with `erly-system-info`
-(the sans-io codec, layer 4). This crate owns the async connection-driving
-wrapper:
+The async tokio client of the `erly-system-info` capability per
+ADR 0029 (which broadened ADR 0017's sans-io / -blocking split:
+every capability ships as a sans-io codec, a `-blocking` client,
+and a `-tokio` client). Wraps the OTP `erlang:system_info/1`,
+`erlang:statistics/1`, `erlang:memory/0,1`, `erlang:nodes/0,1,2`,
+and `erlang:system_flag/2` BIF surface. The async counterpart of
+`erly-system-info-blocking`; pairs with `erly-system-info`
+(the sans-io codec, layer 4). This crate owns the async
+connection-driving wrapper:
 
 - `SystemInfoTokioClient<A: AsyncAdapter>` -- a connection-owning async
   client generic over the `erly_erldist::AsyncAdapter` trait.
@@ -98,14 +101,17 @@ pub enum SystemInfoTokioClientError {
     FlagValueOverflow { flag: &'static str, value: u32 },
     NestedMultiFilter,
     RpcTimeout { call: &'static str },
-    NodeDown { call: &'static str },
+    NodeDown { call: &'static str, reason: ClosedReason },
     ZeroCreation(ZeroCreation),
     DriverGone { call: &'static str },   // async-tier only: driver task exited unexpectedly
 }
 ```
 
 `DriverGone` is the async-only variant not present on the blocking sibling.
-`From<SystemInfoError>` flattens the five codec-side error variants
+The `NodeDown` variant carries a typed `ClosedReason` from the dist drive
+loop (the blocking sibling's `NodeDown` has only the `call` field; the
+async drive loop captures the close reason). `From<SystemInfoError>`
+flattens the five codec-side error variants
 (`BadRpc`, `UnexpectedReply`, `DecodeKey`, `FlagValueOverflow`,
 `NestedMultiFilter`) into the matching async variants.
 
@@ -115,19 +121,31 @@ Re-exports from `erly-system-info`: all typed shapes and codec-public types
 `NodesInfoOptions`, `SystemFlag`, `SystemFlagPrevious`, `SystemInfoError`,
 `ErrorKey`, `TermDescription`, and the remaining value and option types).
 Re-exports from `erly-erldist`: `AsyncAdapter`, `DFlags`, `HandshakeIdentity`,
-`HandshakeRole`, `PeerInfo`; `ConnectOptions` from `erly-erldist-tokio`.
+`HandshakeRole`, `PeerInfo`; `ConnectOptions` from `erly-erldist-tokio`;
+`ClosedReason` and `ShutdownResult` from `erly-rpc-tokio` so callers of
+`close()` / `NodeDown { reason, .. }` can name the types without a direct
+`erly-rpc-tokio` dep.
 
 ## Out of scope
 
-- **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6),
-  same reason as the blocking sibling: the layer rule prevents this crate
-  (layer 5) from depending on the node crate (layer 7).
-- **Differential oracle** -- not applicable; this is an adapter-crate
-  per ADR 0016 (adapter-crate oracle carve-out); the wire-format oracle
+### Out of domain
+
+- **Node-bound construction** lives on the host crate
+  (`erly-node-tokio`) as `Node::start_system_info_tokio` per
+  ADR 0025, not on this client. The layer rule prevents this
+  crate (layer 5) from depending on the node crate (layer 7);
+  the Node-bound entry point cannot live here without violating
+  that rule. The host-crate binding is part of the
+  host-tier buildout (genserver-tokio / supervisor-host-tokio
+  lineage; the system-info-tokio binding is not yet wired on
+  `erly-node-tokio`). The standalone `connect` constructor
+  above is the only entry point this crate ships.
+- **Differential oracle.** Adapter-crate per ADR 0016
+  (adapter-crate oracle carve-out); the wire-format oracle
   lives in `erly-system-info` and `erly-etf`.
-- **Connection pooling** -- out of domain; compose with `erly-dist-pool-tokio`.
-- **TLS transport** -- out of domain; pass a TLS adapter via `with_adapter`
-  or compose at the pool tier.
+- **Connection pooling.** Compose with `erly-dist-pool-tokio`.
+- **TLS transport.** Pass a TLS adapter via `with_adapter` or
+  compose at the pool tier.
 
 ## Definition of done for v0.1
 
