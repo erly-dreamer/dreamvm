@@ -13,7 +13,7 @@
 use dreamvm_host_runtime::ServiceContext as SvcCtx;
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -787,16 +787,22 @@ fn typed_gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping(
         ExitReason::Abnormal(atom_term("peer_failed")),
     );
 
-    for _ in 0..20 {
+    // Signal delivery marks a hosted server Exiting synchronously, but its
+    // Tokio-owned terminate callback queues the final removal. Yield between
+    // scheduler slots so this wait covers both halves of that lifecycle.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while sched.process_table().get(&default_pid).is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "typed gen_servers must use OTP's non-trapping default; status: {:?}",
+            sched
+                .process_table()
+                .get(&default_pid)
+                .map(|process| &process.status)
+        );
         let _ = sched.run_one();
-        if sched.process_table().get(&default_pid).is_none() {
-            break;
-        }
+        std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(
-        sched.process_table().get(&default_pid).is_none(),
-        "typed gen_servers must use OTP's non-trapping default"
-    );
 
     let trapping_pid = spawn_typed_gen_server(
         &mut sched,
@@ -817,7 +823,17 @@ fn typed_gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping(
         ExitReason::Abnormal(atom_term("peer_failed")),
     );
 
-    for _ in 0..20 {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while sched
+        .process_table()
+        .get(&trapping_pid)
+        .expect("trapping process survives its linked exit")
+        .has_pending_signals()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "trapping process did not handle its linked exit signal"
+        );
         let _ = sched.run_one();
         std::thread::sleep(Duration::from_millis(1));
     }
