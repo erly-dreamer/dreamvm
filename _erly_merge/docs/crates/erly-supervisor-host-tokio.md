@@ -42,7 +42,7 @@ tests to construct `Term` values.
   child is dead.
 - The **`MailboxEvent::Killed` intercept** (see below and by-design.md).
 
-BYO-substrate callers  link `erly-supervisor-host-core` directly.
+BYO-substrate callers link `erly-supervisor-host-core` directly.
 
 ## Runtime stance
 
@@ -159,7 +159,7 @@ mid-wait: a closed-channel return from `AsyncMailbox::recv` synthesises a
   (`Ok(())`). Drive from the `select!` loop alongside the mailbox drain (see
   drive-loop sketch below). The supervisor core ignores `NodeUp` / `NodeDown`
   for its own state machine, but the routing is provided so the same drive-loop
-  pattern applies uniformly across all tokio host crates -- symmetric with the
+  pattern applies uniformly across all tokio host crates, symmetric with the
   blocking sibling's `handle_node_event` (see
   `docs/crates/erly-supervisor-host-blocking.md`).
 
@@ -187,17 +187,15 @@ peer-event drain via `handle_node_event`.
 Everything in `erly-supervisor-host-core`'s Out of scope section applies
 here. State-machine logic, restart strategies, and OTP fidelity all live in
 `-core`; this crate contributes only the tokio-runtime closure wiring, the
-async drive helpers, and the Killed intercept.
+async drive helpers, and the Killed intercept. The core's Known gaps
+(`restart_child`, `delete_child`) also apply here: the bridge cannot expose
+operations the core does not yet support.
 
 #### Out of domain
 
 - **No task ownership.** The supervisor does not spawn a tokio task;
   callers drive it from their async loop.
 - **No distributed supervisor** (local-node only).
-
-#### Deferred (with engineering reason)
-
-- **No `sys:` message handling** (deferred to core; see `-core` doc).
 
 ---
 
@@ -210,7 +208,7 @@ non-trapping pids (the OTP-correct behaviour for an external exit signal,
 per `erlang.erl exit_signal/2`). The
 `auto_shutdown_any_significant_triggers_on_significant_down` test uses
 `node.terminate_local(&pid).await` to drive the significant child's normal
-completion -- the same primitive `erly-supervisor-host-blocking/tests/strategies.rs`
+completion, the same primitive `erly-supervisor-host-blocking/tests/strategies.rs`
 already uses for its normal-completion paths. Any tokio-side test that
 needs "the child returned normally" must call `terminate_local`, not
 `node.exit(pid, normal)`.
