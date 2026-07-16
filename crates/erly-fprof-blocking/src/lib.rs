@@ -30,8 +30,9 @@
 //! client.sample("myapp.trace", &FprofProcs::All, Duration::from_millis(200))
 //!     .unwrap();
 //!
-//! // Fine-grained: start trace, run workload, stop, profile.
-//! client.trace_start("myapp2.trace", &FprofProcs::All).unwrap();
+//! // Fine-grained: start trace (wallclock timestamps), run workload,
+//! // stop, profile.
+//! client.trace_start("myapp2.trace", &FprofProcs::All, false).unwrap();
 //! // ... trigger work on the remote node ...
 //! client.trace_stop().unwrap();
 //! client.profile_file("myapp2.trace").unwrap();
@@ -63,6 +64,9 @@
 //! - **Fine-grained controls**: [`FprofClient::trace_start`],
 //!   [`FprofClient::trace_stop`], [`FprofClient::profile`],
 //!   [`FprofClient::profile_file`].
+//! - **Server lifecycle**: [`FprofClient::start`] (returns a
+//!   [`FprofStartOutcome`]) and [`FprofClient::stop`] (clears the fprof
+//!   server's raw profile data between sessions).
 //! - [`FprofProcs`] - selects which processes the trace covers.
 //! - `close` - shuts down the connection.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
@@ -90,7 +94,7 @@ mod error;
 mod procs;
 mod wire;
 
-pub use client::{FPROF_RPC_TIMEOUT, FprofClient};
+pub use client::{FPROF_RPC_TIMEOUT, FprofClient, FprofStartOutcome};
 pub use erly_erldist_blocking::Adapter;
 pub use error::{FprofClientError, FprofServerIdentity};
 pub use procs::FprofProcs;
@@ -116,6 +120,6 @@ pub mod _internals {
     pub use crate::procs::FprofProcs;
     pub use crate::wire::{
         RpcEnvelope, encode_profile0_call, encode_profile1_call, encode_sleep_call,
-        encode_trace_start_call, encode_trace_stop_call,
+        encode_start_call, encode_stop_call, encode_trace_start_call, encode_trace_stop_call,
     };
 }

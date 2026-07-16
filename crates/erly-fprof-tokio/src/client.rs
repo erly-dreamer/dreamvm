@@ -6,9 +6,10 @@ use erly_erldist::{AsyncAdapter, DistEvent, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_fprof_blocking::_internals::{
     duration_to_ms, encode_profile0_call, encode_profile1_call, encode_sleep_call,
-    encode_trace_start_call, encode_trace_stop_call, sample_sleep_timeout,
+    encode_start_call, encode_stop_call, encode_trace_start_call, encode_trace_stop_call,
+    sample_sleep_timeout,
 };
-use erly_fprof_blocking::{FprofProcs, FprofServerIdentity};
+use erly_fprof_blocking::{FprofProcs, FprofServerIdentity, FprofStartOutcome};
 use erly_rpc::{LocalCaller, PendingId, Rpc, RpcEnvelope, Status, is_badrpc};
 use erly_rpc_tokio::{AsyncClient, ClosedReason, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
@@ -199,6 +200,42 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     }
 
     // -------------------------------------------------------------------------
+    // Server lifecycle
+    // -------------------------------------------------------------------------
+
+    /// Start the fprof server via `fprof:start()`.
+    ///
+    /// Returns [`FprofStartOutcome::Started`] with the new server pid on
+    /// a fresh start, or [`FprofStartOutcome::AlreadyStarted`] with the
+    /// existing pid when a server is already running. Both indicate the
+    /// server is available; the already-started arm is not an error.
+    ///
+    /// `trace_start` and `profile*` auto-start the server, so this call
+    /// is optional; it mirrors `erly-eprof-tokio`'s `eprof:start/0`
+    /// wrapper and doubles as a liveness check returning the server pid.
+    ///
+    /// Reference: `fprof.erl` `start/0` (lines 1457-1484).
+    pub async fn start(&self) -> Result<FprofStartOutcome, FprofTokioClientError> {
+        let reply = self.0.run_rpc(encode_start_call()).await?;
+        decode_start_reply(reply)
+    }
+
+    /// Stop the fprof server via `fprof:stop()`.
+    ///
+    /// Shuts the fprof server down and discards its raw profile data
+    /// (distinct from [`trace_stop`], which stops tracing but leaves the
+    /// server running). `fprof:stop/0` is `stop(normal)` and returns the
+    /// atom `ok` unconditionally, even when no server is running.
+    ///
+    /// Reference: `fprof.erl` `stop/0` (lines 1488-1491).
+    ///
+    /// [`trace_stop`]: FprofTokioClient::trace_stop
+    pub async fn stop(&self) -> Result<(), FprofTokioClientError> {
+        let reply = self.0.run_rpc(encode_stop_call()).await?;
+        expect_ok(reply, "fprof:stop/0")
+    }
+
+    // -------------------------------------------------------------------------
     // Fine-grained controls
     // -------------------------------------------------------------------------
 
@@ -216,10 +253,17 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     ///   worker process and its spawned descendants.
     ///
     /// `filename` must not be empty.
+    ///
+    /// When `cpu_time` is `true` the trace timestamps are taken in CPU
+    /// time (`{cpu_time, true}`) rather than the default wallclock time.
+    /// CPU-time measurements are only reliable when the remote node runs
+    /// a single scheduler bound to one CPU (`erl +S 1 +sbt db`); on a
+    /// usual multi-scheduler node pass `false` for the wallclock default.
     pub async fn trace_start(
         &self,
         filename: &str,
         procs: &FprofProcs,
+        cpu_time: bool,
     ) -> Result<(), FprofTokioClientError> {
         if filename.is_empty() {
             return Err(FprofTokioClientError::InvalidFilename(
@@ -228,7 +272,7 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
         }
         let reply = self
             .0
-            .run_rpc(encode_trace_start_call(filename, procs))
+            .run_rpc(encode_trace_start_call(filename, procs, cpu_time))
             .await?;
         expect_ok(reply, "fprof:trace/1 start")
     }
@@ -313,9 +357,11 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
         }
 
         // Step 1: trace start. See blocking sibling for the cleanup rationale.
+        // `sample` always traces in wallclock time (cpu_time = false); the
+        // fine-grained `trace_start(_, _, true)` path is for CPU-time runs.
         let start_reply = self
             .0
-            .run_rpc(encode_trace_start_call(filename, procs))
+            .run_rpc(encode_trace_start_call(filename, procs, false))
             .await?;
         if let Err(e) = expect_ok(start_reply, "fprof:trace/1 start") {
             let _ = self.0.run_rpc(encode_trace_stop_call()).await;
@@ -544,4 +590,48 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofTokioClientErro
             term: Box::new(reply),
         }),
     }
+}
+
+/// Decode a `fprof:start/0` reply into a [`FprofStartOutcome`].
+///
+/// `fprof:start/0` (`fprof.erl` lines 1457-1484) returns `{ok, Pid}` on
+/// a fresh start or `{error, {already_started, Pid}}` when a server is
+/// already registered. `{badrpc, Reason}` is surfaced as `BadRpc` before
+/// any shape match so a remote crash is not conflated with a lifecycle
+/// reply. Any other shape is `UnexpectedReply`. Mirrors the blocking
+/// sibling's `decode_start_reply`.
+fn decode_start_reply(reply: Term) -> Result<FprofStartOutcome, FprofTokioClientError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(FprofTokioClientError::BadRpc {
+            call: "fprof:start/0",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    if let Term::Tuple(fields) = &reply
+        && fields.len() == 2
+    {
+        match &fields[0] {
+            // {ok, Pid}
+            Term::Atom(tag) if tag.as_str() == "ok" => {
+                if let Term::Pid(pid) = &fields[1] {
+                    return Ok(FprofStartOutcome::Started(Box::new(pid.clone())));
+                }
+            }
+            // {error, {already_started, Pid}}
+            Term::Atom(tag) if tag.as_str() == "error" => {
+                if let Term::Tuple(inner) = &fields[1]
+                    && inner.len() == 2
+                    && matches!(&inner[0], Term::Atom(a) if a.as_str() == "already_started")
+                    && let Term::Pid(pid) = &inner[1]
+                {
+                    return Ok(FprofStartOutcome::AlreadyStarted(Box::new(pid.clone())));
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(FprofTokioClientError::UnexpectedReply {
+        call: "fprof:start/0",
+        term: Box::new(reply),
+    })
 }

@@ -16,7 +16,8 @@ calls `FprofClient::sample(filename, duration)` to run a controlled
 trace window (start tracing, sleep remotely, stop tracing, profile
 the trace file) in one call. Alternatively the fine-grained controls
 (`trace_start`, `trace_stop`, `profile`, `profile_file`) are available
-for multi-step or longer profiling passes.
+for multi-step or longer profiling passes, plus explicit server
+lifecycle (`start`, `stop`).
 
 The component pieces already exist in the toolbox:
 
@@ -130,13 +131,25 @@ impl<A: Adapter> FprofClient<A> {
     pub fn peer(&self) -> &PeerInfo;
     pub fn close(self);
 
+    // ----- server lifecycle ------------------------------------------
+
+    /// fprof:start() -> {ok, Pid} | {error, {already_started, Pid}}
+    /// Both arms are success; the outcome records which fired.
+    pub fn start(&mut self) -> Result<FprofStartOutcome, FprofClientError>;
+
+    /// fprof:stop() -> ok  (stops the server, clears its raw profile data)
+    pub fn stop(&mut self) -> Result<(), FprofClientError>;
+
     // ----- fine-grained controls -------------------------------------
 
-    /// fprof:trace([start, {file, Filename}, {procs, PidSpec}]) -> ok
+    /// fprof:trace([start, {file, Filename}, {procs, PidSpec} [, cpu_time]]) -> ok
+    /// cpu_time = true selects CPU-time timestamps (only reliable on a
+    /// single-scheduler node); false uses the default wallclock time.
     pub fn trace_start(
         &mut self,
         filename: &str,
         procs: &FprofProcs,
+        cpu_time: bool,
     ) -> Result<(), FprofClientError>;
 
     /// fprof:trace(stop) -> ok
@@ -169,6 +182,15 @@ impl<A: Adapter> FprofClient<A> {
         duration: Duration,
     ) -> Result<(), FprofClientError>;
 }
+
+// ----- start/0 outcome -----------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FprofStartOutcome {
+    Started(Box<Pid>),        // {ok, Pid}: freshly spawned + registered
+    AlreadyStarted(Box<Pid>), // {error, {already_started, Pid}}: no-op
+}
+// accessors: pid() -> &Pid, is_started() -> bool
 
 // ----- error type ----------------------------------------------------
 
@@ -204,11 +226,16 @@ live.sample("myapp.trace", &FprofProcs::All, Duration::from_millis(500))?;
 // -- retrieve myapp.trace from remote node --
 let profile = erly_fprof::open("myapp.trace")?;
 
-// Fine-grained:
-live.trace_start("myapp.trace", &FprofProcs::All)?;
+// Fine-grained (wallclock timestamps):
+live.trace_start("myapp.trace", &FprofProcs::All, false)?;
 // ... trigger workload on remote ...
 live.trace_stop()?;
 live.profile_file("myapp.trace")?;
+
+// Server lifecycle (optional; trace/profile auto-start the server):
+let outcome = live.start()?;          // {ok, Pid} | {already_started, Pid}
+// ... profiling session ...
+live.stop()?;                         // clears the server's raw profile data
 ```
 
 ### Identity sources
@@ -239,8 +266,8 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   real live pid.
 
 Both constructors share the rest of the public surface (sample,
-trace_start / trace_stop / profile / profile_file, peer,
-close); state-machine logic does not branch on which
+start / stop, trace_start / trace_stop / profile / profile_file,
+peer, close); state-machine logic does not branch on which
 constructor was used.
 
 ## Out of scope
@@ -272,40 +299,47 @@ constructor was used.
 
 ### Known gaps (in-domain, not yet implemented)
 
-- **`fprof:start/0` / `fprof:stop/0` server lifecycle.** These start
-  and stop the fprof gen_server process; distinct from `trace_stop`
-  (which stops tracing but leaves the server running). The
-  `erly-eprof-blocking` sibling ships the equivalent
-  `eprof:start/0` / `eprof:stop/0` pair as part of its surface, so
-  the asymmetry is a completeness gap. `start/0` is largely redundant
-  (`trace/1` and `profile/0,1` auto-start the server), but `stop/0`
-  is the only way to clear the fprof server's ETS state between
-  profiling sessions. No engineering blocker; the gap is in tension
-  with `Status: ready`.
-- **`cpu_time` option on `trace_start`.** Encodes as `cpu_time` or
-  `{cpu_time, true}` in the `trace/1` options list (fprof.erl line
-  898, handling at lines 924-930). The current `trace_start(filename,
-  procs)` signature has no slot for it; a tool builder doing CPU-time
-  profiling would expect the option. No engineering blocker; the gap
-  is in tension with `Status: ready`.
+None. The `fprof:start/0` / `fprof:stop/0` server lifecycle and the
+`cpu_time` option on `trace_start` shipped: `start/0` returns a typed
+[`FprofStartOutcome`] (`{ok, Pid}` vs `{error, {already_started, Pid}}`),
+`stop/0` clears the server's raw profile data between sessions, and
+`trace_start(_, _, cpu_time)` appends the bare `cpu_time` atom to the
+`trace/1` options list for CPU-time timestamps. This closes the
+completeness asymmetry with the `erly-eprof-blocking` sibling's
+`start/0` / `stop/0` pair.
 
 ### Deferred (with engineering reason)
 
+- **`fprof:stop/1` with an explicit reason (`stop(kill)` and
+  `stop(Reason)`).** `stop/0` (= `stop(normal)`) is the common case and
+  the eprof-symmetry driver. `stop(kill)` bluntly kills the server and
+  `stop(Reason)` sets a custom exit reason (`fprof.erl` lines 1507-1520);
+  neither adds capability a tool builder needs over the graceful `stop/0`,
+  and modelling an arbitrary caller-supplied reason term widens the
+  surface without a consumer. Revisit if a caller needs a hard kill of a
+  wedged server.
+- **`{cpu_time, false}` / `{verbose, _}` tuple option forms.** The
+  encoder emits the bare `cpu_time` atom (fprof's documented alias for
+  `{cpu_time, true}`); wallclock is the `cpu_time = false` default, which
+  emits no option. The tuple forms carry no capability the bool already
+  covers.
 - **Criterion benchmarks.** Per the deferred-benchmark pattern
   (ADR 0015).
 
 ## Definition of done for v0.1
 
-- `FprofClient`, `FprofClientError`, `FprofProcs` implemented as documented.
-- Fine-grained BIFs: `trace_start(filename, procs)`, `trace_stop`,
-  `profile`, `profile_file`.
-- `sample` sugar: `trace_start(filename, procs)` + sleep +
+- `FprofClient`, `FprofClientError`, `FprofProcs`, `FprofStartOutcome`
+  implemented as documented.
+- Server lifecycle: `start` (typed `FprofStartOutcome`), `stop`.
+- Fine-grained BIFs: `trace_start(filename, procs, cpu_time)`,
+  `trace_stop`, `profile`, `profile_file`.
+- `sample` sugar: `trace_start(filename, procs, false)` + sleep +
   `trace_stop` + `profile_file`.
 - `connect`, `with_adapter` (ADR-0024), `peer`, `close`.
 - Re-exports: `FprofError`, `FprofEvent`, `Mfa`, `FprofMfaArgs`,
   `FprofProfile`, `GcKind` (from `erly-fprof`); `Adapter`, `DFlags`,
   `HandshakeIdentity`, `HandshakeRole`, `PeerInfo`, `ConnectOptions`;
-  `FprofProcs`.
+  `FprofProcs`, `FprofStartOutcome`.
 - Four test files: `wire_encoding`, `lifecycle`, `reply_unwrapping`
   (all run without `#[ignore]`); `realotp` (`OtpFixture` self-skip
   when `epmd`/`erl` are absent; the `fprof:profile/1` io:format hang

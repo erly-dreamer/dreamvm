@@ -8,13 +8,13 @@ use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
 use erly_rpc::{Rpc, is_badrpc};
 use erly_rpc_blocking::BlockingClient;
-use erly_symbols::{Atom, NodeName};
+use erly_symbols::{Atom, NodeName, Pid};
 
 use crate::error::{FprofClientError, FprofServerIdentity};
 use crate::procs::FprofProcs;
 use crate::wire::{
-    RpcEnvelope, encode_profile0_call, encode_profile1_call, encode_sleep_call,
-    encode_trace_start_call, encode_trace_stop_call,
+    RpcEnvelope, encode_profile0_call, encode_profile1_call, encode_sleep_call, encode_start_call,
+    encode_stop_call, encode_trace_start_call, encode_trace_stop_call,
 };
 
 /// Default trace filename used by fprof when no `{file, Name}` option
@@ -34,6 +34,40 @@ pub const DEFAULT_TRACE_FILE: &str = "fprof.trace";
 /// For `sample(filename, procs, duration)` the per-call sleep deadline is
 /// `FPROF_RPC_TIMEOUT + duration`.
 pub const FPROF_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Outcome of [`FprofClient::start`] (and the tokio sibling).
+///
+/// `fprof:start/0` (`fprof.erl` lines 1457-1484) returns `{ok, Pid}`
+/// when it spawns and registers a fresh server, or
+/// `{error, {already_started, Pid}}` when a server is already registered
+/// under `?FPROF_SERVER`. Both carry the live server pid and both mean
+/// the server is available afterwards; this enum records which arm OTP
+/// returned so a caller can distinguish a fresh start from an idempotent
+/// no-op without treating the latter as an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FprofStartOutcome {
+    /// The server was freshly spawned and registered (`{ok, Pid}`).
+    /// Carries the new server pid.
+    Started(Box<Pid>),
+    /// A server was already registered; `start/0` was a no-op
+    /// (`{error, {already_started, Pid}}`). Carries the existing
+    /// server pid.
+    AlreadyStarted(Box<Pid>),
+}
+
+impl FprofStartOutcome {
+    /// The live fprof server pid, regardless of which arm fired.
+    pub fn pid(&self) -> &Pid {
+        match self {
+            FprofStartOutcome::Started(pid) | FprofStartOutcome::AlreadyStarted(pid) => pid,
+        }
+    }
+
+    /// Whether this outcome is the fresh-start arm (`{ok, Pid}`).
+    pub fn is_started(&self) -> bool {
+        matches!(self, FprofStartOutcome::Started(_))
+    }
+}
 
 /// A live connection to a remote BEAM node for function-call profiling
 /// via `fprof:trace/1` (start/stop) and `fprof:profile/0,1`.
@@ -181,6 +215,46 @@ impl<A: Adapter> FprofClient<A> {
     }
 
     // -------------------------------------------------------------------------
+    // Server lifecycle
+    // -------------------------------------------------------------------------
+
+    /// Start the fprof server via `fprof:start()`.
+    ///
+    /// Spawns and registers the fprof server process. Returns
+    /// [`FprofStartOutcome::Started`] with the new server pid on a fresh
+    /// start, or [`FprofStartOutcome::AlreadyStarted`] with the existing
+    /// pid when a server is already running. Both indicate the server is
+    /// available; the already-started arm is not an error.
+    ///
+    /// `trace_start` and `profile*` auto-start the server, so this call
+    /// is optional. It is surfaced for symmetry with `erly-eprof-blocking`'s
+    /// `eprof:start/0` wrapper, as an explicit priming step, and as a
+    /// liveness check that returns the server pid.
+    ///
+    /// Reference: `fprof.erl` `start/0` (lines 1457-1484).
+    pub fn start(&mut self) -> Result<FprofStartOutcome, FprofClientError> {
+        let reply = self.0.run_rpc(encode_start_call())?;
+        decode_start_reply(reply)
+    }
+
+    /// Stop the fprof server via `fprof:stop()`.
+    ///
+    /// Shuts the fprof server down and discards its raw profile data, so
+    /// this is the way to clear fprof's ETS state between profiling
+    /// sessions (distinct from [`trace_stop`], which stops tracing but
+    /// leaves the server running). `fprof:stop/0` is `stop(normal)` and
+    /// returns the atom `ok` unconditionally, even when no server is
+    /// running.
+    ///
+    /// Reference: `fprof.erl` `stop/0` (lines 1488-1491).
+    ///
+    /// [`trace_stop`]: FprofClient::trace_stop
+    pub fn stop(&mut self) -> Result<(), FprofClientError> {
+        let reply = self.0.run_rpc(encode_stop_call())?;
+        expect_ok(reply, "fprof:stop/0")
+    }
+
+    // -------------------------------------------------------------------------
     // Fine-grained controls
     // -------------------------------------------------------------------------
 
@@ -204,23 +278,33 @@ impl<A: Adapter> FprofClient<A> {
     /// when no `{file, F}` option is given is `"fprof.trace"`; callers
     /// should name the file explicitly to avoid collisions.
     ///
+    /// When `cpu_time` is `true` the trace timestamps are taken in CPU
+    /// time (`{cpu_time, true}`) rather than the default wallclock time.
+    /// CPU-time measurements are only reliable when the remote node runs
+    /// a single scheduler bound to one CPU (`erl +S 1 +sbt db`); on the
+    /// usual multi-scheduler node the wallclock default (`cpu_time =
+    /// false`) is what you want. See `fprof.erl`'s `cpu_time` option note.
+    ///
     /// Returns `Ok(())` when fprof acknowledges the start. Any error
     /// reply from fprof (e.g. `{error, Reason}`) surfaces as
     /// [`FprofClientError::UnexpectedReply`].
     ///
     /// Reference: `fprof.erl` `trace/1` (line 896), option `start`,
-    /// `pid_spec()` type (line 500), `{procs, _}` handling (lines 931-940).
+    /// `pid_spec()` type (line 500), `trace_option()` (lines 501-506).
     pub fn trace_start(
         &mut self,
         filename: &str,
         procs: &FprofProcs,
+        cpu_time: bool,
     ) -> Result<(), FprofClientError> {
         if filename.is_empty() {
             return Err(FprofClientError::InvalidFilename(
                 "trace filename must not be empty",
             ));
         }
-        let reply = self.0.run_rpc(encode_trace_start_call(filename, procs))?;
+        let reply = self
+            .0
+            .run_rpc(encode_trace_start_call(filename, procs, cpu_time))?;
         expect_ok(reply, "fprof:trace/1 start")
     }
 
@@ -350,7 +434,14 @@ impl<A: Adapter> FprofClient<A> {
         // tracer was started; propagate immediately. A reply that expect_ok
         // rejects means the remote did respond but the shape was unexpected;
         // attempt trace_stop defensively before returning.
-        let start_reply = self.0.run_rpc(encode_trace_start_call(filename, procs))?;
+        //
+        // `sample` always traces in wallclock time (cpu_time = false):
+        // CPU-time measurement is only reliable on a single-scheduler
+        // node, which is not the ergonomic-sugar case. Callers who need
+        // CPU-time timestamps use the fine-grained `trace_start(_, _, true)`.
+        let start_reply = self
+            .0
+            .run_rpc(encode_trace_start_call(filename, procs, false))?;
         if let Err(e) = expect_ok(start_reply, "fprof:trace/1 start") {
             // Best-effort cleanup; preserve the original error.
             let _ = self.0.run_rpc(encode_trace_stop_call());
@@ -462,6 +553,49 @@ fn expect_ok(reply: Term, call: &'static str) -> Result<(), FprofClientError> {
             term: Box::new(reply),
         }),
     }
+}
+
+/// Decode a `fprof:start/0` reply into a [`FprofStartOutcome`].
+///
+/// `fprof:start/0` (`fprof.erl` lines 1457-1484) returns `{ok, Pid}` on
+/// a fresh start or `{error, {already_started, Pid}}` when a server is
+/// already registered. `{badrpc, Reason}` is surfaced as `BadRpc` before
+/// any shape match so a remote crash is not conflated with a lifecycle
+/// reply. Any other shape is `UnexpectedReply`.
+fn decode_start_reply(reply: Term) -> Result<FprofStartOutcome, FprofClientError> {
+    if let Some(reason) = is_badrpc(&reply) {
+        return Err(FprofClientError::BadRpc {
+            call: "fprof:start/0",
+            reason: Box::new(reason.clone()),
+        });
+    }
+    if let Term::Tuple(fields) = &reply
+        && fields.len() == 2
+    {
+        match &fields[0] {
+            // {ok, Pid}
+            Term::Atom(tag) if tag.as_str() == "ok" => {
+                if let Term::Pid(pid) = &fields[1] {
+                    return Ok(FprofStartOutcome::Started(Box::new(pid.clone())));
+                }
+            }
+            // {error, {already_started, Pid}}
+            Term::Atom(tag) if tag.as_str() == "error" => {
+                if let Term::Tuple(inner) = &fields[1]
+                    && inner.len() == 2
+                    && matches!(&inner[0], Term::Atom(a) if a.as_str() == "already_started")
+                    && let Term::Pid(pid) = &inner[1]
+                {
+                    return Ok(FprofStartOutcome::AlreadyStarted(Box::new(pid.clone())));
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(FprofClientError::UnexpectedReply {
+        call: "fprof:start/0",
+        term: Box::new(reply),
+    })
 }
 
 // ---------------------------------------------------------------------------

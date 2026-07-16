@@ -70,7 +70,7 @@ fn trace_start_stop_profile_sends_three_envelopes_in_order() {
     ];
     let (mut live, sent) = build_live(replies);
 
-    live.trace_start("test.trace", &FprofProcs::CallerSpawned)
+    live.trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .expect("trace_start");
     live.trace_stop().expect("trace_stop");
     live.profile_file("test.trace").expect("profile_file");
@@ -160,13 +160,13 @@ fn unexpected_reply_connection_remains_usable() {
     ];
     let (mut live, sent) = build_live(replies);
 
-    let first = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
+    let first = live.trace_start("test.trace", &FprofProcs::CallerSpawned, false);
     assert!(
         matches!(first, Err(FprofClientError::UnexpectedReply { .. })),
         "expected UnexpectedReply, got {first:?}"
     );
 
-    let second = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
+    let second = live.trace_start("test.trace", &FprofProcs::CallerSpawned, false);
     assert!(
         second.is_ok(),
         "trace_start after error should succeed; got {second:?}"
@@ -218,7 +218,7 @@ fn invalid_filename_empty_string_sends_no_envelope() {
 fn trace_start_empty_filename_sends_no_envelope() {
     let (mut live, sent) = build_live(vec![]);
     let err = live
-        .trace_start("", &FprofProcs::CallerSpawned)
+        .trace_start("", &FprofProcs::CallerSpawned, false)
         .unwrap_err();
     assert!(
         matches!(err, FprofClientError::InvalidFilename(_)),
@@ -235,7 +235,7 @@ fn trace_start_empty_filename_sends_no_envelope() {
 fn channel_close_after_send_surfaces_as_nodedown() {
     let (adapter, _sent) = MockAdapter::dropping_after_send();
     let mut live = FprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
-    let result = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
+    let result = live.trace_start("test.trace", &FprofProcs::CallerSpawned, false);
     assert!(
         matches!(result, Err(FprofClientError::NodeDown { .. })),
         "expected NodeDown after channel closure, got {result:?}"
@@ -247,7 +247,7 @@ fn channel_close_after_send_surfaces_as_nodedown() {
 fn failing_adapter_returns_adapter_error() {
     let (adapter, _sent) = MockAdapter::failing();
     let mut live = FprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
-    let result = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
+    let result = live.trace_start("test.trace", &FprofProcs::CallerSpawned, false);
     assert!(
         matches!(result, Err(FprofClientError::Adapter(_))),
         "expected Adapter error, got {result:?}"
@@ -291,7 +291,7 @@ fn trace_start_listed_sends_one_envelope() {
     let replies = vec![atom_term("ok")];
     let (mut live, sent) = build_live(replies);
 
-    live.trace_start("test.trace", &FprofProcs::Listed(vec![pid]))
+    live.trace_start("test.trace", &FprofProcs::Listed(vec![pid]), false)
         .expect("trace_start");
 
     let messages = sent.lock().unwrap();
@@ -436,7 +436,7 @@ fn rpc_timeout_surfaces_when_deadline_already_past() {
     let mut live = FprofClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
     // Collapse the budget to zero so the deadline is already past on entry.
     live.set_rpc_timeout(Duration::ZERO);
-    let result = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
+    let result = live.trace_start("test.trace", &FprofProcs::CallerSpawned, false);
     assert!(
         matches!(result, Err(FprofClientError::RpcTimeout { .. })),
         "expected RpcTimeout with zero deadline, got {result:?}"

@@ -65,6 +65,9 @@
 //! - **Fine-grained controls**: [`FprofTokioClient::trace_start`],
 //!   [`FprofTokioClient::trace_stop`], [`FprofTokioClient::profile`],
 //!   [`FprofTokioClient::profile_file`].
+//! - **Server lifecycle**: [`FprofTokioClient::start`] (returns a
+//!   [`FprofStartOutcome`]) and [`FprofTokioClient::stop`] (clears the
+//!   fprof server's raw profile data between sessions).
 //! - [`FprofProcs`] - selects which processes the trace covers.
 //! - `close` - async shutdown.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
@@ -94,10 +97,11 @@ pub use client::FprofTokioClient;
 pub use erly_erldist::AsyncAdapter;
 pub use error::FprofTokioClientError;
 
-// Re-export FprofProcs and FprofServerIdentity from the blocking sibling
-// so callers need only one dep for the live client, its argument
-// vocabulary, and the error-variant payload types.
-pub use erly_fprof_blocking::{FprofProcs, FprofServerIdentity};
+// Re-export FprofProcs, FprofServerIdentity, and FprofStartOutcome from
+// the blocking sibling so callers need only one dep for the live client,
+// its argument vocabulary, the error-variant payload types, and the
+// `start()` outcome type.
+pub use erly_fprof_blocking::{FprofProcs, FprofServerIdentity, FprofStartOutcome};
 
 // Re-export erly-fprof public types so callers get the full typed
 // output without needing a direct dep on erly-fprof.

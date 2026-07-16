@@ -103,7 +103,7 @@ fn trace_start_stop_profile_against_real_otp() {
         "/erly_fprof_blocking_test2.trace"
     );
 
-    live.trace_start(trace_file, &FprofProcs::New)
+    live.trace_start(trace_file, &FprofProcs::New, false)
         .expect("trace_start");
     eprintln!("trace_start ok");
 

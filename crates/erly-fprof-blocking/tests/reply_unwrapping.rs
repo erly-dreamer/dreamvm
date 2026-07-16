@@ -26,7 +26,9 @@ use std::time::Duration;
 use erly_erldist::DistMessage;
 use erly_etf::Term;
 use erly_fprof_blocking::_internals::bootstrap_default_gleader;
-use erly_fprof_blocking::{FprofClient, FprofClientError, FprofProcs, FprofServerIdentity};
+use erly_fprof_blocking::{
+    FprofClient, FprofClientError, FprofProcs, FprofServerIdentity, FprofStartOutcome,
+};
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 use erly_rpc_blocking::BlockingClient;
 use erly_symbols::{Atom, Pid};
@@ -44,7 +46,7 @@ fn build_live(replies: Vec<Term>) -> (FprofClient<MockAdapter>, Arc<Mutex<Vec<Di
 #[test]
 fn trace_start_ok_reply_returns_unit() {
     let (mut live, _sent) = build_live(vec![atom_term("ok")]);
-    let result = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
+    let result = live.trace_start("test.trace", &FprofProcs::CallerSpawned, false);
     assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
 }
 
@@ -57,7 +59,7 @@ fn trace_start_error_tuple_is_operation_failed() {
     let reply = Term::Tuple(vec![atom_term("error"), atom_term("already_tracing")]);
     let (mut live, _sent) = build_live(vec![reply]);
     let err = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .unwrap_err();
     match err {
         FprofClientError::OperationFailed { call, reason } => {
@@ -72,7 +74,7 @@ fn trace_start_error_tuple_is_operation_failed() {
 fn trace_start_atom_non_ok_is_unexpected() {
     let (mut live, _sent) = build_live(vec![atom_term("error")]);
     let err = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .unwrap_err();
     assert!(
         matches!(err, FprofClientError::UnexpectedReply { .. }),
@@ -84,7 +86,7 @@ fn trace_start_atom_non_ok_is_unexpected() {
 fn trace_start_empty_filename_is_invalid() {
     let (mut live, _sent) = build_live(vec![]);
     let err = live
-        .trace_start("", &FprofProcs::CallerSpawned)
+        .trace_start("", &FprofProcs::CallerSpawned, false)
         .unwrap_err();
     assert!(
         matches!(err, FprofClientError::InvalidFilename(_)),
@@ -265,7 +267,7 @@ fn expect_ok_badrpc_nodedown_surfaces_bad_rpc() {
     let badrpc = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
     let (mut live, _sent) = build_live(vec![badrpc]);
     let err = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .unwrap_err();
     match err {
         FprofClientError::BadRpc { call, reason } => {
@@ -438,13 +440,13 @@ fn unexpected_reply_does_not_prevent_subsequent_call() {
     let replies = vec![atom_term("error"), atom_term("ok")];
     let (mut live, _sent) = build_live(replies);
 
-    let first = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
+    let first = live.trace_start("test.trace", &FprofProcs::CallerSpawned, false);
     assert!(
         matches!(first, Err(FprofClientError::UnexpectedReply { .. })),
         "first call should fail with UnexpectedReply, got {first:?}"
     );
 
-    let second = live.trace_start("test.trace", &FprofProcs::CallerSpawned);
+    let second = live.trace_start("test.trace", &FprofProcs::CallerSpawned, false);
     assert!(
         second.is_ok(),
         "second call on same FprofClient should succeed; got {second:?}"
@@ -478,7 +480,7 @@ fn trace_start_exit_pid_tuple_surfaces_as_server_down() {
     ]);
     let (mut live, _sent) = build_live(vec![exit_reply]);
     let err = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .unwrap_err();
     match err {
         FprofClientError::ServerDown { server, reason } => {
@@ -514,7 +516,7 @@ fn trace_start_exit_fprof_server_atom_surfaces_as_server_down_not_registered() {
     ]);
     let (mut live, _sent) = build_live(vec![exit_reply]);
     let err = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .unwrap_err();
     match err {
         FprofClientError::ServerDown { server, reason } => {
@@ -526,4 +528,113 @@ fn trace_start_exit_fprof_server_atom_surfaces_as_server_down_not_registered() {
         }
         other => panic!("expected ServerDown for atom-arm EXIT, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// start/0 reply paths
+// ---------------------------------------------------------------------------
+
+/// `{ok, Pid}` from `fprof:start/0` surfaces as
+/// [`FprofStartOutcome::Started`] carrying the server pid.
+#[test]
+fn start_ok_pid_surfaces_as_started() {
+    let pid = server_pid();
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::Pid(pid.clone())]);
+    let (mut live, _sent) = build_live(vec![reply]);
+    let outcome = live.start().expect("start should succeed");
+    assert!(outcome.is_started(), "fresh start is is_started");
+    assert_eq!(outcome.pid(), &pid, "pid() returns the server pid");
+    match outcome {
+        FprofStartOutcome::Started(boxed) => assert_eq!(*boxed, pid),
+        other => panic!("expected Started, got {other:?}"),
+    }
+}
+
+/// `{error, {already_started, Pid}}` surfaces as
+/// [`FprofStartOutcome::AlreadyStarted`] (a success, not an error).
+#[test]
+fn start_already_started_surfaces_as_already_started() {
+    let pid = server_pid();
+    let inner = Term::Tuple(vec![atom_term("already_started"), Term::Pid(pid.clone())]);
+    let reply = Term::Tuple(vec![atom_term("error"), inner]);
+    let (mut live, _sent) = build_live(vec![reply]);
+    let outcome = live.start().expect("already_started is a success path");
+    assert_eq!(outcome.pid(), &pid, "pid() returns the server pid");
+    assert!(!outcome.is_started(), "already_started is not is_started");
+    match outcome {
+        FprofStartOutcome::AlreadyStarted(boxed) => assert_eq!(*boxed, pid),
+        other => panic!("expected AlreadyStarted, got {other:?}"),
+    }
+}
+
+/// `{badrpc, nodedown}` from `fprof:start/0` surfaces as `BadRpc`.
+#[test]
+fn start_badrpc_surfaces_as_bad_rpc() {
+    let badrpc = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let (mut live, _sent) = build_live(vec![badrpc]);
+    let err = live.start().unwrap_err();
+    match err {
+        FprofClientError::BadRpc { call, reason } => {
+            assert_eq!(call, "fprof:start/0");
+            assert_eq!(*reason, atom_term("nodedown"));
+        }
+        other => panic!("expected BadRpc, got {other:?}"),
+    }
+}
+
+/// A malformed start reply (`{ok, not_a_pid}`) surfaces as `UnexpectedReply`.
+#[test]
+fn start_ok_without_pid_is_unexpected() {
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("not_a_pid")]);
+    let (mut live, _sent) = build_live(vec![reply]);
+    let err = live.start().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FprofClientError::UnexpectedReply {
+                call: "fprof:start/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// stop/0 reply path
+// ---------------------------------------------------------------------------
+
+/// `fprof:stop/0` returns the atom `ok`; the client maps it to `Ok(())`.
+#[test]
+fn stop_ok_reply_returns_unit() {
+    let (mut live, _sent) = build_live(vec![atom_term("ok")]);
+    let result = live.stop();
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
+}
+
+/// `{badrpc, nodedown}` from `fprof:stop/0` surfaces as `BadRpc` with the
+/// stop call label.
+#[test]
+fn stop_badrpc_surfaces_as_bad_rpc() {
+    let badrpc = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let (mut live, _sent) = build_live(vec![badrpc]);
+    let err = live.stop().unwrap_err();
+    match err {
+        FprofClientError::BadRpc { call, .. } => assert_eq!(call, "fprof:stop/0"),
+        other => panic!("expected BadRpc, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// trace_start with cpu_time
+// ---------------------------------------------------------------------------
+
+/// `trace_start(_, _, true)` (CPU-time timestamps) with an `ok` reply
+/// returns `Ok(())`. The on-wire `cpu_time` atom is asserted in
+/// `wire_encoding.rs`; this checks the reply path is unaffected.
+#[test]
+fn trace_start_cpu_time_ok_reply_returns_unit() {
+    let (mut live, _sent) = build_live(vec![atom_term("ok")]);
+    let result = live.trace_start("test.trace", &FprofProcs::All, true);
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
 }

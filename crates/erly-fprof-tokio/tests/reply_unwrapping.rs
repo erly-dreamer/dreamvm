@@ -23,7 +23,9 @@ use std::time::Duration;
 
 use erly_etf::Term;
 use erly_fprof_tokio::_internals::FPROF_RPC_TIMEOUT;
-use erly_fprof_tokio::{FprofProcs, FprofServerIdentity, FprofTokioClient, FprofTokioClientError};
+use erly_fprof_tokio::{
+    FprofProcs, FprofServerIdentity, FprofStartOutcome, FprofTokioClient, FprofTokioClientError,
+};
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::{Atom, Pid};
 
@@ -69,7 +71,7 @@ fn build_failing_live() -> FprofTokioClient<MockAsyncAdapter> {
 async fn trace_start_ok_reply_returns_unit() {
     let live = build_live(vec![atom_term("ok")]);
     let result = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .await;
     assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
 }
@@ -78,7 +80,7 @@ async fn trace_start_ok_reply_returns_unit() {
 async fn trace_start_non_ok_atom_is_unexpected() {
     let live = build_live(vec![atom_term("error")]);
     let err = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .await
         .unwrap_err();
     assert!(
@@ -100,7 +102,7 @@ async fn trace_start_error_tuple_is_operation_failed() {
     // UnexpectedReply, which discards that the call hit a known failure.
     let live = build_live(vec![error_tuple("already_tracing")]);
     let err = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .await
         .unwrap_err();
     match err {
@@ -116,7 +118,7 @@ async fn trace_start_error_tuple_is_operation_failed() {
 async fn trace_start_empty_filename_is_invalid() {
     let live = build_live(vec![]);
     let err = live
-        .trace_start("", &FprofProcs::CallerSpawned)
+        .trace_start("", &FprofProcs::CallerSpawned, false)
         .await
         .unwrap_err();
     assert!(
@@ -129,7 +131,7 @@ async fn trace_start_empty_filename_is_invalid() {
 async fn trace_start_badrpc_surfaces_badrpc() {
     let live = build_live(vec![badrpc(atom_term("nodedown"))]);
     let err = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .await
         .unwrap_err();
     assert!(
@@ -295,7 +297,7 @@ async fn sample_empty_filename_is_invalid() {
 async fn node_down_surfaces_node_down() {
     let live = build_failing_live();
     let err = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .await
         .unwrap_err();
     // Adapter send error: the driver drains wakers with Status::Unknown
@@ -318,7 +320,7 @@ async fn trace_start_exit_pid_tuple_surfaces_as_server_down() {
     let pid = test_pid();
     let live = build_live(vec![exit_tuple(&pid, "killed")]);
     let err = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .await
         .unwrap_err();
     match err {
@@ -354,7 +356,7 @@ async fn trace_start_exit_fprof_server_atom_surfaces_as_server_down_not_register
     ]);
     let live = build_live(vec![exit_reply]);
     let err = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .await
         .unwrap_err();
     match err {
@@ -383,7 +385,7 @@ async fn trace_start_exit_unrelated_atom_surfaces_as_unexpected_reply() {
     ]);
     let live = build_live(vec![exit_reply]);
     let err = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .await
         .unwrap_err();
     assert!(
@@ -401,7 +403,7 @@ async fn trace_start_exit_tuple_killed_surfaces_as_server_down() {
     let pid = test_pid();
     let live = build_live(vec![exit_tuple(&pid, "killed")]);
     let err = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .await
         .unwrap_err();
     assert!(
@@ -417,7 +419,7 @@ async fn trace_start_exit_tuple_killed_surfaces_as_server_down() {
 async fn trace_start_error_tuple_surfaces_as_operation_failed_after_exit_arm() {
     let live = build_live(vec![error_tuple("already_tracing")]);
     let err = live
-        .trace_start("test.trace", &FprofProcs::CallerSpawned)
+        .trace_start("test.trace", &FprofProcs::CallerSpawned, false)
         .await
         .unwrap_err();
     match err {
@@ -427,6 +429,106 @@ async fn trace_start_error_tuple_surfaces_as_operation_failed_after_exit_arm() {
         }
         other => panic!("expected OperationFailed, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// start/0 and stop/0 lifecycle
+// ---------------------------------------------------------------------------
+
+/// `{ok, Pid}` from `fprof:start/0` surfaces as
+/// [`FprofStartOutcome::Started`] carrying the server pid.
+#[tokio::test]
+async fn start_ok_pid_surfaces_as_started() {
+    let pid = test_pid();
+    let reply = Term::Tuple(vec![atom_term("ok"), Term::Pid(pid.clone())]);
+    let live = build_live(vec![reply]);
+    let outcome = live.start().await.expect("start should succeed");
+    assert!(outcome.is_started());
+    assert_eq!(outcome.pid(), &pid);
+    match outcome {
+        FprofStartOutcome::Started(boxed) => assert_eq!(*boxed, pid),
+        other => panic!("expected Started, got {other:?}"),
+    }
+}
+
+/// `{error, {already_started, Pid}}` surfaces as
+/// [`FprofStartOutcome::AlreadyStarted`] (a success, not an error).
+#[tokio::test]
+async fn start_already_started_surfaces_as_already_started() {
+    let pid = test_pid();
+    let inner = Term::Tuple(vec![atom_term("already_started"), Term::Pid(pid.clone())]);
+    let reply = Term::Tuple(vec![atom_term("error"), inner]);
+    let live = build_live(vec![reply]);
+    let outcome = live
+        .start()
+        .await
+        .expect("already_started is a success path");
+    match outcome {
+        FprofStartOutcome::AlreadyStarted(boxed) => assert_eq!(*boxed, pid),
+        other => panic!("expected AlreadyStarted, got {other:?}"),
+    }
+}
+
+/// `{badrpc, nodedown}` from `fprof:start/0` surfaces as `BadRpc`.
+#[tokio::test]
+async fn start_badrpc_surfaces_as_bad_rpc() {
+    let live = build_live(vec![badrpc(atom_term("nodedown"))]);
+    let err = live.start().await.unwrap_err();
+    match err {
+        FprofTokioClientError::BadRpc { call, .. } => assert_eq!(call, "fprof:start/0"),
+        other => panic!("expected BadRpc, got {other:?}"),
+    }
+}
+
+/// A malformed start reply surfaces as `UnexpectedReply`.
+#[tokio::test]
+async fn start_ok_without_pid_is_unexpected() {
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("not_a_pid")]);
+    let live = build_live(vec![reply]);
+    let err = live.start().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FprofTokioClientError::UnexpectedReply {
+                call: "fprof:start/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `fprof:stop/0` returns the atom `ok`; the client maps it to `Ok(())`.
+#[tokio::test]
+async fn stop_ok_reply_returns_unit() {
+    let live = build_live(vec![atom_term("ok")]);
+    let result = live.stop().await;
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
+}
+
+/// `{badrpc, nodedown}` from `fprof:stop/0` surfaces as `BadRpc`.
+#[tokio::test]
+async fn stop_badrpc_surfaces_as_bad_rpc() {
+    let live = build_live(vec![badrpc(atom_term("nodedown"))]);
+    let err = live.stop().await.unwrap_err();
+    match err {
+        FprofTokioClientError::BadRpc { call, .. } => assert_eq!(call, "fprof:stop/0"),
+        other => panic!("expected BadRpc, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// trace_start with cpu_time
+// ---------------------------------------------------------------------------
+
+/// `trace_start(_, _, true)` (CPU-time timestamps) with an `ok` reply
+/// returns `Ok(())`. The on-wire `cpu_time` atom is asserted in the
+/// blocking sibling's `wire_encoding.rs` (shared encoder).
+#[tokio::test]
+async fn trace_start_cpu_time_ok_reply_returns_unit() {
+    let live = build_live(vec![atom_term("ok")]);
+    let result = live.trace_start("test.trace", &FprofProcs::All, true).await;
+    assert!(matches!(result, Ok(())), "expected Ok(()), got {result:?}");
 }
 
 // ---------------------------------------------------------------------------

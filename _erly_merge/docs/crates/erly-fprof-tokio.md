@@ -15,7 +15,7 @@ calls `FprofTokioClient::sample(filename, procs, duration).await` to run
 a controlled trace window (start tracing, sleep remotely, stop tracing,
 profile the trace file) in one async call; or uses the fine-grained
 `trace_start` / `trace_stop` / `profile_file` controls for multi-step
-profiling passes.
+profiling passes, plus explicit server lifecycle (`start`, `stop`).
 
 The async counterpart of `erly-fprof-blocking`. Wire encoding is shared
 via `erly-fprof-blocking::_internals`; only the drive loop differs
@@ -87,12 +87,22 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
     pub fn peer(&self) -> &PeerInfo;
     pub async fn close(self);
 
+    // ----- server lifecycle ------------------------------------------
+
+    // fprof:start() -> {ok, Pid} | {error, {already_started, Pid}}
+    pub async fn start(&self) -> Result<FprofStartOutcome, FprofTokioClientError>;
+
+    // fprof:stop() -> ok  (stops the server, clears its raw profile data)
+    pub async fn stop(&self) -> Result<(), FprofTokioClientError>;
+
     // ----- fine-grained controls -------------------------------------
 
+    // cpu_time = true selects CPU-time timestamps; false = wallclock.
     pub async fn trace_start(
         &self,
         filename: &str,
         procs: &FprofProcs,
+        cpu_time: bool,
     ) -> Result<(), FprofTokioClientError>;
 
     pub async fn trace_stop(&self) -> Result<(), FprofTokioClientError>;
@@ -109,6 +119,15 @@ impl<A: AsyncAdapter + Send + 'static> FprofTokioClient<A> {
         procs: &FprofProcs,
         duration: Duration,
     ) -> Result<(), FprofTokioClientError>;
+}
+
+// ----- start/0 outcome -----------------------------------------------
+
+// Re-exported from erly-fprof-blocking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FprofStartOutcome {
+    Started(Box<Pid>),        // {ok, Pid}
+    AlreadyStarted(Box<Pid>), // {error, {already_started, Pid}}
 }
 
 // ----- error type ----------------------------------------------------
@@ -153,7 +172,7 @@ Re-exports: `FprofError`, `FprofEvent`, `Mfa`, `FprofMfaArgs`,
 `FprofProfile`, `GcKind` (from `erly-fprof`); `AsyncAdapter`, `DFlags`,
 `HandshakeIdentity`, `HandshakeRole`, `PeerInfo` (from `erly-erldist`);
 `ConnectOptions` (from `erly-erldist-tokio`); `FprofProcs`,
-`FprofServerIdentity` (from `erly-fprof-blocking`).
+`FprofServerIdentity`, `FprofStartOutcome` (from `erly-fprof-blocking`).
 
 Connect-time gleader bootstrap runs as a single async RPC against the raw
 adapter before `AsyncClient::spawn`; the drive loop polls `rpc.poll(pending_id)`
@@ -183,31 +202,33 @@ until the reply arrives. Bounded by `FPROF_RPC_TIMEOUT`; returns
 
 ### Known gaps (in-domain, not yet implemented)
 
-The wire surface is shared with `erly-fprof-blocking` via `_internals`;
-the gaps there are inherited here because adding them to the blocking
-sibling's encoders automatically exposes them on the tokio side.
+The wire surface is shared with `erly-fprof-blocking` via `_internals`,
+so this crate tracks the blocking sibling's encoders in lock-step.
 
-- **`fprof:start/0` / `fprof:stop/0` server lifecycle.** Same gap and
-  same reasoning as the blocking sibling: the `erly-eprof-tokio`
-  sibling ships the equivalent pair; `stop/0` is the only way to clear
-  the fprof server's ETS state between sessions. In tension with
-  `Status: ready`.
-- **`cpu_time` option on `trace_start`.** Same gap as the blocking
-  sibling: the `trace_start(filename, procs)` signature has no slot
-  for it. In tension with `Status: ready`.
+None. The shared `_internals` wire surface gained `encode_start_call`,
+`encode_stop_call`, and the `cpu_time` parameter on
+`encode_trace_start_call`, so `start` (typed `FprofStartOutcome`),
+`stop`, and `trace_start(_, _, cpu_time)` are exposed here in lock-step
+with the blocking sibling. This closes the completeness asymmetry with
+`erly-eprof-tokio`'s `start/0` / `stop/0` pair.
 
 ### Deferred (with engineering reason)
 
+- **`fprof:stop/1` with an explicit reason.** Same reasoning as the
+  blocking sibling: `stop/0` (= `stop(normal)`) is the eprof-symmetry
+  case; `stop(kill)` / `stop(Reason)` add no capability a tool builder
+  needs over graceful `stop/0`.
 - **Criterion benchmarks.** Per the deferred-benchmark pattern
   (ADR 0015).
 
 ## Definition of done for v0.1
 
-- `FprofTokioClient`, `FprofTokioClientError`, `FprofProcs` (re-export)
-  implemented as documented.
-- Fine-grained BIFs: `trace_start(filename, procs)`, `trace_stop`,
-  `profile`, `profile_file`.
-- `sample` sugar: `trace_start(filename, procs)` + sleep +
+- `FprofTokioClient`, `FprofTokioClientError`, `FprofProcs` (re-export),
+  `FprofStartOutcome` (re-export) implemented as documented.
+- Server lifecycle: `start` (typed `FprofStartOutcome`), `stop`.
+- Fine-grained BIFs: `trace_start(filename, procs, cpu_time)`,
+  `trace_stop`, `profile`, `profile_file`.
+- `sample` sugar: `trace_start(filename, procs, false)` + sleep +
   `trace_stop` + `profile_file`.
 - `connect` (gleader bootstrap + `AsyncClient::spawn`), `with_adapter`
   (ADR-0024), `peer`, `close`, `probe`.

@@ -10,14 +10,18 @@
 //! - `profile/0`: no args; profiles `fprof.trace`.
 //! - `profile/1` file form: one arg, `{file, Filename}`.
 //! - `timer:sleep/1`: integer milliseconds; used by the `sample` sugar.
+//! - `start/0`: no args; spawns and registers the fprof server.
+//! - `stop/0`: no args; stops the fprof server.
 //!
 //! fprof uses a server process that must be running. `trace/1` and
-//! `profile/0,1` start it automatically if absent. No explicit
-//! `start/0` BIF is wrapped here; the server lifecycle is handled
-//! internally.
+//! `profile/0,1` start it automatically if absent, so an explicit
+//! `start/0` is optional; `stop/0` is the only way to shut the server
+//! down (and clear its raw profile data) between sessions.
 //!
-//! All calls return `ok` on success. `trace/1` start may return
-//! `{error, Reason}` or `{'EXIT', Pid, Reason}` on failure.
+//! `trace/1` and `profile/0,1` return `ok` on success and may return
+//! `{error, Reason}` or `{'EXIT', Pid, Reason}` on failure. `start/0`
+//! returns `{ok, Pid}` or `{error, {already_started, Pid}}`; `stop/0`
+//! returns the atom `ok`.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -40,10 +44,19 @@ pub use erly_rpc::RpcEnvelope;
 /// its spawned descendants). For cross-process profiling use
 /// `FprofProcs::All`.
 ///
-/// Reference: `fprof.erl` `trace/1` (line 896), `{procs, PidSpec}` option
-/// (lines 931-940), `pid_spec()` type (line 500).
-pub fn encode_trace_start_call(filename: &str, procs: &FprofProcs) -> RpcEnvelope {
-    // Arg list: `[[ start, {file, Filename} [, {procs, PidSpec}] ]]`
+/// When `cpu_time` is `true` the bare atom `cpu_time` is appended to the
+/// options list, so the trace timestamps are taken in CPU time rather
+/// than the default wallclock time. fprof's `getopts` accepts the bare
+/// atom `cpu_time` as an alias for `{cpu_time, true}`
+/// (`fprof.erl` `trace/1`, `getopts` at lines 897-898 recognises the
+/// atom, the `CT = case CpuTime` block at lines 924-928 maps `[cpu_time]`
+/// to CPU-time mode). `cpu_time` is only valid with the `start` option,
+/// which this encoder always emits.
+///
+/// Reference: `fprof.erl` `trace/1` list clause (line 896), `pid_spec()`
+/// type (line 500), `trace_option()` type (lines 501-506).
+pub fn encode_trace_start_call(filename: &str, procs: &FprofProcs, cpu_time: bool) -> RpcEnvelope {
+    // Arg list: `[[ start, {file, Filename} [, {procs, PidSpec}] [, cpu_time] ]]`
     // trace/1 takes a single argument which is a list of options.
     let start_atom = Atom::known("start");
     let file_atom = Atom::known("file");
@@ -55,6 +68,11 @@ pub fn encode_trace_start_call(filename: &str, procs: &FprofProcs) -> RpcEnvelop
     // Append {procs, PidSpec} unless CallerSpawned (fprof's built-in default).
     if let Some(procs_tuple) = encode_procs_option(procs) {
         elements.push(procs_tuple);
+    }
+
+    // Append the bare `cpu_time` atom to select CPU-time timestamps.
+    if cpu_time {
+        elements.push(Term::Atom(Atom::known("cpu_time")));
     }
 
     let options_list = Term::List {
@@ -110,6 +128,54 @@ pub fn encode_trace_stop_call() -> RpcEnvelope {
         function: Atom::known("trace"),
         args: one_arg(Term::Atom(Atom::known("stop"))),
         label: "fprof:trace/1 stop",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// start/0
+// ---------------------------------------------------------------------------
+
+/// Encode a `fprof:start()` RPC envelope.
+///
+/// Spawns and registers the fprof server process. Returns `{ok, Pid}`
+/// on a fresh start or `{error, {already_started, Pid}}` when a server
+/// is already registered under `?FPROF_SERVER`. Both carry the live
+/// server pid.
+///
+/// `trace/1` and `profile/0,1` auto-start the server, so this call is
+/// optional; it is surfaced for symmetry with `erly-eprof`'s
+/// `eprof:start/0` wrapper and as an explicit liveness/priming step.
+///
+/// Reference: `fprof.erl` `start/0` (lines 1457-1484).
+pub fn encode_start_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("fprof"),
+        function: Atom::known("start"),
+        args: Term::Nil,
+        label: "fprof:start/0",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// stop/0
+// ---------------------------------------------------------------------------
+
+/// Encode a `fprof:stop()` RPC envelope.
+///
+/// Stops the fprof server process. `fprof:stop/0` is `stop(normal)`
+/// and always returns the atom `ok`, even when no server is running
+/// (`fprof:stop/1` discards the server reply and returns `ok`
+/// unconditionally). Stopping the server discards its raw profile data,
+/// so `stop/0` is the way to clear fprof's ETS state between sessions.
+///
+/// Reference: `fprof.erl` `stop/0` (lines 1488-1491), `stop/1`
+/// (lines 1507-1520).
+pub fn encode_stop_call() -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("fprof"),
+        function: Atom::known("stop"),
+        args: Term::Nil,
+        label: "fprof:stop/0",
     }
 }
 

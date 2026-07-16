@@ -9,8 +9,8 @@
 
 use erly_etf::Term;
 use erly_fprof_blocking::_internals::{
-    FprofProcs, encode_profile0_call, encode_profile1_call, encode_sleep_call,
-    encode_trace_start_call, encode_trace_stop_call,
+    FprofProcs, encode_profile0_call, encode_profile1_call, encode_sleep_call, encode_start_call,
+    encode_stop_call, encode_trace_start_call, encode_trace_stop_call,
 };
 use erly_symbols::{Atom, Pid};
 
@@ -41,7 +41,7 @@ fn trace_start_options(env: &erly_fprof_blocking::_internals::RpcEnvelope) -> &V
 #[test]
 fn trace_start_caller_spawned_encodes_two_options_no_procs() {
     // CallerSpawned omits the {procs, _} option entirely.
-    let env = encode_trace_start_call("fprof.trace", &FprofProcs::CallerSpawned);
+    let env = encode_trace_start_call("fprof.trace", &FprofProcs::CallerSpawned, false);
     assert_eq!(env.module.as_str(), "fprof");
     assert_eq!(env.function.as_str(), "trace");
     assert_eq!(env.label, "fprof:trace/1 start");
@@ -74,7 +74,7 @@ fn trace_start_caller_spawned_encodes_two_options_no_procs() {
 
 #[test]
 fn trace_start_all_encodes_procs_all() {
-    let env = encode_trace_start_call("fprof.trace", &FprofProcs::All);
+    let env = encode_trace_start_call("fprof.trace", &FprofProcs::All, false);
     let options = trace_start_options(&env);
     assert_eq!(
         options.len(),
@@ -94,7 +94,7 @@ fn trace_start_all_encodes_procs_all() {
 
 #[test]
 fn trace_start_new_encodes_procs_new() {
-    let env = encode_trace_start_call("fprof.trace", &FprofProcs::New);
+    let env = encode_trace_start_call("fprof.trace", &FprofProcs::New, false);
     let options = trace_start_options(&env);
     assert_eq!(options.len(), 3);
     match &options[2] {
@@ -112,7 +112,7 @@ fn trace_start_listed_encodes_procs_pid_list() {
     let node = NodeName::parse("test@127.0.0.1").unwrap();
     let node_atom = erly_symbols::Atom::from_utf8(node.as_str().as_bytes()).unwrap();
     let pid = Pid::new(node_atom, 42, 0, 1);
-    let env = encode_trace_start_call("fprof.trace", &FprofProcs::Listed(vec![pid.clone()]));
+    let env = encode_trace_start_call("fprof.trace", &FprofProcs::Listed(vec![pid.clone()]), false);
     let options = trace_start_options(&env);
     assert_eq!(options.len(), 3);
     match &options[2] {
@@ -151,6 +151,80 @@ fn trace_stop_encodes_fprof_trace_with_stop_atom() {
         }
         other => panic!("expected List, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// trace/1 start form with cpu_time
+// ---------------------------------------------------------------------------
+
+/// `cpu_time = true` appends the bare `cpu_time` atom to the options list.
+/// fprof's `getopts` accepts the bare atom as an alias for
+/// `{cpu_time, true}` (`fprof.erl` lines 897-898, 924-928).
+#[test]
+fn trace_start_cpu_time_appends_cpu_time_atom() {
+    let env = encode_trace_start_call("fprof.trace", &FprofProcs::All, true);
+    let options = trace_start_options(&env);
+    assert_eq!(
+        options.len(),
+        4,
+        "All + cpu_time: options must be start + file + procs + cpu_time"
+    );
+    assert_eq!(
+        options[3],
+        atom_term("cpu_time"),
+        "last option is the bare `cpu_time` atom"
+    );
+}
+
+/// With `CallerSpawned` (no procs option) `cpu_time = true` still appends
+/// `cpu_time` right after the file tuple.
+#[test]
+fn trace_start_cpu_time_caller_spawned_appends_cpu_time() {
+    let env = encode_trace_start_call("fprof.trace", &FprofProcs::CallerSpawned, true);
+    let options = trace_start_options(&env);
+    assert_eq!(
+        options.len(),
+        3,
+        "CallerSpawned + cpu_time: options must be start + file + cpu_time"
+    );
+    assert_eq!(options[2], atom_term("cpu_time"), "cpu_time atom is last");
+}
+
+/// `cpu_time = false` (the default) emits no `cpu_time` option, so the
+/// options list is unchanged from the wallclock encoding.
+#[test]
+fn trace_start_no_cpu_time_omits_cpu_time_atom() {
+    let env = encode_trace_start_call("fprof.trace", &FprofProcs::All, false);
+    let options = trace_start_options(&env);
+    assert_eq!(options.len(), 3, "no cpu_time atom when cpu_time = false");
+    assert!(
+        !options.iter().any(|o| *o == atom_term("cpu_time")),
+        "cpu_time atom must be absent"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// start/0 and stop/0
+// ---------------------------------------------------------------------------
+
+/// `fprof:start()` encodes as module `fprof`, function `start`, no args.
+#[test]
+fn start_encodes_fprof_start_no_args() {
+    let env = encode_start_call();
+    assert_eq!(env.module.as_str(), "fprof");
+    assert_eq!(env.function.as_str(), "start");
+    assert_eq!(env.args, Term::Nil, "start/0 args must be Nil");
+    assert_eq!(env.label, "fprof:start/0");
+}
+
+/// `fprof:stop()` encodes as module `fprof`, function `stop`, no args.
+#[test]
+fn stop_encodes_fprof_stop_no_args() {
+    let env = encode_stop_call();
+    assert_eq!(env.module.as_str(), "fprof");
+    assert_eq!(env.function.as_str(), "stop");
+    assert_eq!(env.args, Term::Nil, "stop/0 args must be Nil");
+    assert_eq!(env.label, "fprof:stop/0");
 }
 
 // ---------------------------------------------------------------------------
@@ -277,7 +351,7 @@ fn sleep_256ms_is_integer_not_small() {
 #[test]
 fn trace_start_filename_chars_match_ascii_codepoints() {
     let filename = "abc.trace";
-    let env = encode_trace_start_call(filename, &FprofProcs::CallerSpawned);
+    let env = encode_trace_start_call(filename, &FprofProcs::CallerSpawned, false);
     let options = trace_start_options(&env);
     let file_charlist = match &options[1] {
         Term::Tuple(t) => &t[1],
@@ -312,7 +386,7 @@ fn trace_start_non_ascii_filename_encodes_codepoints_not_utf8_bytes() {
     // 'é' = U+00E9 = 233 decimal.  Its UTF-8 encoding is [0xC3 = 195, 0xA9 = 169].
     // The correct charlist is [SmallInteger(99), SmallInteger(97), SmallInteger(102), SmallInteger(233), ...].
     let filename = "café.log";
-    let env = encode_trace_start_call(filename, &FprofProcs::CallerSpawned);
+    let env = encode_trace_start_call(filename, &FprofProcs::CallerSpawned, false);
     let options = trace_start_options(&env);
     let file_charlist = match &options[1] {
         Term::Tuple(t) => &t[1],
@@ -361,7 +435,7 @@ fn trace_start_non_ascii_filename_encodes_codepoints_not_utf8_bytes() {
 /// untested (only `All` and `New` had direct wire tests).
 #[test]
 fn trace_start_existing_encodes_procs_existing() {
-    let env = encode_trace_start_call("fprof.trace", &FprofProcs::Existing);
+    let env = encode_trace_start_call("fprof.trace", &FprofProcs::Existing, false);
     let options = trace_start_options(&env);
     assert_eq!(
         options.len(),
