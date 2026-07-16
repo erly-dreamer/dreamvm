@@ -265,10 +265,12 @@ impl<T: ResourceState> Resource<T> {
     /// another clone), `close` is a no-op; the second call does not re-run
     /// `T::drop`.
     ///
-    /// Corresponds to OTP's `enif_release_resource`.
-    pub fn close(self) {
-        // Take the value out, running T::drop immediately if it was Some.
-        // `self` drops at end of scope, decrementing the Arc refcount.
+    /// The handle remains usable as a tombstone after this call, for example
+    /// to check [`Self::is_closed`] or receive
+    /// [`ResourceError::AlreadyClosed`] from [`Self::with_value`].
+    pub fn close(&self) {
+        // Take the value out, running T::drop immediately if it was Some. The
+        // handle itself remains live, matching `ResourceRef::close`.
         self.inner.force_close();
     }
 

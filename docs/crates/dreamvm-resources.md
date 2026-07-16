@@ -21,7 +21,8 @@ the type-erased handle stored in a BEAM term.
 All typed and erased clones share one lifecycle:
 
 - `with_value` and `with_value_mut` borrow the live value under its mutex;
-- `close` removes and drops the value immediately and is idempotent;
+- `close` borrows the handle, removes and drops the value immediately, and is
+  idempotent;
 - surviving handles observe the closed tombstone;
 - when the last handle disappears, the allocation and any still-live value are
   dropped; and

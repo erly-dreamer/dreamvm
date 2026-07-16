@@ -157,6 +157,12 @@ fn close_marks_resource_closed() {
     let r1 = Resource::new_unregistered(PlainValue(0));
     let r2 = r1.clone(); // keep another clone to observe state
     r1.close();
+    assert!(r1.is_closed(), "the closing handle remains a tombstone");
+    assert_eq!(
+        r1.with_value(|value| value.0),
+        Err(ResourceError::AlreadyClosed),
+        "the closing handle remains available for fallible access"
+    );
     assert!(
         r2.is_closed(),
         "all clones observe closed state after close"

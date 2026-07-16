@@ -183,6 +183,10 @@ mod author_surface {
                 .expect("open resource"),
             2
         );
+
+        decoded.close();
+        assert!(decoded.is_closed());
+        assert!(counter.is_closed());
     }
 
     // --- introspection: typed BEAM-side reads. The `Env` verbs

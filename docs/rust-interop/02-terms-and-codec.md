@@ -382,9 +382,10 @@ ownership handoff.
 
 Use `with_value` or `with_value_mut` to access the state. They hold the
 resource's mutex while the closure runs, so do not block or re-enter the same
-resource from that closure. `close` is idempotent and makes every shared handle
-observe the closed state. Decoding as the wrong `Resource<T>` type returns a
-conversion error.
+resource from that closure. `close` borrows the handle, drops the state once,
+and makes every shared handle observe the closed state. The handle remains
+available as a tombstone for `is_closed` or fallible access. Decoding as the
+wrong `Resource<T>` type returns a conversion error.
 
 Resources are local handles, not serialized values. ETF encoding and Erlang
 distribution reject resource terms. Send portable data or a pid/reference
