@@ -3311,8 +3311,8 @@ async fn run_node(
     //
     // DIST-STARTUP ORDERING: the synchronous shim runs here ONLY on the
     // NON-distributed path (`config.node.is_none()`). On the DISTRIBUTED path
-    // the `-eval`/`-s`/`-run` MFAs are DEFERRED and spawned concurrently with the
-    // serve loop AFTER distribution is brought up
+    // the `-eval`/`-s`/`-run` MFAs are DEFERRED to one ordered runner alongside
+    // the serve loop after distribution is brought up
     // (`spawn_erl_shim_flags_concurrent`, just before `run_until_signal`).
     //
     // Why: OTP brings `net_kernel` up from `-name`/`-sname` as part of
@@ -3325,7 +3325,7 @@ async fn run_node(
     // before that block, makes an MFA observe `is_alive() = false`,
     // `whereis(net_kernel) = undefined`, and `net_kernel:connect_node/1 =
     // ignored` (the node is not alive and there is no serve loop to dial a
-    // peer) -- diverging from OTP. Deferring to the concurrent spawn matches OTP:
+    // peer) -- diverging from OTP. Deferring the runner matches OTP:
     // by then net_kernel is registered, `is_alive()` is true, the listener is
     // bound, and `run_until_signal` services the parked connect on its next
     // iteration. (Mirrors the `-user` deferral landed for default-dist
@@ -3910,9 +3910,9 @@ async fn run_node(
     }
 
     // DIST-STARTUP ORDERING: the deferred `-eval`/`-s`/`-run` shim MFAs. Spawn
-    // them NOW, to run concurrently with the serve loop below -- mirroring OTP's
-    // ordering (net_kernel up from `-name`/`-sname` BEFORE `init` runs the MFAs)
-    // and the `-user` deferral just above. Distribution is fully up by here:
+    // their ordered runner here, alongside the serve loop below -- mirroring
+    // OTP's ordering (net_kernel up from `-name`/`-sname` before `init` runs the
+    // MFAs) and the `-user` deferral just above. Distribution is fully up by here:
     // net_kernel is registered, `is_alive()` is seeded true, the dist listener is
     // bound, the sync_nodes barrier has run, and the connected-peer node-pool
     // snapshot has been pushed -- so an MFA's `net_kernel:connect_node/1` parks a
@@ -5856,7 +5856,7 @@ fn run_erl_shim_flags(
 /// Collect the ordered stream of `-s` / `-run` / `-eval` / `-noshell` flags from
 /// both sources (vm.args file first, then inline `erl_flags`), preserving
 /// inter-flag order. Shared by the synchronous shim ([`run_erl_shim_flags`], the
-/// non-distributed path) and the concurrent spawn
+/// non-distributed path) and the deferred distributed runner
 /// ([`spawn_erl_shim_flags_concurrent`], the distributed path).
 fn collect_shim_entries(
     args: &DaemonArgs,
@@ -6009,9 +6009,10 @@ fn run_erl_shim_inner(
 /// `(module, function, args)` MFAs they dispatch. `-noshell` produces nothing
 /// (it is a flag, not an MFA). Shared by the synchronous shim
 /// ([`run_erl_shim_inner`], which wraps each in `Apply(M, F, Args)`) and the
-/// concurrent spawn ([`spawn_erl_shim_flags_concurrent`], which wraps each in
-/// `erlang:spawn(M, F, Args)`), so the `-eval` dot-terminator handling and the
-/// `-s`/`-run` argument shaping live in one place.
+/// deferred distributed runner ([`spawn_erl_shim_flags_concurrent`], which
+/// gives the ordered applies to one spawned boot driver), so the `-eval`
+/// dot-terminator handling and the `-s`/`-run` argument shaping live in one
+/// place.
 fn shim_entries_to_mfas(
     entries: &[(String, Vec<String>)],
 ) -> Vec<(erly_symbols::Atom, erly_symbols::Atom, Vec<erly_etf::Term>)> {
@@ -6122,24 +6123,14 @@ fn shim_entries_to_mfas(
 /// undefined`, and a `net_kernel:connect_node/1` that actually dials (the serve
 /// loop services the parked connect), matching OTP.
 ///
-/// Each entry is wrapped in `erlang:spawn(M, F, Args)`: the boot driver issues
-/// the spawns inline (each returns a pid immediately) and exits, leaving the MFA
-/// processes runnable for the immediately-following `run_until_signal` to drive
-/// -- the same indirection [`spawn_custom_user_process_concurrent`] uses for the
-/// `-user` process. The spawned MFA inherits the boot driver's group leader
-/// (`user`, set by the BootExecutor), so an `io:format` in the MFA reaches
-/// stdout exactly as the synchronous path. A `halt()`/`init:stop` in an MFA
-/// surfaces as `run_until_signal`'s `HaltRequested` branch and exits the process.
-///
-/// # Ordering caveat
-///
-/// The synchronous shim runs entries strictly in sequence (each to completion
-/// before the next), matching `init:start_em/1`. The concurrent spawn STARTS
-/// the entries in source order but lets them run concurrently under the serve
-/// loop -- byte-identical for the single-entry case (the realistic distributed
-/// invocation: one `-eval` probe, an Elixir release's `-run`/`-s`, a `-remsh`),
-/// and a benign reordering only when multiple shim entries with inter-entry
-/// side-effect dependencies are supplied to a single distributed node.
+/// One `dreamvm_boot_driver:run/1` process receives the complete apply script
+/// and runs it alongside the serve loop. This keeps distribution available to
+/// an MFA that parks on node work while preserving `init:start_em/1`'s strict
+/// source ordering: each entry returns before the next starts. The runner
+/// inherits the outer boot driver's `user` group leader, so `io:format` reaches
+/// stdout exactly as it does on the synchronous path. A `halt()`/`init:stop`
+/// surfaces through `run_until_signal`'s `HaltRequested` branch and exits the
+/// process.
 fn spawn_erl_shim_flags_concurrent(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
@@ -6155,55 +6146,58 @@ fn spawn_erl_shim_flags_concurrent(
         return Ok(());
     }
 
-    // Wrap each MFA in `erlang:spawn(erlang, apply, [M, F, ArgList])`. The boot
-    // driver runs the spawns inline and returns; the spawned processes are driven
-    // by the serve loop.
+    // Build the inner script consumed by `dreamvm_boot_driver:run/1`, then
+    // spawn that one ordered runner. The outer boot driver returns immediately;
+    // the inner runner is driven by the serve loop.
     //
-    // The `erlang:apply/3` indirection is load-bearing: it makes the spawned
-    // process ENTER through `apply(M, F, Args)` -- exactly how `dreamvm_boot_driver`
-    // invokes a synchronous shim entry (`apply(Mod, Fun, Args)`). The interp's
+    // Running the entries through `dreamvm_boot_driver` is load-bearing: its
+    // `handle_apply` calls `apply(M, F, Args)`, exactly like the synchronous
+    // shim. The interp's
     // call-dispatch intercepts (`dispatch_init` for `init:stop/0,1` and
     // `init:reboot/0`, and the other module intercepts) fire only on the
-    // call/`apply` dispatch path. A bare `erlang:spawn(M, F, Args)` would enter
-    // `M:F`'s bytecode at its entry point, BYPASSING those intercepts -- so a
-    // `-s init stop` (spawned as `init:stop/0`) would run the real preloaded
-    // `init.erl` body, send `{stop,stop}` to a non-existent `init` process, return
-    // `ok`, and NEVER arm the halt -- wedging the node. Routing through
-    // `erlang:apply/3` recovers the intercept (`init:stop` arms the halt, which
-    // `run_until_signal` surfaces at quiescence) and keeps the eval/-s/-run paths
-    // byte-identical to the synchronous boot-driver dispatch.
+    // call/`apply` dispatch path. A bare spawned `M:F` entry would bypass them.
+    // The single runner also preserves OTP's strict inter-entry ordering; in
+    // particular ct_run's trailing `-s erlang halt` cannot overtake
+    // `ct_run:script_start/0` and discard its help output.
     let spawn_atom = Atom::from_utf8(b"spawn").expect("spawn atom is ascii");
     let erlang_atom = Atom::from_utf8(b"erlang").expect("erlang atom is ascii");
+    let boot_driver_atom =
+        Atom::from_utf8(b"dreamvm_boot_driver").expect("boot driver atom is ascii");
+    let run_atom = Atom::from_utf8(b"run").expect("run atom is ascii");
     let apply_atom = Atom::from_utf8(b"apply").expect("apply atom is ascii");
-    let instructions: Vec<BootInstruction> = mfas
-        .into_iter()
-        .map(|(module, function, args_term)| {
-            // The MFA's own argument list as a proper list term.
-            let arg_list = erly_etf::Term::List {
-                elements: args_term,
-                tail: Box::new(erly_etf::Term::Nil),
-            };
-            // `[M, F, ArgList]` -- the argument list to `erlang:apply/3`.
-            let apply_args = erly_etf::Term::List {
-                elements: vec![
-                    erly_etf::Term::Atom(module),
-                    erly_etf::Term::Atom(function),
-                    arg_list,
-                ],
-                tail: Box::new(erly_etf::Term::Nil),
-            };
-            // erlang:spawn(erlang, apply, [M, F, ArgList]).
-            BootInstruction::Apply(ApplyEntry {
-                module: erlang_atom.clone(),
-                function: spawn_atom.clone(),
-                args: vec![
-                    erly_etf::Term::Atom(erlang_atom.clone()),
+    let apply_script = erly_etf::Term::List {
+        elements: mfas
+            .into_iter()
+            .map(|(module, function, args_term)| {
+                let arg_list = erly_etf::Term::List {
+                    elements: args_term,
+                    tail: Box::new(erly_etf::Term::Nil),
+                };
+                erly_etf::Term::Tuple(vec![
                     erly_etf::Term::Atom(apply_atom.clone()),
-                    apply_args,
-                ],
+                    erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Atom(module),
+                        erly_etf::Term::Atom(function),
+                        arg_list,
+                    ]),
+                ])
             })
-        })
-        .collect();
+            .collect(),
+        tail: Box::new(erly_etf::Term::Nil),
+    };
+    let runner_args = erly_etf::Term::List {
+        elements: vec![apply_script],
+        tail: Box::new(erly_etf::Term::Nil),
+    };
+    let instructions = vec![BootInstruction::Apply(ApplyEntry {
+        module: erlang_atom,
+        function: spawn_atom,
+        args: vec![
+            erly_etf::Term::Atom(boot_driver_atom),
+            erly_etf::Term::Atom(run_atom),
+            runner_args,
+        ],
+    })];
 
     let script = BootScript {
         name: "erl_shim_flags_spawn".into(),
@@ -6216,7 +6210,7 @@ fn spawn_erl_shim_flags_concurrent(
         .map_err(|e| DaemonError::load(format!("erl shim flag spawn: {e}")))?;
 
     daemon_note!(
-        "dreamvm daemon: erl-shim flags (-eval/-s/-run) spawned concurrent with dist serve loop"
+        "dreamvm daemon: ordered erl-shim flags (-eval/-s/-run) spawned with dist serve loop"
     );
     Ok(())
 }
