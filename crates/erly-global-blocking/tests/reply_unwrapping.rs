@@ -15,7 +15,7 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc, proper_list};
 use erly_symbols::Pid;
 
-use erly_global_blocking::{GlobalClient, GlobalClientError};
+use erly_global_blocking::{GlobalClient, GlobalClientError, LockId};
 
 fn build_live(replies: Vec<Term>) -> GlobalClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
@@ -98,6 +98,76 @@ fn whereis_name_with_tuple_name_argument() {
     assert!(result.is_none());
 }
 
+/// `register_name` with `yes` decodes to `Ok(true)`.
+#[test]
+fn register_name_yes_reply_returns_true() {
+    let mut live = build_live(vec![atom_term("yes")]);
+    let result = live
+        .register_name(atom_term("my_name"), make_pid())
+        .expect("register_name");
+    assert!(result);
+}
+
+/// `register_name` with `no` decodes to `Ok(false)`.
+#[test]
+fn register_name_no_reply_returns_false() {
+    let mut live = build_live(vec![atom_term("no")]);
+    let result = live
+        .register_name(atom_term("my_name"), make_pid())
+        .expect("register_name");
+    assert!(!result);
+}
+
+/// `unregister_name` with `ok` decodes to `Ok(())`.
+#[test]
+fn unregister_name_ok_reply_returns_unit() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    live.unregister_name(atom_term("my_name"))
+        .expect("unregister_name");
+}
+
+/// `re_register_name` with `yes` decodes to `Ok(())`.
+#[test]
+fn re_register_name_yes_reply_returns_unit() {
+    let mut live = build_live(vec![atom_term("yes")]);
+    live.re_register_name(atom_term("my_name"), make_pid())
+        .expect("re_register_name");
+}
+
+/// `set_lock` with `true` decodes to `Ok(true)`.
+#[test]
+fn set_lock_true_reply_returns_true() {
+    let mut live = build_live(vec![atom_term("true")]);
+    let id = LockId::new(atom_term("my_resource"), atom_term("me"));
+    let result = live.set_lock(id).expect("set_lock");
+    assert!(result);
+}
+
+/// `set_lock_nodes` with `false` decodes to `Ok(false)`.
+#[test]
+fn set_lock_nodes_false_reply_returns_false() {
+    let mut live = build_live(vec![atom_term("false")]);
+    let id = LockId::new(atom_term("my_resource"), atom_term("me"));
+    let result = live.set_lock_nodes(id, vec![]).expect("set_lock_nodes");
+    assert!(!result);
+}
+
+/// `del_lock` with `true` decodes to `Ok(())`.
+#[test]
+fn del_lock_true_reply_returns_unit() {
+    let mut live = build_live(vec![atom_term("true")]);
+    let id = LockId::new(atom_term("my_resource"), atom_term("me"));
+    live.del_lock(id).expect("del_lock");
+}
+
+/// `del_lock_nodes` with `true` decodes to `Ok(())`.
+#[test]
+fn del_lock_nodes_true_reply_returns_unit() {
+    let mut live = build_live(vec![atom_term("true")]);
+    let id = LockId::new(atom_term("my_resource"), atom_term("me"));
+    live.del_lock_nodes(id, vec![]).expect("del_lock_nodes");
+}
+
 // ---------------------------------------------------------------------------
 // Malformed reply paths
 // ---------------------------------------------------------------------------
@@ -135,6 +205,65 @@ fn whereis_name_other_atom_reply_is_unexpected_reply() {
     let reply = atom_term("badrpc");
     let mut live = build_live(vec![reply]);
     let err = live.whereis_name(atom_term("x")).unwrap_err();
+    assert!(
+        matches!(err, GlobalClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `register_name` with a non-yes/no atom surfaces as `UnexpectedReply`.
+#[test]
+fn register_name_bad_reply_is_unexpected_reply() {
+    let mut live = build_live(vec![atom_term("maybe")]);
+    let err = live.register_name(atom_term("x"), make_pid()).unwrap_err();
+    assert!(
+        matches!(err, GlobalClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `unregister_name` with a non-`ok` atom surfaces as `UnexpectedReply`.
+#[test]
+fn unregister_name_bad_reply_is_unexpected_reply() {
+    let mut live = build_live(vec![atom_term("yes")]);
+    let err = live.unregister_name(atom_term("x")).unwrap_err();
+    assert!(
+        matches!(err, GlobalClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `re_register_name` with a non-`yes` atom surfaces as `UnexpectedReply`.
+#[test]
+fn re_register_name_bad_reply_is_unexpected_reply() {
+    let mut live = build_live(vec![atom_term("no")]);
+    let err = live
+        .re_register_name(atom_term("x"), make_pid())
+        .unwrap_err();
+    assert!(
+        matches!(err, GlobalClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `set_lock` with a non-boolean atom surfaces as `UnexpectedReply`.
+#[test]
+fn set_lock_bad_reply_is_unexpected_reply() {
+    let mut live = build_live(vec![atom_term("maybe")]);
+    let id = LockId::new(atom_term("r"), atom_term("me"));
+    let err = live.set_lock(id).unwrap_err();
+    assert!(
+        matches!(err, GlobalClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `del_lock` with a non-`true` atom surfaces as `UnexpectedReply`.
+#[test]
+fn del_lock_bad_reply_is_unexpected_reply() {
+    let mut live = build_live(vec![atom_term("false")]);
+    let id = LockId::new(atom_term("r"), atom_term("me"));
+    let err = live.del_lock(id).unwrap_err();
     assert!(
         matches!(err, GlobalClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"

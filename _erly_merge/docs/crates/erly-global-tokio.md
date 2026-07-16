@@ -14,20 +14,30 @@ The async tokio client half of the ADR-0029 capability triplet for OTP's
 reply shapes; this crate owns the async connection-driving client.
 
 A tool builder calls `GlobalClient::connect(...).await` and gets typed
-`global` query results back without hand-assembling RPC envelopes or
+`global` results back without hand-assembling RPC envelopes or
 per-reply term decoding.
 
-Two BIF methods:
+Nine BIF methods:
 
 - `registered_names()` -- list of all globally-registered names in the
   cluster. Names are arbitrary `Term` values per OTP (`Name :: term()`).
 - `whereis_name(name)` -- `Ok(Some(pid))` when the name is registered,
   `Ok(None)` for `undefined`, typed error for unexpected shapes.
+- `register_name(name, pid)` -- associates a name with a pid
+  cluster-wide; `Ok(true)` (`yes`) or `Ok(false)` (`no`).
+- `unregister_name(name)` -- removes a name; always `Ok(())` (`ok`).
+- `re_register_name(name, pid)` -- atomically re-associates a name;
+  always `Ok(())` (`yes`).
+- `set_lock(id)` / `set_lock_nodes(id, nodes)` -- acquires a
+  cluster-wide lock identified by `LockId`; `Ok(bool)`.
+- `del_lock(id)` / `del_lock_nodes(id, nodes)` -- releases the lock;
+  always `Ok(())` (`true`).
 
 Caller profile: same as `erly-global` -- cluster topology tools,
-name-registry dashboards, distributed debugging aids. The tokio client
-serves the same caller profile as `erly-global-blocking` but in an
-async runtime context; both clients are available per ADR 0029.
+name-registry dashboards, distributed debugging aids, cluster-wide
+mutual exclusion. The tokio client serves the same caller profile as
+`erly-global-blocking` but in an async runtime context; both clients
+are available per ADR 0029.
 
 This crate is the tokio client half of the `erly-global` capability
 triplet. The sans-io codec is `erly-global`; the blocking sibling client
@@ -44,9 +54,9 @@ shape conventions (entry points, BadRpc lifting, test strategy).
 ### Crate-wide shape
 
 One struct (`GlobalClient<A: AsyncAdapter + Send + 'static>`), two
-entry-point constructors, two async BIF-wrapper methods, two timeout
-accessors, one peer accessor, one graceful shutdown method, and one
-error type (`GlobalClientError`).
+entry-point constructors, nine async BIF-wrapper methods, two timeout
+accessors, one peer accessor, one graceful shutdown method, one
+re-exported type (`LockId`), and one error type (`GlobalClientError`).
 
 ### Entry points
 
@@ -70,12 +80,23 @@ error type (`GlobalClientError`).
 
 ### Async BIF methods
 
-Both methods are `async fn`, taking `&self`. Each encodes via the
+All nine methods are `async fn`, taking `&self`. Each encodes via the
 codec's encoder, drives the round trip via `AsyncClient::run_rpc`,
 and decodes the reply via the codec's decoder:
 
 - `registered_names(&self) -> Result<Vec<Term>, GlobalClientError>`
 - `whereis_name(&self, name: Term) -> Result<Option<Pid>, GlobalClientError>`
+- `register_name(&self, name: Term, pid: Pid) -> Result<bool, GlobalClientError>`
+- `unregister_name(&self, name: Term) -> Result<(), GlobalClientError>`
+- `re_register_name(&self, name: Term, pid: Pid) -> Result<(), GlobalClientError>`
+- `set_lock(&self, id: LockId) -> Result<bool, GlobalClientError>`
+- `set_lock_nodes(&self, id: LockId, nodes: Vec<NodeName>) -> Result<bool, GlobalClientError>`
+- `del_lock(&self, id: LockId) -> Result<(), GlobalClientError>`
+- `del_lock_nodes(&self, id: LockId, nodes: Vec<NodeName>) -> Result<(), GlobalClientError>`
+
+`set_lock` / `set_lock_nodes` can await indefinitely against a
+contested lock: both arities default `Retries` to `infinity` on the
+OTP side. Size `set_rpc_timeout` accordingly.
 
 ### Error type
 
@@ -111,12 +132,12 @@ the `From<GlobalError>` impl.
 ## Out of scope
 
 See `docs/crates/erly-global.md` *Out of scope*; the codec's
-out-of-domain entries (distributed locking, cluster sync,
-`re_send`/`send` interception, etc.) apply equally here, and the
-codec's known gaps (`register_name` / `unregister_name` /
-`re_register_name` family) inherit into this crate when the codec
-adds them. The tokio client does not add new verbs beyond the
-codec's two.
+out-of-domain entries (`register_name/3` / `re_register_name/3`
+explicit-resolver forms, `register_name_external` /
+`unregister_name_external`, `trans/2,3,4`, `send/2`, cluster
+sync/disconnect, conflict-resolution callbacks, `info/0`,
+`global_group`/`global_search`) apply equally here. The tokio
+client does not add any verb beyond the codec's seven.
 
 ### Out of domain
 
@@ -157,17 +178,19 @@ codec's two.
 - [x] `GlobalClient::connect` and `with_adapter` present; `connect`
   performs dist handshake + local-caller synthesis via
   `erly-erldist-tokio` per ADR 0022.
-- [x] `registered_names` and `whereis_name` methods implemented and
-  tested.
+- [x] All nine methods (`registered_names`, `whereis_name`,
+  `register_name`, `unregister_name`, `re_register_name`,
+  `set_lock`, `set_lock_nodes`, `del_lock`, `del_lock_nodes`)
+  implemented and tested.
 - [x] `GlobalClientError` implements `From<DriveError<A::Error>>` and
   `From<GlobalError>`; lifts `BadRpc` and `UnexpectedReply` top-level;
   adds `Connect`, `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`,
-  `DriverGone`.
-- [x] `tests/reply_unwrapping.rs` (12 async tests) -- async tests
-  covering happy-path drive-loop sanity per BIF,
+  `DriverGone`. No new variants were needed for the mutation methods.
+- [x] `tests/reply_unwrapping.rs` (25 async tests) -- async tests
+  covering happy-path drive-loop sanity per BIF (query and mutation),
   `undefined`-atom `whereis_name` (`Ok(None)`), tuple name argument,
   malformed reply paths (`UnexpectedReply` for non-list,
-  non-pid/undefined, other-atom cases), adapter send error
+  non-pid/undefined, other-atom cases per BIF), adapter send error
   (`NodeDown`), `BadRpc` detection, and `NodeDown` display assertion.
 - [x] `src/error.rs` inline tests (8 tests) -- `From` impl round-trips
   (`DriveError::Timeout -> RpcTimeout`, `DriveError::NodeDown ->
@@ -201,10 +224,11 @@ deferred-with-trigger per ADR 0015.
 
 ## Test strategy
 
-**`tests/reply_unwrapping.rs`** (12 async tests, `MockAsyncAdapter`).
-Happy-path drive-loop sanity tests for each BIF via `MockAsyncAdapter`.
-Mirrors the blocking sibling's `tests/reply_unwrapping.rs` with async
-shapes. Also covers the critical async-specific failure paths:
+**`tests/reply_unwrapping.rs`** (25 async tests, `MockAsyncAdapter`).
+Happy-path drive-loop sanity tests for each BIF (query and mutation)
+via `MockAsyncAdapter`. Mirrors the blocking sibling's
+`tests/reply_unwrapping.rs` with async shapes. Also covers the
+critical async-specific failure paths:
 
 - Adapter send error surfaces as `NodeDown` (the async tier drains
   wakers on send failure; see *Notes on design choices*).
@@ -213,6 +237,10 @@ shapes. Also covers the critical async-specific failure paths:
 - `whereis_name` with a non-pid/non-undefined atom or integer surfaces
   as `UnexpectedReply`.
 - Tuple names are passed and decoded verbatim.
+- `register_name` `yes`/`no` -> `true`/`false`; `set_lock` `true`/`false`
+  round-trip.
+- `unregister_name` / `re_register_name` / `del_lock` malformed-atom
+  paths surface as `UnexpectedReply`.
 
 **`src/error.rs` inline tests** (8 tests). Unit-level coverage of
 `From` impl round-trips (`DriveError::Timeout -> RpcTimeout`,

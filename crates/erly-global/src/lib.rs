@@ -1,12 +1,12 @@
 //! Typed request and reply shapes for the OTP `global` name-registration
 //! module.
 //!
-//! Encodes the two query BIFs of OTP's `global` module as Erlang terms
-//! and decodes the typed replies. Pure functions over [`erly_etf::Term`];
-//! no I/O, no connection management, no `Adapter`. If you want to call a
-//! live `global` registry from Rust, use `erly-global-blocking` or
-//! `erly-global-tokio` instead, which drive this codec over a dist
-//! connection.
+//! Encodes the query and mutation BIFs of OTP's `global` module as Erlang
+//! terms and decodes the typed replies. Pure functions over
+//! [`erly_etf::Term`]; no I/O, no connection management, no `Adapter`. If
+//! you want to call a live `global` registry from Rust, use
+//! `erly-global-blocking` or `erly-global-tokio` instead, which drive this
+//! codec over a dist connection.
 //!
 //! ## Quick start
 //!
@@ -38,12 +38,26 @@
 //!
 //! If you are coming from Rust and have not worked with OTP: `global`
 //! behaves like a distributed `HashMap<Name, Pid>` with strong
-//! cluster-wide uniqueness. The two queries this codec covers:
+//! cluster-wide uniqueness, plus a cluster-wide mutex (`set_lock` /
+//! `del_lock`). The BIFs this codec covers:
 //!
 //! - `registered_names/0` lists every name currently registered
 //!   cluster-wide.
 //! - `whereis_name/1` returns the pid currently holding a given name,
 //!   or the atom `undefined` when no process is registered under it.
+//! - `register_name/2` associates a name with a pid cluster-wide
+//!   (`yes`/`no`).
+//! - `unregister_name/1` removes a name (always `ok`).
+//! - `re_register_name/2` atomically re-associates a name with a
+//!   different pid (always `yes`).
+//! - `set_lock/1,2` and `del_lock/1,2` set/delete a cluster-wide lock
+//!   identified by `{ResourceId, LockRequesterId}` (see [`LockId`]).
+//!
+//! Note that `register_name/2` and `re_register_name/2` use OTP's default
+//! conflict-resolution fun internally -- the fun runs on the peer node and
+//! never crosses the RPC wire, so both are legitimately callable over RPC
+//! even though the 3-arity forms (explicit `Resolve` fun) are not. See
+//! [`encode_register_name_call`].
 //!
 //! **Sans-io** means these are pure encode/decode functions. You call
 //! `encode_*` to build the wire term, send it through whatever transport
@@ -56,16 +70,31 @@
 //! - [`encode_registered_names_call`] lists all globally-registered
 //!   names.
 //! - [`encode_whereis_name_call`] looks up the pid for a given name.
+//! - [`encode_register_name_call`] registers a name.
+//! - [`encode_unregister_name_call`] removes a name.
+//! - [`encode_re_register_name_call`] re-associates a name.
+//! - [`encode_set_lock_call`] / [`encode_set_lock_nodes_call`] acquire a
+//!   lock.
+//! - [`encode_del_lock_call`] / [`encode_del_lock_nodes_call`] release a
+//!   lock.
 //!
 //! **Decoding** (parse reply terms):
 //! - [`parse_registered_names_reply`] decodes the name list into
 //!   `Vec<Term>`.
 //! - [`parse_whereis_name_reply`] decodes a pid-or-`undefined` reply
 //!   into `Option<Pid>`.
+//! - [`parse_register_name_reply`] decodes `yes`/`no` into `bool`.
+//! - [`parse_unregister_name_reply`] decodes the always-`ok` reply.
+//! - [`parse_re_register_name_reply`] decodes the always-`yes` reply.
+//! - [`parse_set_lock_reply`] decodes the `boolean()` lock-acquired reply.
+//! - [`parse_del_lock_reply`] decodes the always-`true` reply.
 //!
 //! **Errors**: [`GlobalError`] carries typed failures: `BadRpc` (the
 //! peer's RPC layer returned a `{badrpc, Reason}` envelope) and
 //! `UnexpectedReply` (the reply did not match the expected shape).
+//!
+//! **Types**: [`LockId`] models the `{ResourceId, LockRequesterId}`
+//! 2-tuple used by `set_lock` / `del_lock`.
 //!
 //! ## Related crates
 //!
@@ -77,7 +106,10 @@
 //! ## Runtime stance
 //!
 //! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
-//! connection management, no threads, no logging.
+//! connection management, no threads, no logging. This crate covers the
+//! `global` query BIFs (`registered_names`, `whereis_name`) and the
+//! mutation BIFs (`register_name/2`, `unregister_name/1`,
+//! `re_register_name/2`, `set_lock/1,2`, `del_lock/1,2`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -85,7 +117,17 @@
 mod decoding;
 mod encoding;
 mod error;
+mod types;
 
-pub use decoding::{parse_registered_names_reply, parse_whereis_name_reply};
-pub use encoding::{RpcEnvelope, encode_registered_names_call, encode_whereis_name_call};
+pub use decoding::{
+    parse_del_lock_reply, parse_re_register_name_reply, parse_register_name_reply,
+    parse_registered_names_reply, parse_set_lock_reply, parse_unregister_name_reply,
+    parse_whereis_name_reply,
+};
+pub use encoding::{
+    RpcEnvelope, encode_del_lock_call, encode_del_lock_nodes_call, encode_re_register_name_call,
+    encode_register_name_call, encode_registered_names_call, encode_set_lock_call,
+    encode_set_lock_nodes_call, encode_unregister_name_call, encode_whereis_name_call,
+};
 pub use error::GlobalError;
+pub use types::LockId;

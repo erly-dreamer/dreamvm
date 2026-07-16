@@ -15,7 +15,7 @@ use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_symbols::Pid;
 
-use erly_global_tokio::{ClosedReason, GlobalClient, GlobalClientError};
+use erly_global_tokio::{ClosedReason, GlobalClient, GlobalClientError, LockId};
 
 fn atom(s: &str) -> erly_symbols::Atom {
     erly_symbols::Atom::from_utf8(s.as_bytes()).expect("test atom fits the OTP cap")
@@ -119,6 +119,85 @@ async fn whereis_name_with_tuple_name_argument() {
     assert!(result.is_none());
 }
 
+/// `register_name` with `yes` decodes to `Ok(true)`.
+#[tokio::test]
+async fn register_name_yes_reply_returns_true() {
+    let live = build_live(vec![atom_term("yes")]);
+    let result = live
+        .register_name(atom_term("my_name"), make_pid())
+        .await
+        .expect("register_name");
+    assert!(result);
+}
+
+/// `register_name` with `no` decodes to `Ok(false)`.
+#[tokio::test]
+async fn register_name_no_reply_returns_false() {
+    let live = build_live(vec![atom_term("no")]);
+    let result = live
+        .register_name(atom_term("my_name"), make_pid())
+        .await
+        .expect("register_name");
+    assert!(!result);
+}
+
+/// `unregister_name` with `ok` decodes to `Ok(())`.
+#[tokio::test]
+async fn unregister_name_ok_reply_returns_unit() {
+    let live = build_live(vec![atom_term("ok")]);
+    live.unregister_name(atom_term("my_name"))
+        .await
+        .expect("unregister_name");
+}
+
+/// `re_register_name` with `yes` decodes to `Ok(())`.
+#[tokio::test]
+async fn re_register_name_yes_reply_returns_unit() {
+    let live = build_live(vec![atom_term("yes")]);
+    live.re_register_name(atom_term("my_name"), make_pid())
+        .await
+        .expect("re_register_name");
+}
+
+/// `set_lock` with `true` decodes to `Ok(true)`.
+#[tokio::test]
+async fn set_lock_true_reply_returns_true() {
+    let live = build_live(vec![atom_term("true")]);
+    let id = LockId::new(atom_term("my_resource"), atom_term("me"));
+    let result = live.set_lock(id).await.expect("set_lock");
+    assert!(result);
+}
+
+/// `set_lock_nodes` with `false` decodes to `Ok(false)`.
+#[tokio::test]
+async fn set_lock_nodes_false_reply_returns_false() {
+    let live = build_live(vec![atom_term("false")]);
+    let id = LockId::new(atom_term("my_resource"), atom_term("me"));
+    let result = live
+        .set_lock_nodes(id, vec![])
+        .await
+        .expect("set_lock_nodes");
+    assert!(!result);
+}
+
+/// `del_lock` with `true` decodes to `Ok(())`.
+#[tokio::test]
+async fn del_lock_true_reply_returns_unit() {
+    let live = build_live(vec![atom_term("true")]);
+    let id = LockId::new(atom_term("my_resource"), atom_term("me"));
+    live.del_lock(id).await.expect("del_lock");
+}
+
+/// `del_lock_nodes` with `true` decodes to `Ok(())`.
+#[tokio::test]
+async fn del_lock_nodes_true_reply_returns_unit() {
+    let live = build_live(vec![atom_term("true")]);
+    let id = LockId::new(atom_term("my_resource"), atom_term("me"));
+    live.del_lock_nodes(id, vec![])
+        .await
+        .expect("del_lock_nodes");
+}
+
 // ---------------------------------------------------------------------------
 // Malformed reply paths
 // ---------------------------------------------------------------------------
@@ -153,6 +232,69 @@ async fn whereis_name_other_atom_reply_is_unexpected_reply() {
     let reply = atom_term("badrpc");
     let live = build_live(vec![reply]);
     let err = live.whereis_name(atom_term("x")).await.unwrap_err();
+    assert!(
+        matches!(err, GlobalClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `register_name` with a non-yes/no atom surfaces as `UnexpectedReply`.
+#[tokio::test]
+async fn register_name_bad_reply_is_unexpected_reply() {
+    let live = build_live(vec![atom_term("maybe")]);
+    let err = live
+        .register_name(atom_term("x"), make_pid())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, GlobalClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `unregister_name` with a non-`ok` atom surfaces as `UnexpectedReply`.
+#[tokio::test]
+async fn unregister_name_bad_reply_is_unexpected_reply() {
+    let live = build_live(vec![atom_term("yes")]);
+    let err = live.unregister_name(atom_term("x")).await.unwrap_err();
+    assert!(
+        matches!(err, GlobalClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `re_register_name` with a non-`yes` atom surfaces as `UnexpectedReply`.
+#[tokio::test]
+async fn re_register_name_bad_reply_is_unexpected_reply() {
+    let live = build_live(vec![atom_term("no")]);
+    let err = live
+        .re_register_name(atom_term("x"), make_pid())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, GlobalClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `set_lock` with a non-boolean atom surfaces as `UnexpectedReply`.
+#[tokio::test]
+async fn set_lock_bad_reply_is_unexpected_reply() {
+    let live = build_live(vec![atom_term("maybe")]);
+    let id = LockId::new(atom_term("r"), atom_term("me"));
+    let err = live.set_lock(id).await.unwrap_err();
+    assert!(
+        matches!(err, GlobalClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `del_lock` with a non-`true` atom surfaces as `UnexpectedReply`.
+#[tokio::test]
+async fn del_lock_bad_reply_is_unexpected_reply() {
+    let live = build_live(vec![atom_term("false")]);
+    let id = LockId::new(atom_term("r"), atom_term("me"));
+    let err = live.del_lock(id).await.unwrap_err();
     assert!(
         matches!(err, GlobalClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"

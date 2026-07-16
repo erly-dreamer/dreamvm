@@ -10,12 +10,21 @@
 //! integration tests live in `erly-global-blocking`.
 
 use erly_etf::Term;
-use erly_global::{GlobalError, parse_registered_names_reply, parse_whereis_name_reply};
+use erly_global::{
+    GlobalError, parse_del_lock_reply, parse_re_register_name_reply, parse_register_name_reply,
+    parse_registered_names_reply, parse_set_lock_reply, parse_unregister_name_reply,
+    parse_whereis_name_reply,
+};
 use erly_otp_harness::mock::{atom, atom_term, proper_list};
 use erly_symbols::Pid;
 
 const REGISTERED_NAMES: &str = "global:registered_names";
 const WHEREIS_NAME: &str = "global:whereis_name";
+const REGISTER_NAME: &str = "global:register_name";
+const UNREGISTER_NAME: &str = "global:unregister_name";
+const RE_REGISTER_NAME: &str = "global:re_register_name";
+const SET_LOCK: &str = "global:set_lock/1";
+const DEL_LOCK: &str = "global:del_lock/1";
 
 fn make_pid() -> Pid {
     Pid::new(atom("nonode@nohost"), 0, 0, 1)
@@ -198,6 +207,133 @@ fn whereis_name_pid_and_undefined_are_only_ok_shapes() {
     assert!(r3.is_err());
 }
 
+// ---------------------------------------------------------------------------
+// register_name
+// ---------------------------------------------------------------------------
+
+#[test]
+fn register_name_yes_returns_true() {
+    let reply = atom_term("yes");
+    let result = parse_register_name_reply(reply, REGISTER_NAME).expect("register_name");
+    assert!(result);
+}
+
+#[test]
+fn register_name_no_returns_false() {
+    let reply = atom_term("no");
+    let result = parse_register_name_reply(reply, REGISTER_NAME).expect("register_name");
+    assert!(!result);
+}
+
+#[test]
+fn register_name_other_atom_is_unexpected_reply() {
+    let reply = atom_term("maybe");
+    let err = parse_register_name_reply(reply, REGISTER_NAME).expect_err("should fail");
+    assert!(
+        matches!(err, GlobalError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn register_name_non_atom_is_unexpected_reply() {
+    let reply = Term::SmallInteger(1);
+    let err = parse_register_name_reply(reply, REGISTER_NAME).expect_err("should fail");
+    assert!(matches!(err, GlobalError::UnexpectedReply { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// unregister_name
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unregister_name_ok_returns_unit() {
+    let reply = atom_term("ok");
+    parse_unregister_name_reply(reply, UNREGISTER_NAME).expect("unregister_name");
+}
+
+#[test]
+fn unregister_name_other_atom_is_unexpected_reply() {
+    let reply = atom_term("yes");
+    let err = parse_unregister_name_reply(reply, UNREGISTER_NAME).expect_err("should fail");
+    assert!(
+        matches!(err, GlobalError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// re_register_name
+// ---------------------------------------------------------------------------
+
+#[test]
+fn re_register_name_yes_returns_unit() {
+    let reply = atom_term("yes");
+    parse_re_register_name_reply(reply, RE_REGISTER_NAME).expect("re_register_name");
+}
+
+#[test]
+fn re_register_name_no_is_unexpected_reply() {
+    // re_register_name/2 never returns `no` per the OTP -spec; a decoder
+    // seeing it anyway must not silently accept it.
+    let reply = atom_term("no");
+    let err = parse_re_register_name_reply(reply, RE_REGISTER_NAME).expect_err("should fail");
+    assert!(
+        matches!(err, GlobalError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// set_lock
+// ---------------------------------------------------------------------------
+
+#[test]
+fn set_lock_true_returns_true() {
+    let reply = atom_term("true");
+    let result = parse_set_lock_reply(reply, SET_LOCK).expect("set_lock");
+    assert!(result);
+}
+
+#[test]
+fn set_lock_false_returns_false() {
+    let reply = atom_term("false");
+    let result = parse_set_lock_reply(reply, SET_LOCK).expect("set_lock");
+    assert!(!result);
+}
+
+#[test]
+fn set_lock_other_atom_is_unexpected_reply() {
+    let reply = atom_term("maybe");
+    let err = parse_set_lock_reply(reply, SET_LOCK).expect_err("should fail");
+    assert!(
+        matches!(err, GlobalError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// del_lock
+// ---------------------------------------------------------------------------
+
+#[test]
+fn del_lock_true_returns_unit() {
+    let reply = atom_term("true");
+    parse_del_lock_reply(reply, DEL_LOCK).expect("del_lock");
+}
+
+#[test]
+fn del_lock_false_is_unexpected_reply() {
+    // del_lock/1,2 never returns `false` per the OTP -spec (`'true'`
+    // literal type); a decoder seeing it anyway must not silently accept.
+    let reply = atom_term("false");
+    let err = parse_del_lock_reply(reply, DEL_LOCK).expect_err("should fail");
+    assert!(
+        matches!(err, GlobalError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
 // ===========================================================================
 // BadRpc detection -- every parse_*_reply must surface GlobalError::BadRpc
 // before attempting shape-level decoding.
@@ -263,4 +399,84 @@ fn whereis_name_badrpc_exit_preserves_reason() {
         panic!("expected BadRpc");
     };
     assert_eq!(*got, reason);
+}
+
+#[test]
+fn register_name_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_register_name_reply(reply, REGISTER_NAME).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            GlobalError::BadRpc {
+                call: "global:register_name",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn unregister_name_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_unregister_name_reply(reply, UNREGISTER_NAME).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            GlobalError::BadRpc {
+                call: "global:unregister_name",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn re_register_name_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_re_register_name_reply(reply, RE_REGISTER_NAME).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            GlobalError::BadRpc {
+                call: "global:re_register_name",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn set_lock_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_set_lock_reply(reply, SET_LOCK).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            GlobalError::BadRpc {
+                call: "global:set_lock/1",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn del_lock_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_del_lock_reply(reply, DEL_LOCK).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            GlobalError::BadRpc {
+                call: "global:del_lock/1",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
 }

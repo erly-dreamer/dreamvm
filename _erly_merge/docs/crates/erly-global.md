@@ -9,18 +9,33 @@ supported BEAM, so no version asymmetry within our range)
 
 ## What this crate is
 
-The sans-io codec for the query-only surface of the OTP `global`
-name-registration module:
+The sans-io codec for the query and mutation surface of the OTP
+`global` name-registration module:
 
 - `global:registered_names/0` -- list of all globally-registered
   names in the cluster.
 - `global:whereis_name/1` -- the pid currently registered under a
   given name, or `undefined`.
+- `global:register_name/2` -- associates a name with a pid
+  cluster-wide (`yes`/`no`).
+- `global:unregister_name/1` -- removes a name (always `ok`).
+- `global:re_register_name/2` -- atomically re-associates a name
+  with a (possibly different) pid (always `yes`).
+- `global:set_lock/1,2` -- acquires a cluster-wide lock identified
+  by `{ResourceId, LockRequesterId}` (`boolean()`).
+- `global:del_lock/1,2` -- releases the lock (always `true`).
 
 This crate owns the wire encoders, the reply decoders, the typed
 reply shapes, and the codec error type. Pure functions over
 `erly_etf::Term`; no I/O, no connection management, no
 `Adapter`.
+
+`register_name/2` and `re_register_name/2` use OTP's default
+conflict-resolution fun internally (`fun random_exit_name/3`,
+executed on the *peer* node) -- no fun crosses the RPC wire, so
+both are legitimately callable over RPC even though the 3-arity
+forms (explicit `Resolve` fun) are out of domain. See *Out of
+scope*.
 
 Two caller profiles compose against this surface:
 
@@ -42,7 +57,20 @@ References:
 
 - `~/github/erlang/otp/lib/kernel/src/global.erl`:
   - `whereis_name/1` spec lines 380-383 (`-doc` block at 376-379)
-  - `registered_names/0` spec lines 530-535
+  - `registered_names/0` spec lines 531-532
+  - `register_name/2` spec lines 399-402; `register_name/3` spec
+    lines 448-451 (out of domain, explicit `Resolve` fun)
+  - `unregister_name/1` spec lines 485-486
+  - `re_register_name/2` spec lines 503-506; `re_register_name/3`
+    spec lines 515-518 (out of domain, explicit `Resolve` fun)
+  - `set_lock/1` spec lines 580-582; `set_lock/2` spec lines
+    588-591; `set_lock/3` (explicit `Retries`, not exposed here)
+    spec lines 626-630
+  - `del_lock/1` spec lines 652-653; `del_lock/2` spec lines
+    658-660
+  - `id()` lock-identity type, line 577
+  - `register_name_external/2,3` marked `-doc false` lines 552, 556;
+    `unregister_name_external/1` marked `-doc false` line 572
   - Public export list lines 131-140
   - `info/0` marked `-doc false` line 711
 - `~/github/erlang/otp/lib/kernel/doc/references/global.md` --
@@ -56,12 +84,24 @@ References:
 // Encoders -- one per BIF.
 pub fn encode_registered_names_call() -> RpcEnvelope;
 pub fn encode_whereis_name_call(name: Term) -> RpcEnvelope;
+pub fn encode_register_name_call(name: Term, pid: Pid) -> RpcEnvelope;
+pub fn encode_unregister_name_call(name: Term) -> RpcEnvelope;
+pub fn encode_re_register_name_call(name: Term, pid: Pid) -> RpcEnvelope;
+pub fn encode_set_lock_call(id: LockId) -> RpcEnvelope;
+pub fn encode_set_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelope;
+pub fn encode_del_lock_call(id: LockId) -> RpcEnvelope;
+pub fn encode_del_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelope;
 
 pub struct RpcEnvelope {
     pub module: Atom,
     pub function: Atom,
     pub args: Term,            // proper list or Nil
     pub label: &'static str,   // diagnostic; not on the wire
+}
+
+pub struct LockId {
+    pub resource_id: Term,
+    pub requester_id: Term,
 }
 
 // Decoders -- one per reply shape.
@@ -72,6 +112,26 @@ pub fn parse_registered_names_reply(
 pub fn parse_whereis_name_reply(
     term: Term, call: &'static str,
 ) -> Result<Option<Pid>, GlobalError>;
+
+pub fn parse_register_name_reply(
+    term: Term, call: &'static str,
+) -> Result<bool, GlobalError>;
+
+pub fn parse_unregister_name_reply(
+    term: Term, call: &'static str,
+) -> Result<(), GlobalError>;
+
+pub fn parse_re_register_name_reply(
+    term: Term, call: &'static str,
+) -> Result<(), GlobalError>;
+
+pub fn parse_set_lock_reply(
+    term: Term, call: &'static str,
+) -> Result<bool, GlobalError>;
+
+pub fn parse_del_lock_reply(
+    term: Term, call: &'static str,
+) -> Result<(), GlobalError>;
 ```
 
 ### Name representation
@@ -118,6 +178,14 @@ The former `RpcEncode` variant is gone: `Rpc::new` is
 infallible (`LocalCaller::creation` is `NonZeroU32`; ADR 0012),
 so the encode path cannot fail.
 
+Every mutation decoder reuses these same two variants -- no new
+error variants were added for `register_name`, `unregister_name`,
+`re_register_name`, `set_lock`, or `del_lock`. Each decoder's
+success shape is either a `bool` (`register_name`, `set_lock`) or
+`()` for an always-single-atom reply (`unregister_name`,
+`re_register_name`, `del_lock`); a reply outside that shape is
+`UnexpectedReply`, same as the query decoders.
+
 The earlier draft of this doc also listed a `DecodePid`
 variant carrying a `TermDescription`. That variant was
 speculative -- the OTP wire shape returns a bare `pid()` or
@@ -145,23 +213,32 @@ deletes. Dropped before ship.
    is backed by an ETS `select` (`global.erl` line 534-535);
    ETS table-scan order is unspecified. Callers that need a
    stable ordering sort at the call site.
+5. **`register_name/2` and `re_register_name/2` never send a
+   fun.** Both use OTP's default conflict-resolution fun
+   (`fun random_exit_name/3`) internally, resolved and executed
+   entirely on the *peer* node -- the encoder never puts a
+   `Term::Fun` (or anything resembling one) on the wire. This is
+   what makes the 2-arity forms legitimately RPC-callable while
+   the 3-arity forms (explicit `Resolve` fun, chosen by the
+   *caller*) are not: a caller-supplied Rust closure cannot be
+   serialised as an Erlang fun and shipped across the dist
+   channel.
+6. **`unregister_name/1`, `re_register_name/2`, and `del_lock/1,2`
+   always succeed.** Their OTP return types are single literal
+   atoms (`ok`, `yes`, `true` respectively), not `boolean()` or a
+   variant set -- the decoders reject any other atom as
+   `UnexpectedReply` rather than silently accepting drift.
+7. **`set_lock/1,2` can block the RPC round trip indefinitely.**
+   Both arities default `Retries` to `infinity`
+   (`global.erl::set_lock/1,2`), so `false` is not reachable
+   through them in practice; a contested lock blocks until
+   acquired or the peer node goes down. `parse_set_lock_reply`
+   still honours both wire values (`true`/`false`) per the OTP
+   `boolean()` type rather than assuming `false` is unreachable
+   -- only the two shipped *encoders* impose the `infinity`
+   default, not the decoder.
 
 ## Out of scope
-
-### Known gaps (in-domain, not yet implemented)
-
-Tracked in `docs/process/backlog.md` under "BIF codec mutation
-gap." The `Status: ready` claim is in tension with these gaps.
-
-- **Name registration.** `register_name/2,3`,
-  `unregister_name/1`, `re_register_name/2,3`,
-  `register_name_external/2,3`, `unregister_name_external/1`.
-  Same module, same RPC codec shape as the shipped query BIFs.
-  The `erly-supervisor` precedent ships mutation BIFs in its
-  codec. No engineering blocker.
-- **Locking.** `set_lock/1,2,3`, `del_lock/1,2`. Same codec
-  shape (encode args, send RPC, parse boolean reply). No
-  engineering blocker.
 
 ### Out of domain
 
@@ -169,6 +246,26 @@ gap." The `Status: ready` claim is in tension with these gaps.
   and the four blocking-only error variants live in
   `erly-global-blocking`. ADR 0017 split that surface out so the
   sans-io property is preserved by construction.
+- **`register_name/3` and `re_register_name/3`.** Take an
+  explicit `Resolve :: method()` fun chosen by the *caller*
+  (`register_name/3` spec lines 448-451; `re_register_name/3`
+  spec lines 515-518). *Engineering reason:* serialising a Rust
+  closure as an Erlang fun across the dist channel is not
+  supported (same barrier as `trans/2,3,4` below and as
+  `erly-anchor`'s streaming-cleanup deferral). The 2-arity forms
+  (OTP's default resolver, resolved peer-side) are shipped
+  instead -- see *What this crate is*.
+- **`register_name_external/2,3` and `unregister_name_external/1`.**
+  Marked `-doc false` (`global.erl` lines 552, 556, 572) --
+  undocumented internal API for registering names on behalf of
+  non-Erlang C-nodes that have no `global_name_server` of their
+  own (the surrounding comment block describes the external-node
+  bookkeeping this exists for). *Engineering reason:* the
+  facility's entire purpose is representing a peer that is not a
+  BEAM node running our dist protocol, which is outside this
+  toolbox's "talk to a live BEAM node over dist" domain -- same
+  class of exclusion as `info/0` below, plus the `-doc false`
+  signal that OTP itself does not consider this public API.
 - **`trans/2,3,4`.** Transaction primitive that takes a `fun()`
   argument. *Engineering reason:* serialising a Rust closure as
   an Erlang fun across the dist channel is not supported (same
@@ -208,23 +305,30 @@ gap." The `Status: ready` claim is in tension with these gaps.
 
 ## Definition of done for v0.1
 
-- Both encoders return correctly-shaped `RpcEnvelope`s per the
-  OTP source citations above.
-- Both decoders implemented.
+- All nine encoders return correctly-shaped `RpcEnvelope`s per
+  the OTP source citations above.
+- All seven decoders implemented.
 - Encoder unit tests pin the module / function / args shape
-  (`tests/encoding.rs`).
-- Decoder unit tests cover happy + malformed paths
+  (`tests/encoding.rs`), including the lock-id tuple shape and
+  the `Nodes` list encoding (non-empty and empty -> `Nil`).
+- Decoder unit tests cover happy + malformed + `BadRpc` paths
   (`tests/decoding.rs`), including the `undefined`-atom
-  `whereis_name` path.
+  `whereis_name` path and the always-single-atom mutation
+  replies (`unregister_name`, `re_register_name`, `del_lock`)
+  rejecting any atom other than their one legal reply.
 - Differential oracle (ADR 0008 + ADR 0017): committed at
   `crates/erly-global/tests/fixtures/global_oracle.toml`,
   generated by `cargo xtask gen-global-oracle`. The probe starts
   one real OTP peer via `peer`, registers four names with distinct
   term shapes (two atoms, one tuple, one integer) via
-  `global:register_name/2`, and captures 6 scenarios covering all
+  `global:register_name/2`, spawns a fresh peer-local pid per
+  mutation scenario, and captures 12 scenarios covering all
   distinct decoder branches (`Vec<Term>` non-empty list for
   `registered_names`; `Some(Pid)` for present atom/tuple/integer
-  names; `None` for the `undefined` sentinel). Oracle test at
+  names; `None` for the `undefined` sentinel;
+  `register_name` `true`/`false`; `unregister_name`,
+  `re_register_name`, `del_lock` always-atom replies; `set_lock`
+  `true` uncontested). Oracle test at
   `crates/erly-global/tests/oracle.rs`, runs by default.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`;
   same-layer DAG over `erly-rpc` per ADR 0009 (no
@@ -258,37 +362,49 @@ expectations.
 
 ## Test strategy
 
-- **Unit tests of decoders** (`tests/decoding.rs`, 20 tests):
+- **Unit tests of decoders** (`tests/decoding.rs`, 38 tests):
   construct reply `Term` values directly and call `parse_*_reply`
-  functions; assert typed results and per-error-variant shape.
-  Sans-io; no `Adapter`, no `GlobalClient`.
-- **Unit tests of encoders** (`tests/encoding.rs`, 12 tests): call
+  functions; assert typed results and per-error-variant shape,
+  including a `BadRpc`-detection test per decoder. Sans-io; no
+  `Adapter`, no `GlobalClient`.
+- **Unit tests of encoders** (`tests/encoding.rs`, 35 tests): call
   `encode_*_call` and assert the `(module, function, args)`
-  shape directly. Sans-io.
+  shape directly, including the lock-id 2-tuple shape and the
+  `Nodes` list encoding. Sans-io.
+- **Unit tests of `LockId`** (`src/types.rs`, 2 tests): the
+  `{ResourceId, LockRequesterId}` tuple encoding and `Clone`/`Eq`.
 - **Blocking-driven invariants** (in `erly-global-blocking::
   tests::lifecycle` / `reply_unwrapping`): mock-adapter tests
   cover lifecycle invariants and reply-shape envelopes for
-  each BIF.
+  each BIF, query and mutation alike.
 - **Real-OTP integration** (in `erly-global-blocking::tests::
   realotp`): end-to-end against an `OtpFixture` ephemeral
   node. The realotp test registers a known name globally,
-  queries `whereis_name` and `registered_names`, and asserts
-  the expected shape. The `-blocking` crate inherits oracle
-  discipline per ADR 0016 (adapter-crate carve-out).
+  queries `whereis_name` and `registered_names`, then drives the
+  mutation round trip: `unregister_name` the boot-registered
+  name, `register_name` it fresh under a new name (`true`),
+  `register_name` again on the now-taken name (`false`),
+  `re_register_name`, `unregister_name` again, and an
+  uncontested `set_lock`/`del_lock` pair. The `-blocking` crate
+  inherits oracle discipline per ADR 0016 (adapter-crate
+  carve-out).
 - **Differential oracle** (`tests/oracle.rs`, 1 test): decodes the
   committed `global_oracle.toml` bytes via erly-etf, feeds each
-  entry through `parse_registered_names_reply` or
-  `parse_whereis_name_reply`, and asserts typed shape. Pid
-  identity assertions are self-consistent against the captured
-  bytes (not byte-equal across regenerations). Runs by default;
-  no live OTP required at test time.
+  entry through the matching `parse_*_reply` function, and
+  asserts typed shape. Pid identity assertions are self-consistent
+  against the captured bytes (not byte-equal across
+  regenerations). Runs by default; no live OTP required at test
+  time.
 - **Round-trip property tests** (`tests/proptest_round_trip.rs`,
   3 tests):
   proptest generators for arbitrary name-term lists
   (`registered_names`) and arbitrary `Pid`/`undefined` values
   (`whereis_name`); assert that `build_term(x) |> parse_*_reply`
   recovers `x` unchanged. Covers the full legal input space, not
-  just the hand-curated unit-test cases.
+  just the hand-curated unit-test cases. Scoped to the two query
+  decoders (pre-existing); the mutation decoders' reply space is
+  small enough (a handful of fixed atoms) that the hand-curated
+  unit tests in `tests/decoding.rs` already cover it exhaustively.
 - **Inline error tests** (`src/error.rs`, 2 tests):
   `GlobalError` display and derive correctness.
 
@@ -322,8 +438,39 @@ foundation-tier for the `global` codec.
   `erly-symbols`, `erly-etf`, and `erly-rpc`. Same-layer
   DAG over `erly-rpc` per ADR 0009. The live sibling pulls
   in the dist stack.
-- **Two BIFs, two decoders -- not collapsed.** Unlike `erly-pg`'s
-  `get_members` / `get_local_members` sharing a wire shape,
-  `registered_names` (list of terms) and `whereis_name`
-  (`pid() | undefined`) are distinct shapes. Two
-  pure-function decoders, no aliasing.
+- **Seven BIFs, seven decoders -- not collapsed.** Unlike
+  `erly-pg`'s `get_members` / `get_local_members` sharing a wire
+  shape, every `global` reply shape here is distinct: list of
+  terms, pid-or-undefined, `yes`/`no`, always-`ok`, always-`yes`,
+  `boolean()`, always-`true`. Seven pure-function decoders, no
+  aliasing.
+- **`register_name` returns a plain `bool`, not an outcome
+  enum.** Unlike `erly-pg`'s `LeaveOutcome` (which names two
+  distinct atoms, `ok`/`not_joined`), `register_name`'s
+  `yes`/`no` maps cleanly onto success/failure with no
+  additional semantic to name -- `true` reads as "registered"
+  without ceremony. `set_lock` follows the same reasoning:
+  `true`/`false` is "acquired"/"not acquired", nothing more to
+  distinguish.
+- **`unregister_name`, `re_register_name`, and `del_lock` decode
+  to `()`, not `bool`.** Their OTP return types are single
+  literal atoms (`ok`, `yes`, `true`), not `boolean()` -- there
+  is no second legal value to distinguish, so `()` on success
+  (any other atom is `UnexpectedReply`) matches
+  `persistent_term:put/2`'s precedent rather than manufacturing
+  a boolean with only one reachable value.
+- **`LockId` is a plain struct, not a tuple alias.** `{ResourceId,
+  LockRequesterId}` is positional and easy to transpose by
+  accident (`LockId::new(requester, resource)` compiles and is
+  wrong); named fields (`resource_id`, `requester_id`) make the
+  argument order self-documenting at the call site. Matches the
+  existing preference for named types over raw tuples in public
+  signatures elsewhere in the workspace.
+- **`Vec<NodeName>`, not `Vec<Atom>`, for `set_lock`/`del_lock`'s
+  `Nodes` argument.** `NodeName` is the workspace's validated
+  node-identifier type (`erly-symbols`); encoding accepts it
+  directly and converts to `Atom` internally
+  (`node_name_to_atom`), so callers do not have to know that
+  `node()` is wire-represented as an atom. The conversion cannot
+  fail: `NodeName`'s 255-codepoint cap matches `Atom::from_utf8`'s
+  cap by construction (documented on `NodeName` itself).

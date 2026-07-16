@@ -2,16 +2,21 @@
 %%! -noshell
 %% global_probe.erl -- Erlang side of the erly-global differential oracle.
 %%
-%% Pins the `global:registered_names/0` and `global:whereis_name/1` BIF
-%% decoders against the real OTP runtime.
+%% Pins the `global` query BIF decoders (`registered_names/0`,
+%% `whereis_name/1`) and the mutation BIF decoders (`register_name/2`,
+%% `unregister_name/1`, `re_register_name/2`, `set_lock/1`, `del_lock/1`)
+%% against the real OTP runtime.
 %%
 %% Architecture:
 %%   The probe starts one real OTP peer node via the `peer` module. Before
 %%   running scenarios it compiles and loads a long-lived looper module
 %%   (`oracle_looper`) on the peer so that `global:register_name/2` can
 %%   register real pids (not escript closures, which are unavailable on the
-%%   peer). Three names are registered on the peer with distinct term shapes
-%%   (atom, tuple, integer) so the read-side BIFs return non-trivial results.
+%%   peer). Four names are registered on the peer with distinct term shapes
+%%   (two atoms, one tuple, one integer) so the read-side BIFs return
+%%   non-trivial results. Mutation scenarios spawn a fresh peer-local pid
+%%   per scenario via `oracle_looper:start/0` so they do not disturb the
+%%   query-scenario registrations above.
 %%
 %%   For each scenario:
 %%     1. Invokes the declared BIF via rpc:call(PeerNode, ...) so the raw
@@ -33,6 +38,19 @@
 %%                                 (tuple name; returns Pid)
 %%     whereis_name_integer    -- global:whereis_name(42)
 %%                                 (integer name; returns Pid)
+%%     register_name_new       -- global:register_name(mut_register_new, Pid)
+%%                                 (fresh name/pid pair; returns `yes`)
+%%     register_name_taken     -- global:register_name(oracle_alpha, Pid)
+%%                                 (name already registered to a different
+%%                                 pid; returns `no`)
+%%     unregister_name         -- global:unregister_name(mut_unregister_target)
+%%                                 (registers, then unregisters; returns `ok`)
+%%     re_register_name        -- global:re_register_name(mut_re_register_target, Pid)
+%%                                 (fresh name/pid pair; returns `yes`)
+%%     set_lock                -- global:set_lock({mut_lock_resource, mut_lock_requester})
+%%                                 (uncontested; returns `true`)
+%%     del_lock                -- global:del_lock({mut_del_lock_resource, mut_del_lock_requester})
+%%                                 (set then deleted; returns `true`)
 %%
 %%   call_arg: the name to look up, or `-` when unused.
 %%
@@ -120,7 +138,40 @@ invoke_bif(PeerNode, "whereis_name_tuple", _) ->
 invoke_bif(PeerNode, "whereis_name_integer", _) ->
     rpc:call(PeerNode, global, whereis_name, [42]);
 invoke_bif(PeerNode, "whereis_name_beta", _) ->
-    rpc:call(PeerNode, global, whereis_name, [oracle_beta]).
+    rpc:call(PeerNode, global, whereis_name, [oracle_beta]);
+invoke_bif(PeerNode, "register_name_new", _) ->
+    %% Fresh name, pid holds no other global name -> yes.
+    Pid = spawn_peer_local(PeerNode),
+    rpc:call(PeerNode, global, register_name, [mut_register_new, Pid]);
+invoke_bif(PeerNode, "register_name_taken", _) ->
+    %% oracle_alpha is already registered to a different pid (setup_names)
+    %% -> no.
+    Pid = spawn_peer_local(PeerNode),
+    rpc:call(PeerNode, global, register_name, [oracle_alpha, Pid]);
+invoke_bif(PeerNode, "unregister_name", _) ->
+    %% Register a throwaway name, then remove it -> ok.
+    Pid = spawn_peer_local(PeerNode),
+    yes = rpc:call(PeerNode, global, register_name, [mut_unregister_target, Pid]),
+    rpc:call(PeerNode, global, unregister_name, [mut_unregister_target]);
+invoke_bif(PeerNode, "re_register_name", _) ->
+    %% Fresh name; re_register_name always returns yes, registered or not.
+    Pid = spawn_peer_local(PeerNode),
+    rpc:call(PeerNode, global, re_register_name, [mut_re_register_target, Pid]);
+invoke_bif(PeerNode, "set_lock", _) ->
+    %% Uncontested lock acquires immediately -> true.
+    rpc:call(PeerNode, global, set_lock, [{mut_lock_resource, mut_lock_requester}]);
+invoke_bif(PeerNode, "del_lock", _) ->
+    %% Set the lock first (not itself the captured reply), then delete it
+    %% -> true.
+    true = rpc:call(PeerNode, global, set_lock,
+                     [{mut_del_lock_resource, mut_del_lock_requester}]),
+    rpc:call(PeerNode, global, del_lock, [{mut_del_lock_resource, mut_del_lock_requester}]).
+
+%% Spawn a fresh long-lived pid local to the peer node via the preloaded
+%% `oracle_looper` module. Local (not escript-side) so it crosses the dist
+%% boundary cleanly for `register_name`/`re_register_name`.
+spawn_peer_local(PeerNode) ->
+    rpc:call(PeerNode, oracle_looper, start, []).
 
 %% -- Module compilation helpers --------------------------------------------
 

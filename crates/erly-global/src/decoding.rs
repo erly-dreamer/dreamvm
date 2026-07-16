@@ -3,10 +3,19 @@
 //! Entry points:
 //! - [`parse_registered_names_reply`]: decodes `registered_names()` list.
 //! - [`parse_whereis_name_reply`]: decodes `whereis_name(Name)` pid-or-undefined.
+//! - [`parse_register_name_reply`]: decodes `register_name(Name, Pid)`
+//!   `yes`/`no` to `bool`.
+//! - [`parse_unregister_name_reply`]: decodes `unregister_name(Name)`;
+//!   always the literal atom `ok`.
+//! - [`parse_re_register_name_reply`]: decodes `re_register_name(Name, Pid)`;
+//!   always the literal atom `yes`.
+//! - [`parse_set_lock_reply`]: decodes `set_lock/1,2` `boolean()` reply.
+//! - [`parse_del_lock_reply`]: decodes `del_lock/1,2`; always the literal
+//!   atom `true`.
 //!
-//! The two BIFs have distinct wire shapes (list-of-terms vs pid-or-atom);
-//! no decoder aliasing. The `undefined` atom reply from `whereis_name`
-//! maps to `Ok(None)`, not an error.
+//! Each decoder has a distinct wire shape; no decoder aliasing. The
+//! `undefined` atom reply from `whereis_name` maps to `Ok(None)`, not an
+//! error.
 
 use erly_etf::Term;
 use erly_rpc::is_badrpc;
@@ -80,6 +89,150 @@ pub fn parse_whereis_name_reply(
         // Name not registered; OTP returns the literal atom `undefined`.
         Term::Atom(ref a) if a.as_str() == "undefined" => Ok(None),
         // Any other reply is a shape we don't understand.
+        other => Err(GlobalError::UnexpectedReply {
+            call,
+            term: Box::new(other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// register_name
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `global:register_name(Name, Pid)`.
+///
+/// OTP returns the atom `yes` on success or `no` on failure (the name is
+/// already registered, or `Pid` is already registered under a different
+/// name) -- `global.erl::register_name/3` lines 452-466, the registrar
+/// `Fun`'s two branches. Decoded to `true` / `false` respectively.
+///
+/// Reference: `lib/kernel/src/global.erl::register_name/2` spec,
+/// lines 399-402.
+pub fn parse_register_name_reply(term: Term, call: &'static str) -> Result<bool, GlobalError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(GlobalError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match term {
+        Term::Atom(ref a) if a.as_str() == "yes" => Ok(true),
+        Term::Atom(ref a) if a.as_str() == "no" => Ok(false),
+        other => Err(GlobalError::UnexpectedReply {
+            call,
+            term: Box::new(other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// unregister_name
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `global:unregister_name(Name)`.
+///
+/// OTP always returns the literal atom `ok`, whether or not `Name` was
+/// registered (`global.erl::unregister_name/1` lines 487-500).
+///
+/// Reference: `lib/kernel/src/global.erl::unregister_name/1` spec,
+/// lines 485-486.
+pub fn parse_unregister_name_reply(term: Term, call: &'static str) -> Result<(), GlobalError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(GlobalError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match term {
+        Term::Atom(ref a) if a.as_str() == "ok" => Ok(()),
+        other => Err(GlobalError::UnexpectedReply {
+            call,
+            term: Box::new(other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// re_register_name
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `global:re_register_name(Name, Pid)`.
+///
+/// OTP always returns the literal atom `yes`
+/// (`global.erl::re_register_name/3` lines 519-528 -- the registrar `Fun`
+/// unconditionally returns `yes`, no `no` branch).
+///
+/// Reference: `lib/kernel/src/global.erl::re_register_name/2` spec,
+/// lines 503-506.
+pub fn parse_re_register_name_reply(term: Term, call: &'static str) -> Result<(), GlobalError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(GlobalError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match term {
+        Term::Atom(ref a) if a.as_str() == "yes" => Ok(()),
+        other => Err(GlobalError::UnexpectedReply {
+            call,
+            term: Box::new(other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// set_lock
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `global:set_lock/1,2`.
+///
+/// OTP's declared return type is `boolean()` (`global.erl` lines 580-582
+/// and 588-591), but both arities default `Retries` to `infinity`, so in
+/// practice the call blocks until the lock is acquired; `false` is only
+/// reachable through the explicit-`Retries` arity 3, which this codec does
+/// not expose. The decoder still honours both wire values per the OTP
+/// type rather than assuming `false` is unreachable.
+///
+/// Reference: `lib/kernel/src/global.erl::set_lock/1` spec, lines 580-582;
+/// `set_lock/2` spec, lines 588-591.
+pub fn parse_set_lock_reply(term: Term, call: &'static str) -> Result<bool, GlobalError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(GlobalError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match term {
+        Term::Atom(ref a) if a.as_str() == "true" => Ok(true),
+        Term::Atom(ref a) if a.as_str() == "false" => Ok(false),
+        other => Err(GlobalError::UnexpectedReply {
+            call,
+            term: Box::new(other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// del_lock
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `global:del_lock/1,2`.
+///
+/// OTP always returns the literal atom `true`
+/// (`global.erl::del_lock/2` lines 661-664).
+///
+/// Reference: `lib/kernel/src/global.erl::del_lock/1` spec, lines 652-653;
+/// `del_lock/2` spec, lines 658-660.
+pub fn parse_del_lock_reply(term: Term, call: &'static str) -> Result<(), GlobalError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(GlobalError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match term {
+        Term::Atom(ref a) if a.as_str() == "true" => Ok(()),
         other => Err(GlobalError::UnexpectedReply {
             call,
             term: Box::new(other),

@@ -8,8 +8,18 @@
 //! tests live in `erly-global-blocking`.
 
 use erly_etf::Term;
-use erly_global::{RpcEnvelope, encode_registered_names_call, encode_whereis_name_call};
-use erly_otp_harness::mock::atom_term;
+use erly_global::{
+    LockId, RpcEnvelope, encode_del_lock_call, encode_del_lock_nodes_call,
+    encode_re_register_name_call, encode_register_name_call, encode_registered_names_call,
+    encode_set_lock_call, encode_set_lock_nodes_call, encode_unregister_name_call,
+    encode_whereis_name_call,
+};
+use erly_otp_harness::mock::{atom, atom_term};
+use erly_symbols::{NodeName, Pid};
+
+fn make_pid() -> Pid {
+    Pid::new(atom("nonode@nohost"), 0, 0, 1)
+}
 
 fn extract_list_elements(t: &Term) -> &[Term] {
     match t {
@@ -120,5 +130,220 @@ fn rpc_envelope_is_clone() {
 #[test]
 fn whereis_name_rpc_envelope_is_clone() {
     let env: RpcEnvelope = encode_whereis_name_call(atom_term("foo"));
+    let _clone = env.clone();
+}
+
+// ---------------------------------------------------------------------------
+// register_name
+// ---------------------------------------------------------------------------
+
+#[test]
+fn register_name_module_and_function() {
+    let env = encode_register_name_call(atom_term("my_name"), make_pid());
+    assert_eq!(env.module.as_str(), "global");
+    assert_eq!(env.function.as_str(), "register_name");
+}
+
+#[test]
+fn register_name_args_is_list_with_name_and_pid() {
+    let name = atom_term("my_server");
+    let pid = make_pid();
+    let env = encode_register_name_call(name.clone(), pid.clone());
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 2, "register_name takes 2 args (name, pid)");
+    assert_eq!(elems[0], name);
+    assert_eq!(elems[1], Term::Pid(pid));
+}
+
+#[test]
+fn register_name_label() {
+    let env = encode_register_name_call(atom_term("x"), make_pid());
+    assert_eq!(env.label, "global:register_name");
+}
+
+// ---------------------------------------------------------------------------
+// unregister_name
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unregister_name_module_and_function() {
+    let env = encode_unregister_name_call(atom_term("my_name"));
+    assert_eq!(env.module.as_str(), "global");
+    assert_eq!(env.function.as_str(), "unregister_name");
+}
+
+#[test]
+fn unregister_name_args_is_list_with_name() {
+    let name = atom_term("my_server");
+    let env = encode_unregister_name_call(name.clone());
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 1, "unregister_name takes 1 arg (name)");
+    assert_eq!(elems[0], name);
+}
+
+#[test]
+fn unregister_name_label() {
+    let env = encode_unregister_name_call(atom_term("x"));
+    assert_eq!(env.label, "global:unregister_name");
+}
+
+// ---------------------------------------------------------------------------
+// re_register_name
+// ---------------------------------------------------------------------------
+
+#[test]
+fn re_register_name_module_and_function() {
+    let env = encode_re_register_name_call(atom_term("my_name"), make_pid());
+    assert_eq!(env.module.as_str(), "global");
+    assert_eq!(env.function.as_str(), "re_register_name");
+}
+
+#[test]
+fn re_register_name_args_is_list_with_name_and_pid() {
+    let name = atom_term("my_server");
+    let pid = make_pid();
+    let env = encode_re_register_name_call(name.clone(), pid.clone());
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 2, "re_register_name takes 2 args (name, pid)");
+    assert_eq!(elems[0], name);
+    assert_eq!(elems[1], Term::Pid(pid));
+}
+
+#[test]
+fn re_register_name_label() {
+    let env = encode_re_register_name_call(atom_term("x"), make_pid());
+    assert_eq!(env.label, "global:re_register_name");
+}
+
+// ---------------------------------------------------------------------------
+// set_lock / del_lock
+// ---------------------------------------------------------------------------
+
+fn sample_lock_id() -> LockId {
+    LockId::new(atom_term("my_resource"), atom_term("me"))
+}
+
+fn extract_tuple_elements(t: &Term) -> &[Term] {
+    match t {
+        Term::Tuple(elems) => elems.as_slice(),
+        other => panic!("expected tuple, got {other:?}"),
+    }
+}
+
+#[test]
+fn set_lock_module_and_function() {
+    let env = encode_set_lock_call(sample_lock_id());
+    assert_eq!(env.module.as_str(), "global");
+    assert_eq!(env.function.as_str(), "set_lock");
+}
+
+#[test]
+fn set_lock_args_is_list_with_id_tuple() {
+    let id = sample_lock_id();
+    let env = encode_set_lock_call(id.clone());
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 1, "set_lock/1 takes 1 arg (id)");
+    let id_elems = extract_tuple_elements(&elems[0]);
+    assert_eq!(id_elems.len(), 2);
+    assert_eq!(id_elems[0], id.resource_id);
+    assert_eq!(id_elems[1], id.requester_id);
+}
+
+#[test]
+fn set_lock_label_is_arity_1() {
+    let env = encode_set_lock_call(sample_lock_id());
+    assert_eq!(env.label, "global:set_lock/1");
+}
+
+#[test]
+fn set_lock_nodes_module_and_function() {
+    let nodes = vec![NodeName::parse("peer@127.0.0.1").expect("valid node name")];
+    let env = encode_set_lock_nodes_call(sample_lock_id(), nodes);
+    assert_eq!(env.module.as_str(), "global");
+    assert_eq!(env.function.as_str(), "set_lock");
+}
+
+#[test]
+fn set_lock_nodes_args_is_list_with_id_and_node_list() {
+    let id = sample_lock_id();
+    let nodes = vec![
+        NodeName::parse("peer1@127.0.0.1").expect("valid node name"),
+        NodeName::parse("peer2@127.0.0.1").expect("valid node name"),
+    ];
+    let env = encode_set_lock_nodes_call(id, nodes);
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 2, "set_lock/2 takes 2 args (id, nodes)");
+    let node_elems = extract_list_elements(&elems[1]);
+    assert_eq!(node_elems.len(), 2);
+    assert_eq!(node_elems[0], atom_term("peer1@127.0.0.1"));
+    assert_eq!(node_elems[1], atom_term("peer2@127.0.0.1"));
+}
+
+#[test]
+fn set_lock_nodes_empty_list_is_nil() {
+    let env = encode_set_lock_nodes_call(sample_lock_id(), vec![]);
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems[1], Term::Nil, "empty Nodes must encode as Nil");
+}
+
+#[test]
+fn set_lock_nodes_label_is_arity_2() {
+    let env = encode_set_lock_nodes_call(sample_lock_id(), vec![]);
+    assert_eq!(env.label, "global:set_lock/2");
+}
+
+#[test]
+fn del_lock_module_and_function() {
+    let env = encode_del_lock_call(sample_lock_id());
+    assert_eq!(env.module.as_str(), "global");
+    assert_eq!(env.function.as_str(), "del_lock");
+}
+
+#[test]
+fn del_lock_args_is_list_with_id_tuple() {
+    let id = sample_lock_id();
+    let env = encode_del_lock_call(id.clone());
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 1, "del_lock/1 takes 1 arg (id)");
+    let id_elems = extract_tuple_elements(&elems[0]);
+    assert_eq!(id_elems[0], id.resource_id);
+    assert_eq!(id_elems[1], id.requester_id);
+}
+
+#[test]
+fn del_lock_label_is_arity_1() {
+    let env = encode_del_lock_call(sample_lock_id());
+    assert_eq!(env.label, "global:del_lock/1");
+}
+
+#[test]
+fn del_lock_nodes_module_and_function() {
+    let nodes = vec![NodeName::parse("peer@127.0.0.1").expect("valid node name")];
+    let env = encode_del_lock_nodes_call(sample_lock_id(), nodes);
+    assert_eq!(env.module.as_str(), "global");
+    assert_eq!(env.function.as_str(), "del_lock");
+}
+
+#[test]
+fn del_lock_nodes_args_is_list_with_id_and_node_list() {
+    let id = sample_lock_id();
+    let nodes = vec![NodeName::parse("peer@127.0.0.1").expect("valid node name")];
+    let env = encode_del_lock_nodes_call(id, nodes);
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 2, "del_lock/2 takes 2 args (id, nodes)");
+    let node_elems = extract_list_elements(&elems[1]);
+    assert_eq!(node_elems.len(), 1);
+    assert_eq!(node_elems[0], atom_term("peer@127.0.0.1"));
+}
+
+#[test]
+fn del_lock_nodes_label_is_arity_2() {
+    let env = encode_del_lock_nodes_call(sample_lock_id(), vec![]);
+    assert_eq!(env.label, "global:del_lock/2");
+}
+
+#[test]
+fn register_name_rpc_envelope_is_clone() {
+    let env: RpcEnvelope = encode_register_name_call(atom_term("x"), make_pid());
     let _clone = env.clone();
 }

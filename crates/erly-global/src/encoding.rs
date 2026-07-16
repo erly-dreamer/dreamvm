@@ -4,13 +4,32 @@
 //!
 //! - [`encode_registered_names_call`] (`global:registered_names()`)
 //! - [`encode_whereis_name_call`] (`global:whereis_name(Name)`)
+//! - [`encode_register_name_call`] (`global:register_name(Name, Pid)`)
+//! - [`encode_unregister_name_call`] (`global:unregister_name(Name)`)
+//! - [`encode_re_register_name_call`] (`global:re_register_name(Name, Pid)`)
+//! - [`encode_set_lock_call`] (`global:set_lock(Id)`)
+//! - [`encode_set_lock_nodes_call`] (`global:set_lock(Id, Nodes)`)
+//! - [`encode_del_lock_call`] (`global:del_lock(Id)`)
+//! - [`encode_del_lock_nodes_call`] (`global:del_lock(Id, Nodes)`)
 //!
-//! Both always encode the exact arity defined in OTP's `global` module.
-//! Names are arbitrary `term()` per the OTP type definition; callers
-//! pass `Term` directly.
+//! All encoders always encode the exact arity defined in OTP's `global`
+//! module. Names are arbitrary `term()` per the OTP type definition;
+//! callers pass `Term` directly.
+//!
+//! ## `register_name/2` and `re_register_name/2`: no fun crosses the wire
+//!
+//! `register_name/3` and `re_register_name/3` take an explicit `Resolve`
+//! conflict-resolution fun (`global.erl` lines 448, 515) and are out of
+//! domain: a Rust closure cannot be serialised as an Erlang fun across the
+//! dist channel. The 2-arity forms shipped here use OTP's default resolver
+//! (`fun random_exit_name/3`) internally on the *peer* node -- the fun
+//! never crosses the RPC boundary, so `register_name/2` and
+//! `re_register_name/2` are legitimately callable over RPC.
 
 use erly_etf::Term;
-use erly_symbols::Atom;
+use erly_symbols::{Atom, NodeName, Pid};
+
+use crate::types::LockId;
 
 pub use erly_rpc::RpcEnvelope;
 
@@ -54,6 +73,136 @@ pub fn encode_whereis_name_call(name: Term) -> RpcEnvelope {
     }
 }
 
+/// Encode a `global:register_name(Name, Pid)` envelope.
+///
+/// Reply is `yes` (registration succeeded) or `no` (the name is already
+/// registered, or `Pid` is already registered under a different name).
+/// Decoded by [`crate::parse_register_name_reply`] to `true` / `false`.
+///
+/// Uses OTP's default conflict-resolution fun internally -- see the module
+/// docs for why no fun crosses the wire.
+///
+/// Reference: `lib/kernel/src/global.erl::register_name/2` spec,
+/// lines 399-402.
+pub fn encode_register_name_call(name: Term, pid: Pid) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("global"),
+        function: Atom::known("register_name"),
+        args: list2(name, Term::Pid(pid)),
+        label: "global:register_name",
+    }
+}
+
+/// Encode a `global:unregister_name(Name)` envelope.
+///
+/// Reply is always the literal atom `ok`, whether or not `Name` was
+/// registered (`global.erl::unregister_name/1` lines 487-500: both the
+/// already-unregistered short-circuit and the multi-call removal path
+/// return `ok`). Decoded by [`crate::parse_unregister_name_reply`] to `()`.
+///
+/// Reference: `lib/kernel/src/global.erl::unregister_name/1` spec,
+/// lines 485-486.
+pub fn encode_unregister_name_call(name: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("global"),
+        function: Atom::known("unregister_name"),
+        args: list1(name),
+        label: "global:unregister_name",
+    }
+}
+
+/// Encode a `global:re_register_name(Name, Pid)` envelope.
+///
+/// Reply is always the literal atom `yes`
+/// (`global.erl::re_register_name/3` lines 519-528: the registrar `Fun`
+/// unconditionally returns `yes`, with no `no` branch). Decoded by
+/// [`crate::parse_re_register_name_reply`] to `()`.
+///
+/// Uses OTP's default conflict-resolution fun internally, same as
+/// [`encode_register_name_call`] -- see the module docs for why no fun
+/// crosses the wire.
+///
+/// Reference: `lib/kernel/src/global.erl::re_register_name/2` spec,
+/// lines 503-506.
+pub fn encode_re_register_name_call(name: Term, pid: Pid) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("global"),
+        function: Atom::known("re_register_name"),
+        args: list2(name, Term::Pid(pid)),
+        label: "global:re_register_name",
+    }
+}
+
+/// Encode a `global:set_lock(Id)` envelope (arity 1: `Nodes` defaults to
+/// `[node() | nodes()]`, computed on the peer node executing the call).
+///
+/// Reply is `boolean()`: `true` once the lock is acquired. Arity 1
+/// defaults `Retries` to `infinity`
+/// (`global.erl::set_lock/1` lines 580-582 delegates to
+/// `set_lock(Id, Nodes, infinity, 1)`), so in practice this call blocks
+/// until the lock is acquired or the peer node goes down -- `false` is
+/// only reachable through the explicit-`Retries` arity 3, which this codec
+/// does not expose. Size the client's RPC timeout accordingly, or expect a
+/// contested lock to surface as a timeout rather than `Ok(false)`.
+///
+/// Reference: `lib/kernel/src/global.erl::set_lock/1` spec, lines 580-582.
+pub fn encode_set_lock_call(id: LockId) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("global"),
+        function: Atom::known("set_lock"),
+        args: list1(id.to_term()),
+        label: "global:set_lock/1",
+    }
+}
+
+/// Encode a `global:set_lock(Id, Nodes)` envelope (arity 2: explicit node
+/// set; `Retries` still defaults to `infinity`).
+///
+/// Same blocking caveat as [`encode_set_lock_call`]: `Retries` is not
+/// exposed at this arity, so the call blocks until the lock is acquired or
+/// the peer node goes down.
+///
+/// Reference: `lib/kernel/src/global.erl::set_lock/2` spec, lines 588-591.
+pub fn encode_set_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("global"),
+        function: Atom::known("set_lock"),
+        args: list2(id.to_term(), node_list(nodes)),
+        label: "global:set_lock/2",
+    }
+}
+
+/// Encode a `global:del_lock(Id)` envelope (arity 1: `Nodes` defaults to
+/// `[node() | nodes()]`).
+///
+/// Reply is always the literal atom `true`
+/// (`global.erl::del_lock/2` lines 661-664). Decoded by
+/// [`crate::parse_del_lock_reply`] to `()`.
+///
+/// Reference: `lib/kernel/src/global.erl::del_lock/1` spec, lines 652-653.
+pub fn encode_del_lock_call(id: LockId) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("global"),
+        function: Atom::known("del_lock"),
+        args: list1(id.to_term()),
+        label: "global:del_lock/1",
+    }
+}
+
+/// Encode a `global:del_lock(Id, Nodes)` envelope (arity 2: explicit node
+/// set).
+///
+/// Reference: `lib/kernel/src/global.erl::del_lock/2` spec, lines 658-660
+/// (body implementing the always-`true` reply at lines 661-664).
+pub fn encode_del_lock_nodes_call(id: LockId, nodes: Vec<NodeName>) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("global"),
+        function: Atom::known("del_lock"),
+        args: list2(id.to_term(), node_list(nodes)),
+        label: "global:del_lock/2",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -64,4 +213,37 @@ fn list1(elem: Term) -> Term {
         elements: vec![elem],
         tail: Box::new(Term::Nil),
     }
+}
+
+/// Build a two-element proper list.
+fn list2(a: Term, b: Term) -> Term {
+    Term::List {
+        elements: vec![a, b],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Build a proper list of node-name atoms from `[node()]` per OTP's
+/// `Nodes :: [node()]` type.
+///
+/// `NodeName`'s 255-codepoint cap matches `Atom::from_utf8`'s cap exactly
+/// (`node_name.rs` documents the invariant: "a node name must fit in an
+/// Atom"), so the conversion cannot fail for any valid `NodeName`.
+fn node_list(nodes: Vec<NodeName>) -> Term {
+    if nodes.is_empty() {
+        return Term::Nil;
+    }
+    let elements = nodes
+        .into_iter()
+        .map(|n| Term::Atom(node_name_to_atom(n)))
+        .collect();
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn node_name_to_atom(n: NodeName) -> Atom {
+    Atom::from_utf8(n.as_str().as_bytes())
+        .expect("NodeName's 255-codepoint cap matches Atom::from_utf8's cap")
 }

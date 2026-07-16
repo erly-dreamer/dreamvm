@@ -1,5 +1,7 @@
 # global_oracle.toml -- committed differential oracle for
-# erly-global's BIF decoders (registered_names, whereis_name).
+# erly-global's BIF decoders (registered_names, whereis_name,
+# register_name, unregister_name, re_register_name, set_lock,
+# del_lock).
 #
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-global-oracle
@@ -25,28 +27,64 @@ reply_hex = "836c00000004612a770b6f7261636c655f62657461770c6f7261636c655f616c706
 description = "whereis_name atom name oracle_alpha returns Some Pid"
 bif = "whereis_name_present"
 call_arg = "-"
-reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e3100000056000000006a21e612"
+reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e3100000056000000006a5905f3"
 
 [[entry]]
 description = "whereis_name atom name oracle_beta returns Some Pid"
 bif = "whereis_name_beta"
 call_arg = "-"
-reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e3100000059000000006a21e612"
+reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e3100000059000000006a5905f3"
 
 [[entry]]
 description = "whereis_name tuple name returns Some Pid"
 bif = "whereis_name_tuple"
 call_arg = "-"
-reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e310000005c000000006a21e612"
+reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e310000005c000000006a5905f3"
 
 [[entry]]
 description = "whereis_name integer name returns Some Pid"
 bif = "whereis_name_integer"
 call_arg = "-"
-reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e310000005f000000006a21e612"
+reply_hex = "83587718676c5f6f7261636c655f70656572403132372e302e302e310000005f000000006a5905f3"
 
 [[entry]]
 description = "whereis_name absent name returns undefined sentinel"
 bif = "whereis_name_absent"
 call_arg = "-"
 reply_hex = "837709756e646566696e6564"
+
+[[entry]]
+description = "register_name fresh name and pid returns yes"
+bif = "register_name_new"
+call_arg = "-"
+reply_hex = "837703796573"
+
+[[entry]]
+description = "register_name already-taken name returns no"
+bif = "register_name_taken"
+call_arg = "-"
+reply_hex = "8377026e6f"
+
+[[entry]]
+description = "unregister_name removes a registered name and returns ok"
+bif = "unregister_name"
+call_arg = "-"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "re_register_name returns yes unconditionally"
+bif = "re_register_name"
+call_arg = "-"
+reply_hex = "837703796573"
+
+[[entry]]
+description = "set_lock on an uncontested resource returns true"
+bif = "set_lock"
+call_arg = "-"
+reply_hex = "83770474727565"
+
+[[entry]]
+description = "del_lock after set_lock returns true"
+bif = "del_lock"
+call_arg = "-"
+reply_hex = "83770474727565"

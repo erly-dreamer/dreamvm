@@ -3,15 +3,22 @@
 # Goal: one scenario per distinct decode branch in the global BIF decoder
 # surface. The probe registers four names with distinct term shapes
 # (two atoms, one tuple, one integer) so the read-side BIFs return
-# controlled, non-trivial results.
+# controlled, non-trivial results. Mutation scenarios each spawn a fresh
+# peer-local pid so they do not disturb the query scenarios above.
 #
 # Decoder branches covered:
-#   registered_names -> Vec<Term> non-empty (all four names visible)
-#   whereis_name     -> Some(Pid)  (atom name oracle_alpha present)
-#   whereis_name     -> Some(Pid)  (atom name oracle_beta present)
-#   whereis_name     -> None       (name oracle_absent not registered)
-#   whereis_name     -> Some(Pid)  (tuple name {oracle_tuple, 1} present)
-#   whereis_name     -> Some(Pid)  (integer name 42 present)
+#   registered_names   -> Vec<Term> non-empty (all four names visible)
+#   whereis_name       -> Some(Pid)  (atom name oracle_alpha present)
+#   whereis_name       -> Some(Pid)  (atom name oracle_beta present)
+#   whereis_name       -> None       (name oracle_absent not registered)
+#   whereis_name       -> Some(Pid)  (tuple name {oracle_tuple, 1} present)
+#   whereis_name       -> Some(Pid)  (integer name 42 present)
+#   register_name      -> true  (fresh name/pid pair -> yes)
+#   register_name      -> false (name already taken -> no)
+#   unregister_name    -> ()    (ok atom)
+#   re_register_name   -> ()    (yes atom)
+#   set_lock           -> true  (uncontested lock)
+#   del_lock           -> ()    (true atom)
 #
 # Fields:
 #   description  -- human-readable label (echoed back in the oracle)
@@ -58,4 +65,42 @@ call_arg    = "-"
 [[input]]
 description = "whereis_name absent name returns undefined sentinel"
 bif         = "whereis_name_absent"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# register_name / unregister_name / re_register_name
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "register_name fresh name and pid returns yes"
+bif         = "register_name_new"
+call_arg    = "-"
+
+[[input]]
+description = "register_name already-taken name returns no"
+bif         = "register_name_taken"
+call_arg    = "-"
+
+[[input]]
+description = "unregister_name removes a registered name and returns ok"
+bif         = "unregister_name"
+call_arg    = "-"
+
+[[input]]
+description = "re_register_name returns yes unconditionally"
+bif         = "re_register_name"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# set_lock / del_lock
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "set_lock on an uncontested resource returns true"
+bif         = "set_lock"
+call_arg    = "-"
+
+[[input]]
+description = "del_lock after set_lock returns true"
+bif         = "del_lock"
 call_arg    = "-"

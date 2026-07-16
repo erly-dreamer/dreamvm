@@ -61,6 +61,9 @@
 //!   [`GlobalClient::connect`] (standalone) or
 //!   [`GlobalClient::with_adapter`] (pre-existing transport).
 //! - **Query methods**: `registered_names`, `whereis_name`.
+//! - **Mutation methods**: `register_name`, `unregister_name`,
+//!   `re_register_name`, `set_lock` / `set_lock_nodes`, `del_lock` /
+//!   `del_lock_nodes`.
 //! - `close` - shuts down the connection.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
@@ -93,11 +96,16 @@ pub use erly_erldist_blocking::Adapter;
 pub use error::GlobalClientError;
 
 // Re-export the sans-io sibling's public surface so live-client callers
-// do not need a second dep just to name `GlobalError`, `RpcEnvelope`, or
-// the encode/decode functions. Per ADR 0017's API-stability commitment.
+// do not need a second dep just to name `GlobalError`, `RpcEnvelope`,
+// `LockId`, or the encode/decode functions. Per ADR 0017's API-stability
+// commitment.
 pub use erly_global::{
-    GlobalError, RpcEnvelope, encode_registered_names_call, encode_whereis_name_call,
-    parse_registered_names_reply, parse_whereis_name_reply,
+    GlobalError, LockId, RpcEnvelope, encode_del_lock_call, encode_del_lock_nodes_call,
+    encode_re_register_name_call, encode_register_name_call, encode_registered_names_call,
+    encode_set_lock_call, encode_set_lock_nodes_call, encode_unregister_name_call,
+    encode_whereis_name_call, parse_del_lock_reply, parse_re_register_name_reply,
+    parse_register_name_reply, parse_registered_names_reply, parse_set_lock_reply,
+    parse_unregister_name_reply, parse_whereis_name_reply,
 };
 
 // Re-export upstream dist / connection types callers compose with.

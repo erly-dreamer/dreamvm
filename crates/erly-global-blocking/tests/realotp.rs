@@ -8,10 +8,20 @@
 //! toolchain). If either binary is absent the harness skips the test
 //! gracefully.
 //!
+//! NOTE (BIF-codec-mutation-gap arc): this file's mutation round-trip
+//! (`register_name`/`unregister_name`/`re_register_name`/`set_lock`/
+//! `del_lock`, added alongside the query-only assertions below) has been
+//! written but NOT executed in this session -- running it requires
+//! spawning `epmd`/`erl`, which the implementing agent was instructed not
+//! to do. The orchestrator runs this serially with the other BEAM-backed
+//! gates.
+//!
 //! Per the scope doc Definition of done:
 //! - `registered_names()` -> contains `my_global_name`.
 //! - `whereis_name(my_global_name)` -> returns `Some(pid)`.
 //! - `whereis_name(erly_no_such_global_name_xyz)` -> returns `None`.
+//! - Mutation round-trip: `register_name` (yes then no), `unregister_name`,
+//!   `re_register_name`, `set_lock`/`del_lock`.
 //!
 //! The ephemeral node is started with an `-eval` expression that:
 //! 1. Spawns a long-lived process that blocks forever on `receive`.
@@ -25,7 +35,7 @@
 use std::time::Duration;
 
 use erly_etf::Term;
-use erly_global_blocking::{GlobalClient, GlobalClientError};
+use erly_global_blocking::{GlobalClient, GlobalClientError, LockId};
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, PollStep, SentinelStep, poll_until};
 use erly_symbols::Atom;
 
@@ -141,6 +151,93 @@ fn global_live_against_real_otp() {
         none_result.is_none(),
         "whereis_name for unknown name should return None"
     );
+
+    // -- mutation round-trip: register_name/unregister_name/
+    //    re_register_name/set_lock/del_lock --
+    //
+    // Reuses the already-registered `pid` (the boot-eval process
+    // globally registered under `my_global_name`). `register_name`
+    // rejects a (Name, Pid) pair whenever `Pid` already holds a
+    // different global name (`check_dupname`, `global.erl` lines
+    // 468-480) unless the `global_multi_name_action` kernel env var is
+    // `allow`; freeing the pid's only existing name first (via
+    // `unregister_name`) lets the `yes` path exercise for real rather
+    // than deterministically hitting `no`.
+    let live_pid = pid.expect("whereis_name(my_global_name) returned Some above");
+    let mutation_name = Term::Atom(Atom::known("erly_global_mutation_test_name"));
+
+    // Free the pid's only existing global name.
+    live.unregister_name(name_term.clone())
+        .expect("unregister_name(my_global_name)");
+    let freed = live
+        .whereis_name(name_term.clone())
+        .expect("whereis_name(my_global_name) after unregister");
+    assert!(
+        freed.is_none(),
+        "whereis_name should return None right after unregister_name"
+    );
+
+    // register_name: fresh name, pid holds no other names -> yes (true).
+    let registered = live
+        .register_name(mutation_name.clone(), live_pid.clone())
+        .expect("register_name(mutation_name)");
+    assert!(
+        registered,
+        "register_name should return true (yes) for a fresh name/pid pair"
+    );
+    let looked_up = live
+        .whereis_name(mutation_name.clone())
+        .expect("whereis_name(mutation_name)");
+    assert_eq!(
+        looked_up,
+        Some(live_pid.clone()),
+        "whereis_name should return the just-registered pid"
+    );
+
+    // register_name: name already registered to this pid -> no (false).
+    let re_registered = live
+        .register_name(mutation_name.clone(), live_pid.clone())
+        .expect("register_name(mutation_name) again");
+    assert!(
+        !re_registered,
+        "register_name should return false (no) when the name is already taken"
+    );
+
+    // re_register_name: always yes, re-affirms the same mapping.
+    live.re_register_name(mutation_name.clone(), live_pid.clone())
+        .expect("re_register_name(mutation_name)");
+    let still_there = live
+        .whereis_name(mutation_name.clone())
+        .expect("whereis_name(mutation_name) after re_register_name");
+    assert_eq!(
+        still_there,
+        Some(live_pid.clone()),
+        "re_register_name should keep the same pid registered"
+    );
+
+    // unregister_name: removes the mutation-test name.
+    live.unregister_name(mutation_name.clone())
+        .expect("unregister_name(mutation_name)");
+    let gone = live
+        .whereis_name(mutation_name)
+        .expect("whereis_name(mutation_name) after unregister_name");
+    assert!(
+        gone.is_none(),
+        "whereis_name should return None after unregister_name"
+    );
+
+    // set_lock / del_lock: an uncontested lock is acquired immediately
+    // (true) and released cleanly (always true -> Ok(())).
+    let lock_id = LockId::new(
+        Term::Atom(Atom::known("erly_global_realotp_lock")),
+        Term::Pid(live_pid),
+    );
+    let acquired = live.set_lock(lock_id.clone()).expect("set_lock");
+    assert!(
+        acquired,
+        "set_lock on an uncontested resource should return true immediately"
+    );
+    live.del_lock(lock_id).expect("del_lock");
 
     live.close();
 }

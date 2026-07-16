@@ -7,7 +7,11 @@ use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
 use erly_global::{
-    encode_registered_names_call, encode_whereis_name_call, parse_registered_names_reply,
+    LockId, encode_del_lock_call, encode_del_lock_nodes_call, encode_re_register_name_call,
+    encode_register_name_call, encode_registered_names_call, encode_set_lock_call,
+    encode_set_lock_nodes_call, encode_unregister_name_call, encode_whereis_name_call,
+    parse_del_lock_reply, parse_re_register_name_reply, parse_register_name_reply,
+    parse_registered_names_reply, parse_set_lock_reply, parse_unregister_name_reply,
     parse_whereis_name_reply,
 };
 use erly_rpc::Rpc;
@@ -16,11 +20,13 @@ use erly_symbols::{NodeName, Pid};
 
 use crate::error::GlobalClientError;
 
-/// A live connection to a remote BEAM node for querying `global` name
-/// registrations.
+/// A live connection to a remote BEAM node for `global` name
+/// registrations and locks.
 ///
-/// Wraps `global:registered_names/0` and `global:whereis_name/1` via the
-/// BEAM distribution protocol.
+/// Wraps the query BIFs (`global:registered_names/0`,
+/// `global:whereis_name/1`) and the mutation BIFs (`register_name/2`,
+/// `unregister_name/1`, `re_register_name/2`, `set_lock/1,2`,
+/// `del_lock/1,2`) via the BEAM distribution protocol.
 ///
 /// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
@@ -118,5 +124,113 @@ impl<A: Adapter> GlobalClient<A> {
     pub fn whereis_name(&mut self, name: Term) -> Result<Option<Pid>, GlobalClientError> {
         let reply = self.0.run_rpc(encode_whereis_name_call(name))?;
         parse_whereis_name_reply(reply, "global:whereis_name").map_err(Into::into)
+    }
+
+    // ----- register_name -----
+
+    /// Call `global:register_name(Name, Pid)`.
+    ///
+    /// Returns `Ok(true)` (`yes`) when the name was registered, or
+    /// `Ok(false)` (`no`) when the name or pid was already registered.
+    /// Uses OTP's default conflict-resolution fun internally; no fun
+    /// crosses the RPC wire (see [`erly_global::encode_register_name_call`]).
+    ///
+    /// Reference: `lib/kernel/src/global.erl::register_name/2` spec,
+    /// lines 399-402.
+    pub fn register_name(&mut self, name: Term, pid: Pid) -> Result<bool, GlobalClientError> {
+        let reply = self.0.run_rpc(encode_register_name_call(name, pid))?;
+        parse_register_name_reply(reply, "global:register_name").map_err(Into::into)
+    }
+
+    // ----- unregister_name -----
+
+    /// Call `global:unregister_name(Name)`.
+    ///
+    /// Always returns `Ok(())` on the `ok` reply, whether or not `Name`
+    /// was registered.
+    ///
+    /// Reference: `lib/kernel/src/global.erl::unregister_name/1` spec,
+    /// lines 485-486.
+    pub fn unregister_name(&mut self, name: Term) -> Result<(), GlobalClientError> {
+        let reply = self.0.run_rpc(encode_unregister_name_call(name))?;
+        parse_unregister_name_reply(reply, "global:unregister_name").map_err(Into::into)
+    }
+
+    // ----- re_register_name -----
+
+    /// Call `global:re_register_name(Name, Pid)`.
+    ///
+    /// Atomically re-associates `Name` with `Pid`. Always returns
+    /// `Ok(())` on the `yes` reply. Same default-resolver note as
+    /// [`register_name`](Self::register_name).
+    ///
+    /// Reference: `lib/kernel/src/global.erl::re_register_name/2` spec,
+    /// lines 503-506.
+    pub fn re_register_name(&mut self, name: Term, pid: Pid) -> Result<(), GlobalClientError> {
+        let reply = self.0.run_rpc(encode_re_register_name_call(name, pid))?;
+        parse_re_register_name_reply(reply, "global:re_register_name").map_err(Into::into)
+    }
+
+    // ----- set_lock -----
+
+    /// Call `global:set_lock(Id)` (arity 1: `Nodes` defaults to
+    /// `[node() | nodes()]` on the peer).
+    ///
+    /// **Blocks until the lock is acquired or the peer node goes down.**
+    /// This arity defaults `Retries` to `infinity`
+    /// (`global.erl::set_lock/1` lines 580-582), so `Ok(false)` is not
+    /// reachable in practice; a contested lock instead surfaces as
+    /// [`GlobalClientError::RpcTimeout`] once the client's per-call
+    /// timeout elapses. Size [`set_rpc_timeout`](Self::set_rpc_timeout)
+    /// accordingly before calling this.
+    ///
+    /// Reference: `lib/kernel/src/global.erl::set_lock/1` spec,
+    /// lines 580-582.
+    pub fn set_lock(&mut self, id: LockId) -> Result<bool, GlobalClientError> {
+        let reply = self.0.run_rpc(encode_set_lock_call(id))?;
+        parse_set_lock_reply(reply, "global:set_lock/1").map_err(Into::into)
+    }
+
+    /// Call `global:set_lock(Id, Nodes)` (arity 2: explicit node set).
+    ///
+    /// Same blocking caveat as [`set_lock`](Self::set_lock): `Retries`
+    /// still defaults to `infinity` at this arity.
+    ///
+    /// Reference: `lib/kernel/src/global.erl::set_lock/2` spec,
+    /// lines 588-591.
+    pub fn set_lock_nodes(
+        &mut self,
+        id: LockId,
+        nodes: Vec<NodeName>,
+    ) -> Result<bool, GlobalClientError> {
+        let reply = self.0.run_rpc(encode_set_lock_nodes_call(id, nodes))?;
+        parse_set_lock_reply(reply, "global:set_lock/2").map_err(Into::into)
+    }
+
+    // ----- del_lock -----
+
+    /// Call `global:del_lock(Id)` (arity 1: `Nodes` defaults to
+    /// `[node() | nodes()]` on the peer).
+    ///
+    /// Always returns `Ok(())` on the `true` reply.
+    ///
+    /// Reference: `lib/kernel/src/global.erl::del_lock/1` spec,
+    /// lines 652-653.
+    pub fn del_lock(&mut self, id: LockId) -> Result<(), GlobalClientError> {
+        let reply = self.0.run_rpc(encode_del_lock_call(id))?;
+        parse_del_lock_reply(reply, "global:del_lock/1").map_err(Into::into)
+    }
+
+    /// Call `global:del_lock(Id, Nodes)` (arity 2: explicit node set).
+    ///
+    /// Reference: `lib/kernel/src/global.erl::del_lock/2` spec,
+    /// lines 658-660.
+    pub fn del_lock_nodes(
+        &mut self,
+        id: LockId,
+        nodes: Vec<NodeName>,
+    ) -> Result<(), GlobalClientError> {
+        let reply = self.0.run_rpc(encode_del_lock_nodes_call(id, nodes))?;
+        parse_del_lock_reply(reply, "global:del_lock/2").map_err(Into::into)
     }
 }

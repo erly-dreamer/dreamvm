@@ -1,0 +1,82 @@
+//! Typed argument shapes for the `global` mutation BIFs.
+//!
+//! - [`LockId`] -- the `{ResourceId, LockRequesterId}` 2-tuple identifying
+//!   a `global` lock, used by `set_lock/1,2` and `del_lock/1,2`.
+//!
+//! No outcome enum is needed here (contrast `erly-pg`'s `LeaveOutcome`):
+//! `register_name/2` returns a plain `bool` (`yes` -> `true` / `no` ->
+//! `false`); `unregister_name/1` and `re_register_name/2` always return a
+//! single literal atom (`ok` / `yes` respectively) and decode to `()`;
+//! `set_lock/1,2` returns a plain `bool` (`boolean()` per the OTP spec);
+//! `del_lock/1,2` always returns the literal atom `true` and decodes to
+//! `()`. Only the lock identity itself earns a dedicated type.
+
+use erly_etf::Term;
+
+// ---------------------------------------------------------------------------
+// LockId
+// ---------------------------------------------------------------------------
+
+/// A lock id used by `global:set_lock/1,2,3` and `global:del_lock/1,2`.
+///
+/// Wraps the `{ResourceId, LockRequesterId}` 2-tuple per `global.erl`'s
+/// `id()` type (`-type id() :: {ResourceId :: term(), LockRequesterId ::
+/// term()}`, line 575). Both fields are arbitrary `term()`.
+///
+/// OTP's note (`global.erl` lines 620-625) warns against using `dist_ac`,
+/// `global`, `mnesia_adjust_log_writes`, or `mnesia_table_lock` as
+/// `resource_id` -- those names are reserved for OTP's own internal
+/// locking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockId {
+    /// The resource being locked.
+    pub resource_id: Term,
+    /// Identifies the lock holder (commonly a pid, but any term is legal
+    /// per the OTP type).
+    pub requester_id: Term,
+}
+
+impl LockId {
+    /// Construct a `LockId` from its two term fields.
+    pub fn new(resource_id: Term, requester_id: Term) -> Self {
+        Self {
+            resource_id,
+            requester_id,
+        }
+    }
+
+    /// Encode as the wire-shape `{ResourceId, LockRequesterId}` 2-tuple.
+    pub(crate) fn to_term(&self) -> Term {
+        Term::Tuple(vec![self.resource_id.clone(), self.requester_id.clone()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use erly_symbols::Atom;
+
+    #[test]
+    fn lock_id_to_term_is_two_tuple() {
+        let id = LockId::new(
+            Term::Atom(Atom::known("my_resource")),
+            Term::SmallInteger(1),
+        );
+        let t = id.to_term();
+        match t {
+            Term::Tuple(elems) => {
+                assert_eq!(elems.len(), 2);
+                assert_eq!(elems[0], Term::Atom(Atom::known("my_resource")));
+                assert_eq!(elems[1], Term::SmallInteger(1));
+            }
+            other => panic!("expected tuple, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lock_id_clone_and_eq() {
+        let a = LockId::new(Term::Atom(Atom::known("r")), Term::Atom(Atom::known("me")));
+        let b = a.clone();
+        assert_eq!(a, b);
+    }
+}

@@ -15,6 +15,10 @@
 //!   {oracle_tuple, 1}   -- tuple name -> Pid
 //!   42                  -- integer name -> Pid
 //!
+//! Mutation scenarios (`register_name`, `unregister_name`,
+//! `re_register_name`, `set_lock`, `del_lock`) each spawn a fresh
+//! peer-local pid so they do not disturb the registrations above.
+//!
 //! Pid identity in `whereis_name` replies is run-specific. Assertions check
 //! TYPED shape (Pid variant present, fields valid) and self-consistency with
 //! the captured bytes -- not byte-equal pids across regenerations.
@@ -24,7 +28,11 @@
 //! See ADR 0008 for the oracle discipline.
 
 use erly_etf::{Term, decode_with_prefix};
-use erly_global::{parse_registered_names_reply, parse_whereis_name_reply};
+use erly_global::{
+    parse_del_lock_reply, parse_re_register_name_reply, parse_register_name_reply,
+    parse_registered_names_reply, parse_set_lock_reply, parse_unregister_name_reply,
+    parse_whereis_name_reply,
+};
 
 const ORACLE_TOML: &str = include_str!("fixtures/global_oracle.toml");
 
@@ -89,6 +97,12 @@ fn global_decoders_match_otp() {
             "whereis_name_tuple" => assert_whereis_name_present(entry, reply),
             "whereis_name_integer" => assert_whereis_name_present(entry, reply),
             "whereis_name_absent" => assert_whereis_name_absent(entry, reply),
+            "register_name_new" => assert_register_name(entry, reply, true),
+            "register_name_taken" => assert_register_name(entry, reply, false),
+            "unregister_name" => assert_unregister_name(entry, reply),
+            "re_register_name" => assert_re_register_name(entry, reply),
+            "set_lock" => assert_set_lock(entry, reply),
+            "del_lock" => assert_del_lock(entry, reply),
             other => panic!("unknown bif in oracle entry: {other:?}"),
         }
     }
@@ -187,4 +201,56 @@ fn assert_whereis_name_absent(entry: &Entry, reply: Term) {
         "{}: whereis_name for absent name must return None, got {result:?}",
         entry.description
     );
+}
+
+fn assert_register_name(entry: &Entry, reply: Term, expected: bool) {
+    let call = "global:register_name";
+    let result = parse_register_name_reply(reply, call).unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_register_name_reply failed: {e:?}",
+            entry.description
+        )
+    });
+    assert_eq!(
+        result, expected,
+        "{}: register_name outcome must be {expected}",
+        entry.description
+    );
+}
+
+fn assert_unregister_name(entry: &Entry, reply: Term) {
+    let call = "global:unregister_name";
+    parse_unregister_name_reply(reply, call).unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_unregister_name_reply failed: {e:?}",
+            entry.description
+        )
+    });
+}
+
+fn assert_re_register_name(entry: &Entry, reply: Term) {
+    let call = "global:re_register_name";
+    parse_re_register_name_reply(reply, call).unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_re_register_name_reply failed: {e:?}",
+            entry.description
+        )
+    });
+}
+
+fn assert_set_lock(entry: &Entry, reply: Term) {
+    let call = "global:set_lock/1";
+    let result = parse_set_lock_reply(reply, call)
+        .unwrap_or_else(|e| panic!("{}: parse_set_lock_reply failed: {e:?}", entry.description));
+    assert!(
+        result,
+        "{}: set_lock on an uncontested resource must return true",
+        entry.description
+    );
+}
+
+fn assert_del_lock(entry: &Entry, reply: Term) {
+    let call = "global:del_lock/1";
+    parse_del_lock_reply(reply, call)
+        .unwrap_or_else(|e| panic!("{}: parse_del_lock_reply failed: {e:?}", entry.description));
 }

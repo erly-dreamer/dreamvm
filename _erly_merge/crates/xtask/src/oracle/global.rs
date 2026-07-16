@@ -4,7 +4,10 @@
 //! the `peer` module. Before running scenarios it compiles and loads a
 //! long-lived looper module (`oracle_looper`) on the peer, then registers four
 //! names with distinct term shapes (two atoms, one tuple, one integer) via
-//! `global:register_name/2`.
+//! `global:register_name/2`. Mutation scenarios (`register_name`,
+//! `unregister_name`, `re_register_name`, `set_lock`, `del_lock`) each spawn
+//! a fresh peer-local pid via `oracle_looper:start/0` so they do not disturb
+//! the query-scenario registrations.
 //!
 //! For each scenario the probe:
 //!
@@ -109,7 +112,9 @@ pub fn gen_global_oracle() -> Result<(), String> {
 
     let header = format!(
         "# global_oracle.toml -- committed differential oracle for\n\
-         # erly-global's BIF decoders (registered_names, whereis_name).\n\
+         # erly-global's BIF decoders (registered_names, whereis_name,\n\
+         # register_name, unregister_name, re_register_name, set_lock,\n\
+         # del_lock).\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-global-oracle\n\
