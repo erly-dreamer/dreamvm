@@ -8,15 +8,13 @@ Peer-OTP: 26.0+ (inherits from `erly-system-info`)
 
 ## What this crate is
 
-The blocking client half of ADR 0017's sans-io / -live pair for
-the VM-wide introspection BIFs. Pairs with `erly-system-info`
-(the sans-io codec, layer 4); this crate owns the
-connection-driving wrapper:
-
-This crate is the blocking client of the `erly-system-info`
-capability per ADR 0029. The tokio sibling
-`erly-system-info-tokio` is Wave 4 work. Both share the same
-wire shape and method names.
+The blocking client of the `erly-system-info` capability per
+ADR 0029 (which broadened ADR 0017's sans-io / -blocking split:
+every capability ships as a sans-io codec, a `-blocking` client,
+and a `-tokio` client). Pairs with `erly-system-info` (the
+sans-io codec, layer 4); this crate owns the connection-driving
+wrapper. The tokio sibling `erly-system-info-tokio` shipped in
+Wave 4 and shares the same wire shape and method names.
 
 See `docs/stewardship/capability-family-shape.md` for the
 cross-crate shape conventions (entry points, BadRpc lifting,
