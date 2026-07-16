@@ -6,10 +6,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use erly_dets::DetsObject;
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::Atom;
 
-use crate::cstruct::{Cstruct, Schema, Storage};
+use crate::cstruct::{Cstruct, Schema, Storage, TableType};
 use crate::dcd::parse_dcd_for;
 use crate::dcl::{DclOp, parse_dcl_for};
 use crate::disc_only::parse_disc_only_for;
@@ -94,6 +94,7 @@ impl MnesiaDirectory {
         };
 
         Ok(TableView::DiscCopies {
+            table_type: cstruct.table_type,
             records,
             ops,
             dcl_recovery,
@@ -141,6 +142,12 @@ pub struct DirectoryState {
 pub enum TableView {
     RamCopies,
     DiscCopies {
+        /// The table's storage semantics (`set`, `bag`, or
+        /// `ordered_set`), from the schema `#cstruct{}`. Drives the
+        /// DCL replay fold in [`TableView::current_state`]:
+        /// `set`/`ordered_set` replace a same-key record on write,
+        /// while `bag` accumulates distinct objects per key.
+        table_type: TableType,
         records: Vec<Term>,
         ops: Vec<DclOp>,
         /// Best-effort DCL recovery, mirroring OTP's `dcd2ets/2`
@@ -161,6 +168,212 @@ pub enum TableView {
         backend: Atom,
         nodes: Vec<Atom>,
     },
+}
+
+impl TableView {
+    /// The table's current committed records: the snapshot a tool
+    /// inspecting the directory expects first.
+    ///
+    /// For `disc_copies` this folds the DCL redo-log ops
+    /// ([`DiscCopies::ops`](TableView::DiscCopies)) over the DCD
+    /// snapshot ([`DiscCopies::records`](TableView::DiscCopies)),
+    /// mirroring OTP's `mnesia_log:dcd2ets/2` + `load_dcl/2`
+    /// (`mnesia_log.erl:942-994`): the DCD is loaded first, then the
+    /// DCL replays write / delete / delete_object / update_counter /
+    /// clear_table ops in on-disk order. The raw `records` and `ops`
+    /// remain available on the variant for audit-trail callers; this
+    /// method is the collapsed current-state view.
+    ///
+    /// Table-type semantics follow mnesia: `set` and `ordered_set`
+    /// replace a same-key record on write; `bag` accumulates distinct
+    /// objects per key. The record key is the tuple element at slot 2
+    /// (0-based index 1), mnesia's fixed `keypos`.
+    ///
+    /// `disc_only_copies` returns the stored objects directly (a DETS
+    /// table has no DCL, so the objects are already the committed
+    /// snapshot). `ram_copies` and `external_copies` hold no on-disk
+    /// state and return an empty vector.
+    ///
+    /// Ordering: `set` / `bag` return records in a deterministic
+    /// first-seen order (mnesia's hash storage leaves intra-table
+    /// order unspecified). `ordered_set` records are *not* yet sorted
+    /// by key term order -- that awaits an oracle-backed
+    /// `erly_etf::compare_terms` (Erlang standard term order is a
+    /// substantial feature in its own right, and a hand-rolled
+    /// comparator here would be a subtly-wrong-comparator risk). Until
+    /// then `ordered_set` shares the `set` first-seen order; the
+    /// key-sort becomes a small follow-on once the comparator lands.
+    pub fn current_state(&self) -> Vec<Term> {
+        match self {
+            TableView::DiscCopies {
+                table_type,
+                records,
+                ops,
+                ..
+            } => fold_disc_copies(*table_type, records, ops),
+            TableView::DiscOnlyCopies { objects } => {
+                objects.iter().map(|o| o.object.clone()).collect()
+            }
+            TableView::RamCopies | TableView::External { .. } => Vec::new(),
+        }
+    }
+}
+
+/// Extract a mnesia record's key: the tuple element at slot 2 (0-based
+/// index 1), mnesia's fixed `keypos`. Non-tuple or too-short terms
+/// (which real mnesia records are never) key on themselves.
+fn record_key(record: &Term) -> Term {
+    match record {
+        Term::Tuple(fields) if fields.len() >= 2 => fields[1].clone(),
+        _ => record.clone(),
+    }
+}
+
+/// Fold the DCL op stream over the DCD snapshot, reproducing a
+/// `disc_copies` table's committed records. See
+/// [`TableView::current_state`] for the OTP precedent and semantics.
+fn fold_disc_copies(table_type: TableType, records: &[Term], ops: &[DclOp]) -> Vec<Term> {
+    // A working list seeded from the DCD snapshot, mutated by each op
+    // in on-disk order. A Vec (rather than a keyed map) preserves the
+    // deterministic first-seen order the current-state view promises.
+    let mut working: Vec<Term> = records.to_vec();
+    for op in ops {
+        match op {
+            DclOp::Write { key, value, .. } => match table_type {
+                TableType::Set | TableType::OrderedSet => {
+                    // Replace a same-key record in place (preserving its
+                    // position); append when the key is new. A
+                    // well-formed set/ordered_set holds at most one
+                    // record per key.
+                    match working.iter().position(|r| record_key(r) == *key) {
+                        Some(i) => working[i] = value.clone(),
+                        None => working.push(value.clone()),
+                    }
+                }
+                TableType::Bag => {
+                    // Dedup an identical object, then append. Distinct
+                    // objects sharing the key coexist.
+                    working.retain(|r| r != value);
+                    working.push(value.clone());
+                }
+            },
+            DclOp::Delete { key, .. } => {
+                working.retain(|r| record_key(r) != *key);
+            }
+            DclOp::DeleteObject { value, .. } => {
+                // mnesia `delete_object` removes the matching object.
+                working.retain(|r| r != value);
+            }
+            DclOp::ClearTable { .. } => {
+                working.clear();
+            }
+            DclOp::UpdateCounter {
+                key,
+                record_name,
+                increment,
+                ..
+            } => apply_update_counter(&mut working, key, record_name, *increment),
+        }
+    }
+    working
+}
+
+/// Apply an `update_counter` op, mirroring OTP's
+/// `mnesia_tm:do_update_op/3` (`mnesia_tm.erl:1910-1928`): a mnesia
+/// counter record is `{RecName, Key, Integer}` with the counter at
+/// element 3. When the record exists the counter is incremented (the
+/// result asserted non-negative, so a would-be-negative result clamps
+/// to 0); when it is absent -- or is not a counter-shaped record, so
+/// OTP's `ets:update_counter` would throw -- mnesia inserts
+/// `{RecName, Key, max(Incr, 0)}`.
+///
+/// Counter arithmetic is done in `i64`; mnesia counters are ETS
+/// counters bounded to the native integer range, and the DCL decoder
+/// already rejects bignum increments (`dcl.rs`).
+fn apply_update_counter(working: &mut Vec<Term>, key: &Term, record_name: &Atom, increment: i64) {
+    let existing =
+        working
+            .iter()
+            .position(|r| record_key(r) == *key)
+            .and_then(|idx| match &working[idx] {
+                Term::Tuple(fields) if fields.len() >= 3 => {
+                    term_to_i64(&fields[2]).map(|cur| (idx, cur))
+                }
+                _ => None,
+            });
+    match existing {
+        Some((idx, cur)) => {
+            let next = cur.saturating_add(increment).max(0);
+            if let Term::Tuple(fields) = &mut working[idx] {
+                fields[2] = i64_to_term(next);
+            }
+        }
+        None => {
+            // Absent key (or non-counter record at the key): OTP's
+            // ets:update_counter throws and mnesia db_puts the initial
+            // record, which for a set replaces any prior record there.
+            working.retain(|r| record_key(r) != *key);
+            let initial = if increment < 0 { 0 } else { increment };
+            working.push(Term::Tuple(vec![
+                Term::Atom(record_name.clone()),
+                key.clone(),
+                i64_to_term(initial),
+            ]));
+        }
+    }
+}
+
+/// Read an integer term as `i64`. `None` for non-integer terms and for
+/// bignums outside the `i64` range (neither occurs for a real mnesia
+/// counter element).
+fn term_to_i64(term: &Term) -> Option<i64> {
+    match term {
+        Term::SmallInteger(n) => Some(i64::from(*n)),
+        Term::Integer(n) => Some(i64::from(*n)),
+        Term::BigInt(b) => bigint_to_i64(b),
+        _ => None,
+    }
+}
+
+fn bigint_to_i64(b: &BigInt) -> Option<i64> {
+    // 7 base-256 digits = 56 bits, always fits i64 without touching the
+    // sign bit; wider magnitudes are rejected rather than truncated.
+    if b.digits.len() > 7 {
+        return None;
+    }
+    let mut mag: i64 = 0;
+    for (i, &d) in b.digits.iter().enumerate() {
+        mag += i64::from(d) << (8 * i);
+    }
+    Some(match b.sign {
+        Sign::Positive => mag,
+        Sign::Negative => -mag,
+    })
+}
+
+/// Encode an `i64` counter value as the narrowest integer term OTP's
+/// `term_to_binary/1` would use: `SMALL_INTEGER_EXT` for `0..=255`,
+/// `INTEGER_EXT` for the `i32` range, else a little-endian base-256
+/// bignum. No silent truncation.
+fn i64_to_term(n: i64) -> Term {
+    if let Ok(v) = u8::try_from(n) {
+        Term::SmallInteger(v)
+    } else if let Ok(v) = i32::try_from(n) {
+        Term::Integer(v)
+    } else {
+        let sign = if n < 0 {
+            Sign::Negative
+        } else {
+            Sign::Positive
+        };
+        let mut mag = i128::from(n).unsigned_abs();
+        let mut digits = Vec::new();
+        while mag > 0 {
+            digits.push((mag & 0xff) as u8);
+            mag >>= 8;
+        }
+        Term::BigInt(BigInt { sign, digits })
+    }
 }
 
 /// Open a mnesia data directory and parse its schema.

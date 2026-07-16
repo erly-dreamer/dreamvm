@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use erly_dets::DetsObject;
 use erly_etf::Term;
 use erly_mnesia::{AccessMode, DclOp, MnesiaDirectory, Storage, TableType, TableView};
 use erly_symbols::Atom;
@@ -130,123 +129,19 @@ fn storage_for_node_str(s: Option<&Storage>) -> String {
 }
 
 /// Reproduce the committed records for a `disc_copies` table by
-/// folding the DCL ops over the DCD snapshot, mirroring mnesia's
-/// `mnesia_log:dcd2ets/2` + `load_dcl/2` semantics. The fold is
-/// keyed by record-key (slot 2 of the record tuple) which is
-/// mnesia's fixed convention.
+/// folding the DCL ops over the DCD snapshot. Delegates to the
+/// library's [`TableView::current_state`], the single fold
+/// implementation, so these fold tests and the differential oracle
+/// exercise the same code path (mirroring mnesia's
+/// `mnesia_log:dcd2ets/2` + `load_dcl/2`, record key at slot 2).
 fn fold_disc_copies(table_type: TableType, records: &[Term], ops: &[DclOp]) -> Vec<Term> {
-    // Map by key: for `set` / `ordered_set`, one Term per key; for
-    // `bag`, multiple Terms per key (a Vec).
-    let mut by_key: HashMap<Term, Vec<Term>> = HashMap::new();
-    for r in records {
-        let k = record_key(r);
-        by_key.entry(k).or_default().push(r.clone());
+    TableView::DiscCopies {
+        table_type,
+        records: records.to_vec(),
+        ops: ops.to_vec(),
+        dcl_recovery: None,
     }
-    for op in ops {
-        match op {
-            DclOp::Write { key, value, .. } => match table_type {
-                TableType::Set | TableType::OrderedSet => {
-                    by_key.insert(key.clone(), vec![value.clone()]);
-                }
-                TableType::Bag => {
-                    let entry = by_key.entry(key.clone()).or_default();
-                    if !entry.contains(value) {
-                        entry.push(value.clone());
-                    }
-                }
-            },
-            DclOp::Delete { key, .. } => {
-                by_key.remove(key);
-            }
-            DclOp::DeleteObject { key, value, .. } => {
-                if let Some(entry) = by_key.get_mut(key) {
-                    entry.retain(|t| t != value);
-                    if entry.is_empty() {
-                        by_key.remove(key);
-                    }
-                }
-            }
-            DclOp::UpdateCounter {
-                key,
-                record_name,
-                increment,
-                ..
-            } => {
-                // OTP semantics from mnesia_log.erl:1011-1024:
-                // attempt ets:update_counter(Tab, Key, Incr); on
-                // missing key (record does not exist) insert
-                // {RecName, Key, 0} when increment is negative,
-                // or {RecName, Key, Incr} when positive.
-                let new_val = if let Some(entry) = by_key.get_mut(key) {
-                    // Key exists: find the record and update slot 3.
-                    if let Some(Term::Tuple(fields)) = entry.first_mut()
-                        && fields.len() >= 3
-                    {
-                        let cur = term_to_i64(&fields[2]);
-                        let next = cur + increment;
-                        let next = if next < 0 { 0 } else { next };
-                        fields[2] = i64_to_term(next);
-                    }
-                    None
-                } else {
-                    // Key absent: insert initial record.
-                    let initial = if *increment < 0 { 0i64 } else { *increment };
-                    Some(Term::Tuple(vec![
-                        Term::Atom(record_name.clone()),
-                        key.clone(),
-                        i64_to_term(initial),
-                    ]))
-                };
-                if let Some(record) = new_val {
-                    by_key.insert(key.clone(), vec![record]);
-                }
-            }
-            DclOp::ClearTable { .. } => {
-                by_key.clear();
-            }
-        }
-    }
-    let mut all: Vec<Term> = by_key.into_values().flatten().collect();
-    // Sort by encoded bytes so the comparison with the oracle's
-    // sorted-hex array is stable.
-    all.sort_by_key(erly_etf::encode_with_prefix);
-    all
-}
-
-fn record_key(record: &Term) -> Term {
-    // Mnesia records are tuples with key at slot 2 (1-based).
-    if let Term::Tuple(fields) = record
-        && fields.len() >= 2
-    {
-        return fields[1].clone();
-    }
-    record.clone()
-}
-
-/// Render a [`DetsObject`] back to its raw object term for hex
-/// comparison.
-fn dets_object_to_term(o: &DetsObject) -> Term {
-    o.object.clone()
-}
-
-fn term_to_i64(term: &Term) -> i64 {
-    match term {
-        Term::SmallInteger(n) => i64::from(*n),
-        Term::Integer(n) => i64::from(*n),
-        _ => 0,
-    }
-}
-
-fn i64_to_term(n: i64) -> Term {
-    if let Ok(v) = u8::try_from(n) {
-        Term::SmallInteger(v)
-    } else if let Ok(v) = i32::try_from(n) {
-        Term::Integer(v)
-    } else {
-        // Counter values outside i32 range are unusual; SmallInteger
-        // and Integer cover the vast majority of real mnesia counters.
-        Term::Integer(n as i32)
-    }
+    .current_state()
 }
 
 fn small_atom(name: &str) -> Term {
@@ -361,6 +256,100 @@ fn fold_update_counter_inserts_zero_on_negative_incr_for_missing_key() {
     }
 }
 
+// set: a Write replacing a same-key record, then a Delete removing a
+// different key. The replacement wins and the deleted key is gone.
+#[test]
+fn fold_set_write_replaces_same_key_and_delete_removes() {
+    let records = vec![
+        Term::Tuple(vec![small_atom("t"), integer(1), small_atom("old")]),
+        Term::Tuple(vec![small_atom("t"), integer(2), small_atom("keep")]),
+    ];
+    let ops = vec![
+        // Replace key 1's record.
+        DclOp::Write {
+            tab: "t".parse().unwrap(),
+            key: integer(1),
+            value: Term::Tuple(vec![small_atom("t"), integer(1), small_atom("new")]),
+        },
+        // Delete key 2.
+        DclOp::Delete {
+            tab: "t".parse().unwrap(),
+            key: integer(2),
+            value: Term::Nil,
+        },
+    ];
+    let result = fold_disc_copies(TableType::Set, &records, &ops);
+    assert_eq!(result.len(), 1, "one record after replace + delete");
+    assert_eq!(
+        result[0],
+        Term::Tuple(vec![small_atom("t"), integer(1), small_atom("new")]),
+        "the write replacement won for key 1"
+    );
+    // Key 2 must be gone.
+    assert!(
+        !result.iter().any(|r| matches!(
+            r,
+            Term::Tuple(fields) if fields.get(1) == Some(&integer(2))
+        )),
+        "deleted key 2 must be absent"
+    );
+}
+
+// bag: two objects sharing a key, then a DeleteObject removing one.
+// The other survives (bag keeps distinct objects per key).
+#[test]
+fn fold_bag_delete_object_keeps_other_same_key_object() {
+    let obj_a = Term::Tuple(vec![small_atom("t"), integer(1), small_atom("a")]);
+    let obj_b = Term::Tuple(vec![small_atom("t"), integer(1), small_atom("b")]);
+    let records = vec![obj_a.clone(), obj_b.clone()];
+    let ops = vec![DclOp::DeleteObject {
+        tab: "t".parse().unwrap(),
+        key: integer(1),
+        value: obj_a.clone(),
+    }];
+    let result = fold_disc_copies(TableType::Bag, &records, &ops);
+    assert_eq!(result.len(), 1, "one of two same-key objects survives");
+    assert_eq!(result[0], obj_b, "the non-deleted object survives");
+    assert!(!result.contains(&obj_a), "the delete_object target is gone");
+}
+
+// ordered_set: out-of-order writes fold to the full membership. Key
+// ordering is deferred pending an oracle-backed
+// `erly_etf::compare_terms`, so this asserts content, not key order.
+#[test]
+fn fold_ordered_set_folds_all_writes() {
+    let records: Vec<Term> = vec![];
+    let ops = vec![
+        DclOp::Write {
+            tab: "t".parse().unwrap(),
+            key: integer(3),
+            value: Term::Tuple(vec![small_atom("t"), integer(3), small_atom("c")]),
+        },
+        DclOp::Write {
+            tab: "t".parse().unwrap(),
+            key: integer(1),
+            value: Term::Tuple(vec![small_atom("t"), integer(1), small_atom("a")]),
+        },
+        DclOp::Write {
+            tab: "t".parse().unwrap(),
+            key: integer(2),
+            value: Term::Tuple(vec![small_atom("t"), integer(2), small_atom("b")]),
+        },
+    ];
+    let result = fold_disc_copies(TableType::OrderedSet, &records, &ops);
+    assert_eq!(result.len(), 3, "all three keys present");
+    for (k, v) in [(1, "a"), (2, "b"), (3, "c")] {
+        assert!(
+            result.contains(&Term::Tuple(vec![
+                small_atom("t"),
+                integer(k),
+                small_atom(v),
+            ])),
+            "key {k} record present"
+        );
+    }
+}
+
 #[test]
 fn oracle_matches_every_fixture() {
     let oracle = load_oracle();
@@ -421,36 +410,24 @@ fn oracle_matches_every_fixture() {
                     .read_table(&name)
                     .unwrap_or_else(|e| panic!("{fixture}/{table}: read_table failed: {e}"));
 
-                let our_hex: Vec<String> = match (&view, &cstruct.storage) {
-                    (
-                        TableView::DiscCopies {
-                            records,
-                            ops,
-                            dcl_recovery,
-                        },
-                        _,
-                    ) => {
-                        assert!(
-                            dcl_recovery.is_none(),
-                            "{fixture}/{table}: unexpected DCL recovery error: {dcl_recovery:?}"
-                        );
-                        let folded = fold_disc_copies(cstruct.table_type, records, ops);
-                        folded
-                            .iter()
-                            .map(|t| hex(&erly_etf::encode_with_prefix(t)))
-                            .collect()
-                    }
-                    (TableView::DiscOnlyCopies { objects }, _) => {
-                        let mut hexes: Vec<String> = objects
-                            .iter()
-                            .map(|o| hex(&erly_etf::encode_with_prefix(&dets_object_to_term(o))))
-                            .collect();
-                        hexes.sort();
-                        hexes
-                    }
-                    (TableView::RamCopies, _) => Vec::new(),
-                    (TableView::External { .. }, _) => Vec::new(),
-                };
+                if let TableView::DiscCopies { dcl_recovery, .. } = &view {
+                    assert!(
+                        dcl_recovery.is_none(),
+                        "{fixture}/{table}: unexpected DCL recovery error: {dcl_recovery:?}"
+                    );
+                }
+                // Exercise the library's committed-snapshot fold
+                // (`current_state`) against the OTP oracle rather than a
+                // test-local reimplementation. `current_state` collapses
+                // the DCD + DCL redo log for disc_copies and returns the
+                // stored objects for disc_only_copies; ram/external hold
+                // no on-disk state. Ordering is normalised below by
+                // sorting the hex strings on both sides.
+                let our_hex: Vec<String> = view
+                    .current_state()
+                    .iter()
+                    .map(|t| hex(&erly_etf::encode_with_prefix(t)))
+                    .collect();
 
                 let mut our_sorted = our_hex.clone();
                 our_sorted.sort();

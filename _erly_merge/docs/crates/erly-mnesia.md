@@ -330,16 +330,19 @@ pub enum TableView {
     RamCopies,
     /// `disc_copies` table: snapshot records from `<tab>.DCD`
     /// plus replay ops from `<tab>.DCL` (when the DCL is
-    /// present). Records and ops are both surfaced raw; v0.1
-    /// does not eagerly fold the redo log over the snapshot
-    /// (callers that want the current committed view fold
-    /// themselves; callers that want the audit trail keep
-    /// them separate). Mirroring OTP's `dcd2ets/2`
-    /// (`mnesia_log.erl:942-994`), the DCD loads independently of
-    /// the DCL: a DCL that fails to read or parse does not discard
-    /// the DCD `records`; the DCL error is surfaced (typed) in
-    /// `dcl_recovery` with `ops` left empty, rather than swallowed.
+    /// present). Records and ops are both surfaced raw for
+    /// audit-trail callers; `TableView::current_state` folds the
+    /// redo log over the snapshot for callers that want the current
+    /// committed view. `table_type` (from the schema `#cstruct{}`)
+    /// drives that fold: `set`/`ordered_set` replace a same-key
+    /// record on write, `bag` accumulates distinct objects per key.
+    /// Mirroring OTP's `dcd2ets/2` (`mnesia_log.erl:942-994`), the
+    /// DCD loads independently of the DCL: a DCL that fails to read
+    /// or parse does not discard the DCD `records`; the DCL error is
+    /// surfaced (typed) in `dcl_recovery` with `ops` left empty,
+    /// rather than swallowed.
     DiscCopies {
+        table_type: TableType,
         records: Vec<erly_etf::Term>,
         ops: Vec<DclOp>,
         dcl_recovery: Option<Box<MnesiaError>>,
@@ -356,6 +359,17 @@ pub enum TableView {
         backend: Atom,
         nodes: Vec<Atom>,
     },
+}
+
+impl TableView {
+    /// The table's current committed records: the DCL redo log
+    /// folded over the DCD snapshot (`disc_copies`), the stored
+    /// objects directly (`disc_only_copies`), or empty
+    /// (`ram_copies` / `external_copies`). The raw `records` /
+    /// `ops` fields stay available for audit-trail callers. See
+    /// the *Apply DCL over DCD* open question for semantics and
+    /// the ordered-set ordering deferral.
+    pub fn current_state(&self) -> Vec<erly_etf::Term>;
 }
 
 /// One op from a `<tab>.DCL` redo log.
@@ -731,22 +745,23 @@ missing file is interpreted as "no pending replay ops".
   committed backend module, there is no oracle to test a
   reader against. Candidates: `mnesia_rocksdb`,
   `mnesia_eleveldb`.
-- **Eager DCL replay over DCD.** v0.1 surfaces records and ops
-  separately on `TableView::DiscCopies`. This is a known
-  in-domain gap: the fold is straightforward (admitted here),
-  has no engineering blocker, and the OTP-faithful default
-  shape is obvious -- `mnesia:dirty_match_object` returns the
-  current committed state (DCL replayed over DCD). The
-  raw-records-plus-ops view this crate ships is the specialist
-  (audit-trail) shape; the current-committed-snapshot view is
-  what a directory-inspecting tool builder expects first.
-  Shipping only the specialist shape inverts the priority.
-  **Status:** a `TableView::current_state(&self) -> Vec<Term>`
-  helper (fold the DCL ops over the DCD records per mnesia's
-  `set` / `bag` / `ordered_set` semantics) should ship; the
-  raw fields stay available for audit-trail callers. The
-  deferral is acknowledged as incompleteness, not a principled
-  cut.
+- **Ordered-set key ordering in `current_state`.** The
+  committed-snapshot fold ([`TableView::current_state`], in
+  Scope) returns `set` and `bag` records in deterministic
+  first-seen order, which mnesia's hash storage leaves
+  unspecified. `ordered_set` records *should* be sorted by key
+  in Erlang standard term order, but v0.1 returns them in the
+  same first-seen order. *Engineering reason:* a correct Erlang
+  term-order comparator (`number < atom < reference < fun <
+  port < pid < tuple < map < nil < list < bitstring`, numbers
+  by value) is a substantial oracle-backed feature in its own
+  right, slated to land as `erly_etf::compare_terms`. Hand-
+  rolling a comparator here would be a subtly-wrong-comparator
+  risk (the resilience discipline). Once the canonical
+  comparator ships, the `ordered_set` branch gains a one-line
+  key sort. Membership and per-record content are already
+  correct and differentially covered; only the intra-table
+  ordering is deferred.
 - **Parse the schema row's `frag_properties` and
   `user_properties` deeply.** v0.1 surfaces these (with `snmp`
   and `storage_properties`) as typed fields holding the raw
@@ -819,6 +834,18 @@ missing file is interpreted as "no pending replay ops".
   log-header validation; `TableView::DiscOnlyCopies` reads
   DETS objects; `TableView::RamCopies` and
   `TableView::External` are constructed from cstruct alone.
+- `TableView::current_state(&self) -> Vec<erly_etf::Term>`
+  folds the DCL redo log over the DCD snapshot to yield a
+  table's committed records, mirroring OTP's
+  `mnesia_log:dcd2ets/2` + `load_dcl/2` and applying
+  `write` / `delete` / `delete_object` / `update_counter` /
+  `clear_table` per the table's `set` / `bag` / `ordered_set`
+  semantics. `disc_only_copies` returns its stored objects
+  directly; `ram_copies` / `external_copies` return empty. The
+  raw `records` / `ops` stay available for audit-trail callers.
+  Differentially covered against OTP via
+  `oracle_matches_every_fixture`. (Ordered-set key ordering is
+  deferred -- see Deferred.)
 - Real-fixture corpus: at minimum five committed mnesia
   directories under `crates/erly-mnesia/tests/fixtures/`:
   - **schema-only/**: a directory with `schema.DAT` only,
@@ -940,16 +967,16 @@ Layer 3 composition crate. Per-file parsers are sans-io
 
 ## Open questions
 
-1. **Apply DCL over DCD as a built-in.** v0.1 surfaces records
-   and ops separately on `TableView::DiscCopies`. The fold
-   is well-defined per mnesia's table-type semantics and
-   has no engineering blocker; the OTP-faithful default
-   (`mnesia:dirty_match_object` returns the current committed
-   state) is the shape a tool builder expects first. A
-   `current_state()` helper that folds the DCL over the DCD
-   is the obvious addition; the raw fields stay for
-   audit-trail callers. See the *Eager DCL replay over DCD*
-   deferred entry for the full reasoning.
+1. **Apply DCL over DCD as a built-in.** *Resolved.*
+   `TableView::current_state` folds the DCL redo log over the
+   DCD snapshot per mnesia's `set` / `bag` / `ordered_set`
+   semantics (the OTP-faithful `mnesia:dirty_match_object`
+   shape), and is differentially covered against OTP 29. The
+   raw `records` / `ops` fields stay for audit-trail callers.
+   The one remaining piece -- sorting `ordered_set` output by
+   key in Erlang term order -- awaits the oracle-backed
+   `erly_etf::compare_terms`; see the *Ordered-set key ordering
+   in `current_state`* deferred entry.
 2. **Streaming per-table reads.** v0.1 returns
    `Vec<erly_etf::Term>` and `Vec<DclOp>` for `DiscCopies` --
    eagerly materialised. A streaming variant (`Iterator` over

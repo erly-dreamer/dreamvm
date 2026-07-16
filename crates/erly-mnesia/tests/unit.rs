@@ -351,6 +351,7 @@ fn read_disc_copies_corrupt_dcl_preserves_dcd_records() {
             records,
             ops,
             dcl_recovery,
+            ..
         } => {
             assert!(
                 !records.is_empty(),
