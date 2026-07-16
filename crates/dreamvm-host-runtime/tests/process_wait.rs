@@ -231,6 +231,47 @@ fn blocking_wait_returns_reason_and_obeys_runtime_context_guard() {
 }
 
 #[test]
+fn blocking_wait_timeout_is_bounded_and_does_not_stop_the_process() {
+    let vm = runtime();
+    let process = vm
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            let _ = ctx.recv::<Atom>().await;
+            Ok(())
+        }))
+        .expect("spawn parked process");
+
+    assert!(matches!(
+        process.wait_timeout_blocking(Duration::from_millis(20)),
+        Err(WaitError::Timeout)
+    ));
+    assert!(
+        process
+            .summary_blocking()
+            .expect("read process state after timeout")
+            .is_some(),
+        "timed-out wait must leave the process running"
+    );
+
+    let release = process.clone();
+    let thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        release.send_blocking(atom("go")).expect("release process");
+    });
+    assert_eq!(
+        process
+            .wait_timeout_blocking(Duration::from_secs(2))
+            .expect("later wait observes process exit")
+            .decode::<Atom>()
+            .expect("atom reason")
+            .as_str(),
+        "normal"
+    );
+    thread.join().expect("release thread");
+}
+
+#[test]
 fn vm_stop_closes_an_established_wait_and_rejects_later_ingress() {
     let vm = runtime();
     let process = vm

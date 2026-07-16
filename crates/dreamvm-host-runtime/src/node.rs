@@ -737,6 +737,56 @@ impl ProcessHandle {
         })
     }
 
+    /// Wait for this process to exit, bounded by one blocking deadline.
+    ///
+    /// The deadline covers both monitor registration and the exit wait. A
+    /// timeout unregisters the monitor and does not stop the target process.
+    ///
+    /// # Panics
+    ///
+    /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
+    /// Multi-thread Tokio tasks hand their worker off while this call runs.
+    pub fn wait_timeout_blocking(&self, timeout: Duration) -> Result<OwnedTerm, WaitError> {
+        crate::blocking::run(|| {
+            let deadline = BlockingDeadline::new(timeout);
+            let eval = self.node.eval.clone();
+            let alias = eval.mint_alias();
+            let mut cancellation = eval.cancel_on_drop(alias.clone());
+            let (sender, rx) = blocking_monitored_completion_channel();
+            match deadline.run(eval.request_wait(alias, sender, self.pid.clone())) {
+                Some(Ok(())) => {}
+                Some(Err(_stopped)) => {
+                    cancellation.disarm();
+                    return Err(WaitError::VmStopped);
+                }
+                None => {
+                    cancellation.cancel();
+                    return Err(WaitError::Timeout);
+                }
+            }
+            match deadline.recv(&rx) {
+                Ok(Err(reason)) => {
+                    cancellation.disarm();
+                    Ok(OwnedTerm::from_raw(reason.as_term()))
+                }
+                Ok(Ok(completion)) => {
+                    cancellation.disarm();
+                    Err(WaitError::UnexpectedCompletion(OwnedTerm::from_raw(
+                        completion.as_term(),
+                    )))
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    cancellation.cancel();
+                    Err(WaitError::Timeout)
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    cancellation.cancel();
+                    Err(WaitError::VmStopped)
+                }
+            }
+        })
+    }
+
     /// Call this process and decode its typed reply.
     pub async fn call<R: Request>(&self, req: R, timeout: Duration) -> Result<R::Reply, CallError> {
         self.node.call(self, req, timeout).await
@@ -3194,11 +3244,14 @@ impl std::fmt::Display for NodeDestError {
 
 impl std::error::Error for NodeDestError {}
 
-/// Why [`ProcessHandle::wait`] could not observe a monitor reason.
+/// Why a [`ProcessHandle`] lifecycle wait could not observe a monitor reason.
 #[derive(Debug)]
 pub enum WaitError {
     /// The VM stopped before it could report a monitor reason.
     VmStopped,
+    /// The blocking wait's deadline elapsed. The monitor is unregistered and
+    /// the target process continues running.
+    Timeout,
     /// The monitor-only route received an ordinary reply instead of `DOWN`.
     /// The unexpected detached term is retained for diagnosis.
     UnexpectedCompletion(OwnedTerm),
@@ -3208,6 +3261,7 @@ impl std::fmt::Display for WaitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::VmStopped => f.write_str("VM stopped before process wait completed"),
+            Self::Timeout => f.write_str("process wait timed out"),
             Self::UnexpectedCompletion(term) => {
                 write!(
                     f,

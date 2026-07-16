@@ -106,11 +106,12 @@ reachability. Equality and hashing use both the pid and the identity of that
 private VM scope, so clones are the same key while colliding pids from separate
 VMs remain distinct. Calls, casts, bare sends, and lifecycle waits are available
 through the handle. `ProcessHandle::wait` returns the exact BEAM monitor reason;
-its blocking twin is for ordinary host threads. The handle is an address rather
-than an owning join handle: dropping it does not stop the process, and waiting
-after the process has gone returns `noproc`. Local and remote waits use the same
-monitor contract. Casts and sends share destination resolution and bounded
-ingress; only the cast's standard `'$gen_cast'` envelope differs.
+ordinary host threads can wait indefinitely or apply one deadline to monitor
+registration and exit observation. The handle is an address rather than an
+owning join handle: dropping it does not stop the process, and waiting after the
+process has gone returns `noproc`. Local and remote waits use the same monitor
+contract. Casts and sends share destination resolution and bounded ingress;
+only the cast's standard `'$gen_cast'` envelope differs.
 
 `Node` itself has the same value-like identity contract for its VM scope.
 Clones compare and hash equally; handles into independent VMs remain distinct,
@@ -507,7 +508,10 @@ receiver to consume it.
 `tokio::time::timeout`; dropping the future unregisters its local monitor or
 sends a distribution demonitor after remote establishment. A registered waiter
 receives the later exact reason. If exit wins the registration race, the result
-is `noproc`. This is monitor behavior, not a retained process tombstone.
+is `noproc`. `wait_timeout_blocking` gives host threads a single deadline across
+monitor registration and the exit wait; timeout performs the same monitor
+cleanup and leaves the target running. This is monitor behavior, not a retained
+process tombstone.
 
 The blocking call, eval, source-compilation, introspection, lifecycle, and spawn
 variants park their calling thread. They run directly on ordinary OS threads

@@ -21,7 +21,7 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 use super::{RuntimeCancellationState, SchedulerRuntime};
-use crate::{CallError, NodeDest, ProcessSpec, spawn_gen_server};
+use crate::{CallError, NodeDest, ProcessSpec, WaitError, spawn_gen_server};
 
 #[cfg(feature = "beam")]
 const NODE: &str = "cancel@127.0.0.1";
@@ -407,6 +407,37 @@ async fn dropping_pending_process_wait_reclaims_its_alias_and_monitor() {
         vm.quiesce_state(),
         Some(baseline),
         "dropping the wait removes its alias and target subscription"
+    );
+
+    process
+        .send(atom("stop"))
+        .await
+        .expect("release wait target");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocking_process_wait_timeout_reclaims_its_alias_and_monitor() {
+    let vm = SchedulerRuntime::spawn_with_handle(scheduler(), tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
+    let process = vm
+        .node()
+        .spawn_process(ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            let _ = ctx.recv::<Atom>().await;
+            Ok(())
+        }))
+        .await
+        .expect("spawn wait target");
+    let baseline = vm.quiesce_state().expect("scheduler running");
+
+    assert!(matches!(
+        process.wait_timeout_blocking(Duration::from_millis(20)),
+        Err(WaitError::Timeout)
+    ));
+    assert_eq!(
+        vm.quiesce_state(),
+        Some(baseline),
+        "the timeout must remove its alias and target subscription"
     );
 
     process

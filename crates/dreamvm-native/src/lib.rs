@@ -408,6 +408,23 @@ pub mod process {
     //! decoded reply or its full [`CallError`], so partial failure does not
     //! discard the reason.
     //!
+    //! Lifecycle waits use BEAM monitor semantics. Async code can compose a
+    //! deadline around [`ProcessHandle::wait`]; an ordinary host thread can
+    //! choose either the indefinite [`ProcessHandle::wait_blocking`] form or
+    //! the bounded [`ProcessHandle::wait_timeout_blocking`] form:
+    //!
+    //! ```
+    //! use std::time::Duration;
+    //! use dreamvm_native::codec::OwnedTerm;
+    //! use dreamvm_native::process::{ProcessHandle, WaitError};
+    //!
+    //! fn wait_for_shutdown(worker: &ProcessHandle) -> Result<OwnedTerm, WaitError> {
+    //!     worker.wait_timeout_blocking(Duration::from_secs(2))
+    //! }
+    //! ```
+    //!
+    //! A timeout unregisters the monitor and leaves the target process alone.
+    //!
     //! ## Receive-loop processes
     //!
     //! Use [`ProcessSpec`] for a native process that is better expressed as a

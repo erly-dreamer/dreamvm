@@ -21,7 +21,7 @@ selection and supervision setup, see [Where Rust code runs](01-tiers.md).
 | `Node::call` | `Request::Reply` | `CallError` |
 | `Node::multi_call` | Ordered `MultiCallOutcome` values | One `CallError` per failed destination |
 | `Fiber::multi_call` | Ordered `FiberMultiCallOutcome` values | One `FiberCallError` per input pid |
-| `ProcessHandle::wait` | Exact BEAM monitor reason | `WaitError` if the VM closes first or the completion route is invalid |
+| `ProcessHandle::wait` or `wait_timeout_blocking` | Exact BEAM monitor reason | `WaitError` if the VM closes, the blocking deadline elapses, or the completion route is invalid |
 | `ProcessSpec` body | `Ok(())` exits `normal` | `Err(ExitReason)` exits the process |
 | `Node::spawn_supervisor` | Settled initial tree | `SpecError::StartFailed` with a typed cause |
 | Typed gen_server callback | `TypedCallReply` or `TypedAction` | Stop action or process panic |
@@ -188,11 +188,14 @@ establishes `DOP_MONITOR_P`, reports `noconnection` if the peer is unavailable,
 and sends `DOP_DEMONITOR_P` when a cancelled wait had already reached the
 connection.
 
-`wait_blocking` provides the indefinite ordinary-thread form and follows the
-same current-thread-Tokio and scheduler/fiber panic rules as other blocking SDK
-methods.
+`wait_blocking` provides the indefinite ordinary-thread form.
+`wait_timeout_blocking` applies one deadline to monitor registration and the
+exit wait; a timeout unregisters the monitor without stopping the process. Both
+follow the same current-thread-Tokio and scheduler/fiber panic rules as other
+blocking SDK methods.
 
 `WaitError::VmStopped` means the VM closed before it could deliver a reason.
+`WaitError::Timeout` means a bounded blocking wait reached its deadline.
 `WaitError::UnexpectedCompletion` is a protocol-boundary defense; it retains
 the ordinary completion term that arrived on a monitor-only route.
 

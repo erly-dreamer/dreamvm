@@ -148,8 +148,10 @@ timeout releases its reply alias without stopping the target service.
 
 `ProcessHandle::wait` is the lifecycle counterpart: it returns the process's
 exact BEAM monitor reason as an `OwnedTerm`. It has no built-in timeout, so an
-async caller composes the deadline it needs and a host thread uses
-`wait_blocking`. Dropping a pending async wait unregisters its monitor; it never
+async caller composes the deadline it needs. Host threads choose between
+`wait_blocking` and `wait_timeout_blocking`; the bounded form applies one
+deadline to monitor registration and the exit wait. Dropping a pending async
+wait or reaching a blocking deadline unregisters the monitor; neither
 terminates the target.
 
 `Node::multi_call` and `multi_call_blocking` apply one deadline to the whole

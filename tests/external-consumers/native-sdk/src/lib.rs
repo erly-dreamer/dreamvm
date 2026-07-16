@@ -752,6 +752,14 @@ pub fn wait_for_process_blocking(process: &ProcessHandle) -> Result<OwnedTerm, W
     process.wait_blocking()
 }
 
+/// Bounded lifecycle wait for an ordinary host thread.
+pub fn wait_for_process_timeout_blocking(
+    process: &ProcessHandle,
+    timeout: std::time::Duration,
+) -> Result<OwnedTerm, WaitError> {
+    process.wait_timeout_blocking(timeout)
+}
+
 /// Await node-wide process memory totals.
 pub async fn process_memory(node: &Node) -> Result<MemoryStats, IntrospectionError> {
     node.memory_stats().await
