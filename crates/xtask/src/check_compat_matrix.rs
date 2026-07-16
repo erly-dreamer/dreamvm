@@ -464,6 +464,12 @@ pub(crate) fn extract_bif_modules_from_source(source: &str) -> Vec<String> {
     // skip test scaffolding in production source files.
     let mut test_block_depth: u32 = 0;
     let mut entering_test_block = false;
+    // Hand-written registries use a family of names (`BIF_REGISTRY`,
+    // `HO_BIF_REGISTRY`, `ETS_BIF_REGISTRY`, ...). A `module: "..."` field
+    // outside one of those statics may be an import, an error value, or any
+    // other ordinary Rust struct and must not enter the compatibility matrix.
+    let mut registry_depth: i32 = 0;
+    let mut in_registry = false;
 
     while i < lines.len() {
         let trimmed = lines[i].trim();
@@ -532,11 +538,25 @@ pub(crate) fn extract_bif_modules_from_source(source: &str) -> Vec<String> {
             continue;
         }
 
-        // Pattern 2: struct field `module: "name",` in BifEntry / BIF_REGISTRY.
-        if let Some(m) = extract_module_from_struct_field(trimmed)
+        if is_bif_registry_declaration(trimmed) {
+            in_registry = true;
+            registry_depth = delimiter_delta(trimmed);
+        } else if in_registry {
+            registry_depth += delimiter_delta(trimmed);
+        }
+
+        // Pattern 2: struct field `module: "name",` inside a hand-written
+        // BIF registry. Restricting this to the registry declaration avoids
+        // treating unrelated error/import/config structs as BIF entries.
+        if in_registry
+            && let Some(m) = extract_module_from_struct_field(trimmed)
             && is_erlang_module_name(&m)
         {
             result.push(m);
+        }
+
+        if in_registry && registry_depth == 0 && trimmed.ends_with(';') {
+            in_registry = false;
         }
 
         i += 1;
@@ -545,6 +565,31 @@ pub(crate) fn extract_bif_modules_from_source(source: &str) -> Vec<String> {
     result.sort();
     result.dedup();
     result
+}
+
+/// Whether this line begins a hand-written BIF registry static.
+fn is_bif_registry_declaration(line: &str) -> bool {
+    let Some(static_pos) = line.find("static ") else {
+        return false;
+    };
+    let declaration = &line[static_pos + "static ".len()..];
+    let Some(colon_pos) = declaration.find(':') else {
+        return false;
+    };
+    declaration[..colon_pos].contains("BIF_REGISTRY")
+}
+
+/// Net delimiter depth for a registry declaration line.
+///
+/// Registry initializers contain no delimiter characters in their string
+/// fields, so a small lexical count is enough to find the terminating
+/// semicolon without parsing Rust syntax.
+fn delimiter_delta(line: &str) -> i32 {
+    line.chars().fold(0, |depth, ch| match ch {
+        '(' | '[' | '{' => depth + 1,
+        ')' | ']' | '}' => depth - 1,
+        _ => depth,
+    })
 }
 
 /// Return true if the attribute block string contains the closing `)]`.
@@ -891,14 +936,29 @@ fn bif_flat(_a: Term) -> Result<Term, Exception> { todo!() }
         // Struct fields named `function:` and `arity:` must not be confused
         // with `module:`.
         let src = r#"
-BifEntry {
-    module: "ssl",
-    function: "listen",
-    arity: 2,
-}
+pub static BIF_REGISTRY: &[BifEntry] = &[
+    BifEntry {
+        module: "ssl",
+        function: "listen",
+        arity: 2,
+    },
+];
 "#;
         let modules = extract_bif_modules_from_source(src);
         assert_eq!(modules, vec!["ssl"]);
+    }
+
+    #[test]
+    fn extract_ignores_module_fields_outside_bif_registries() {
+        let src = r#"
+let boot_error = BootExecError::ApplyWedged {
+    module: "application".to_owned(),
+    function: "ensure_all_started".to_owned(),
+    arity: 1,
+    budget: 1,
+};
+"#;
+        assert!(extract_bif_modules_from_source(src).is_empty());
     }
 
     #[test]
