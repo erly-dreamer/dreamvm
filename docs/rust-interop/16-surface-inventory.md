@@ -38,16 +38,16 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (195 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (197 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 33 common-path items.
+`use dreamvm_native::prelude::*` names 34 common-path items.
 The named modules below remain the complete facade.
 
-### Curated prelude (33 items)
+### Curated prelude (34 items)
 
 - `Atom`
 - `AtomLimit`
@@ -56,6 +56,7 @@ The named modules below remain the complete facade.
 - `Decode`
 - `DecodeRef`
 - `Delivery`
+- `DistributedSpawnCleanupLimit`
 - `Encode`
 - `ExitReason`
 - `ExitReasonExt`
@@ -149,7 +150,7 @@ The named modules below remain the complete facade.
 | `decode_arg` | `dreamvm-nif` |
 | `encode_return` | `dreamvm-nif` |
 
-### `dreamvm_native::embed` -- tier `experimental` (40 items)
+### `dreamvm_native::embed` -- tier `experimental` (42 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -168,6 +169,8 @@ The named modules below remain the complete facade.
 | `ChildCommandInstallError` | `dreamvm-host-runtime` |
 | `ChildCommandPolicy` | `dreamvm-host-runtime` |
 | `ChildCommandPolicyError` | `dreamvm-host-runtime` |
+| `DistributedSpawnCleanupLimit` | `dreamvm-host-runtime` |
+| `DistributedSpawnCleanupLimitError` | `dreamvm-host-runtime` |
 | `EmbeddedApplication` | `dreamvm-host-runtime` |
 | `EpmdOwnership` | `dreamvm-node` |
 | `EpmdStartError` | `dreamvm-node` |

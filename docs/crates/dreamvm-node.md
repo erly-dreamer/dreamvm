@@ -92,6 +92,14 @@ primary-owned. The distribution foundation service starts before application
 services and finishes after them, so worker operations queued during graceful
 shutdown still reach the peer.
 
+The primary drive cycle also drains the VM-shared distributed-spawn cleanup
+quarantine. An over-budget peer is removed before more outbound work or inbound
+polling, and its ordinary node-down event retires retained cleanup and resolves
+connection-owned relationships. Demand connects and periodic reconnect sweeps
+exclude that peer until every scheduler home applies its node-down shard. The
+same level-triggered fence removes an inbound replacement before it can carry
+work. This is a correctness backstop, not topology policy.
+
 `NamedNodeConfig` is deliberately an infallible value builder. Validation and
 resource acquisition happen together at `Vm::start`, so embedders have one
 typed boot-error path rather than a mix of constructor and startup errors.
@@ -229,7 +237,10 @@ the same physical connection.
 
 `dial_seeds` converges a static seed list without replacing healthy
 connections. Passive peer loss records reconnect state. `reconnect_dropped`
-redials due peers with exponential backoff. An explicit
+redials due peers with exponential backoff. Scheduler-owned runtime plumbing
+uses the hidden `reconnect_dropped_excluding` seam with the VM's current
+distributed-spawn cleanup quarantine, rather than exposing that internal fence
+to ordinary topology callers. An explicit
 `disconnect_and_fanout` does not schedule an automatic reconnect; operator
 intent wins. The lower-level `disconnect` is for shutdown and transient runtime
 tools that have no local link or monitor state to release.

@@ -143,6 +143,13 @@ pub fn pending_work_facade_contract() -> (VmConfig, ServiceSpec, ServiceStart, C
     )
 }
 
+/// Configure the bounded late-reply cleanup registry through the SDK facade.
+pub fn distributed_spawn_cleanup_budget() -> VmConfig {
+    VmConfig::new().distributed_spawn_cleanup_limit(
+        DistributedSpawnCleanupLimit::new(256).expect("non-zero cleanup limit"),
+    )
+}
+
 /// Async service initialization remains available through the curated facade.
 pub fn async_service_facade_contract() -> (ServiceSpec, Child) {
     let spec = ServiceSpec::typed_async_with_init_timeout(

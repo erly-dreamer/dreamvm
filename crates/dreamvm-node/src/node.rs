@@ -3861,12 +3861,18 @@ impl DreamNode {
     /// Split out from [`reconnect_dropped`] so the backoff schedule is unit-
     /// testable without driving real EPMD / TCP dials. A peer equal to this
     /// node's own name is never a candidate (a node does not dial itself).
+    #[cfg(test)]
     fn due_dropped_peers(&self, now: Instant) -> Vec<NodeName> {
+        self.due_dropped_peers_excluding(now, &[])
+    }
+
+    fn due_dropped_peers_excluding(&self, now: Instant, excluded: &[NodeName]) -> Vec<NodeName> {
         self.dropped_peers
             .iter()
             .filter(|(node, backoff)| {
                 node.as_str() != self.local_name.as_str()
                     && !self.pool.contains_key(*node)
+                    && !excluded.contains(*node)
                     && backoff.is_due(now)
             })
             .map(|(node, _)| node.clone())
@@ -3897,8 +3903,22 @@ impl DreamNode {
     /// `connect_all` mesh). This is an additive DREAM reconnect policy with
     /// exponential backoff.
     pub async fn reconnect_dropped(&mut self, now: Instant) -> SeedDialOutcome {
+        self.reconnect_dropped_excluding(now, &[]).await
+    }
+
+    /// Re-dial due peers except those fenced by the VM resource owner.
+    ///
+    /// Scheduler-owned distribution uses this seam while an old connection
+    /// incarnation still has node-down work in scheduler inboxes. Ordinary
+    /// topology callers should use [`Self::reconnect_dropped`].
+    #[doc(hidden)]
+    pub async fn reconnect_dropped_excluding(
+        &mut self,
+        now: Instant,
+        excluded: &[NodeName],
+    ) -> SeedDialOutcome {
         // Snapshot the due set to avoid borrow conflicts while we dial.
-        let candidates = self.due_dropped_peers(now);
+        let candidates = self.due_dropped_peers_excluding(now, excluded);
 
         let mut outcome = SeedDialOutcome::default();
         for node in candidates {
@@ -5382,6 +5402,12 @@ mod tests {
             node.due_dropped_peers(now),
             vec![node_name("peer@localhost")],
             "a tracked, not-yet-reconnected peer is due"
+        );
+
+        let excluded = [node_name("peer@localhost")];
+        assert!(
+            node.due_dropped_peers_excluding(now, &excluded).is_empty(),
+            "scheduler-owned cleanup can fence a due automatic reconnect"
         );
     }
 

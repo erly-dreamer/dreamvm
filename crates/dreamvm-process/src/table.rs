@@ -101,6 +101,7 @@ use dreamvm_timer::TimerWheel;
 use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
 use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
+use crate::dist_spawn_cleanup_limit::DistributedSpawnCleanupLimit;
 use crate::live_set::SharedLiveSet;
 use crate::name_registry::SharedNameRegistry;
 use crate::pending_work_limits::{
@@ -1269,9 +1270,107 @@ pub struct DistSpawnCleanupState {
 /// A dead pid has no ordinary scheduler owner. Sharing this rare-path map lets
 /// whichever scheduler receives the late reply atomically claim its cleanup
 /// without keeping a false liveness entry in the process inbox directory.
-#[derive(Debug, Default)]
+#[derive(Debug)]
+struct DistSpawnCleanupRegistryState {
+    entries: HashMap<(ErlPid, ErlRef), DistSpawnCleanupState>,
+    scheduler_shards: usize,
+    migrations_in_flight: usize,
+    quarantined_peers: HashMap<NodeName, HashSet<usize>>,
+    pending_quarantines: HashSet<NodeName>,
+}
+
+impl Default for DistSpawnCleanupRegistryState {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            scheduler_shards: 1,
+            migrations_in_flight: 0,
+            quarantined_peers: HashMap::new(),
+            pending_quarantines: HashSet::new(),
+        }
+    }
+}
+
+/// Bounded VM-shared store for late distributed-spawn relationship cleanup.
+#[derive(Debug)]
 pub struct DistSpawnCleanupRegistry {
-    inner: std::sync::Mutex<HashMap<(ErlPid, ErlRef), DistSpawnCleanupState>>,
+    limit: DistributedSpawnCleanupLimit,
+    inner: std::sync::Mutex<DistSpawnCleanupRegistryState>,
+}
+
+impl DistSpawnCleanupRegistry {
+    /// Construct an empty VM registry with a checked entry budget.
+    #[must_use]
+    pub fn new(limit: DistributedSpawnCleanupLimit) -> Self {
+        Self {
+            limit,
+            inner: std::sync::Mutex::new(DistSpawnCleanupRegistryState::default()),
+        }
+    }
+
+    /// Return the configured VM-wide entry budget.
+    #[must_use]
+    pub const fn limit(&self) -> DistributedSpawnCleanupLimit {
+        self.limit
+    }
+
+    fn begin_pending_reply_migration(self: &Arc<Self>) -> DistSpawnMigrationReservation {
+        let mut state = self
+            .inner
+            .lock()
+            .expect("distributed-spawn cleanup registry poisoned");
+        state.migrations_in_flight = state
+            .migrations_in_flight
+            .checked_add(1)
+            .expect("distributed-spawn migration count overflowed");
+        drop(state);
+        DistSpawnMigrationReservation {
+            registry: Arc::clone(self),
+        }
+    }
+}
+
+fn release_completed_dist_spawn_quarantines(state: &mut DistSpawnCleanupRegistryState) {
+    if state.migrations_in_flight != 0 {
+        return;
+    }
+    let scheduler_shards = state.scheduler_shards;
+    let complete: Vec<_> = state
+        .quarantined_peers
+        .iter()
+        .filter(|(_, homes)| homes.len() >= scheduler_shards)
+        .map(|(peer, _)| peer.clone())
+        .collect();
+    for peer in complete {
+        state.quarantined_peers.remove(&peer);
+        state.pending_quarantines.remove(&peer);
+    }
+}
+
+/// Keeps a cleanup quarantine armed while request ownership is between homes.
+struct DistSpawnMigrationReservation {
+    registry: Arc<DistSpawnCleanupRegistry>,
+}
+
+impl Drop for DistSpawnMigrationReservation {
+    fn drop(&mut self) {
+        let mut state = self
+            .registry
+            .inner
+            .lock()
+            .expect("distributed-spawn cleanup registry poisoned");
+        state.migrations_in_flight = state
+            .migrations_in_flight
+            .checked_sub(1)
+            .expect("distributed-spawn migration count underflowed");
+        release_completed_dist_spawn_quarantines(&mut state);
+    }
+}
+
+impl Default for DistSpawnCleanupRegistry {
+    fn default() -> Self {
+        Self::new(DistributedSpawnCleanupLimit::default())
+    }
 }
 
 /// Initiator-side per-request reply state for a distributed `spawn_request`.
@@ -1986,15 +2085,30 @@ impl Drop for ProcessTable {
 pub struct MigratingProcess {
     process: Process,
     admission: crate::process_limit::ProcessAdmissionReservation,
+    dist_spawn_migration: Option<DistSpawnMigrationReservation>,
 }
 
 impl MigratingProcess {
-    fn new(process: Process, admission: crate::process_limit::ProcessAdmissionReservation) -> Self {
-        Self { process, admission }
+    fn new(
+        process: Process,
+        admission: crate::process_limit::ProcessAdmissionReservation,
+        dist_spawn_migration: Option<DistSpawnMigrationReservation>,
+    ) -> Self {
+        Self {
+            process,
+            admission,
+            dist_spawn_migration,
+        }
     }
 
-    fn into_parts(self) -> (Process, crate::process_limit::ProcessAdmissionReservation) {
-        (self.process, self.admission)
+    fn into_parts(
+        self,
+    ) -> (
+        Process,
+        crate::process_limit::ProcessAdmissionReservation,
+        Option<DistSpawnMigrationReservation>,
+    ) {
+        (self.process, self.admission, self.dist_spawn_migration)
     }
 }
 
@@ -2975,18 +3089,95 @@ impl ProcessTable {
         self.dist_spawn_cleanup = registry;
     }
 
+    /// Share this table's VM-wide late-spawn cleanup registry with a sibling.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dist_spawn_cleanup_registry(&self) -> Arc<DistSpawnCleanupRegistry> {
+        Arc::clone(&self.dist_spawn_cleanup)
+    }
+
+    /// Set how many scheduler homes must apply node-down before quarantine ends.
+    #[doc(hidden)]
+    pub fn set_dist_spawn_cleanup_scheduler_shards(&self, scheduler_shards: usize) {
+        assert!(scheduler_shards > 0, "a VM must have a scheduler home");
+        let mut registry = self
+            .dist_spawn_cleanup
+            .inner
+            .lock()
+            .expect("distributed-spawn cleanup registry poisoned");
+        assert!(
+            registry.entries.is_empty()
+                && registry.migrations_in_flight == 0
+                && registry.quarantined_peers.is_empty()
+                && registry.pending_quarantines.is_empty(),
+            "distributed-spawn cleanup topology must be configured before use"
+        );
+        registry.scheduler_shards = scheduler_shards;
+    }
+
+    /// Replace the empty cleanup registry with one using `limit`.
+    ///
+    /// Runtime assembly calls this before scheduler siblings are wired or BEAM
+    /// work begins. Reconfiguring a live registry would split ownership, so it
+    /// is an assembly-time operation rather than a mutable runtime policy.
+    #[doc(hidden)]
+    pub fn set_dist_spawn_cleanup_limit(&mut self, limit: DistributedSpawnCleanupLimit) {
+        let registry = self
+            .dist_spawn_cleanup
+            .inner
+            .lock()
+            .expect("distributed-spawn cleanup registry poisoned");
+        assert!(
+            registry.entries.is_empty()
+                && registry.migrations_in_flight == 0
+                && registry.quarantined_peers.is_empty()
+                && registry.pending_quarantines.is_empty(),
+            "distributed-spawn cleanup limit must be configured before use"
+        );
+        drop(registry);
+        self.dist_spawn_cleanup = Arc::new(DistSpawnCleanupRegistry::new(limit));
+    }
+
+    /// Return the configured VM-wide late-spawn cleanup budget.
+    #[must_use]
+    pub fn dist_spawn_cleanup_limit(&self) -> DistributedSpawnCleanupLimit {
+        self.dist_spawn_cleanup.limit()
+    }
+
     /// Retain cleanup for a request that no longer has live process-owned state.
+    ///
+    /// Returns `false` when the VM budget is full or this peer is already
+    /// quarantined. In that case no existing cleanup is evicted; the peer is
+    /// queued for connection teardown so node-down processing resolves every
+    /// target-side relationship.
     pub fn record_dist_spawn_cleanup(
         &self,
         requester: ErlPid,
         request_ref: ErlRef,
         state: DistSpawnCleanupState,
-    ) {
-        self.dist_spawn_cleanup
+    ) -> bool {
+        let mut registry = self
+            .dist_spawn_cleanup
             .inner
             .lock()
-            .expect("distributed-spawn cleanup registry poisoned")
-            .insert((requester, request_ref), state);
+            .expect("distributed-spawn cleanup registry poisoned");
+        let key = (requester, request_ref);
+        if let Some(existing) = registry.entries.get_mut(&key) {
+            *existing = state;
+            return true;
+        }
+        if registry.quarantined_peers.contains_key(&state.peer_node)
+            || registry.entries.len() >= self.dist_spawn_cleanup.limit().get() as usize
+        {
+            registry
+                .quarantined_peers
+                .entry(state.peer_node.clone())
+                .or_default();
+            registry.pending_quarantines.insert(state.peer_node);
+            return false;
+        }
+        registry.entries.insert(key, state);
+        true
     }
 
     /// Atomically claim retained cleanup for a late reply.
@@ -2999,6 +3190,7 @@ impl ProcessTable {
             .inner
             .lock()
             .expect("distributed-spawn cleanup registry poisoned")
+            .entries
             .remove(&(requester.clone(), request_ref.clone()))
     }
 
@@ -3139,11 +3331,78 @@ impl ProcessTable {
 
     /// Retire cleanup owned by a connection that went down before replying.
     pub fn drop_dist_spawn_cleanup_for_node(&self, node: &NodeName) {
+        let scheduler_home = self.scheduler_home().unwrap_or(0);
+        let mut registry = self
+            .dist_spawn_cleanup
+            .inner
+            .lock()
+            .expect("distributed-spawn cleanup registry poisoned");
+        registry.entries.retain(|_, state| &state.peer_node != node);
+        if let Some(homes) = registry.quarantined_peers.get_mut(node) {
+            homes.insert(scheduler_home);
+        }
+        release_completed_dist_spawn_quarantines(&mut registry);
+    }
+
+    /// Drain peers whose next unretained cleanup requires connection teardown.
+    ///
+    /// The quarantine itself remains armed until node-down cleanup calls
+    /// [`Self::drop_dist_spawn_cleanup_for_node`]. This prevents work produced
+    /// before the disconnect event is applied from reopening the leak window.
+    pub fn take_dist_spawn_cleanup_quarantines(&self) -> Vec<NodeName> {
+        let mut registry = self
+            .dist_spawn_cleanup
+            .inner
+            .lock()
+            .expect("distributed-spawn cleanup registry poisoned");
+        registry.pending_quarantines.drain().collect()
+    }
+
+    /// Claim a pending quarantine for one direct connection driver.
+    #[must_use]
+    pub fn take_dist_spawn_cleanup_quarantine(&self, node: &NodeName) -> bool {
         self.dist_spawn_cleanup
             .inner
             .lock()
             .expect("distributed-spawn cleanup registry poisoned")
-            .retain(|_, state| &state.peer_node != node);
+            .pending_quarantines
+            .remove(node)
+    }
+
+    /// Whether `node` must remain disconnected until node-down cleanup lands.
+    #[must_use]
+    pub fn dist_spawn_cleanup_peer_quarantined(&self, node: &NodeName) -> bool {
+        self.dist_spawn_cleanup
+            .inner
+            .lock()
+            .expect("distributed-spawn cleanup registry poisoned")
+            .quarantined_peers
+            .contains_key(node)
+    }
+
+    /// Snapshot peers held disconnected until every scheduler applies node-down.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dist_spawn_cleanup_quarantined_peers(&self) -> Vec<NodeName> {
+        self.dist_spawn_cleanup
+            .inner
+            .lock()
+            .expect("distributed-spawn cleanup registry poisoned")
+            .quarantined_peers
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Number of retained cleanup records (tests and diagnostics).
+    #[must_use]
+    pub fn dist_spawn_cleanup_len(&self) -> usize {
+        self.dist_spawn_cleanup
+            .inner
+            .lock()
+            .expect("distributed-spawn cleanup registry poisoned")
+            .entries
+            .len()
     }
 
     /// Resolve every live request pending on a disconnected peer as
@@ -3162,12 +3421,15 @@ impl ProcessTable {
                 }
             }
         }
-        let (Ok(error), Ok(noconnection)) = (
-            self.atom_table.intern("error"),
-            self.atom_table.intern("noconnection"),
-        ) else {
-            return;
-        };
+        let reply_atoms = self
+            .atom_table
+            .intern("error")
+            .and_then(|error| {
+                self.atom_table
+                    .intern("noconnection")
+                    .map(|noconnection| (error, noconnection))
+            })
+            .ok();
         for (requester, request_ref) in pending {
             let Some(state) = self.take_dist_spawn_reply_state(&requester, &request_ref) else {
                 continue;
@@ -3175,6 +3437,13 @@ impl ProcessTable {
             if state.no_emsg {
                 continue;
             }
+            let Some((error, noconnection)) = reply_atoms.as_ref() else {
+                // Resource exhaustion may prevent constructing the local error
+                // message, but the dead connection can never reply. Retire the
+                // request state unconditionally so later process exit cannot
+                // recreate relationship cleanup for an already-applied node-down.
+                continue;
+            };
             let message = Term::tuple(vec![
                 state.reply_tag.into_term(),
                 Term::reference(DreamRef::new(request_ref)),
@@ -3194,6 +3463,7 @@ impl ProcessTable {
             .inner
             .lock()
             .expect("distributed-spawn cleanup registry poisoned")
+            .entries
             .contains_key(&(requester.clone(), request_ref.clone()))
     }
 
@@ -5096,6 +5366,12 @@ impl ProcessTable {
         // Arm the in-transit owner immediately after removal. From here on, an
         // early return or unwind drops the reservation instead of leaking the
         // VM-wide live-process count.
+        let dist_spawn_migration = self
+            .processes
+            .get(pid)
+            .and_then(Process::rare_opt)
+            .is_some_and(|rare| !rare.dist_spawn_reply_state.is_empty())
+            .then(|| self.dist_spawn_cleanup.begin_pending_reply_migration());
         let admission = Arc::clone(&self.process_admission);
         let mut process = self.processes.remove(pid)?;
         let admission = crate::process_limit::ProcessAdmissionReservation::existing(admission);
@@ -5115,7 +5391,11 @@ impl ProcessTable {
         if let Some(timer_ref) = process.receive_timer.take() {
             self.timers.cancel(&timer_ref, 0);
         }
-        Some(MigratingProcess::new(process, admission))
+        Some(MigratingProcess::new(
+            process,
+            admission,
+            dist_spawn_migration,
+        ))
     }
 
     /// Install a migrated process into this table (multi-scheduler M1).
@@ -5126,11 +5406,17 @@ impl ProcessTable {
     /// identity sets (pids / refs), not pointers into any table -- identity is
     /// location-independent, so no rewriting is needed on the new home.
     pub fn install_migrated(&mut self, pid: ErlPid, migrating: MigratingProcess) {
-        let (mut process, admission) = migrating.into_parts();
+        let (mut process, admission, dist_spawn_migration) = migrating.into_parts();
         assert!(
             admission.belongs_to(&self.process_admission),
             "a process can only migrate between tables in the same VM"
         );
+        if let Some(migration) = &dist_spawn_migration {
+            assert!(
+                Arc::ptr_eq(&migration.registry, &self.dist_spawn_cleanup),
+                "distributed-spawn reply ownership can only migrate within one VM"
+            );
+        }
         assert!(
             !self.processes.contains_key(&pid),
             "a migrated process cannot replace a resident process"
@@ -5167,6 +5453,15 @@ impl ProcessTable {
             process.receive_timer = Some(timer_ref);
         }
         self.processes.insert(pid, process);
+        if dist_spawn_migration.is_some() {
+            // Node-down may have crossed the migration handoff through the
+            // separate distribution inbox. The reservation keeps quarantine
+            // armed until this newly resident state observes every fenced peer.
+            for peer in self.dist_spawn_cleanup_quarantined_peers() {
+                self.resolve_dist_spawn_nodedown(&peer);
+            }
+        }
+        drop(dist_spawn_migration);
         admission.commit();
     }
 
@@ -14841,6 +15136,95 @@ mod tests {
     fn pid(num: u32) -> ErlPid {
         let node = "nonode@nohost".parse::<Atom>().expect("static atom");
         ErlPid::new(node, num, 0, 0)
+    }
+
+    fn dist_spawn_cleanup(peer: &NodeName) -> DistSpawnCleanupState {
+        DistSpawnCleanupState {
+            peer_node: peer.clone(),
+            link: true,
+            monitor: true,
+            abandoned: true,
+            exit_reason: None,
+        }
+    }
+
+    #[test]
+    fn dist_spawn_cleanup_budget_quarantines_without_eviction() {
+        let mut table = table();
+        table.set_dist_spawn_cleanup_limit(
+            DistributedSpawnCleanupLimit::new(2).expect("non-zero test limit"),
+        );
+        let peer = NodeName::parse("peer@host").expect("valid node name");
+
+        assert!(table.record_dist_spawn_cleanup(pid(1), make_ref(1), dist_spawn_cleanup(&peer)));
+        assert!(table.record_dist_spawn_cleanup(pid(2), make_ref(2), dist_spawn_cleanup(&peer)));
+        assert!(!table.record_dist_spawn_cleanup(pid(3), make_ref(3), dist_spawn_cleanup(&peer)));
+        assert_eq!(table.dist_spawn_cleanup_len(), 2);
+        assert!(table.has_dist_spawn_cleanup(&pid(1), &make_ref(1)));
+        assert!(table.has_dist_spawn_cleanup(&pid(2), &make_ref(2)));
+        assert!(!table.has_dist_spawn_cleanup(&pid(3), &make_ref(3)));
+        assert_eq!(
+            table.take_dist_spawn_cleanup_quarantines(),
+            vec![peer.clone()]
+        );
+        assert!(table.take_dist_spawn_cleanup_quarantines().is_empty());
+
+        // Draining the notification does not reopen admission before the
+        // connection's node-down is applied.
+        assert!(!table.record_dist_spawn_cleanup(pid(4), make_ref(4), dist_spawn_cleanup(&peer)));
+        assert_eq!(table.dist_spawn_cleanup_len(), 2);
+
+        table.drop_dist_spawn_cleanup_for_node(&peer);
+        assert_eq!(table.dist_spawn_cleanup_len(), 0);
+        assert!(table.record_dist_spawn_cleanup(pid(5), make_ref(5), dist_spawn_cleanup(&peer)));
+    }
+
+    #[test]
+    fn applied_nodedown_prevents_later_process_exit_from_recreating_cleanup() {
+        let mut table = table();
+        let requester = table.spawn(SpawnOpts::default());
+        let request_ref = make_ref(20);
+        let peer = NodeName::parse("peer@host").expect("valid node name");
+        assert!(table.record_dist_spawn_reply_state(
+            &requester,
+            request_ref.clone(),
+            DistSpawnReplyState {
+                peer_node: peer.clone(),
+                reply_tag: off(Term::from(0i64)),
+                no_smsg: false,
+                no_emsg: false,
+                link: true,
+                monitor: true,
+                monitor_tag: None,
+            },
+        ));
+
+        table.resolve_dist_spawn_nodedown(&peer);
+        assert!(!table.has_dist_spawn_reply_state(&requester, &request_ref));
+        table.exit_process(&requester, ExitReason::Normal);
+
+        assert_eq!(table.dist_spawn_cleanup_len(), 0);
+        assert!(!table.dist_spawn_cleanup_peer_quarantined(&peer));
+
+        let mut full_atom_table = ProcessTable::new(Arc::new(AtomTable::new(0)));
+        let requester = full_atom_table.spawn(SpawnOpts::default());
+        let request_ref = make_ref(21);
+        assert!(full_atom_table.record_dist_spawn_reply_state(
+            &requester,
+            request_ref.clone(),
+            DistSpawnReplyState {
+                peer_node: peer.clone(),
+                reply_tag: off(Term::from(0i64)),
+                no_smsg: false,
+                no_emsg: false,
+                link: true,
+                monitor: true,
+                monitor_tag: None,
+            },
+        ));
+        full_atom_table.resolve_dist_spawn_nodedown(&peer);
+        assert!(!full_atom_table.has_dist_spawn_reply_state(&requester, &request_ref));
+        assert_eq!(full_atom_table.dist_spawn_cleanup_len(), 0);
     }
 
     // -----------------------------------------------------------------------

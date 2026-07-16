@@ -23,9 +23,10 @@ use dreamvm_process::{DistSpawnLinkOutcome, DistSpawnReplyAction, ProcessTable};
 // `DreamDistEvent` = the DREAM-internal event type from `dreamvm-resources`.
 // `DistEvent` from `erly_erldist_tokio` is the wire-level event (Message / Closed / Tick).
 use dreamvm_resources::{
-    DistEvent as DreamDistEvent, DistInbox, DistInboxSender, DistMonitorRecipient,
+    DistEvent as DreamDistEvent, DistInbox, DistInboxNodeDownCause, DistInboxSender,
+    DistMonitorObject, DistMonitorRecipient,
 };
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term};
 use erly_erldist::AltactTarget;
 use erly_erldist_tls_tokio::{
     TlsConnectOptions, connect as tls_connect, connect_at as tls_connect_at,
@@ -275,6 +276,9 @@ pub(crate) async fn poll_peer(
     proc_table: &mut ProcessTable,
     atom_table: &Arc<AtomTable>,
 ) -> Result<Option<usize>, DistError> {
+    if peer.quarantine_cleanup_overflow(proc_table, atom_table) {
+        return Ok(None);
+    }
     // Gather (socket I/O) then route (ProcessTable) -- the same two phases the
     // node coordinator drives concurrently across the pool. Here they run
     // back-to-back for the single-peer client/server callers.
@@ -343,6 +347,61 @@ pub struct PeerConnection {
 }
 
 impl PeerConnection {
+    /// Turn a cleanup-budget overflow into an ordinary direct-driver nodedown.
+    ///
+    /// Returning `true` tells the owner to drop this connection. The registry
+    /// keeps the peer quarantined until applying the node-down event retires all
+    /// retained cleanup for it, so no relationship is silently forgotten.
+    fn quarantine_cleanup_overflow(
+        &self,
+        proc_table: &mut ProcessTable,
+        atom_table: &Arc<AtomTable>,
+    ) -> bool {
+        let peer_node = self.conn.peer_name();
+        if !proc_table.take_dist_spawn_cleanup_quarantine(&peer_node) {
+            return false;
+        }
+        let link_pairs = self
+            .dist_links
+            .links_on_nodedown()
+            .into_iter()
+            .map(|(local, remote)| (DreamPid::new(local), DreamPid::new(remote)))
+            .collect();
+        let local_monitors = self
+            .local_monitors
+            .entries_on_nodedown()
+            .into_iter()
+            .map(|entry| {
+                let recipient = match entry.recipient {
+                    DistLocalMonitorRecipient::Process(pid) => {
+                        DistMonitorRecipient::Process(DreamPid::new(pid))
+                    }
+                    DistLocalMonitorRecipient::ChannelAlias { .. } => {
+                        DistMonitorRecipient::ChannelAlias
+                    }
+                };
+                let target = match entry.wire_target {
+                    MonitorTarget::Pid(pid) => DistMonitorObject::Pid(DreamPid::new(pid)),
+                    MonitorTarget::Name(name) => DistMonitorObject::Name(name.as_str().to_owned()),
+                };
+                (recipient, DreamRef::new(entry.ref_), target)
+            })
+            .collect();
+        apply_events_to_table(
+            vec![DreamDistEvent::NodeDown {
+                node: peer_node,
+                cause: DistInboxNodeDownCause::ConnectionClosed,
+                is_hidden: !self.negotiated_flags.contains(DFlag::Published),
+                notify_node_observers: true,
+                link_pairs,
+                local_monitors,
+            }],
+            proc_table,
+            atom_table,
+        );
+        true
+    }
+
     /// Assemble a `PeerConnection` from a freshly handshaked transport, wiring
     /// the `+zdbbl` distribution output-queue back-pressure.
     ///
@@ -600,6 +659,12 @@ impl PeerConnection {
         proc_table: &mut ProcessTable,
         atom_table: &Arc<AtomTable>,
     ) -> Result<PollOutcome, DistError> {
+        if self.quarantine_cleanup_overflow(proc_table, atom_table) {
+            return Ok(PollOutcome {
+                routed: 0,
+                closed: Some(NodeDownCause::ConnectionClosed),
+            });
+        }
         let mut routed = 0usize;
         for event in events {
             match event {
@@ -2903,6 +2968,48 @@ mod tests {
                     && to == &child
                     && matches!(reason, EtfTerm::Atom(atom) if atom.as_str() == "abandoned")
         ));
+    }
+
+    #[tokio::test]
+    async fn direct_driver_closes_peer_when_spawn_cleanup_budget_is_full() {
+        use dreamvm_process::{DistSpawnCleanupState, DistributedSpawnCleanupLimit};
+
+        let (mut peer, _server_connection) = connected_test_peer().await;
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(Arc::clone(&atom_table));
+        table.set_dist_spawn_cleanup_limit(
+            DistributedSpawnCleanupLimit::new(1).expect("non-zero test limit"),
+        );
+        let requester_node: Atom = "nonode@nohost".parse().expect("valid atom");
+        let requester = ErlPid::new(requester_node.clone(), 90, 0, 0);
+        let first_ref = ErlRef::new(requester_node.clone(), 0, &[91]).expect("valid ref");
+        let overflow_ref = ErlRef::new(requester_node, 0, &[92]).expect("valid ref");
+        let peer_node = peer.conn.peer_name();
+        let cleanup = || DistSpawnCleanupState {
+            peer_node: peer_node.clone(),
+            link: true,
+            monitor: true,
+            abandoned: true,
+            exit_reason: None,
+        };
+
+        assert!(table.record_dist_spawn_cleanup(requester.clone(), first_ref, cleanup()));
+        assert!(!table.record_dist_spawn_cleanup(requester, overflow_ref, cleanup()));
+        assert_eq!(table.dist_spawn_cleanup_len(), 1);
+
+        let outcome = peer
+            .route_events(Vec::new(), &mut table, &atom_table)
+            .await
+            .expect("quarantine is a typed connection close");
+        assert!(matches!(
+            outcome.closed,
+            Some(NodeDownCause::ConnectionClosed)
+        ));
+        assert_eq!(
+            table.dist_spawn_cleanup_len(),
+            0,
+            "direct node-down apply retires every cleanup owned by the peer"
+        );
     }
 
     #[tokio::test]

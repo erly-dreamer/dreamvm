@@ -174,7 +174,8 @@ pub use native_validation::{NativeBootReport, validate_native_registrations};
 pub use dreamvm_atom_table::{AtomLimit, AtomLimitError, AtomTableError};
 pub use dreamvm_fiber::{Fiber, Timeout};
 pub use dreamvm_process::{
-    PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits, ProcessLimit, ProcessLimitError,
+    DistributedSpawnCleanupLimit, DistributedSpawnCleanupLimitError, PendingWorkLimit,
+    PendingWorkLimitError, PendingWorkLimits, ProcessLimit, ProcessLimitError,
 };
 // Re-exported for `register_native_gen_server!`'s expansion (the macro names it
 // through `$crate`, so a downstream native crate needs no `dreamvm-sched` edge).

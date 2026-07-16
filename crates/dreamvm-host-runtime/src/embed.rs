@@ -357,6 +357,8 @@ pub struct VmConfig {
     atom_limit: dreamvm_atom_table::AtomLimit,
     /// VM-wide live-process admission limit.
     process_limit: dreamvm_process::ProcessLimit,
+    /// VM-wide retained cleanup budget for abandoned distributed spawns.
+    distributed_spawn_cleanup_limit: dreamvm_process::DistributedSpawnCleanupLimit,
     /// VM-wide defaults for pending messages and signals.
     pending_work_limits: dreamvm_process::PendingWorkLimits,
     /// OTP-style library directories whose `<app>/ebin` children feed the code
@@ -395,6 +397,7 @@ impl VmConfig {
             thread_ceiling: DEFAULT_THREAD_CEILING,
             atom_limit: dreamvm_atom_table::AtomLimit::default(),
             process_limit: dreamvm_process::ProcessLimit::default(),
+            distributed_spawn_cleanup_limit: Default::default(),
             pending_work_limits: dreamvm_process::PendingWorkLimits::new(),
             library_dirs: Vec::new(),
             runtime_bundle: RuntimeBundle::minimal(ApplicationBundle::empty()),
@@ -444,6 +447,22 @@ impl VmConfig {
     #[must_use]
     pub fn process_limit(mut self, limit: dreamvm_process::ProcessLimit) -> Self {
         self.process_limit = limit;
+        self
+    }
+
+    /// Set the VM-wide retained-cleanup budget for distributed spawns.
+    ///
+    /// A linked or monitored remote spawn may still complete after its local
+    /// requester exits or abandons the request. DREAM retains enough state to
+    /// remove that remote relationship when the reply arrives. If this budget
+    /// is full, DREAM tears down the connection which owns the new relationship
+    /// instead of evicting older cleanup or allowing the registry to grow.
+    #[must_use]
+    pub fn distributed_spawn_cleanup_limit(
+        mut self,
+        limit: dreamvm_process::DistributedSpawnCleanupLimit,
+    ) -> Self {
+        self.distributed_spawn_cleanup_limit = limit;
         self
     }
 
@@ -855,6 +874,9 @@ impl Vm {
         scheduler
             .process_table()
             .set_max_processes(config.process_limit.get());
+        scheduler
+            .process_table_mut()
+            .set_dist_spawn_cleanup_limit(config.distributed_spawn_cleanup_limit);
 
         let validation = crate::validate_native_registrations(&mut scheduler);
         if validation.imports.should_fail_boot() {
@@ -1167,7 +1189,11 @@ mod tests {
         let default = VmConfig::new();
         let bounded = VmConfig::new()
             .atom_limit(dreamvm_atom_table::AtomLimit::new(32_768).expect("supported atom limit"))
-            .process_limit(dreamvm_process::ProcessLimit::new(4_096).expect("nonzero limit"));
+            .process_limit(dreamvm_process::ProcessLimit::new(4_096).expect("nonzero limit"))
+            .distributed_spawn_cleanup_limit(
+                dreamvm_process::DistributedSpawnCleanupLimit::new(128)
+                    .expect("nonzero cleanup limit"),
+            );
 
         assert_eq!(default.atom_limit, dreamvm_atom_table::AtomLimit::DEFAULT);
         assert_eq!(bounded.atom_limit.get(), 32_768);
@@ -1176,6 +1202,11 @@ mod tests {
             dreamvm_process::ProcessLimit::DEFAULT
         );
         assert_eq!(bounded.process_limit.get(), 4_096);
+        assert_eq!(
+            default.distributed_spawn_cleanup_limit,
+            dreamvm_process::DistributedSpawnCleanupLimit::default()
+        );
+        assert_eq!(bounded.distributed_spawn_cleanup_limit.get(), 128);
     }
 
     #[test]

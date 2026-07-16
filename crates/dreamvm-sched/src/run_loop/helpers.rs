@@ -701,10 +701,12 @@ pub(super) fn apply_nodedown_to_table(
 ) {
     use dreamvm_process::signal_queue::Signal;
 
-    // The connection cannot produce a later reply; retire abandoned/exiting
-    // request cleanup owned by this peer.
-    table.drop_dist_spawn_cleanup_for_node(node);
+    // The connection cannot produce a later reply. Retire this home's live
+    // request ownership before acknowledging its node-down shard to the shared
+    // cleanup registry; the last acknowledgement may release the reconnect
+    // fence immediately on another scheduler thread.
     table.resolve_dist_spawn_nodedown(node);
+    table.drop_dist_spawn_cleanup_for_node(node);
 
     // Build the exit-reason term for link/monitor signals.
     let reason_atom_name = cause.exit_reason_atom();

@@ -2492,8 +2492,8 @@ fn deliver_nodedown(
     table: &mut ProcessTable,
     atom_table: &Arc<AtomTable>,
 ) {
-    table.drop_dist_spawn_cleanup_for_node(node);
     table.resolve_dist_spawn_nodedown(node);
+    table.drop_dist_spawn_cleanup_for_node(node);
     let reason_atom_name = cause.exit_reason_atom();
     let Ok(reason_idx) = atom_table.intern(reason_atom_name) else {
         return;

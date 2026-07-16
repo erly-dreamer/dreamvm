@@ -76,6 +76,12 @@ on the connection that delivered the reply; a caller that invokes
 `apply_events_to_table` directly must do the same rather than expecting a
 process-table queue to perform transport cleanup later.
 
+The direct `PeerConnection` driver also observes the VM's distributed-spawn
+cleanup quarantine. When the bounded registry cannot retain a new abandoned
+relationship, the driver reports the connection closed and applies node-down
+cleanup to the supplied process table. Its owner must drop the connection on
+that close result, just as for EOF or a bad frame.
+
 `dreamvm-distribution` records the wire-side halves of links and monitors so a
 node coordinator can send the correct reverse signal when a local process
 exits, and can synthesize `noconnection` outcomes when a peer disappears. The

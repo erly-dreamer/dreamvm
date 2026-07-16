@@ -10065,10 +10065,21 @@ async fn run_until_signal(
             // scheduler around them (see `maybe_pump_dial`). Default dials await
             // directly, unchanged.
             let pump = distribution.node().dials_via_epmd_module();
-            if !seeds.is_empty() {
-                let outcome =
-                    maybe_pump_dial(pump, scheduler, distribution.node_mut().dial_seeds(seeds))
-                        .await;
+            let quarantined = scheduler
+                .process_table()
+                .dist_spawn_cleanup_quarantined_peers();
+            let eligible_seeds: Vec<_> = seeds
+                .iter()
+                .filter(|seed| !quarantined.contains(*seed))
+                .cloned()
+                .collect();
+            if !eligible_seeds.is_empty() {
+                let outcome = maybe_pump_dial(
+                    pump,
+                    scheduler,
+                    distribution.node_mut().dial_seeds(&eligible_seeds),
+                )
+                .await;
                 for name in &outcome.connected {
                     daemon_note!("dreamvm daemon: connected to seed {name}");
                 }
@@ -10078,7 +10089,9 @@ async fn run_until_signal(
             let dropped = maybe_pump_dial(
                 pump,
                 scheduler,
-                distribution.node_mut().reconnect_dropped(Instant::now()),
+                distribution
+                    .node_mut()
+                    .reconnect_dropped_excluding(Instant::now(), &quarantined),
             )
             .await;
             for name in &dropped.connected {

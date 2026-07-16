@@ -7860,7 +7860,7 @@ fn bif_erts_internal_dist_spawn_request_4(
     // Record every outstanding request on the initiating process. Even the
     // default reply policy needs an ownership marker so
     // `spawn_request_abandon/1` remains exact if the requester migrates after
-    // the daemon drained its scheduler-local outbound queue. OTP represents
+    // the daemon drains its scheduler-local outbound queue. OTP represents
     // this as a pending monitor in the requester's own monitor tree.
     let recorded = table.record_dist_spawn_reply_state(
         &caller_erl,

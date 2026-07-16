@@ -323,6 +323,22 @@ pending `noproc` outcome for that pair or reference. The node driver retires
 those connection records before it fans the target's actual exit reason out to
 relationships that were already established.
 
+A linked or monitored distributed spawn can still reply after its requester
+exits or abandons the request. Sibling tables share one bounded cleanup
+registry for that interval. Existing entries are never evicted or expired. If
+the VM-wide `DistributedSpawnCleanupLimit` is full, the registry quarantines
+the peer which owns the new relationship; the connection driver tears it down,
+and ordinary node-down processing resolves the remote link or monitor. The
+default budget is 4,096 entries and runtime assembly may select a smaller
+checked non-zero value before work begins. In a scheduler set, the reconnect
+fence remains armed until every scheduler home has applied its node-down shard.
+Applying node-down always retires pending reply ownership, even when atom
+admission prevents DREAM from constructing the local `noconnection` message.
+Pending reply ownership continues to migrate with its requester. An in-flight
+migration keeps the reconnect fence armed until the destination has observed
+node-down, closing the ordering window between the separate distribution and
+migration inboxes without pinning application work to one scheduler.
+
 Locally minted identities are normalized carefully when a value has made a wire
 round trip or the node has acquired a distributed name. Locality is determined
 from canonical node identity and creation semantics, not from string equality

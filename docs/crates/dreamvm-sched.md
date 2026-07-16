@@ -155,6 +155,17 @@ Loading or interning on any worker consumes the same VM allowance, and
 Separate scheduler sets receive separate tables; their packed atom identities
 still use the process-wide canonical registry described by ADR 0004.
 
+Sibling process tables share the configured distributed-spawn cleanup
+registry too. A requester may migrate or exit before its peer replies. The
+primary
+distribution driver drains its quarantine notifications and tears down the
+responsible connection before continuing the peer cycle. The shared fence
+tracks node-down acknowledgement by scheduler home; the first shard cannot
+admit a new peer incarnation while siblings still own old request state. A
+requester carrying pending reply ownership also reserves the fence during its
+migration handoff; the destination observes quarantined peers before releasing
+that reservation.
+
 The native-only `ProcessKernel` owns a single `ProcessTable`, native hosts,
 fibers, timers, resource-owner cleanup, and host/query ingress. `run_one`
 performs a bounded pass and returns `Progress` or `Drained`. It does not pretend

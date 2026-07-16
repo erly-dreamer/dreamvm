@@ -306,6 +306,10 @@ dynamically interned names consume one VM allowance shared by its scheduler
 workers; separate VMs keep independent admission counts. The process-wide
 packed atom registry remains an aggregate representation limit, not a tenant
 isolation boundary.
+BEAM-capable configs also accept a checked
+`DistributedSpawnCleanupLimit`. It bounds the rare cleanup retained after a
+linked or monitored remote spawn outlives its requester; exhaustion tears down
+the responsible peer rather than dropping relationship state.
 `ForeignProcessHandle { pid }` identifies a `ProcessSpec::link_to_parent`
 handle from another VM before any child is created. `VmStopped` means the spawn
 request could not finish;

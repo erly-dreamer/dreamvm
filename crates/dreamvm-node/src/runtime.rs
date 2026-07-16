@@ -271,7 +271,8 @@ impl SchedulerRuntimeService for DistributionRuntime {
     fn drive(&mut self, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
         runtime.block_on(async {
             trace_listener_event(self.service_listener().await);
-            let peer_queries = self.drive_control(&scheduler.dist_inbox_sender()).await;
+            crate::driver::quarantine_dist_spawn_cleanup_overflows(&mut self.node, scheduler);
+            let peer_queries = self.drive_control(scheduler).await;
             // A worker can publish an operation immediately after its BIF
             // queues the shared auto-connect request. Resolve those requests
             // before touching the worker FIFO so the operation sees the new
@@ -368,7 +369,7 @@ impl DistributionRuntime {
 
     async fn drive_control(
         &mut self,
-        _inbox: &dreamvm_resources::DistInboxSender,
+        scheduler: &Scheduler,
     ) -> Vec<std::sync::mpsc::SyncSender<Vec<erly_symbols::NodeName>>> {
         let mut peer_queries = Vec::new();
         let Some(control) = self.control.as_mut() else {
@@ -381,15 +382,26 @@ impl DistributionRuntime {
                     timeout,
                     reply,
                 } => {
-                    let result = tokio::time::timeout(timeout, self.node.connect(&peer))
-                        .await
-                        .map_err(|_| DistributionControlError::Timeout)
-                        .and_then(|result| result.map_err(DistributionControlError::Node));
+                    let result = if scheduler
+                        .process_table()
+                        .dist_spawn_cleanup_peer_quarantined(&peer)
+                    {
+                        Err(DistributionControlError::Node(
+                            crate::NodeCoordError::NoConnection { peer },
+                        ))
+                    } else {
+                        tokio::time::timeout(timeout, self.node.connect(&peer))
+                            .await
+                            .map_err(|_| DistributionControlError::Timeout)
+                            .and_then(|result| result.map_err(DistributionControlError::Node))
+                    };
                     let _ = reply.send(result);
                 }
                 #[cfg(test)]
                 DistributionControlRequest::Disconnect { peer, reply } => {
-                    self.node.disconnect_and_fanout(&peer, _inbox).await;
+                    self.node
+                        .disconnect_and_fanout(&peer, &scheduler.dist_inbox_sender())
+                        .await;
                     let _ = reply.send(());
                 }
                 DistributionControlRequest::ConnectedNodes { reply } => {

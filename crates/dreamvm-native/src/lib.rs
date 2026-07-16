@@ -384,7 +384,8 @@ pub mod embed {
     pub use dreamvm_host_runtime::{
         AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
         BeamEnvironmentError, BootExecError, BootScriptError, ChildCommandInstallError,
-        ChildCommandPolicy, ChildCommandPolicyError, EmbeddedApplication, MAX_SCHEDULERS,
+        ChildCommandPolicy, ChildCommandPolicyError, DistributedSpawnCleanupLimit,
+        DistributedSpawnCleanupLimitError, EmbeddedApplication, MAX_SCHEDULERS,
         NativeImportTargets, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
         RuntimeProfile, SchedulerTopology, SchedulerTopologyError,
     };
@@ -855,6 +856,8 @@ pub mod introspection {
 /// `imports`, `config`, and `interception`.
 pub mod prelude {
     pub use crate::codec::{ByteList, Bytes, Decode, DecodeRef, Encode, OwnedTerm, TermRef};
+    #[cfg(feature = "beam")]
+    pub use crate::embed::DistributedSpawnCleanupLimit;
     pub use crate::embed::{AtomLimit, ShutdownError, ShutdownOutcome, Vm, VmConfig};
     pub use crate::messaging::{Delivery, Request};
     pub use crate::process::{

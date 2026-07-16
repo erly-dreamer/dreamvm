@@ -52,6 +52,7 @@
 #![cfg_attr(not(feature = "unsafe-arena"), forbid(unsafe_code))]
 
 pub mod alias_registry;
+mod dist_spawn_cleanup_limit;
 pub mod inbox;
 pub mod inbox_directory;
 pub mod live_set;
@@ -67,6 +68,9 @@ mod signals;
 mod table;
 
 pub use alias_registry::{AliasRegistry, AliasTarget, CompletionSender, SharedAliasRegistry};
+pub use dist_spawn_cleanup_limit::{
+    DistributedSpawnCleanupLimit, DistributedSpawnCleanupLimitError,
+};
 // Re-exported: `KernelMask` is already part of the public API via the
 // `ProcessFlags::kernel_mask` field; naming the PG/NODES/SIGNALS bits (e.g. from
 // the scheduler's fiber effect arms) should not require a `dreamvm-bif-traits`

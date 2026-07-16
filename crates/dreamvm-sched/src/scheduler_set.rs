@@ -467,7 +467,12 @@ fn wire_scheduler_refs(
     // table, and the producer remains stable when the process migrates.
     // Scheduler-control traffic continues to use the per-scheduler inboxes.
     let inbox_directory = Arc::new(InboxDirectory::new());
-    let dist_spawn_cleanup = Arc::new(dreamvm_process::DistSpawnCleanupRegistry::default());
+    let dist_spawn_cleanup = scheds[0]
+        .process_table()
+        .dist_spawn_cleanup_registry();
+    scheds[0]
+        .process_table()
+        .set_dist_spawn_cleanup_scheduler_shards(n);
     for scheduler in scheds.iter_mut() {
         scheduler
             .process_table_mut()
@@ -613,6 +618,165 @@ mod tests {
                 .existing("interned_on_scheduler_three")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn scheduler_siblings_share_configured_dist_spawn_cleanup_budget() {
+        let mut primary = primary();
+        let limit = dreamvm_process::DistributedSpawnCleanupLimit::new(17)
+            .expect("non-zero cleanup limit");
+        primary
+            .process_table_mut()
+            .set_dist_spawn_cleanup_limit(limit);
+        let set = SchedulerSet::build(primary, 3);
+        let shared = set.schedulers[0]
+            .process_table()
+            .dist_spawn_cleanup_registry();
+
+        for scheduler in &set.schedulers {
+            assert_eq!(scheduler.process_table().dist_spawn_cleanup_limit(), limit);
+            assert!(Arc::ptr_eq(
+                &shared,
+                &scheduler
+                    .process_table()
+                    .dist_spawn_cleanup_registry()
+            ));
+        }
+    }
+
+    #[test]
+    fn cleanup_quarantine_waits_for_every_scheduler_nodedown_shard() {
+        use dreamvm_process::{DistSpawnCleanupState, DistributedSpawnCleanupLimit};
+        use erly_symbols::{Atom, NodeName, Ref};
+
+        let mut primary = primary();
+        primary
+            .process_table_mut()
+            .set_dist_spawn_cleanup_limit(
+                DistributedSpawnCleanupLimit::new(1).expect("non-zero cleanup limit"),
+            );
+        let set = SchedulerSet::build(primary, 3);
+        let local: Atom = "nonode@nohost".parse().expect("valid local atom");
+        let requester = ErlPid::new(local.clone(), 1, 0, 0);
+        let peer = NodeName::parse("peer@host").expect("valid peer node");
+        let cleanup = || DistSpawnCleanupState {
+            peer_node: peer.clone(),
+            link: true,
+            monitor: true,
+            abandoned: true,
+            exit_reason: None,
+        };
+        assert!(set.schedulers[0].process_table().record_dist_spawn_cleanup(
+            requester.clone(),
+            Ref::new(local.clone(), 0, &[1]).expect("valid ref"),
+            cleanup(),
+        ));
+        assert!(!set.schedulers[1].process_table().record_dist_spawn_cleanup(
+            requester,
+            Ref::new(local, 0, &[2]).expect("valid ref"),
+            cleanup(),
+        ));
+
+        for scheduler in set.schedulers.iter().take(2) {
+            scheduler
+                .process_table()
+                .drop_dist_spawn_cleanup_for_node(&peer);
+            assert!(
+                scheduler
+                    .process_table()
+                    .dist_spawn_cleanup_peer_quarantined(&peer),
+                "a fresh connection must wait for the remaining scheduler shard"
+            );
+        }
+        set.schedulers[2]
+            .process_table()
+            .drop_dist_spawn_cleanup_for_node(&peer);
+        assert!(!set.schedulers[0]
+            .process_table()
+            .dist_spawn_cleanup_peer_quarantined(&peer));
+    }
+
+    #[test]
+    fn cleanup_quarantine_crosses_pending_reply_migration_handoff() {
+        use dreamvm_process::{
+            DistSpawnCleanupState, DistSpawnReplyState, DistributedSpawnCleanupLimit, SpawnOpts,
+        };
+        use dreamvm_term::{OffHeapTerm, Term};
+        use erly_symbols::{Atom, NodeName, Ref};
+
+        let mut primary = primary();
+        primary
+            .process_table_mut()
+            .set_dist_spawn_cleanup_limit(
+                DistributedSpawnCleanupLimit::new(1).expect("non-zero cleanup limit"),
+            );
+        let mut set = SchedulerSet::build(primary, 2);
+        let requester = set.schedulers[0]
+            .process_table_mut()
+            .spawn(SpawnOpts::default());
+        let request_ref =
+            Ref::new(requester.node().clone(), 0, &[10]).expect("valid request ref");
+        let peer = NodeName::parse("peer@host").expect("valid peer node");
+        assert!(set.schedulers[0]
+            .process_table_mut()
+            .record_dist_spawn_reply_state(
+                &requester,
+                request_ref.clone(),
+                DistSpawnReplyState {
+                    peer_node: peer.clone(),
+                    reply_tag: OffHeapTerm::detach(&Term::from(0i64)),
+                    no_smsg: false,
+                    no_emsg: false,
+                    link: true,
+                    monitor: true,
+                    monitor_tag: None,
+                },
+            ));
+
+        let local: Atom = "nonode@nohost".parse().expect("valid local atom");
+        let cleanup = || DistSpawnCleanupState {
+            peer_node: peer.clone(),
+            link: true,
+            monitor: true,
+            abandoned: true,
+            exit_reason: None,
+        };
+        assert!(set.schedulers[0].process_table().record_dist_spawn_cleanup(
+            ErlPid::new(local.clone(), 100, 0, 0),
+            Ref::new(local.clone(), 0, &[11]).expect("valid ref"),
+            cleanup(),
+        ));
+        assert!(!set.schedulers[0].process_table().record_dist_spawn_cleanup(
+            ErlPid::new(local.clone(), 101, 0, 0),
+            Ref::new(local, 0, &[12]).expect("valid ref"),
+            cleanup(),
+        ));
+
+        let migrating = set.schedulers[0]
+            .process_table_mut()
+            .pack_for_migration(&requester)
+            .expect("pending reply ownership remains migratable");
+        for scheduler in &mut set.schedulers {
+            scheduler
+                .process_table_mut()
+                .resolve_dist_spawn_nodedown(&peer);
+            scheduler
+                .process_table()
+                .drop_dist_spawn_cleanup_for_node(&peer);
+        }
+        assert!(set.schedulers[0]
+            .process_table()
+            .dist_spawn_cleanup_peer_quarantined(&peer));
+
+        set.schedulers[1]
+            .process_table_mut()
+            .install_migrated(requester.clone(), migrating);
+        assert!(!set.schedulers[1]
+            .process_table()
+            .has_dist_spawn_reply_state(&requester, &request_ref));
+        assert!(!set.schedulers[0]
+            .process_table()
+            .dist_spawn_cleanup_peer_quarantined(&peer));
     }
 
     #[test]

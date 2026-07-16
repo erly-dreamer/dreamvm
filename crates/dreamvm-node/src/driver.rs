@@ -116,6 +116,31 @@ pub(crate) fn detach_dist_sends(
         .collect()
 }
 
+/// Tear down peers whose next abandoned distributed-spawn relationship could
+/// not fit in the VM cleanup registry.
+pub(crate) fn quarantine_dist_spawn_cleanup_overflows(node: &mut DreamNode, scheduler: &Scheduler) {
+    let inbox = scheduler.dist_inbox_sender();
+    // Claim edge-triggered notifications, then enforce the level-triggered
+    // quarantine. The latter matters when the remote side reconnects inbound
+    // before every scheduler home has applied the old connection's node-down.
+    let _ = scheduler
+        .process_table()
+        .take_dist_spawn_cleanup_quarantines();
+    for peer in scheduler
+        .process_table()
+        .dist_spawn_cleanup_quarantined_peers()
+    {
+        if !node.is_connected(&peer) {
+            continue;
+        }
+        tracing::warn!(
+            peer = %peer,
+            "distributed-spawn cleanup budget exhausted; quarantining peer connection"
+        );
+        node.fail_uncertain_connection(&peer, &inbox);
+    }
+}
+
 impl DreamNode {
     /// Drive one scheduler-facing distribution cycle.
     ///
@@ -143,6 +168,8 @@ impl DreamNode {
         &mut self,
         scheduler: &mut Scheduler,
     ) -> Result<usize, NodeCoordError> {
+        quarantine_dist_spawn_cleanup_overflows(self, scheduler);
+        let inbox = scheduler.dist_inbox_sender();
         drain_beam_connect_requests(self, scheduler).await;
 
         // A link must reach the wire before a same-batch send or RPC reply.
@@ -164,7 +191,6 @@ impl DreamNode {
         flush_pending_dist_unlinks(self, scheduler).await;
         flush_pending_dist_noproc_replies(self, scheduler).await;
 
-        let inbox = scheduler.dist_inbox_sender();
         self.drain_busy_dist_suspends(&inbox);
         self.backstop_flush_dist();
         self.drain_busy_dist_resumes(&inbox);
@@ -245,7 +271,12 @@ pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler:
     let connect_state = scheduler.connect_state();
     for req in dreamvm_bif_erlang::lifecycle::drain_connect_requests_on(&connect_state) {
         let peer_node = req.node.clone();
-        let connected = if node.is_connected(&peer_node) {
+        let connected = if scheduler
+            .process_table()
+            .dist_spawn_cleanup_peer_quarantined(&peer_node)
+        {
+            false
+        } else if node.is_connected(&peer_node) {
             true
         } else {
             // A custom-`epmd_module` dial resolves the peer via BEAM callbacks;

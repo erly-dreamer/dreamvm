@@ -259,6 +259,12 @@ constructed. Loaded BEAM names, dynamic BEAM atom creation, and
 still share one process-wide registry, so this limit is a resilience policy,
 not a hostile-tenant security boundary.
 
+`VmConfig::distributed_spawn_cleanup_limit` sets the checked non-zero budget
+for relationship cleanup retained after a linked or monitored remote-spawn
+requester goes away. The default is 4,096 entries. Exhaustion closes the peer
+which owns the new relationship; DREAM never evicts older cleanup or lets the
+registry grow past the configured bound.
+
 BEAM-capable embedders select scheduler workers with one checked
 `SchedulerTopology` value. `SchedulerTopology::new(total)` starts every worker
 online; `with_online(total, online)` keeps the total fixed while selecting the
