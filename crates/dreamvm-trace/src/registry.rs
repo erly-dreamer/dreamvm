@@ -426,13 +426,18 @@ impl SessionMap {
         self.0.get(&session_id)
     }
 
-    /// Remove the registry for `session_id` (called by `session_destroy`).
+    /// Remove and return the registry for `session_id` (called by
+    /// `session_destroy`).
     ///
     /// The default session (0) cannot be destroyed; a destroy call on it
     /// is silently ignored, matching OTP's protection of `erts_trace_session_0`.
-    pub fn destroy(&mut self, session_id: u64) {
+    /// Returning the removed state lets the per-VM owner retire any fast-path
+    /// counters derived from that session without duplicating map access.
+    pub fn destroy(&mut self, session_id: u64) -> Option<TraceRegistry> {
         if session_id != SESSION_DEFAULT {
-            self.0.remove(&session_id);
+            self.0.remove(&session_id)
+        } else {
+            None
         }
     }
 

@@ -268,8 +268,44 @@ pub fn trace_session_free(session_term: &Term) -> bool {
     };
     let vm = trace_vm();
     let mut map = vm.trace.write().unwrap();
-    map.destroy(id);
+    let removed = map.destroy(id);
+
+    // The four atomics count sessions, not individual MFAs. Pattern updates
+    // maintain their 0->1 and 1->0 transitions while a session is live;
+    // destroying the whole registry must retire the final 1 as well. Leaving
+    // these set does not expose another VM's trace data, but it permanently
+    // defeats the VM's no-tracing fast paths after short-lived profiler or
+    // trace sessions are destroyed.
+    if let Some(registry) = removed {
+        if registry
+            .patterns
+            .values()
+            .any(|value| !matches!(value, MatchSpecValue::Disable))
+        {
+            decrement_session_counter(&vm.sessions_with_patterns);
+        }
+        if !registry.call_count_enabled.is_empty() {
+            decrement_session_counter(&vm.sessions_with_call_count);
+        }
+        if !registry.call_time_enabled.is_empty() {
+            decrement_session_counter(&vm.sessions_with_call_time);
+        }
+        if !registry.call_memory_enabled.is_empty() {
+            decrement_session_counter(&vm.sessions_with_call_memory);
+        }
+    }
+    // Keep destruction and counter retirement in the same critical section.
+    // Pattern updates maintain these counters while holding this lock too; if
+    // we released it first, a racing update could increment before this path
+    // decremented and leave an active session hidden behind a zero fast path.
+    drop(map);
     true
+}
+
+fn decrement_session_counter(counter: &AtomicU64) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        Some(value.saturating_sub(1))
+    });
 }
 
 /// Extract the session ID from an Erlang session handle term.
@@ -4602,12 +4638,12 @@ mod tests {
     }
 
     /// RAII guard that installs a fresh `VmRegistries` for the current test
-    /// thread and clears it on drop.
+    /// thread and restores the previous context on drop.
     ///
-    /// Every test that writes to the trace registry (pattern or session state)
-    /// must obtain one of these before any registry access to prevent cross-test
-    /// contamination through the shared fallback `VmRegistries`.  Tests that
-    /// only parse flag/match-spec terms without touching the registry are exempt.
+    /// Every test that reads or writes trace registry state must obtain one of
+    /// these before registry access. Trace routing performs indirect registry
+    /// reads for module and port tracers, so event-shape tests need the guard as
+    /// well. Tests that only parse terms without touching trace state are exempt.
     ///
     /// The guard is safe for `#[test]` because Rust's test runner runs each
     /// test fn on its own thread; `CURRENT_VM` is a thread-local, so installing
@@ -4616,19 +4652,31 @@ mod tests {
     /// OTP analog: OTP test suites spin up a fresh node per test case to
     /// achieve the same isolation.  DREAM's single-process unit tests approximate
     /// this by swapping the per-thread VM registry.
-    struct VmGuard;
+    struct VmGuard {
+        vm: std::sync::Arc<crate::vm_registries::VmRegistries>,
+        previous: Option<std::sync::Arc<crate::vm_registries::VmRegistries>>,
+    }
 
     impl VmGuard {
         fn new() -> Self {
-            let fresh = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
-            crate::vm_registries::set_current_vm(fresh);
-            VmGuard
+            let previous = crate::vm_registries::current_vm();
+            let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+            crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm));
+            VmGuard { vm, previous }
+        }
+
+        fn registries(&self) -> &std::sync::Arc<crate::vm_registries::VmRegistries> {
+            &self.vm
         }
     }
 
     impl Drop for VmGuard {
         fn drop(&mut self) {
-            crate::vm_registries::clear_current_vm();
+            if let Some(previous) = self.previous.take() {
+                crate::vm_registries::set_current_vm(previous);
+            } else {
+                crate::vm_registries::clear_current_vm();
+            }
         }
     }
 
@@ -4865,6 +4913,7 @@ mod tests {
 
     #[test]
     fn emit_return_to_delivers_correct_shape() {
+        let _vm = VmGuard::new();
         let (mut table, tracee, tracer) = make_table_with_two_pids();
         emit_return_to_event(&mut table, &tracee, &tracer, "mymod", "myfun", 2);
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
@@ -4882,6 +4931,7 @@ mod tests {
 
     #[test]
     fn emit_send_event_delivers_correct_shape() {
+        let _vm = VmGuard::new();
         let (mut table, tracee, tracer) = make_table_with_two_pids();
         let to_pid = Term::pid(DreamPid::new(tracer.clone()));
         emit_send_event(&mut table, &tracee, &tracer, Term::int(42), to_pid);
@@ -4897,6 +4947,7 @@ mod tests {
 
     #[test]
     fn emit_recv_event_delivers_correct_shape() {
+        let _vm = VmGuard::new();
         let (mut table, tracee, tracer) = make_table_with_two_pids();
         emit_recv_event(&mut table, &tracee, &tracer, Term::int(99));
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
@@ -4911,6 +4962,7 @@ mod tests {
 
     #[test]
     fn emit_spawn_event_delivers_correct_shape() {
+        let _vm = VmGuard::new();
         let (mut table, parent, tracer) = make_table_with_two_pids();
         let child = table.spawn(SpawnOpts::default());
         emit_spawn_event(
@@ -4935,6 +4987,7 @@ mod tests {
 
     #[test]
     fn emit_exit_event_delivers_correct_shape() {
+        let _vm = VmGuard::new();
         let (mut table, tracee, tracer) = make_table_with_two_pids();
         emit_exit_event(&mut table, &tracee, &tracer, atom("normal"));
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
@@ -4949,6 +5002,7 @@ mod tests {
 
     #[test]
     fn emit_gc_event_delivers_correct_shape() {
+        let _vm = VmGuard::new();
         let (mut table, tracee, tracer) = make_table_with_two_pids();
         emit_gc_event(&mut table, &tracee, &tracer, "gc_minor_start", 128);
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
@@ -4977,6 +5031,7 @@ mod tests {
     /// Verified against OTP 29.0.1 (gc_info_check.erl).
     #[test]
     fn emit_gc_event_info_proplist_has_otp_keys() {
+        let _vm = VmGuard::new();
         let (mut table, tracee, tracer) = make_table_with_two_pids();
         emit_gc_event(&mut table, &tracee, &tracer, "gc_minor_start", 42);
         let msg = pop_tracer_msg(&mut table, &tracer).expect("must have message");
@@ -5958,6 +6013,97 @@ mod tests {
         }
     }
 
+    /// Destroying a custom session retires every VM-level fast-path count that
+    /// the session contributed. The registry entry itself was already removed,
+    /// but leaving these counters non-zero made a VM pay trace/profile gates
+    /// forever after a short-lived `dbg`, `cprof`, `eprof`, or `tprof` session.
+    #[test]
+    fn session_destroy_releases_all_fast_path_counts() {
+        let vm = VmGuard::new();
+        let session = trace_session_allocate(None, None);
+        let sid = session_id_from_term(&session).expect("valid handle");
+
+        apply_trace_pattern_body(
+            &mfa_tuple("destroy_gate", "message", 0),
+            &atom("true"),
+            &nil(),
+            sid,
+        )
+        .unwrap();
+        apply_trace_pattern_body(
+            &mfa_tuple("destroy_gate", "count", 0),
+            &atom("true"),
+            &call_count_list(),
+            sid,
+        )
+        .unwrap();
+        apply_trace_pattern_body(
+            &mfa_tuple("destroy_gate", "time", 0),
+            &atom("true"),
+            &call_time_list(),
+            sid,
+        )
+        .unwrap();
+        apply_trace_pattern_body(
+            &mfa_tuple("destroy_gate", "memory", 0),
+            &atom("true"),
+            &call_memory_list(),
+            sid,
+        )
+        .unwrap();
+
+        assert_eq!(
+            vm.registries()
+                .sessions_with_patterns
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            vm.registries()
+                .sessions_with_call_count
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            vm.registries()
+                .sessions_with_call_time
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            vm.registries()
+                .sessions_with_call_memory
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        assert!(trace_session_free(&session));
+        assert_eq!(
+            vm.registries()
+                .sessions_with_patterns
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            vm.registries()
+                .sessions_with_call_count
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            vm.registries()
+                .sessions_with_call_time
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            vm.registries()
+                .sessions_with_call_memory
+                .load(Ordering::Relaxed),
+            0
+        );
+    }
+
     /// `trace_info_session_list` (the `trace:session_info/1` enumeration probe)
     /// reports each matching session as `{Name, Index}`, where `Index` is the
     /// 0-based rank of the session in the live custom-session list (not the
@@ -6075,6 +6221,113 @@ mod tests {
         let reg = map.get_or_default_mut(session_id);
         reg.tracees
             .insert(tracee.clone(), (TRACE_CALLS, tracer.clone()));
+    }
+
+    struct IsolatedTraceOutcome {
+        vm: std::sync::Arc<crate::vm_registries::VmRegistries>,
+        live_sessions: usize,
+        own_event: bool,
+        foreign_event: bool,
+    }
+
+    fn run_isolated_trace_case(
+        barrier: std::sync::Arc<std::sync::Barrier>,
+        own_function: &'static str,
+        foreign_function: &'static str,
+    ) -> IsolatedTraceOutcome {
+        let vm = VmGuard::new();
+        let installed = crate::vm_registries::current_vm().expect("test VM must be installed");
+        assert!(
+            std::sync::Arc::ptr_eq(&installed, vm.registries()),
+            "the trace test must execute against the VM it owns"
+        );
+
+        let atom_table = std::sync::Arc::new(AtomTable::default());
+        let mut table = dreamvm_process::ProcessTable::new(atom_table);
+        let tracee = table.spawn(SpawnOpts::default());
+        let tracer = table.spawn(SpawnOpts::default());
+        let session = trace_session_allocate(None, None);
+        let sid = session_id_from_term(&session).expect("valid session handle");
+        apply_trace_pattern_body(
+            &mfa_tuple("parallel_trace", own_function, 0),
+            &atom("true"),
+            &nil(),
+            sid,
+        )
+        .unwrap();
+        register_tracee_in_session(&mut table, &tracee, sid, &tracer);
+
+        // Both threads deliberately use colliding local pid numbers. If they
+        // share the fallback registry, each sees both sessions and the peer's
+        // pattern can route into its own same-numbered tracer mailbox.
+        barrier.wait();
+        let live_sessions = vm.registries().trace.read().unwrap().0.len();
+
+        emit_call_event(
+            &mut table,
+            &tracee,
+            &tracer,
+            "parallel_trace",
+            own_function,
+            nil(),
+        );
+        let own_event = pop_tracer_msg(&mut table, &tracer).is_some();
+        emit_call_event(
+            &mut table,
+            &tracee,
+            &tracer,
+            "parallel_trace",
+            foreign_function,
+            nil(),
+        );
+        let foreign_event = pop_tracer_msg(&mut table, &tracer).is_some();
+
+        // Keep both sessions live until both observations are complete.
+        barrier.wait();
+        assert!(trace_session_free(&session));
+        IsolatedTraceOutcome {
+            vm: std::sync::Arc::clone(vm.registries()),
+            live_sessions,
+            own_event,
+            foreign_event,
+        }
+    }
+
+    /// Two trace tests running concurrently own distinct VM registries even
+    /// when their local process tables allocate identical pid numbers.
+    ///
+    /// This deterministically fails under the old shared-fallback shape: each
+    /// thread observes two sessions, and the other thread's pattern matches its
+    /// colliding local tracee/tracer identities.
+    #[test]
+    fn parallel_trace_tests_do_not_share_vm_registries() {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (a, b) = std::thread::scope(|scope| {
+            let a_barrier = std::sync::Arc::clone(&barrier);
+            let b_barrier = std::sync::Arc::clone(&barrier);
+            let a = scope.spawn(move || run_isolated_trace_case(a_barrier, "only_a", "only_b"));
+            let b = scope.spawn(move || run_isolated_trace_case(b_barrier, "only_b", "only_a"));
+            (
+                a.join().expect("trace test A must not panic"),
+                b.join().expect("trace test B must not panic"),
+            )
+        });
+
+        assert!(
+            !std::sync::Arc::ptr_eq(&a.vm, &b.vm),
+            "parallel trace tests must own different VmRegistries"
+        );
+        for (name, outcome) in [("A", a), ("B", b)] {
+            assert_eq!(
+                outcome.live_sessions, 1,
+                "trace test {name} must see only its own session"
+            );
+            assert!(outcome.own_event, "trace test {name} missed its own event");
+            assert!(
+                !outcome.foreign_event,
+                "trace test {name} received the other VM's event"
+            );
+        }
     }
 
     /// Two sessions with different call patterns each get their own call event.

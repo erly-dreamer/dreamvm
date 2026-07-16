@@ -45,6 +45,8 @@ Three modules, all pure (no per-VM container, no I/O):
   - `SessionMap` -- the per-VM `HashMap<u64, TraceRegistry>`; session 0
     (`SESSION_DEFAULT`) is the legacy `erlang:trace/3` path, IDs >= 1 are
     created/destroyed by `erts_internal:trace_session_create/destroy`.
+    Destruction returns the removed registry so the VM owner can retire its
+    derived fast-path counters in the same critical section.
   - `TraceSessionHandle` -- the opaque `ErasedResource` session handle Erlang
     callers hold (the `id` keys into the `SessionMap`).
 

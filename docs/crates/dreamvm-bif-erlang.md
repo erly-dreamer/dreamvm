@@ -84,6 +84,12 @@ work must capture an explicit `Arc`; it must not rely on scheduler-thread
 context. Independent `Vm` instances therefore receive independent mutable
 BIF state even when they share one OS process.
 
+Trace-session fast-path counters are VM-owned derived state. Pattern updates
+maintain them on empty/non-empty transitions, and destroying a custom session
+retires every counter that session contributed while holding the trace-map
+write lock. This keeps short-lived profiler sessions from leaving tracing gates
+enabled and keeps counter updates ordered with session removal.
+
 Some host facts are intentionally process-wide, including native code,
 terminal ownership, host CPU topology, and monotonic identity sources. Moving
 state behind `VmRegistries` is not a substitute for classifying its real

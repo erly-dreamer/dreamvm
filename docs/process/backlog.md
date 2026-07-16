@@ -326,9 +326,6 @@ flake means the isolation is incomplete.
   package-level state-machine coverage.
 - Run erlfuzz as a bounded background differential soak. Triage crashes and
   divergences as immediate bugs.
-- Stop sharing `VmRegistries` across trace tests so
-  `two_sessions_with_different_patterns_each_receive_own_events` is stable in
-  parallel.
 - Add a real-BEAM N>1 regression for an `erl_tracer` callback returning
   `remove` while a sibling requests tracee migration. Prove the module-tracer
   association and process flags clear together.
