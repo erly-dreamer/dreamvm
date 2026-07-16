@@ -141,7 +141,7 @@ impl EprofProcess {
 /// One data row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EprofRow {
-    pub mfa: EprofMfa,
+    pub mfa: erly_symbols::Mfa,
     pub calls: u64,
     /// `~.2f` percentage from the row, no `%` sign.
     pub pct: f64,
@@ -161,14 +161,12 @@ pub struct EprofTotalRow {
     pub us_per_call: f64,
 }
 
-/// MFA as eprof renders it: `module:function/arity`. Source-compatible
-/// alias for [`erly_symbols::Mfa`] per ADR 0019. The canonical type
-/// carries `Display` formatting as `module:function/arity` with
-/// Erlang-convention atom quoting, matching eprof's `"~w:~tw/~w"` format.
-/// Use `mfa.to_string()` to obtain the rendered string; `to_mfa_string()`
-/// is no longer available. Callers can migrate to `erly_symbols::Mfa`
-/// directly.
-pub use erly_symbols::Mfa as EprofMfa;
+// MFA values are the canonical `erly_symbols::Mfa` per ADR 0019 (the
+// `EprofMfa` alias was removed, symmetric to `FprofMfa`). eprof renders
+// an MFA as `module:function/arity`; the canonical type's `Display`
+// matches that with Erlang-convention atom quoting (eprof's
+// `"~w:~tw/~w"` format). Use `mfa.to_string()` to obtain the rendered
+// string.
 
 /// Pid as eprof prints it: `<NodeIndex.Id.Serial>` via `~w`.
 /// eprof's text loses the node atom (only the local node
@@ -336,8 +334,9 @@ for integer columns (`calls`, `time_us`).
 ## Definition of done for v0.1
 
 - `open`, `parse`, `EprofAnalysis`, `EprofMode`,
-  `EprofProcess`, `EprofRow`, `EprofTotalRow`, `EprofMfa`,
-  `EprofPid`, `EprofError` implemented as documented.
+  `EprofProcess`, `EprofRow`, `EprofTotalRow`,
+  `EprofPid`, `EprofError` implemented as documented (MFA values
+  are `erly_symbols::Mfa`).
 - Real-fixture corpus committed under
   `crates/erly-eprof/tests/fixtures/`:
   - **procs-typical/**: an `analyze(procs, [])` capture from

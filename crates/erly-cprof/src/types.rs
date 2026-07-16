@@ -1,7 +1,7 @@
 //! Public value types: [`CprofAnalysis`], [`CprofModule`],
-//! [`CprofFunction`], [`CprofMfa`].
+//! [`CprofFunction`]. MFA values are [`erly_symbols::Mfa`].
 
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Mfa};
 
 /// A parsed cprof analysis result.
 ///
@@ -93,16 +93,8 @@ pub struct CprofFunction {
     /// MFA in arity form. cprof always supplies arity (it
     /// instruments at the BEAM-function level via call-count
     /// breakpoints).
-    pub mfa: CprofMfa,
+    pub mfa: Mfa,
     /// Number of times this function was called while the
     /// counter was active.
     pub call_count: u64,
 }
-
-/// MFA in arity form: `{Module, Function, Arity}`.
-///
-/// Re-export of [`erly_symbols::Mfa`] so callers do not need a direct
-/// `erly-symbols` dependency. `Display` formats as `module:function/arity`
-/// with Erlang-convention atom quoting; use `mfa.to_string()` for the
-/// string form.
-pub use erly_symbols::Mfa as CprofMfa;

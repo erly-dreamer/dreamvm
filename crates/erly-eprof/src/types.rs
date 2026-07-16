@@ -1,7 +1,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use erly_symbols::{Atom, Pid};
+use erly_symbols::{Atom, Mfa, Pid};
 
 /// A parsed eprof analysis file.
 #[derive(Debug, Clone, PartialEq)]
@@ -129,7 +129,7 @@ impl EprofProcess {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EprofRow {
     /// The MFA this row describes.
-    pub mfa: EprofMfa,
+    pub mfa: Mfa,
     /// Call count.
     pub calls: u64,
     /// `~.2f` percentage from the row, no `%` sign.
@@ -153,11 +153,6 @@ pub struct EprofTotalRow {
     /// `~.2f` average microseconds per call for this block.
     pub us_per_call: f64,
 }
-
-/// MFA as eprof renders it: `module:function/arity`. A re-export of
-/// [`erly_symbols::Mfa`], whose `Display` writes `module:function/arity`
-/// with Erlang-convention atom quoting, matching eprof's output.
-pub use erly_symbols::Mfa as EprofMfa;
 
 /// Pid as eprof prints it: `<NodeIndex.Id.Serial>` via `~w`.
 /// eprof's text loses the node atom (only the local node index

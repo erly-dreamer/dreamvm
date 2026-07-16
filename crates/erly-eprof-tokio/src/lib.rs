@@ -117,7 +117,7 @@ pub use erly_eprof_blocking::{EprofPattern, EprofScope, PatternArity, PatternPar
 // Re-export erly-eprof public types so callers get the full typed
 // output without needing a direct dep on erly-eprof.
 pub use erly_eprof::{
-    EprofAnalysis, EprofError, EprofMfa, EprofMode, EprofPid, EprofProcess, EprofRow, EprofTotalRow,
+    EprofAnalysis, EprofError, EprofMode, EprofPid, EprofProcess, EprofRow, EprofTotalRow,
 };
 
 // Re-export upstream dist / connection types callers compose with.

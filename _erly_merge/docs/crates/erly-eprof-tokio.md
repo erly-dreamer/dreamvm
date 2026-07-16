@@ -139,7 +139,7 @@ impl<A: AsyncAdapter + Send + 'static> EprofTokioClient<A> {
 
 `EprofScope`, `EprofPattern`, `PatternPart`, and `PatternArity` are
 re-exported from `erly-eprof-blocking`. `EprofAnalysis`, `EprofError`,
-`EprofMfa`, `EprofMode`, `EprofPid`, `EprofProcess`, `EprofRow`, and
+`EprofMode`, `EprofPid`, `EprofProcess`, `EprofRow`, and
 `EprofTotalRow` are re-exported from `erly-eprof`. `DFlags`,
 `HandshakeIdentity`, `HandshakeRole`, and `PeerInfo` are re-exported from
 `erly-erldist`. `ConnectOptions` is re-exported from `erly-erldist-tokio`.

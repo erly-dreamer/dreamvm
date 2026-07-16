@@ -6,9 +6,9 @@
 //! rejection, wrong MFA shape, wrong top-level shape.
 
 use erly_etf::{BigInt, Sign, Term};
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Mfa};
 
-use erly_cprof::{CprofAnalysis, CprofError, CprofFunction, CprofMfa, CprofModule, parse_term};
+use erly_cprof::{CprofAnalysis, CprofError, CprofFunction, CprofModule, parse_term};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -463,7 +463,7 @@ fn make_module(module: &str, mod_call_count: u64, funcs: &[(&str, &str, u32, u64
     let functions = funcs
         .iter()
         .map(|(m, f, a, c)| CprofFunction {
-            mfa: CprofMfa {
+            mfa: Mfa {
                 module: Atom::known(m),
                 function: Atom::known(f),
                 arity: *a,

@@ -13,10 +13,10 @@
 //! cprof itself never produces them.
 
 use erly_etf::{BigInt, Sign, Term};
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Mfa};
 
 use crate::error::CprofError;
-use crate::types::{CprofAnalysis, CprofFunction, CprofMfa, CprofModule};
+use crate::types::{CprofAnalysis, CprofFunction, CprofModule};
 
 /// Parse a pre-decoded [`erly_etf::Term`] into a [`CprofAnalysis`].
 ///
@@ -172,7 +172,7 @@ fn parse_func_entry(term: Term) -> Result<CprofFunction, CprofError> {
 // MFA tuple: {Module, Function, Arity}
 // ---------------------------------------------------------------------------
 
-fn parse_mfa(term: Term) -> Result<CprofMfa, CprofError> {
+fn parse_mfa(term: Term) -> Result<Mfa, CprofError> {
     let elements = match term {
         Term::Tuple(v) if v.len() == 3 => v,
         Term::Tuple(v) => {
@@ -237,7 +237,7 @@ fn parse_mfa(term: Term) -> Result<CprofMfa, CprofError> {
         }
     };
 
-    Ok(CprofMfa {
+    Ok(Mfa {
         module,
         function,
         arity,

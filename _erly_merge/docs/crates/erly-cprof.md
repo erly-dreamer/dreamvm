@@ -135,20 +135,17 @@ pub struct CprofFunction {
     /// MFA in arity form. cprof always supplies arity (it
     /// instruments at the BEAM-function level via call-count
     /// breakpoints).
-    pub mfa: CprofMfa,
+    pub mfa: erly_symbols::Mfa,
     /// Number of times this function was called while the
     /// counter was active.
     pub call_count: u64,
 }
 
-/// Source-compatible alias for [`erly_symbols::Mfa`] per ADR 0019.
-/// Re-exported so callers do not need a direct `erly-symbols`
-/// dependency. `Display` formats as `module:function/arity` with
-/// Erlang-convention atom quoting. Use `mfa.to_string()` for the
-/// string form.
-pub use erly_symbols::Mfa as CprofMfa;
-// Derives on the canonical type: Debug, Clone, PartialEq, Eq, Hash,
-// PartialOrd, Ord.
+// MFA values are the canonical `erly_symbols::Mfa` per ADR 0019
+// (the `CprofMfa` alias was removed, symmetric to `FprofMfa`).
+// `Display` formats as `module:function/arity` with Erlang-convention
+// atom quoting. Derives on the canonical type: Debug, Clone,
+// PartialEq, Eq, Hash, PartialOrd, Ord.
 
 // ----- error type --------------------------------------------------
 
@@ -251,8 +248,8 @@ cprof never produces fun-form MFAs.
 ## Definition of done for v0.1
 
 - `parse_bytes`, `parse_term`, `CprofAnalysis`,
-  `CprofModule`, `CprofFunction`, `CprofMfa`, `CprofError`
-  implemented as documented.
+  `CprofModule`, `CprofFunction`, `CprofError`
+  implemented as documented (MFA values are `erly_symbols::Mfa`).
 - Real-fixture corpus committed under
   `crates/erly-cprof/tests/fixtures/`:
   - **typical-analyse-1/**: ETF bytes of `cprof:analyse(0)`

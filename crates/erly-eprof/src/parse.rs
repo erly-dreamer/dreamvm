@@ -14,12 +14,10 @@
 //! This tail-anchored approach handles any column width and any
 //! amount of internal padding without needing column position math.
 
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Mfa};
 
 use crate::error::EprofError;
-use crate::types::{
-    EprofAnalysis, EprofMfa, EprofMode, EprofPid, EprofProcess, EprofRow, EprofTotalRow,
-};
+use crate::types::{EprofAnalysis, EprofMode, EprofPid, EprofProcess, EprofRow, EprofTotalRow};
 
 /// Parse eprof analysis text (sans-io).
 pub(crate) fn parse_text(text: &str) -> Result<EprofAnalysis, EprofError> {
@@ -484,11 +482,11 @@ fn parse_total_row(lineno: usize, line: &str) -> Result<EprofTotalRow, EprofErro
 // Field parsers
 // ---------------------------------------------------------------------------
 
-/// Parse `module:function/arity` -> [`EprofMfa`].
+/// Parse `module:function/arity` -> [`Mfa`].
 ///
 /// Single-quoted atoms (e.g. `erl_eval:'-expr/6-fun-3-'/1`) are handled
 /// by stripping one matched pair of single quotes from each side.
-fn parse_mfa(lineno: usize, s: &str) -> Result<EprofMfa, EprofError> {
+fn parse_mfa(lineno: usize, s: &str) -> Result<Mfa, EprofError> {
     // Find the colon that separates module from function/arity.
     // Module atoms: Erlang atoms are either bare (no quotes) or
     // single-quoted. We need to find the colon that comes after the
@@ -522,7 +520,7 @@ fn parse_mfa(lineno: usize, s: &str) -> Result<EprofMfa, EprofError> {
     let module = atom_from_str(lineno, module_raw)?;
     let function = atom_from_str(lineno, function_raw)?;
 
-    Ok(EprofMfa {
+    Ok(Mfa {
         module,
         function,
         arity,

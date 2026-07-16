@@ -56,10 +56,9 @@
 //!
 //! ## Related crates
 //!
-//! - [`erly_symbols`] - the [`Atom`](erly_symbols::Atom) and
-//!   [`Pid`](erly_symbols::Pid) identity types embedded in the parsed
-//!   result. [`EprofMfa`] is a re-export of
-//!   [`Mfa`](erly_symbols::Mfa).
+//! - [`erly_symbols`] - the [`Atom`](erly_symbols::Atom),
+//!   [`Pid`](erly_symbols::Pid), and [`Mfa`](erly_symbols::Mfa)
+//!   identity types embedded in the parsed result.
 //! - `erly-eprof-blocking`, `erly-eprof-tokio` - runtime clients that
 //!   drive `eprof:start_profiling/2`, `stop_profiling/0`, `analyze/2`,
 //!   and `log/1` over a dist connection, then feed the captured log
@@ -92,9 +91,7 @@ mod parse;
 mod types;
 
 pub use error::EprofError;
-pub use types::{
-    EprofAnalysis, EprofMfa, EprofMode, EprofPid, EprofProcess, EprofRow, EprofTotalRow,
-};
+pub use types::{EprofAnalysis, EprofMode, EprofPid, EprofProcess, EprofRow, EprofTotalRow};
 
 use std::path::Path;
 

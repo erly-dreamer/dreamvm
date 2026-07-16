@@ -703,15 +703,14 @@ fn zero_time_row() {
 }
 
 // ---------------------------------------------------------------------------
-// EprofMfa Display (canonical Mfa via ADR 0019; to_mfa_string replaced by
+// Mfa Display (canonical Mfa via ADR 0019; to_mfa_string replaced by
 // to_string / Display).
 // ---------------------------------------------------------------------------
 
 #[test]
 fn mfa_to_string() {
-    use erly_eprof::EprofMfa;
-    use erly_symbols::Atom;
-    let mfa = EprofMfa {
+    use erly_symbols::{Atom, Mfa};
+    let mfa = Mfa {
         module: Atom::from_utf8(b"lists").unwrap(),
         function: Atom::from_utf8(b"sum").unwrap(),
         arity: 2,

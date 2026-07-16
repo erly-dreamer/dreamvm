@@ -99,7 +99,7 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
 ```
 
 `CprofScope` and `WireEncodeError` are re-exported from `erly-cprof-blocking`.
-`CprofAnalysis`, `CprofError`, `CprofFunction`, `CprofMfa`, `CprofModule` are
+`CprofAnalysis`, `CprofError`, `CprofFunction`, `CprofModule` are
 re-exported from `erly-cprof`. `DFlags`, `HandshakeIdentity`, `HandshakeRole`,
 `PeerInfo` are re-exported from `erly-erldist`. `ConnectOptions` is
 re-exported from `erly-erldist-tokio`.

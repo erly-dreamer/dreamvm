@@ -95,7 +95,7 @@ mod types;
 pub use error::CprofError;
 pub use parse::bigint_to_u64;
 pub use probe::probe;
-pub use types::{CprofAnalysis, CprofFunction, CprofMfa, CprofModule};
+pub use types::{CprofAnalysis, CprofFunction, CprofModule};
 
 /// Parse ETF-encoded bytes (with the 131 version prefix) of a
 /// `cprof:analyse/0`, `cprof:analyse/1`, or `cprof:analyse/2`
