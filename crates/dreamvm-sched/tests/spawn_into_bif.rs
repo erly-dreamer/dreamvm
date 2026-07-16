@@ -10,12 +10,12 @@
 //! 2. Exit the child `normal` (the BIF return value is discarded by OTP's
 //!    `spawn_init`).
 //!
-//! `drain_spawn_intents` now calls `dispatch_spawn_target_bif` before falling
-//! through to bytecode lookup. Immediate native results determine the child's
-//! exit, while traps, bounded CPU continuations, and mailbox awaits stay owned
-//! by the child and resume through the ordinary scheduler paths. This mirrors
-//! OTP's `spawn_init({M,F,A}) -> apply(M, F, A)` path instead of entering the
-//! `nif_error` stub stored in a preloaded module's `.beam` body.
+//! `drain_spawn_intents` now recognizes every native dispatch table and gives
+//! the child a one-frame `CallExt` + `Return` trampoline. Native results,
+//! exceptions, traps, bounded CPU continuations, mailbox awaits, and
+//! higher-order callback continuations therefore use the ordinary interpreter
+//! path. This mirrors OTP's `spawn_init({M,F,A}) -> apply(M, F, A)` path instead
+//! of entering the `nif_error` stub stored in a preloaded module's `.beam` body.
 //!
 //! ## Differential anchor (OTP 29.0.1, verified live)
 //!
@@ -51,6 +51,11 @@ use dreamvm_term::{ReprView, Term};
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test::otp_root().ok()?.join("bin/erlc");
     erlc.is_file().then_some(erlc)
+}
+
+fn escript_path() -> Option<PathBuf> {
+    let escript = dreamvm_test::otp_root().ok()?.join("bin/escript");
+    escript.is_file().then_some(escript)
 }
 
 fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
@@ -183,6 +188,34 @@ fn atom_str(t: &Term) -> String {
     }
 }
 
+fn otp_oracle_etf(escript: &Path, dir: &Path, module: &str) -> Vec<u8> {
+    let script = dir.join("spawn_bif_oracle.escript");
+    let output = dir.join("spawn_bif_oracle.etf");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/env escript\n\
+             main([Ebin, Output]) ->\n\
+                 true = code:add_patha(Ebin),\n\
+                 ok = file:write_file(Output, {module}:run()).\n"
+        ),
+    )
+    .expect("write oracle escript");
+    let result = Command::new(escript)
+        .arg(&script)
+        .arg(dir)
+        .arg(&output)
+        .output()
+        .expect("spawn OTP oracle");
+    assert!(
+        result.status.success(),
+        "OTP spawn-target oracle failed:\n{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    std::fs::read(output).expect("read OTP oracle ETF")
+}
+
 /// `spawn_monitor(erlang, send, [self(), hello])`:
 ///
 /// - The child is a process-context BIF (`wants_process = true`).
@@ -261,8 +294,8 @@ fn spawn_into_process_bif_send_delivers_message_and_exits_normal() {
 /// - The BIF returns `true`; the return value is discarded.
 /// - The child exits `normal`.
 ///
-/// Exercises the second arm of `dispatch_spawn_target_bif` (the `bif_table`
-/// arm) in contrast to the `process_bif_table` arm above.
+/// Exercises a plain `BifTable` target in contrast to the process-aware target
+/// above; both enter through the same interpreter trampoline.
 #[test]
 fn spawn_into_context_free_bif_exits_normal() {
     let Some(erlc) = erlc_path() else {
@@ -364,6 +397,49 @@ fn spawn_into_mailbox_awaiting_bif_resumes_before_child_exit() {
     };
     assert_eq!(atom_str(&down[0]), "down");
     assert_eq!(atom_str(&down[1]), "await_completed");
+}
+
+/// A higher-order native BIF used as the entry MFA must retain its interpreter
+/// callback frame until every callback and the outer BIF complete. The child
+/// calls `lists:filtermap/2`; each callback reports to the parent, then the
+/// parent records the monitor reason. Returning `term_to_binary/1` lets this
+/// test compare the complete observable result byte-for-byte with pinned OTP.
+#[test]
+fn spawn_into_higher_order_bif_matches_otp() {
+    let (Some(erlc), Some(escript)) = (erlc_path(), escript_path()) else {
+        eprintln!("skipping: mise OTP 29.0.1 erlc/escript not installed");
+        return;
+    };
+    let dir = unique_tmpdir("higher_order");
+    compile(
+        &erlc,
+        &dir,
+        "spawn_bif_higher_order",
+        "-module(spawn_bif_higher_order).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Self = self(),\n\
+             Report = fun(Item) -> Self ! {seen, Item}, {true, Item} end,\n\
+             {Child, Ref} = erlang:spawn_monitor(lists, filtermap,\n\
+                                                  [Report, [first, second, third]]),\n\
+             First = receive {seen, first} -> first after 1000 -> missing_first end,\n\
+             Second = receive {seen, second} -> second after 1000 -> missing_second end,\n\
+             Third = receive {seen, third} -> third after 1000 -> missing_third end,\n\
+             Why = receive\n\
+                       {'DOWN', Ref, process, Child, Reason} -> Reason\n\
+                   after 1000 -> no_down\n\
+                   end,\n\
+             erlang:term_to_binary({[First, Second, Third], Why}).\n",
+    );
+
+    let otp = otp_oracle_etf(&escript, &dir, "spawn_bif_higher_order");
+    let dream = drive_caller(&dir, "spawn_bif_higher_order");
+    let ReprView::Binary(dream) = dream.view() else {
+        panic!("DREAM oracle must return an ETF binary, got {dream:?}")
+    };
+    assert_eq!(dream, otp.as_slice(), "spawned HO BIF diverged from OTP");
+
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `spawn_monitor(no_mod, no_fun, [])`:

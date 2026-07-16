@@ -49,12 +49,6 @@ ADR 0029 owns the architecture. Task guides live in
   process-owned CPU continuation seam. Jiffy encode/decode already use that
   seam; their remaining indivisible operations and bounds are documented in
   the jiffy crate scope.
-- **Higher-order BIF spawn targets.** `spawn(M, F, A)` can carry async traps,
-  CPU continuations, and mailbox waits, but it cannot yet preserve a
-  higher-order callback continuation because the scheduler entry has no
-  interpreter callback frame. If a registered spawn target needs this, enter
-  through ordinary apply or synthesize the frame rather than treating the
-  callback outcome as a normal child exit.
 - **Runtime-boundary audit.** Keep process-home lifecycle, node monitoring,
   timers, calls, replies, and eval behind scheduler-owned effects. Audit new
   native APIs for scheduler state leaking into host tasks. In-process shutdown

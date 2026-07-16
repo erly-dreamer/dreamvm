@@ -9,7 +9,7 @@ use dreamvm_interp::{
     LatencyPolicy, ProcessImpl, SchedulingPolicy, process_code_lookup_reductions,
     scan_process_code,
 };
-use dreamvm_ir::DreamModule;
+use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets};
 use dreamvm_node_substrate::{
     BreakInfoKind, HostMonitorTarget, HostOp, ProcessEffectAck, ProcessEffectError,
     ProcessEffectOutcome, SendDest, SpawnReplyResponse, SubstrateQuery,
@@ -36,11 +36,48 @@ use super::helpers::{
 };
 use crate::{NoprocReply, Priority, Scheduler, Task};
 
-enum SpawnTargetBifDispatch {
-    Complete(ExitReason),
-    Trapping(dreamvm_process::TrapFuture),
-    Yielding(Box<dyn dreamvm_error::YieldingBifContinuation>),
-    Awaiting(dreamvm_error::MailboxAwait),
+/// Build the one-frame bytecode entry used by a process spawned directly into
+/// a native MFA.
+///
+/// Spawn intents otherwise jump directly to an exported bytecode label. A
+/// native target has no such label: its loaded module usually contains only a
+/// `nif_error` stub, and a higher-order target needs a real interpreter caller
+/// frame to retain its callback continuation. This tiny unregistered module
+/// executes an ordinary non-tail `CallExt` followed by `Return`, giving every
+/// native target the same dispatch, trap, exception, and continuation path as
+/// a call from BEAM code. Naming its sole function after the requested MFA also
+/// keeps process introspection on the user-visible entry rather than exposing a
+/// DREAM helper name.
+fn spawn_target_trampoline(
+    module: &AtomIndex,
+    function: &AtomIndex,
+    arity: u32,
+) -> Arc<DreamModule> {
+    let entry = Label(1);
+    let mut label_offsets = LabelOffsets::new();
+    label_offsets.insert(entry, 0);
+    Arc::new(DreamModule::with_defaults(
+        module.clone(),
+        vec![FunctionIr {
+            name: function.clone(),
+            arity,
+            entry,
+        }],
+        vec![
+            Instruction::Label { n: 1 },
+            Instruction::CallExt {
+                arity,
+                dest: ExtFunc {
+                    module: module.clone(),
+                    function: function.clone(),
+                    arity,
+                    bif_slot: None,
+                },
+            },
+            Instruction::Return,
+        ],
+        label_offsets,
+    ))
 }
 
 /// Build the BEAM atom used for a validated node identity at the scheduler
@@ -7132,52 +7169,16 @@ impl Scheduler {
                     // match the requested module name.
                     let arity = intent_args.len() as u32;
 
-                    // Spawn-target IS a native BIF (e.g. `spawn(erlang, node, [])`
-                    // or `erpc:multicall`'s `spawn_request(N, erlang, node, [])`).
-                    // OTP runs the child through `spawn_init({M,F,A})` ->
-                    // `apply(M, F, A)`, which dispatches the BIF and the process
-                    // exits `normal` with the (discarded) result -- NOT the
-                    // preloaded `M.beam` body, which for a C-BIF declaration is
-                    // just `erlang:nif_error(undefined)`. DREAM resolves the
-                    // bytecode entry below and would jump straight into that
-                    // `nif_error` stub (exiting `{undefined, ...}`), because the
-                    // BIF intercept normally fires at the `call_ext` *call site*
-                    // and the spawn-intent path jumps *into* the body. So
-                    // intercept a registered BIF here, mirroring the
-                    // `op_call_ext` precedence (native BIF wins over the autoloaded
-                    // stub). Immediate results terminate the child. Async traps,
-                    // CPU continuations, and mailbox awaits become ordinary
-                    // process-owned state and resume across slots. Higher-order
-                    // callbacks remain a documented residual because the
-                    // scheduler-level shortcut has no interpreter callback frame.
-                    // The module/function are
-                    // gated on the BIF tables, so a user `M:F/A` that shares a
-                    // BIF's name is never mis-dispatched (it is not registered).
-                    let mut yielding_spawn_bif = None;
-                    let mut trapping_spawn_bif = None;
-                    let mut awaiting_spawn_bif = None;
-                    if let Some(outcome) = self.dispatch_spawn_target_bif(
-                        &pid,
-                        &intent_module,
-                        &intent_function,
-                        &intent_args,
-                    ) {
-                        match outcome {
-                            SpawnTargetBifDispatch::Complete(reason) => {
-                                self.terminate_process_immediately(&pid, reason);
-                                continue;
-                            }
-                            SpawnTargetBifDispatch::Yielding(continuation) => {
-                                yielding_spawn_bif = Some(continuation);
-                            }
-                            SpawnTargetBifDispatch::Trapping(future) => {
-                                trapping_spawn_bif = Some(future);
-                            }
-                            SpawnTargetBifDispatch::Awaiting(spec) => {
-                                awaiting_spawn_bif = Some(spec);
-                            }
-                        }
-                    }
+                    // Native targets enter through a one-frame interpreter
+                    // trampoline. OTP's spawn_init applies the MFA rather than
+                    // entering its loaded module's `nif_error` stub. Keeping the
+                    // call in the interpreter also gives higher-order BIFs the
+                    // caller frame their callback continuation resumes into.
+                    let native_target = self.env.bifs.is_native_target(
+                        intent_module.atom().as_str(),
+                        intent_function.atom().as_str(),
+                        arity,
+                    );
 
                     // Autoload the target module from the code path if it is not
                     // yet in the dispatch table. OTP runs the child through
@@ -7192,7 +7193,8 @@ impl Scheduler {
                     // keeps the no-autoload semantics (caller must pre-load),
                     // mirroring `code:ensure_loaded/1` returning `{error, embedded}`
                     // (same gate as the `ModuleNotLoaded` dispatch handler).
-                    if self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
+                    if !native_target
+                        && self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
                         && !self.env.modules.read().unwrap().contains(&intent_module)
                     {
                         let _ = self.ensure_module_loaded(&intent_module);
@@ -7207,19 +7209,12 @@ impl Scheduler {
                         .unwrap()
                         .get(&intent_module)
                         .map(Arc::clone);
-                    let native_continuation = yielding_spawn_bif.is_some()
-                        || trapping_spawn_bif.is_some()
-                        || awaiting_spawn_bif.is_some();
-                    let module: Arc<DreamModule> = if let Some(module) = module_arc_opt {
+                    let module: Arc<DreamModule> = if native_target {
+                        spawn_target_trampoline(&intent_module, &intent_function, arity)
+                    } else if let Some(module) = module_arc_opt {
                         module
                     } else if let Some(module) = self.pool.module_named(&intent_module) {
                         Arc::clone(module)
-                    } else if native_continuation {
-                        // A native continuation needs a Task code anchor even
-                        // though it never enters bytecode. Use DREAM's synthetic
-                        // trampoline module rather than attributing it to an
-                        // arbitrary application task.
-                        crate::fiber::installed_fiber_module(self)
                     } else {
                         let undef_reason = self.build_undef_reason(
                             &intent_module,
@@ -7234,12 +7229,9 @@ impl Scheduler {
                     };
 
                     // Resolve the entry IP by function name + arity.
-                    let entry_ip = if native_continuation {
-                        // A native continuation resumes in the slot-entry
-                        // prelude and either parks, yields again, or terminates
-                        // the child. It never enters the native module's
-                        // nif_error stub; zero is only a bookkeeping anchor for
-                        // trace/module ownership while the continuation lives.
+                    let entry_ip = if native_target {
+                        // The synthetic trampoline's only function starts at
+                        // label 1 (offset zero).
                         Some(0)
                     } else {
                         module
@@ -7297,21 +7289,6 @@ impl Scheduler {
                     let mut interp = ProcessImpl::<LatencyPolicy>::new(pid_term.clone());
                     interp.set_args(&intent_args);
                     interp.ip = entry_ip;
-                    if let Some(continuation) = yielding_spawn_bif {
-                        interp.yielding_bif = Some(continuation);
-                    }
-                    if awaiting_spawn_bif.is_some() {
-                        interp.mailbox_await_parked = true;
-                    }
-                    if interp.yielding_bif.is_some()
-                        || trapping_spawn_bif.is_some()
-                        || awaiting_spawn_bif.is_some()
-                    {
-                        // spawn(M,F,A) discards the BIF value and exits normal
-                        // once the continuation completes. An exception clears
-                        // this one-shot in the ordinary slot-entry unwind path.
-                        interp.terminate_on_resume = true;
-                    }
 
                     // Clone the MFA atoms for initial_call BEFORE moving into Task.
                     let initial_call_mfa = (intent_module.clone(), intent_function.clone(), arity);
@@ -7378,28 +7355,7 @@ impl Scheduler {
                     //
                     // Regression pinned by:
                     // `spawn_intent_child_precedes_existing_runnable_process`.
-                    if let Some(future) = trapping_spawn_bif {
-                        self.pool.insert_parked(&pid, task);
-                        self.kernel.table.install_pending_trap(&pid, future);
-                    } else {
-                        self.pool.enqueue_front(pid.clone(), task, proc_priority);
-                    }
-                    if let Some(spec) = awaiting_spawn_bif {
-                        let deadline = spec.deadline_ms.map(|ms| dreamvm_timer::now_ms() + ms);
-                        let timeout_ref =
-                            deadline.and_then(|at| self.kernel.table.arm_await_timeout(&pid, at));
-                        if let Some(proc) = self.kernel.table.get_mut(&pid) {
-                            let removals_snapshot = proc.inbox.removals();
-                            proc.mailbox_await = Some(Box::new(MailboxAwaitState {
-                                spec,
-                                watermark: 0,
-                                removals_snapshot,
-                                timed_out: false,
-                                timeout_ref,
-                            }));
-                            proc.trap_wants_mailbox = true;
-                        }
-                    }
+                    self.pool.enqueue_front(pid.clone(), task, proc_priority);
                     // M3: this child is now a candidate for spawn-placement
                     // re-homing (re-homed below iff its pid-id home is a sibling).
                     freshly_spawned.push(pid);
@@ -7630,163 +7586,6 @@ impl Scheduler {
         (undef, stacktrace)
     }
 
-    /// Dispatch a spawn-target MFA that is a registered native BIF, returning
-    /// its immediate exit reason or process-owned continuation. Returns `None`
-    /// when `M:F/arity` is not a BIF so the caller resolves bytecode as usual.
-    ///
-    /// Mirrors OTP's `spawn_init({M,F,A}) -> apply(M, F, A)`: a process whose
-    /// initial call is a BIF runs the BIF and exits (the return value is
-    /// discarded). On success -> `Normal`; on a raised exception -> the
-    /// OTP-faithful crash reason for the class. Async traps, CPU continuations,
-    /// and mailbox awaits are retained on the child and driven through the same
-    /// scheduler paths as an ordinary BIF call.
-    ///
-    /// The process-BIF table (`wants_process` BIFs like `erlang:node/0`,
-    /// `erlang:self/0`) is checked first because those are the common spawn-as-BIF
-    /// targets and need the `&mut ProcessTable`; then the plain BIF table for
-    /// context-free BIFs. A user module export that merely shares a BIF name is
-    /// never registered in either table, so it is left to the bytecode path.
-    fn dispatch_spawn_target_bif(
-        &mut self,
-        pid: &ErlPid,
-        module: &AtomIndex,
-        function: &AtomIndex,
-        args: &[Term],
-    ) -> Option<SpawnTargetBifDispatch> {
-        let mod_name = module.atom().as_str();
-        let fun_name = function.atom().as_str();
-        let arity = args.len() as u32;
-        let caller = DreamPid::new(pid.clone());
-
-        // Process-context BIF (needs &mut ProcessTable).
-        if let Some(idx) = self
-            .env
-            .bifs
-            .process_bif_table
-            .lookup(mod_name, fun_name, arity)
-        {
-            let raw_cost = self
-                .env
-                .bifs
-                .process_bif_table
-                .cost(idx, args)
-                .expect("resolved process BIF must have a reduction cost");
-            self.charge_spawn_target_bif_reductions(pid, raw_cost);
-            let result =
-                self.env
-                    .bifs
-                    .process_bif_table
-                    .dispatch(idx, &caller, args, &mut self.kernel.table);
-            self.charge_spawn_target_bif_reductions(
-                pid,
-                dreamvm_error::extra_reductions::take_extra_reductions(),
-            );
-            return Some(match result {
-                dreamvm_error::NativeOutcome::Trap(future) => {
-                    SpawnTargetBifDispatch::Trapping(future)
-                }
-                dreamvm_error::NativeOutcome::Yielding(continuation) => {
-                    SpawnTargetBifDispatch::Yielding(continuation)
-                }
-                dreamvm_error::NativeOutcome::AwaitMailbox(spec) => {
-                    SpawnTargetBifDispatch::Awaiting(spec)
-                }
-                result => SpawnTargetBifDispatch::Complete(
-                    self.spawn_target_bif_exit_reason(result),
-                ),
-            });
-        }
-
-        // Context-free BIF (no ProcessTable). Process-context BIFs reach the
-        // plain table via sentinel indices (>= PROCESS_BIF_SENTINEL_BASE) and
-        // panic if dispatched here; they were already handled by the process-BIF
-        // arm above. `entry_view` returns `Some` only for a real dispatchable
-        // inventory/ext entry (a sentinel's index is past the table), so it is
-        // the public guard that keeps a sentinel out of `dispatch`.
-        if let Some(bif_ref) = self.env.bifs.bif_table.lookup(mod_name, fun_name, arity)
-            && self.env.bifs.bif_table.entry_view(bif_ref).is_some()
-        {
-            let raw_cost = self.env.bifs.bif_table.reduction_cost(bif_ref, args);
-            self.charge_spawn_target_bif_reductions(pid, raw_cost);
-            let result = self.env.bifs.bif_table.dispatch(bif_ref, args);
-            self.charge_spawn_target_bif_reductions(
-                pid,
-                dreamvm_error::extra_reductions::take_extra_reductions(),
-            );
-            return Some(match result {
-                dreamvm_error::NativeOutcome::Trap(future) => {
-                    SpawnTargetBifDispatch::Trapping(future)
-                }
-                dreamvm_error::NativeOutcome::Yielding(continuation) => {
-                    SpawnTargetBifDispatch::Yielding(continuation)
-                }
-                dreamvm_error::NativeOutcome::AwaitMailbox(spec) => {
-                    SpawnTargetBifDispatch::Awaiting(spec)
-                }
-                result => SpawnTargetBifDispatch::Complete(
-                    self.spawn_target_bif_exit_reason(result),
-                ),
-            });
-        }
-
-        None
-    }
-
-    fn charge_spawn_target_bif_reductions(&mut self, pid: &ErlPid, raw_cost: u32) {
-        let scaled = raw_cost
-            .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
-            .unwrap_or(0) as u64;
-        if scaled == 0 {
-            return;
-        }
-        if let Some(process) = self.kernel.table.get_mut(pid) {
-            process.reductions = process.reductions.saturating_add(scaled);
-        }
-        self.env.vm_registries.runtime_metrics.add_reductions(scaled);
-    }
-
-    /// Map a synchronous spawn-target BIF result to the child's `ExitReason`.
-    /// Success (any `Term`) -> `Normal` (the return is discarded, OTP-faithful).
-    /// A raised exception -> the class-appropriate uncaught crash reason:
-    /// `error:R` -> `{R, Stacktrace}`, `exit:R` -> `R`, `throw:V` ->
-    /// `{nocatch, V}` (OTP `beam_common.c` exit-reason construction). The
-    /// stacktrace is the BIF's (often empty here), matching what an immediately-
-    /// crashing spawned BIF produces.
-    fn spawn_target_bif_exit_reason(&self, result: dreamvm_error::NativeOutcome) -> ExitReason {
-        use dreamvm_error::NativeOutcome;
-        match result {
-            // Immediate values return normally. Async, CPU-yielding, and
-            // mailbox-await outcomes are intercepted before this helper.
-            // Higher-order callbacks still lack the interpreter frame required
-            // to resume through this scheduler-level shortcut.
-            NativeOutcome::Return(_)
-            | NativeOutcome::ApplyFunCall { .. } => ExitReason::Normal,
-            NativeOutcome::Trap(_) | NativeOutcome::Yielding(_) | NativeOutcome::AwaitMailbox(_) => {
-                unreachable!("spawn-target continuation must be classified before exit mapping")
-            }
-            NativeOutcome::Except(exc) => {
-                let reason = match exc.class {
-                    dreamvm_error::Class::Exit => exc.value,
-                    dreamvm_error::Class::Throw => {
-                        let nocatch = dreamvm_term::Term::atom_indexed(
-                            self.env
-                                .atom_table
-                                .intern("nocatch")
-                                .expect("atom table cap exceeded"),
-                        );
-                        dreamvm_term::Term::tuple(vec![nocatch, exc.value])
-                    }
-                    dreamvm_error::Class::Error => {
-                        // {Reason, Stacktrace}; the BIF's stacktrace is usually
-                        // empty for an immediate spawn-as-BIF crash.
-                        dreamvm_term::Term::tuple(vec![exc.value, dreamvm_term::Term::nil()])
-                    }
-                };
-                ExitReason::Abnormal(reason)
-            }
-        }
-    }
 }
 
 /// Unwrap a mailbox-await `{ok, Msg}` result to the bare `Msg`.

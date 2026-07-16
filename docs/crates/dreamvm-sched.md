@@ -260,6 +260,15 @@ change a process to `Runnable` without arranging one of those enqueue paths.
 term for Rust callers. That return value is an additive host surface; pure BEAM
 code does not observe it.
 
+An MFA spawn whose target is native still enters through the interpreter. The
+scheduler gives the child a one-frame `CallExt` + `Return` trampoline instead
+of invoking the BIF while draining spawn intents. This keeps native precedence
+over loaded `nif_error` stubs and lets traps, CPU continuations, mailbox waits,
+higher-order callbacks, exceptions, reduction charging, and final return use
+the same path as an ordinary BEAM call. The native-target inventory is shared
+with export validation so a new dispatch table cannot silently become callable
+from one entry path but not the other.
+
 ## Multiple schedulers and migration
 
 A pid's initial home is resolved from `pid.id() % scheduler_count`, with a

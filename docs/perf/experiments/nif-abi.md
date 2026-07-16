@@ -113,7 +113,8 @@ The track:
   dispatch_erl_prim_loader/file_consult/runtime_bif, splice_autoloaded_module,
   prepare_apply2_dispatch, drain_pending_pdict_writes,
   deliver_ets_give_away_transfer, setup_closure_entry, `Apply2Setup::BifResult`)
-  plus the JIT `shim_bif1/2` and the sched spawn-target exit-reason path. The
+  plus the JIT `shim_bif1/2` and the former scheduler spawn-target exit-reason
+  path (spawned native MFAs now enter through an interpreter trampoline). The
   unified bif-erlang `BifTable`/`ProcessBifTable::dispatch` return bare
   `NativeOutcome` (production interp/JIT); the test-only per-crate
   `BifTable::dispatch` methods wrap it back to `Result<NativeOutcome, Exception>`.

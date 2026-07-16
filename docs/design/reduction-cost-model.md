@@ -76,9 +76,10 @@ switch.
 - tuple elements; or
 - map entries.
 
-The generated `BifCostFn` is stored with the BIF registration. Interpreter,
-process-aware, spawn-target, and JIT dispatch paths evaluate the same descriptor
-before invoking the body, then scale it through the active scheduling policy.
+The generated `BifCostFn` is stored with the BIF registration. Interpreter
+dispatch (including a spawned native MFA), process-aware dispatch, and JIT
+dispatch evaluate the same descriptor before invoking the body, then scale it
+through the active scheduling policy.
 
 Current source-backed dynamic charges include:
 

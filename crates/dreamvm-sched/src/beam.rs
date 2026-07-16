@@ -1767,29 +1767,7 @@ impl Scheduler {
     /// even though no ordinary `DreamModule` owns that implementation.
     pub fn export_status(&self, module: &str, function: &str, arity: u32) -> Option<bool> {
         let bifs = &self.env.bifs;
-        let is_native = bifs
-            .process_bif_table
-            .lookup(module, function, arity)
-            .is_some()
-            || bifs
-                .bif_table
-                .lookup(module, function, arity)
-                .is_some_and(|bif_ref| bifs.bif_table.entry_view(bif_ref).is_some())
-            || bifs
-                .lists_ho_bif_table
-                .lookup(module, function, arity)
-                .is_some()
-            || bifs
-                .maps_ho_bif_table
-                .lookup(module, function, arity)
-                .is_some()
-            || (module == "ets"
-                && (bifs.ets_bif_table.lookup(function, arity).is_some()
-                    || bifs.ets_ho_bif_table.lookup(function, arity).is_some()))
-            || bifs
-                .ssl_ho_bif_table
-                .lookup(module, function, arity)
-                .is_some();
+        let is_native = bifs.is_native_target(module, function, arity);
         if is_native {
             return Some(true);
         }

@@ -190,6 +190,39 @@ pub struct BifDispatch {
     pub ssl_ho_bif_table: SslHoBifTable,
 }
 
+impl BifDispatch {
+    /// Whether an MFA is implemented by any native dispatch table.
+    ///
+    /// Call sites that enter an MFA without first executing a bytecode call
+    /// instruction use this to preserve the same native-before-stub precedence
+    /// as the interpreter. Keep the inventory here in step with
+    /// `ProcessImpl::dispatch_resolved_mfa`.
+    pub(crate) fn is_native_target(&self, module: &str, function: &str, arity: u32) -> bool {
+        self.process_bif_table
+            .lookup(module, function, arity)
+            .is_some()
+            || self
+                .bif_table
+                .lookup(module, function, arity)
+                .is_some_and(|bif_ref| self.bif_table.entry_view(bif_ref).is_some())
+            || self
+                .lists_ho_bif_table
+                .lookup(module, function, arity)
+                .is_some()
+            || self
+                .maps_ho_bif_table
+                .lookup(module, function, arity)
+                .is_some()
+            || (module == "ets"
+                && (self.ets_bif_table.lookup(function, arity).is_some()
+                    || self.ets_ho_bif_table.lookup(function, arity).is_some()))
+            || self
+                .ssl_ho_bif_table
+                .lookup(module, function, arity)
+                .is_some()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Environment
 // ---------------------------------------------------------------------------
