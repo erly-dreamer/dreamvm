@@ -48,8 +48,8 @@ pub enum ProcessEffectError {
     RemoteUnsupported,
     /// The destination needs a BEAM callback that process homes cannot run yet.
     UnroutableDestination,
-    /// The runtime stopped before applying the queued effect.
-    RuntimeStopped,
+    /// The VM stopped before applying the queued effect.
+    VmStopped,
     /// The reply capability did not originate in this VM.
     ReplyScope(ReplyScopeError),
 }
@@ -65,7 +65,7 @@ impl std::fmt::Display for ProcessEffectError {
             Self::UnroutableDestination => {
                 f.write_str("destination requires a BEAM resolver callback")
             }
-            Self::RuntimeStopped => f.write_str("the runtime stopped before applying the effect"),
+            Self::VmStopped => f.write_str("the VM stopped before applying the effect"),
             Self::ReplyScope(error) => error.fmt(f),
         }
     }

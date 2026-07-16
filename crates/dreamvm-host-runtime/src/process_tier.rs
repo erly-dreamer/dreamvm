@@ -601,7 +601,7 @@ mod async_effect_cancellation_tests {
     }
 
     #[test]
-    fn monitor_prepare_reports_runtime_stop_without_commit() {
+    fn monitor_prepare_reports_vm_stop_without_commit() {
         let TestContext {
             mut ctx, host_ops, ..
         } = test_context("monitor-stop@localhost");
@@ -622,7 +622,7 @@ mod async_effect_cancellation_tests {
 
         assert!(matches!(
             monitor.as_mut().poll(&mut task_context),
-            Poll::Ready(Err(ProcessEffectError::RuntimeStopped))
+            Poll::Ready(Err(ProcessEffectError::VmStopped))
         ));
     }
 
@@ -782,7 +782,7 @@ mod async_effect_cancellation_tests {
         let mut task_context = Context::from_waker(Waker::noop());
         assert!(matches!(
             subscribe.as_mut().poll(&mut task_context),
-            Poll::Ready(Err(ProcessEffectError::RuntimeStopped))
+            Poll::Ready(Err(ProcessEffectError::VmStopped))
         ));
         drop(subscribe);
         assert_eq!(ctx.kernel_mask, KernelMask::EMPTY);
@@ -811,7 +811,7 @@ fn send_from_process_home(
             dest,
             msg: OffHeapTerm::detach(&encode_owned_to_term(msg)),
         })
-        .map_err(|_| ProcessEffectError::RuntimeStopped)
+        .map_err(|_| ProcessEffectError::VmStopped)
 }
 
 fn reply_from_process_home(
@@ -847,7 +847,7 @@ fn reply_from_process_home(
             dest,
             msg: OffHeapTerm::detach(&msg),
         })
-        .map_err(|_| ProcessEffectError::RuntimeStopped)
+        .map_err(|_| ProcessEffectError::VmStopped)
 }
 
 // ---------------------------------------------------------------------------
@@ -909,7 +909,7 @@ impl AsyncCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessEffectError::RuntimeStopped`] when the VM stops before
+    /// Returns [`ProcessEffectError::VmStopped`] when the VM stops before
     /// the reply can be queued.
     pub fn reply(&self, to: ReplyTo, value: impl Encode) -> Result<(), ProcessEffectError> {
         reply_from_process_home(&self.pid, &self.host_op_tx, to, value)
@@ -965,16 +965,16 @@ impl AsyncCtx {
                 deferred: true,
                 ack: Some(ack),
             })
-            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+            .map_err(|_| ProcessEffectError::VmStopped)?;
         let mut cancellation_guard =
             TimerArmCancellationGuard::new(self.host_op_tx.clone(), reference.clone());
-        match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
+        match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
             ProcessEffectOutcome::Done => {
                 self.host_op_tx
                     .send(HostOp::CommitNativeTimer {
                         ref_: reference.clone(),
                     })
-                    .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+                    .map_err(|_| ProcessEffectError::VmStopped)?;
                 cancellation_guard.disarm();
                 Ok(reference)
             }
@@ -1024,8 +1024,8 @@ impl AsyncCtx {
         };
         self.host_op_tx
             .send(op)
-            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
-        match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
             ProcessEffectOutcome::TimerAccess(remaining) => {
                 Ok(remaining.map(Duration::from_millis))
             }
@@ -1049,8 +1049,8 @@ impl AsyncCtx {
                 deferred: true,
                 ack: Some(ack),
             })
-            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
-        match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
             ProcessEffectOutcome::LinkPrepared { commit } => {
                 if commit {
                     self.host_op_tx
@@ -1058,7 +1058,7 @@ impl AsyncCtx {
                             from: self.pid.clone(),
                             to: target_for_commit,
                         })
-                        .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+                        .map_err(|_| ProcessEffectError::VmStopped)?;
                 }
                 Ok(())
             }
@@ -1080,8 +1080,8 @@ impl AsyncCtx {
                 to: target,
                 ack: Some(ack),
             })
-            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
-        match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
             ProcessEffectOutcome::Done => Ok(()),
             other => unreachable!("unlink returned {other:?}"),
         }
@@ -1104,8 +1104,8 @@ impl AsyncCtx {
                 deferred: true,
                 ack: Some(ack),
             })
-            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
-        match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
             ProcessEffectOutcome::Done => {
                 self.host_op_tx
                     .send(HostOp::CommitMonitor {
@@ -1113,7 +1113,7 @@ impl AsyncCtx {
                         target,
                         ref_: reference.clone(),
                     })
-                    .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+                    .map_err(|_| ProcessEffectError::VmStopped)?;
                 Ok(ProcessMonitor::new(reference))
             }
             other => unreachable!("monitor returned {other:?}"),
@@ -1136,8 +1136,8 @@ impl AsyncCtx {
                 ref_: monitor.as_ref().clone(),
                 ack: Some(ack),
             })
-            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
-        match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
             ProcessEffectOutcome::Demonitored(active) => Ok(active),
             other => unreachable!("demonitor returned {other:?}"),
         }
@@ -1163,9 +1163,9 @@ impl AsyncCtx {
             .is_err()
         {
             self.kernel_mask = previous_mask;
-            return Err(ProcessEffectError::RuntimeStopped);
+            return Err(ProcessEffectError::VmStopped);
         }
-        match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
+        match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
             ProcessEffectOutcome::NodeSnapshot(nodes) => Ok(nodes),
             other => unreachable!("monitor nodes returned {other:?}"),
         }
@@ -1312,7 +1312,7 @@ impl ThreadCtx {
     ///
     /// # Errors
     ///
-    /// Returns [`ProcessEffectError::RuntimeStopped`] when the VM stops before
+    /// Returns [`ProcessEffectError::VmStopped`] when the VM stops before
     /// the reply can be queued.
     pub fn reply(&self, to: ReplyTo, value: impl Encode) -> Result<(), ProcessEffectError> {
         reply_from_process_home(&self.pid, &self.host_op_tx, to, value)
@@ -1364,10 +1364,10 @@ impl ThreadCtx {
                 deferred: false,
                 ack: Some(ack),
             })
-            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+            .map_err(|_| ProcessEffectError::VmStopped)?;
         match rx
             .blocking_recv()
-            .map_err(|_| ProcessEffectError::RuntimeStopped)??
+            .map_err(|_| ProcessEffectError::VmStopped)??
         {
             ProcessEffectOutcome::Done => Ok(reference),
             other => unreachable!("arm timer returned {other:?}"),
@@ -1403,10 +1403,10 @@ impl ThreadCtx {
         };
         self.host_op_tx
             .send(op)
-            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+            .map_err(|_| ProcessEffectError::VmStopped)?;
         match rx
             .blocking_recv()
-            .map_err(|_| ProcessEffectError::RuntimeStopped)??
+            .map_err(|_| ProcessEffectError::VmStopped)??
         {
             ProcessEffectOutcome::TimerAccess(remaining) => {
                 Ok(remaining.map(Duration::from_millis))
@@ -1425,10 +1425,10 @@ impl ThreadCtx {
                 deferred: false,
                 ack: Some(ack),
             })
-            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+            .map_err(|_| ProcessEffectError::VmStopped)?;
         match rx
             .blocking_recv()
-            .map_err(|_| ProcessEffectError::RuntimeStopped)??
+            .map_err(|_| ProcessEffectError::VmStopped)??
         {
             ProcessEffectOutcome::Done => Ok(()),
             other => unreachable!("link returned {other:?}"),
@@ -1447,10 +1447,10 @@ impl ThreadCtx {
                 to: target,
                 ack: Some(ack),
             })
-            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+            .map_err(|_| ProcessEffectError::VmStopped)?;
         match rx
             .blocking_recv()
-            .map_err(|_| ProcessEffectError::RuntimeStopped)??
+            .map_err(|_| ProcessEffectError::VmStopped)??
         {
             ProcessEffectOutcome::Done => Ok(()),
             other => unreachable!("unlink returned {other:?}"),
@@ -1469,10 +1469,10 @@ impl ThreadCtx {
                 deferred: false,
                 ack: Some(ack),
             })
-            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+            .map_err(|_| ProcessEffectError::VmStopped)?;
         match rx
             .blocking_recv()
-            .map_err(|_| ProcessEffectError::RuntimeStopped)??
+            .map_err(|_| ProcessEffectError::VmStopped)??
         {
             ProcessEffectOutcome::Done => Ok(ProcessMonitor::new(reference)),
             other => unreachable!("monitor returned {other:?}"),
@@ -1488,10 +1488,10 @@ impl ThreadCtx {
                 ref_: monitor.as_ref().clone(),
                 ack: Some(ack),
             })
-            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+            .map_err(|_| ProcessEffectError::VmStopped)?;
         match rx
             .blocking_recv()
-            .map_err(|_| ProcessEffectError::RuntimeStopped)??
+            .map_err(|_| ProcessEffectError::VmStopped)??
         {
             ProcessEffectOutcome::Demonitored(active) => Ok(active),
             other => unreachable!("demonitor returned {other:?}"),
@@ -1510,10 +1510,10 @@ impl ThreadCtx {
                 subscriber: self.pid.clone(),
                 ack,
             })
-            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+            .map_err(|_| ProcessEffectError::VmStopped)?;
         match rx
             .blocking_recv()
-            .map_err(|_| ProcessEffectError::RuntimeStopped)??
+            .map_err(|_| ProcessEffectError::VmStopped)??
         {
             ProcessEffectOutcome::NodeSnapshot(nodes) => {
                 self.kernel_mask = self.kernel_mask.with(KernelMask::NODES);

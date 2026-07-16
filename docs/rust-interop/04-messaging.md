@@ -408,7 +408,8 @@ Remote targets use Erlang distribution when the VM runs as a named node. An
 unreachable target produces the ordinary `noconnection` exit or `DOWN`. A
 native-only runtime has no distribution driver and returns
 `ProcessEffectError::RemoteUnsupported`. Fiber calls continue to own and clean
-up their private call monitor.
+up their private call monitor. If the VM stops before a queued process effect
+is applied, every native process home reports `ProcessEffectError::VmStopped`.
 
 ## Monitor node topology
 

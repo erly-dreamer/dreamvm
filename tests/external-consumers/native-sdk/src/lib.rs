@@ -65,6 +65,18 @@ pub fn process_facade_contract(
     (atom("native_sdk_consumer"), error, monitor)
 }
 
+/// Keep process-effect failures exhaustive in a one-dependency consumer.
+pub fn classify_process_effect_error(error: &ProcessEffectError) -> &'static str {
+    match error {
+        ProcessEffectError::ProcessGone => "process_gone",
+        ProcessEffectError::NoProcess => "no_process",
+        ProcessEffectError::RemoteUnsupported => "remote_unsupported",
+        ProcessEffectError::UnroutableDestination => "unroutable_destination",
+        ProcessEffectError::VmStopped => "vm_stopped",
+        ProcessEffectError::ReplyScope(_) => "reply_scope",
+    }
+}
+
 /// Build the checked VM and per-service pending-work API through the renamed
 /// public facade.
 pub fn pending_work_facade_contract() -> (VmConfig, ServiceSpec, ServiceStart, Child) {
@@ -1275,7 +1287,7 @@ mod tests {
     use sdk::messaging::{Dest, NodeDownReason, NodeInfo};
     use sdk::process::{
         AtomError, AtomInternError, AtomTableError, CallError, EvalError, FiberCallError,
-        FiberEvalError, NodeDest, NodeDestError, ResolveError, SpawnError,
+        FiberEvalError, NodeDest, NodeDestError, ProcessEffectError, ResolveError, SpawnError,
     };
 
     #[test]
@@ -1555,6 +1567,11 @@ mod tests {
 
     #[test]
     fn public_errors_preserve_available_sources() {
+        assert_eq!(
+            crate::classify_process_effect_error(&ProcessEffectError::VmStopped),
+            "vm_stopped"
+        );
+
         let unexpected = OwnedTerm::encode(&(Atom::known("unexpected"), 42_i64));
         let invalid_eval = EvalError::InvalidReply(unexpected.clone());
         assert_eq!(crate::invalid_eval_reply(&invalid_eval), Some(&unexpected));
