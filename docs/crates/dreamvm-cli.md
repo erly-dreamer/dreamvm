@@ -307,6 +307,10 @@ launcher arguments as erlexec does, and exits with the build result. The
 launcher performs this rewrite before choosing the boot script or shell, so it
 does not rely on a host `erl` executable.
 
+`erl -compile FILE...` uses the bundled OTP compiler's batch entry point and
+exits with its status. Unlike `-make`, it keeps the following arguments so the
+named files reach `c:lc_batch/1`.
+
 On Unix, `-configfd FD [FD ...]` consumes inherited configuration descriptors.
 The launcher accepts the optional `.config` suffix, reads each descriptor to
 EOF with OTP's 128 MiB bound, closes it, resolves string includes relative to

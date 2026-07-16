@@ -196,14 +196,15 @@ Common runtime controls:
                                daemon
   -make                       Compile changed Erlang modules from Emakefile,
                               then halt
+  -compile FILE...            Compile the named Erlang source files, then halt
 
 These controls use the OTP spellings but configure DREAM's runtime. The daemon
 command's help covers persistent configuration, releases, logging, and service
 lifecycle.
 
 Recognized OTP launcher modes that DREAM does not provide yet fail with status
-2 instead of being ignored. These include -epmd, -no_epmd, -compile, -man,
-and -master. Emulator selections other than the pair shown above fail
+2 instead of being ignored. These include -epmd, -no_epmd, -man, and -master.
+Emulator selections other than the pair shown above fail
 with the available DREAM variant in the diagnostic.
 
 The compatibility basename `erl` keeps OTP's launcher rules; OTP itself does

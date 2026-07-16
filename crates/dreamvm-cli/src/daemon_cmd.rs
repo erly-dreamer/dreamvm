@@ -842,23 +842,33 @@ fn erlexec_value_skip(erl_flags: &[String], flag_index: usize) -> usize {
 
 /// Expand erlexec's high-level modes into the init actions seen by the VM.
 ///
-/// OTP rewrites `-make` at the option's position to
-/// `-noshell -noinput -s make all_or_nothing`, ignores every later command-line
-/// token, and appends `-s erlang halt`. Keeping that transformation at the
-/// launcher boundary lets boot selection, shell selection, `.erlang`, and
-/// `init:get_arguments/0` all observe the same effective flags as OTP.
+/// OTP rewrites `-compile` at the option's position to
+/// `-noshell -noinput -s c lc_batch` and continues scanning. It rewrites
+/// `-make` to `-noshell -noinput -s make all_or_nothing`, ignores every later
+/// command-line token, and appends `-s erlang halt`. Keeping those
+/// transformations at the launcher boundary lets boot selection, shell
+/// selection, `.erlang`, and `init:get_arguments/0` all observe the same
+/// effective flags as OTP.
 ///
 /// The boolean reports whether a rewrite occurred. `run_inner` uses it only for
-/// a `-make` discovered through a late-expanded `-args_file`; ordinary Erlang
-/// launcher paths normalize before constructing `DaemonArgs`.
+/// a batch mode discovered through a late-expanded `-args_file`; ordinary
+/// Erlang launcher paths normalize before constructing `DaemonArgs`.
 pub(crate) fn normalize_erlexec_mode_flags(tokens: Vec<String>) -> (Vec<String>, bool) {
+    let mut flags = Vec::with_capacity(tokens.len() + 7);
+    let mut rewritten = false;
     let mut i = 0;
     while i < tokens.len() {
         if tokens[i] == "-extra" {
-            break;
+            flags.extend(tokens[i..].iter().cloned());
+            return (flags, rewritten);
+        }
+        if tokens[i] == "-compile" {
+            flags.extend(["-noshell", "-noinput", "-s", "c", "lc_batch"].map(str::to_owned));
+            rewritten = true;
+            i += 1;
+            continue;
         }
         if tokens[i] == "-make" {
-            let mut flags = tokens[..i].to_vec();
             flags.extend(
                 [
                     "-noshell",
@@ -874,9 +884,11 @@ pub(crate) fn normalize_erlexec_mode_flags(tokens: Vec<String>) -> (Vec<String>,
             );
             return (flags, true);
         }
-        i += 1 + erlexec_value_skip(&tokens, i);
+        let end = (i + 1 + erlexec_value_skip(&tokens, i)).min(tokens.len());
+        flags.extend(tokens[i..end].iter().cloned());
+        i = end;
     }
-    (tokens, false)
+    (flags, rewritten)
 }
 
 fn fixed_erlexec_value_skip(rest: &[String], arity: usize) -> usize {
@@ -1091,6 +1103,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-proto_dist" | "-pa" | "-pz" | "-path" | "-root" | "-bindir" | "-progname" | "-home"
         | "-remsh" | "-hidden" | "-connect_all" | "-kernel" | "-stdlib" | "-elixir_root"
         | "-heart" | "-env" | "-emu_type" | "-emu_flavor" | "-start_epmd" | "-make"
+        | "-compile"
         // Recognised erlexec flags that are no-ops on a modern always-SMP VM:
         // `-smp`/`-smpenable`/`-smpauto` (erlexec.c:498-519 -- accepted, no
         // emulator effect) and `-nohup` (erlexec.c:788 -- forwarded to init).
@@ -1117,7 +1130,6 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         "-configfd"
         | "-epmd"
         | "-no_epmd"
-        | "-compile"
         | "-S"
         | "-man"
         | "-version"
@@ -1404,9 +1416,9 @@ fn run_inner(
     //    the re-scan here is a no-op for that path.
     let mut args = args;
     let expanded = expand_args_file_in_erl_flags(std::mem::take(&mut args.erl_flags))?;
-    let (expanded, make_mode) = normalize_erlexec_mode_flags(expanded);
-    let expanded = if make_mode {
-        // This path is only needed when `-make` arrived through an args file
+    let (expanded, batch_mode) = normalize_erlexec_mode_flags(expanded);
+    let expanded = if batch_mode {
+        // This path is only needed when a batch mode arrived through an args file
         // after the outer launcher made its shell and boot decisions.
         args.shell = false;
         let flags = inject_scripted_boot(expanded, args.boot.is_some());
@@ -13808,12 +13820,84 @@ mod tests {
     }
 
     #[test]
+    fn compile_mode_rewrites_at_its_position_and_keeps_later_arguments() {
+        let (tokens, rewritten) = normalize_erlexec_mode_flags(flags(&[
+            "-env",
+            "MODE",
+            "build",
+            "-compile",
+            "-o",
+            "ebin",
+            "alpha.erl",
+        ]));
+
+        assert!(rewritten);
+        assert_eq!(
+            tokens,
+            flags(&[
+                "-env",
+                "MODE",
+                "build",
+                "-noshell",
+                "-noinput",
+                "-s",
+                "c",
+                "lc_batch",
+                "-o",
+                "ebin",
+                "alpha.erl",
+            ])
+        );
+        check_compat_flag_support("erl", &flags(&["-compile"]))
+            .expect("the implemented launcher mode is classified as supported");
+    }
+
+    #[test]
+    fn a_later_make_mode_still_ignores_the_rest_after_compile_rewrite() {
+        assert_eq!(
+            normalize_erlexec_mode_flags(flags(&[
+                "-compile",
+                "alpha.erl",
+                "-make",
+                "-eval",
+                "ignored",
+            ])),
+            (
+                flags(&[
+                    "-noshell",
+                    "-noinput",
+                    "-s",
+                    "c",
+                    "lc_batch",
+                    "alpha.erl",
+                    "-noshell",
+                    "-noinput",
+                    "-s",
+                    "make",
+                    "all_or_nothing",
+                    "-s",
+                    "erlang",
+                    "halt",
+                ]),
+                true,
+            )
+        );
+    }
+
+    #[test]
     fn make_mode_respects_erlexec_values_and_extra_boundary() {
         let positional = flags(&["+A", "-make", "-noshell"]);
         assert_eq!(
             normalize_erlexec_mode_flags(positional.clone()),
             (positional, false),
             "-make is the positional value of +A here"
+        );
+
+        let positional = flags(&["+A", "-compile", "-noshell"]);
+        assert_eq!(
+            normalize_erlexec_mode_flags(positional.clone()),
+            (positional, false),
+            "-compile is the positional value of +A here"
         );
 
         let plain = flags(&["-extra", "-make"]);

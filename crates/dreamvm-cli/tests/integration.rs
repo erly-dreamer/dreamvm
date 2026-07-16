@@ -1249,6 +1249,27 @@ fn namespaced_erl_make_compiles_and_ignores_later_arguments() {
     assert!(project.join("alpha.beam").is_file());
 }
 
+#[test]
+fn namespaced_erl_compile_compiles_the_named_files() {
+    let project = support::tempdir("erl-compile");
+    std::fs::write(
+        project.join("beta.erl"),
+        "-module(beta).\n-export([value/0]).\nvalue() -> ok.\n",
+    )
+    .expect("write Erlang source");
+
+    dreamvm_cli()
+        .current_dir(&project)
+        .args(["erl", "-compile", "beta.erl"])
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::is_empty());
+
+    assert!(project.join("beta.beam").is_file());
+}
+
 /// Strict launcher differential for the pinned toolchain. This is deliberately
 /// opt-in: unlike the fast embedded-runtime tests, it requires the exact mise
 /// installs named in `mise.toml`. Missing tools are failures, not skips.
@@ -1442,6 +1463,40 @@ fn compatibility_launchers_match_the_pinned_tools() {
     assert_eq!(actual.stdout, expected.stdout, "erl -make stdout");
     assert_eq!(actual.stderr, expected.stderr, "erl -make stderr");
     assert_eq!(actual_beam, expected_beam, "erl -make compiled BEAM");
+
+    std::fs::write(
+        make_project.join("beta.erl"),
+        "-module(beta).\n-export([value/0]).\nvalue() -> ok.\n",
+    )
+    .expect("write second Erlang source");
+    let expected = std::process::Command::new(otp_root.join("bin/erl"))
+        .current_dir(&make_project)
+        .args(["-compile", "beta.erl"])
+        .env("HOME", &make_home)
+        .output()
+        .expect("run pinned erl -compile");
+    let expected_beam = std::fs::read(make_project.join("beta.beam"))
+        .expect("pinned erl -compile must create beta.beam");
+    std::fs::remove_file(make_project.join("beta.beam")).expect("remove pinned output");
+
+    let actual = dream_path_command("erl", &path)
+        .current_dir(&make_project)
+        .args(["-compile", "beta.erl"])
+        .env("HOME", &make_home)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .output()
+        .expect("run DREAM erl -compile");
+    let actual_beam = std::fs::read(make_project.join("beta.beam"))
+        .expect("DREAM erl -compile must create beta.beam");
+
+    assert_eq!(
+        actual.status.code(),
+        expected.status.code(),
+        "erl -compile status"
+    );
+    assert_eq!(actual.stdout, expected.stdout, "erl -compile stdout");
+    assert_eq!(actual.stderr, expected.stderr, "erl -compile stderr");
+    assert_eq!(actual_beam, expected_beam, "erl -compile compiled BEAM");
 
     // `-S mix` is a script lookup in upstream Elixir. DREAM's compatibility
     // names all point to one executable, so it must evaluate the installed

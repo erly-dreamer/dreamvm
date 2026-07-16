@@ -193,6 +193,12 @@ Recompile: src/example
 This is OTP's batch make mode: it recompiles changed modules with the bundled
 compiler and exits. Arguments after `-make` are ignored.
 
+For an explicit file list, use the compiler batch mode:
+
+```console
+$ dreamvm erl -compile src/example.erl
+```
+
 Erlang and IEx shells may act as either side of a remote shell connection:
 
 ```console
