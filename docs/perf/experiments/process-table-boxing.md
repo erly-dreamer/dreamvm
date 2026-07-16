@@ -46,7 +46,26 @@ all borrowed accessors through `Box::as_ref` or `Box::as_mut`. It was never
 committed because the acceptance workloads rejected it; these steps reproduce
 the complete representation change.
 
-DREAM keeps the by-value table. Resident checkout remains worth prototyping,
-but it must be measured as a complete transfer-and-use path that removes the
-repeated table probes. Boxing alone is not a prerequisite and should not be
-reintroduced without new evidence from that complete path.
+DREAM keeps the by-value table. A later safe resident-checkout prototype moved
+the running `Process` out of the hash map at slot entry, kept it visible through
+the table facade, and restored it at slot exit. The complete process and
+scheduler suites passed, but matched release counters rejected the transfer:
+
+| Workload | By-value table | Resident checkout | Change |
+| --- | ---: | ---: | ---: |
+| `fib` | 3.529B instructions | 3.530B | neutral |
+| ring | 9.360B instructions | 10.847B | 15.9% worse |
+| `gen_server` | 36.614B instructions | 36.786B | 0.5% worse |
+
+These are boot-subtracted `REPEAT=5` counter medians from otherwise matched
+release binaries. The ring result is large and repeatable: moving the roughly
+856-byte lifecycle record out of and back into the map on every short process
+slot costs much more than the current-process probes it avoids. Cycle readings
+also moved in the wrong direction for ring, but instruction counts are the
+verdict because they are stable on this host.
+
+Neither boxing nor per-slot by-value checkout should be reintroduced without a
+materially different ownership representation and new workload evidence. Work
+on this boundary should prefer small slot snapshots, fewer table calls, or a
+dense/indexed representation that does not copy the lifecycle record twice per
+slot.
