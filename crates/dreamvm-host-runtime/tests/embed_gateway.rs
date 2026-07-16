@@ -7,9 +7,9 @@
 //! `Node`, serves a typed call, and stops gracefully. The remaining cases cover
 //! runtime ownership, concurrent VMs, thread admission, and scheduler teardown.
 //!
-//! Plus the lifecycle guarantees the contract makes: a clean start/stop leaves no
-//! running scheduler thread, both runtime-ownership modes serve calls, and
-//! concurrent starts produce independent VMs.
+//! Lifecycle coverage verifies that clean and failed starts leave no scheduler
+//! threads behind, both runtime-ownership modes serve calls, and concurrent
+//! starts produce independent VMs.
 
 #[cfg(feature = "beam")]
 use std::io::{Cursor, Write};
@@ -504,6 +504,18 @@ fn failed_boot_rolls_back_every_scheduler_thread() {
     );
 
     assert!(Vm::start_blocking(config).is_err());
+    // The runtime has joined its Rust thread handles before returning. Linux
+    // can retain a just-exited task directory briefly under load, so use the
+    // same bounded OS-level observation window as the normal teardown test.
+    for _ in 0..200 {
+        if scheduler_task_paths()
+            .iter()
+            .all(|task| baseline.contains(task))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert!(
         scheduler_task_paths()
             .iter()
