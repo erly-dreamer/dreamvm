@@ -11,8 +11,9 @@
 //! ## Active mode
 //!
 //! `inet:setopts({active, _})` arms a tokio reader task that pumps
-//! `{udp, Socket, IP, Port, Data}` messages into the `socket_delivery`
-//! registry, from where the scheduler delivers them to the controlling process.
+//! `{udp, Socket, IP, Port, Data}` messages, or the six-element form with
+//! ancillary IP control values, into the `socket_delivery` registry, from where
+//! the scheduler delivers them to the controlling process.
 //! Message atoms differ from TCP: `udp` / `udp_closed` / `udp_error` /
 //! `udp_passive`. The `SocketKind::Udp` variant in
 //! `dreamvm_resources::socket_delivery` carries the right atoms.
@@ -46,21 +47,28 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::io::{IoSlice, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::os::fd::AsRawFd;
 use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
+use dreamvm_resources::socket_delivery::DatagramAncillary;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 use dreamvm_term::{Pid, ReprView, Term};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::atoms::{
     atom_badarg, atom_closed, atom_eafnosupport, atom_einval, atom_error, atom_no_runtime,
-    atom_nxdomain, atom_ok, atom_timeout,
+    atom_nxdomain, atom_ok, atom_tclass, atom_timeout, atom_tos, atom_ttl,
 };
 use crate::trap::{trap_io, trap_io_build};
 
@@ -101,6 +109,22 @@ pub(crate) struct UdpInner {
     /// Per-socket wire counters shared by passive and active I/O paths.
     pub(crate) stats: Arc<crate::resource::SocketStats>,
 }
+
+/// Per-datagram IP options accepted by `gen_udp:send/5`.
+///
+/// OTP's inet driver reserves room for at most two control messages: one
+/// traffic-class value (`tos` or `tclass`) and one `ttl`. We retain the first
+/// value for a repeated key, matching the kernel behavior observed through
+/// OTP 29 on Linux.
+#[derive(Clone, Copy, Default)]
+struct SendAncillary {
+    tos: Option<u8>,
+    ttl: Option<u8>,
+    tclass: Option<u8>,
+    count: usize,
+}
+
+type ReceivedDatagram = (SocketAddr, Vec<DatagramAncillary>, Vec<u8>);
 
 /// Resource wrapper for `UdpInner` -- stored in `Resource<UdpSocketState>`.
 pub struct UdpSocketState {
@@ -435,6 +459,12 @@ fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
 
 fn io_error_term(e: &std::io::Error) -> Term {
     use std::io::ErrorKind;
+    if matches!(
+        e.raw_os_error(),
+        Some(libc::EINVAL) | Some(libc::ENOPROTOOPT)
+    ) {
+        return Term::atom(atom_einval());
+    }
     let atom = match e.kind() {
         ErrorKind::AddrInUse => crate::atoms::atom_eaddrinuse(),
         ErrorKind::ConnectionRefused => crate::atoms::atom_econnrefused(),
@@ -551,6 +581,9 @@ struct OpenOpts {
     broadcast: bool,
     active: Option<ActiveMode>,
     active_notify_passive: bool,
+    recvtos: Option<bool>,
+    recvttl: Option<bool>,
+    recvtclass: Option<bool>,
     /// `true` = binary, `false` = list. OTP's `gen_udp` default mode is `list`.
     binary_mode: bool,
 }
@@ -567,6 +600,9 @@ impl Default for OpenOpts {
             // an open with no `{active, _}` opens an active-true socket.
             active: Some(ActiveMode::True),
             active_notify_passive: false,
+            recvtos: None,
+            recvttl: None,
+            recvtclass: None,
             // OTP `gen_udp` default mode is `list`.
             binary_mode: false,
         }
@@ -659,6 +695,9 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
                         None => return Err(badarg()),
                     }
                 }
+                "recvtos" => o.recvtos = Some(parse_bool(&elems[1])?),
+                "recvttl" => o.recvttl = Some(parse_bool(&elems[1])?),
+                "recvtclass" => o.recvtclass = Some(parse_bool(&elems[1])?),
                 // `packet_size` is a TCP open option. OTP's `udp_options/2`
                 // rejects it before opening the driver socket, even though a
                 // later `inet:setopts/2` accepts and stores the common driver
@@ -670,6 +709,14 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
         _ => return Err(badarg()),
     }
     Ok(())
+}
+
+fn parse_bool(term: &Term) -> Result<bool, Exception> {
+    match term.view() {
+        ReprView::Atom(atom) if atom.atom().as_str() == "true" => Ok(true),
+        ReprView::Atom(atom) if atom.atom().as_str() == "false" => Ok(false),
+        _ => Err(badarg()),
+    }
 }
 
 /// Parse a UDP `active` option value, returning `None` for values OTP rejects
@@ -705,7 +752,8 @@ fn parse_active_value(val: &Term) -> Option<ActiveMode> {
 // ---------------------------------------------------------------------------
 
 /// Spawn a tokio task that pumps datagrams from `inner` into the delivery
-/// channel. Each datagram becomes a `SocketMessage::Datagram { from, data }`.
+/// channel. Each datagram carries its sender, payload, and received IP control
+/// values in one `SocketMessage::Datagram`.
 ///
 /// The task exits when:
 /// - `shutdown` is notified (socket closed or passive transition),
@@ -727,22 +775,22 @@ fn spawn_udp_reader(
             None => return, // already closed
         };
 
-        let mut buf = vec![0u8; 65536]; // max UDP payload
         loop {
             let recv_result = tokio::select! {
                 biased;
                 _ = shutdown.notified() => break,
-                r = socket_arc.recv_from(&mut buf) => r,
+                r = udp_recv_datagram(&socket_arc) => r,
             };
             match recv_result {
-                Ok((n, peer)) => {
-                    inner.stats.record_recv(n);
+                Ok((peer, ancillary, data)) => {
+                    inner.stats.record_recv(data.len());
                     // Read the live `{mode, _}` flag so a `setopts({mode, _})`
                     // mid-stream is honoured on the next datagram.
                     let list_mode = !inner.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
                     let msg = socket_delivery::SocketMessage::Datagram {
                         from: peer,
-                        data: buf[..n].to_vec(),
+                        data,
+                        ancillary,
                         list: list_mode,
                     };
                     if tx.send(msg).is_err() {
@@ -838,6 +886,9 @@ fn bind_and_register_udp_socket(
     if let Some(sndbuf) = o.sndbuf {
         let _ = socket2::SockRef::from(&std_socket).set_send_buffer_size(sndbuf);
     }
+    if let Err(error) = apply_udp_receive_options(&std_socket, o.recvtos, o.recvttl, o.recvtclass) {
+        return Ok(error_tuple(io_error_term(&error)));
+    }
 
     std_socket
         .set_nonblocking(true)
@@ -873,6 +924,26 @@ fn bind_and_register_udp_socket(
     }
 
     Ok(ok_tuple(socket_term))
+}
+
+fn apply_udp_receive_options(
+    socket: &impl std::os::fd::AsFd,
+    recvtos: Option<bool>,
+    recvttl: Option<bool>,
+    recvtclass: Option<bool>,
+) -> std::io::Result<()> {
+    let socket_ref = socket2::SockRef::from(socket);
+    if let Some(enabled) = recvtos {
+        socket_ref.set_recv_tos(enabled)?;
+    }
+    if let Some(enabled) = recvttl {
+        let value = i32::from(enabled).to_ne_bytes();
+        crate::raw_sockopt::raw_setsockopt(socket, libc::IPPROTO_IP, libc::IP_RECVTTL, &value)?;
+    }
+    if let Some(enabled) = recvtclass {
+        socket_ref.set_recv_tclass_v6(enabled)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1235,6 +1306,155 @@ async fn resolve_send_dest(
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn nix_io_error(error: nix::errno::Errno) -> std::io::Error {
+    std::io::Error::from_raw_os_error(error as i32)
+}
+
+/// Receive one datagram and the IP control messages enabled on its socket.
+///
+/// `tokio::net::UdpSocket` does not expose `recvmsg(2)`. Nix supplies the safe
+/// syscall wrapper; Tokio's `async_io` keeps its readiness state coherent with
+/// the rest of the socket implementation.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn udp_recv_datagram(socket: &UdpSocket) -> std::io::Result<ReceivedDatagram> {
+    socket
+        .async_io(Interest::READABLE, || {
+            use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrStorage, recvmsg};
+
+            let mut buffer = vec![0u8; 65536];
+            let mut cmsg_buffer = nix::cmsg_space!(libc::c_int, u8, libc::c_int);
+            let (peer, ancillary, bytes) = {
+                let mut iov = [IoSliceMut::new(&mut buffer)];
+                let message = recvmsg::<SockaddrStorage>(
+                    socket.as_raw_fd(),
+                    &mut iov,
+                    Some(&mut cmsg_buffer),
+                    MsgFlags::empty(),
+                )
+                .map_err(nix_io_error)?;
+
+                let peer = match message.address {
+                    Some(address) => {
+                        if let Some(address) = address.as_sockaddr_in() {
+                            SocketAddr::from(address.to_owned())
+                        } else if let Some(address) = address.as_sockaddr_in6() {
+                            SocketAddr::from(address.to_owned())
+                        } else {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "UDP recvmsg returned a non-IP peer",
+                            ));
+                        }
+                    }
+                    None => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "UDP recvmsg omitted the peer address",
+                        ));
+                    }
+                };
+
+                let mut ancillary = Vec::new();
+                for control in message.cmsgs().map_err(nix_io_error)? {
+                    match control {
+                        ControlMessageOwned::Ipv4Ttl(value) => {
+                            if let Ok(value) = u8::try_from(value) {
+                                ancillary.push(DatagramAncillary::Ttl(value));
+                            }
+                        }
+                        ControlMessageOwned::Ipv4Tos(value) => {
+                            ancillary.push(DatagramAncillary::Tos(value));
+                        }
+                        ControlMessageOwned::Ipv6TClass(value) => {
+                            if let Ok(value) = u8::try_from(value) {
+                                ancillary.push(DatagramAncillary::TClass(value));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                (peer, ancillary, message.bytes)
+            };
+            buffer.truncate(bytes);
+            Ok((peer, ancillary, buffer))
+        })
+        .await
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+async fn udp_recv_datagram(socket: &UdpSocket) -> std::io::Result<ReceivedDatagram> {
+    let mut buffer = vec![0u8; 65536];
+    let (bytes, peer) = socket.recv_from(&mut buffer).await?;
+    buffer.truncate(bytes);
+    Ok((peer, Vec::new(), buffer))
+}
+
+/// Send one datagram with per-message IPv4 or IPv6 control values.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn udp_send_ancillary(
+    socket: &UdpSocket,
+    destination: SocketAddr,
+    data: &[u8],
+    ancillary: SendAncillary,
+) -> std::io::Result<usize> {
+    socket
+        .async_io(Interest::WRITABLE, || {
+            use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrIn, SockaddrIn6, sendmsg};
+
+            let iov = [IoSlice::new(data)];
+            match destination {
+                SocketAddr::V4(address) => {
+                    let ttl = ancillary.ttl.map(i32::from);
+                    let mut controls = Vec::with_capacity(2);
+                    if let Some(value) = ttl.as_ref() {
+                        controls.push(ControlMessage::Ipv4Ttl(value));
+                    }
+                    if let Some(value) = ancillary.tos.as_ref() {
+                        controls.push(ControlMessage::Ipv4Tos(value));
+                    }
+                    sendmsg(
+                        socket.as_raw_fd(),
+                        &iov,
+                        &controls,
+                        MsgFlags::empty(),
+                        Some(&SockaddrIn::from(address)),
+                    )
+                    .map_err(nix_io_error)
+                }
+                SocketAddr::V6(address) => {
+                    let tclass = ancillary.tclass.map(i32::from);
+                    let mut controls = Vec::with_capacity(1);
+                    if let Some(value) = tclass.as_ref() {
+                        controls.push(ControlMessage::Ipv6TClass(value));
+                    }
+                    sendmsg(
+                        socket.as_raw_fd(),
+                        &iov,
+                        &controls,
+                        MsgFlags::empty(),
+                        Some(&SockaddrIn6::from(address)),
+                    )
+                    .map_err(nix_io_error)
+                }
+            }
+        })
+        .await
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+async fn udp_send_ancillary(
+    _socket: &UdpSocket,
+    _destination: SocketAddr,
+    _data: &[u8],
+    _ancillary: SendAncillary,
+) -> std::io::Result<usize> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "per-datagram IP options are not hosted on this platform",
+    ))
+}
+
 /// Resolve `host`/`port` and send `data`, trying each candidate address until
 /// one succeeds. Resolving `"localhost"` yields both `127.0.0.1` and `::1`;
 /// an IPv4-bound socket cannot send to the IPv6 record, so we fall through to
@@ -1258,6 +1478,37 @@ async fn udp_send_resolved(
     }
     error_tuple(io_error_term(
         &last_err.expect("non-empty dest list had an error"),
+    ))
+}
+
+async fn udp_send_resolved_ancillary(
+    inner: &UdpInner,
+    host: crate::tcp::ConnectHost,
+    port: u16,
+    data: Vec<u8>,
+    ancillary: SendAncillary,
+) -> Term {
+    let dests = match resolve_send_dest(host, port).await {
+        Ok(d) => d,
+        Err(reason) => return error_tuple(Term::atom(reason)),
+    };
+    let socket = { inner.socket.lock().await.clone() };
+    let Some(socket) = socket else {
+        return error_tuple(Term::atom(atom_closed()));
+    };
+
+    let mut last_err = None;
+    for destination in dests {
+        match udp_send_ancillary(&socket, destination, &data, ancillary).await {
+            Ok(bytes) => {
+                inner.stats.record_send(bytes);
+                return Term::atom(atom_ok());
+            }
+            Err(error) => last_err = Some(error),
+        }
+    }
+    error_tuple(io_error_term(
+        &last_err.expect("non-empty destination list had an error"),
     ))
 }
 
@@ -1345,12 +1596,9 @@ pub fn bif_udp_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutc
 /// Build the udp recv `{ok, {IP, Port, Data}}` / `{error, _}` term from the raw
 /// I/O result, honouring `{mode, _}`. Run in-slot at resume (the `trap_io_build`
 /// build closure) so a list-mode `Data` charlist is GC-reclaimable.
-fn udp_recv_io_to_term(
-    io: Result<(SocketAddr, Vec<u8>), std::io::Error>,
-    binary_mode: bool,
-) -> Term {
+fn udp_recv_io_to_term(io: Result<ReceivedDatagram, std::io::Error>, binary_mode: bool) -> Term {
     match io {
-        Ok((from, data)) => ok_tuple(udp_recv_tuple(from, data, binary_mode)),
+        Ok((from, ancillary, data)) => ok_tuple(udp_recv_tuple(from, ancillary, data, binary_mode)),
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
             error_tuple(Term::atom(atom_timeout()))
         }
@@ -1436,21 +1684,19 @@ pub fn bif_udp_recv_3(
 async fn udp_recv(
     inner: &UdpInner,
     _max_len: Option<usize>,
-) -> Result<(SocketAddr, Vec<u8>), std::io::Error> {
+) -> Result<ReceivedDatagram, std::io::Error> {
     let guard = inner.socket.lock().await;
     match &*guard {
         Some(sock) => {
-            let mut buf = vec![0u8; 65536];
             // We must drop the guard before awaiting -- holding a tokio Mutex
             // across an await is fine, but recv_from needs the socket while we
             // hold the lock. This is acceptable: the lock gates the single recv
             // at a time in passive mode (only one process calls recv; the
             // active-mode reader has its own path via spawn_udp_reader and
             // does not share the lock with passive recv).
-            let (n, peer) = sock.recv_from(&mut buf).await?;
-            buf.truncate(n);
-            inner.stats.record_recv(n);
-            Ok((peer, buf))
+            let (peer, ancillary, data) = udp_recv_datagram(sock).await?;
+            inner.stats.record_recv(data.len());
+            Ok((peer, ancillary, data))
         }
         None => Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
@@ -1464,7 +1710,12 @@ async fn udp_recv(
 /// `Data` is a binary in `{mode, binary}` and a charlist in `{mode, list}`,
 /// matching OTP's `gen_udp:recv` payload shape (the driver renders the datagram
 /// per the socket's mode option).
-fn udp_recv_tuple(from: SocketAddr, data: Vec<u8>, binary_mode: bool) -> Term {
+fn udp_recv_tuple(
+    from: SocketAddr,
+    ancillary: Vec<DatagramAncillary>,
+    data: Vec<u8>,
+    binary_mode: bool,
+) -> Term {
     // Build the IP tuple and port term directly from the SocketAddr, avoiding
     // a destructure-move of Term (which implements Drop).
     let ip_tuple = match from.ip() {
@@ -1490,7 +1741,22 @@ fn udp_recv_tuple(from: SocketAddr, data: Vec<u8>, binary_mode: bool) -> Term {
             Term::cons(Term::from(b as i64), tail)
         })
     };
-    Term::tuple(vec![ip_tuple, port_term, data_term])
+    if ancillary.is_empty() {
+        Term::tuple(vec![ip_tuple, port_term, data_term])
+    } else {
+        let ancillary_term = ancillary.iter().rev().fold(Term::nil(), |tail, item| {
+            let (name, value) = match item {
+                DatagramAncillary::Ttl(value) => (atom_ttl(), *value),
+                DatagramAncillary::Tos(value) => (atom_tos(), *value),
+                DatagramAncillary::TClass(value) => (atom_tclass(), *value),
+            };
+            Term::cons(
+                Term::tuple(vec![Term::atom(name), Term::from(value as i64)]),
+                tail,
+            )
+        });
+        Term::tuple(vec![ip_tuple, port_term, ancillary_term, data_term])
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1702,12 +1968,11 @@ pub fn bif_udp_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcom
 ///
 /// Send a datagram to `Host:Port` with ancillary data. OTP equates
 /// `send(S, Host, Port, [], Packet)` with `send/4` (`gen_udp.erl:497-510`).
-/// DREAM honours the empty-`AncData` path (the common case) exactly like
-/// `send/4`; a non-empty `AncData` list (per-packet TOS/TTL/TCLASS) is not
-/// wired through to `sendmsg` here, so it is rejected with `{error, einval}`
-/// rather than silently sending without the requested ancillary data -- an
-/// honest typed error over a silent divergence. A non-list `AncData` is a
-/// `badarg` (OTP's `is_list(AncData)` guard fails the clause).
+/// `AncData` accepts `{tos, Byte}`, `{ttl, Byte}`, and `{tclass, Byte}`. The
+/// applicable IPv4 or IPv6 values are passed to `sendmsg(2)` for this datagram
+/// without changing the socket defaults. A non-list `AncData` is a `badarg`
+/// (OTP's `is_list(AncData)` guard fails the clause); malformed items return
+/// `{error, einval}` from the inet-driver boundary.
 ///
 /// OTP: `lib/kernel/src/gen_udp.erl:485-512`.
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 5, cost = 15)]
@@ -1718,18 +1983,11 @@ pub fn bif_udp_send_5(
     anc_term: Term,
     data_term: Term,
 ) -> Result<NativeOutcome, Exception> {
-    // OTP guards `send/5` with `is_list(AncData)`; a non-list fails the clause
-    // (a raised error). An empty list is the no-ancillary path == send/4. A
-    // non-empty list carries TOS/TTL/TCLASS we do not thread to sendmsg.
-    match anc_term.view() {
-        ReprView::Nil => {}
-        ReprView::Cons(_, _) => {
-            return Ok(NativeOutcome::Return(error_tuple(
-                Term::atom(atom_einval()),
-            )));
-        }
-        _ => return Err(badarg()),
-    }
+    let Some(ancillary) = parse_send_ancillary(&anc_term)? else {
+        return Ok(NativeOutcome::Return(error_tuple(
+            Term::atom(atom_einval()),
+        )));
+    };
 
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r.clone(),
@@ -1748,7 +2006,70 @@ pub fn bif_udp_send_5(
         .with_value(|us| us.clone_inner())
         .map_err(|_| badarg())?;
 
-    trap_io(async move { udp_send_resolved(&inner, host, dest_port, data).await })
+    if ancillary.count == 0 {
+        trap_io(async move { udp_send_resolved(&inner, host, dest_port, data).await })
+    } else {
+        trap_io(async move {
+            udp_send_resolved_ancillary(&inner, host, dest_port, data, ancillary).await
+        })
+    }
+}
+
+/// Decode the public ancillary-data list. `None` is an inet-driver `einval`;
+/// an improper or non-list outer term is the public function-clause `badarg`.
+fn parse_send_ancillary(term: &Term) -> Result<Option<SendAncillary>, Exception> {
+    let mut result = SendAncillary::default();
+    let mut too_many = false;
+    let mut current = term;
+    loop {
+        match current.view() {
+            ReprView::Nil => return Ok((!too_many).then_some(result)),
+            ReprView::Cons(head, tail) => {
+                result.count += 1;
+                if result.count > 2 {
+                    // Finish walking the spine so an improper list still
+                    // fails the public `is_list/1` guard with `badarg`.
+                    too_many = true;
+                    current = tail;
+                    continue;
+                }
+                let ReprView::Tuple(elements) = head.view() else {
+                    return Ok(None);
+                };
+                if elements.len() != 2 {
+                    return Ok(None);
+                }
+                let (ReprView::Atom(name), ReprView::Int(value)) =
+                    (elements[0].view(), elements[1].view())
+                else {
+                    return Ok(None);
+                };
+                let Ok(value) = u8::try_from(value) else {
+                    return Ok(None);
+                };
+                match name.atom().as_str() {
+                    "tos" => {
+                        if result.tos.is_none() {
+                            result.tos = Some(value);
+                        }
+                    }
+                    "ttl" => {
+                        if result.ttl.is_none() {
+                            result.ttl = Some(value);
+                        }
+                    }
+                    "tclass" => {
+                        if result.tclass.is_none() {
+                            result.tclass = Some(value);
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+                current = tail;
+            }
+            _ => return Err(badarg()),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2040,6 +2361,34 @@ fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, E
                         && n >= 0
                     {
                         udp_apply_kernel(inner, |fd| crate::resource::socket_set_tos(fd, n as u32));
+                    }
+                    Ok(None)
+                }
+                "recvtos" | "recvttl" | "recvtclass" => {
+                    let enabled = match parse_bool(&elems[1]) {
+                        Ok(enabled) => enabled,
+                        Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
+                    };
+                    let guard = match inner.socket.try_lock() {
+                        Ok(guard) => guard,
+                        Err(_) => return Ok(Some(error_tuple(Term::atom(atom_einval())))),
+                    };
+                    if let Some(socket) = &*guard {
+                        let result = match key_str.as_str() {
+                            "recvtos" => {
+                                apply_udp_receive_options(&**socket, Some(enabled), None, None)
+                            }
+                            "recvttl" => {
+                                apply_udp_receive_options(&**socket, None, Some(enabled), None)
+                            }
+                            "recvtclass" => {
+                                apply_udp_receive_options(&**socket, None, None, Some(enabled))
+                            }
+                            _ => unreachable!(),
+                        };
+                        if let Err(error) = result {
+                            return Ok(Some(error_tuple(io_error_term(&error))));
+                        }
                     }
                     Ok(None)
                 }
@@ -3988,29 +4337,89 @@ mod tests {
         let _ = bif_udp_close_1_inner(b);
     }
 
-    /// `gen_udp:send/5` with a NON-empty `AncData` list is rejected with
-    /// `{error, einval}` -- DREAM does not thread per-packet TOS/TTL/TCLASS to
-    /// `sendmsg`, so it returns an honest typed error rather than silently
-    /// dropping the requested ancillary data. (Bounded gap, not a silent
-    /// divergence.) A non-list `AncData` is a raised `badarg` (OTP's
-    /// `is_list(AncData)` guard fails the clause).
+    /// `gen_udp:send/5` applies per-datagram TOS and TTL, and a receiver with
+    /// `recvtos`/`recvttl` gets OTP's four-element passive receive tuple. A
+    /// malformed item is `{error,einval}`; a non-list `AncData` is the public
+    /// function-clause `badarg`.
     #[test]
-    fn udp_send5_nonempty_ancdata_returns_einval_and_nonlist_badargs() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn udp_send5_and_passive_recv_round_trip_ancillary_data() {
         let rt = rt();
         let _g = rt.enter();
 
         let a = rref_of(&bif_udp_open_1_inner(int(0)).expect("open"));
+        let b = rref_of(
+            &bif_udp_open_2_inner(
+                int(0),
+                list(vec![
+                    atom_term("binary"),
+                    bin_false_active(),
+                    tuple(vec![atom_term("recvtos"), atom_term("true")]),
+                    tuple(vec![atom_term("recvttl"), atom_term("true")]),
+                ]),
+            )
+            .expect("open ancillary receiver"),
+        );
+        let b_port = match b.view() {
+            ReprView::Resource(reference) => lookup_udp(reference)
+                .expect("registered receiver")
+                .with_value(|socket| socket.clone_inner().local_addr.unwrap().port())
+                .unwrap(),
+            _ => panic!("receiver is not a resource"),
+        };
         let ip = || tuple(vec![int(127), int(0), int(0), int(1)]);
-        let anc = list(vec![tuple(vec![atom_term("tos"), int(8)])]);
+        let anc = list(vec![
+            tuple(vec![atom_term("tos"), int(8)]),
+            tuple(vec![atom_term("ttl"), int(42)]),
+        ]);
         let snd = term_of(
-            bif_udp_send_5_inner(a.clone(), ip(), int(1), anc, binary(b"x"))
+            bif_udp_send_5_inner(a.clone(), ip(), int(b_port as i64), anc, binary(b"x"))
                 .expect("send/5 with anc must not raise"),
         );
+        assert!(is_ok(&snd), "ancillary send succeeds: {snd:?}");
+
+        let recv = term_of(bif_udp_recv_2_inner(b.clone(), int(0)).expect("ancillary recv"));
+        let ReprView::Tuple(outer) = recv.view() else {
+            panic!("receive result is not a tuple: {recv:?}");
+        };
+        let ReprView::Tuple(inner) = outer[1].view() else {
+            panic!("receive payload is not a tuple: {:?}", outer[1]);
+        };
         assert_eq!(
-            error_reason_atom(&snd),
-            "einval",
-            "non-empty AncData is a bounded einval: {snd:?}"
+            inner.len(),
+            4,
+            "ancillary recv has IP, port, controls, data"
         );
+        let mut controls = Vec::new();
+        let mut current = inner[2].clone();
+        loop {
+            match current.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(head, tail) => {
+                    let ReprView::Tuple(pair) = head.view() else {
+                        panic!("ancillary item is not a pair: {head:?}");
+                    };
+                    let ReprView::Atom(name) = pair[0].view() else {
+                        panic!("ancillary name is not an atom");
+                    };
+                    let ReprView::Int(value) = pair[1].view() else {
+                        panic!("ancillary value is not an integer");
+                    };
+                    controls.push((name.atom().as_str().to_owned(), value));
+                    current = tail.clone();
+                }
+                _ => panic!("ancillary list is improper"),
+            }
+        }
+        assert_eq!(controls, [("ttl".to_owned(), 42), ("tos".to_owned(), 8)]);
+        assert!(matches!(inner[3].view(), ReprView::Binary(data) if data == b"x"));
+
+        let invalid = list(vec![tuple(vec![atom_term("tos"), int(256)])]);
+        let invalid_result = term_of(
+            bif_udp_send_5_inner(a.clone(), ip(), int(b_port as i64), invalid, binary(b"x"))
+                .expect("invalid ancillary item returns a value"),
+        );
+        assert_eq!(error_reason_atom(&invalid_result), "einval");
 
         // Non-list AncData fails OTP's is_list guard -> raised badarg.
         assert!(
@@ -4026,6 +4435,7 @@ mod tests {
         );
 
         let _ = bif_udp_close_1_inner(a);
+        let _ = bif_udp_close_1_inner(b);
     }
 
     /// A passive `recv` on a socket armed in an active mode is `{error, einval}`

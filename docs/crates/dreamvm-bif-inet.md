@@ -121,6 +121,15 @@ read side. DREAM checks a non-zero limit from the framing header before it
 allocates or waits for the declared body. As in OTP, `packet_size` is not a UDP
 open option; setting the common option later does not limit whole datagrams.
 
+On Linux, classic UDP supports per-datagram IP control values. `recvtos`,
+`recvttl`, and `recvtclass` enable `recvmsg` collection for passive and active
+sockets. A datagram with control values uses OTP's
+`{IP, Port, Ancillary, Data}` passive result or
+`{udp, Socket, IP, Port, Ancillary, Data}` active message. `gen_udp:send/5`
+applies `tos`, `ttl`, and `tclass` through `sendmsg` without changing the
+socket defaults. The pinned-OTP differential covers IPv4 passive and active
+delivery, live option changes, IPv6 traffic class, and validation errors.
+
 The commonly used inet option surface is implemented with live host behavior
 where an equivalent host option exists. Raw `{raw, Protocol, Option, Bytes}`
 options pass through to `setsockopt(2)` and `getsockopt(2)`.
@@ -188,18 +197,17 @@ claims that the behavior is permanently out of scope.
   entry points are intercepted so ordinary `gen_tcp`, `gen_udp`, and `inet`
   use works, but user code that directly tests `is_port(Socket)` observes a
   different value.
-- `prim_inet:open/3,4` returns `{error, eafnosupport}`. Standard OTP can create
-  an inet driver socket through these functions. DREAM's native high-level
-  socket operations bypass the stub, but direct and unshadowed lower-level use
-  still differs.
+- `prim_inet:open/3,4` returns `{error, eafnosupport}`. OTP creates a linked
+  driver port, applies the option list to that port, opens the host descriptor,
+  and returns the port. Later operations are local `prim_inet` bytecode clauses
+  guarded by `is_port/1`; they do not cross DREAM's BIF dispatch table. Returning
+  a resource here would therefore report success with an unusable handle. This
+  gap requires a real port-driver compatibility model or a deliberate complete
+  replacement for `prim_inet`, not a resource-returning `open` shim.
 - `inet:info/1` omits OTP fields that describe the C port rather than the
   socket: port-allocation memory and the port command queues (`memory`,
   `input`, and `output`). DREAM does not invent resource equivalents for those
   figures.
-- UDP receive does not collect ancillary control messages. Options such as
-  `recvtos`, `recvttl`, and `recvtclass` can be stored, but active delivery
-  remains the five-element UDP tuple instead of OTP's ancillary-data form.
-  `gen_udp:send/5` rejects non-empty ancillary data with `{error, einval}`.
 - IPv6 multicast membership and interface selection return
   `{error, einval}`. IPv4 multicast operations are implemented.
 - Several accepted options are not behaviorally complete. `{deliver, port}`

@@ -48,3 +48,6 @@ cached_atom!(atom_inet6, "inet6");
 cached_atom!(atom_term, "term");
 cached_atom!(atom_port, "port");
 cached_atom!(atom_raw, "raw");
+cached_atom!(atom_ttl, "ttl");
+cached_atom!(atom_tos, "tos");
+cached_atom!(atom_tclass, "tclass");

@@ -172,12 +172,30 @@ pub enum SocketMessage {
         from: std::net::SocketAddr,
         /// Datagram payload bytes.
         data: Vec<u8>,
+        /// Per-datagram IP control values returned by `recvmsg(2)`, in kernel
+        /// order. An empty list keeps the ordinary five-element UDP message.
+        ancillary: Vec<DatagramAncillary>,
         /// `true` to render `Data` as a charlist (`{mode, list}`); `false` for
         /// a binary (`{mode, binary}`). OTP's `gen_udp` default is `list`, but
         /// the reader task captures the socket's live mode at arming time and
         /// sets this per datagram so a `setopts({mode, _})` is honoured.
         list: bool,
     },
+}
+
+/// An IP control value attached to one received UDP datagram.
+///
+/// The inet host keeps these values independent of BEAM atoms while I/O is
+/// off-slot. [`message_term`] gives them their public `{Name, Value}` shape
+/// when the owning process builds the delivery term.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatagramAncillary {
+    /// IPv4 time to live (`{ttl, Value}`).
+    Ttl(u8),
+    /// IPv4 type of service (`{tos, Value}`).
+    Tos(u8),
+    /// IPv6 traffic class (`{tclass, Value}`).
+    TClass(u8),
 }
 
 /// Selects which atom family wraps delivered messages.
@@ -681,7 +699,12 @@ impl SocketDeliveryRegistry {
                             emit_passive,
                         });
                     }
-                    SocketMessage::Datagram { from, data, list } => {
+                    SocketMessage::Datagram {
+                        from,
+                        data,
+                        ancillary,
+                        list,
+                    } => {
                         // UDP datagrams use the same active-mode budget as TCP
                         // data. Each datagram is one active-mode credit,
                         // matching OTP `inet_drv.c:1554` -- one message per
@@ -692,7 +715,12 @@ impl SocketDeliveryRegistry {
                             owner: s.owner.clone(),
                             socket_term: s.socket_term.as_term().clone(),
                             kind: s.kind,
-                            message: SocketMessage::Datagram { from, data, list },
+                            message: SocketMessage::Datagram {
+                                from,
+                                data,
+                                ancillary,
+                                list,
+                            },
                             emit_passive,
                         });
                     }
@@ -980,8 +1008,15 @@ where
                 bytes_to_charlist(bytes),
             ])
         }
-        SocketMessage::Datagram { from, data, list } => {
-            // OTP: `{udp, Socket, IP, Port, Data}`
+        SocketMessage::Datagram {
+            from,
+            data,
+            ancillary,
+            list,
+        } => {
+            // OTP: `{udp, Socket, IP, Port, Data}` or, when ancillary receive
+            // options produced control values,
+            // `{udp, Socket, IP, Port, Ancillary, Data}`.
             // `lib/kernel/src/gen_udp.erl` active-mode message shape. `Data` is
             // a charlist in `{mode, list}` and a binary in `{mode, binary}`,
             // matching the passive `recv` payload shape exactly.
@@ -992,13 +1027,32 @@ where
             } else {
                 Term::binary(data.clone())
             };
-            Term::tuple(vec![
-                atom(data_atom),
-                delivery.socket_term.clone(),
-                ip_tuple,
-                port_term,
-                data_term,
-            ])
+            if ancillary.is_empty() {
+                Term::tuple(vec![
+                    atom(data_atom),
+                    delivery.socket_term.clone(),
+                    ip_tuple,
+                    port_term,
+                    data_term,
+                ])
+            } else {
+                let ancillary_term = ancillary.iter().rev().fold(Term::nil(), |tail, item| {
+                    let (name, value) = match item {
+                        DatagramAncillary::Ttl(value) => ("ttl", *value),
+                        DatagramAncillary::Tos(value) => ("tos", *value),
+                        DatagramAncillary::TClass(value) => ("tclass", *value),
+                    };
+                    Term::cons(Term::tuple(vec![atom(name), Term::int(value as i64)]), tail)
+                });
+                Term::tuple(vec![
+                    atom(data_atom),
+                    delivery.socket_term.clone(),
+                    ip_tuple,
+                    port_term,
+                    ancillary_term,
+                    data_term,
+                ])
+            }
         }
         SocketMessage::Closed => Term::tuple(vec![atom(closed_atom), delivery.socket_term.clone()]),
         SocketMessage::Error(reason) => Term::tuple(vec![
@@ -1382,6 +1436,7 @@ mod tests {
             message: SocketMessage::Datagram {
                 from,
                 data: b"hi".to_vec(),
+                ancillary: Vec::new(),
                 list,
             },
             emit_passive: false,
@@ -1439,5 +1494,38 @@ mod tests {
             }
         }
         assert_eq!(chars, b"hi", "list mode delivers the bytes as a charlist");
+
+        let with_ancillary = PendingDelivery {
+            owner: test_pid(1),
+            socket_term: dummy_socket_term(),
+            kind: SocketKind::Udp,
+            message: SocketMessage::Datagram {
+                from,
+                data: b"hi".to_vec(),
+                ancillary: vec![DatagramAncillary::Ttl(42), DatagramAncillary::Tos(8)],
+                list: false,
+            },
+            emit_passive: false,
+        };
+        let ancillary_term = message_term(&with_ancillary, atom);
+        let dreamvm_term::ReprView::Tuple(elements) = ancillary_term.view() else {
+            panic!("expected an ancillary UDP tuple");
+        };
+        assert_eq!(elements.len(), 6, "ancillary UDP delivery is a 6-tuple");
+        let dreamvm_term::ReprView::Cons(first, rest) = elements[4].view() else {
+            panic!("ancillary values must be a list");
+        };
+        assert!(matches!(first.view(), dreamvm_term::ReprView::Tuple(pair)
+                if matches!(pair[0].view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "ttl")
+                && matches!(pair[1].view(), dreamvm_term::ReprView::Int(42))));
+        let dreamvm_term::ReprView::Cons(second, _) = rest.view() else {
+            panic!("ancillary list is missing its second value");
+        };
+        assert!(matches!(second.view(), dreamvm_term::ReprView::Tuple(pair)
+                if matches!(pair[0].view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "tos")
+                && matches!(pair[1].view(), dreamvm_term::ReprView::Int(8))));
+        assert!(
+            matches!(elements[5].view(), dreamvm_term::ReprView::Binary(data) if data == b"hi")
+        );
     }
 }
