@@ -9,7 +9,8 @@ Peer-OTP: 26.0+ (inherits from `erly-process-info`)
 ## What this crate is
 
 The blocking client half of ADR 0017's sans-io / -blocking pair for
-`erlang:process_info/1,2` and `erlang:processes/0`. Pairs with
+`erlang:process_info/1,2`, `erlang:processes/0`, and the
+`save_calls` form of `erlang:process_flag/3`. Pairs with
 `erly-process-info` (the sans-io codec, layer 4); this crate
 owns the connection-driving wrapper:
 
@@ -37,9 +38,10 @@ owns the connection-driving wrapper:
   Node-owned adapter, and returns `(ProcessInfoClient, Pid, Mailbox)` so
   the caller can `recv` on the mailbox. See
   *Identity sources* below.
-- Three typed methods (`info`, `info_items`, `list_processes`)
-  each calling the sans-io sibling's encoder, driving the RPC
-  round trip, and decoding via the sibling's decoder.
+- Four typed methods (`info`, `info_items`, `list_processes`,
+  `process_flag_save_calls`) each calling the sans-io sibling's
+  encoder, driving the RPC round trip, and decoding via the
+  sibling's decoder.
 - `ProcessInfoClientError` -- the blocking error type, with eight
   variants covering both codec-side failures (re-surfaced via
   `From<ProcessInfoError>`) and blocking-only failures
@@ -104,8 +106,8 @@ What this crate adds on top of the codec:
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every
   blocking method).
-- The three blocking methods (`info`, `info_items`,
-  `list_processes`).
+- The four blocking methods (`info`, `info_items`,
+  `list_processes`, `process_flag_save_calls`).
 - The five blocking-only `ProcessInfoClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`) plus `BadRpc`
   lifted from the codec for top-level visibility.
@@ -135,8 +137,12 @@ What this crate adds on top of the codec:
 
 ## Definition of done for v0.1
 
-- `info`, `info_items`, `list_processes` work end-to-end
-  against a real OTP node (realotp integration test).
+- `info`, `info_items`, `list_processes`,
+  `process_flag_save_calls` work end-to-end against a real OTP
+  node (realotp integration test). `process_flag_save_calls`
+  covers a full round trip (default 0 -> set 5 -> restore 0,
+  each call asserting the returned *previous* value) plus the
+  non-local-pid `BadRpc` path.
 - Mock-adapter lifecycle tests confirm: reentrant in sequence,
   no extra envelopes on drop, connection-usable after error.
 - Reply-unwrapping tests cover top-level `undefined` /

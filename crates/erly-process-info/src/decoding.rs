@@ -1,10 +1,13 @@
-//! Decoding of `process_info/1,2` and `processes/0` RPC replies.
+//! Decoding of `process_info/1,2`, `processes/0`, and `process_flag/3`
+//! RPC replies.
 //!
-//! Two public entry points:
+//! Three public entry points:
 //! - [`parse_process_info_reply`]: decodes the `process_info` proplist into
 //!   a `ProcessInfo`. Uses atom-name dispatch for both the default-17-item
 //!   and explicit-items reply shapes.
 //! - [`parse_processes_reply`]: decodes the `processes/0` pid list.
+//! - [`parse_process_flag_save_calls_reply`]: decodes the previous
+//!   `save_calls` value returned by `process_flag/3`.
 //!
 //! Per-item decoders are private; they are exercised through the public
 //! entry points or via unit tests in `tests/decoding.rs`.
@@ -208,6 +211,40 @@ pub fn parse_processes_reply(term: Term, call: &'static str) -> Result<Vec<Pid>,
         }
     }
     Ok(pids)
+}
+
+/// Parse the reply from `erlang:process_flag(Pid, save_calls, N)`.
+///
+/// OTP returns the flag's previous value -- a `non_neg_integer()`, always in
+/// `0..=10000` for `save_calls` (`erlang.erl::process_flag/3` spec, lines
+/// 5517-5521) -- directly, with no wrapping tuple. A `{badrpc, Reason}`
+/// envelope surfaces as `Err(BadRpc)`, most notably the
+/// `{'EXIT', {badarg, _}}` shape when `Pid` is not local to the executing
+/// node (`erlang.erl` line 5514). Any reply that is not a non-negative
+/// integer fitting `u16` surfaces as `Err(UnexpectedReply)` -- there is no
+/// per-item shape here (unlike `process_info`'s proplist), so `DecodeItem`
+/// does not apply; the entire reply term either is or is not the expected
+/// scalar.
+///
+/// Reference: `erts/preloaded/src/erlang.erl::process_flag/3` spec,
+/// lines 5517-5521.
+pub fn parse_process_flag_save_calls_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<u16, ProcessInfoError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(ProcessInfoError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    let value = etf_expect_nonneg_integer(&term)
+        .ok()
+        .and_then(|v| u16::try_from(v).ok());
+    value.ok_or_else(|| ProcessInfoError::UnexpectedReply {
+        call,
+        term: Box::new(term),
+    })
 }
 
 // ---------------------------------------------------------------------------

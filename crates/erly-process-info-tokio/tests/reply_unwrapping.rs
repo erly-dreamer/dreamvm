@@ -165,3 +165,34 @@ async fn node_down_error_displays_call_name() {
         "NodeDown should display the call name: {msg}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// process_flag_save_calls
+// ---------------------------------------------------------------------------
+
+/// `process_flag_save_calls` decodes an integer reply to the previous value.
+#[tokio::test]
+async fn process_flag_save_calls_integer_reply_returns_old_value() {
+    let live = build_live(vec![Term::SmallInteger(0)]);
+    let pid = make_pid();
+    let old = live
+        .process_flag_save_calls(&pid, 5)
+        .await
+        .expect("process_flag_save_calls");
+    assert_eq!(old, 0);
+}
+
+/// A `{badrpc, {'EXIT', {badarg, _}}}` reply (non-local pid) surfaces as
+/// `ProcessInfoTokioClientError::BadRpc`.
+#[tokio::test]
+async fn process_flag_save_calls_badrpc_surfaces_bad_rpc() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("badarg")]);
+    let reply = Term::Tuple(vec![atom_term("badrpc"), reason]);
+    let live = build_live(vec![reply]);
+    let pid = make_pid();
+    let err = live.process_flag_save_calls(&pid, 5).await.unwrap_err();
+    assert!(
+        matches!(err, ProcessInfoTokioClientError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
+    );
+}

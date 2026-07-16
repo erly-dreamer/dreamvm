@@ -19,8 +19,13 @@
 #                     unregistered_name  erlang:process_info(Pid, [registered_name]) -> []
 #                     dict_pid           erlang:process_info(DictPid, [dictionary])
 #                     processes          erlang:processes()
+#                     process_flag_local     erlang:process_flag(TargetPid, save_calls, N)
+#                                             -> N (old value 0, fresh process default)
+#                     process_flag_nonlocal  erlang:process_flag(ControlPid, save_calls, 1)
+#                                             -> {badrpc, {'EXIT', {badarg, _}}}
+#                                             (ControlPid is not local to PeerNode)
 #   extra        -- Item atom (single_item uses list form [Item]), comma-separated atoms (multi_item),
-#                   or "-" (all others)
+#                   save_calls N value (process_flag_local), or "-" (all others)
 
 # ---------------------------------------------------------------------------
 # processes/0
@@ -118,4 +123,18 @@ extra       = "-"
 [[input]]
 description = "dead pid returns undefined"
 scenario    = "dead_pid"
+extra       = "-"
+
+# ---------------------------------------------------------------------------
+# process_flag/3 -- save_calls mutation (peer-local pid required)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "process_flag(TargetPid, save_calls, 5) returns old value 0"
+scenario    = "process_flag_local"
+extra       = "5"
+
+[[input]]
+description = "process_flag on non-local pid raises badarg -> badrpc"
+scenario    = "process_flag_nonlocal"
 extra       = "-"

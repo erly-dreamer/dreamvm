@@ -7,8 +7,8 @@
 
 use erly_etf::Term;
 use erly_process_info::{
-    Item, RpcEnvelope, encode_process_info_call, encode_process_info_items_call,
-    encode_processes_call,
+    Item, RpcEnvelope, encode_process_flag_save_calls_call, encode_process_info_call,
+    encode_process_info_items_call, encode_processes_call,
 };
 use erly_symbols::{Atom, Pid};
 
@@ -402,4 +402,47 @@ fn empty_item_list_produces_nil_items_list() {
     let elems = list_elements(&env);
     assert_eq!(elems.len(), 2);
     assert_eq!(elems[1], Term::Nil, "empty items -> Term::Nil");
+}
+
+// ---------------------------------------------------------------------------
+// process_flag/3 (save_calls)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn encode_process_flag_save_calls_has_module_and_function() {
+    let pid = synthetic_pid();
+    let env = encode_process_flag_save_calls_call(&pid, 5);
+    assert_eq!(env.module.as_str(), "erlang");
+    assert_eq!(env.function.as_str(), "process_flag");
+    assert_eq!(env.label, "erlang:process_flag/3");
+}
+
+#[test]
+fn encode_process_flag_save_calls_has_three_args_pid_atom_value() {
+    let pid = synthetic_pid();
+    let env = encode_process_flag_save_calls_call(&pid, 5);
+    let elems = list_elements(&env);
+    assert_eq!(elems.len(), 3, "process_flag/3 args should have 3 elements");
+    assert_eq!(elems[0], Term::Pid(pid));
+    assert_eq!(elems[1], atom_term("save_calls"));
+    assert_eq!(elems[2], Term::Integer(5));
+}
+
+#[test]
+fn encode_process_flag_save_calls_zero_disables() {
+    let pid = synthetic_pid();
+    let env = encode_process_flag_save_calls_call(&pid, 0);
+    let elems = list_elements(&env);
+    assert_eq!(elems[2], Term::Integer(0));
+}
+
+#[test]
+fn encode_process_flag_save_calls_max_value() {
+    let pid = synthetic_pid();
+    // u16::MAX exceeds OTP's documented 10000 cap; the encoder does not
+    // pre-validate (OTP surfaces out-of-range values as badarg -> BadRpc
+    // via the decoder), it only guarantees an infallible wire encoding.
+    let env = encode_process_flag_save_calls_call(&pid, u16::MAX);
+    let elems = list_elements(&env);
+    assert_eq!(elems[2], Term::Integer(i32::from(u16::MAX)));
 }

@@ -317,3 +317,76 @@ fn time_offset_monitor_against_real_otp() {
 
     live.close();
 }
+
+/// `process_flag_save_calls` against a real peer-local pid: default 0,
+/// set to 5, then restore to 0 -- each call returns the *previous* value.
+///
+/// `erlang.erl::process_flag/3` (lines 5507-5522) requires `Pid` to be
+/// local to the executing node; over RPC that is the peer node, so the
+/// target here is a pid drawn from the peer's own `list_processes()`
+/// (the fixture's `code_server`, guaranteed to be alive for the fixture's
+/// lifetime and never touched by `save_calls` elsewhere in this suite).
+#[test]
+fn process_flag_save_calls_live_against_real_otp() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("processflagtest")) {
+        Some(f) => f,
+        None => return, // toolchain not available; skip gracefully.
+    };
+
+    let mut live = connect_to_fixture(&fixture);
+
+    let pids = live.list_processes().expect("list_processes");
+    let target = pids
+        .iter()
+        .find(|pid| {
+            matches!(
+                live.info(pid),
+                Ok(Some(ref info))
+                    if info
+                        .registered_name
+                        .as_ref()
+                        .is_some_and(|a| a.as_str() == "code_server")
+            )
+        })
+        .cloned()
+        .expect("code_server process not found");
+
+    let old1 = live
+        .process_flag_save_calls(&target, 5)
+        .expect("process_flag_save_calls(5)");
+    assert_eq!(old1, 0, "save_calls default should be 0 before this test");
+
+    let old2 = live
+        .process_flag_save_calls(&target, 0)
+        .expect("process_flag_save_calls(0)");
+    assert_eq!(old2, 5, "previous value should reflect the just-set 5");
+
+    live.close();
+}
+
+/// A non-local pid raises `badarg`, surfacing as `ProcessInfoClientError::BadRpc`.
+///
+/// Constructs a pid whose node atom differs from the peer's node name --
+/// `erlang.erl` line 5514: "Failure: badarg if Pid is not a local process".
+#[test]
+fn process_flag_save_calls_nonlocal_pid_is_badrpc() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("processflagnonlocaltest")) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let mut live = connect_to_fixture(&fixture);
+
+    let foreign_node = Atom::from_utf8(b"nonexistent_node@127.0.0.1").expect("valid atom");
+    let nonlocal_pid = Pid::new(foreign_node, 1, 0, 1);
+
+    let err = live
+        .process_flag_save_calls(&nonlocal_pid, 1)
+        .expect_err("non-local pid should raise badarg -> BadRpc");
+    assert!(
+        matches!(err, ProcessInfoClientError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
+    );
+
+    live.close();
+}

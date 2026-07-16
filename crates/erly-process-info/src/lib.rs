@@ -1,5 +1,6 @@
 //! Typed request and reply shapes for the OTP `erlang` BIFs
-//! `process_info/1`, `process_info/2`, and `processes/0`.
+//! `process_info/1`, `process_info/2`, `processes/0`, and the
+//! `save_calls` form of `process_flag/3`.
 //!
 //! Encodes these BIFs as Erlang terms and decodes the typed
 //! replies. Pure functions over [`erly_etf::Term`]; no I/O, no
@@ -32,7 +33,13 @@
 //! length, GC counters, links, monitors, and so on. The default
 //! arity returns a fixed proplist; the two-argument form takes an
 //! explicit item list. `erlang:processes/0` lists every live pid
-//! on the node.
+//! on the node. `erlang:process_flag/3` is the one mutation in this
+//! family with a sensible remote form: it targets an explicit `Pid`
+//! (unlike `process_flag/2`, which always mutates the *calling*
+//! process -- useless over RPC, where the caller is an ephemeral
+//! `rex`-spawned worker torn down right after the call completes;
+//! see [`encode_process_flag_save_calls_call`]'s doc and this
+//! crate's scope doc for the OTP evidence).
 //!
 //! If you are coming from Rust and have not worked with OTP: think
 //! of these as roughly `/proc/<pid>/status` for BEAM processes.
@@ -54,12 +61,16 @@
 //!   [`encode_process_info_items_call`] (explicit item list,
 //!   `process_info/2`).
 //! - [`encode_processes_call`] enumerates all pids on the node.
+//! - [`encode_process_flag_save_calls_call`] sets the `save_calls`
+//!   flag on an explicit peer-local `Pid` (`process_flag/3`).
 //!
 //! **Decoding** (parse reply terms):
 //! - [`parse_process_info_reply`] (returns
 //!   `Result<Option<ProcessInfo>, _>`; `None` when the BIF returned
 //!   `undefined` for a dead process).
 //! - [`parse_processes_reply`] (returns `Result<Vec<Pid>, _>`).
+//! - [`parse_process_flag_save_calls_reply`] (returns
+//!   `Result<u16, _>`, the flag's previous value).
 //!
 //! **Types**: [`Item`] (the query-key enum, with
 //! [`Item::DictionaryKey`] for per-key dictionary queries),
@@ -107,9 +118,12 @@ mod error;
 mod items;
 mod types;
 
-pub use decoding::{parse_process_info_reply, parse_processes_reply};
+pub use decoding::{
+    parse_process_flag_save_calls_reply, parse_process_info_reply, parse_processes_reply,
+};
 pub use encoding::{
-    RpcEnvelope, encode_process_info_call, encode_process_info_items_call, encode_processes_call,
+    RpcEnvelope, encode_process_flag_save_calls_call, encode_process_info_call,
+    encode_process_info_items_call, encode_processes_call,
 };
 pub use error::{ProcessInfoError, TermDescription};
 pub use items::{Item, QueryForm};

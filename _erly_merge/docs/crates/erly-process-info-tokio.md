@@ -10,7 +10,8 @@ Peer-OTP: 26.0+ (inherits from `erly-process-info`)
 ## What this crate is
 
 The async tokio client half of ADR 0017's sans-io / -tokio pair for
-`erlang:process_info/1,2` and `erlang:processes/0`. The async counterpart
+`erlang:process_info/1,2`, `erlang:processes/0`, and the `save_calls`
+form of `erlang:process_flag/3`. The async counterpart
 of `erly-process-info-blocking`; pairs with `erly-process-info` (the
 sans-io codec, layer 4). This crate owns the async connection-driving
 wrapper:
@@ -27,10 +28,10 @@ wrapper:
   ADR-0024 constructor for sharing an adapter across BIF families or
   wiring a non-default transport (TLS, bespoke); also backs
   `MockAsyncAdapter` unit tests.
-- Three typed async methods (`info`, `info_items`, `list_processes`)
-  each encoding via the sans-io sibling's encoder, driving the RPC
-  round trip via `AsyncClient::run_rpc`, and decoding via the sibling's
-  decoder.
+- Four typed async methods (`info`, `info_items`, `list_processes`,
+  `process_flag_save_calls`) each encoding via the sans-io sibling's
+  encoder, driving the RPC round trip via `AsyncClient::run_rpc`, and
+  decoding via the sibling's decoder.
 - `ProcessInfoTokioClientError` -- the async error type, mirroring the
   blocking sibling's variants with `DistTokioError` in place of
   `DistBlockingError` and `DriverGone` added for async driver-task
@@ -92,6 +93,10 @@ impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
     pub async fn list_processes(
         &self,
     ) -> Result<Vec<Pid>, ProcessInfoTokioClientError>;
+
+    pub async fn process_flag_save_calls(
+        &self, pid: &Pid, n: u16,
+    ) -> Result<u16, ProcessInfoTokioClientError>;
 }
 ```
 
@@ -157,8 +162,9 @@ live-client callers do not need a second dep to name these types.
 
 ## Definition of done for v0.1
 
-- `info`, `info_items`, `list_processes` work end-to-end through the
-  async drive loop using `MockAsyncAdapter`.
+- `info`, `info_items`, `list_processes`, `process_flag_save_calls`
+  work end-to-end through the async drive loop using
+  `MockAsyncAdapter`.
 - `adapter_send_error_surfaces_as_node_down` confirms that a failing
   adapter surfaces as `NodeDown` in the async tier; the underlying
   drain-waker mechanism is tested in `erly-rpc-tokio`.
@@ -192,8 +198,10 @@ per-process decode).
   method through `erly_otp_harness::mock_async::MockAsyncAdapter`; assert
   happy-path reply envelopes (`info` undefined -> `None`, `info_items`
   status subset -> decoded `ProcessInfo` and `undefined` -> `None`,
-  `list_processes` pid list, empty list), live-only failure paths
-  (`NodeDown` on adapter send error, `BadRpc` detection), and `NodeDown`
+  `list_processes` pid list, empty list, `process_flag_save_calls`
+  integer reply -> previous value), live-only failure paths
+  (`NodeDown` on adapter send error, `BadRpc` detection including
+  `process_flag_save_calls`'s non-local-pid path), and `NodeDown`
   display.
 - **Unit tests** (`src/error.rs`): `From<DriveError<E>>` and
   `From<ProcessInfoError>` conversions; display assertions for each

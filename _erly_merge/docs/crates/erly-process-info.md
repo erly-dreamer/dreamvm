@@ -12,8 +12,9 @@ and surface as `BadRpc { call, reason }` via the codec's
 
 ## What this crate is
 
-The sans-io codec for `erlang:process_info/1,2` and
-`erlang:processes/0`:
+The sans-io codec for `erlang:process_info/1,2`,
+`erlang:processes/0`, and the `save_calls` form of
+`erlang:process_flag/3`:
 
 - `erlang:process_info(Pid)` -- the BIF-default proplist for a
   pid (17 items chosen by OTP, not by the caller).
@@ -21,6 +22,11 @@ The sans-io codec for `erlang:process_info/1,2` and
   covering all 41 entries in OTP's `pi_args[]` table, including
   the parameterized `{dictionary, Key}` per-key form.
 - `erlang:processes/0` -- the list of all live pids.
+- `erlang:process_flag(Pid, save_calls, N)` -- the one mutation
+  in the `process_flag` family with a sensible remote form: it
+  targets an explicit `Pid` and returns the flag's previous
+  value. `process_flag/2` (no `Pid` argument; always targets the
+  *calling* process) is out of domain -- see below.
 
 This crate owns the wire encoders, the reply decoders, the
 closed `Item` enum (41 variants mirroring `pi_args[]`), the
@@ -59,9 +65,19 @@ References:
 - `~/github/erlang/otp/erts/preloaded/src/erlang.erl`:
   - `process_info/2` spec lines 8398-8445
   - `stack_item/0` type lines 8440-8445
+  - `process_flag/3` spec lines 5517-5521; "Failure: `badarg` if
+    `Pid` is not a local process" at line 5514
+  - `process_flag/2` (no `Pid` parameter; always targets `self()`)
+    at line 8013
 - `~/github/erlang/otp/erts/preloaded/src/erts_internal.erl`:
   - `processes_iterator/0` (the BIF impl path for
     `erlang:processes/0`).
+- `~/github/erlang/otp/lib/kernel/src/rpc.erl`:
+  - `handle_call({call, ...})` lines 172-196: each `rpc:call/4`
+    invocation runs on a freshly `spawn_monitor`-ed one-shot
+    process (line 193), not the long-lived `rex` server itself.
+    This is the concrete mechanism behind the `process_flag/2`
+    out-of-domain call below.
 
 ## Scope
 
@@ -72,6 +88,7 @@ References:
 pub fn encode_process_info_call(pid: &Pid) -> RpcEnvelope;
 pub fn encode_process_info_items_call(pid: &Pid, items: &[Item]) -> RpcEnvelope;
 pub fn encode_processes_call() -> RpcEnvelope;
+pub fn encode_process_flag_save_calls_call(pid: &Pid, n: u16) -> RpcEnvelope;
 
 pub struct RpcEnvelope {
     pub module: Atom,
@@ -94,6 +111,10 @@ pub fn parse_process_info_reply(
 pub fn parse_processes_reply(
     term: Term, call: &'static str,
 ) -> Result<Vec<Pid>, ProcessInfoError>;
+
+pub fn parse_process_flag_save_calls_reply(
+    term: Term, call: &'static str,
+) -> Result<u16, ProcessInfoError>;
 ```
 
 The `requested` slice on `parse_process_info_reply` lets the
@@ -115,6 +136,30 @@ explicit `/2` list form is spec'd `InfoTupleList | [] | undefined`
 `Ok(Some(default))`. `QueryForm::Default` selects the first
 reading, `QueryForm::ItemList` the second; the reply term alone
 cannot distinguish them, hence the explicit argument.
+
+### `process_flag/3` reply shape
+
+`erlang:process_flag(Pid, save_calls, N)` returns the flag's
+previous value directly (a bare `non_neg_integer()`, always in
+`0..=10000` for `save_calls` -- `erlang.erl::process_flag/3`
+spec, lines 5517-5521); there is no proplist or wrapping tuple.
+`N` and the decoded previous value are both typed `u16`: OTP's
+documented valid range tops out at 10000 (prose at `erlang.erl`
+line 8259, not the `-spec`'s unbounded `non_neg_integer()`), and
+`u16` covers that range with margin.
+
+**`Pid` must be local to the node executing the call.** OTP's
+doc states "Failure: `badarg` if `Pid` is not a local process"
+(`erlang.erl` line 5514); driven over `rpc:call/4` that means
+`Pid` must live on the peer node -- the same shape as
+`erly-pg`'s `ensure_local` requirement for `join`/`leave`. A
+non-local pid surfaces as a `{badrpc, {'EXIT', {badarg, _}}}`
+envelope, decoded as `ProcessInfoError::BadRpc`. Any reply that
+is not a non-negative integer fitting `u16` surfaces as
+`UnexpectedReply` -- there is no per-item shape to distinguish
+(unlike `process_info`'s proplist), so `DecodeItem` does not
+apply here; no new error variant was added for this one scalar
+reply.
 
 ### Item enum (41 variants)
 
@@ -239,20 +284,28 @@ methods `?`-propagate. The former `RpcEncode` variant is gone:
 
 ## Out of scope
 
-### Known gaps (in-domain, not yet implemented)
-
-Tracked in `docs/process/backlog.md` under "BIF codec mutation
-gap." The `Status: ready` claim is in tension with this gap.
-
-- **`process_flag/2,3`.** Same module, same RPC codec shape as
-  the shipped query BIFs. The `erly-supervisor` codec ships
-  mutation BIFs in its codec. A tool builder using
-  `erly-process-info-blocking` to inspect a process on a remote
-  peer would expect to set process flags via the same client.
-  No engineering blocker.
-
 ### Out of domain
 
+- **`process_flag/2`.** Reclassified from "Known gap" (see
+  `docs/process/backlog.md`'s former "BIF codec mutation gap"
+  entry) after auditing OTP: `process_flag/2`'s signature takes
+  no `Pid` argument at all
+  (`erts/preloaded/src/erlang.erl` line 8013,
+  `process_flag(Flag, Value)`) -- it *always* mutates the
+  *calling* process (`erlang:nif_error`'d at line 8345, backed
+  by `BIF_P` in the emulator). Driven over `rpc:call/4`, the
+  caller is not any long-lived process: `rpc.erl`'s `rex`
+  gen_server spawns a **fresh, one-shot process** per call
+  (`spawn_monitor(ExecCall)`, `rpc.erl` lines 172-196, spawn at
+  line 193) that executes the call, replies, and exits. A remote
+  `process_flag/2` call therefore sets a flag on a process that
+  is torn down microseconds later -- the mutation is discarded
+  before the caller can observe or rely on it. This is not "no
+  consumer yet"; it is a structural mismatch between the BIF's
+  contract (mutate `self()`) and the RPC execution model (no
+  caller-stable `self()` to mutate). Contrast with
+  `process_flag/3` (shipped, below), whose signature takes an
+  explicit `Pid` and is genuinely addressable over RPC.
 - **Blocking drive loop.** `ProcessInfoClient`, `connect`, `peer`,
   `close`, and the four blocking-only error variants live in
   `erly-process-info-blocking`. ADR 0017 split that surface out
@@ -292,6 +345,11 @@ gap." The `Status: ready` claim is in tension with this gap.
 - Per-error-variant unit tests for `ProcessInfoError`.
 - Encoder unit tests pin the wire shape
   (`tests/encoding.rs`).
+- `process_flag/3` (`save_calls`): encoder pins the
+  `[Pid, save_calls, N]` wire shape; decoder covers the
+  integer-reply happy path, the non-integer / negative /
+  out-of-`u16`-range `UnexpectedReply` paths, and the
+  non-local-pid `BadRpc` path.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`;
   same-layer DAG over `erly-rpc` / `erly-erldist` per
   ADR 0009.
@@ -301,8 +359,10 @@ gap." The `Status: ready` claim is in tension with this gap.
   `cargo xtask gen-process-info-oracle`. Covers
   `processes/0`, BIF-default all-items, single-item
   (integer, enum, bool, list, MFA), multi-item, registered
-  name absent vs present, non-empty dictionary, and dead-pid
-  undefined path.
+  name absent vs present, non-empty dictionary, dead-pid
+  undefined path, `process_flag/3` on a peer-local pid
+  (previous value 0), and `process_flag/3` on a non-local pid
+  (`BadRpc`).
 - All five workspace gates green.
 
 ## Trust model
@@ -357,7 +417,10 @@ hardening.
   links, current_function), multi-item ([memory,
   message_queue_len] and [status, priority, trap_exit]),
   registered_name absent (returns `[]`) vs present, non-empty
-  dictionary, and dead-pid `undefined`. See ADR 0008.
+  dictionary, dead-pid `undefined`, `process_flag/3` on a
+  peer-local pid (previous value 0, the default), and
+  `process_flag/3` on a pid local to the probe's own control
+  node rather than the peer (`BadRpc`). See ADR 0008.
 
 ## Runtime stance
 

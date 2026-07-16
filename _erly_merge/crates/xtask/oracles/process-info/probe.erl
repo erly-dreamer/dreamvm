@@ -37,8 +37,14 @@
 %%                     unregistered_name  erlang:process_info(Pid, [registered_name]) -> []
 %%                     dict_pid           erlang:process_info(DictPid, [dictionary])
 %%                     processes          erlang:processes()
+%%                     process_flag_local     erlang:process_flag(TargetPid, save_calls, N)
+%%                     process_flag_nonlocal  erlang:process_flag(ControlPid, save_calls, 1)
+%%                                             -- ControlPid lives on the escript's own
+%%                                             control node, not PeerNode, so OTP's
+%%                                             "Pid must be a local process" check
+%%                                             (erlang.erl line 5514) raises badarg.
 %%   extra        -- Item atom (single_item), comma-separated atoms (multi_item),
-%%                   or "-" (all others)
+%%                   save_calls N value (process_flag_local), or "-" (all others)
 %%
 %% OTP source:
 %%   ~/github/erlang/otp/erts/emulator/beam/erl_bif_info.c
@@ -133,6 +139,21 @@ invoke(PeerNode, _TargetPid, _NamedPid, _DictPid, "dead_pid", _Extra) ->
     DeadPid = rpc:call(PeerNode, erlang, spawn, [erlang, exit, [normal]]),
     timer:sleep(50),
     rpc:call(PeerNode, erlang, process_info, [DeadPid, [memory]]);
+
+invoke(PeerNode, TargetPid, _NamedPid, _DictPid, "process_flag_local", NStr) ->
+    %% TargetPid is local to PeerNode, so process_flag/3's "Pid must be a
+    %% local process" check (erlang.erl line 5514) passes. TargetPid has
+    %% never had save_calls set, so the reply is the flag's default: 0.
+    N = list_to_integer(NStr),
+    rpc:call(PeerNode, erlang, process_flag, [TargetPid, save_calls, N]);
+
+invoke(PeerNode, _TargetPid, _NamedPid, _DictPid, "process_flag_nonlocal", _Extra) ->
+    %% self() here is the escript's own control-node process
+    %% ('pi_oracle_ctrl@127.0.0.1'), not local to PeerNode
+    %% ('pi_oracle_peer@...'). erlang:process_flag/3 raises badarg for a
+    %% non-local Pid (erlang.erl line 5514); rpc:call/4 wraps the
+    %% exception as {badrpc, {'EXIT', {badarg, _}}}.
+    rpc:call(PeerNode, erlang, process_flag, [self(), save_calls, 1]);
 
 invoke(_PeerNode, _TargetPid, _NamedPid, _DictPid, Unknown, _Extra) ->
     exit({unknown_scenario, Unknown}).

@@ -71,6 +71,9 @@
 //!   (`process_info/2`).
 //! - [`ProcessInfoClient::list_processes`] - enumerate every live pid
 //!   (`processes/0`).
+//! - [`ProcessInfoClient::process_flag_save_calls`] - set the
+//!   `save_calls` flag on an explicit peer-local pid (`process_flag/3`),
+//!   returning its previous value.
 //! - `close` - shuts down the connection.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!

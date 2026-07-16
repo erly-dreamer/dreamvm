@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_process_info::{
-    Item, ProcessInfo, QueryForm, encode_process_info_call, encode_process_info_items_call,
-    encode_processes_call, parse_process_info_reply, parse_processes_reply,
+    Item, ProcessInfo, QueryForm, encode_process_flag_save_calls_call, encode_process_info_call,
+    encode_process_info_items_call, encode_processes_call, parse_process_flag_save_calls_reply,
+    parse_process_info_reply, parse_processes_reply,
 };
 use erly_rpc::{LocalCaller, Rpc};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
@@ -142,5 +143,33 @@ impl<A: AsyncAdapter + Send + 'static> ProcessInfoTokioClient<A> {
     pub async fn list_processes(&self) -> Result<Vec<Pid>, ProcessInfoTokioClientError> {
         let reply = self.0.run_rpc(encode_processes_call()).await?;
         parse_processes_reply(reply, "erlang:processes").map_err(Into::into)
+    }
+
+    /// Call `erlang:process_flag(Pid, save_calls, n)`.
+    ///
+    /// Sets the `save_calls` flag on `pid` and returns its previous value.
+    /// `n` must be in `0..=10000` (OTP's documented range for this flag);
+    /// `n` = `0` disables call saving.
+    ///
+    /// **`pid` must be local to the peer node.** OTP's `process_flag/3`
+    /// raises `badarg` for a non-local pid (`erlang.erl` line 5514); over
+    /// RPC that surfaces as [`ProcessInfoTokioClientError::BadRpc`]. Unlike
+    /// `process_flag/2` (which always targets the calling process --
+    /// useless over RPC, see the crate's scope doc), `process_flag/3`
+    /// targets an explicit pid, typically one obtained from
+    /// [`list_processes`](Self::list_processes) or [`info`](Self::info).
+    ///
+    /// Reference: `erts/preloaded/src/erlang.erl::process_flag/3` spec,
+    /// lines 5517-5521.
+    pub async fn process_flag_save_calls(
+        &self,
+        pid: &Pid,
+        n: u16,
+    ) -> Result<u16, ProcessInfoTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_process_flag_save_calls_call(pid, n))
+            .await?;
+        parse_process_flag_save_calls_reply(reply, "erlang:process_flag/3").map_err(Into::into)
     }
 }

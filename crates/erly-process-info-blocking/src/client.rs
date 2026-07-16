@@ -6,8 +6,9 @@ use erly_erldist::HandshakeIdentity;
 use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_process_info::{
-    Item, ProcessInfo, QueryForm, encode_process_info_call, encode_process_info_items_call,
-    encode_processes_call, parse_process_info_reply, parse_processes_reply,
+    Item, ProcessInfo, QueryForm, encode_process_flag_save_calls_call, encode_process_info_call,
+    encode_process_info_items_call, encode_processes_call, parse_process_flag_save_calls_reply,
+    parse_process_info_reply, parse_processes_reply,
 };
 use erly_rpc::Rpc;
 use erly_rpc_blocking::BlockingClient;
@@ -128,5 +129,32 @@ impl<A: Adapter> ProcessInfoClient<A> {
     pub fn list_processes(&mut self) -> Result<Vec<Pid>, ProcessInfoClientError> {
         let reply = self.0.run_rpc(encode_processes_call())?;
         parse_processes_reply(reply, "erlang:processes").map_err(Into::into)
+    }
+
+    /// Call `erlang:process_flag(Pid, save_calls, n)`.
+    ///
+    /// Sets the `save_calls` flag on `pid` and returns its previous value.
+    /// `n` must be in `0..=10000` (OTP's documented range for this flag);
+    /// `n` = `0` disables call saving.
+    ///
+    /// **`pid` must be local to the peer node.** OTP's `process_flag/3`
+    /// raises `badarg` for a non-local pid (`erlang.erl` line 5514); over
+    /// RPC that surfaces as [`ProcessInfoClientError::BadRpc`]. Unlike
+    /// `process_flag/2` (which always targets the calling process --
+    /// useless over RPC, see the crate's scope doc), `process_flag/3`
+    /// targets an explicit pid, typically one obtained from
+    /// [`list_processes`](Self::list_processes) or [`info`](Self::info).
+    ///
+    /// Reference: `erts/preloaded/src/erlang.erl::process_flag/3` spec,
+    /// lines 5517-5521.
+    pub fn process_flag_save_calls(
+        &mut self,
+        pid: &Pid,
+        n: u16,
+    ) -> Result<u16, ProcessInfoClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_process_flag_save_calls_call(pid, n))?;
+        parse_process_flag_save_calls_reply(reply, "erlang:process_flag/3").map_err(Into::into)
     }
 }

@@ -1,12 +1,18 @@
 //! process_info oracle (erly-process-info BIF decoders vs the real OTP
-//!                      `erlang:process_info/1,2` and `erlang:processes/0`)
+//!                      `erlang:process_info/1,2`, `erlang:processes/0`,
+//!                      and `erlang:process_flag/3`)
 //!
 //! The probe (`oracles/process-info/probe.erl`) starts one real OTP peer
 //! node via the `peer` module. It spawns three long-lived target pids:
 //!
 //!   - `TargetPid`  -- anonymous, no registered name, empty dictionary
+//!     (also the `process_flag_local` scenario's target)
 //!   - `NamedPid`   -- registered as `oracle_named`
 //!   - `DictPid`    -- process dictionary holds `{oracle_key, oracle_value}`
+//!
+//! The `process_flag_nonlocal` scenario targets the escript's own
+//! control-node pid (`self()` inside the probe), which is never local to
+//! the peer node.
 //!
 //! For each scenario the probe:
 //!
@@ -37,7 +43,7 @@ struct ProcessInfoInput {
     description: String,
     /// Scenario type: `processes` | `all_items` | `single_item` |
     /// `multi_item` | `named_pid` | `unregistered_name` | `dict_pid` |
-    /// `dead_pid`.
+    /// `dead_pid` | `process_flag_local` | `process_flag_nonlocal`.
     scenario: String,
     /// Scenario-specific data: Item atom, comma-separated Items,
     /// or `-` (for scenarios that need no extra args).
@@ -115,7 +121,8 @@ pub fn gen_process_info_oracle() -> Result<(), String> {
     let header = format!(
         "# process_info_oracle.toml -- committed differential oracle for\n\
          # erly-process-info's BIF decoders\n\
-         # (parse_process_info_reply / parse_processes_reply).\n\
+         # (parse_process_info_reply / parse_processes_reply /\n\
+         # parse_process_flag_save_calls_reply).\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-process-info-oracle\n\

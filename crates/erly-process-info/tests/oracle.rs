@@ -23,7 +23,10 @@
 //! See ADR 0008 for the oracle discipline.
 
 use erly_etf::{Term, decode_with_prefix};
-use erly_process_info::{Item, QueryForm, parse_process_info_reply, parse_processes_reply};
+use erly_process_info::{
+    Item, ProcessInfoError, QueryForm, parse_process_flag_save_calls_reply,
+    parse_process_info_reply, parse_processes_reply,
+};
 
 const ORACLE_TOML: &str = include_str!("fixtures/process_info_oracle.toml");
 
@@ -144,6 +147,8 @@ fn process_info_decoders_match_otp() {
             "unregistered_name" => assert_unregistered_name(entry, reply),
             "dict_pid" => assert_dict_pid(entry, reply),
             "dead_pid" => assert_dead_pid(entry, reply),
+            "process_flag_local" => assert_process_flag_local(entry, reply),
+            "process_flag_nonlocal" => assert_process_flag_nonlocal(entry, reply),
             other => panic!("unknown scenario in oracle entry: {other:?}"),
         }
     }
@@ -364,6 +369,43 @@ fn assert_dead_pid(entry: &Entry, reply: Term) {
         "{}: dead pid must decode to None (BIF returns undefined), got {:?}",
         entry.description,
         result
+    );
+}
+
+/// `erlang:process_flag(TargetPid, save_calls, N)` -- peer-local pid, returns
+/// the flag's previous value.
+///
+/// The probe's `TargetPid` has never had `save_calls` set before this
+/// scenario runs, so the previous value OTP reports must be the documented
+/// default: `0`.
+fn assert_process_flag_local(entry: &Entry, reply: Term) {
+    let old =
+        parse_process_flag_save_calls_reply(reply, "erlang:process_flag/3").unwrap_or_else(|e| {
+            panic!(
+                "{}: parse_process_flag_save_calls_reply failed: {e:?}",
+                entry.description
+            )
+        });
+    assert_eq!(
+        old, 0,
+        "{}: TargetPid's save_calls previous value must be the default 0",
+        entry.description
+    );
+}
+
+/// `erlang:process_flag(ControlPid, save_calls, 1)` -- non-local pid, raises
+/// `badarg` (`erlang.erl` line 5514), which `rpc:call/4` wraps as
+/// `{badrpc, {'EXIT', {badarg, _}}}`.
+fn assert_process_flag_nonlocal(entry: &Entry, reply: Term) {
+    let err =
+        parse_process_flag_save_calls_reply(reply, "erlang:process_flag/3").expect_err(&format!(
+            "{}: expected an error for a non-local pid",
+            entry.description
+        ));
+    assert!(
+        matches!(err, ProcessInfoError::BadRpc { .. }),
+        "{}: expected BadRpc, got {err:?}",
+        entry.description
     );
 }
 

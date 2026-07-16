@@ -18,7 +18,8 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{atom, atom_term};
 use erly_process_info::{
     Item, LastCall, LastCalls, MessageQueueData, ProcessInfo, ProcessInfoError, ProcessPriority,
-    ProcessStatus, QueryForm, parse_process_info_reply, parse_processes_reply,
+    ProcessStatus, QueryForm, parse_process_flag_save_calls_reply, parse_process_info_reply,
+    parse_processes_reply,
 };
 use erly_symbols::{Pid, Port};
 
@@ -1845,6 +1846,76 @@ fn process_list_non_pid_element_surfaces_unexpected_reply() {
         }
         other => panic!("expected UnexpectedReply, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// process_flag/3 (save_calls)
+// ---------------------------------------------------------------------------
+
+const PROCESS_FLAG: &str = "erlang:process_flag/3";
+
+#[test]
+fn process_flag_save_calls_small_integer_reply_decodes() {
+    let v = parse_process_flag_save_calls_reply(Term::SmallInteger(0), PROCESS_FLAG).unwrap();
+    assert_eq!(v, 0);
+}
+
+#[test]
+fn process_flag_save_calls_integer_reply_decodes() {
+    let v = parse_process_flag_save_calls_reply(Term::Integer(5000), PROCESS_FLAG).unwrap();
+    assert_eq!(v, 5000);
+}
+
+#[test]
+fn process_flag_save_calls_non_integer_reply_is_unexpected_reply() {
+    let err = parse_process_flag_save_calls_reply(atom_term("ok"), PROCESS_FLAG).unwrap_err();
+    assert!(
+        matches!(err, ProcessInfoError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn process_flag_save_calls_negative_integer_is_unexpected_reply() {
+    // OTP's OldValue spec is non_neg_integer(); a negative reply would be a
+    // decoder-visible OTP-contract violation, not a legitimate value.
+    let err = parse_process_flag_save_calls_reply(Term::Integer(-1), PROCESS_FLAG).unwrap_err();
+    assert!(
+        matches!(err, ProcessInfoError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn process_flag_save_calls_out_of_u16_range_is_unexpected_reply() {
+    // No real OTP peer returns a save_calls value above the documented
+    // 10000 cap, but the decoder must not silently truncate an
+    // out-of-u16-range integer -- it surfaces a typed error instead.
+    let too_big = i32::from(u16::MAX) + 1;
+    let err =
+        parse_process_flag_save_calls_reply(Term::Integer(too_big), PROCESS_FLAG).unwrap_err();
+    assert!(
+        matches!(err, ProcessInfoError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[test]
+fn process_flag_save_calls_badrpc_nonlocal_pid_surfaces_bad_rpc() {
+    // erlang.erl::process_flag/3 raises badarg when Pid is not local to the
+    // executing node (line 5514); rpc:call/4 wraps that as
+    // {badrpc, {'EXIT', {badarg, _}}}.
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("badarg")]);
+    let err =
+        parse_process_flag_save_calls_reply(badrpc(reason.clone()), PROCESS_FLAG).unwrap_err();
+    let ProcessInfoError::BadRpc {
+        call: "erlang:process_flag/3",
+        reason: got,
+    } = err
+    else {
+        panic!("expected BadRpc, got {err:?}");
+    };
+    assert_eq!(*got, reason);
 }
 
 // ===========================================================================

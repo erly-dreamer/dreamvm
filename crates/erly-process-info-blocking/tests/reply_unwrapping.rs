@@ -126,3 +126,34 @@ fn from_process_info_error_non_badrpc_goes_to_unexpected_reply() {
         "expected UnexpectedReply, got {live_err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// process_flag_save_calls
+// ---------------------------------------------------------------------------
+
+/// `process_flag_save_calls` decodes an integer reply to the previous value.
+#[test]
+fn process_flag_save_calls_integer_reply_returns_old_value() {
+    let mut live = build_live(vec![Term::SmallInteger(0)]);
+    let pid = synthetic_pid();
+    let old = live
+        .process_flag_save_calls(&pid, 5)
+        .expect("process_flag_save_calls");
+    assert_eq!(old, 0);
+}
+
+/// A `{badrpc, {'EXIT', {badarg, _}}}` reply (non-local pid) surfaces as
+/// `ProcessInfoClientError::BadRpc`.
+#[test]
+fn process_flag_save_calls_badrpc_surfaces_bad_rpc() {
+    use erly_otp_harness::mock::atom_term;
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("badarg")]);
+    let reply = Term::Tuple(vec![atom_term("badrpc"), reason]);
+    let mut live = build_live(vec![reply]);
+    let pid = synthetic_pid();
+    let err = live.process_flag_save_calls(&pid, 5).unwrap_err();
+    assert!(
+        matches!(err, ProcessInfoClientError::BadRpc { .. }),
+        "expected BadRpc, got {err:?}"
+    );
+}
