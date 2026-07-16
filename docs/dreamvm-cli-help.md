@@ -182,6 +182,17 @@ sources retain their command-line order, so the last value for an application
 key wins just as it does on OTP. This descriptor form is currently available
 on Unix.
 
+To compile the modules selected by an ordinary `Emakefile`, use the Erlang
+launcher directly:
+
+```console
+$ dreamvm erl -make
+Recompile: src/example
+```
+
+This is OTP's batch make mode: it recompiles changed modules with the bundled
+compiler and exits. Arguments after `-make` are ignored.
+
 Erlang and IEx shells may act as either side of a remote shell connection:
 
 ```console

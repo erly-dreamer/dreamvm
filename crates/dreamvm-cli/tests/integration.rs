@@ -1222,6 +1222,33 @@ fn namespaced_erl_start_epmd_false_requires_an_external_daemon() {
         .stderr(predicate::str::contains("EPMD registration failed"));
 }
 
+#[test]
+fn namespaced_erl_make_compiles_and_ignores_later_arguments() {
+    let project = support::tempdir("erl-make");
+    std::fs::write(
+        project.join("alpha.erl"),
+        "-module(alpha).\n-export([value/0]).\nvalue() -> ok.\n",
+    )
+    .expect("write Erlang source");
+
+    dreamvm_cli()
+        .current_dir(&project)
+        .args([
+            "erl",
+            "-make",
+            "-eval",
+            "io:format(\"MAKE_DID_NOT_IGNORE_THE_REST~n\")",
+        ])
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Recompile: alpha"))
+        .stdout(predicate::str::contains("MAKE_DID_NOT_IGNORE_THE_REST").not())
+        .stderr(predicate::str::is_empty());
+
+    assert!(project.join("alpha.beam").is_file());
+}
+
 /// Strict launcher differential for the pinned toolchain. This is deliberately
 /// opt-in: unlike the fast embedded-runtime tests, it requires the exact mise
 /// installs named in `mise.toml`. Missing tools are failures, not skips.
@@ -1370,6 +1397,51 @@ fn compatibility_launchers_match_the_pinned_tools() {
         assert_eq!(actual.stdout, expected.stdout, "{tool} {args:?} stdout");
         assert_eq!(actual.stderr, expected.stderr, "{tool} {args:?} stderr");
     }
+
+    // `-make` is an erlexec mode rather than an init flag: it rewrites the
+    // invocation, ignores everything after itself, compiles in the current
+    // directory, and halts. Running both VMs in the same directory also makes
+    // the compiler metadata directly comparable.
+    let make_project = support::tempdir("launcher-make-diff");
+    let make_home = support::tempdir("launcher-make-home");
+    std::fs::write(
+        make_project.join("alpha.erl"),
+        "-module(alpha).\n-export([value/0]).\nvalue() -> ok.\n",
+    )
+    .expect("write Erlang source");
+    let make_args = [
+        "-make",
+        "-eval",
+        "io:format(\"MAKE_DID_NOT_IGNORE_THE_REST~n\")",
+    ];
+    let expected = std::process::Command::new(otp_root.join("bin/erl"))
+        .current_dir(&make_project)
+        .args(make_args)
+        .env("HOME", &make_home)
+        .output()
+        .expect("run pinned erl -make");
+    let expected_beam = std::fs::read(make_project.join("alpha.beam"))
+        .expect("pinned erl -make must create alpha.beam");
+    std::fs::remove_file(make_project.join("alpha.beam")).expect("remove pinned output");
+
+    let actual = dream_path_command("erl", &path)
+        .current_dir(&make_project)
+        .args(make_args)
+        .env("HOME", &make_home)
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .output()
+        .expect("run DREAM erl -make");
+    let actual_beam = std::fs::read(make_project.join("alpha.beam"))
+        .expect("DREAM erl -make must create alpha.beam");
+
+    assert_eq!(
+        actual.status.code(),
+        expected.status.code(),
+        "erl -make status"
+    );
+    assert_eq!(actual.stdout, expected.stdout, "erl -make stdout");
+    assert_eq!(actual.stderr, expected.stderr, "erl -make stderr");
+    assert_eq!(actual_beam, expected_beam, "erl -make compiled BEAM");
 
     // `-S mix` is a script lookup in upstream Elixir. DREAM's compatibility
     // names all point to one executable, so it must evaluate the installed

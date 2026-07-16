@@ -301,6 +301,12 @@ The distinct `-no_epmd` mode stays a loud unsupported option until DREAM has an
 alternative distribution transport that owns discovery and registration; it
 is not treated as an alias for “use an existing EPMD.”
 
+`erl -make` uses the bundled OTP `make` module. It reads the ordinary
+`Emakefile` in the current directory, recompiles changed modules, ignores later
+launcher arguments as erlexec does, and exits with the build result. The
+launcher performs this rewrite before choosing the boot script or shell, so it
+does not rely on a host `erl` executable.
+
 On Unix, `-configfd FD [FD ...]` consumes inherited configuration descriptors.
 The launcher accepts the optional `.config` suffix, reads each descriptor to
 EOF with OTP's 128 MiB bound, closes it, resolves string includes relative to

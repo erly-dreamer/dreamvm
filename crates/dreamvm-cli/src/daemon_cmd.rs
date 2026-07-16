@@ -473,6 +473,7 @@ pub(crate) fn run_as_erl_tool_with_bundle(
             return std::process::ExitCode::from(code);
         }
     };
+    let (erl_flags, _) = normalize_erlexec_mode_flags(erl_flags);
     if let Err(DaemonError { code, message }) = check_compat_flag_support(tool, &erl_flags) {
         eprintln!("error: {message}");
         return std::process::ExitCode::from(code);
@@ -839,6 +840,45 @@ fn erlexec_value_skip(erl_flags: &[String], flag_index: usize) -> usize {
     }
 }
 
+/// Expand erlexec's high-level modes into the init actions seen by the VM.
+///
+/// OTP rewrites `-make` at the option's position to
+/// `-noshell -noinput -s make all_or_nothing`, ignores every later command-line
+/// token, and appends `-s erlang halt`. Keeping that transformation at the
+/// launcher boundary lets boot selection, shell selection, `.erlang`, and
+/// `init:get_arguments/0` all observe the same effective flags as OTP.
+///
+/// The boolean reports whether a rewrite occurred. `run_inner` uses it only for
+/// a `-make` discovered through a late-expanded `-args_file`; ordinary Erlang
+/// launcher paths normalize before constructing `DaemonArgs`.
+pub(crate) fn normalize_erlexec_mode_flags(tokens: Vec<String>) -> (Vec<String>, bool) {
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "-extra" {
+            break;
+        }
+        if tokens[i] == "-make" {
+            let mut flags = tokens[..i].to_vec();
+            flags.extend(
+                [
+                    "-noshell",
+                    "-noinput",
+                    "-s",
+                    "make",
+                    "all_or_nothing",
+                    "-s",
+                    "erlang",
+                    "halt",
+                ]
+                .map(str::to_owned),
+            );
+            return (flags, true);
+        }
+        i += 1 + erlexec_value_skip(&tokens, i);
+    }
+    (tokens, false)
+}
+
 fn fixed_erlexec_value_skip(rest: &[String], arity: usize) -> usize {
     rest.iter()
         .take(arity)
@@ -1050,7 +1090,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-user" | "-extra" | "-s" | "-run" | "-eval" | "-name" | "-sname" | "-setcookie"
         | "-proto_dist" | "-pa" | "-pz" | "-path" | "-root" | "-bindir" | "-progname" | "-home"
         | "-remsh" | "-hidden" | "-connect_all" | "-kernel" | "-stdlib" | "-elixir_root"
-        | "-heart" | "-env" | "-emu_type" | "-emu_flavor" | "-start_epmd"
+        | "-heart" | "-env" | "-emu_type" | "-emu_flavor" | "-start_epmd" | "-make"
         // Recognised erlexec flags that are no-ops on a modern always-SMP VM:
         // `-smp`/`-smpenable`/`-smpauto` (erlexec.c:498-519 -- accepted, no
         // emulator effect) and `-nohup` (erlexec.c:788 -- forwarded to init).
@@ -1077,7 +1117,6 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         "-configfd"
         | "-epmd"
         | "-no_epmd"
-        | "-make"
         | "-compile"
         | "-S"
         | "-man"
@@ -1365,6 +1404,19 @@ fn run_inner(
     //    the re-scan here is a no-op for that path.
     let mut args = args;
     let expanded = expand_args_file_in_erl_flags(std::mem::take(&mut args.erl_flags))?;
+    let (expanded, make_mode) = normalize_erlexec_mode_flags(expanded);
+    let expanded = if make_mode {
+        // This path is only needed when `-make` arrived through an args file
+        // after the outer launcher made its shell and boot decisions.
+        args.shell = false;
+        let flags = inject_scripted_boot(expanded, args.boot.is_some());
+        if args.boot.is_none() {
+            args.boot = extract_boot_flag(&flags).map(PathBuf::from);
+        }
+        flags
+    } else {
+        expanded
+    };
     let frontend = extract_erlexec_frontend_flags(expanded)?;
     args.erl_flags = frontend.flags;
     args.beam_env_set.extend(frontend.environment);
@@ -13718,6 +13770,57 @@ mod tests {
         assert_eq!(
             error.message,
             "dream: erl: flag '-start_epmd' expects true or false, got 'yes'"
+        );
+    }
+
+    #[test]
+    fn make_mode_rewrites_at_its_position_and_ignores_the_rest() {
+        let (tokens, rewritten) = normalize_erlexec_mode_flags(flags(&[
+            "-env",
+            "MODE",
+            "build",
+            "-make",
+            "-eval",
+            "io:format(\"must not run~n\")",
+            "-extra",
+            "ignored",
+        ]));
+
+        assert!(rewritten);
+        assert_eq!(
+            tokens,
+            flags(&[
+                "-env",
+                "MODE",
+                "build",
+                "-noshell",
+                "-noinput",
+                "-s",
+                "make",
+                "all_or_nothing",
+                "-s",
+                "erlang",
+                "halt",
+            ])
+        );
+        check_compat_flag_support("erl", &flags(&["-make"]))
+            .expect("the implemented launcher mode is classified as supported");
+    }
+
+    #[test]
+    fn make_mode_respects_erlexec_values_and_extra_boundary() {
+        let positional = flags(&["+A", "-make", "-noshell"]);
+        assert_eq!(
+            normalize_erlexec_mode_flags(positional.clone()),
+            (positional, false),
+            "-make is the positional value of +A here"
+        );
+
+        let plain = flags(&["-extra", "-make"]);
+        assert_eq!(
+            normalize_erlexec_mode_flags(plain.clone()),
+            (plain, false),
+            "tokens after -extra belong to the program"
         );
     }
 
