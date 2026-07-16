@@ -1,7 +1,15 @@
-//! Scheduler run-loop core: `run_one`, `run`, `run_entry`, `spawn`, and parking helpers.
+//! Drives BEAM processes through scheduler-owned execution slots.
 //!
-//! Moved from `lib.rs` as part of Phase 5 of the `dreamvm-sched` god-object
-//! decomposition. See `docs/design/sched-decomposition.md` Phase 5.
+//! A slot folds boundary work into the owning process table, runs at most one
+//! process for its reduction budget, and applies the result before another
+//! process may run. This module also owns direct process spawning, scheduler
+//! parking, online/offline gating, and the bounded continuation fast path.
+//!
+//! [`Scheduler::run_one`] performs one scheduler step. [`Scheduler::run`] keeps
+//! driving until the VM stops, and [`Scheduler::run_entry`] drives until a
+//! selected entry process returns. Runtime owners with multiple workers use
+//! [`Scheduler::run_one_gated`] so offline workers continue servicing control
+//! work without pulling ordinary BEAM work.
 
 pub(crate) mod drain;
 pub(crate) mod exit_policy;
@@ -91,12 +99,12 @@ impl Drop for VmGlobalGuard {
     }
 }
 
-/// The env-owned + process-global half of the native-resume world-quiet gate
-/// (#25): halt latch, socket/inet delivery, os-signal + module-trace globals,
+/// The environment-owned half of the native-resume world-quiet gate: the halt
+/// latch, socket and inet delivery, OS signals, module traces,
 /// and the observability features (msacc / scheduler_wall_time / system_profile
 /// / system_monitor). `env` is never `&mut`-borrowed during a slot (the ctx
 /// holds only shared borrows + owned `Arc` clones of it), so the probe reads it
-/// safely alongside the ctx. Mirrors the env-half of
+/// safely alongside the context. Mirrors the environment half of
 /// [`Scheduler::fast_resume_world_quiet`] exactly.
 #[cfg(feature = "unsafe-jit")]
 fn fast_resume_env_quiet(env: &crate::Environment) -> bool {
@@ -126,19 +134,19 @@ fn fast_resume_env_quiet(env: &crate::Environment) -> bool {
 }
 
 /// The type-erased reader installed in the [`dreamvm_interp::FastResumeProbe`].
-/// Answers the scheduler-only + observability half of the native-resume gate:
+/// Answers the scheduler-owned and observability half of the native-resume gate:
 /// this worker's run queue is empty, its cross-scheduler inboxes / host-op
 /// routes / halt drain are idle, and no observer is active. It is the exact
 /// subset of [`Scheduler::fast_resume_world_quiet`] whose facts a running
-/// process's `ProcessBifCtx` does NOT `&mut`-borrow (the ctx-borrowed remainder
+/// process's `ProcessBifCtx` does not mutably borrow (the context-owned remainder
 /// -- due timers, staged wakes, traps, ports, pending halt -- is checked by
 /// `ProcessBifCtx::fast_resume_ctx_quiet`).
 ///
 /// # Safety
 /// `data` must be a `*const Scheduler` produced by `install_fast_resume_probe`
-/// on the CURRENT thread, dereferenced only while this worker is blocked inside
+/// on the current thread, dereferenced only while this worker is blocked inside
 /// a native region. It reads `pool.in_queue`, the io receivers/routes/halt
-/// drain, and the shared `env` -- all DISJOINT from the `&mut table` /
+/// drain, and the shared `env`. These fields are disjoint from the `&mut table` /
 /// `&mut port_table` / `&mut pending_halt` (ctx) and `&mut Task` (pool.tasks)
 /// borrows a slot holds -- via narrow projections that never form a
 /// `&Scheduler`. See the [`dreamvm_interp::FastResumeProbe`] contract.
@@ -170,7 +178,7 @@ impl Scheduler {
     /// `system_profile(_, [scheduler])` busy edge: this scheduler thread is
     /// about to dispatch a process after being idle. Emit a
     /// `{profile, scheduler, Id, active, NoScheds, Ts}` message and count this
-    /// scheduler as active -- but only on the idle->busy TRANSITION, so a
+    /// scheduler as active, but only on the idle-to-busy transition, so a
     /// scheduler that runs many back-to-back slots emits `active` exactly once
     /// (OTP `sched_active`, `erl_process.c:2946`), not per slot.
     ///
@@ -205,7 +213,7 @@ impl Scheduler {
     /// `system_profile(_, [scheduler])` idle edge: this scheduler thread found
     /// its run queue drained and is about to park. Emit
     /// `{profile, scheduler, Id, inactive, NoScheds, Ts}` and drop this scheduler
-    /// from the active count -- the busy->idle TRANSITION (OTP `sched_waiting`,
+    /// from the active count at the busy-to-idle transition (OTP `sched_waiting`,
     /// `erl_process.c:2941`). Gated on the per-scheduler flag alone (not the
     /// profiler), so an enable/disable cycle mid-active cannot strand a phantom
     /// count: the decrement always pairs with the earlier increment. When no
@@ -238,14 +246,14 @@ impl Scheduler {
     /// OTP's system-profile messages are enqueued to a global system-message
     /// queue and delivered by the dedicated `sys_msg_dispatcher` thread, which
     /// resolves the receiver at delivery (`receiver = erts_get_system_profile()`)
-    /// and DROPS any message whose `from` -- the profiled process
+    /// and drops any message whose `from` -- the profiled process
     /// (`p->common.id`) -- equals that receiver
     /// (`erts/emulator/beam/erl_trace.c:2769`, `goto drop_sys_msg`). The upshot:
-    /// a process that registered ITSELF as the profiler never receives
+    /// a process that registered itself as the profiler never receives
     /// `runnable_procs` messages about its own runnable<->non-runnable
     /// transitions. DREAM emits inline from the schedule boundary, so the
     /// runnable_procs sites consult this to reproduce that drop and keep the
-    /// delivered message SET matching OTP (a self-message would otherwise loop
+    /// delivered message set matching OTP (a self-message would otherwise loop
     /// the profiler's own wakes back into its mailbox).
     ///
     /// Only reached on the profiler-attached path (`runnable_procs_active()`
@@ -281,13 +289,12 @@ impl Scheduler {
     /// formatted as `"Error in process ~p with exit value:~n~p~n"` with args
     /// `[Pid, Reason]` (`erts_send_error_term_to_logger`). DREAM reaches the
     /// same rendering through `error_logger:error_msg/2` -> `logger:log/3` ->
-    /// the default handler, which produces byte-identical output (verified
-    /// against OTP 29.0.1).
+    /// the default handler, matching the output from the pinned OTP runtime.
     ///
     /// The report is enqueued as a fresh internal process running
     /// `error_logger:error_msg/2`; the dying process's heap is about to be
     /// reclaimed, so `pid_term` and `reason_term` (already off-heap-independent
-    /// at the call site -- see the C4 copy of `reason_term`) are placed in the
+    /// at the call site) are placed in the
     /// spawned process's argument vector.
     ///
     /// A no-op when `error_logger` is not loaded (the bare-VM unit-test path
@@ -444,24 +451,11 @@ impl Scheduler {
             priority,
         );
 
-        // Multi-scheduler residency coherence (M3): when a cross-scheduler outbox
-        // is installed (N>1), publish `erl_pid -> my_home` so the pure `pid.id() % N`
-        // home resolver agrees with where this process ACTUALLY lives (this
-        // scheduler), exactly as `drain_spawn_intents` does for BEAM-spawned
-        // children. Without this a process created via the direct `Scheduler::spawn`
-        // API (the boot executor's `-eval`/`-run`/`-s` driver, kernel-process
-        // bring-up, tests) lands on this scheduler but the resolver names
-        // `pid.id() % N` -- so a sibling sending to it routes to the WRONG scheduler
-        // and the message is stranded (the K-A parallel-compute hang: workers stolen
-        // onto siblings sent results to a primary-resident parent whose pid homed,
-        // by the pure resolver, on a sibling).
-        //
-        // Publish ONLY when residency DIVERGES from the pure resolver
-        // (`my_home != pid.id() % N`): when they agree the pure resolver already
-        // routes here, so an override entry is redundant -- the same
-        // `pack_and_route_migration` principle that keeps the directory's
-        // `is_empty()` fast path hot. At N=1 (no outbox -> `cross_sched_home` is
-        // `None`) this is inert and the single-scheduler path is byte-identical.
+        // Direct spawns stay on the scheduler that owns this call. When that
+        // placement differs from the base `pid.id() % N` home, publish a
+        // residency override before the process can receive sibling traffic.
+        // Default-home residents need no entry, keeping the common lookup cheap.
+        // A one-scheduler runtime has no cross-scheduler home and skips this.
         if let Some(my_home) = self.kernel.table.cross_sched_home() {
             let n = self.scheduler_count() as usize;
             if crate::scheduler_set::home_index(&erl_pid, n) != my_home {
@@ -478,7 +472,7 @@ impl Scheduler {
     /// Emit the `{trace, Pid, exit, Reason}` event (if `Pid` is traced) with
     /// this scheduler's per-VM registries installed.
     ///
-    /// The exit-trace emit runs in the scheduler epilogue, AFTER the dispatch
+    /// The exit-trace emit runs in the scheduler epilogue, after the dispatch
     /// slot cleared `CURRENT_VM`. A pid tracer delivers straight to a mailbox
     /// (no VM needed), but a PORT or custom `erl_tracer` MODULE tracer is
     /// resolved through the per-VM side maps (`port_tracers` / `module_tracers`)
@@ -495,34 +489,23 @@ impl Scheduler {
         dreamvm_bif_erlang::clear_current_vm();
     }
 
-    /// One scheduler-thread step that honours `erlang:system_flag(schedulers_online,
-    /// M)` -- the work-pull gate the daemon's sibling drive loops call in place of
-    /// [`run_one`](Self::run_one).
+    /// Drive one scheduler step while honoring the VM's online-worker count.
     ///
-    /// When this scheduler is ONLINE (`id <= schedulers_online`) it is exactly
-    /// `run_one`: the online schedulers carry all the work. When it is OFFLINE
-    /// (`id > schedulers_online`, i.e. one of the surplus `N - M` schedulers a
-    /// reduced online count parks) it does NOT pull the next process. Instead it
-    /// evacuates its movable resident processes through
-    /// `Self::evacuate_offline_to_online` onto
-    /// the online schedulers so none are stranded, then:
+    /// An online worker delegates to [`Self::run_one`]. An offline worker first
+    /// evacuates movable residents to online siblings, then:
     ///
-    /// - if pinned residue remains runnable (a port owner / mid-trap process that
-    ///   could not migrate -- OTP's `ERTS_RUNQ_BOUND_FLAG` analogue), runs ONE
-    ///   slot to service it (never stranding it), returning that slot's result;
+    /// - runs one slot when pinned resident work remains runnable;
     /// - if a scheduler-set quiescence marker is waiting, runs the normal drive
     ///   path until that marker reaches an applied-quiescent point; and
-    /// - otherwise returns [`RunResult::Drained`] so the caller parks on the
-    ///   existing bounded park -- the offline scheduler is now genuinely idle and
-    ///   pulls no work.
+    /// - otherwise returns [`RunResult::Drained`] so the owner can park it.
     ///
     /// The online count is read fresh here, so raising it via
     /// `system_flag(schedulers_online, M)` re-activates a parked scheduler on its
-    /// next loop trip (within one bounded park interval). At `N == 1` the primary
-    /// is always online and this is exactly `run_one`.
+    /// next loop trip, within the bounded park interval. A one-worker VM always
+    /// drives its primary normally.
     pub fn run_one_gated(&mut self) -> RunResult {
         let online = self.online_scheduler_count();
-        // Online: the fixed-total fast path -- identical to `run_one`.
+        // Online workers use the ordinary scheduler path.
         if (self.id.get() as usize) <= online {
             return self.run_one();
         }
@@ -556,52 +539,30 @@ impl Scheduler {
         }
     }
 
-    /// Whether the next runnable slot may be dispatched INLINE -- re-entering the
-    /// loop directly -- instead of paying the park/enqueue/dequeue round-trip
-    /// plus the full pre-dispatch drain. Shared by both fast-resume levers:
-    /// same-process continuation after a reduction yield (R2a) and
-    /// switch-to-receiver after a `receive` park (R2b). The predicate is
-    /// pid-agnostic: it asks only whether THIS worker's world is quiet enough to
-    /// run one more slot without a scheduler round-trip.
+    /// Return whether this worker may dispatch another slot inline.
     ///
-    /// # Per-worker facts (R2a: default multi-scheduler)
-    ///
-    /// The predicate is entirely a function of THIS worker's own state, so it is
-    /// correct at any `+S N`, not just `N == 1`. In the R6 multi-scheduler
-    /// runtime each `Scheduler` owns its `pool`, `table`, and `io` outright and
-    /// runs on its own thread; a sibling never mutates them directly -- all
-    /// cross-scheduler effects (a send/signal to a process homed here, a
-    /// `MigrateRequest` from a steal probe) arrive on `io.sched_inbox_rx`, which
-    /// this predicate requires to be empty. So "this worker has no other runnable
-    /// work and nothing is staged" is a per-worker fact that holds independent of
-    /// what the siblings are doing.
-    ///
-    /// The R1-R5 versions gated on `scheduler_count() == 1` as a conservative
-    /// placeholder while the runtime was still single-threaded (the same posture
-    /// as the count-derived `smp_support`, see `run_one`'s `SchedulerInfo`). R6
-    /// made the runtime genuinely SMP-capable, so the count gate is dropped and
-    /// the fast resume runs in the DEFAULT (`N = cores`) config -- where it was
-    /// previously disabled entirely, leaving the daemon slower than the N=1
-    /// `dreamvm run` path this predicate already accelerated.
+    /// Both same-process continuation after a reduction yield and switching to
+    /// a receiver after `receive` use this gate. It depends only on state owned
+    /// by this scheduler: sibling work arrives through the inboxes checked here
+    /// rather than mutating the worker directly.
     ///
     /// # Fairness (re-checked every slot, including continuation slots)
     ///
-    /// The caller invokes this at the tail of EVERY slot before deciding to
+    /// The caller invokes this at the tail of every slot before deciding to
     /// continue, so any freshly-staged work stops the continuation on the next
     /// boundary (at most one slot of staleness -- the same reduction-boundary
     /// slack a normal schedule-out carries):
     ///
     /// - `pool.has_runnable()` -- another process is already runnable on this
     ///   worker; round-robin fairness requires it gets the next slot.
-    /// - a DUE timer (`peek_earliest_deadline() <= now`, R2c) -- a
-    ///   `receive ... after` ticker whose deadline has ARRIVED blocks the run,
+    /// - a due timer (`peek_earliest_deadline() <= now`) -- a
+    ///   `receive ... after` ticker whose deadline has arrived blocks the run,
     ///   because `expire_timers` only fires on a normal (non-continuation) slot.
     ///   This is the guardrail that keeps a periodic process from being starved
     ///   by a hot compute loop; re-checked every slot, so a timer coming due
     ///   mid-run forces a normal slot within one slot of its deadline. A
-    ///   FAR-FUTURE timer (a `gen_server:call` 5s timeout, a net_kernel
-    ///   ticktime) is NOT due and does not block -- that is the R2c refinement
-    ///   over the original "any armed timer blocks" check. Removing the due-timer
+    ///   future timer (a `gen_server:call` timeout or net kernel tick) is not due
+    ///   and does not block. Removing the due-timer
     ///   test lets the compute loop run past the deadline and starve the ticker
     ///   (proved by the `due_timer` fixtures); reverting to "any armed timer
     ///   blocks" needlessly throttles every timer-bearing workload (proved by the
@@ -617,19 +578,19 @@ impl Scheduler {
     /// backstop even if every quietness check stays satisfied.
     fn can_fast_resume_inline(&self, continuation_slots: u32) -> bool {
         // `has_runnable` is the only run-queue-dependent guardrail; the rest are
-        // in `fast_resume_world_quiet`. The R2b switch-to-receiver decision
-        // checks `fast_resume_world_quiet` DIRECTLY -- before pulling the receiver
+        // in `fast_resume_world_quiet`. The switch-to-receiver decision
+        // checks `fast_resume_world_quiet` directly before pulling the receiver
         // off the queue -- so a slot whose world is not quiet (e.g. a
         // gen_server:call caller's timeout timer is armed) declines without the
         // dequeue/reenqueue churn.
         !self.pool.has_runnable() && self.fast_resume_world_quiet(continuation_slots)
     }
 
-    /// The run-queue-INDEPENDENT half of [`Self::can_fast_resume_inline`]: every
+    /// The run-queue-independent half of [`Self::can_fast_resume_inline`]: every
     /// fast-resume guardrail except this worker's run-queue emptiness (the burst
     /// cap, halt latch, timers/wakeups/traps, port/socket/native-host I/O,
     /// cross-scheduler inboxes, and the observability features). Split out so the
-    /// switch-to-receiver path can evaluate the guardrails BEFORE it dequeues the
+    /// switch-to-receiver path can evaluate the guardrails before it dequeues the
     /// receiver (the receiver being on the queue would make `has_runnable` true).
     fn fast_resume_world_quiet(&self, continuation_slots: u32) -> bool {
         if continuation_slots >= SAME_PROCESS_CONTINUATION_BURST {
@@ -641,8 +602,7 @@ impl Scheduler {
         {
             return false;
         }
-        // Deadline-AWARE timer guardrail (R2c). Block fast-resume only when a
-        // timer is DUE (`deadline <= now`), not merely armed. A far-future
+        // Block fast resume only when a timer is due, not merely armed. A future
         // timeout -- a `gen_server:call` caller's 5s timeout, a daemon's
         // net_kernel ticktime -- no longer throttles the hot path; a due timer
         // still forces a normal slot so `expire_timers` fires it. Because the
@@ -651,11 +611,11 @@ impl Scheduler {
         // next normal slot -- the same reduction-boundary granularity the strict
         // "any armed timer" check gave, minus the throttling.
         //
-        // Cost: `now_ms()` (a vDSO monotonic read) is consulted ONLY when a timer
-        // is actually on THIS worker's wheel, so the timer-free hot path (ring,
+        // `now_ms()` (a vDSO monotonic read) is consulted only when this worker
+        // has a timer, so the timer-free hot path (ring,
         // raw send/receive) pays zero clock cost -- the common no-timer slot short
         // -circuits at `peek_earliest_deadline() == None`. The wheel is
-        // per-scheduler (`self.kernel.table`), so this reads THIS worker's own timers,
+        // per-scheduler (`self.kernel.table`), so this reads this worker's own timers,
         // the same per-worker principle as every other guardrail here (a timer
         // owned by a process on a sibling scheduler is on the sibling's wheel and
         // is the sibling's gate's concern; migration re-arms a process's receive
@@ -822,8 +782,8 @@ impl Scheduler {
         loop {
             let continuation_slot = continuation_pid.is_some();
 
-            // Advance the per-scheduler slot clock (multi-scheduler M2). One tick
-            // per logical slot, including same-process continuation slots, so
+            // Advance this worker's clock once per logical slot, including
+            // same-process continuation slots, so
             // reduction accounting and migration cooldowns still advance at slot
             // granularity.
             // A plain increment on this scheduler's own thread; no atomics.
@@ -865,19 +825,16 @@ impl Scheduler {
                 // the next slot boundary.
                 self.drain_fiber_apply_cancels();
 
-                // R5: poll the VM-global halt cell. If a sibling scheduler (at N>1)
-                // published a halt and this scheduler has no local halt activity of its
-                // own yet, arm a drain from the shared code so this scheduler also winds
-                // down toward `HaltRequested`. This is the *only* way a scheduler that
-                // did not itself run `init:stop` learns of a peer's halt.
+                // Poll the VM-wide halt cell. If another worker published a halt
+                // and this scheduler has no local halt activity, arm its drain so
+                // it also winds down toward `HaltRequested`.
                 //
                 // Distinct from the cross-scheduler signal-inbox drain
                 // (`drain_scheduler_inbox`) and from the local `pending_halt` arming in
                 // the post-slot epilogue: the halt latch is VM-global state in
                 // `Environment`, not a per-scheduler signal. At N=1 there is no sibling
-                // publisher and the requesting scheduler already armed its own drain in
-                // the epilogue before this poll runs next slot, so this is a strict
-                // no-op (the `halt_drain.is_none()` guard short-circuits).
+                // publisher; the requesting scheduler has already armed its own
+                // drain before this poll runs again.
                 if self.io.halt_drain.is_none()
                     && self.io.pending_halt.is_none()
                     && let Some(code) = self.env.halt_cell.get()
@@ -899,7 +856,7 @@ impl Scheduler {
                 // `pool.dequeue`. This runs every slot, so a timer fires on the first
                 // slot at or after its deadline.
                 //
-                // Idle case (A4): when the run queue empties with a timer still
+                // When the run queue empties with a timer still
                 // pending, `run`/`run_entry` park on `next_timer_deadline` via
                 // `park_until_next_timer` and loop, so this still runs at the deadline
                 // even on an otherwise-idle node. When no timer is pending but alive
@@ -922,7 +879,7 @@ impl Scheduler {
                 // for Drained.
                 self.drain_table_signal_wakeups();
 
-                // Drain async socket and port messages into owner mailboxes (A7). A
+                // Drain async socket and port messages into owner mailboxes. A
                 // delivered message that targets a parked owner unparks it; this runs
                 // before pool.dequeue() so a freshly-woken owner is on the run queue
                 // before the Drained check (same contract as the wakeup drains above).
@@ -933,7 +890,7 @@ impl Scheduler {
                 // runs in the target's interpreter slot.
                 self.serve_parked_check_process_code_requests();
 
-                // Resume any process whose blocking-I/O BIF trap (K1) has completed: its
+                // Resume any process whose blocking-I/O BIF trap has completed: its
                 // driver task pushed the result, so write it into X[0] and unpark the
                 // process. Same contract as the drains above -- runs before pool.dequeue
                 // so a freshly-resumed process is on the run queue before the Drained
@@ -990,36 +947,32 @@ impl Scheduler {
 
                 self.drain_scheduler_inbox();
 
-                // Second wakeup drain -- the wedge fix (backlog §7, "wakeup-loss wedge").
-                //
-                // The `drain_table_signal_wakeups()` at the top of this slot (above
-                // `expire_timers`) ran BEFORE the inbound-event drains just above
+                // The first wakeup drain at the top of this slot ran before the
+                // inbound-event drains above
                 // (`drain_dist_inbox`, `drain_host_ops`, `drain_substrate_queries`,
                 // `drain_scheduler_inbox`). Those drains are Category-B producers: they
                 // push a signal / mailbox message and a pid onto
                 // `ProcessTable::pending_wakeups` (flipping the target `Waiting ->
                 // Runnable` via `deliver_external`, or leaving it `Waiting` for a
-                // signal), but they do NOT call `pool.wake` themselves -- they cannot,
+                // signal), but they do not call `pool.wake` themselves -- they cannot,
                 // because the enqueue is the scheduler's job (`drain_table_signal_wakeups`
                 // owns the `&mut self.pool` enqueue + the priority sync). So any wakeup an
                 // inbound dist/host/cross-sched event produced this slot would otherwise
-                // sit in `pending_wakeups` un-enqueued until the NEXT slot's top-of-loop
+                // sit in `pending_wakeups` un-enqueued until the next slot's top-of-loop
                 // drain -- and if those are the only runnable processes, `pool.dequeue`
                 // below returns `Drained` and the daemon parks, stranding the woken
                 // process (e.g. `global_name_server` waking on a nodeup/RegSend at each
                 // inbound peer connect) on the `pending_wakeups` Vec until the idle
                 // safety-net timeout or the next inbound event happens to re-enter
-                // run_one. In a release build (no wedge sentinel) that is the silent
-                // wakeup loss the backlog filed; in debug it surfaced as the
-                // `check_wedge_invariant` storm.
+                // `run_one` call. The debug wedge invariant detects this state, but
+                // the second drain is what prevents it in normal execution.
                 //
-                // Draining a SECOND time here -- after every inbound-event producer and
-                // before `pool.dequeue` -- enqueues those wakeups in the SAME slot, so a
+                // Draining again here, after every inbound producer and before
+                // `pool.dequeue`, enqueues those wakeups in the same slot, so a
                 // process woken by an inbound event is on the run queue before the
                 // Drained check, exactly like the top-of-slot timer / async-io / trap
-                // wakeups already are. At N=1 with no inbound traffic the inbox drains
-                // pushed nothing, so `pending_wakeups` is empty and this is a single
-                // `take_pending_wakeups()` on an empty Vec -- byte-identical.
+                // wakeups already are. With no inbound traffic this is an empty
+                // `pending_wakeups` drain.
                 //
                 // OTP analogue: `erts_proc_notify_new_sig` enqueues the receiver onto its
                 // run queue atomically with the signal append; DREAM defers the enqueue
@@ -1027,18 +980,17 @@ impl Scheduler {
                 // slot, not before it.
                 self.drain_table_signal_wakeups();
 
-                // Periodic push-rebalance trigger (multi-scheduler M5). On the balance
-                // cadence (every REBALANCE_INTERVAL_SLOTS of this scheduler's slots), an
+                // At the balancing cadence, an
                 // over-full scheduler pushes its lower-priority tail toward its shortest
-                // sibling -- OTP's `check_balance` push (erl_process.c:4894), the complement
-                // to M2's idle-arm steal pull. This fires here, AFTER the inbox drains (so
-                // the run-queue depths reflect any handoff just installed) and BEFORE
+                // sibling. This complements idle pull and follows OTP's
+                // `check_balance` push (`erl_process.c:4894`). It fires after the
+                // inbox drains, so depths include installed handoffs, and before
                 // pool.dequeue, so it runs once per cadence on EVERY active scheduler --
                 // crucially including one whose siblings never idle (a fast consumer always
                 // fed by a co-located producer), which steal-on-idle alone cannot drain. The
-                // cadence + the imbalance watermark + the cooldown pin keep it from
-                // over-correcting. At N=1 there is no sibling and the trigger is a no-op
-                // (self.steal is None), so the suite stays byte-identical.
+                // cadence, imbalance watermark, and cooldown keep it from
+                // over-correcting. Without siblings, `self.steal` is `None` and
+                // the trigger is a no-op.
                 if self
                     .slot_clock
                     .is_multiple_of(crate::migration::REBALANCE_INTERVAL_SLOTS)
@@ -1048,7 +1000,7 @@ impl Scheduler {
 
                 // Wedge sentinel (debug builds only).
                 //
-                // Invariant: every process with status `Runnable` MUST be in the run
+                // Invariant: every process with status `Runnable` must be in the run
                 // queue (`pool.in_queue`). A "Runnable but unenqueued" process is the
                 // wakeup-loss class of bug -- the producer flipped status without
                 // enqueueing, so the scheduler never schedules it and the process
@@ -1101,20 +1053,18 @@ impl Scheduler {
                             // prior slots that haven't been drained yet (defensive).
                             self.drain_spawn_intents();
 
-                            // Steal-on-idle trigger (multi-scheduler M2). Before
-                            // returning Drained (and parking), probe siblings' run
+                            // Before returning `Drained`, probe sibling run
                             // queues for stealable backlog and issue MigrateRequests for
-                            // the selected candidates. The M1 handoff does the actual
+                            // the selected candidates. The handoff does the actual
                             // record move: the victim grants under its &mut next slot,
                             // routes the Migrate handoff to us, and we install it. So a
                             // successful probe does not make work runnable THIS slot --
                             // it acquires work for a subsequent slot (a two-slot
                             // round-trip), which is negligible for an idle scheduler
-                            // about to park. At N=1 `steal` is None and this is inert,
-                            // so the suite stays byte-identical.
+                            // about to park. Without siblings, `steal` is `None`.
                             //
-                            // Ordered AFTER the spawn-intent drain (so a local spawn
-                            // burst is preferred over stealing) and BEFORE the halt /
+                            // This follows the spawn-intent drain, so a local spawn
+                            // burst is preferred, and precedes the halt /
                             // Drained return (an idle scheduler steals rather than parks
                             // while a sibling has backlog).
                             self.try_steal_on_idle();
@@ -1168,7 +1118,7 @@ impl Scheduler {
                             return RunResult::Drained;
                         }
                     };
-                    // Suspended (`erlang:suspend_process/1,2`): a process suspended AFTER
+                    // Suspended (`erlang:suspend_process/1,2`): a process suspended after
                     // it was enqueued -- by another process's BIF this or a prior slot,
                     // possibly on a sibling scheduler (the `SuspendProcess` drain applies
                     // `suspend_target` under our `&mut`) -- is popped here but must NOT
@@ -1199,11 +1149,11 @@ impl Scheduler {
                 }
             };
 
-            // M5: DREAM-only off-heap (in-transit) signal-queue hard cap
+            // Enforce DREAM's off-heap, in-transit signal-queue hard cap
             // (`[resilience] max_signal_queue_len`).
             //
-            // The M3 mailbox cap (below, post-dispatch) bounds the INNER queue
-            // (folded messages); this bounds the OUTER queue -- the typed
+            // The mailbox cap below bounds folded messages; this bounds the outer
+            // queue -- the typed
             // `Process::signal_queue` of Exit / Down / Monitor / Link / Unlink
             // signals that have arrived but not yet been folded into the mailbox by
             // the interp's LoopRec / reduction-boundary drain. OTP places no length
@@ -1214,22 +1164,22 @@ impl Scheduler {
             // signals (e.g. a fast producer link/monitor/exit-signalling a slower
             // target across many of its own slots) from exhausting memory.
             //
-            // Checked HERE -- at slot entry, BEFORE the dispatch drains the queue --
-            // rather than in the M3 post-dispatch epilogue, because the dispatcher
+            // Check at slot entry, before dispatch drains the queue, rather than
+            // in the post-dispatch epilogue, because the dispatcher
             // drains the whole signal queue every slot (at LoopRec and at the
             // reduction-yield boundary, `drain_signals` in dreamvm-interp). A
             // post-dispatch check would always observe a near-empty queue and never
             // see the accumulated peak. Slot entry is the moment the in-transit
             // backlog is at its largest for this process, so it is the faithful
-            // memory bound. It still COMPOSES with the M3 mailbox cap: a process can
+            // memory bound. It composes with the mailbox cap: a process can
             // breach either independently, with a reason naming exactly which.
             //
             // A process that keeps up drains to a small queue each slot, so it sits
             // well under any reasonable cap and never trips. Only a genuine backlog
-            // of `>= N` un-drained signals terminates the OWNING process with the
-            // trappable reason `{signal_queue_overflow, N}` (distinct from M3's
+            // of `>= N` undrained signals terminates the owning process with the
+            // trappable reason `{signal_queue_overflow, N}` (distinct from
             // `{message_queue_overflow, N}` and OTP's `killed`, so a crash report
-            // names the bound that tripped). Signals are NEVER dropped or reordered:
+            // names the bound that tripped). Signals are not dropped or reordered:
             // the whole queue is reclaimed by the normal exit cascade.
             //
             // With no effective cap, the queue-length work is skipped and the
@@ -1312,7 +1262,7 @@ impl Scheduler {
             // Reset reduction budget for this slot.
             task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
 
-            // --- R3 RECONCILE: scheduler `running` trace hook (observability O2) ---
+            // Emit the scheduler `running` trace at the true schedule-in edge.
             // Emit `{trace, Pid, in, MFA}` at the schedule-IN boundary when the
             // `running` (TRACE_SCHED) flag is set, or `in_exiting` when `exiting`
             // (TRACE_SCHED_EXIT) is set on an exiting process. The MFA is the
@@ -1322,9 +1272,8 @@ impl Scheduler {
             // (out)"). Computed here while `task` is borrowed; the MFA is an owned
             // Term so the emit can run after the borrow is dropped.
             //
-            // R3 owns this run loop's restructure -- if the slot-boundary shape
-            // moves, keep these two emit points at the true schedule-in /
-            // schedule-out edges. This is the MINIMAL hook the O2 design calls for.
+            // If the slot-boundary shape moves, keep these two emit points at
+            // the true schedule-in and schedule-out edges.
             let sched_hook = if task.interp.trace_flags & SCHED_TRACE_FLAGS != 0 {
                 sched_trace_hook(&self.kernel.table, &erl_pid, &task.module, task.interp.ip)
             } else {
@@ -1419,10 +1368,10 @@ impl Scheduler {
                 arena_guard = Some(unsafe { proc.heap.install_arena() });
                 // Arena context-in also publishes this heap's allocation-
                 // pressure cap. The guard restores both pieces of TLS together.
-                // C9 cross-process leak diagnostic: register this process's live
+                // The optional cross-process leak diagnostic registers live
                 // region ranges so a per-op foreign-pointer check can attribute a
                 // dangling cons pointer to the producing process. Gated behind the
-                // poison env so the live VM is byte-identical when it is unset.
+                // poison environment so normal execution pays nothing when unset.
                 if dreamvm_term::leak_poison_enabled() {
                     let owner = ((erl_pid.id() as u64) << 32) | erl_pid.serial() as u64;
                     proc.heap.record_region_ranges(owner);
@@ -1456,7 +1405,7 @@ impl Scheduler {
                 let init_args_arc = self.slot_context_cache.init_args(&self.env);
                 let module_table = self.slot_context_cache.module_table(&self.env);
                 let current_pid_key = self.kernel.table.local_pid_key(&erl_pid);
-                // R5: snapshot the runtime scheduler count for this slot's
+                // Snapshot the runtime scheduler count for this slot's
                 // `system_info` replies (Relaxed: set once at boot, never races a
                 // reader). Bound before `proc_ctx` so the `&mut self.io`/`&mut
                 // self.kernel.table` borrows below do not conflict with the `&self.env`
@@ -1509,7 +1458,7 @@ impl Scheduler {
                     // port_info/1,2 reach the scheduler's PortTable.
                     port_table: Some(&mut self.io.port_table),
                     halt_request: Some(&mut self.io.pending_halt),
-                    // GAP-12: fresh each slot. `maybe_arm_halt_drain` sets this when
+                    // Fresh each slot. `maybe_arm_halt_drain` sets this when
                     // an `erlang:halt` flush-drain call must stop its caller at the
                     // halt site; the interp intercept consumes it within the slot.
                     halt_caller: false,
@@ -1535,19 +1484,12 @@ impl Scheduler {
                             .min(scheduler_count as usize)
                             as u32,
                         scheduler_id: self.id.get(),
-                        // `smp_support`: OTP-truth, ALWAYS true (multi-scheduler R6).
-                        // OTP returns `am_true` UNCONDITIONALLY -- even at `+S 1` --
-                        // since SMP became mandatory in OTP 21
+                        // OTP reports `smp_support` at every scheduler count,
+                        // including `+S 1`, because SMP has been mandatory since
+                        // OTP 21
                         // (`erl_bif_info.c:3249`, `BIF_RET(am_true)` with no count
-                        // guard). R1-R5 kept it count-derived (`scheduler_count > 1`)
-                        // to preserve N=1 byte-identical behaviour while the runtime
-                        // was still single-threaded; R6 -- the cardinality flip that
-                        // makes the runtime genuinely SMP-capable -- adopts OTP's
-                        // unconditional `true`. No real-`.beam` fixture asserts
-                        // `smp_support`, so the suite is unaffected; `multi_scheduling`
-                        // already returns `enabled` unconditionally (matching OTP's
-                        // not-blocked default), so the two runtime facts now agree
-                        // with OTP at every `+S` value.
+                        // guard). `multi_scheduling` likewise reports OTP's enabled
+                        // default.
                         smp_support: true,
                         dist_buf_busy_limit: self
                             .env
@@ -1660,15 +1602,15 @@ impl Scheduler {
                 );
             }
 
-            // Accumulate per-process reduction counter (multi-sched R4: overshoot
-            // carry-forward).
+            // Accumulate the per-process reduction counter, including budget
+            // overshoot by the boundary operation.
             //
             // `fcalls` starts at `SLOT_BUDGET` (4000) and counts down by each
             // instruction's / BIF's cost. Reductions consumed this slot =
             // `SLOT_BUDGET - fcalls`. The final instruction or BIF of a slot can
             // overshoot the budget (a BIF charging more than the remaining `fcalls`
             // drives `fcalls` negative via `saturating_sub`), so `fcalls` may be < 0
-            // at slot end. We must NOT clamp it: counting only `SLOT_BUDGET -
+            // at slot end. Do not clamp it: counting only `SLOT_BUDGET -
             // max(0, fcalls)` would silently drop the overshoot of the boundary op.
             //
             // OTP carries that overshoot into the reduction count: at schedule-out
@@ -1679,7 +1621,7 @@ impl Scheduler {
             // mirrors it by subtracting the raw (possibly negative) `fcalls`.
             //
             // Note this is *overshoot* carry-forward into the per-process reduction
-            // tally, NOT per-slot budget carry: OTP refreshes the per-process budget
+            // tally, not per-slot budget carry: OTP refreshes the per-process budget
             // to a full `context_reds` on every schedule-in (`erl_process.c:10183`,
             // `reds = context_reds`), exactly as DREAM resets `fcalls = SLOT_BUDGET`
             // at slot entry. The reset is OTP-correct and stays; the clamp was the
@@ -1693,7 +1635,7 @@ impl Scheduler {
                 proc.reductions = proc.reductions.saturating_add(spent);
             }
 
-            // --- R3 RECONCILE: scheduler `running` trace hook (out) (O2) ---
+            // Emit the matching scheduler `running` trace at schedule-out.
             // Paired with the schedule-IN emit above: `{trace, Pid, out, MFA}` at
             // the schedule-OUT boundary (or `out_exiting` under the `exiting`
             // flag). The process's PCB is still live here -- `exit_process` runs
@@ -1701,8 +1643,8 @@ impl Scheduler {
             // is valid even for a process that finished this slot. The MFA is the
             // function the process is suspended at (or `0` if unknown).
             // OTP: `trace_sched(p, ..., am_out, ...)` at context-out
-            // (`erl_trace.c:703`). Keep this at the true schedule-out edge if R3
-            // restructures the loop.
+            // (`erl_trace.c:703`). Keep this at the true schedule-out edge if
+            // the loop changes.
             if let Some(module) = post_sched_trace_module.as_ref()
                 && let Some((tracer, exiting, mfa)) =
                     sched_trace_hook(&self.kernel.table, &erl_pid, module, post_slot_ip)
@@ -1942,7 +1884,7 @@ impl Scheduler {
                 }
             }
 
-            // system_monitor([busy_port]) hook (chunk 3). A `port_command/2` sender
+            // `system_monitor([busy_port])` hook. A `port_command/2` sender
             // that suspended on a busy port this slot (recorded by `PortTable::write`)
             // gets a `{monitor, SusPid, busy_port, Port}` delivered to the monitor
             // process, exactly at OTP's suspend point
@@ -2056,7 +1998,7 @@ impl Scheduler {
             // The runtime owner applies kernel hooks and begins the application
             // drain after this loop reports the halt request.
             if let Some(code) = self.io.pending_halt.take() {
-                // R5: publish to the VM-global halt cell so siblings (at N>1) arm
+                // Publish to the VM-wide halt cell so sibling workers arm
                 // their own drains via the slot-entry poll. First-writer-wins
                 // (OTP's first-`init:stop` wins); a later request finds the cell
                 // already set and the earlier code stands. At N=1 this is the same
@@ -2094,8 +2036,8 @@ impl Scheduler {
             // (the same seed-take-drain-restore shape `drain_table_signal_wakeups`
             // uses for `pending_wakeups`). Drain order is front-to-back, identical to
             // the prior `for wake_pid in wakeups` consume, so wakeup processing order
-            // is byte-identical.
-            // R2b switch-to-receiver bookkeeping: count the processes this slot's
+            // is unchanged.
+            // Switch-to-receiver bookkeeping: count the processes this slot's
             // message sends actually woke. When exactly one was woken and it is
             // the sole runnable process, the loop tail runs it inline instead of a
             // round-trip (the ping-pong / ring token-hop shape). The receiver's
@@ -2117,7 +2059,7 @@ impl Scheduler {
                     // was-`Waiting` receiver always has a BEAM Task (only a BEAM
                     // `receive` park reaches `Waiting`), so `wake_preflipped`
                     // always seats it; the taskless-introspect reap the plain arm
-                    // needs below cannot apply here. NEVER reuse `wake.pid` on the
+                    // needs below cannot apply here. Never reuse `wake.pid` on the
                     // plain arm after a preflip -- that arm's `wake_eligible` check
                     // sees the already-`Runnable` status and would SKIP the enqueue,
                     // stranding a Runnable-not-queued process.
@@ -2171,7 +2113,7 @@ impl Scheduler {
             // transitions the receiving process from `Waiting` to `Runnable` if it
             // is parked in a receive.
             // Same drain-and-restore as the message-wakeup loop above.
-            // `signal_woke_any` gates R2b OFF for any slot that woke a process via
+            // `signal_woke_any` disables switching for any slot that woke a process via
             // a typed signal (Exit/Down/...): the switch-to-receiver fast path is
             // for the clean single-message ping-pong only, so a signal wake takes
             // the fully-drained normal path.
@@ -2231,13 +2173,8 @@ impl Scheduler {
             //   else
             //       ... major_collection ...
             //
-            // The `ResourceDropHook` parameter is `None` at v0.2: no `Term::Resource`
-            // variant exists yet (that lands at A6+). When `dreamvm-resources` is
-            // integrated, the scheduler will pass `Some(&process_resource_hook)` here.
-            //
-            // This wiring exercises the GC path under real workloads (e.g. the
-            // gc_stress.beam fixture) so correctness is validated by the differential
-            // oracle rather than only by constructed-input unit tests.
+            // Collection receives a `ForceCloseResourceDropHook` so resources in
+            // reclaimed terms release their native ownership at this boundary.
             //
             // Set by max_heap_size_do_kill inside the GC block below. Declared here
             // (outside the block) so the max_heap_size kill intercept after the block
@@ -2247,7 +2184,7 @@ impl Scheduler {
             // Detach a terminating slot's escaping value off-heap before the slot-boundary
             // collection runs. A normal return (`Ok(value)`) or an uncaught
             // exception (`Err(Exception)`) has already word-copied its term out of
-            // `x_regs[0]` into `result` (under the flip, cons `Clone` is a word copy
+            // `x_regs[0]` into `result` (with arena terms, cons `Clone` is a word copy
             // that SHARES the arena cells). The GC below relocates / bulk-reclaims
             // those young cells -- `x_regs[0]` is a root and gets rewritten, but the
             // separate `result` word-copy is NOT a root, so its shared pointers
@@ -2266,7 +2203,7 @@ impl Scheduler {
                     exc.detach_from_arena();
                     Err(InterpError::Exception(exc))
                 }
-                // C11 (the inets_probe UAF): a higher-order BIF parked with a
+                // A higher-order BIF can park with a
                 // continuation snapshot (`lists:filtermap`'s `input`/`out`, etc.).
                 // That continuation lives in this `result` error value -- NOT yet on
                 // `pending_apply_fun` and so NOT in the rootset -- when the
@@ -2274,9 +2211,9 @@ impl Scheduler {
                 // process's young arena cells (the BIF built them by word-copy), so
                 // the GC would reclaim them out from under the un-installed
                 // continuation (measured: a filtermap `input` element poisoned at
-                // park, BEFORE any closure ran). Detach it off-heap here, ahead of
+                // park, before any closure ran). Detach it off-heap here, ahead of
                 // the GC, exactly as the normal-return and exception arms do for
-                // their escaping terms (the SE-10 / C6 / C9 boundary discipline).
+                // their escaping terms at the slot boundary.
                 Err(InterpError::ApplyFunRequested {
                     closure_entry_ip,
                     resume_ip,
@@ -2328,29 +2265,28 @@ impl Scheduler {
                         // arity/`live` operand bounds every live X register, and the
                         // BEAM calling convention makes the rest dead. The dialyzer
                         // `--build_plt --apps erts` boot fan-out DISPROVED that premise
-                        // for DREAM (GAP-9): the `DREAMVM_GC_LEAK_POISON` tripwire + the
-                        // C9 missed-root finder named live cons values in
+                        // for DREAM: the `DREAMVM_GC_LEAK_POISON` tripwire and
+                        // missed-root finder named live cons values in
                         // `x_regs[12..16]` (owner == the collecting process itself) that
                         // a `resume_live_x_extent` bound below 12 dropped from the
                         // rootset. Their young cells were never promoted, were
                         // bulk-reclaimed with the from-space, and the next slot's GC
                         // re-encountered the now-dangling X register and dereferenced a
-                        // freed slab -- the GAP-9 heap-use-after-free (SIGSEGV in the
-                        // boot, before "Creating PLT").
+                        // freed slab, causing a heap use-after-free.
                         //
                         // The exact live X extent at an arbitrary slot-boundary GC point
                         // is NOT reliably recoverable from the resume op in DREAM -- the
-                        // same conclusion C6 reached for the Y stack (a deep
+                        // same conclusion reached for the Y stack (a deep
                         // proc_lib/gen_server/supervisor call chain, the inets/dialyzer
                         // boot shape, leaves live values the watermark / op-operand does
-                        // not describe). So we mirror C6 exactly: root the whole
+                        // not describe). Root the whole
                         // allocated X bank. Over-tracing a dead slot is a minor memory
                         // over-approximation; dropping a live root is a silent UAF. The
                         // narrowed model is a perf lever (~19% on sieve N=5000), not a
                         // correctness primitive; it returns only behind a sound,
-                        // independently-verified live-X source (a future exact-rootset
-                        // follow-on). `live_hint` is still drained for state hygiene but
-                        // not used as the bound under the flip.
+                        // independently verified live-X source. `live_hint` is still
+                        // drained for state hygiene but
+                        // not used as the bound with arena collection.
                         //
                         // The snapshot collector keeps the recorded-hint model below.
                         #[cfg(feature = "unsafe-arena")]
@@ -2421,7 +2357,7 @@ impl Scheduler {
                     })
                     .unwrap_or((0, 0, 0));
 
-                // Root-set count (C4 S0). The GC reaches roots as in-place-
+                // The GC reaches roots as in-place-
                 // rewritable `&mut Term` slots built at the collection point below
                 // (no value snapshot -- the old `.cloned().collect()` deep-cloned
                 // every live list spine on every collection). Here we only need the
@@ -2485,8 +2421,8 @@ impl Scheduler {
                 //
                 // `will_gc` must exactly predict the `should_gc` decision made
                 // inside the proc borrow below (`young_full() || explicit_gc`),
-                // because the actual GC fires only on allocation pressure (K3), not
-                // every slot. The borrow runs GC iff the young generation -- AFTER
+                // because the actual GC fires only on allocation pressure, not
+                // every slot. The borrow runs GC iff the young generation, after
                 // the `roots.len()` root snapshots are pushed below -- reaches its
                 // occupancy limit, or an explicit self/system-task GC is pending.
                 // Predicting it here (before the borrow) keeps the
@@ -2518,13 +2454,13 @@ impl Scheduler {
                 // Updated inside the `proc` borrow via a Cell so the `emit_gc_event`
                 // path can read it after the borrow releases.
                 let did_gc_cell = std::cell::Cell::new(false);
-                // K3 Gap A: the reduction cost of this slot's collection,
+                // Charge the reduction cost of this slot's collection,
                 // carried out of the GC closure (which borrows `proc.heap`) so
                 // it can be charged to `proc.reductions` once that borrow
                 // releases.
                 let gc_reds_cell = std::cell::Cell::new(0usize);
-                // C4 flip: the PEAK heap occupancy (young + old physical words) just
-                // BEFORE the slot's collection. `max_heap_size` is checked against
+                // Record peak heap occupancy (young + old physical words) just
+                // before the slot's collection. `max_heap_size` is checked against
                 // this peak, not the post-GC occupancy: a real copying collector
                 // reclaims dead intermediates (e.g. an unused `_Big = build_list(N)`)
                 // at the slot-boundary GC, so the post-GC size can be ~0 even when a
@@ -2549,7 +2485,7 @@ impl Scheduler {
                 // GC reach the complete root set -- interpreter registers/stack/
                 // dictionary/exception state (in `task.interp`) AND the on-heap
                 // mailbox (in `proc.mailbox`) -- as `&mut Term` slots in one place,
-                // with no value snapshot (C4 S0).
+                // with no value snapshot.
                 let interp_task = self.pool.get_task_mut(&erl_pid);
                 // Split-borrow the collecting process AND the table-global
                 // outbound-dist term roots (the dist-churn UAF fix): `proc` and
@@ -2584,7 +2520,7 @@ impl Scheduler {
                     // when the escalation criteria are met (counter saturation or old-gen
                     // full).
                     //
-                    // Hook: ForceCloseResourceDropHook -- wired at B2 (dreamvm-rust-process).
+                    // `ForceCloseResourceDropHook`
                     // Calls `ResourceRef::close()` on any `Repr::Resource` term the GC
                     // collects, ensuring the wrapped Rust value is dropped deterministically
                     // rather than waiting for the Arc refcount to reach zero.
@@ -2592,7 +2528,7 @@ impl Scheduler {
                     // system_monitor({long_gc, N}) and msacc timing are armed above
                     // only when this slot is predicted to collect and a consumer is
                     // enabled. Disabled compute slots should not pay a clock read.
-                    // Fire minor GC on ALLOCATION PRESSURE, not every slot (K3).
+                    // Fire minor GC on allocation pressure, not every slot.
                     //
                     // C BEAM collects on heap exhaustion: `test_heap`/`allocate`
                     // trigger a GC only when the young heap lacks room for the
@@ -2620,7 +2556,7 @@ impl Scheduler {
                     // simply holds more root snapshots until `young_full()` is true
                     // at a subsequent slot boundary, where the collection then runs.
                     // Build the complete root set as in-place-rewritable `&mut Term`
-                    // slots (C4 S0), push them into young gen, and run the GC -- all
+                    // slots, push them into the young generation, and run GC -- all
                     // inside this tight scope so the root-slot borrows of
                     // `proc.mailbox` and `task.interp` release before the max-heap
                     // and capture logic below touches `proc` again.
@@ -2637,7 +2573,7 @@ impl Scheduler {
                         // Under unsafe-arena (the default), the young gen is
                         // filled by actual heap allocations during the slot,
                         // NOT by root snapshots (the root push is cfg-gated
-                        // out). So young_full() can be checked BEFORE the
+                        // out). So `young_full()` can be checked before the
                         // expensive rootset construction. For fixnum-heavy
                         // compute workloads (fib, mutual) where no heap
                         // allocation happens, this skips the rootset entirely.
@@ -2696,9 +2632,9 @@ impl Scheduler {
                         }
                         // Table-global outbound-dist queue terms (the dist-churn UAF
                         // fix): a `!` / `exit/2` / `spawn_request` to a remote target
-                        // built its payload in THIS process's slot (arena-resident
-                        // under the flip) and parked it for the daemon loop, which
-                        // drains it only AFTER this boundary GC. Rooting it here makes
+                        // built its payload in this process's slot (arena-resident)
+                        // and parked it for the runtime owner, which drains it only
+                        // after this boundary GC. Rooting it here makes
                         // the Cheney pass trace + rewrite the payload so the daemon
                         // never ETF-encodes a reclaimed cell. Empty in the no-dist
                         // case (the iterator yields nothing). See
@@ -2711,16 +2647,16 @@ impl Scheduler {
                             roots.extend(dist_roots);
                         }
 
-                        // Push the root terms into young gen. This is the v0.2
-                        // equivalent of BEAM's `test_heap` instruction pre-allocating
+                        // Push the root terms into the young generation. This is
+                        // equivalent to BEAM's `test_heap` instruction pre-allocating
                         // space: BEAM stores its terms on the heap before executing;
                         // DREAM holds them in `ProcessImpl::x_regs` (Rust Vecs) etc.
                         // Explicitly copying them in here gives the GC meaningful
                         // young-gen content to evaluate.
                         //
-                        // C4 flip (SE-7): under the copying collector this
-                        // deep-clone snapshot push is DELETED -- the per-process
-                        // young `Region` IS the young gen (`cons_alloc` bumped it all
+                        // Under the copying collector this deep-clone snapshot push
+                        // is unnecessary: the per-process young `Region` is the
+                        // young generation (`cons_alloc` bumped it all
                         // slot), and the GC's Cheney scan rewrites the rootset slots
                         // directly. `young_full()` reads the region's physical-word count.
                         #[cfg(not(feature = "unsafe-arena"))]
@@ -2728,15 +2664,15 @@ impl Scheduler {
                             proc_heap.alloc(slot.clone());
                         }
 
-                        // `young_full()` is measured AFTER the root push (the post-
+                        // `young_full()` is measured after the root push (the post-
                         // push occupancy the `will_gc` prediction above mirrors).
                         let should_gc = proc_heap.young_full() || explicit_gc.is_some();
                         if should_gc {
                             // Capture the pre-collection high-water occupancy for the
-                            // max_heap_size check below (C4 flip; see `gc_peak_cell`).
+                            // `max_heap_size` check below; see `gc_peak_cell`.
                             gc_peak_cell.set(proc_heap.young_len() + proc_heap.old_len());
                             let hook = ForceCloseResourceDropHook;
-                            // C9 diagnostic: tag freed ranges with this process's id
+                            // Tag freed ranges with this process's id so the
                             // so a per-op scan can attribute a dangling pointer into
                             // the reclaimed region to its freeing owner.
                             #[cfg(feature = "unsafe-arena")]
@@ -2765,7 +2701,7 @@ impl Scheduler {
                             // major sweep internally; either way it is one observable
                             // pass.
                             self.env.vm_registries.gc_accounting.record(&stats);
-                            // K3 Gap A: GC is not free. C BEAM charges the
+                            // C BEAM charges the
                             // running process reductions proportional to the
                             // live data the collection moved (`erl_gc.c:962`
                             // `BUMP_REDS(p, reds)` after `garbage_collect`,
@@ -2791,7 +2727,7 @@ impl Scheduler {
                     }
                     gc_did_run = should_gc;
 
-                    // K3 Gap A: charge the collection's reduction cost to the
+                    // Charge the collection's reduction cost to the
                     // process now that the GC closure's `proc.heap` borrow has
                     // released. DREAM runs the GC at the slot boundary -- after
                     // the slot's per-instruction `spent` has already folded into
@@ -2819,7 +2755,7 @@ impl Scheduler {
                             .add_reductions(scaled);
                     }
 
-                    // K3 alloc-pressure: the boundary GC just reset the young region
+                    // The boundary collection just reset the young region
                     // (and may have grown `young_limit`). Re-arm the soft cap against
                     // the fresh region so the next slot's in-slot cons allocations
                     // count from zero against the current limit. The arena guard
@@ -2830,8 +2766,8 @@ impl Scheduler {
                         dreamvm_gc::arm_alloc_pressure_cap(proc.heap.young_limit());
                     }
 
-                    // C9 missed-root finder: after a GC that freed this process's
-                    // young region, scan EVERY Term-bearing process field for a cons
+                    // After GC, the optional missed-root diagnostic scans every
+                    // term-bearing process field for a cons
                     // pointing into the just-freed region. The rootset verifier only
                     // checks the slots IT rooted, so a field omitted from the rootset
                     // is invisible to it -- this scan checks the full field set and
@@ -2929,7 +2865,7 @@ impl Scheduler {
                     // (`erl_gc.c:616-625` -- the `FS_ON_HEAP_MSGQ` guard sums
                     // `erts_msg_attached_data_size(mp)` per message), so a mailbox
                     // of large terms consumes the same heap budget the live data
-                    // does. M1 (compat fix): sum each on-heap message's structural
+                    // Sum each on-heap message's structural
                     // word-size via `Term::heap_word_size` (the canonical walk that
                     // mirrors `size_object`), NOT `mailbox.len()` -- the old
                     // 1-word-per-message placeholder undercounted a queue of large
@@ -2940,12 +2876,12 @@ impl Scheduler {
                     // `off_heap` mailbox has no `max_heap_size` backstop at all.
                     if let Some(limit) = proc.flags.max_heap_size {
                         let post_gc = proc.heap.young_len() + proc.heap.old_len();
-                        // Under the flip, check against the pre-collection high-water
+                        // Check against the pre-collection high-water
                         // (`gc_peak_cell`), not the post-GC occupancy -- the copying
                         // collector reclaims dead transients, so the post-GC figure
                         // understates the peak the over-limit allocation forced.
-                        // Flip-OFF the peak cell stays 0 and this is the post-GC count
-                        // as before (byte-identical).
+                        // Without arena collection the peak cell stays zero and this
+                        // remains the post-GC count.
                         let heap_words = post_gc.max(gc_peak_cell.get());
                         // Count on-heap mailbox messages toward the limit by their
                         // structural word-size (off-heap msgq is uncounted).
@@ -2966,7 +2902,7 @@ impl Scheduler {
                                 // `erts_send_error_term_to_logger` when `MAX_HEAP_SIZE_LOG`.
                                 // DREAM emits a `tracing::error!` to the runtime log since
                                 // the OTP error_logger subsystem is the Erlang-side
-                                // `logger` application (not wired at v0.6).
+                                // `logger` application is unavailable.
                                 // The log fires unconditionally of `kill`; OTP also logs
                                 // when kill=false (the "warn but don't kill" config).
                                 tracing::error!(
@@ -3109,10 +3045,10 @@ impl Scheduler {
                 // Do not truncate under the arena collector.
                 // `y_gc_extent == y_stack.len()` (the full stack is rooted, since a
                 // latent slot above `y_top` can hold a live cell a later return /
-                // catch brings back -- the C6 fix above), so the latent slots are
+                // catch brings back), so the latent slots are
                 // GC roots and must not be dropped. Truncating a rooted slot would
                 // discard a live cell the trace just relocated. The "max-seen ->
-                // current" shrink optimisation is given up under the flip (a minor
+                // current" shrink optimisation is unavailable with arena collection (a minor
                 // memory over-approximation, paired with the full-stack rooting).
                 #[cfg(not(feature = "unsafe-arena"))]
                 if let Some(task) = self.pool.get_task_mut(&erl_pid) {
@@ -3334,7 +3270,7 @@ impl Scheduler {
                     RunResult::Yielded(erl_pid)
                 }
                 Err(InterpError::Trapped { resume_ip, future }) => {
-                    // K1: the process called a blocking I/O BIF that trapped.
+                    // The process called a blocking I/O BIF that trapped.
                     //
                     // The BIF returned `NativeOutcome::Trap(future)` directly. Install
                     // the future on the process's `pending_trap` slot;
@@ -3354,7 +3290,7 @@ impl Scheduler {
                     RunResult::Waiting(erl_pid)
                 }
                 Err(InterpError::AwaitingMailbox { resume_ip, spec }) => {
-                    // v0.8 A5: a native body returned `NativeOutcome::AwaitMailbox`.
+                    // A native body returned `NativeOutcome::AwaitMailbox`.
                     // Install the await STATE on the process (watermark 0 -- the
                     // first slot-entry scan reads the whole inbox -- with the
                     // current removals snapshot), arm an `AwaitTimeout` wheel entry
@@ -3388,7 +3324,7 @@ impl Scheduler {
                     RunResult::Yielded(erl_pid)
                 }
                 Err(InterpError::MailboxAwaitContinue) => {
-                    // v0.8 A5: slot-entry resolution found no match and no timeout
+                    // Slot-entry resolution found no match and no timeout
                     // (a spurious arrival wake). The `mailbox_await` state stays
                     // installed; re-park `TrapWaiting` WITHOUT re-arming the timer.
                     // The shipped `wake_eligible` sites (mailbox / signal / monitor
@@ -3409,7 +3345,7 @@ impl Scheduler {
                     // is the `Module:Function/arity` entry. `resume_args` are the
                     // same terms `x_regs` now holds -- the rootset is built from
                     // the LIVE `x_regs` slots (see `hibernate_park`), so the value
-                    // copy is not a root -- only its LENGTH is load-bearing, as
+                    // copy is not a root; only its length is needed, as
                     // OTP's `p->arity`.
                     let live_x = resume_args.len();
                     drop(resume_args);
@@ -3500,7 +3436,7 @@ impl Scheduler {
                         }
                         _ => exc.value.clone(),
                     };
-                    // C4 flip: the exit reason + the returned exception ESCAPE the
+                    // The exit reason and returned exception escape the
                     // dying process, but their cons cells are arena-resident in the
                     // process's young/old `Region` -- which `exit_process` below
                     // drops (bulk-reclaiming the cells). Copy them into the
@@ -3587,7 +3523,7 @@ impl Scheduler {
                     }
                 }
                 Err(InterpError::ModuleNotLoaded { module, resume_ip }) => {
-                    // D1b auto-load hook: a cross-module call/apply targeted a module
+                    // A cross-module call or apply targeted a module
                     // not in the dispatch table. Resolve + load it on the code path
                     // (OTP error_handler:undefined_function/3 -> code:ensure_loaded/1),
                     // then RE-RUN the slot at `resume_ip` (the same call instruction).
@@ -3703,7 +3639,7 @@ impl Scheduler {
                     // whenever `status == ApplyFunWaiting`. When both `pending_trap` and the
                     // top of `pending_apply_fun` are active, the trap represents the INNER
                     // (closer-to-running) closure I/O; the top `pending_apply_fun` entry is
-                    // the OUTER HO BIF iteration. The scheduler MUST poll the trap first.
+                    // the outer higher-order BIF iteration. Poll the trap first.
                     assert!(
                         self.kernel.table
                             .get(&erl_pid)
@@ -3711,7 +3647,7 @@ impl Scheduler {
                             .unwrap_or(true),
                         "ApplyFunRequested with pending_trap already set -- Q5 invariant violated"
                     );
-                    // C11 (the inets_probe copying-collector UAF): the continuation's
+                    // The continuation's
                     // held terms were already detached off-heap at the top of
                     // `run_one` (the `ApplyFunRequested` arm of the pre-GC escape
                     // detach), so both mirror copies installed below clone
@@ -3744,7 +3680,7 @@ impl Scheduler {
                     RunResult::Yielded(erl_pid)
                 }
                 Err(InterpError::HaltCalled) => {
-                    // GAP-12 / BEAM-compat halt-signal fix: the halt-caller process
+                    // The halt-caller process
                     // terminates WITHOUT signal propagation.
                     //
                     // OTP semantics: `erts_halt` / `erts_exit` bypass
@@ -3811,7 +3747,7 @@ impl Scheduler {
                 continue;
             }
 
-            // R2b switch-to-receiver. A slot that parked its process on `receive`
+            // Switch to the receiver when a slot parked its process on `receive`
             // and woke EXACTLY ONE other process -- with that receiver now the
             // sole runnable process on this worker -- runs the receiver next
             // INLINE, skipping the park/enqueue/dequeue round-trip and the full
@@ -3873,8 +3809,7 @@ impl Scheduler {
         }
     }
 
-    /// Park the (single, v0.4) scheduler until the next timer is due, when the
-    /// run queue is empty but a timer is still pending (A4 idle wakeup).
+    /// Park this scheduler until its next timer is due.
     ///
     /// Returns `true` if it parked (a timer is pending and the caller should
     /// loop back into `run_one`, which will `expire_timers` and wake whatever
@@ -3882,8 +3817,8 @@ impl Scheduler {
     /// timers) and the caller should return `Drained`.
     ///
     /// When the nearest deadline is in the future, this sleeps the OS thread
-    /// for `deadline - now` ms, **or wakes early if port data arrives**
-    /// (the port idle-poll gap fix, task #73).
+    /// for `deadline - now` ms or wakes early for scheduler-owned I/O and
+    /// cross-scheduler control work.
     ///
     /// The port-data wakeup is implemented with `tokio::sync::Notify`: each
     /// port reader task fires `notify_one()` after every successful channel
@@ -3898,8 +3833,8 @@ impl Scheduler {
     /// OTP: a scheduler with an empty run queue blocks in `erts_sys_schedule`
     /// (`scheduler_wait`, `erl_process.c`) on a timeout bounded by the next
     /// timer-wheel deadline; the timer service wakes it via `erts_bump_timers`
-    /// (`time.c` / `erl_time_sup.c`). DREAM's single-thread equivalent is a
-    /// bounded `thread::sleep` (or notify-select) on `next_timer_deadline`.
+    /// (`time.c` / `erl_time_sup.c`). DREAM uses a bounded sleep or notify-select
+    /// on `next_timer_deadline` for each worker.
     pub(crate) fn park_until_next_timer(&mut self) -> bool {
         let Some(deadline) = self.kernel.table.next_timer_deadline() else {
             return false;
@@ -3931,30 +3866,28 @@ impl Scheduler {
     /// both spellings -- `i_hibernate` (`emu/trace_instrs.tab:123`) calls the
     /// very same `erts_hibernate`.
     ///
-    /// Two OTP behaviours this reproduces, both of which DREAM previously
-    /// omitted:
+    /// Two OTP behaviours matter here:
     ///
-    /// 1. **The non-empty-mailbox guard.** `erts_hibernate` runs the shrink only
-    ///    `if (!erts_proc_sig_fetch(c_p))`; with anything already queued it
-    ///    leaves `ERTS_PSFLG_ACTIVE` set, so the process is rescheduled at once
-    ///    and runs its continuation. Parking unconditionally (what DREAM did)
-    ///    WEDGED such a process: the message was already delivered, so no
-    ///    later wake-on-send was ever going to arrive. Differentially observed
-    ///    -- OTP resumed, DREAM hung -- for both arities.
-    /// 2. **The full-sweep roots the LIVE state, not a value copy.** OTP roots
-    ///    `p->arg_reg[0..arity]` plus the whole rootset that
-    ///    `garbage_collect_hibernate` walks (stack, dictionary, message queue --
-    ///    `erl_gc.c:973`). Rooting a throwaway `Vec<Term>` copy of the resume
-    ///    args instead would leave the live `x_regs` / `y_stack` slots dangling
-    ///    under the copying collector, which is why the rootset is built from
-    ///    `&mut` slots exactly as the slot-boundary GC builds it.
+    /// - **The non-empty-mailbox guard.** `erts_hibernate` runs the shrink only
+    ///   `if (!erts_proc_sig_fetch(c_p))`; with anything already queued it
+    ///   leaves `ERTS_PSFLG_ACTIVE` set, so the process is rescheduled at once
+    ///   and runs its continuation. Parking unconditionally would wedge the
+    ///   process: the message was already delivered, so no later wake-on-send
+    ///   would arrive.
+    /// - **The full sweep roots live state, not a value copy.** OTP roots
+    ///   `p->arg_reg[0..arity]` plus the whole rootset that
+    ///   `garbage_collect_hibernate` walks (stack, dictionary, message queue --
+    ///   `erl_gc.c:973`). Rooting a throwaway `Vec<Term>` copy of the resume
+    ///   args instead would leave the live `x_regs` / `y_stack` slots dangling
+    ///   under the copying collector, which is why the rootset is built from
+    ///   `&mut` slots exactly as the slot-boundary GC builds it.
     ///
     /// `live_x` is how many X registers carry the resume context -- `arity` for
     /// `hibernate/3` (the expanded `Args`), `1` for `hibernate/0` (the `ok`
     /// return value). OTP's hibernate roots exactly `p->arg_reg[0..p->arity]`;
     /// every X register above that is dead by the BEAM calling convention (live
     /// values were spilled to Y). DREAM's X bank is a fixed array that the GC
-    /// otherwise roots WHOLE, so hibernate must clear the tail explicitly --
+    /// otherwise roots whole, so hibernate must clear the tail explicitly --
     /// otherwise a stale multi-megabyte term left in `x5` survives the very
     /// full-sweep whose entire purpose is to drop it, and the process hibernates
     /// holding the garbage it went to sleep to release.
@@ -4016,7 +3949,7 @@ impl Scheduler {
                 // run yet. Same rationale as the slot-boundary GC.
                 roots.extend(pending_dist_roots);
 
-                // K3 residual: the hibernate full-sweep charges reductions. OTP
+                // The hibernate full sweep charges reductions. OTP
                 // `erts_garbage_collect_hibernate` (`erl_gc.c:1098-1102`) calls
                 // `BUMP_REDS(p, gc_cost(final_size, final_size))`;
                 // `hibernate_reduction_cost` reproduces that over `total_kept`.
@@ -4051,18 +3984,18 @@ impl Scheduler {
         RunResult::Waiting(erl_pid.clone())
     }
 
-    /// Arm a tokio task that fires the daemon's idle-wake `Notify` after
+    /// Arm a Tokio task that fires the scheduler's idle-wake `Notify` after
     /// `timeout_ms`, so a parked `receive ... after T` is re-driven on time.
     ///
-    /// The daemon's run loop parks an idle scheduler on a flat backstop timeout
-    /// (it does not consult `next_timer_deadline`). The idle select also wakes
+    /// Some runtime owners park an idle scheduler on a flat backstop timeout
+    /// instead of consulting `next_timer_deadline`. Their idle select also wakes
     /// on `dist_inbox_notify`; firing that at the receive-timer deadline makes
     /// the loop re-enter `run_one` (and `expire_timers`) promptly instead of
     /// waiting the multi-second backstop. This is the OTP `global` locker fix:
     /// its `select_node` runs off a ~200ms `after` timeout, and at the backstop
     /// cadence the whole nodeup resolver exchange crawled.
     ///
-    /// No-op without an active tokio runtime (bare-unit schedulers have no idle
+    /// No-op without an active Tokio runtime (bare-unit schedulers have no idle
     /// select). Spawning a short sleeper per arm is cheap relative to a parked
     /// process; `Notify` coalesces (a stored permit), so overlapping wakes are
     /// harmless. Cancellation is unnecessary -- a spurious wake just costs one
@@ -4126,8 +4059,7 @@ impl Scheduler {
             // enter the async select (and listen on that notify) whenever a trap
             // is in flight -- this is the persistent-TLS-acceptor liveness fix.
             //
-            // Cross-scheduler inbox extension (multi-scheduler R6 wakeup-loss
-            // fix): a sibling that routes a `CrossSchedSignal` to THIS scheduler
+            // A sibling that routes a `CrossSchedSignal` to this scheduler
             // (a `Send` to a locally-resident pid, a migration `MigrateRequest` /
             // `Migrate` handoff, a link/monitor/exit signal) pokes our
             // `sched_inbox_notify` to wake us "within one loop trip" (the design's
@@ -4138,10 +4070,10 @@ impl Scheduler {
             // prefers `park_until_next_timer` whenever a timer is pending, so a
             // cross-scheduler send/handoff aimed at a timer-parked scheduler was
             // stranded until the (up to 60 s) deadline fired. Take the async-select
-            // path (and listen on the inbox notify) whenever an outbox is installed
-            // (N>1), exactly as `do_park_for_io` does. The timer deadline stays in
+            // path (and listen on the inbox notify) whenever an outbox is installed,
+            // exactly as `do_park_for_io` does. The timer deadline stays in
             // the select, so a timer is never delayed past its own deadline; this
-            // only ADDS a wake source. Inert at N=1 (no outbox installed).
+            // only adds a wake source. Without an outbox this arm is inert.
             let multi_sched = self.kernel.table.has_cross_sched_outbox();
             let has_autoload = self
                 .env
@@ -4197,7 +4129,7 @@ impl Scheduler {
     /// a port reader delivers data via `data_notify`.
     ///
     /// Used by `run()` and `run_entry()` when the run queue is empty, alive tasks
-    /// remain, and no timer is pending (the no-timer variant of the A4 idle
+    /// remain, and no timer is pending (the no-timer idle
     /// wakeup). Without this, the scheduler would busy-poll every 1 ms even when
     /// all processes are blocked on port I/O and no data has arrived yet.
     ///
@@ -4232,17 +4164,15 @@ impl Scheduler {
     /// msacc `sleep` span can be timed around it without threading a guard
     /// through the early return.
     fn do_park_for_io(&mut self, max_wait_ms: u64) {
-        // Multi-scheduler R6: an idle sibling parks here waiting for a
-        // cross-scheduler signal (a send/link/monitor/exit from a process on
+        // An idle worker can park here while waiting for a cross-scheduler
+        // signal (a send/link/monitor/exit from a process on
         // another scheduler routed onto this scheduler's inbox). Wake on the
         // cross-scheduler inbox notify as well as the port-data notify, so a
         // sibling that routes a signal and pokes this notify wakes us within one
         // loop trip instead of waiting the full `max_wait_ms`. The bounded
         // `max_wait_ms` cap remains the correctness backstop: even with no poke,
         // an idle sibling re-checks its inbox every park interval, so a missed
-        // poke costs at most one interval of latency, never a hang (the design's
-        // conservative-first-cut wakeup; proactive cross-table poking is the
-        // documented latency follow-on).
+        // poke costs at most one interval of latency rather than hanging.
         let multi_sched = self.kernel.table.has_cross_sched_outbox();
         let has_autoload = self
             .env
@@ -4312,7 +4242,7 @@ impl Scheduler {
     /// When the run queue empties but a `receive ... after` / `start_timer`
     /// timer is still pending, the loop parks on the nearest deadline
     /// (`park_until_next_timer`) instead of returning, so an otherwise-idle
-    /// node still fires its timers (A4).
+    /// node still fires its timers.
     ///
     /// The drive loop may coalesce same-process continuation slots when no
     /// boundary work is pending. Use `run_one()` directly when you need to
@@ -4352,8 +4282,7 @@ impl Scheduler {
                         None => RunResult::Drained,
                     };
                 }
-                // v0.3: scheduler will detect yield mid-run; re-enqueue
-                // is handled by run_one; just continue driving.
+                // `run_one` has already re-enqueued a yielded process.
                 RunResult::Yielded(_) => continue,
                 // Both terminal-for-this-process states: keep driving
                 // until the pool is fully drained.
@@ -4382,10 +4311,11 @@ impl Scheduler {
 
     /// Drive all processes until the entry process exits, then return its result.
     ///
-    /// Drives the scheduler (spawning workers, waking parked processes) until
+    /// Drives the scheduler, including spawned workers and wakeups, until
     /// `entry_pid` exits normally, then returns `X[0]` from that process as the
-    /// call result. Continues driving until the pool fully drains (workers may
-    /// outlive the entry process).
+    /// call result. It continues through runnable worker work, but returns once
+    /// the entry has exited and no process is currently runnable; parked workers
+    /// may outlive the entry process.
     ///
     /// Returns `Ok(result)` when `entry_pid` exits normally. Returns
     /// `Err(InterpError)` if `entry_pid` raises an uncaught exception or if the
@@ -4393,13 +4323,13 @@ impl Scheduler {
     ///
     /// Worker processes that exit abnormally do not abort the call; their
     /// exception is silently consumed. This mirrors BEAM's default: a worker
-    /// that raises unlinks-and-dies silently unless linked to the entry process.
-    /// Full link propagation is a v0.3 concern.
+    /// that raises terminates unless its links or monitors make the failure
+    /// observable elsewhere.
     pub fn run_entry(&mut self, entry_pid: &ErlPid) -> Result<Term, InterpError> {
         let _vm_global_guard = self.install_vm_globals();
         let mut entry_result: Option<Term> = None;
-        // Task #54 (2): a node-down verdict enqueues `exit(Master, shutdown)` to
-        // the remaining masters; keep draining so the teardown trees run, then
+        // A node-down verdict enqueues `exit(Master, shutdown)` to the remaining
+        // masters. Keep draining so the teardown trees run, then
         // surface the termination once the pool empties. The first reason wins.
         let mut node_termination: Option<Term> = None;
         loop {
@@ -4408,7 +4338,7 @@ impl Scheduler {
                     // Run queue empty. If a timer is still pending (e.g. the
                     // entry process is parked in `receive ... after T`), park on
                     // the nearest deadline and loop -- the next `run_one` expires
-                    // it and wakes the parked process (A4).
+                    // it and wakes the parked process.
                     if node_termination.is_none() && self.park_until_next_timer() {
                         continue;
                     }
@@ -4499,9 +4429,7 @@ impl Scheduler {
 
 #[cfg(test)]
 mod same_process_continuation_tests {
-    //! R2a same-process fast-resume: the continuation gate and its fairness
-    //! guardrails, exercised at the DEFAULT multi-scheduler count (`+S N`, N>1)
-    //! where the pre-R2a `scheduler_count == 1` gate disabled it entirely.
+    //! Same-process continuation and switch-to-receiver fairness tests.
     //!
     //! These drive one scheduler directly (no sibling threads): `set_scheduler_count(N)`
     //! makes this worker believe it is one of N, which is exactly the state the
@@ -4672,8 +4600,7 @@ mod same_process_continuation_tests {
 
     /// A sender that sends `ping` to the pid in X0 (its entry arg), then blocks
     /// on `receive` forever (the target never replies). It parks on `Wait`,
-    /// leaving the target as the sole freshly-woken process -- the R2b
-    /// switch-to-receiver shape.
+    /// leaving the target as the sole freshly-woken process.
     fn spawn_sender_then_wait(sched: &mut Scheduler, name: &str, target: &ErlPid) -> ErlPid {
         let target_term = Term::pid(dreamvm_term::Pid::new(target.clone()));
         let atoms = sched.atom_table();
@@ -4724,11 +4651,8 @@ mod same_process_continuation_tests {
         )
     }
 
-    /// R2a: at the default `N>1` count a quiet single compute process must
-    /// fast-resume IN PLACE across many slots per drive, instead of a
-    /// scheduler round-trip per slot. Before R2a the `scheduler_count == 1`
-    /// gate forced one slot per drive here, so this reductions total would be
-    /// ~`SLOT_BUDGET`.
+    /// At a multi-worker count, a quiet compute process continues inline across
+    /// multiple slots instead of paying a scheduler round trip for each slot.
     #[test]
     fn continuation_engages_at_default_multi_scheduler_count() {
         let mut sched = new_scheduler();
@@ -4770,7 +4694,7 @@ mod same_process_continuation_tests {
         assert_eq!(sched.pool.dequeue().as_ref(), Some(&ticker));
         assert!(!sched.pool.has_runnable());
 
-        // R2a: quiet single-process world at N>1 -> continuation permitted.
+        // A quiet worker permits continuation at any scheduler count.
         assert!(
             sched.can_fast_resume_inline(0),
             "R2a: the gate must permit fast resume at N>1 under quiescence"
@@ -4784,7 +4708,7 @@ mod same_process_continuation_tests {
             "the burst cap must bound uninterrupted continuation"
         );
 
-        // R2c deadline-aware timer guardrail, both directions:
+        // Check both sides of the deadline-aware timer guardrail:
         //
         // (a) A FAR-FUTURE timer (a gen_server:call 5s timeout, a net_kernel
         //     ticktime) is NOT due, so it must NOT block fast resume. Reverting
@@ -4797,7 +4721,7 @@ mod same_process_continuation_tests {
             "R2c: a far-future timer must not throttle fast resume"
         );
 
-        // (b) A DUE timer (deadline already reached) MUST block, so a normal
+        // (b) A due timer must block, so a normal
         //     slot runs and `expire_timers` fires it. Arming it on the spinner
         //     keeps the ticker's far-future timer live too; the heap root is the
         //     earlier (due) deadline, so the gate sees "a timer is due".
@@ -4811,8 +4735,8 @@ mod same_process_continuation_tests {
         );
     }
 
-    /// R2c near-deadline starvation fixture (end-to-end): with a ticker's timer
-    /// already DUE, a single drive runs the compute loop for ~one slot -- the
+    /// With a ticker's timer already due, a single drive runs the compute loop
+    /// for roughly one slot: the
     /// first (normal) slot's `expire_timers` fires the due ticker, and the gate
     /// then declines to fast-resume the compute loop. So the ticker is serviced
     /// within slot granularity, NOT after the ~512-slot burst.
@@ -4855,7 +4779,7 @@ mod same_process_continuation_tests {
         );
     }
 
-    /// R2c win (end-to-end): a FAR-FUTURE timer no longer throttles fast resume.
+    /// A future timer does not throttle fast resume.
     /// The `gen_server:call`-shaped case -- a caller parked on `receive ... after
     /// 5000` while a co-resident compute process runs -- now fast-resumes the
     /// full burst in one drive instead of one slot. Reverting the guardrail to
@@ -4889,7 +4813,7 @@ mod same_process_continuation_tests {
         );
     }
 
-    /// R2c timing accuracy (requirement: receive-after must stay on time under a
+    /// `receive after` stays timely under a
     /// hot co-resident loop). A process parked in `receive ... after 20` while a
     /// sibling compute loop fast-resumes must still fire at ~20 ms, not late by a
     /// burst. The far-from-due timer lets the compute loop fast-resume, but the
@@ -4948,10 +4872,10 @@ mod same_process_continuation_tests {
         );
     }
 
-    /// R2b: a slot that parks its process on `receive` after waking exactly one
-    /// other process runs that receiver INLINE in the same drive, skipping the
+    /// A slot that parks its process on `receive` after waking exactly one
+    /// other process runs that receiver inline in the same drive, skipping the
     /// park/enqueue/dequeue round-trip. The sender parks, the woken receiver
-    /// then runs to completion within the SAME `run_one_with_same_process_continuation`
+    /// then runs to completion within the same `run_one_with_same_process_continuation`
     /// call -- so the drive returns the receiver's exit, not the sender's park.
     #[test]
     fn switch_to_receiver_runs_woken_process_inline() {
@@ -4969,7 +4893,7 @@ mod same_process_continuation_tests {
         );
 
         // Drive 2: A is dequeued, sends `ping` to the now-parked B (waking it)
-        // and parks on its own receive. B is the sole runnable process, so R2b
+        // and parks on its own receive. B is the sole runnable process, so the
         // runs it inline in THIS drive; B consumes the message and exits. The
         // drive therefore returns B's exit -- proof the switch fired without a
         // scheduler round-trip.
@@ -4985,11 +4909,10 @@ mod same_process_continuation_tests {
         );
     }
 
-    /// Contrast pin for R2b: on the continuation-DISABLED path (`run_one`, the
+    /// On the continuation-disabled path (`run_one`, the
     /// test/one-shot driver), the same send-then-park slot returns the sender's
     /// park and the receiver runs only on a subsequent drive -- one slot per
-    /// drive, the pre-R2b behaviour. This isolates the switch as the sole cause
-    /// of the inline receiver run above.
+    /// drive. This isolates the switch as the cause of the inline receiver run.
     #[test]
     fn without_continuation_receiver_runs_on_the_next_drive() {
         let mut sched = new_scheduler();
@@ -5010,21 +4933,20 @@ mod same_process_continuation_tests {
     }
 }
 
-/// #25 native-resume probe: `fast_resume_scheduler_quiet_erased` -- the
+/// Tests the scheduler-owned half of the native-resume world-quiet probe.
+///
+/// `fast_resume_scheduler_quiet_erased` is the
 /// scheduler-only half of the world-quiet gate the JIT's in-region batch loops
 /// (`try_call` / `resume_native_recursion`) consult before EVERY `fcalls`
 /// re-arm. The complementary ctx-reachable half
 /// (`ProcessBifCtx::fast_resume_ctx_quiet`: due timers, staged wakes, traps,
-/// ports, halt) is exercised by the R2 `far_future_timer` / `due_timer` /
+/// ports, halt) is exercised by the `far_future_timer`, `due_timer`, and
 /// `receive_after` fixtures above (they now share the `has_due_timer` predicate)
 /// and by `dreamvm-process`'s `has_due_timer` unit test.
 ///
-/// Each guardrail is proven to suppress the batch. The cross-scheduler-inbox
-/// case is THE new fairness risk the probe introduces -- a sibling's wake the
-/// running ctx cannot see -- proven load-bearing by the removal trick recorded
-/// in `docs/perf/runs/native-resume-fair-2026-07-10.md` (deleting the
-/// `sched_inbox_rx.is_empty()` term from `SchedulerIo::cross_sched_quiet_raw`
-/// makes `cross_scheduler_wake_breaks_the_batch` report quiet and fail).
+/// Each guardrail must suppress the batch. In particular, the running process
+/// context cannot observe a sibling's wake, so the scheduler probe must reject
+/// a non-empty cross-scheduler inbox.
 #[cfg(test)]
 mod vm_global_tests {
     use super::*;

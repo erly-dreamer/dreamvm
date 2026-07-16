@@ -113,7 +113,7 @@ impl Scheduler {
         }
     }
 
-    /// Total wedge-sentinel detections on THIS scheduler (debug builds only).
+    /// Total wedge-sentinel detections on this scheduler in debug builds.
     ///
     /// A nonzero value means some producer flipped a process `Runnable` without
     /// enqueueing it and the sentinel had to recover it. A correct slot leaves
@@ -175,7 +175,7 @@ impl Scheduler {
     /// needs scheduler attention. Called at slot entry from `run_one`, after
     /// `expire_timers` and before `pool.dequeue`.
     ///
-    /// # Producer contract (task #55)
+    /// # Producer contract
     ///
     /// `pending_wakeups` is pushed by two categories of producer:
     ///
@@ -191,7 +191,7 @@ impl Scheduler {
     /// - `exit_process` cascade: sets `Exiting` then pushes linked / monitor
     ///   observers. (`dreamvm-sched/src/lib.rs::exit_process`)
     ///
-    /// **Category B -- status NOT pre-flipped (still `Waiting` at push time)**
+    /// **Category B -- status not pre-flipped (still `Waiting` at push time)**
     /// - `apply_dist_events` (Exit, Link, MonitorP, Unlink, MonitorPExit,
     ///   SetGroupLeader, MonitorPName): pushes signal into process queue then
     ///   pushes pid into `pending_wakeups` without flipping.
@@ -201,17 +201,17 @@ impl Scheduler {
     /// DIFFERENT path: producers there leave status `Waiting` and push directly
     /// onto `ctx.wakeups` or `ctx.signal_wakeups` (BIF-slot-local vecs), and
     /// the scheduler drains them immediately after the slot completes, flipping
-    /// `Waiting -> Runnable` at that point. Those vecs do NOT go through
+    /// `Waiting -> Runnable` at that point. Those vectors do not go through
     /// `pending_wakeups`.
     ///
     /// The two paths are complementary:
     /// - `pending_wakeups` / `drain_table_signal_wakeups`: for events that fire
-    ///   OUTSIDE a slot (timer expiry, dist events at slot entry, exit cascades
+    ///   outside a slot (timer expiry, dist events at slot entry, exit cascades
     ///   after a slot completes). The scheduler is the authority on the status
     ///   flip for Category B producers; Category A producers pre-flip because
     ///   they need the flip to be atomic with other state changes (e.g. timer
     ///   fires recording the resume IP on the process before pushing).
-    /// - `ctx.wakeups` / `ctx.signal_wakeups`: for events fired INSIDE a slot
+    /// - `ctx.wakeups` / `ctx.signal_wakeups`: for events fired inside a slot
     ///   (op_send, signal BIFs like bif_link/bif_unlink/bif_monitor). Producers
     ///   keep status `Waiting` and rely on the post-slot drain to flip.
     ///
@@ -223,7 +223,7 @@ impl Scheduler {
     /// | `Runnable`   | no      | Enqueue only (Category A pre-flipped; also catches recovered wedges) |
     /// | `Exiting`    | n/a     | Enqueue so the scheduler drives exit_process   |
     /// | `Running`    | no      | Skip: already in a slot, will drain at LoopRec |
-    /// | `TrapWaiting`| yes     | Skip: must NOT wake (K1 contract; only resume_completed_traps exits this) |
+    /// | `TrapWaiting`| yes     | Skip unless mailbox-aware or interrupted by an observable exit |
     /// | `Created`    | no      | Skip: spawn-intent drain handles this          |
     /// | `Exited`     | n/a     | Skip: already removed from table               |
     ///
@@ -262,7 +262,7 @@ impl Scheduler {
             match status {
                 // Wake-eligible: a plain `Waiting` (Category B producer) OR a
                 // mailbox-aware trap (`TrapWaiting` + `trap_wants_mailbox`). The
-                // guard catches the latter BEFORE the `TrapWaiting` arm below so a
+                // guard catches the latter before the `TrapWaiting` arm below so a
                 // mailbox-aware trap wakes on message/DOWN like `Waiting` rather
                 // than being confined to the EXIT-only trap arm.
                 Some(_) if wake_eligible => {
@@ -304,16 +304,15 @@ impl Scheduler {
                     self.pool.wake(pid);
                 }
                 Some(ProcessStatus::TrapWaiting) => {
-                    // K1 contract: a trap-parked process must NOT wake on an
-                    // ordinary message/DOWN -- it resumes only when its trap
+                    // A trap-parked process must not wake on an ordinary
+                    // message or DOWN signal. It resumes only when its trap
                     // future resolves (`resume_completed_traps`). Fatal exits
                     // interrupt immediately. DREAM also interrupts a direct
                     // `exit/2` so a supervised accept loop can shut down
-                    // promptly. A trapped LINKED exit stays queued until the I/O
-                    // completes, matching OTP ordering. This distinction is
-                    // load-bearing for `mod_esi`: its callback exits while the
-                    // linked parent is sending the last body chunk; abandoning
-                    // that send closes the socket before the final HTTP chunk.
+                    // promptly. A trapped linked exit stays queued until the I/O
+                    // completes, matching OTP ordering. For example, this lets
+                    // an HTTP callback finish sending its final body chunk
+                    // before observing its linked parent's exit.
                     let interrupt = self
                         .kernel.table
                         .get(&pid)
@@ -322,7 +321,7 @@ impl Scheduler {
                     if interrupt {
                         self.interrupt_trap_with_exit_signal(&pid);
                     }
-                    // No interrupting exit: honour the K1 skip. Ordinary signals
+                    // With no interrupting exit, ordinary signals
                     // and trapped linked exits are observed after I/O resumes.
                 }
                 // Running: already in a slot -- signal will be drained at its
@@ -377,27 +376,19 @@ impl Scheduler {
         true
     }
 
-    // -----------------------------------------------------------------------
-    // check_wedge_invariant -- debug-only sentinel (task #54)
-    // -----------------------------------------------------------------------
-
     /// Scan for the "Runnable but not in run queue" invariant violation.
     ///
-    /// The invariant `Runnable ⊆ in_queue` must hold at every slot boundary:
-    /// any process whose `ProcessTable` status is `Runnable` MUST also be
-    /// present in `Pool::in_queue`. A violation means some producer flipped
-    /// a process's status to `Runnable` without calling `pool.wake`, leaving
-    /// it permanently unscheduled -- the wakeup-loss class (see commit
-    /// "process,interp,bif: fix wakeup loss on signal delivery to parked process").
+    /// The invariant `Runnable ⊆ in_queue` must hold at every slot boundary.
+    /// A violation means a producer changed a process's status to `Runnable`
+    /// without enqueuing it, which would otherwise leave it unscheduled.
     ///
     /// This scan is O(n) in the number of tasks. In debug builds the n is
     /// small (test scenarios) and the cost is negligible relative to a full
     /// scheduler slot. It is compiled out in release builds.
     ///
-    /// On detection: logs via `tracing::warn!` (structured, not eprintln) and
-    /// auto-recovers by pushing the wedged pid onto `pending_wakeups` so
-    /// `drain_table_signal_wakeups` will enqueue it. The process is not lost;
-    /// the warning surfaces the bug without wedging the daemon.
+    /// On detection, the scheduler emits a warning and adds the process to
+    /// `pending_wakeups`. [`Self::drain_table_signal_wakeups`] then restores it
+    /// to the run queue before the next dequeue.
     ///
     /// OTP analogue: OTP does not have an analogous sentinel because its
     /// scheduler data structures use atomic operations to maintain the
@@ -419,13 +410,8 @@ impl Scheduler {
             .cloned()
             .collect();
 
-        // Record detections so a regression test can assert the invariant held
-        // (0 wedges) on a real wake path without scraping `tracing` output. This
-        // is the oracle for the wakeup-loss-wedge fix (backlog §7): the
-        // second-wakeup-drain in `run_one` must enqueue an inbound-dist-event
-        // wakeup BEFORE this sentinel runs, so a correct slot leaves this count
-        // unchanged. Per-scheduler (not process-global) so parallel test
-        // binaries do not cross-contaminate. Debug-only, like the sentinel.
+        // Keep this per scheduler so tests can assert the invariant without
+        // scraping tracing output or interfering with parallel test binaries.
         self.wedge_detections = self.wedge_detections.saturating_add(wedged.len() as u64);
 
         for pid in wedged {
@@ -447,10 +433,6 @@ impl Scheduler {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // drain_dist_inbox / apply_dist_events -- dist inbox drain (task #5 chunk 3)
-    // -----------------------------------------------------------------------
-
     /// Drain the persistent [`DistInbox`] and apply every queued event.
     ///
     /// Called at slot entry from [`Self::run_one`], after
@@ -459,79 +441,28 @@ impl Scheduler {
     /// single `std::mem::take` and returns an empty `Vec` if nothing is
     /// queued.
     ///
-    /// # Chunk 3 wiring note
-    ///
-    /// Chunk 3 wires the inbox drain at slot entry. The dist coordinator
-    /// still calls `apply_events_to_table` directly (via the legacy
-    /// `&mut ProcessTable` path) in the same tick; the inbox may be empty
-    /// at first if nothing pushes onto the shared sender yet. Chunk 4
-    /// removes the `&mut ProcessTable` path and routes all events through
-    /// the inbox exclusively.
-    ///
-    /// # Scheduler never blocks
-    ///
-    /// The inbox uses `Arc<Mutex<Vec>>` -- the lock is only contested
-    /// during the single-call `Vec::push` on the dist side. The scheduler
-    /// holds the lock for one `std::mem::take`, so contention is
-    /// negligible.
+    /// The inbox uses a short critical section to swap out the pending batch.
+    /// Event handling happens after the lock has been released.
     pub(super) fn drain_dist_inbox(&mut self) {
-        // chunk 3 wires the inbox drain at slot entry; scheduler never blocks
-        // on the inbox -- drain() is a single lock + std::mem::take.
         let events = self.io.dist_inbox_rx.drain();
         if !events.is_empty() {
             self.apply_dist_events(events);
         }
     }
 
-    // -----------------------------------------------------------------------
-    // drain_scheduler_inbox -- cross-scheduler signal drain (multi-sched R2)
-    // -----------------------------------------------------------------------
-
     /// Drain the cross-scheduler signal inbox and apply every queued
     /// [`CrossSchedSignal`] under the scheduler's `&mut ProcessTable`.
     ///
-    /// This is the consumer half of the H4 keystone (ADR 0014 /
-    /// `docs/design/multi-scheduler-runtime.md`). A sibling scheduler whose
-    /// process sends/signals a pid *this* scheduler owns enqueues a
-    /// `CrossSchedSignal` onto `SchedulerIo::sched_inbox_tx`
-    /// (`ProcessTable::try_route_cross_sched`); this drain applies it here, on
-    /// the owning scheduler's thread, where the `&mut` is available.
+    /// A sibling scheduler sends work for a process owned here through the
+    /// target scheduler's inbox. This method applies that work on the owning
+    /// scheduler, where mutable process-table access is available.
     ///
     /// Called at slot entry from [`Self::run_one`], ordered alongside
     /// [`Self::drain_dist_inbox`] / [`Self::drain_host_ops`] and before
     /// `pool.dequeue` -- so a signal that unparks a target this slot is on the
-    /// run queue before the `Drained` check (the same slot-boundary contract).
-    /// Non-blocking: `drain` is a single lock + `std::mem::take`.
-    ///
-    /// # N=1 byte-identical
-    ///
-    /// At N=1 the VM installs no cross-scheduler outbox, so no
-    /// `CrossSchedSignal` is ever enqueued (every send is self-owned and takes
-    /// the local fast path). The inbox is always empty and this drain is a
-    /// no-op. It becomes live only at N>1 (R6) or in the R2 routing unit test.
-    ///
-    /// # The signal -> primitive mapping
-    ///
-    /// Each variant maps onto the same `ProcessTable` primitive its in-scheduler
-    /// `Signal` / `DistEvent` analogue uses (mirroring [`Self::apply_dist_events`]):
-    ///
-    /// - [`CrossSchedSignal::Send`] -> `send` + `pending_wakeups` (deliver into
-    ///   the mailbox, wake a parked target).
-    /// - [`CrossSchedSignal::Link`] / [`CrossSchedSignal::Unlink`] ->
-    ///   `Signal::Link` / `Signal::Unlink` into the target's queue + wakeup
-    ///   (the receiver records the reverse link / acks at its signal drain),
-    ///   matching `DistEvent::Link` / `DistEvent::Unlink`.
-    /// - [`CrossSchedSignal::Monitor`] / [`CrossSchedSignal::Demonitor`] ->
-    ///   `Signal::Monitor` into the target's queue + wakeup / `monitors_in`
-    ///   removal, matching `DistEvent::MonitorP` / `DistEvent::DemonitorP`.
-    /// - [`CrossSchedSignal::MonitorDown`] -> `Signal::Down` into the watcher's
-    ///   queue + wakeup, matching `DistEvent::MonitorPExit`.
-    /// - [`CrossSchedSignal::Exit`] -> `Signal::Exit` into the target's queue +
-    ///   wakeup, matching `DistEvent::Exit` (the detached reason is materialized
-    ///   and converted to `ExitReason` here via `term_to_exit_reason_sched`,
-    ///   exactly as the dist Exit path does).
-    /// - [`CrossSchedSignal::GroupLeader`] -> `Signal::SetGroupLeader` into the
-    ///   target's queue + wakeup, matching `DistEvent::SetGroupLeader`.
+    /// run queue before the `Drained` check. Draining swaps out the pending
+    /// batch under a short lock and applies it after releasing the lock. A
+    /// single-scheduler VM has no sibling producer, so the inbox stays empty.
     pub(super) fn drain_scheduler_inbox(&mut self) {
         let signals = self.io.sched_inbox_rx.drain();
         for signal in signals {
@@ -696,8 +627,8 @@ impl Scheduler {
                     let entry = match item {
                         KeyListItem::Resolved(term) => term.as_term().clone(),
                         KeyListItem::Snapshot(snap) => Self::frameless_introspect_reply(snap),
-                        // K-A 5f: pre-resolved before parking, so unreachable here;
-                        // emit `{Key, []}` defensively rather than panic.
+                        // Owner-side entries are resolved before parking, so this
+                        // is defensive fallback rather than an expected path.
                         KeyListItem::OwnerResolve(key) => {
                             Term::tuple(vec![key.as_term().clone(), Term::nil()])
                         }
@@ -714,16 +645,13 @@ impl Scheduler {
         }
     }
 
-    /// Resolve the `KeyListItem::OwnerResolve` LAYER-6 entries of a routed
-    /// `KeyList` against THIS scheduler's table, while the target is still parked
-    /// (K-A 5f). Layer-7 `Snapshot` entries and already-`Resolved` entries pass
-    /// through untouched.
+    /// Resolve owner-side entries in a routed `process_info` key list.
     ///
     /// The cross-scheduler requester carries a sibling-owned target's layer-6 keys
     /// as `OwnerResolve` because its own table lacks that target's `Process`
-    /// record. This runs in the `IntrospectRequest` drain arm -- under the owner's
-    /// `&mut table`, BEFORE the target is woken -- so the read sees the PARKED
-    /// scheduling state (OTP's request-for-other correction,
+    /// record. This runs in the `IntrospectRequest` drain arm under the owner's
+    /// mutable table access, before the target is woken, so the read sees the
+    /// parked scheduling state (OTP's request-for-other correction,
     /// `erl_bif_info.c:1665-1685`). After this pass the parked `PendingIntrospect`
     /// holds only `Snapshot`/`Resolved` items, exactly what the local list path
     /// produces, so the existing serve points handle it unchanged.
@@ -767,12 +695,11 @@ impl Scheduler {
             .collect()
     }
 
-    /// Resolve a single LAYER-6 `process_info` key (`OwnerLayer6`) against THIS
-    /// scheduler's table while the target is parked, returning the BARE single-key
-    /// value (no ALWAYS_WRAP -- matching the single-key `process_info/2` shape).
-    /// A miss / dead-target maps to `undefined` (OTP's absent-value shape). Used by
-    /// the `IntrospectRequest` drain arm to answer a layer-6-only request
-    /// IMMEDIATELY (no target wake needed -- the value lives in the Process record).
+    /// Resolve a single owner-side `process_info` key while the target is parked.
+    ///
+    /// The result is the bare single-key value expected by `process_info/2`.
+    /// A missing or dead target maps to `undefined`. Because the value lives in
+    /// the process record, this path does not need to wake the target.
     fn resolve_owner_layer6_single(
         &mut self,
         requester: &dreamvm_term::Pid,
@@ -790,15 +717,15 @@ impl Scheduler {
     }
 
     /// Route a fully-built introspection reply back to a (cross-scheduler)
-    /// requester from the owner side (K-A 5f), used by the `IntrospectRequest`
-    /// drain arm for the answers it computes IMMEDIATELY (a dead target's
+    /// requester from the owner side, used by the `IntrospectRequest`
+    /// drain arm for answers computed immediately (a dead target's
     /// `undefined`, a layer-6-only single key) -- the ones with no parked
     /// `PendingIntrospect` / poll-cell.
     ///
     /// The requester routed the request here, so it is sibling-owned: route a
     /// `CrossSchedSignal::IntrospectReply` to its home inbox, filling its
     /// `introspect_reply_waiters` slot at that scheduler's drain. If routing fails
-    /// (no outbox -- impossible on this path -- or the requester just exited) the
+    /// (for example because the requester just exited), the
     /// reply is harmlessly dropped: an exited requester is no longer trapped.
     fn route_introspect_reply_back(
         &mut self,
@@ -835,32 +762,26 @@ impl Scheduler {
     /// Two classes of parked request are served here rather than at the
     /// target's slot:
     ///
-    /// 1. **`CheckProcessCode` (any status).** A process blocked in a trapping
-    ///    BIF cannot run the normal interpreter serve point until that trap
-    ///    completes. Purge fan-out still needs its frame scan, because the
-    ///    blocked task may hold continuations into an old module. The scheduler
-    ///    owns the parked [`Task`] and reads its saved [`ProcessImpl`] at the
-    ///    slot boundary. Served for ANY parked target (a plain `Waiting` target
-    ///    can serve at its own slot, but the purge orchestrator wakes it; the
-    ///    frame scan is status-independent, so answering here is also correct
-    ///    and avoids a wakeup round-trip).
+    /// - **`CheckProcessCode` at any status.** A process blocked in a trapping
+    ///   BIF cannot run the normal interpreter serve point until that trap
+    ///   completes. Purge fan-out still needs its frame scan, because the
+    ///   blocked task may hold continuations into an old module. The scheduler
+    ///   owns the parked [`Task`] and reads its saved [`ProcessImpl`] at the
+    ///   slot boundary. This is valid for any parked target. A plain `Waiting`
+    ///   target can serve at its own slot, but answering here avoids a wakeup
+    ///   round trip because the frame scan is status-independent.
     ///
-    /// 2. **`process_info` snapshot / list keys for an OFF-SLOT target.** A
-    ///    `process_info(Pid, current_function | current_stacktrace | status |
-    ///    message_queue_len | ...)` (and the list form) on a target parked in
-    ///    `TrapWaiting` / `Hibernated` / `Suspended` would WEDGE the caller: the
-    ///    request is parked onto the target and the target woken, but none of
-    ///    those statuses ever reaches a dispatch slot (`TrapWaiting` is K1-pinned
-    ///    until its trap resolves -- which may be never, e.g. `gen_tcp:accept` at
-    ///    `infinity`; `Hibernated` / `Suspended` sit off the run queue), so the
-    ///    target never serves and the caller traps forever. The scheduler builds
-    ///    the snapshot from the saved task state via
-    ///    [`serve_parked_introspect_from_saved_state`] and serves it here.
+    /// - **`process_info` snapshot or list keys for an off-slot target.** A
+    ///   `process_info(Pid, current_function | current_stacktrace | status |
+    ///   message_queue_len | ...)` (and the list form) on a target parked in
+    ///   `TrapWaiting` / `Hibernated` / `Suspended` would strand the caller: the
+    ///   request is parked onto the target and the target woken, but none of
+    ///   those statuses reaches a dispatch slot. The scheduler builds the
+    ///   snapshot from saved task state via
+    ///   [`serve_parked_introspect_from_saved_state`] and serves it here.
     ///
-    ///    A plain `Waiting` / `Runnable` / `Running` target is LEFT for the
-    ///    normal slot path: it reaches its slot and serves its own live state
-    ///    (the request was woken at park time). Only off-slot statuses are
-    ///    drained here, so the byte-for-byte normal path is unchanged for them.
+    ///   A plain `Waiting` / `Runnable` / `Running` target is left for the
+    ///   normal slot path, where it serves its live state.
     ///
     /// [`serve_parked_introspect_from_saved_state`]:
     ///     dreamvm_interp::serve_parked_introspect_from_saved_state
@@ -930,8 +851,8 @@ impl Scheduler {
                         process.reductions = process.reductions.saturating_add(reductions);
                     }
                 }
-                // K-A 5f: deliver to the requester's local poll-cell (self-owned /
-                // N=1) OR route the reply back to a sibling-owned requester's home
+                // Deliver to the requester's local poll cell when it is owned
+                // here, or route the reply back to a sibling-owned requester's home
                 // so its trapped BIF resumes. (The off-slot serve term is built
                 // from the SAVED task state, already heap-independent, so it is
                 // safe to ship cross-scheduler.)
@@ -1053,22 +974,20 @@ impl Scheduler {
     /// analogous cross-*node* event. A signal whose target has already exited is
     /// a silent no-op (OTP drops a signal to a dead process).
     pub(crate) fn apply_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
-        // Forward-on-miss (multi-scheduler M1): a deliverable signal that arrives
-        // for a pid this table no longer owns -- because the pid migrated to a
-        // sibling between the sender routing it and this drain -- is re-routed one
-        // hop to the pid's new home rather than dropped. The override directory
+        // A deliverable signal can arrive after its target migrated to a sibling.
+        // Forward it one hop to the pid's new home rather than dropping it. The
+        // override directory
         // (published by the victim when it packed the process) makes
         // `home_is_local` report `false` for a just-migrated pid; that is the
         // signal to forward. This is the migration analogue of OTP's proxy-process
         // forward (`erl_process.c:6460`) without a standing proxy object, and it
         // preserves FIFO (the forward enqueues onto the new home's inbox in
-        // arrival order). The `Migrate` / `MigrateRequest` arms are NOT
+        // arrival order). The `Migrate` / `MigrateRequest` arms are not
         // forwardable -- they are migration control, not process-targeted
         // delivery -- so they are excluded.
         //
-        // At N=1 (or for any un-migrated pid) the override is empty, so
-        // `home_is_local` is the pure node check and this guard never forwards --
-        // byte-identical.
+        // A single-scheduler VM has no migration override, so this guard never
+        // forwards there.
         if Self::is_forwardable_cross_sched(&signal) {
             let target = signal.target().inner().clone();
             if !self.kernel.table.home_is_local(&target) {
@@ -1084,15 +1003,14 @@ impl Scheduler {
                 }
                 return;
             }
-            // Migration mailbox-strand (K-A chunk 5d): the target's home IS this
-            // scheduler (the override names us, or the pure resolver does), but the
-            // records are NOT yet resident -- a `Migrate` handoff is in flight TO
+            // The target's home is this scheduler, but its records may not yet be
+            // resident because a `Migrate` handoff is in flight to us. The victim
             // us and lost the inbox race to this deliverable signal. The victim
-            // publishes the override (`pid -> us`) BEFORE routing the `Migrate`, so
+            // publishes the override before routing the `Migrate`, so
             // a replier could resolve us and enqueue its reply ahead of the records'
-            // arrival. Applying it now would `send` against an absent pid and DROP
+            // arrival. Applying it now would send to an absent pid and drop
             // it (the caller then waits out the gen_server:call timeout). Instead,
-            // BUFFER it: `install_migration` flushes the buffer (in arrival order)
+            // it. Buffering lets `install_migration` flush the signals in order
             // the instant the records seat, so the reply lands in the freshly
             // installed mailbox. The discriminator is precise: a buffered signal is
             // one whose target the override homes HERE but is absent -- which only
@@ -1110,11 +1028,11 @@ impl Scheduler {
         self.apply_local_cross_sched_signal(signal);
     }
 
-    /// Whether a cross-scheduler signal targets a *process* (and so can be
+    /// Whether a cross-scheduler signal targets a process and can be
     /// forwarded one hop if that process just migrated) vs. a signal that acts on
-    /// THIS scheduler regardless of any pid's residency -- migration control
+    /// this scheduler regardless of any pid's residency. Migration control
     /// (`Migrate` / `MigrateRequest`) and `AccessTimer` (routed by the arming
-    /// scheduler's home to consult ITS wheel, so its `requester` pid must NOT be
+    /// scheduler's home to consult its wheel, so its `requester` pid must not be
     /// forwarded), which are never forwarded.
     fn is_forwardable_cross_sched(signal: &CrossSchedSignal) -> bool {
         !matches!(
@@ -1125,16 +1043,15 @@ impl Scheduler {
         )
     }
 
-    /// Whether `target` is a process mid-migration TO this scheduler whose
-    /// `Migrate` handoff has not yet installed the records (multi-scheduler K-A
-    /// chunk 5d -- the migration mailbox-strand discriminator).
+    /// Whether `target` is moving to this scheduler but its records have not yet
+    /// arrived.
     ///
-    /// True iff the migration override homes `target` on THIS scheduler yet the
+    /// This is true when the migration override names this scheduler but the
     /// records are not (yet) resident in this table. The override is published by
-    /// the victim ONLY when it actually routes a `Migrate` handoff toward us, and
+    /// the victim only when it routes a `Migrate` handoff toward us, and
     /// scrubbed at process exit -- so an override entry naming this home for an
     /// absent pid is exactly "a `Migrate` for this pid is in flight to us." A
-    /// genuinely-dead pid has no override entry (exit scrubbed it), so it is NOT an
+    /// genuinely dead pid has no override entry, so it is not an
     /// inbound-migration target and the deliverable signal for it takes OTP's
     /// dead-process no-op instead of being buffered. The caller has already
     /// confirmed `home_is_local(target)` is true (the home check that gates the
@@ -1151,20 +1068,18 @@ impl Scheduler {
 
     /// Wake the scheduler that now owns `target` after a forward-on-miss re-route,
     /// so a parked new-home sibling drains the forwarded signal. The notify is the
-    /// scheduler-layer concern (the L5 transport stays sans-IO); the outbox holds
-    /// no `Notify`, so the daemon's routing closure owns the per-sibling notifies.
-    /// At N=1 there is no sibling and this is never reached.
+    /// scheduler-layer concern; the transport outbox does not own notification
+    /// handles. A single-scheduler VM never reaches this path.
     fn notify_cross_sched_home(&self, _target: &ErlPid) {
         // The per-sibling `Notify`s live in `SchedulerSet`/the daemon routing
         // closure, not on the table; a forwarded signal is on the new home's inbox
         // and will be drained at that sibling's next slot boundary regardless. An
-        // explicit wake is a latency optimisation (the same posture R2 takes for
-        // the routed-send notify), wired with the steal trigger (M2) where the
+        // explicit wake is a latency optimization, wired with the steal trigger where the
         // daemon's routing context is in scope.
     }
 
     /// Apply a cross-scheduler signal whose target is owned by *this* table
-    /// (multi-scheduler R2 + M1). The forward-on-miss guard in
+    /// The forward-on-miss guard in
     /// [`Self::apply_cross_sched_signal`] has already re-routed any signal for a
     /// just-migrated pid, so every arm here either delivers locally or no-ops on a
     /// genuinely dead pid.
@@ -1183,7 +1098,7 @@ impl Scheduler {
                 // The bare `send` skips that intercept, so a cross-scheduler
                 // io_reply (a producer stolen onto a sibling, its `user` /
                 // `standard_error` io-server replying from the primary) would land
-                // in the mailbox and NEVER resolve the producer's
+                // in the mailbox and never resolve the producer's
                 // `NativeOutcome::Trap` -- the producer hangs in `TrapWaiting` and
                 // the VM never reaches `halt` (the N>1 `-eval` io-reply hang).
                 //
@@ -1463,8 +1378,8 @@ impl Scheduler {
                 }
             }
 
-            // Observability O4a (ADR 0016): a cross-process introspection
-            // request. The drain does NOT answer it -- the snapshot values
+            // A cross-process introspection request cannot be answered here:
+            // the snapshot values
             // (call_stack / pdict / ip) live in the layer-7 `ProcessImpl`,
             // materialised only when the interpreter runs the target's slot.
             // Park it onto the target `Process`'s `pending_introspect` field and
@@ -1474,17 +1389,9 @@ impl Scheduler {
             // one variant that parks-not-applies (mirroring how OTP queues the
             // process-info request signal for the target to self-serve).
             //
-            // # N=1 note
-            //
-            // At N=1 this arm is dormant: the interpreter elides the inbox hop
-            // and parks the request onto the local target directly (the routing
-            // function returns FIRST for every pid). This arm becomes live at
-            // N>1 (R6), where it carries the request across schedulers. The
-            // reply at N>1 routes back via a mailbox `{req_ref, Result}` message
-            // (the R6 pickup); the per-request `IntrospectReply` cell is created
-            // fresh here so the serve point has a uniform delivery target. The
-            // requester-side trap that consumes a cross-scheduler reply is wired
-            // with the R6 outbox install.
+            // The local path parks the request directly. This arm carries the
+            // same request across schedulers, and the reply returns through the
+            // requester's reply slot.
             CrossSchedSignal::IntrospectRequest {
                 target,
                 requester,
@@ -1623,15 +1530,12 @@ impl Scheduler {
                 }
             }
 
-            // Observability O4d (ADR 0016): a cross-process `check_process_code`
-            // live-frame request (`soft_purge` / `purge`). Same park-not-apply
+            // A cross-process `check_process_code` live-frame request
+            // (`soft_purge` / `purge`). This has the same park-not-apply
             // shape as `IntrospectRequest` -- the per-process op is a frame scan
             // that needs the layer-7 `ProcessImpl`, served at the target's next
             // slot. The carried `module` becomes a `CheckProcessCode` introspect
             // item; the boolean verdict rides the same reply cell.
-            //
-            // Dormant at N=1 (the purge orchestrator parks onto the local target
-            // directly); live at N>1 (R6) under the purge quiesce barrier.
             CrossSchedSignal::CheckProcessCode {
                 target,
                 requester,
@@ -1662,14 +1566,14 @@ impl Scheduler {
                 }
             }
 
-            // Cross-scheduler `suspend_process` (K-A 5f): a suspender on another
-            // scheduler routed a suspend of `target`, which we own. The
+            // A suspender on another scheduler routed `suspend_process` for a
+            // target owned here. The
             // per-suspender suspend count lives on our `Process` record, so we
-            // apply it here under our `&mut` -- exactly the mutation the local
+            // apply it here under mutable owner access, matching the local
             // suspend BIF does against its own table -- and ack the boolean result
             // to the trapped requester via the shared `IntrospectReply` reply leg.
             //
-            // `unless_suspending` is resolved HERE (the count it consults is our
+            // `unless_suspending` is resolved here because its count is owner
             // state): ack `false` without incrementing when the requester already
             // suspends the target. A dead / raced-away target acks `badarg` (the
             // sync default's noproc; an async caller has already returned `true`
@@ -1706,7 +1610,7 @@ impl Scheduler {
                 self.route_introspect_reply_back(&requester, &req_ref, result);
             }
 
-            // Cross-scheduler `resume_process` (K-A 5f): the mirror of
+            // Cross-scheduler `resume_process` mirrors
             // `SuspendProcess`. Decrement the requester's count on `target`
             // (re-enqueuing it when the total hits zero); ack `true`, or `badarg`
             // when the requester holds no suspend on it (OTP's "no previous suspend
@@ -1727,11 +1631,11 @@ impl Scheduler {
                 self.route_introspect_reply_back(&requester, &req_ref, result);
             }
 
-            // Cross-scheduler on-exit suspend release (#138): a suspender that
-            // held a suspend on `target` (which we own) has EXITED on another
+            // A suspender that held a suspend on `target` has exited on another
             // scheduler; its exit path routed this fire-and-forget release. Drop
             // the dead suspender's whole nested count on `target` under our `&mut`
-            // -- the SAME `release_suspend_of` the local exit path uses -- resuming
+            // with the same `release_suspend_of` operation as the local exit path,
+            // resuming
             // `target` if its total thereby reaches zero. No ack (the suspender is
             // gone); idempotent (a target that no longer carries the suspender is a
             // no-op). This is OTP's suspend-monitor DOWN auto-resume for a target
@@ -1741,11 +1645,11 @@ impl Scheduler {
                     .release_suspend_of(suspender.inner(), target.inner());
             }
 
-            // Cross-scheduler `cancel_timer` / `read_timer` (#126): the caller's
+            // For cross-scheduler `cancel_timer` and `read_timer`, the caller's
             // process migrated away from the scheduler that armed the timer, so it
             // routed the access to us (the arming home, resolved from the ref's
-            // third id word). Consult OUR wheel under our `&mut` -- the SAME
-            // `TimerWheel::cancel` / `read` the local BIF path uses -- and reply.
+            // third id word). Consult that scheduler's wheel using the same
+            // `TimerWheel::cancel` or `read` operation as the local BIF path.
             CrossSchedSignal::AccessTimer {
                 arming_home: _,
                 timer_ref,
@@ -1802,13 +1706,12 @@ impl Scheduler {
                 }
             }
 
-            // Multi-scheduler M1: a migration REQUEST. The thief asked this
-            // (victim) scheduler to hand off `pid`. We are at a slot boundary
+            // A sibling has asked this scheduler to hand off `pid`. We are at a slot boundary
             // under our own `&mut`, so this is the lawful point to remove the
             // records. Grant iff the process is still local, eligible
             // (`is_migratable` + not port-pinned), and has a live task; otherwise
-            // silently decline (the thief re-probes -- M2). On grant we pack BOTH
-            // records, publish the override (`pid -> thief_home`) BEFORE releasing
+            // silently decline so the requester can probe again. On grant, pack both
+            // records, publish the override before releasing
             // the `&mut` so a racing send forwards correctly, and route the
             // `Migrate` handoff onto the thief's inbox.
             CrossSchedSignal::MigrateRequest {
@@ -1818,8 +1721,8 @@ impl Scheduler {
                 self.grant_migration(pid, requester_home);
             }
 
-            // Multi-scheduler M1: a migration HANDOFF. This (thief) scheduler
-            // receives the packed records and installs them under its own `&mut`.
+            // This scheduler receives a migration handoff and installs the
+            // packed records under its own mutable access.
             // The opaque payload is downcast back to the concrete
             // `MigratableProcess`; the `Process` goes into our table, the `Task`
             // into our pool (enqueued iff it was runnable). The override already
@@ -1831,8 +1734,7 @@ impl Scheduler {
         }
     }
 
-    /// Steal-on-idle trigger (multi-scheduler M2): probe siblings for backlog and
-    /// issue `MigrateRequest`s for the selected candidates.
+    /// Probe siblings for backlog and request eligible processes from a victim.
     ///
     /// Called from the `None`-from-dequeue arm of [`Self::run_one`], before the
     /// scheduler parks. Probes siblings round-robin (the bounded probe budget +
@@ -1843,11 +1745,11 @@ impl Scheduler {
     /// back to us). Pokes the victim's inbox notify so a parked victim wakes and
     /// services the requests promptly.
     ///
-    /// The records are NOT acquired this slot: the handoff is a slot-boundary
+    /// The records are not acquired this slot: the handoff is a slot-boundary
     /// exchange (request now, grant next slot, install the slot after). For an idle
     /// scheduler about to park, that two-slot latency is negligible and far cheaper
-    /// than a synchronous cross-thread lock dance. At N=1 `self.steal` is `None`,
-    /// so this is a no-op and the suite stays byte-identical.
+    /// than synchronizing mutable scheduler state across threads. With no
+    /// siblings, `self.steal` is `None` and this is a no-op.
     ///
     /// [`StealState::probe_for_victim`]: crate::migration::StealState::probe_for_victim
     pub(crate) fn try_steal_on_idle(&mut self) {
@@ -1884,39 +1786,37 @@ impl Scheduler {
             };
             self.kernel.table.route_migration_to(victim_home, request);
         }
-        // Poke the victim so it wakes and services the requests within one loop
-        // trip rather than the full park interval (the M2 wakeup poke).
+        // Poke the victim so it services the request without waiting for its
+        // normal park interval.
         if let Some(steal) = &self.steal {
             steal.notify_home(victim_home);
         }
     }
 
-    /// Periodic push-rebalance trigger (multi-scheduler M5): an over-full
-    /// scheduler proactively pushes its tail toward the shortest sibling.
+    /// Push work from an over-full scheduler toward its shortest sibling.
     ///
-    /// This is the PUSH complement to [`Self::try_steal_on_idle`]'s pull. Steal
-    /// fires only from the idle arm, so a scheduler whose siblings NEVER idle
-    /// (a fast consumer always fed by a co-located producer) never has its backlog
-    /// pulled away (the M4 `fairness_producer_consumer` starvation trigger). This
+    /// This complements [`Self::try_steal_on_idle`]'s pull. Stealing
+    /// fires only from the idle arm, so busy siblings cannot pull this scheduler's
+    /// backlog away. This
     /// trigger, fired on the [`REBALANCE_INTERVAL_SLOTS`] cadence from `run_one`'s
     /// epilogue, drains that backlog: when this scheduler's run queue is over-full
     /// relative to its shortest sibling (by more than [`PUSH_IMBALANCE_WATERMARK`]),
     /// it sheds a bounded batch of its lower-priority tail toward that sibling.
     ///
-    /// Unlike steal -- where the thief asks the victim to pack via a
+    /// Unlike stealing, where the thief asks the victim to pack via a
     /// `MigrateRequest` round-trip (only the victim can lawfully remove the records
-    /// from ITS `&mut` tables) -- the push initiator is the over-full scheduler
-    /// itself, which OWNS the records. So it packs DIRECTLY under its own `&mut` and
+    /// from its mutable tables), the push initiator owns the records. It packs
+    /// directly under its own mutable access and
     /// routes one `Migrate` handoff per candidate via
     /// [`Self::pack_and_route_migration`]. The same
     /// record-move as steal, one fewer hop.
     ///
-    /// The steal-cooldown recency pin (shared with M2) is honoured here so a
+    /// The shared steal-cooldown pin keeps a
     /// just-arrived process is not immediately pushed back out -- the
     /// `pack_and_route_migration` callee does not check it (the pull path checks it
     /// in `grant_migration` before calling through), so this trigger checks it per
-    /// candidate before packing and re-enqueues a cooled-down one. At N=1
-    /// `self.steal` is `None`, so this is a no-op and the suite stays byte-identical.
+    /// candidate before packing and re-enqueues a cooled-down one. With no
+    /// siblings, `self.steal` is `None` and this is a no-op.
     ///
     /// [`REBALANCE_INTERVAL_SLOTS`]: crate::migration::REBALANCE_INTERVAL_SLOTS
     /// [`PUSH_IMBALANCE_WATERMARK`]: crate::migration::PUSH_IMBALANCE_WATERMARK
@@ -1952,7 +1852,7 @@ impl Scheduler {
                 self.requeue_declined_steal(&key);
                 continue;
             }
-            // Steal-cooldown guard (shared with M2 anti-thrash 2): do not push a
+            // Do not push a process that arrived within the cooldown window;
             // process that arrived here within STEAL_COOLDOWN_SLOTS -- it is
             // pinned-by-recency so the push cannot ping-pong it straight back out.
             // The push probe's `Stealer::steal` already popped its run-queue token,
@@ -1978,12 +1878,12 @@ impl Scheduler {
     }
 
     /// Evacuate this scheduler's movable resident processes onto online
-    /// schedulers when it has gone OFFLINE (`schedulers_online` reduced below
+    /// schedulers when it has gone offline (`schedulers_online` reduced below
     /// this scheduler's id) -- the substrate half of
     /// `system_flag(schedulers_online, M)`.
     ///
     /// OTP's `erts_set_schedulers_online` suspends a surplus scheduler and
-    /// *evacuates* its run queue onto an online run queue so no process is
+    /// evacuates its run queue onto an online run queue so no process is
     /// stranded on the inactive scheduler (`erl_process.c`, `evacuate_run_queue`
     /// then `check_balance`). DREAM's run-queue entry is only a pid -- the
     /// `Process` and `Task` records live in this scheduler's tables. Waiting
@@ -2005,7 +1905,7 @@ impl Scheduler {
     /// `online` is the current online count (`>= 1`, always at least the
     /// primary). Inert at `N == 1` / un-wired (no cross-scheduler outbox: a
     /// process cannot be routed anywhere), where a scheduler is never offline.
-    /// Unlike the steal / push paths this is NOT gated on `steal_enabled`: an
+    /// Unlike the steal and push paths, this is not gated on `steal_enabled`: an
     /// offline scheduler must shed its work regardless of whether opportunistic
     /// stealing is enabled for the run (serving disables steal but still honours
     /// `schedulers_online`).
@@ -2016,7 +1916,7 @@ impl Scheduler {
         if self.kernel.table.cross_sched_home().is_none() {
             return;
         }
-        // Snapshot every movable resident BEFORE mutating (packing removes
+        // Snapshot every movable resident before mutating because packing removes
         // records). Task-less native/system placeholders cannot execute BEAM on
         // another scheduler and are deliberately retained. Filtering here also
         // avoids removing and reinstalling a declined task-less record on every
@@ -2047,17 +1947,7 @@ impl Scheduler {
         }
     }
 
-    /// Grant a migration request under the victim's `&mut` (multi-scheduler M1).
-    ///
-    /// Packs the process + task, publishes the override, and routes the handoff
-    /// to the thief. A no-op (silent decline) when the pid is not local, not
-    /// eligible (`Process::is_migratable` is false, or the process owns a port --
-    /// the scheduler-level port pin), or has no live task. The override publish
-    /// and the record removal happen in this one `&mut` window, so a send that
-    /// races the migration either sees the old home (and forward-on-miss recovers)
-    /// or the new home (direct delivery) -- never a torn state where the pid is in
-    /// neither table with no override.
-    /// Whether `pid` owns state that is bound to THIS scheduler and therefore
+    /// Whether `pid` owns state that is bound to this scheduler and therefore
     /// must not migrate -- OTP's `ERTS_RUNQ_BOUND_FLAG` analogue.
     ///
     /// Port owners stay with their per-scheduler `PortTable`. A transient apply
@@ -2067,12 +1957,8 @@ impl Scheduler {
     /// also stays local because a `remove` verdict clears process trace flags
     /// through this scheduler's `ProcessTable`.
     ///
-    /// **Sockets are NOT pinned here** (R6 serving scaler, 2026-07-01 -- the
-    /// inet/UDP/TLS arms were removed). The earlier socket pin was an
-    /// over-conservative v0.6 mitigation: it assumed a socket's reader task and
-    /// `prim_inet:async_accept/2` completion routing were bound to the origin
-    /// scheduler. They are not. There is ONE shared multi-thread tokio runtime
-    /// (`daemon_cmd.rs`); scheduler threads only `Handle::enter()` it, so no
+    /// Sockets are not pinned here. There is one shared multi-thread Tokio runtime;
+    /// scheduler threads only enter it, so no
     /// scheduler owns an I/O driver, and every reader/accept/recv future is
     /// `handle.spawn`ed onto that shared runtime independent of any scheduler.
     /// Active-mode delivery (`socket_delivery_registry`) and async-accept
@@ -2083,18 +1969,24 @@ impl Scheduler {
     /// already pinned by [`Process::is_migratable`] (status `!= TrapWaiting`),
     /// which `grant_migration` ANDs in. So connection handlers now redistribute
     /// across schedulers -- the mechanism that lets per-connection serving work
-    /// scale off the acceptor scheduler. Validated by the `cluster` +
-    /// `liveview_deep_wire` serving acceptance (no lost delivery under real
-    /// cross-scheduler migration). See `docs/perf/experiments/scheduler-socket-pin.md`.
+    /// scale beyond the acceptor scheduler. See
+    /// `docs/perf/experiments/scheduler-socket-pin.md` for the supporting analysis.
     fn holds_scheduler_local_state(&self, pid: &ErlPid) -> bool {
         self.io.port_table.any_owned_by(pid)
             || apply_result_routes_pin_pid(&self.io.apply_result_routes, pid)
     }
 
+    /// Grant a migration request while holding the victim scheduler's state.
+    ///
+    /// This packs the process and task, publishes the new owner, and routes the
+    /// handoff. It silently declines when the process is absent, ineligible,
+    /// scheduler-bound, inside the migration cooldown, or has no executable task.
+    /// Publishing the override in the same mutable window as record removal lets
+    /// racing sends resolve either the old owner with forwarding or the new owner.
     fn grant_migration(&mut self, pid: DreamPid, requester_home: usize) {
         let key = pid.inner().clone();
-        // A declined MigrateRequest must NOT strand the process. The thief's steal
-        // probe used `Stealer::steal()` to *select* this candidate, which pops the
+        // A declined request must not strand the process. The thief's steal
+        // probe used `Stealer::steal()` to select this candidate, which pops the
         // pid's token off this scheduler's run-queue deque. If we then decline (pin
         // / cooldown / ineligible), the records are still in our tables but the
         // run-queue token is gone -- the process would never be scheduled again.
@@ -2111,10 +2003,10 @@ impl Scheduler {
             self.requeue_declined_steal(&key);
             return;
         }
-        // Steal-cooldown guard (multi-scheduler M2 anti-thrash 2): a task that
+        // A task that
         // migrated here within STEAL_COOLDOWN_SLOTS is pinned-by-recency -- refuse
         // to hand it straight back, breaking the steal-back ping-pong. Checked
-        // BEFORE packing the lifecycle record (the process never leaves the table
+        // before packing the lifecycle record; the process never leaves the table
         // on this path) and re-enqueued so the stolen token is restored.
         if let Some(t) = self.pool.get_task(&key)
             && let Some(migrated_at) = t.migrated_at_slot
@@ -2192,14 +2084,14 @@ impl Scheduler {
         self.kernel.table.route_migration_to(dest_home, signal);
         // Wakeup poke: nudge the destination's inbox notify so a parked destination
         // wakes and drains the handoff within one loop trip instead of the full park
-        // interval (M2 wired the poke M1 left a stub). A missed poke costs at most
+        // interval. A missed poke costs at most
         // one park interval, never a hang -- the bounded-latency posture.
         if let Some(steal) = &self.steal {
             steal.notify_home(dest_home);
         }
     }
 
-    /// Restore the run-queue token a declined steal removed (multi-scheduler M2).
+    /// Restore the run-queue token removed while selecting a migration candidate.
     ///
     /// The thief's steal probe pops a candidate's token off this scheduler's
     /// run-queue deque (`Stealer::steal`) to *select* it; if the resulting
@@ -2231,7 +2123,7 @@ impl Scheduler {
         }
     }
 
-    /// Install a migrated process under the thief's `&mut` (multi-scheduler M1).
+    /// Install a migrated process in the destination scheduler.
     ///
     /// Downcasts the opaque payload back to the concrete `MigratableProcess`,
     /// seats the `Process` in this table and the `Task` in this pool, and enqueues
@@ -2239,10 +2131,9 @@ impl Scheduler {
     /// here (the victim published it), so this scheduler is now the authoritative
     /// home.
     fn install_migration(&mut self, payload: dreamvm_resources::cross_sched::MigratePayload) {
-        // Fault-injection seam (test-only, compiled OUT in the default build via the
-        // `fault-inject` feature): stall the thief BEFORE it seats the records,
+        // The fault-injection build can stall before the destination seats the records,
         // stretching the transit window during which the process is resident in
-        // NEITHER table (packed off the victim, not yet installed here). A racing
+        // neither table (packed off the victim, not yet installed here). A racing
         // reply + wake must be buffered / forwarded and flushed correctly across this
         // widened gap.
         #[cfg(feature = "fault-inject")]
@@ -2262,12 +2153,12 @@ impl Scheduler {
         } = *records;
         let key = pid.into_inner();
         self.kernel.table.install_migrated(key.clone(), *process);
-        // Stamp the install slot so the M2 steal-cooldown guard keeps this
+        // Stamp the install slot so the steal-cooldown guard keeps this
         // freshly-arrived process pinned-by-recency (it cannot be re-stolen for
         // STEAL_COOLDOWN_SLOTS), breaking the steal-back ping-pong.
         self.pool
             .install_migrated(key.clone(), *task, runnable, self.slot_clock);
-        // Migration mailbox-strand flush (K-A chunk 5d): any deliverable signal
+        // Flush deliverable signals that raced ahead of this migration handoff.
         // that raced ahead of this handoff (a reply the replier routed to us the
         // instant the override named us, before the records arrived) was buffered
         // in `pending_migration_arrivals` rather than dropped against the absent
@@ -2295,7 +2186,7 @@ impl Scheduler {
         // payload is safe in the producer regardless; ingest it now that the
         // records are seated + queue a wakeup, so a parked receiver whose message
         // raced the handoff is delivered-to and woken rather than stranded. The
-        // directory home only refreshes at THIS install, so ingesting on arrival is
+        // directory home only refreshes at this install, so ingesting on arrival is
         // what closes the stale-home Wake window. Idempotent (an empty producer is a
         // no-op; the wakeup gates on status).
         let ingested_arrival = self.kernel.table.ingest_with_activity(&key);
@@ -2321,24 +2212,17 @@ impl Scheduler {
         if needs_wake && !dreamvm_resources::fault_inject::swallow_migration_wakes() {
             self.kernel.table.pending_wakeups.push(key);
         }
-        // M2: count the migration (the fairness oracle asserts a bounded ceiling;
-        // a livelocking steal policy would blow it).
+        // Count migrations so fairness checks can detect a livelocking policy.
         self.env
             .migration_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    // -----------------------------------------------------------------------
-    // drain_host_ops -- erly-host NodeSubstrate effect drain (ADR 0015 C2)
-    // -----------------------------------------------------------------------
-
     /// Drain the [`HostOp`] effect channel and apply every queued op under the
     /// scheduler's `&mut ProcessTable`.
     ///
-    /// This is the scheduler-side half of the two-half `NodeSubstrate` split
-    /// (ADR 0015). The erly host drive task (C3) runs as a tokio task and
-    /// therefore cannot hold `&mut ProcessTable` (ADR 0014: one table per
-    /// scheduler, by value, never shared). Each state-mutating
+    /// The host drive task runs on Tokio and therefore cannot hold mutable
+    /// process-table state. Each state-mutating
     /// `NodeSubstrate` op becomes a typed [`HostOp`] queued in the process
     /// kernel. This drain applies it on the scheduler thread, where the mutable
     /// process table is available.
@@ -2357,7 +2241,7 @@ impl Scheduler {
     ///   `unregister_name`.
     /// - [`HostOp::TerminateLocal`] -> `exit_process(_, Normal)` for a `None`
     ///   reason (orderly teardown), or `exit_process(_, Abnormal(reason))` for a
-    ///   `Some(term)` reason (the P2 exit-to-peers panic path).
+    ///   `Some(term)` reason.
     /// - [`HostOp::Monitor`] / [`HostOp::Demonitor`] -> the local monitor
     ///   primitives / the remote dist-monitor queues.
     /// - [`HostOp::Link`] / [`HostOp::Unlink`] -> `link` / `unlink`.
@@ -2376,37 +2260,14 @@ impl Scheduler {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // drive_rust_hosts -- supervised erly host mailbox forwarding (ADR 0015)
-    // -----------------------------------------------------------------------
-
-    /// Drive every installed supervised host's mailbox once, then reap any host
-    /// whose process has exited.
-    ///
-    /// This is the scheduler-side half of the ADR 0015 host seam that lets a
-    /// `gen_server:call(file_server_2, Req)` complete under the normal run
-    /// loop. A DREAM caller's call enqueues a `'$gen_call'` envelope into the
-    /// host's `ProcessTable` mailbox (via name resolution + `ProcessTable::send`);
-    /// `DriveRustProcess::drive` flushes that mailbox through the host's
-    /// `handle_message`, which forwards the envelope to the host's tokio drive
-    /// task. The task serves the request and pushes a `HostOp::Reply`, which the
-    /// adjacent `drain_host_ops` delivers into the caller's mailbox. Without
-    /// this drive the envelope would sit in the host mailbox forever and the
-    /// caller would hang -- the exact reason `file_server_2` never booted
-    /// end-to-end before the host registry landed.
-    ///
-    /// Ordered alongside `drain_host_ops` in the `run_one` prologue. Empty for
-    /// every scheduler that installs no host, so this is a no-op there.
-    /// Convert every pending SIGNAL in each installed native host's signal
-    /// queue into a mailbox message (or an exit) -- the non-interpreter analog
-    /// of `dreamvm_interp::drain_signals` (v0.8 C1).
+    /// Convert pending signals for installed native hosts into messages or exits.
     ///
     /// A native `RustProcess` runs no bytecode, so nothing drives its signal
     /// queue on its own: without this, a monitor `DOWN` (a supervised child's
     /// crash) or a linked `EXIT` delivered to a supervised host would sit in its
     /// signal queue forever and never reach `handle_message`. This mirrors the
-    /// per-signal handling the interpreter's `LoopRec` drain performs (and the
-    /// ADR-0015 conformance harness reproduces): a `Down` becomes the OTP
+    /// per-signal handling the interpreter's `LoopRec` drain performs: a `Down`
+    /// becomes the OTP
     /// `{'DOWN', Ref, process, Object, Reason}` message (gated on the monitor
     /// still being live), a trapped `Exit` becomes `{'EXIT', From, Reason}` (or
     /// kills a non-trapping host), and `Monitor` / `Link` bookkeeping signals are
@@ -2427,6 +2288,12 @@ impl Scheduler {
         self.kernel.drain_native_process_signals(pid);
     }
 
+    /// Drive every installed native host's mailbox once, then reap exited hosts.
+    ///
+    /// A call to a native host first enters its process mailbox. Driving the
+    /// host forwards that message to its asynchronous handler, whose resulting
+    /// [`HostOp`] is applied by [`Self::drain_host_ops`]. This runs alongside the
+    /// host-op drain in the slot prologue and is a no-op when no hosts are installed.
     pub(super) fn drive_rust_hosts(&mut self) {
         if self.kernel.rust_hosts_is_empty() {
             return;
@@ -2532,67 +2399,26 @@ impl Scheduler {
         }
     }
 
-    /// Drive the installed native hosts once, in isolation, for the R3
-    /// drive-pass diagnostic bench (`benches/drive_pass.rs`). Not part of the
-    /// stable API; it only exists so the bench can time the drive pass without
-    /// the rest of `run_one`. Behaviour is identical to the per-slot call.
+    /// Drive the installed native hosts once for the diagnostic drive-pass bench.
+    ///
+    /// This hidden helper lets `benches/drive_pass.rs` measure the same host pass
+    /// used by a scheduler slot without including the rest of [`Self::run_one`].
     #[doc(hidden)]
     pub fn drive_rust_hosts_for_bench(&mut self) {
         self.drive_rust_hosts();
     }
 
-    // -----------------------------------------------------------------------
-    // drain_substrate_queries -- authoritative-read hatch (ADR 0015 C10)
-    // -----------------------------------------------------------------------
-
-    /// Drain the [`SubstrateQuery`] request channel and answer each query under
-    /// the scheduler's `&mut ProcessTable`, replying over the query's one-shot.
-    ///
-    /// This is the scheduler-side half of the authoritative-read hatch (ADR
-    /// 0015 C10): the request/reply mirror of [`Self::drain_host_ops`]. The
-    /// push-only `HostOp` channel cannot answer a host's `is_process_alive` /
-    /// `whereis` for an arbitrary pid/name -- those need a *read* of the
-    /// authoritative table the tokio host task cannot hold (ADR 0014). The
-    /// global host therefore sends a [`SubstrateQuery`] carrying a one-shot
-    /// reply `Sender` and blocks its drive-task thread on the receiver; this
-    /// drain reads the table here, on the scheduler thread, and fills the
-    /// reply. Because the answerer (this thread) is distinct from the blocked
-    /// host thread, there is no deadlock -- the same cross-thread handshake the
-    /// `HostOp` effect channel uses, just bidirectional.
-    ///
-    /// Called at slot entry from [`Self::run_one`], immediately after
-    /// `drain_host_ops`. This provides effect-before-query ordering when both
-    /// operations apply on this scheduler. A query alone still cannot order an
-    /// effect routed to another scheduler; callers needing that relationship
-    /// first wait for the applied-quiescence marker shared by the scheduler set.
-    /// Non-blocking: `try_recv` returns immediately on an empty channel, which
-    /// is every slot until a query host drives it.
-    ///
-    /// # The query -> primitive mapping
-    ///
-    /// - [`SubstrateQuery::IsProcessAlive`] -> `ProcessTable::is_alive(pid)` for
-    ///   a local pid; `true` for a non-local pid (the owning node is
-    ///   authoritative for remote liveness, the `global:where/1` contract). A
-    ///   dropped reply receiver (the host gave up / shut down) is a benign
-    ///   no-op.
-    /// - [`SubstrateQuery::Whereis`] -> `ProcessTable::whereis_name(name)`,
-    ///   resolved to a pid (or `None` for an unregistered / non-pid name).
-    /// - [`SubstrateQuery::BreakInfo`] -> `Scheduler::render_break_info(kind)`,
-    ///   walking the live tables to render the ERTS break-menu state dump (the
-    ///   `p`/`i`/`l`/`d`/`D`/`k` keys). See `break_info.rs`.
-    ///
-    /// Pid-scoped queries route through the same residency resolver as process
-    /// signals. Node-scoped queries remain on the receiving scheduler; the
-    /// process-derived variants need explicit sibling aggregation before they
-    /// can claim complete node-wide results at `N > 1`.
     /// Run queued child factories and cleanup requests under `&mut Scheduler`.
     ///
-    /// The `&mut Scheduler` sibling of [`Self::drain_substrate_queries`]: a
-    /// Rust hosts cannot hold `&mut Scheduler`, so they push a
-    /// [`crate::SpawnChildRequest`] and wait off-thread. Successful factories
-    /// return an armed child lease; cleanup requests reap leases that were not
-    /// claimed. Requests are collected first so the channel borrow is released
-    /// before each factory runs against `&mut self`.
+    /// Rust hosts cannot borrow the scheduler, so they enqueue a
+    /// [`crate::SpawnChildRequest`] and wait off-thread. The drain takes the
+    /// complete queued batch before invoking a factory, releasing the receiver
+    /// borrow while the factory holds `&mut self`.
+    ///
+    /// Spawn requests run in queue order and return an armed child lease. A
+    /// factory panic becomes [`crate::ChildFactoryPanic`] for the waiting host;
+    /// it does not unwind through the scheduler thread. Reap requests cancel a
+    /// pending fiber bootstrap before terminating the unclaimed child.
     pub(super) fn drain_spawn_child_requests(&mut self) {
         // Collect first: a factory takes `&mut Scheduler`, so the kernel must
         // release its receiver borrow before the factory runs.
@@ -2609,15 +2435,9 @@ impl Scheduler {
                     continue;
                 }
             };
-            // Run the factory under catch_unwind: a panicking child factory is a
-            // child-START failure delivered to the waiting supervisor, NEVER a
-            // scheduler-thread death (the P-family rule -- the scheduler survives
-            // everything a child does, exactly as `RustProcessHost::drive`
-            // isolates a panicking process body). `AssertUnwindSafe` is sound for
-            // the same reason it is there: the panic tears the half-spawned child
-            // down and the scheduler continues; no observer sees a torn `T`. The
-            // `CaughtDispatch` guard tells the daemon panic hook this panic is
-            // being isolated, so it skips the VM-crash banner.
+            // A child factory is an isolation boundary. Convert its panic into a
+            // typed start failure instead of unwinding through the scheduler.
+            // `CaughtDispatch` tells the panic hook that this unwind is contained.
             let result = {
                 let _caught = dreamvm_resources::CaughtDispatch::new();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| factory(self)))
@@ -2635,6 +2455,20 @@ impl Scheduler {
         }
     }
 
+    /// Answer queued substrate queries under scheduler-owned state.
+    ///
+    /// Host tasks cannot read a process table directly. They enqueue a
+    /// [`SubstrateQuery`] with a reply channel, and this drain applies it on the
+    /// scheduler thread after [`Self::drain_host_ops`]. That order makes an
+    /// earlier host effect visible to a later query when both resolve to this
+    /// worker. Cross-worker ordering requires the scheduler-set quiescence
+    /// fence.
+    ///
+    /// Pid-scoped queries use the same residency resolver as process signals.
+    /// A query for an inbound migration target waits with the handoff; a query
+    /// routed to another owner leaves this scheduler's batch. Node-wide query
+    /// variants perform their own sibling fan-out and merge. A dropped reply
+    /// receiver is benign because the caller no longer needs the answer.
     pub(super) fn drain_substrate_queries(&mut self) {
         for mut query in self.kernel.take_queries() {
             let process_target = query.process_target().cloned();
@@ -2778,13 +2612,13 @@ impl Scheduler {
                 // `am_kill` from init). Reply whether the target was alive.
                 let _ = reply.send(self.kill_process_from_break(&pid));
             }
-            // --- typed introspection reads (E3, the off-VM twin) --------
+            // Typed introspection reads for off-VM callers.
             //
             // An off-VM caller cannot read the scheduler-owned ProcessTable
             // in place, so it round-trips here; we answer under `&mut self`
             // on the scheduler thread. Each mirrors the on-scheduler `Env`
             // read of the same name (`dreamvm_bif_traits::Env`), reading the
-            // SAME table / node-pool source so the two twins never diverge.
+            // same table and node-pool sources as their on-scheduler counterparts.
             SubstrateQuery::Registered { reply } => {
                 let _ = reply.send(self.kernel.table.registered_atoms());
             }
@@ -2855,8 +2689,7 @@ impl Scheduler {
                 }
             }
 
-            // Bind `name` -> `pid` in the scheduler's OWN name table (closing
-            // the disjoint-name-table gap, ADR 0015 step 2). A duplicate
+            // Bind `name` to `pid` in the scheduler's name table. A duplicate
             // registration (name taken / pid already named) is a host-side
             // logic error; the table returns Err and we drop it -- the host's
             // `spawn_local_named` already recorded the name in its snapshot, so
@@ -3009,8 +2842,7 @@ impl Scheduler {
 
             // Reply to an inbound SPAWN_REQUEST (erpc): route onto the existing
             // `pending_dist_spawn_req_replies` queue the daemon flushes as a
-            // DOP_SPAWN_REPLY wire frame. Inert for file_server_2; load-bearing
-            // for the erpc host (ADR 0015 C9).
+            // DOP_SPAWN_REPLY wire frame.
             //
             // The requester pid is threaded through
             // `NodeSubstrate::reply_spawn_request(request_ref, requester, ...)`
@@ -3186,7 +3018,7 @@ impl Scheduler {
                 ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
             }
 
-            // Off-VM `eval` (v0.8 C3, R4): register the channel alias and spawn a
+            // Off-VM `eval`: register the channel alias and spawn a
             // crash-isolated, BEAM-visible runner. See `apply_host_eval`.
             HostOp::Eval {
                 alias,
@@ -3204,7 +3036,7 @@ impl Scheduler {
             // See `apply_host_cancel_channel_alias`.
             HostOp::CancelChannelAlias { alias } => self.apply_host_cancel_channel_alias(alias),
 
-            // Off-VM gen_call (v0.8 C3): register the reply channel alias and send
+            // Off-VM gen_call: register the reply channel alias and send
             // the '$gen_call' envelope to the server. See `apply_host_call`.
             HostOp::Call {
                 alias,
@@ -3221,7 +3053,7 @@ impl Scheduler {
         }
     }
 
-    /// Dispatch a [`HostOp::Call`] (the off-VM direct-wire `Node::call`, v0.8 C3).
+    /// Dispatch an off-VM [`HostOp::Call`] from `Node::call`.
     ///
     /// Pops the reply sender the [`EvalHandle`](dreamvm_node_substrate::EvalHandle)
     /// deposited under `alias`, registers it as a channel alias (so the server's
@@ -3342,7 +3174,7 @@ impl Scheduler {
         }
     }
 
-    /// Dispatch a [`HostOp::Eval`] (the off-VM `eval` primitive, v0.8 C3).
+    /// Dispatch an off-VM [`HostOp::Eval`].
     ///
     /// Pops the [`CompletionSender`](dreamvm_process::CompletionSender) the
     /// [`EvalHandle`](dreamvm_node_substrate::EvalHandle) deposited under `alias`
@@ -3368,7 +3200,7 @@ impl Scheduler {
             // The caller cancelled before the drain: no reply route to register.
             return;
         };
-        // Register the channel alias (A3/R1): the runner's `{Ref, Outcome}` routes
+        // Register the channel alias so the runner's `{Ref, Outcome}` routes
         // to this off-VM caller. Taking the sender later IS the unregister.
         self.kernel.table.insert_channel_alias(alias.clone(), sender);
 
@@ -3522,7 +3354,7 @@ impl Scheduler {
             self.deliver_apply_outcome(route, undef);
             return;
         };
-        // Autoload the defining module BEFORE resolving the wire-decoded fun:
+        // Autoload the defining module before resolving the wire-decoded fun:
         // resolution needs the lambda's `MakeFun3` in the loaded module. Embedded
         // mode keeps the no-autoload contract (caller pre-loads).
         if self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
@@ -3601,7 +3433,7 @@ impl Scheduler {
             // OTP's apply of an absent M:F/arity raises `{undef, [{M, F, Args,
             // []}]}` (the same shape the spawn path builds); `catch` wraps it as
             // `{'EXIT', Reason}`. The trace names the target so a native caller
-            // (the C4 import boundary) can classify a stale target structurally.
+            // can classify a stale target structurally.
             let (reason, stacktrace) =
                 self.build_undef_exception(&module_idx, &function_idx, &args);
             match route {
@@ -3626,7 +3458,7 @@ impl Scheduler {
         };
 
         // Spawn the transient applier and register its one-shot result route
-        // BEFORE it can run (the spawn only enqueues a Task; it is dequeued on a
+        // before it can run (the spawn only enqueues a Task; it is dequeued on a
         // later slot, by which time the route is in place).
         let applier_pid = self.spawn_module_arc(
             module_arc,
@@ -3666,7 +3498,7 @@ impl Scheduler {
         } = intent;
 
         // ETF-encode the follow-on payload (the `trace/5` args) for cross-slot
-        // storage in the route. Encode BEFORE consuming the VM terms for the
+        // storage in the route. Encode before consuming the VM terms for the
         // `enabled/3` args below.
         let (Ok(state_etf), Ok(tag_etf), Ok(term_etf), Ok(opts_etf)) = (
             dreamvm_etf::dream_to_etf_unindexed(&state),
@@ -3947,7 +3779,7 @@ impl Scheduler {
     }
 
     /// Deliver an eval runner's outcome `{Ref, Outcome}` through its channel
-    /// alias to the waiting off-VM caller (v0.8 C3). Taking the channel alias IS
+    /// alias to the waiting off-VM caller. Taking the channel alias is
     /// the unregister, so a runner that finishes after cancellation (which
     /// already took the alias) drops silently -- BEAM-faithful reply-to-a-spent-
     /// alias hygiene. Clears the `eval_runners` bookkeeping for a normally
@@ -3993,7 +3825,7 @@ impl Scheduler {
     /// resumes the suspended get_until loop.
     ///
     /// The message must be heap-independent: the device reads it on a LATER slot,
-    /// after this slot's process arena may have collected (the same C4 escape the
+    /// after this slot's process arena may have collected (the same escape the
     /// message-send seam makes -- `Mailbox::push` stores the term verbatim, so
     /// the caller owns the off-heaping).
     fn deliver_apply_result(&mut self, device_pid: ErlPid, token: u64, result: Term) {
@@ -4393,8 +4225,8 @@ impl Scheduler {
             }
             HostMonitorTarget::Name(name) => {
                 // Local registered name (the seam's MonitorTarget::Name is
-                // always local -- remote named monitoring is a distribution op,
-                // not a substrate op). ADR 0015 C10 / C5 GAP 2: the DOWN object
+                // always local; remote named monitoring is a distribution op,
+                // not a substrate op). The DOWN object
                 // for a name-target monitor is `{Name, node()}`, not the
                 // resolved pid, and an unregistered name fires a synchronous
                 // `DOWN(noproc)` (OTP `erts_monitor` resolves the name at
@@ -4442,29 +4274,12 @@ impl Scheduler {
 
     /// Apply a batch of [`DistEvent`]s to the local `ProcessTable`.
     ///
-    /// This is the scheduler-drain half of the task-#5 collect+apply split.
-    /// The dist coordinator calls `collect_dist_events` to push events onto a
-    /// `DistInboxSender` without touching the `ProcessTable`; the scheduler
-    /// calls this method at slot entry (chunk 3+) to perform all `ProcessTable`
-    /// mutations.
+    /// The distribution coordinator collects events without mutable access to
+    /// the process table. `drain_dist_inbox` calls this method at the
+    /// scheduler boundary where those process mutations are legal. Replies that
+    /// require wire I/O are queued for the distribution owner to send.
     ///
-    /// At chunk 2 this method was also called directly by the node coordinator's
-    /// `poll_all` compatibility path via `process_table_mut()`. In chunk 3 the
-    /// primary call site moves to `Self::drain_dist_inbox` (slot entry).
-    /// The `&mut ProcessTable` compat path in `DreamNode::poll_all` remains
-    /// as bridge state until chunk 4 removes it.
-    ///
-    /// # Q1 -- noproc MONITOR_P_EXIT reply
-    ///
-    /// When a `MonitorP` event finds the target pid absent, OTP replies with
-    /// `DOP_MONITOR_P_EXIT reason=noproc` (`dist.c:2379-2412`). The scheduler
-    /// cannot send wire-level control messages directly (no socket handle). At
-    /// chunk 2, `apply_events_to_table` in `dreamvm-distribution` (layer 8)
-    /// still handles the noproc reply in the `route_events` path. This method
-    /// handles only the pure `ProcessTable` mutations; noproc reply generation
-    /// via the scheduler-only path is deferred to chunk 4.
-    ///
-    /// # Q3 -- DEMONITOR_P async window
+    /// # Asynchronous demonitoring
     ///
     /// OTP also has an async window between a peer sending `DEMONITOR_P` and
     /// the target draining the signal (demonitor is async at the target's
@@ -4606,7 +4421,7 @@ impl Scheduler {
                         // so the remote `monitor/2` resolves instead of hanging.
                         // Park the reply; the daemon drains it via
                         // `take_pending_dist_replies` and routes it through
-                        // `DreamNode::send_monitor_p_exit_noproc` (Q1, chunk 4a).
+                        // `DreamNode::send_monitor_p_exit_noproc`.
                         let peer_node = by.inner().node().as_str().to_owned();
                         self.io.pending_dist_replies.push(NoprocReply {
                             peer_node,
@@ -4710,10 +4525,8 @@ impl Scheduler {
                         proc.push_signal(signal);
                         self.kernel.table.pending_wakeups.push(key.clone());
                         if id != 0 {
-                            // UNLINK_ID_ACK reply: generated by the layer-8 path
-                            // (`apply_events_to_table`). The scheduler-only path
-                            // (chunk 3+) will queue the reply. For now it is
-                            // handled by the route_events fallback (Q2 compat).
+                            // The distribution owner is responsible for the
+                            // corresponding UNLINK_ID_ACK wire reply.
                         }
                     }
                 }
@@ -4956,9 +4769,7 @@ impl Scheduler {
                 // NodeUp -- deliver {nodeup, Node} / {nodeup, Node, Info} to
                 // every process whose monitor_nodes_count is non-zero.
                 //
-                // This is the scheduler-side counterpart of the deleted
-                // `DreamNode::drain_pending_nodeups` (task #5 chunk 3b):
-                // the node coordinator pushes DistEvent::NodeUp when a peer
+                // The node coordinator pushes `DistEvent::NodeUp` when a peer
                 // joins, and the scheduler fan-out fires at slot entry.
                 //
                 // OTP citation: `net_kernel.erl::mark_nodeup_send` fans
@@ -4975,8 +4786,8 @@ impl Scheduler {
                         &mut self.kernel.table,
                         &self.env.atom_table,
                     );
-                    // ADR 0015 C11: also forward the event into the net_kernel
-                    // host's mailbox (additive; a no-op when no host is
+                    // Also forward the event into the net_kernel host's mailbox;
+                    // this is a no-op when no host is
                     // registered).
                     forward_node_event_to_net_kernel(
                         &node,
@@ -4991,10 +4802,8 @@ impl Scheduler {
                 // (local-origin monitors), and {nodedown, Node} deliveries
                 // (monitor_nodes subscribers).
                 //
-                // This is the scheduler-side counterpart of the deleted
-                // `DreamNode::nodedown_fanout` / `deliver_nodedown_to_subscribers`
-                // (task #5 chunk 3b): the node coordinator pushes
-                // DistEvent::NodeDown when a peer drops, and the scheduler
+                // The node coordinator pushes `DistEvent::NodeDown` when a peer
+                // drops, and the scheduler
                 // applies all three delivery categories at slot entry.
                 //
                 // OTP citation: `erts/emulator/beam/dist.c::erts_do_net_exits`;
@@ -5017,7 +4826,7 @@ impl Scheduler {
                         &mut self.kernel.table,
                         &self.env.atom_table,
                     );
-                    // ADR 0015 C11: forward the nodedown into the net_kernel
+                    // Forward the nodedown into the net_kernel
                     // host's mailbox carrying the wire-level cause atom (the same
                     // `nodedown_reason` the emulator subscriber fan-out uses).
                     if notify_node_observers {
@@ -5264,7 +5073,7 @@ impl Scheduler {
                 }
 
                 DistEvent::BusyDistPort { sus_pid, dist_port } => {
-                    // busy_dist_port system_monitor hook (busy_port chunk 4-5).
+                    // `busy_dist_port` system-monitor hook.
                     // A local process that drove a peer's outbound distribution
                     // queue over `+zdbbl` (recorded by
                     // `PeerConnection::take_busy_dist_suspends`) gets a
@@ -5375,28 +5184,25 @@ impl Scheduler {
         true
     }
 
-    /// Deliver async socket (A7) and port messages into owner mailboxes, then
+    /// Deliver asynchronous socket and port messages into owner mailboxes, then
     /// wake any parked owners.
     ///
-    /// This is the scheduler-side half of two reader-task -> mpsc -> mailbox
-    /// pumps that were previously unwired:
+    /// This is the scheduler-side half of the reader-task-to-mailbox pumps:
     ///
-    /// - **Sockets** (A7): `setopts({active, _})` arms a tokio reader task that
+    /// - **Sockets:** `setopts({active, _})` arms a Tokio reader task that
     ///   pushes `SocketMessage`s onto a channel held by
     ///   `dreamvm_resources::socket_delivery`. `socket_delivery::drain` applies
     ///   the active-mode state machine (once / N / true) and returns the
     ///   deliveries; each becomes `{tcp|ssl, Socket, Data}` /
     ///   `{tcp|ssl_closed, Socket}` / `{tcp|ssl_error, Socket, Reason}`, with a
     ///   trailing `{tcp|ssl_passive, Socket}` when active:N reaches zero.
-    /// - **Ports**: `PortTable::drain_port_messages` was implemented but never
-    ///   called, so even port stdout never reached a mailbox. It is wired here
-    ///   alongside sockets. Each `PortMessage` becomes `{Port, {data, Data}}` /
+    /// - **Ports:** each `PortMessage` becomes `{Port, {data, Data}}` /
     ///   `{Port, eof}` / `{Port, {exit_status, N}}` / `{Port, closed}`.
     ///
     /// Delivery uses `ProcessTable::send`, which appends to the mailbox without
     /// changing process status; the scheduler is the sole authority on the
     /// Waiting -> Runnable transition, so a parked owner is explicitly woken
-    /// here (the A4 park/unpark contract). An owner that has already exited is
+    /// here. An owner that has already exited is
     /// simply skipped -- the message is dropped, matching OTP, where a message
     /// to a dead pid is silently discarded.
     ///
@@ -5414,22 +5220,20 @@ impl Scheduler {
         // lost forever -- the connection hangs and never reaches the app.
         //
         // Each scheduler therefore takes only the deliveries whose owner is
-        // actually present in its own table, leaving the rest queued for the
+        // present in its own table, leaving the rest queued for the
         // owning scheduler's next slot. We filter on `ProcessTable::contains`
-        // (actual residency) rather than `home_is_local` (the pid.id() % N
-        // resolver) because BEAM `spawn` placement is LOCAL at R6: a process is
+        // (actual residency) rather than `home_is_local` because a process is
         // created on the scheduler running the spawning code, which need not be
         // the home the modulo resolver names. Residency is the authoritative
         // truth; the resolver is only a routing hint that can disagree with it
-        // for a locally-spawned child. At N=1 every local-node pid resides in
-        // the single table, so the filter keeps everything -- byte-identical to
-        // the pre-multi-scheduler drain.
+        // for a locally spawned child. In a single-scheduler VM, every local pid
+        // resides in the one table, so the filter keeps every delivery.
         //
         // The table borrow lives only for the duration of each `drain_where`
         // call (it returns an owned Vec), so the loop bodies below are free to
         // re-borrow `self` mutably for mailbox delivery.
 
-        // --- Sockets (A7) ---
+        // Socket deliveries.
         let table = &self.kernel.table;
         let socket_deliveries = self
             .env
@@ -5479,7 +5283,7 @@ impl Scheduler {
             }
         }
 
-        // --- inet_async completions (task #90: prim_inet:async_accept/2) ---
+        // `prim_inet:async_accept/2` completions.
         //
         // Each `InetAsyncCompletion` carries a fully-formed
         // `{inet_async, ListenSocket, Ref, Result}` term and the destination
@@ -5502,7 +5306,7 @@ impl Scheduler {
             self.deliver_to_mailbox(&owner, completion.msg.into_term());
         }
 
-        // --- Ports (fix: drain_port_messages was never called) ---
+        // Port deliveries.
         if self.io.port_table.has_pending_messages() {
             let port_msgs = self.io.port_table.drain_port_messages();
             for (port, owner_pid, msg) in port_msgs {
@@ -5686,7 +5490,7 @@ impl Scheduler {
         }
     }
 
-    /// Resume processes whose blocking-I/O BIF trap (K1) has completed.
+    /// Resume processes whose blocking-I/O BIF trap has completed.
     ///
     /// When a process calls a blocking I/O BIF (`gen_tcp:accept/recv/send`,
     /// `ssl:*`, `pg:*`), the BIF returns `NativeOutcome::Trap(future)` and the
@@ -5713,15 +5517,15 @@ impl Scheduler {
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
 
         for pid in self.kernel.table.pids_with_pending_traps() {
-            // v0.8 D3: a FIBER's trap resumes through a dedicated branch -- it
+            // A fiber trap resumes through a dedicated branch: it
             // re-polls its `FiberFuture` under the ambient channel, gated by
             // `fiber_park`, and applies its next park desire to `Process`
             // state. `is_fiber` is set only on fiber processes, so this one
             // flag read routes it and the plain I/O trap path below is
             // untouched (zero overhead on the non-fiber path).
             if matches!(self.kernel.table.get(&pid), Some(p) if p.flags.is_fiber) {
-                // ADR 0033 invariant 1: a `FiberFuture` pins to the thread of its
-                // FIRST poll. While this scheduler is deferring (it has been
+                // A `FiberFuture` pins to the thread of its first poll. While
+                // this scheduler is deferring (it has been
                 // driven, but is not yet on the OS thread it will die on -- the
                 // daemon's boot phase), we must not take that first poll here: it
                 // would pin the coroutine to a thread the scheduler is about to
@@ -5753,10 +5557,9 @@ impl Scheduler {
                 continue;
             };
 
-            // C4 (#47): install the RESUMING process's young `Region` as the
-            // current arena for the poll. A trap future whose OUTER body builds
-            // its result term during this poll -- the recv family via
-            // `trap_io_build` -- then cons-allocates into THAT region
+            // Install the resuming process's young `Region` as the current
+            // arena for the poll. A trap future whose outer body builds
+            // its result term during this poll then allocates into that region
             // (GC-reclaimable) instead of the off-slot `Box`-RAII immortal form a
             // tokio-worker build strands (the leak). Cleared right after the
             // poll. The process is parked (`TrapWaiting`), so this scheduler
@@ -5790,17 +5593,17 @@ impl Scheduler {
         }
     }
 
-    /// v0.8 D3: resume a FIBER's trap -- the fiber-aware branch of
+    /// Resume a fiber trap through the fiber-aware branch of
     /// [`Self::resume_completed_traps`].
     ///
-    /// A fiber IS a `Process` whose whole execution is one `FiberFuture` in
+    /// A fiber is a `Process` whose whole execution is one `FiberFuture` in
     /// `pending_trap`. Unlike an I/O trap it does not resolve off a side
-    /// channel; the scheduler OWNS resolution here. Before resuming the
+    /// channel; the scheduler owns resolution here. Before resuming the
     /// coroutine we check whether the fiber's recorded [`FiberPark`] is
     /// satisfied ([`Self::resolve_fiber_wake`]); if not, we keep the trap
-    /// published and return WITHOUT polling (the coroutine stays suspended at
+    /// published and return without polling (the coroutine stays suspended at
     /// its yield -- resuming it every slot would hand it a stale payload). When
-    /// it IS satisfied -- or on the first poll -- we install the ambient
+    /// it is satisfied, or on the first poll, we install the ambient
     /// channel with the resolved [`Resume`], poll the future (running the
     /// body), and either apply its next park desire to `Process` state
     /// (`Pending`) or resolve the completed body through the shared trap tail
@@ -5891,8 +5694,8 @@ impl Scheduler {
             }
             FiberPark::RecvAny { deadline_ms } => {
                 // BEAM plain receive-any: take the HEAD of the queue (any
-                // shape), delivering the BARE term. A5's ref-scan cannot
-                // express this (ADR 0033, the D3 mailbox adjudication).
+                // shape), delivering the bare term. The reference-selective
+                // mailbox scan cannot express this receive-any operation.
                 match dreamvm_rust_process::take_native_message(&mut self.kernel.table, pid) {
                     Some(term) => {
                         self.kernel.table.clear_fiber_wake(pid);
@@ -5918,8 +5721,8 @@ impl Scheduler {
                 }
             }
             FiberPark::RecvRefs => {
-                // Reuse the A5 machinery: the scan state lives on
-                // `mailbox_await`. The `{ok, Msg}` A5 resolution wrap is
+                // Reuse the mailbox-await machinery: its scan state lives on
+                // `mailbox_await`. The `{ok, Msg}` resolution wrapper is
                 // unwrapped here so the fiber's `recv_refs` verb delivers the
                 // bare reply its contract names.
                 let proc = self.kernel.table.get_mut(pid)?;
@@ -6193,7 +5996,7 @@ impl Scheduler {
     }
 
     /// Apply the park [`Desire`] a fiber body just yielded to `Process` state:
-    /// record the matching [`FiberPark`], and for `MailboxRefs` install the A5
+    /// record the matching [`FiberPark`], and for `MailboxRefs` install the
     /// `mailbox_await` state (arming its deadline timer) it resolves through.
     fn apply_fiber_desire(&mut self, pid: &ErlPid, desire: Desire) {
         let now = dreamvm_timer::now_ms();
@@ -6244,7 +6047,7 @@ impl Scheduler {
             Desire::ArmPgMask => {
                 // Arm the PG kernel-mask bit so this fiber's later
                 // `{Ref, join|leave, Group, Pids}` sends classify as PgJoin/PgLeave
-                // (the same `arm_kernel` C7's `monitor_nodes`/`trap_signal` use).
+                // used by `monitor_nodes` and `trap_signal`.
                 if let Some(proc) = self.kernel.table.get_mut(pid) {
                     proc.flags.arm_kernel(dreamvm_process::KernelMask::PG);
                     proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
@@ -6735,13 +6538,13 @@ impl Scheduler {
         }
     }
 
-    /// Shared trap-resolution tail: consume a COMPLETED trap poll for `pid`,
+    /// Consume a completed trap poll for `pid`,
     /// clearing the trap, homing the result (or detaching the exception), and
     /// re-enqueuing the process.
     ///
-    /// Two callers, one discipline (A2): [`Self::resume_completed_traps`] (the
-    /// per-slot poll) and [`Self::interrupt_trap_with_exit_signal`] (the
-    /// exit-interrupt poll-once, which delivers an already-completed op's REAL
+    /// Both [`Self::resume_completed_traps`] and
+    /// [`Self::interrupt_trap_with_exit_signal`] use this path. The latter
+    /// polls once during an exit interrupt and delivers an already-completed operation's real
     /// outcome instead of clobbering it with `{error, closed}`).
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn resolve_ready_trap(&mut self, pid: &ErlPid, outcome: Result<Term, Exception>) {
@@ -6763,20 +6566,17 @@ impl Scheduler {
         proc.status = ProcessStatus::Runnable;
         match outcome {
             Ok(result) => {
-                // Home the trap result into the RESUMING process's young
-                // `Region` (GC-reclaimable), NOT `off_heap` (immortal
-                // `Box`-RAII the Cheney GC never reclaims -- the #47 leak: a
-                // `{mode, list}` recv strands its whole payload per call). A
+                // Home the trap result into the resuming process's young
+                // region so it remains reclaimable. A
                 // recv result already built in-region during the poll is
-                // re-homed here into the SAME region; the transient copy is
-                // GC-reclaimable, so it stays leak-free (collapsing the second
-                // copy is the #37 perf refinement, not a correctness matter).
+                // re-homed here into the same region; the transient copy remains
+                // reclaimable.
                 // A cross-process trap reply (`io:get_line` charlist,
                 // `process_info` list) built in the OWNER's region is deep-
                 // copied here into the resuming process's region -- the same
                 // no-dangling-pointer discipline `copy_message_home` follows.
-                // Under flip-OFF `copy_into` is `clone`, so the default build
-                // is byte-identical. `young_region_ptr` addresses the
+                // Without the arena feature, `copy_into` is a clone.
+                // `young_region_ptr` addresses the
                 // move-stable `Region` struct, so re-reading it here (after
                 // the caller's poll) returns the same region the poll built
                 // into -- the process is parked, no GC ran in between.
@@ -6813,7 +6613,7 @@ impl Scheduler {
                 // Detach the exception's terms off-heap (as for the Ok arm).
                 // `detach_from_arena` is `unsafe-arena`-gated (a no-op-shaped
                 // deep copy otherwise), so the detach is feature-gated; the
-                // flip-OFF build keeps the exception as-is (byte-identical).
+                // non-arena build keeps the exception as-is.
                 #[cfg(feature = "unsafe-arena")]
                 let exc = {
                     let mut exc = exc;
@@ -6843,8 +6643,9 @@ impl Scheduler {
     /// (the supervisor-shutdown `exit(Pid, shutdown)` to a child) the only way it
     /// can ever be observed is to resume the process.
     ///
-    /// The poll-once is the A2 exit-interrupt narrowing (ADR 0030): an op that
-    /// already COMPLETED delivers its real result/exception through the shared
+    /// Polling once distinguishes an operation that already completed from one
+    /// that still needs to be abandoned. A completed operation delivers its
+    /// real result or exception through the shared
     /// [`Self::resolve_ready_trap`] tail -- matching OTP, where a completed
     /// dirty NIF's result reaches a `trap_exit` survivor (`erl_nif.c`
     /// `erts_call_dirty_nif`: the result is scheduled unless the process is
@@ -6871,7 +6672,7 @@ impl Scheduler {
     /// drains the exit signal there -- where the up-to-date `trap_exit` flag
     /// decides terminate-vs-message (A.15). `Term::tuple`/`Term::atom` build
     /// heap-independent `Box`-RAII terms, so the abandon result is safe to hand
-    /// to the resuming process under the C4 flip without an arena copy.
+    /// to the resuming process without an arena copy.
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     pub(crate) fn interrupt_trap_with_exit_signal(&mut self, pid: &ErlPid) {
         // OTP's `erts_code_purger` owns hard-purge progress independently of
@@ -6891,12 +6692,12 @@ impl Scheduler {
             return;
         }
 
-        // BEAM-COMPAT (the non-negotiable axis): a FATAL signal -- a direct
+        // A fatal signal, such as a direct
         // `exit(Pid, kill)` (unconditional, untrappable) or an abnormal exit to
-        // a non-trapping process -- terminates the target with NO further user
-        // code. It must NOT take the poll-once-and-resume path below: resuming
-        // hands the abandoned trap's `{error, closed}` back as the BIF's RETURN
-        // VALUE, and the process then runs its CONTINUATION (the code after the
+        // a non-trapping process, terminates the target with no further user
+        // code. It must not take the poll-once-and-resume path below: resuming
+        // hands the abandoned trap's `{error, closed}` back as the BIF's return
+        // value, and the process then runs its continuation (the code after the
         // call) before finally dying at its next receive. OTP runs nothing.
         //
         // So: drop the trap and let the signal drain kill the process. The
@@ -6913,8 +6714,8 @@ impl Scheduler {
             .is_some_and(|p| p.has_pending_fatal_exit())
         {
             // Drop the parked op: the process is dying and a result has no one
-            // left to receive it. Do NOT resume it -- resuming would re-enter
-            // the interpreter AFTER the trapping call and run the continuation.
+            // left to receive it. Do not resume it: that would re-enter the
+            // interpreter after the trapping call and run the continuation.
             if let Some(proc) = self.kernel.table.get_mut(pid) {
                 proc.pending_trap = None;
                 proc.mailbox_await = None;
@@ -6995,14 +6796,14 @@ impl Scheduler {
         let noop_waker = futures_util::task::noop_waker_ref();
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
 
-        // v0.8 A5: a mailbox-awaiting process (`TrapWaiting` + `mailbox_await`,
+        // A mailbox-awaiting process (`TrapWaiting` plus `mailbox_await`,
         // no `pending_trap`) interrupted by an exit signal. Poll-once analog of
-        // the trap path: scan the inbox ONCE -- a queued match delivers
+        // the trap path: scan the inbox once. A queued match delivers
         // `{ok, Msg}` (and a concurrently-fired deadline delivers `timeout`);
         // an unresolved await is abandoned with `X[0] = interrupted` (the
-        // documented A5-internal cancellation shape). Either way the process
+        // internal cancellation shape). Either way the process
         // resumes, hits its next receive, and drains the exit signal there.
-        // Keeps A2's per-class reasoning: a resolvable await delivers its real
+        // A resolvable await delivers its real
         // result; only an unresolved one is abandoned for signal promptness.
         let mailbox_resolution = {
             let Some(proc) = self.kernel.table.get_mut(pid) else {
@@ -7098,7 +6899,7 @@ impl Scheduler {
         };
         // Poll once under the same arena discipline as
         // `resume_completed_traps` (#47): a completed future's outer body
-        // builds its result term during THIS poll, so it must cons-allocate
+            // builds its result term during this poll, so it must allocate
         // into the resuming process's young region, not off-slot.
         #[cfg(feature = "unsafe-arena")]
         // SAFETY: the parked process remains exclusively table-owned through
@@ -7109,7 +6910,7 @@ impl Scheduler {
         } else {
             // No trap installed (a `TrapWaiting` park owned by the apply_fun
             // seam): nothing to poll; take the abandon arm below, which
-            // resumes the process exactly as before A2.
+            // resumes the process through the normal abandon path.
             std::task::Poll::Pending
         };
         #[cfg(feature = "unsafe-arena")]
@@ -7153,7 +6954,7 @@ impl Scheduler {
         if !self.kernel.table.send(pid, msg) {
             return; // dead/unknown target: message dropped (OTP semantics).
         }
-        // Wake a parked owner: Waiting -> Runnable + re-enqueue (A4 contract).
+        // Wake a parked owner by making it runnable and re-enqueuing it.
         if self
             .kernel.table
             .get(pid)
@@ -7988,21 +7789,9 @@ impl Scheduler {
     }
 }
 
-/// Arm a freshly-connected socket's parked active-mode reader, if the trap
-/// result is a `{ok, Socket}` whose `Socket` carries one.
+/// Unwrap a mailbox-await `{ok, Msg}` result to the bare `Msg`.
 ///
-/// A `gen_tcp:connect` socket defaults to `{active, true}` (OTP
-/// `connect_options/2`), but the connect trap future runs on a tokio worker
-/// thread with no installed socket-delivery registry, so it parks the desired
-/// mode on the `SocketState` (`set_pending_active`) instead of arming. This runs
-/// on the slot thread inside `resume_completed_traps` (where the per-VM registry
-/// is installed) and hands the result term to
-/// `dreamvm_bif_inet::arm_pending_connect_active`, which arms the reader iff a
-/// mode was parked. Any other trap result (`{error, _}`, an accept/recv/send
-/// result, a non-tuple) carries no parked mode, so this is a cheap no-op.
-/// Unwrap the `{ok, Msg}` A5 resolution shape to the bare `Msg` (v0.8 D3).
-///
-/// `resolve_mailbox_await` always returns `Matched({ok, Msg})` (the A5-internal
+/// `resolve_mailbox_await` returns `Matched({ok, Msg})` (the internal
 /// shape a bytecode `receive` consumes); a fiber's `recv_refs` verb delivers
 /// the reply itself, so the poll wrap unwraps it here. Anything not a 2-tuple
 /// passes through unchanged (defensive -- resolve always builds `{ok, Msg}`).
@@ -8013,7 +7802,7 @@ fn unwrap_ok_reply(reply: Term) -> Term {
     }
 }
 
-/// Interpret a fiber `call`'s matched mailbox message (the A5 `{ok, _}` wrap
+/// Interpret a fiber `call`'s matched mailbox message (with the `{ok, _}` wrapper
 /// already stripped) into the typed resume the `call` verb decodes: a gen_call
 /// reply `{Mref, Reply}` -> [`Resume::Message`] carrying the bare `Reply`; a
 /// monitor `{'DOWN', Mref, process, Server, Reason}` -> [`Resume::CallFailed`]
@@ -8054,7 +7843,7 @@ enum MultiMatch {
     Down(Term),
 }
 
-/// Split a `multi_call` gather match (the A5 `{ok, _}` wrap already stripped)
+/// Split a `multi_call` gather match after stripping the `{ok, _}` wrapper
 /// into its correlation ref + [`MultiMatch`], so the gather can route it to the
 /// pending server. `None` for an unexpected shape (defensively ignored).
 fn split_gen_call_match(msg: &Term) -> Option<(ErlRef, MultiMatch)> {
@@ -8120,6 +7909,14 @@ fn build_multi_call_done(
     }
 }
 
+/// Arm a freshly connected socket's parked active-mode reader when `result` is
+/// `{ok, Socket}`.
+///
+/// `gen_tcp:connect` defaults to `{active, true}`, but the connect trap runs on
+/// a Tokio worker without the VM's socket-delivery registry installed. It parks
+/// the requested mode on the socket instead. Trap resolution calls this helper
+/// on the scheduler thread, where the registry is installed, so the appropriate
+/// TCP or TLS reader can be armed. Other result shapes are harmless no-ops.
 fn arm_connect_active_if_pending(result: &Term) {
     // Match `{ok, Socket}`; the Socket is the connected-socket resource term.
     let ReprView::Tuple(elems) = result.view() else {
