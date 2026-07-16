@@ -27,7 +27,11 @@ impl TypedGenServer for Echo {
 }
 
 impl HandleCall<Ping> for Echo {
-    fn handle_call(&mut self, request: Ping) -> TypedCallReply<u64> {
+    fn handle_call(
+        &mut self,
+        request: Ping,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<u64> {
         TypedCallReply::Reply(request.value)
     }
 }
