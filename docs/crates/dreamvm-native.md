@@ -367,6 +367,29 @@ instead of translating them into a second set of startup variants.
 - `panic = "unwind"` is required for native panic containment. Embedded boot
   rejects an aborting panic strategy.
 
+### Synchronous-host and Tokio boundary
+
+The facade keeps async methods and their explicit `*_blocking` twins instead
+of issuing a `BlockingNode` or synchronous-host token. Whether blocking is safe
+belongs to the execution context at the call site, not to a `Node`, process
+handle, or VM configuration: the same clone can move between an ordinary OS
+thread, Tokio's blocking pool, a Tokio task, and a DREAM scheduler slot or
+fiber. A `Send` token could move across those boundaries too, while a
+non-`Send` token could still be retained as one OS thread enters a
+current-thread runtime. Such a type would therefore duplicate, not replace,
+the runtime guard. Every blocking entry point checks that guard before it
+parks; the method suffix keeps the scheduling choice visible at the call site.
+
+`VmConfig::tokio_handle` deliberately accepts Tokio's own `runtime::Handle`
+without a facade alias or wrapper. Lending that runtime is an explicit
+ecosystem dependency and lifetime responsibility, so an application which
+selects it declares Tokio directly and keeps the runtime alive until every
+borrowing VM stops. A facade re-export would provide a second path to the same
+type, and a wrapper could hide the coupling, but neither could enforce the
+runtime lifetime. The one-dependency facade invariant covers DREAM's
+implementation crates and generated macro paths; it does not disguise an
+application's chosen host runtime dependency.
+
 ## Layering
 
 This is a top-level assembly crate. Its dependencies point down to the owner
