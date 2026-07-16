@@ -57,7 +57,9 @@ VM's `PrimSocketRegistry`.
   worker. The shared blocking-trap producer uses Tokio's blocking pool when a
   runtime is present and the VM's bounded standard-worker fallback when it is
   not. Both follow the same slot, wake, cancellation, and dead-producer
-  contract; fallback saturation raises `error:system_limit`.
+  contract; fallback saturation raises `error:system_limit`. Non-I/O peers may
+  supply operation-specific resume errors and dead-worker handling through the
+  same seam without inheriting socket `{error, closed}` semantics.
 - Active-mode TCP and UDP messages go only to the current controlling process.
   `controlling_process/2` also moves already-queued socket messages from the old
   owner's mailbox through interpreter-owned mailbox helpers.

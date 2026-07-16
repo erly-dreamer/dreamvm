@@ -9,6 +9,7 @@ use dreamvm_host_runtime::{SchedulerRuntime, ShutdownOutcome};
 use dreamvm_test_fixtures::fixture_bytes;
 use erly_symbols::Atom;
 use std::time::Duration;
+use std::{fs, io::Write};
 
 fn boot() -> SchedulerRuntime {
     let mut vm = Vm::new();
@@ -22,6 +23,79 @@ fn fixture_path() -> String {
         "{}/../dreamvm-bif-crypto/tests/fixtures/cacerts_bundle.pem",
         env!("CARGO_MANIFEST_DIR")
     )
+}
+
+fn large_bundle() -> tempfile::NamedTempFile {
+    let fixture = fs::read(fixture_path()).expect("read CA fixture");
+    let mut bundle = tempfile::NamedTempFile::new().expect("create large CA bundle");
+    for _ in 0..512 {
+        bundle.write_all(&fixture).expect("repeat CA fixture");
+    }
+    bundle.flush().expect("flush large CA bundle");
+    bundle
+}
+
+#[test]
+fn ca_load_and_cached_get_let_the_scheduler_run_other_processes() {
+    let vm = boot();
+    let bundle = large_bundle();
+    let path = bundle.path().to_string_lossy().into_owned();
+
+    let (loaded, load_ticks): (Atom, i64) = vm
+        .node()
+        .eval_blocking(
+            "cacerts_vm_isolation_probe",
+            "load_with_progress",
+            &[path],
+            Duration::from_secs(20),
+        )
+        .expect("load the large CA bundle");
+    assert_eq!(loaded.as_str(), "ok");
+    assert!(
+        load_ticks > 0,
+        "cacerts_load/1 must park while filesystem and decode work runs"
+    );
+
+    let (count, get_ticks): (i64, i64) = vm
+        .node()
+        .eval_blocking(
+            "cacerts_vm_isolation_probe",
+            "get_with_progress",
+            &[] as &[String],
+            Duration::from_secs(20),
+        )
+        .expect("read the cached CA bundle");
+    assert_eq!(count, 1024);
+    assert!(
+        get_ticks > 0,
+        "cached cacerts_get/0 must park while certificate decoding runs"
+    );
+
+    assert_eq!(vm.shutdown(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn cancelled_ca_load_does_not_publish_worker_output() {
+    let vm = boot();
+    let bundle = large_bundle();
+    let seed = fixture_path();
+    let replacement = bundle.path().to_string_lossy().into_owned();
+
+    let count: i64 = vm
+        .node()
+        .eval_blocking(
+            "cacerts_vm_isolation_probe",
+            "cancelled_load_preserves",
+            &[seed, replacement],
+            Duration::from_secs(20),
+        )
+        .expect("kill a parked CA loader and read the surviving cache");
+    assert_eq!(
+        count, 2,
+        "a cancelled worker must not replace the cache selected by its dead caller"
+    );
+
+    assert_eq!(vm.shutdown(), ShutdownOutcome::Drained);
 }
 
 #[test]

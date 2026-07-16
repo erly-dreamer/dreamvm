@@ -1257,6 +1257,7 @@ dependencies = [
  "ctr",
  "des",
  "digest 0.10.7",
+ "dreamvm-bif-inet",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",

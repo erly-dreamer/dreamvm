@@ -84,7 +84,6 @@ use erly_symbols::Atom;
 use num_bigint::BigUint;
 use pkcs8::der::{Decode, Encode};
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-use rustls_pemfile::{Item, read_one_from_slice};
 use x509_parser::prelude::*;
 use x509_parser::public_key::PublicKey;
 
@@ -220,35 +219,6 @@ pub fn bif_pem_decode_1(pem_bin: Term) -> Result<Term, Exception> {
     entries.extend(extract_plain_pem_sections(&scan_bytes));
 
     Ok(t_list(entries))
-}
-
-/// Extract every `Certificate` entry's raw DER from a PEM bundle, in order.
-///
-/// Mirrors the `Certificate`-entry path of `pubkey_os_cacerts:decode_result/1`
-/// / `load_from_files/1` (`lib/public_key/src/pubkey_os_cacerts.erl`), which
-/// folds `pem_decode/1` keeping `{'Certificate', Der, not_encrypted}` entries.
-///
-/// Certificate entries only (keys, CRLs, CSRs are skipped). A malformed
-/// remainder rejects the bundle, matching `pem_decode/1`. The OS trust store is
-/// the canonical consumer (`cacerts_load`).
-pub(crate) fn cert_ders_from_pem(pem: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    let mut remaining: &[u8] = pem;
-
-    loop {
-        match read_one_from_slice(remaining) {
-            Ok(None) => break,
-            Err(_) => return Err(()),
-            Ok(Some((item, rest))) => {
-                remaining = rest;
-                if let Item::X509Certificate(cert) = item {
-                    out.push(cert.as_ref().to_vec());
-                }
-            }
-        }
-    }
-
-    Ok(out)
 }
 
 /// Build a single OTP `combined_cert()` record (`{cert, Der, OtpCert}`) from one
@@ -2855,7 +2825,7 @@ fn decode_cert_with_tags(
     let spki = deep
         .then(|| otp_spki_deep_term(spki_der))
         .flatten()
-        .map(Ok)
+        .map(Ok::<Term, Exception>)
         .unwrap_or_else(|| {
             let spki_alg_tlv = der_tlv(spki_tlv.content).map_err(|_| bad())?;
             let spki_alg =
@@ -5833,6 +5803,7 @@ fn ec_curve_atom(curve_param: &Term) -> Result<Term, Exception> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls_pemfile::{Item, read_one_from_slice};
 
     const OTP_CERT_HEX: &str = "3082029c30820186a00302010202023039300b06092a864886f70d01010b30143112301006035504031309447265616d54657374301e170d3236303130313030303030305a170d3237303130313030303030305a30143112301006035504031309447265616d5465737430820120300b06092a864886f70d0101010382010f003082010a0282010100aac076956c1b93dcdd8eea7df6981ad5d08511459cf2a4979486f9c30abd2e51c084323106aa70bbdd0aa54d3dde4cc491ca91e8fea378917598ca5f086e9995624392638425f5c7ff4fa78460e1c4a59c794888c99713a739490b516dd5d42cf333e8a6d046acd701c442bb86e6220e727f7979849ff872485f7bb92d9f628bbdae6875d862537dca5b6732f299ebc9b1b0b91ced5a5dba687a917ed8d56733f39c67926f5c3a9b083978c1ce89e0df91297b21e61e137ae0066f36a73f5882fafb05fe8a93100c38e681f54ad3e0564fb12b3b59aef370f7c05b80c8052fa4fcd85e7fe817a4ea946d9291812ffee171016f7983c2467318d7da435e5f17e30203010001300b06092a864886f70d01010b03820101008306317279a628e2d2d17fa4faea1f4e68ee3193a512c5d8e02a3decc3e5b9ffede0db9e4e1e4b0d505da29afd8d6221ff6770905d443213d5ebb04bbc3f561410270a9daae523b31da250b07ef30e0c069190caaa31fd6d86ef20135deda5145e1b9e9a25f45dec08353999c2a384148f6b0ff3148242f51d1eea4c26a9d725c16f45af25988eeb378803e9aa59c64d17c7a14e791d6bac86a9fab474660f54e0acd1b7894b7fa8fe7ff12ac50bfee06318528fd2465c7d3a781e6a9801b993c487beab8116a3404cfe46fcc753d36cb2d2e6b692dc3fc5463b06e522a12cff53c297aa4a9969382970d616648847eda9a82b710f799bccd87d69ff0963a780";
 

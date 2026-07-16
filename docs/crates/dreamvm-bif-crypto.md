@@ -162,6 +162,15 @@ retains VM heap terms. The `otp` field is the deep
 stores independently. Readers take an `Arc` snapshot before decoding, keeping
 certificate work outside the cache lock.
 
+Filesystem traversal, PEM scanning, and deep certificate decoding run on a
+blocking worker while the caller is parked. Runtime-backed VMs use Tokio's
+configured blocking-worker population; runtimes without Tokio use DREAM's
+queue-bounded fallback. The operation captures the selected VM's cache before
+handoff. Workers return detached records and raw DER bytes only; the resumed
+process copies records into its own arena and publishes a successful load to
+that captured cache. Dropping a pending trap cooperatively cancels the scan,
+and abandoned work cannot publish a cache replacement.
+
 `cacerts_load/1` accepts one OTP `filename_all()` path, as a charlist or native
 filename binary. A file may use any basename. A directory is non-recursive and
 loads basenames containing the case-sensitive substring `.pem`, in the host
@@ -185,10 +194,12 @@ wrappers catch one shape and let another escape.
 
 ## Safety and runtime behavior
 
-Crypto work is synchronous CPU work. Random generation and trust-store loading
-touch the host, but the crate does not own an async runtime. Expensive key
-generation and large KDF workloads must be charged honestly enough that a BEAM
-process cannot monopolize a scheduler unnoticed.
+Most crypto work is synchronous CPU work. CA-store loading and cached
+certificate reconstruction use the shared blocking-trap seam because
+filesystem access and deep decoding are unbounded at the BIF boundary. The
+crate does not own an async runtime. Expensive key generation and large KDF
+workloads must be charged honestly enough that a BEAM process cannot monopolize
+a scheduler unnoticed.
 
 The crate forbids unsafe Rust. The optional OpenSSL crate contains its FFI
 behind its safe public API. Secret-bearing resources should avoid accidental

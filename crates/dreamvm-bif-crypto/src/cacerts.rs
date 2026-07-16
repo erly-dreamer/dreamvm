@@ -45,12 +45,15 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 
-use dreamvm_error::Exception;
+use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_resources::async_bif;
 use dreamvm_resources::cacerts_cache::CaCertsCache;
-use dreamvm_term::Term;
+use dreamvm_resources::{CancelOnDrop, CancelToken};
+use dreamvm_term::{Arena, OffHeapTerm, Term};
 use erly_symbols::Atom;
+use rustls_pemfile::{Item, read_one_from_slice};
 
-use crate::pki::{cert_ders_from_pem, combined_cert_from_der, t_list};
+use crate::pki::{combined_cert_from_der, t_list};
 
 // ---------------------------------------------------------------------------
 // Atom helpers
@@ -99,6 +102,29 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn attributed_call_without_installed_vm_cache_still_traps() {
+        struct ClearAttribution;
+        impl Drop for ClearAttribution {
+            fn drop(&mut self) {
+                async_bif::clear_current_pid();
+            }
+        }
+
+        let node = Atom::from_utf8(b"nonode@nohost").expect("atom");
+        let pid = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 1, 0, 0));
+        assert!(dreamvm_resources::vm_settings::current_cacerts().is_none());
+        async_bif::set_current_pid(pid);
+        let _clear_attribution = ClearAttribution;
+
+        let outcome = schedule_load(|_cancel| Err(WorkerFailure::Load(LoadFailure::Enoent)))
+            .expect("blocking work is admitted");
+        assert!(
+            matches!(outcome, NativeOutcome::Trap(_)),
+            "scheduler attribution must prevent synchronous CA filesystem work"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -109,6 +135,7 @@ mod tests {
 enum LoadFailure {
     Enoent,
     NoCaCertsFound,
+    UnsupportedOs,
 }
 
 impl LoadFailure {
@@ -116,8 +143,42 @@ impl LoadFailure {
         match self {
             Self::Enoent => atom("enoent"),
             Self::NoCaCertsFound => atom("no_cacerts_found"),
+            Self::UnsupportedOs => Term::tuple(vec![atom("enotsup"), atom("os")]),
         }
     }
+}
+
+enum WorkerFailure {
+    Load(LoadFailure),
+    Cancelled,
+}
+
+struct ValidatedCert {
+    der: Vec<u8>,
+    record: Option<OffHeapTerm>,
+}
+
+struct LoadedCerts {
+    certs: Vec<ValidatedCert>,
+}
+
+impl LoadedCerts {
+    fn split(self) -> (Vec<Vec<u8>>, Vec<OffHeapTerm>) {
+        self.certs
+            .into_iter()
+            .fold((Vec::new(), Vec::new()), |(mut ders, mut records), cert| {
+                ders.push(cert.der);
+                records.extend(cert.record);
+                (ders, records)
+            })
+    }
+}
+
+type WorkerResult<T> = Result<T, WorkerFailure>;
+
+enum PemFailure {
+    Malformed,
+    Cancelled,
 }
 
 /// Read and decode one bundle file into a non-empty set of certificate DERs.
@@ -125,14 +186,25 @@ impl LoadFailure {
 /// OTP's `load_from_file/1` catches read, PEM, and empty-store failures as
 /// `{error, enoent}`. `decode_result/1` drops invalid certificate DERs one at a
 /// time and prepends each surviving certificate.
-fn load_from_file(path: &Path) -> Result<Vec<Vec<u8>>, LoadFailure> {
-    let bytes = std::fs::read(path).map_err(|_| LoadFailure::Enoent)?;
-    let mut ders = certs_ders(&bytes).map_err(|()| LoadFailure::Enoent)?;
-    if ders.is_empty() {
-        return Err(LoadFailure::Enoent);
+fn load_from_file(
+    path: &Path,
+    cancel: &CancelToken,
+    keep_records: bool,
+) -> WorkerResult<LoadedCerts> {
+    if cancel.is_cancelled() {
+        return Err(WorkerFailure::Cancelled);
     }
-    ders.reverse();
-    Ok(ders)
+    let bytes = std::fs::read(path).map_err(|_| WorkerFailure::Load(LoadFailure::Enoent))?;
+    let mut certs =
+        certs_from_pem(&bytes, cancel, keep_records).map_err(|failure| match failure {
+            PemFailure::Malformed => WorkerFailure::Load(LoadFailure::Enoent),
+            PemFailure::Cancelled => WorkerFailure::Cancelled,
+        })?;
+    if certs.is_empty() {
+        return Err(WorkerFailure::Load(LoadFailure::Enoent));
+    }
+    certs.reverse();
+    Ok(LoadedCerts { certs })
 }
 
 /// Read the matching regular files in a directory using OTP's fold contract.
@@ -141,10 +213,21 @@ fn load_from_file(path: &Path) -> Result<Vec<Vec<u8>>, LoadFailure> {
 /// in the basename, does not recurse, and evaluates `FileCerts ++ Acc`. A read,
 /// PEM, or certificate-decode failure skips that whole file. An empty final
 /// accumulator returns `no_cacerts_found`.
-fn load_from_dir(path: &Path) -> Result<Vec<Vec<u8>>, LoadFailure> {
-    let entries = std::fs::read_dir(path).map_err(|_| LoadFailure::NoCaCertsFound)?;
-    let mut ders: Vec<Vec<u8>> = Vec::new();
+fn load_from_dir(
+    path: &Path,
+    cancel: &CancelToken,
+    keep_records: bool,
+) -> WorkerResult<LoadedCerts> {
+    if cancel.is_cancelled() {
+        return Err(WorkerFailure::Cancelled);
+    }
+    let entries =
+        std::fs::read_dir(path).map_err(|_| WorkerFailure::Load(LoadFailure::NoCaCertsFound))?;
+    let mut certs: Vec<ValidatedCert> = Vec::new();
     for entry in entries.flatten() {
+        if cancel.is_cancelled() {
+            return Err(WorkerFailure::Cancelled);
+        }
         let p = entry.path();
         if !p.is_file() || !pem_basename_matches(&entry.file_name()) {
             continue;
@@ -152,18 +235,20 @@ fn load_from_dir(path: &Path) -> Result<Vec<Vec<u8>>, LoadFailure> {
         let Ok(bytes) = std::fs::read(&p) else {
             continue;
         };
-        let Ok(mut file_ders) = directory_certs_ders(&bytes) else {
-            continue;
+        let mut file_certs = match directory_certs_from_pem(&bytes, cancel, keep_records) {
+            Ok(certs) => certs,
+            Err(PemFailure::Malformed) => continue,
+            Err(PemFailure::Cancelled) => return Err(WorkerFailure::Cancelled),
         };
-        if !file_ders.is_empty() {
-            file_ders.extend(ders);
-            ders = file_ders;
+        if !file_certs.is_empty() {
+            file_certs.extend(certs);
+            certs = file_certs;
         }
     }
-    if ders.is_empty() {
-        Err(LoadFailure::NoCaCertsFound)
+    if certs.is_empty() {
+        Err(WorkerFailure::Load(LoadFailure::NoCaCertsFound))
     } else {
-        Ok(ders)
+        Ok(LoadedCerts { certs })
     }
 }
 
@@ -175,52 +260,107 @@ fn pem_basename_matches(name: &OsString) -> bool {
 
 /// Extract the raw cert DERs from a PEM bundle, dropping only certificates
 /// whose OTP record form cannot be decoded.
-fn certs_ders(pem: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
-    Ok(cert_ders_from_pem(pem)?
-        .into_iter()
-        .filter(|der| combined_cert_from_der(der).is_some())
-        .collect())
+fn cert_ders_from_pem(pem: &[u8], cancel: &CancelToken) -> Result<Vec<Vec<u8>>, PemFailure> {
+    let mut out = Vec::new();
+    let mut remaining = pem;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(PemFailure::Cancelled);
+        }
+        match read_one_from_slice(remaining) {
+            Ok(None) => return Ok(out),
+            Err(_) => return Err(PemFailure::Malformed),
+            Ok(Some((item, rest))) => {
+                remaining = rest;
+                if let Item::X509Certificate(cert) = item {
+                    out.push(cert.as_ref().to_vec());
+                }
+            }
+        }
+    }
+}
+
+fn validated_cert(der: Vec<u8>, keep_record: bool) -> Option<ValidatedCert> {
+    let record = combined_cert_from_der(&der)?;
+    Some(ValidatedCert {
+        der,
+        record: keep_record.then(|| OffHeapTerm::detach(&record)),
+    })
+}
+
+fn certs_from_pem(
+    pem: &[u8],
+    cancel: &CancelToken,
+    keep_records: bool,
+) -> Result<Vec<ValidatedCert>, PemFailure> {
+    let ders = cert_ders_from_pem(pem, cancel)?;
+    let mut certs = Vec::with_capacity(ders.len());
+    for der in ders {
+        if cancel.is_cancelled() {
+            return Err(PemFailure::Cancelled);
+        }
+        if let Some(cert) = validated_cert(der, keep_records) {
+            certs.push(cert);
+        }
+    }
+    Ok(certs)
 }
 
 /// Decode one directory entry. Unlike the direct-file path, OTP's list
 /// comprehension abandons the whole file when any certificate DER is invalid.
-fn directory_certs_ders(pem: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
-    let ders = cert_ders_from_pem(pem)?;
-    if ders.iter().all(|der| combined_cert_from_der(der).is_some()) {
-        Ok(ders)
-    } else {
-        Err(())
+fn directory_certs_from_pem(
+    pem: &[u8],
+    cancel: &CancelToken,
+    keep_records: bool,
+) -> Result<Vec<ValidatedCert>, PemFailure> {
+    let ders = cert_ders_from_pem(pem, cancel)?;
+    let mut certs = Vec::with_capacity(ders.len());
+    for der in ders {
+        if cancel.is_cancelled() {
+            return Err(PemFailure::Cancelled);
+        }
+        let Some(cert) = validated_cert(der, keep_records) else {
+            return Err(PemFailure::Malformed);
+        };
+        certs.push(cert);
     }
+    Ok(certs)
 }
 
 /// Try paths in order, carrying OTP's last concrete error forward.
 fn load_paths<'a>(
     paths: impl IntoIterator<Item = &'a Path>,
     default_failure: LoadFailure,
-) -> Result<Vec<Vec<u8>>, Term> {
+    cancel: &CancelToken,
+    keep_records: bool,
+) -> WorkerResult<LoadedCerts> {
     let mut failure = default_failure;
 
     for path in paths {
+        if cancel.is_cancelled() {
+            return Err(WorkerFailure::Cancelled);
+        }
         let read = if path.is_dir() {
-            load_from_dir(path)
+            load_from_dir(path, cancel, keep_records)
         } else if path.is_file() {
-            load_from_file(path)
+            load_from_file(path, cancel, keep_records)
         } else {
             // `dir_or_file/1` preserves the current error for a missing path.
             continue;
         };
 
         match read {
-            Ok(ders) => return Ok(ders),
-            Err(current) => failure = current,
+            Ok(certs) => return Ok(certs),
+            Err(WorkerFailure::Load(current)) => failure = current,
+            Err(WorkerFailure::Cancelled) => return Err(WorkerFailure::Cancelled),
         }
     }
 
-    Err(failure.term())
+    Err(WorkerFailure::Load(failure))
 }
 
 /// Default-path load. OTP: `load/0` (Linux branch).
-fn load_default() -> Result<Vec<Vec<u8>>, Term> {
+fn load_default(cancel: &CancelToken, keep_records: bool) -> WorkerResult<LoadedCerts> {
     // On a non-Linux host the trust-store layout differs; we only support the
     // Linux paths natively. OTP returns `{error, {enotsup, Os}}` for an
     // unsupported OS -- we mirror the *shape* with a generic enotsup tuple.
@@ -228,20 +368,11 @@ fn load_default() -> Result<Vec<Vec<u8>>, Term> {
         load_paths(
             LINUX_PATHS.iter().map(|path| Path::new(*path)),
             LoadFailure::NoCaCertsFound,
+            cancel,
+            keep_records,
         )
     } else {
-        Err(Term::tuple(vec![atom("enotsup"), atom("os")]))
-    }
-}
-
-/// Run a load, and on success update the cache. Returns `ok | {error, Reason}`.
-fn do_load(result: Result<Vec<Vec<u8>>, Term>) -> Term {
-    match result {
-        Ok(ders) => {
-            dreamvm_resources::vm_settings::with_current_cacerts(|cache| cache.replace(ders));
-            atom_ok()
-        }
-        Err(reason) => error_tuple(reason),
+        Err(WorkerFailure::Load(LoadFailure::UnsupportedOs))
     }
 }
 
@@ -257,26 +388,44 @@ fn do_load(result: Result<Vec<Vec<u8>>, Term>) -> Term {
 ///
 /// OTP: `public_key:cacerts_get/0` -> `pubkey_os_cacerts:get/0`.
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_get", arity = 0, cost = 50)]
-pub fn bif_cacerts_get_0() -> Result<Term, Exception> {
-    // Fast path: already cached.
-    if let Some(ders) = dreamvm_resources::vm_settings::with_current_cacerts(CaCertsCache::snapshot)
-    {
-        return Ok(ders_to_cert_list(&ders));
+pub fn bif_cacerts_get_0() -> Result<NativeOutcome, Exception> {
+    let cache = dreamvm_resources::vm_settings::current_cacerts();
+    let snapshot = match cache.as_ref() {
+        Some(cache) => cache.snapshot(),
+        None => dreamvm_resources::vm_settings::with_current_cacerts(CaCertsCache::snapshot),
+    };
+
+    let work = move |cancel: CancelToken| match snapshot {
+        Some(ders) => decode_cached(&ders, &cancel).map(GetWork::Cached),
+        None => load_default(&cancel, true).map(GetWork::Loaded),
+    };
+
+    if async_bif::owning_pid_attribution().is_some() {
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let closure_token = token.clone();
+        let guard = CancelOnDrop::new(token);
+        return dreamvm_bif_inet::trap_blocking_slot_with(
+            move || work(closure_token),
+            worker_token,
+            guard,
+            move |result| {
+                finish_get(result, |ders| match cache {
+                    Some(cache) => cache.replace(ders),
+                    None => dreamvm_resources::vm_settings::with_current_cacerts(|cache| {
+                        cache.replace(ders);
+                    }),
+                })
+            },
+            rust_panic_dead,
+        );
     }
 
-    // Slow path: load the default paths and cache.
-    match load_default() {
-        Ok(ders) => {
-            let list = ders_to_cert_list(&ders);
-            dreamvm_resources::vm_settings::with_current_cacerts(|cache| cache.replace(ders));
-            Ok(list)
-        }
-        Err(reason) => {
-            // OTP: erlang:error({failed_load_cacerts, conv_error_reason(Reason)}).
-            let value = Term::tuple(vec![atom("failed_load_cacerts"), reason]);
-            Err(Exception::error(value))
-        }
-    }
+    let result = work(CancelToken::never());
+    let term = finish_get(result, |ders| {
+        dreamvm_resources::vm_settings::with_current_cacerts(|cache| cache.replace(ders));
+    })?;
+    Ok(NativeOutcome::Return(term))
 }
 
 /// `public_key:cacerts_load() -> ok | {error, Reason}`.
@@ -284,8 +433,8 @@ pub fn bif_cacerts_get_0() -> Result<Term, Exception> {
 /// (Re)load from the platform default paths and refresh the cache.
 /// OTP: `public_key:cacerts_load/0` -> `pubkey_os_cacerts:load/0`.
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_load", arity = 0, cost = 50)]
-pub fn bif_cacerts_load_0() -> Result<Term, Exception> {
-    Ok(do_load(load_default()))
+pub fn bif_cacerts_load_0() -> Result<NativeOutcome, Exception> {
+    schedule_load(|cancel| load_default(cancel, false))
 }
 
 /// `public_key:cacerts_load(Path) -> ok | {error, Reason}`.
@@ -294,15 +443,19 @@ pub fn bif_cacerts_load_0() -> Result<Term, Exception> {
 /// is one `file:filename_all()` -- a charlist or binary. OTP's public wrapper
 /// passes it as the sole entry to `pubkey_os_cacerts:load/1`.
 #[dreamvm_bif_macro::bif(module = "public_key", name = "cacerts_load", arity = 1, cost = 50)]
-pub fn bif_cacerts_load_1(path_term: Term) -> Result<Term, Exception> {
+pub fn bif_cacerts_load_1(path_term: Term) -> Result<NativeOutcome, Exception> {
     let path = match parse_one_path(&path_term) {
         Some(path) => path,
         None => return Err(Exception::error(Term::atom(atom_badarg()))),
     };
-    Ok(do_load(load_paths(
-        std::iter::once(path.as_path()),
-        LoadFailure::Enoent,
-    )))
+    schedule_load(move |cancel| {
+        load_paths(
+            std::iter::once(path.as_path()),
+            LoadFailure::Enoent,
+            cancel,
+            false,
+        )
+    })
 }
 
 /// `public_key:cacerts_clear() -> boolean()`.
@@ -320,20 +473,108 @@ pub fn bif_cacerts_clear_0() -> Result<Term, Exception> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Build the `[#cert{}]` list (`[{cert, Der, OtpCert}]`) from cached DERs.
-fn ders_to_cert_list(ders: &[Vec<u8>]) -> Term {
-    // Re-run the per-DER record build. A DER that fails to decode here is
-    // dropped (it survived `combined_certs_from_pem` at load time, so this is
-    // belt-and-braces and effectively never trips).
-    let certs: Vec<Term> = ders
-        .iter()
-        .flat_map(|der| {
-            // One DER -> at most one combined cert. Wrap as a degenerate PEM-free
-            // path by reusing the record builder directly.
-            crate::pki::combined_cert_from_der(der)
-        })
+enum GetWork {
+    Cached(Vec<OffHeapTerm>),
+    Loaded(LoadedCerts),
+}
+
+fn schedule_load<Op>(op: Op) -> Result<NativeOutcome, Exception>
+where
+    Op: FnOnce(&CancelToken) -> WorkerResult<LoadedCerts> + Send + 'static,
+{
+    let cache = dreamvm_resources::vm_settings::current_cacerts();
+    if async_bif::owning_pid_attribution().is_some() {
+        let token = CancelToken::new();
+        let worker_token = token.clone();
+        let closure_token = token.clone();
+        let guard = CancelOnDrop::new(token);
+        return dreamvm_bif_inet::trap_blocking_slot_with(
+            move || op(&closure_token),
+            worker_token,
+            guard,
+            move |result| {
+                finish_load(result, |ders| match cache {
+                    Some(cache) => cache.replace(ders),
+                    None => dreamvm_resources::vm_settings::with_current_cacerts(|cache| {
+                        cache.replace(ders);
+                    }),
+                })
+            },
+            rust_panic_dead,
+        );
+    }
+
+    let result = op(&CancelToken::never());
+    let term = finish_load(result, |ders| {
+        dreamvm_resources::vm_settings::with_current_cacerts(|cache| cache.replace(ders));
+    })?;
+    Ok(NativeOutcome::Return(term))
+}
+
+fn finish_load(
+    result: WorkerResult<LoadedCerts>,
+    replace: impl FnOnce(Vec<Vec<u8>>),
+) -> Result<Term, Exception> {
+    match result {
+        Ok(loaded) => {
+            let (ders, _records) = loaded.split();
+            replace(ders);
+            Ok(atom_ok())
+        }
+        Err(WorkerFailure::Load(reason)) => Ok(error_tuple(reason.term())),
+        Err(WorkerFailure::Cancelled) => Err(rust_panic_exception()),
+    }
+}
+
+fn finish_get(
+    result: WorkerResult<GetWork>,
+    replace: impl FnOnce(Vec<Vec<u8>>),
+) -> Result<Term, Exception> {
+    match result {
+        Ok(GetWork::Cached(records)) => Ok(records_to_cert_list(records)),
+        Ok(GetWork::Loaded(loaded)) => {
+            let (ders, records) = loaded.split();
+            let list = records_to_cert_list(records);
+            replace(ders);
+            Ok(list)
+        }
+        Err(WorkerFailure::Load(reason)) => {
+            let value = Term::tuple(vec![atom("failed_load_cacerts"), reason.term()]);
+            Err(Exception::error(value))
+        }
+        Err(WorkerFailure::Cancelled) => Err(rust_panic_exception()),
+    }
+}
+
+fn decode_cached(ders: &[Vec<u8>], cancel: &CancelToken) -> WorkerResult<Vec<OffHeapTerm>> {
+    let mut records = Vec::with_capacity(ders.len());
+    for der in ders {
+        if cancel.is_cancelled() {
+            return Err(WorkerFailure::Cancelled);
+        }
+        if let Some(record) = combined_cert_from_der(der) {
+            records.push(OffHeapTerm::detach(&record));
+        }
+    }
+    Ok(records)
+}
+
+/// Copy detached worker output into the resumed process's current arena.
+fn records_to_cert_list(records: Vec<OffHeapTerm>) -> Term {
+    let mut arena = Arena::current();
+    let records = records
+        .into_iter()
+        .map(|record| record.as_term().copy_into(&mut arena))
         .collect();
-    t_list(certs)
+    t_list(records)
+}
+
+fn rust_panic_exception() -> Exception {
+    Exception::error(atom("rust_panic"))
+}
+
+fn rust_panic_dead() -> Result<Term, Exception> {
+    Err(rust_panic_exception())
 }
 
 /// Parse one `file:filename_all()`: a raw filename binary or a Unicode

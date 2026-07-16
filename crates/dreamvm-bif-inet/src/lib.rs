@@ -95,4 +95,7 @@ pub use udp::close_owned_udp_for_owner_with_reason;
 // messages belong to the transferred socket (OTP inet.erl:4666 udp_sync_input/2).
 pub use udp::is_udp_sync_input_message;
 // Blocking-I/O trap helpers shared with the other native host crates.
-pub use trap::{closed_dead, trap_blocking_slot, trap_future_with, trap_io, trap_io_build};
+pub use trap::{
+    closed_dead, trap_blocking_slot, trap_blocking_slot_with, trap_future_with, trap_io,
+    trap_io_build,
+};

@@ -31,8 +31,9 @@ use dreamvm_resources::socket_delivery::{self, SocketDeliveryWaker};
 use dreamvm_resources::{CancelOnDrop, CancelToken};
 use dreamvm_term::{OffHeapTerm, Term};
 
-/// The type every trap future resolves to.
-type TrapResult = Result<Term, Exception>;
+/// Result produced when a parked native operation resumes.
+#[doc(hidden)]
+pub type TrapResult = Result<Term, Exception>;
 
 /// A boxed, pinned trap future the interpreter installs on `pending_trap`.
 type TrapFuture = Pin<Box<dyn Future<Output = TrapResult> + Send + 'static>>;
@@ -244,6 +245,29 @@ where
     OP: FnOnce() -> T + Send + 'static,
     B: FnOnce(T) -> Term + Send + 'static,
 {
+    trap_blocking_slot_with(op, cancel, guard, move |data| Ok(build(data)), closed_dead)
+}
+
+/// Drive blocking work as a trap with operation-specific resume and task-death
+/// handling.
+///
+/// This is the general form of [`trap_blocking_slot`]. It is useful when the
+/// resumed operation may raise rather than only return a term, or when a dead
+/// worker must not masquerade as a closed file or socket. Work admission,
+/// cancellation, store-before-wake ordering, and resume-time construction are
+/// otherwise identical.
+pub fn trap_blocking_slot_with<T, OP, B>(
+    op: OP,
+    cancel: CancelToken,
+    guard: CancelOnDrop,
+    build: B,
+    dead: fn() -> TrapResult,
+) -> Result<NativeOutcome, Exception>
+where
+    T: Send + 'static,
+    OP: FnOnce() -> T + Send + 'static,
+    B: FnOnce(T) -> TrapResult + Send + 'static,
+{
     let wake = socket_delivery::waker();
     let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
     let blocking_pool = dreamvm_resources::blocking_pool::current();
@@ -283,13 +307,7 @@ where
         }
     };
     tracing::trace!(target: "dreamvm_resources::trap", "trap_blocking_armed");
-    Ok(finish_slot_trap(
-        slot,
-        producer,
-        Some(guard),
-        move |t| Ok(build(t)),
-        closed_dead,
-    ))
+    Ok(finish_slot_trap(slot, producer, Some(guard), build, dead))
 }
 
 /// Drive a blocking-I/O future as an async-BIF trap.
@@ -349,6 +367,27 @@ mod tests {
 
     fn materialize(term: OffHeapTerm) -> Result<Term, Exception> {
         Ok(term.into_term())
+    }
+
+    fn custom_dead() -> TrapResult {
+        Err(Exception::error(Term::atom(
+            erly_symbols::Atom::from_utf8(b"worker_dead").expect("atom"),
+        )))
+    }
+
+    async fn await_trap(mut trap: TrapFuture) -> TrapResult {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            match trap.as_mut().poll(&mut cx) {
+                Poll::Ready(result) => return result,
+                Poll::Pending if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Poll::Pending => panic!("blocking trap did not complete"),
+            }
+        }
     }
 
     /// The shared future-spawn arm resolves a trap first-polled mid-flight.
@@ -532,6 +571,62 @@ mod tests {
             }
             other => panic!("expected Ready({{error, closed}}), got {other:?}"),
         }
+        async_bif::clear_current_pid();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_trap_with_surfaces_resume_error() {
+        async_bif::set_current_pid(test_pid());
+        let token = CancelToken::new();
+        let outcome = trap_blocking_slot_with(
+            || 42_u32,
+            token.clone(),
+            CancelOnDrop::new(token),
+            |_value| {
+                Err(Exception::error(Term::atom(
+                    erly_symbols::Atom::from_utf8(b"resume_error").expect("atom"),
+                )))
+            },
+            custom_dead,
+        )
+        .expect("blocking work is admitted");
+        let NativeOutcome::Trap(trap) = outcome else {
+            panic!("expected blocking trap, got {outcome:?}");
+        };
+
+        let error = await_trap(trap)
+            .await
+            .expect_err("resume builder error must surface");
+        assert_eq!(
+            error.value.as_atom().map(|atom| atom.atom().as_str()),
+            Some("resume_error")
+        );
+        async_bif::clear_current_pid();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_trap_with_uses_operation_specific_dead_error() {
+        async_bif::set_current_pid(test_pid());
+        let token = CancelToken::new();
+        let outcome = trap_blocking_slot_with(
+            || -> u32 { panic!("simulated blocking-worker panic") },
+            token.clone(),
+            CancelOnDrop::new(token),
+            |_value| Ok(ok_atom()),
+            custom_dead,
+        )
+        .expect("blocking work is admitted");
+        let NativeOutcome::Trap(trap) = outcome else {
+            panic!("expected blocking trap, got {outcome:?}");
+        };
+
+        let error = await_trap(trap)
+            .await
+            .expect_err("dead worker must use the caller's failure shape");
+        assert_eq!(
+            error.value.as_atom().map(|atom| atom.atom().as_str()),
+            Some("worker_dead")
+        );
         async_bif::clear_current_pid();
     }
 }

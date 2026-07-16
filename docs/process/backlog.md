@@ -279,9 +279,6 @@ first, and then rebuild DREAM against the result.
   until a mature runtime-sized constant-time Rust modular-exponentiation
   backend exists. Keep SLH-DSA under its separate dependency trigger and the
   optional-backend boundary established by ADRs 0026 and 0027.
-- **CA certificate scheduling.** Move CA filesystem reads and decoding off the
-  scheduler thread while preserving the selected VM's `CaCertsCache`. Split
-  plain-data loading from cache mutation and process-heap term construction.
 - **Password hashing fairness.** Move bcrypt, Argon2, and scrypt-compatible
   hashing and verification to dirty CPU work or a trap. Add ticker-progress
   and output differentials. Check whether `Argon2.Base:hash_nif/10` performs
