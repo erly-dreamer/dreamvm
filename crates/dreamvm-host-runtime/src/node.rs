@@ -2442,7 +2442,7 @@ impl Node {
         let lease = self.run_spawn_factory(factory).await?;
         let started = started_rx
             .await
-            .map_err(|_| SpawnError::AcknowledgementLost)?;
+            .map_err(|_| SpawnError::InitializationInterrupted)?;
         let lease = self.await_service_initialization(lease, started).await?;
         Ok(self.assume_pid_scope(lease.claim()))
     }
@@ -2468,7 +2468,7 @@ impl Node {
             let lease = self.run_spawn_factory_blocking(factory)?;
             let started = started_rx
                 .recv()
-                .map_err(|_| SpawnError::AcknowledgementLost)?;
+                .map_err(|_| SpawnError::InitializationInterrupted)?;
             let lease = self.await_service_initialization_blocking(lease, started)?;
             Ok(self.assume_pid_scope(lease.claim()))
         })
@@ -2557,7 +2557,7 @@ impl Node {
             .map_err(|_| SpawnError::VmStopped)?;
         reply
             .await
-            .map_err(|_| SpawnError::AcknowledgementLost)?
+            .map_err(|_| SpawnError::VmStopped)?
             .map_err(map_gen_server_spawn_error)
     }
 
@@ -2571,7 +2571,7 @@ impl Node {
             .map_err(|_| SpawnError::VmStopped)?;
         reply
             .recv()
-            .map_err(|_| SpawnError::AcknowledgementLost)?
+            .map_err(|_| SpawnError::VmStopped)?
             .map_err(map_gen_server_spawn_error)
     }
 
@@ -2599,10 +2599,10 @@ impl Node {
         let ack = match timeout {
             None => ack
                 .blocking_recv()
-                .map_err(|_| SpawnError::AcknowledgementLost)?,
+                .map_err(|_| SpawnError::InitializationInterrupted)?,
             Some(duration) => match BlockingDeadline::new(duration).run(ack) {
                 Some(Ok(ack)) => ack,
-                Some(Err(_)) => return Err(SpawnError::AcknowledgementLost),
+                Some(Err(_)) => return Err(SpawnError::InitializationInterrupted),
                 None => return Err(SpawnError::InitTimeout { timeout: duration }),
             },
         };
@@ -2673,13 +2673,13 @@ impl Node {
             .await
             .map_err(|_| SpecError::StartFailed {
                 source: SupervisorStartError::Process {
-                    source: SpawnError::AcknowledgementLost,
+                    source: SpawnError::VmStopped,
                 },
             })?
             .map_err(map_supervisor_spawn_error)?;
         let started = started_rx.await.map_err(|_| SpecError::StartFailed {
             source: SupervisorStartError::Process {
-                source: SpawnError::AcknowledgementLost,
+                source: SpawnError::InitializationInterrupted,
             },
         })?;
         let (pid, control) = started
@@ -2750,13 +2750,13 @@ impl Node {
             .recv()
             .map_err(|_| SpecError::StartFailed {
                 source: SupervisorStartError::Process {
-                    source: SpawnError::AcknowledgementLost,
+                    source: SpawnError::VmStopped,
                 },
             })?
             .map_err(map_supervisor_spawn_error)?;
         let started = started_rx.recv().map_err(|_| SpecError::StartFailed {
             source: SupervisorStartError::Process {
-                source: SpawnError::AcknowledgementLost,
+                source: SpawnError::InitializationInterrupted,
             },
         })?;
         let (pid, control) = started
@@ -2819,7 +2819,7 @@ impl Node {
             .map_err(|_| SpawnError::VmStopped)?;
         reply_rx
             .recv()
-            .map_err(|_| SpawnError::AcknowledgementLost)?
+            .map_err(|_| SpawnError::VmStopped)?
             .map_err(map_spawn_error)
     }
 
@@ -2833,7 +2833,7 @@ impl Node {
             .map_err(|_| SpawnError::VmStopped)?;
         reply
             .await
-            .map_err(|_| SpawnError::AcknowledgementLost)?
+            .map_err(|_| SpawnError::VmStopped)?
             .map_err(map_spawn_error)
     }
 
@@ -2844,10 +2844,12 @@ impl Node {
         init_timeout: Option<Duration>,
     ) -> Result<SpawnChildLease, SpawnError> {
         let ack = match init_timeout {
-            None => ack_rx.await.map_err(|_| SpawnError::AcknowledgementLost)?,
+            None => ack_rx
+                .await
+                .map_err(|_| SpawnError::InitializationInterrupted)?,
             Some(duration) => match tokio::time::timeout(duration, ack_rx).await {
                 Ok(Ok(ack)) => ack,
-                Ok(Err(_)) => return Err(SpawnError::AcknowledgementLost),
+                Ok(Err(_)) => return Err(SpawnError::InitializationInterrupted),
                 Err(_) => return Err(SpawnError::InitTimeout { timeout: duration }),
             },
         };
@@ -2865,14 +2867,16 @@ impl Node {
         init_timeout: Option<Duration>,
     ) -> Result<SpawnChildLease, SpawnError> {
         let ack = match init_timeout {
-            None => ack_rx.recv().map_err(|_| SpawnError::AcknowledgementLost)?,
+            None => ack_rx
+                .recv()
+                .map_err(|_| SpawnError::InitializationInterrupted)?,
             Some(dur) => match ack_rx.recv_timeout(dur) {
                 Ok(ack) => ack,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     return Err(SpawnError::InitTimeout { timeout: dur });
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(SpawnError::AcknowledgementLost);
+                    return Err(SpawnError::InitializationInterrupted);
                 }
             },
         };
@@ -3110,7 +3114,7 @@ fn map_supervisor_spawn_error(error: ChildSpawnError) -> SpecError {
 /// Why a Rust service or receive-loop process could not be spawned.
 #[derive(Debug)]
 pub enum SpawnError {
-    /// The VM stopped accepting child-spawn requests.
+    /// The VM stopped before the scheduler could complete the spawn request.
     VmStopped,
     /// A requested registered name already belongs to a live process or port.
     AlreadyStarted {
@@ -3124,13 +3128,14 @@ pub enum SpawnError {
         /// The exact detached DREAM reason, suitable for decoding or relaying.
         reason: OwnedTerm,
     },
-    /// A process body exceeded its configured initialization deadline.
+    /// A service or process body exceeded its configured initialization deadline.
     InitTimeout {
         /// The exact timeout configured on the process specification.
         timeout: Duration,
     },
-    /// A scheduler or initialization reply sender disappeared before replying.
-    AcknowledgementLost,
+    /// An accepted startup ended before initialization reported either
+    /// readiness or a typed failure.
+    InitializationInterrupted,
     /// The bounded OS-thread home has no free admission permit.
     ThreadPoolSaturated {
         /// The configured maximum number of concurrent thread-home processes.
@@ -3230,8 +3235,11 @@ impl std::fmt::Display for SpawnError {
             Self::InitTimeout { timeout } => {
                 write!(f, "process initialization exceeded {timeout:?}")
             }
-            Self::AcknowledgementLost => {
-                write!(f, "the process startup acknowledgement was lost")
+            Self::InitializationInterrupted => {
+                write!(
+                    f,
+                    "process initialization ended before reporting an outcome"
+                )
             }
             Self::ThreadPoolSaturated { ceiling } => {
                 write!(f, "the thread process pool is full (ceiling {ceiling})")
@@ -3263,7 +3271,7 @@ impl std::error::Error for SpawnError {
             | Self::AlreadyStarted { .. }
             | Self::InitFailed { .. }
             | Self::InitTimeout { .. }
-            | Self::AcknowledgementLost
+            | Self::InitializationInterrupted
             | Self::ThreadPoolSaturated { .. }
             | Self::ProcessLimitReached
             | Self::ForeignProcessHandle { .. }

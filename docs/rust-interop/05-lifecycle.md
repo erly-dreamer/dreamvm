@@ -240,6 +240,10 @@ panic before that acknowledgement returns
 the same failure is a normal process exit observed through links, monitors, and
 supervision. `ProcessSpec::init_timeout` kills a process that never
 acknowledges and returns `SpawnError::InitTimeout { timeout }`.
+If an accepted startup ends before either outcome, usually because the process,
+its supervisor, or its VM stops, the spawn returns
+`SpawnError::InitializationInterrupted`. A VM that stops before its scheduler
+completes the spawn request instead returns `SpawnError::VmStopped`.
 
 ### Typed services
 

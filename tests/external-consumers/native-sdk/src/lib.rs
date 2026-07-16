@@ -125,7 +125,7 @@ pub fn classify_spawn_error(error: &SpawnError) -> &'static str {
         } => "port_already_started",
         SpawnError::InitFailed { .. } => "init_failed",
         SpawnError::InitTimeout { .. } => "init_timeout",
-        SpawnError::AcknowledgementLost => "acknowledgement_lost",
+        SpawnError::InitializationInterrupted => "initialization_interrupted",
         SpawnError::ThreadPoolSaturated { .. } => "thread_pool_saturated",
         SpawnError::ProcessLimitReached => "process_limit_reached",
         SpawnError::ThreadCreation { .. } => "thread_creation",
@@ -1596,6 +1596,10 @@ mod tests {
 
     #[test]
     fn public_errors_preserve_available_sources() {
+        assert_eq!(
+            crate::classify_spawn_error(&SpawnError::InitializationInterrupted),
+            "initialization_interrupted"
+        );
         assert_eq!(
             crate::classify_process_effect_error(&ProcessEffectError::VmStopped),
             "vm_stopped"

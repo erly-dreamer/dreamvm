@@ -333,7 +333,7 @@ impl StartedSupervisor {
             Ok(Ok(())) => Ok((self.pid, self.control)),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(SupervisorStartError::Process {
-                source: SpawnError::AcknowledgementLost,
+                source: SpawnError::InitializationInterrupted,
             }),
         }
     }
@@ -345,7 +345,7 @@ impl StartedSupervisor {
             Ok(Ok(())) => Ok((self.pid, self.control)),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(SupervisorStartError::Process {
-                source: SpawnError::AcknowledgementLost,
+                source: SpawnError::InitializationInterrupted,
             }),
         }
     }
@@ -635,14 +635,14 @@ async fn spawn_child_via_scheduler(
     let lease = tokio::select! {
         reply = reply => reply
             .map_err(|_| SupervisorChildStartError::Spawn {
-                source: SpawnError::AcknowledgementLost,
+                source: SpawnError::VmStopped,
             })?
             .map_err(|source| SupervisorChildStartError::Spawn {
                 source: map_spawn_error(source),
             })?,
         _ = cancel_rx.changed() => {
             return Err(SupervisorChildStartError::Spawn {
-                source: SpawnError::AcknowledgementLost,
+                source: SpawnError::InitializationInterrupted,
             });
         }
     };
@@ -650,11 +650,11 @@ async fn spawn_child_via_scheduler(
     let started = tokio::select! {
         started = started_rx => started
             .map_err(|_| SupervisorChildStartError::Spawn {
-                source: SpawnError::AcknowledgementLost,
+                source: SpawnError::InitializationInterrupted,
             })?,
         _ = cancel_rx.changed() => {
             return Err(SupervisorChildStartError::Spawn {
-                source: SpawnError::AcknowledgementLost,
+                source: SpawnError::InitializationInterrupted,
             });
         }
     };
@@ -675,7 +675,7 @@ async fn spawn_child_via_scheduler(
                     result = tokio::time::timeout(timeout, init) => match result {
                         Ok(Ok(ack)) => Ok(ack),
                         Ok(Err(_)) => Err(SupervisorChildStartError::Spawn {
-                            source: SpawnError::AcknowledgementLost,
+                            source: SpawnError::InitializationInterrupted,
                         }),
                         Err(_) => Err(SupervisorChildStartError::Spawn {
                             source: SpawnError::InitTimeout { timeout },
@@ -683,18 +683,18 @@ async fn spawn_child_via_scheduler(
                     },
                     _ = cancel_rx.changed() => {
                         Err(SupervisorChildStartError::Spawn {
-                            source: SpawnError::AcknowledgementLost,
+                            source: SpawnError::InitializationInterrupted,
                         })
                     }
                 },
                 None => tokio::select! {
                     result = init => result
                         .map_err(|_| SupervisorChildStartError::Spawn {
-                            source: SpawnError::AcknowledgementLost,
+                            source: SpawnError::InitializationInterrupted,
                         }),
                     _ = cancel_rx.changed() => {
                         Err(SupervisorChildStartError::Spawn {
-                            source: SpawnError::AcknowledgementLost,
+                            source: SpawnError::InitializationInterrupted,
                         })
                     }
                 },
@@ -714,12 +714,12 @@ async fn spawn_child_via_scheduler(
                     source: Box::new(source),
                 }),
                 Err(_) => Err(SupervisorChildStartError::Spawn {
-                    source: SpawnError::AcknowledgementLost,
+                    source: SpawnError::InitializationInterrupted,
                 }),
             },
             _ = cancel_rx.changed() => {
                 Err(SupervisorChildStartError::Spawn {
-                    source: SpawnError::AcknowledgementLost,
+                    source: SpawnError::InitializationInterrupted,
                 })
             }
         },

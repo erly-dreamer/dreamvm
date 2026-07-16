@@ -888,12 +888,14 @@ async fn vm_shutdown_drops_an_async_service_factory_future() {
     let dropped = Arc::new(AtomicUsize::new(0));
     let future_started = Arc::clone(&started);
     let future_dropped = Arc::clone(&dropped);
+    let spawn_node = node.clone();
     let spawn = tokio::spawn(async move {
-        node.spawn_service(ServiceSpec::typed_async(move || PendingInit {
-            started: Arc::clone(&future_started),
-            dropped: Arc::clone(&future_dropped),
-        }))
-        .await
+        spawn_node
+            .spawn_service(ServiceSpec::typed_async(move || PendingInit {
+                started: Arc::clone(&future_started),
+                dropped: Arc::clone(&future_dropped),
+            }))
+            .await
     });
     wait_until_async(
         || started.load(Ordering::SeqCst) == 1,
@@ -907,10 +909,14 @@ async fn vm_shutdown_drops_an_async_service_factory_future() {
         .expect("spawn waiter settles on VM shutdown")
         .expect("spawn task joins");
     assert!(
-        outcome.is_err(),
-        "service cannot become ready after VM shutdown"
+        matches!(outcome, Err(SpawnError::InitializationInterrupted)),
+        "a created service whose VM stops during init is interrupted, got {outcome:?}"
     );
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        node.spawn_service(ServiceSpec::typed(|| IdleService)).await,
+        Err(SpawnError::VmStopped)
+    ));
 }
 
 #[test]
