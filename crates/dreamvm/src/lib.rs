@@ -39,6 +39,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+pub use dreamvm_atom_table::{AtomLimit, AtomLimitError};
 pub use dreamvm_code_server::CodePath;
 pub use dreamvm_error::{Class, Exception};
 pub use dreamvm_term::{AtomIndex, ReprView, Term};
@@ -356,7 +357,7 @@ pub enum VmError {
 /// [`Vm::run_scheduled`] for code that uses process messaging. Reuse the same
 /// handle when calls should share its loaded module set.
 pub struct Vm {
-    atom_table: dreamvm_atom_table::AtomTable,
+    atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
     bif_table: dreamvm_bif_erlang::BifTable,
     modules: ModuleStore,
     /// Current-thread tokio runtime kept alive for the VM's lifetime.
@@ -399,6 +400,17 @@ impl Vm {
     /// inventory contains every BIF implementation linked into this crate.
     ///
     pub fn new() -> Self {
+        Self::with_atom_limit(AtomLimit::default())
+    }
+
+    /// Construct a VM with a checked per-VM atom limit.
+    ///
+    /// The same atom table is used by module loading, synchronous calls, and
+    /// every scheduler seeded by this VM. Co-resident [`Vm`] values keep
+    /// independent admission counts even though their packed atom identities
+    /// share the process-wide registry.
+    #[must_use]
+    pub fn with_atom_limit(atom_limit: AtomLimit) -> Self {
         // The leaf-JIT factory is registered at the application composition
         // layer so this VM library does not depend upward on the JIT crate. An
         // embedder that wants the JIT calls
@@ -413,7 +425,7 @@ impl Vm {
             .build()
             .expect("failed to build tokio runtime for DREAM VM");
         Self {
-            atom_table: dreamvm_atom_table::AtomTable::default(),
+            atom_table: std::sync::Arc::new(dreamvm_atom_table::AtomTable::with_limit(atom_limit)),
             bif_table: build_bif_table(),
             modules: ModuleStore::new(),
             runtime,
@@ -646,13 +658,11 @@ impl Vm {
             });
         }
 
-        // Build a scheduler with a fresh atom table and merged BIF table.
-        // `AtomIndex` equality is defined on the canonical atom string (not the
-        // packed integer), so atom indices from `self.atom_table` (used in the
-        // loaded `DreamModule`) compare correctly against atoms interned into the
-        // scheduler's fresh table.
-        let mut sched = dreamvm_sched::Scheduler::with_logging_backend(
-            dreamvm_atom_table::AtomTable::default(),
+        // Module lowering and scheduled execution are one VM admission domain.
+        // Sharing the table prevents repeated scheduler construction from
+        // granting another copy of the configured atom allowance.
+        let mut sched = dreamvm_sched::Scheduler::with_shared_atom_table_and_logging_backend(
+            std::sync::Arc::clone(&self.atom_table),
             build_bif_table(),
             std::sync::Arc::clone(&self.logging_backend),
         );
@@ -748,14 +758,16 @@ impl Vm {
         environment: Option<std::sync::Arc<dreamvm_resources::env_store::EnvStore>>,
     ) -> dreamvm_sched::Scheduler {
         let mut sched = match environment {
-            Some(environment) => dreamvm_sched::Scheduler::with_logging_backend_and_environment(
-                dreamvm_atom_table::AtomTable::default(),
-                build_bif_table(),
-                std::sync::Arc::clone(&self.logging_backend),
-                environment,
-            ),
-            None => dreamvm_sched::Scheduler::with_logging_backend(
-                dreamvm_atom_table::AtomTable::default(),
+            Some(environment) => {
+                dreamvm_sched::Scheduler::with_shared_atom_table_logging_and_environment(
+                    std::sync::Arc::clone(&self.atom_table),
+                    build_bif_table(),
+                    std::sync::Arc::clone(&self.logging_backend),
+                    environment,
+                )
+            }
+            None => dreamvm_sched::Scheduler::with_shared_atom_table_and_logging_backend(
+                std::sync::Arc::clone(&self.atom_table),
                 build_bif_table(),
                 std::sync::Arc::clone(&self.logging_backend),
             ),
@@ -800,6 +812,35 @@ mod tests {
             matches!(err, VmError::UnknownModule(_)),
             "expected UnknownModule before any load, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn configured_atom_limit_is_shared_by_seeded_schedulers() {
+        let limit = AtomLimit::new(32_768).expect("supported atom limit");
+        let vm = Vm::with_atom_limit(limit);
+        let first = vm.build_persistent_scheduler();
+        let second = vm.build_persistent_scheduler();
+
+        assert_eq!(first.atom_table().capacity(), limit.get());
+        assert_eq!(second.atom_table().capacity(), limit.get());
+        assert!(std::sync::Arc::ptr_eq(
+            &first.arc_atom_table(),
+            &second.arc_atom_table()
+        ));
+    }
+
+    #[test]
+    fn separate_vms_keep_independent_atom_tables() {
+        let limit = AtomLimit::new(32_768).expect("supported atom limit");
+        let first = Vm::with_atom_limit(limit).build_persistent_scheduler();
+        let second = Vm::with_atom_limit(limit).build_persistent_scheduler();
+
+        assert!(!std::sync::Arc::ptr_eq(
+            &first.arc_atom_table(),
+            &second.arc_atom_table()
+        ));
+        first.atom_table().intern("first_vm_atom").unwrap();
+        assert!(second.atom_table().existing("first_vm_atom").is_none());
     }
 
     /// The VM owns a live tokio runtime, and entering its handle (as the

@@ -149,6 +149,12 @@ Spawning on any worker consumes the VM's `+P` budget, and migration does not
 release or duplicate a slot. `erlang:system_info(process_limit)` therefore
 reports the same configured ceiling from every worker.
 
+Sibling schedulers also share one atom table and its checked `AtomLimit`.
+Loading or interning on any worker consumes the same VM allowance, and
+`erlang:system_info(atom_limit)` reports that ceiling from every worker.
+Separate scheduler sets receive separate tables; their packed atom identities
+still use the process-wide canonical registry described by ADR 0004.
+
 The native-only `ProcessKernel` owns a single `ProcessTable`, native hosts,
 fibers, timers, resource-owner cleanup, and host/query ingress. `run_one`
 performs a bounded pass and returns `Progress` or `Drained`. It does not pretend

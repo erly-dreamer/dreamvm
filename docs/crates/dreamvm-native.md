@@ -289,6 +289,11 @@ or fiber allocation failures. `ProcessLimitReached` is returned when the
 VM-wide budget configured with `VmConfig::process_limit` is full.
 `ProcessLimit::new` rejects unsupported values, and the budget includes runtime
 helpers and processes resident on every scheduler worker.
+`VmConfig::atom_limit` takes a checked `AtomLimit` before boot. Loaded and
+dynamically interned names consume one VM allowance shared by its scheduler
+workers; separate VMs keep independent admission counts. The process-wide
+packed atom registry remains an aggregate representation limit, not a tenant
+isolation boundary.
 `ForeignProcessHandle { pid }` identifies a `ProcessSpec::link_to_parent`
 handle from another VM before any child is created. `VmStopped` means the spawn
 request could not finish;

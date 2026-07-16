@@ -520,6 +520,27 @@ Rust embedders may deliberately choose a value below the OTP launcher's
 `+P 1024` minimum; this SDK setting is a per-VM resource policy rather than a
 launcher-argument parser.
 
+## Bound the VM atom count
+
+`VmConfig::atom_limit` selects the table capacity before the VM loads code:
+
+```rust
+use dreamvm_native::prelude::*;
+
+let vm = Vm::start_blocking(
+    VmConfig::new().atom_limit(AtomLimit::new(262_144)?),
+)?;
+# assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The checked range is `8_192..=16_777_216`, and the default is `1_048_576`.
+BEAM modules, dynamically created BEAM atoms, and `Node::intern_atom` consume
+the same allowance across every scheduler worker. Each `Vm` has its own
+admission count. Co-resident VMs still share DREAM's process-wide packed atom
+identity registry, so an atom limit is a resilience bound rather than a
+security boundary.
+
 ## Bound VM queues
 
 An embedder can add VM-wide backstops for mailbox and in-transit signal growth:

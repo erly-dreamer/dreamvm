@@ -16,6 +16,8 @@ use std::io::{Cursor, Write};
 
 use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
 
+#[cfg(feature = "beam")]
+use dreamvm_host_runtime::AtomLimit;
 use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
 #[cfg(feature = "beam")]
 use dreamvm_host_runtime::{
@@ -248,6 +250,68 @@ fn embedded_vm_reports_and_stops_its_scheduler_topology() {
         "the graceful drain must include a sibling-owned parked process"
     );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+#[cfg(feature = "beam")]
+fn configured_atom_limit_is_visible_in_a_multi_scheduler_vm() {
+    let _serial = serial_embed_test();
+    let atom_limit = AtomLimit::new(65_536).expect("supported atom limit");
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .atom_limit(atom_limit)
+            .scheduler_topology(SchedulerTopology::new(3).expect("valid topology"))
+            .runtime_bundle(probe_runtime_bundle()),
+    )
+    .expect("multi-scheduler embedded boot");
+
+    let reported: i64 = vm
+        .node()
+        .eval_blocking(
+            "node_eval_probe",
+            "atom_limit",
+            &[] as &[i64],
+            std::time::Duration::from_secs(2),
+        )
+        .expect("real system_info(atom_limit)");
+
+    assert_eq!(reported, i64::from(atom_limit.get()));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+#[cfg(feature = "beam")]
+fn concurrent_vms_report_independent_atom_limits() {
+    let _serial = serial_embed_test();
+    let first_limit = AtomLimit::new(32_768).expect("supported atom limit");
+    let second_limit = AtomLimit::new(65_536).expect("supported atom limit");
+    let first = Vm::start_blocking(
+        VmConfig::new()
+            .atom_limit(first_limit)
+            .runtime_bundle(probe_runtime_bundle()),
+    )
+    .expect("first VM");
+    let second = Vm::start_blocking(
+        VmConfig::new()
+            .atom_limit(second_limit)
+            .runtime_bundle(probe_runtime_bundle()),
+    )
+    .expect("second VM");
+
+    let read_limit = |vm: &Vm| -> i64 {
+        vm.node()
+            .eval_blocking(
+                "node_eval_probe",
+                "atom_limit",
+                &[] as &[i64],
+                std::time::Duration::from_secs(2),
+            )
+            .expect("real system_info(atom_limit)")
+    };
+    assert_eq!(read_limit(&first), i64::from(first_limit.get()));
+    assert_eq!(read_limit(&second), i64::from(second_limit.get()));
+    assert_eq!(first.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(second.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]

@@ -19,14 +19,14 @@ pub use crate::scheduler_runtime::ShutdownOutcome;
 
 /// Configuration for a native-process-only DREAM runtime.
 ///
-/// The default owns its Tokio runtime, admits up to 128 concurrent thread-home
-/// processes, and uses a five-second shutdown deadline. Use
-/// [`VmConfig::thread_ceiling`] or [`VmConfig::shutdown_timeout`] to
-/// change those limits.
+/// The default owns its Tokio runtime, uses OTP's atom and process limits,
+/// admits up to 128 concurrent thread-home processes, and uses a five-second
+/// shutdown deadline. Builder methods select smaller or larger checked limits.
 #[derive(Clone)]
 pub struct VmConfig {
     pub(crate) tokio_handle: Option<tokio::runtime::Handle>,
     pub(crate) thread_ceiling: usize,
+    pub(crate) atom_limit: dreamvm_atom_table::AtomLimit,
     pub(crate) process_limit: dreamvm_process::ProcessLimit,
     pub(crate) pending_work_limits: dreamvm_process::PendingWorkLimits,
     pub(crate) shutdown_timeout: Option<Duration>,
@@ -39,6 +39,7 @@ impl VmConfig {
         Self {
             tokio_handle: None,
             thread_ceiling: DEFAULT_THREAD_CEILING,
+            atom_limit: dreamvm_atom_table::AtomLimit::default(),
             process_limit: dreamvm_process::ProcessLimit::default(),
             pending_work_limits: dreamvm_process::PendingWorkLimits::new(),
             shutdown_timeout: None,
@@ -64,6 +65,17 @@ impl VmConfig {
     #[must_use]
     pub fn thread_ceiling(mut self, ceiling: usize) -> Self {
         self.thread_ceiling = ceiling;
+        self
+    }
+
+    /// Set the maximum number of atom names admitted by this VM.
+    ///
+    /// Native process names and dynamically interned protocol values consume
+    /// this budget. Other [`Vm`] instances keep independent admission counts;
+    /// packed atom identities remain process-wide.
+    #[must_use]
+    pub fn atom_limit(mut self, limit: dreamvm_atom_table::AtomLimit) -> Self {
+        self.atom_limit = limit;
         self
     }
 
@@ -160,7 +172,9 @@ impl Vm {
                 return Err(BootError::PanicAbort);
             }
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let scheduler = dreamvm_sched::ProcessKernel::new();
+                let scheduler = dreamvm_sched::ProcessKernel::with_atom_table(
+                    dreamvm_atom_table::AtomTable::with_limit(config.atom_limit),
+                );
                 scheduler
                     .process_table()
                     .pending_work_defaults()
@@ -249,11 +263,14 @@ mod tests {
     use super::{BootError, VmConfig, classify_start_task_error};
 
     #[test]
-    fn process_admission_is_explicit_and_per_config() {
+    fn resource_admission_is_explicit_and_per_config() {
         let default = VmConfig::new();
         let bounded = VmConfig::new()
+            .atom_limit(dreamvm_atom_table::AtomLimit::new(32_768).expect("supported atom limit"))
             .process_limit(dreamvm_process::ProcessLimit::new(4_096).expect("nonzero limit"));
 
+        assert_eq!(default.atom_limit, dreamvm_atom_table::AtomLimit::DEFAULT);
+        assert_eq!(bounded.atom_limit.get(), 32_768);
         assert_eq!(
             default.process_limit,
             dreamvm_process::ProcessLimit::DEFAULT

@@ -41,14 +41,100 @@ const SHARD_COUNT: usize = 16;
 const SHARD_MASK: u64 = (SHARD_COUNT as u64) - 1;
 
 /// OTP's default maximum atom count.
-pub const DEFAULT_CAPACITY: u32 = 1_048_576;
+pub const DEFAULT_CAPACITY: u32 = AtomLimit::DEFAULT.get();
 
 /// Number of distinct indices representable by the 24-bit atom field.
-pub const MAX_CAPACITY: u32 = 1 << 24;
+pub const MAX_CAPACITY: u32 = AtomLimit::MAX;
 
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
+
+/// A checked atom-count limit for one VM.
+///
+/// OTP accepts `+t` values from 8,192 upward. DREAM's packed atom term has a
+/// 24-bit index, so one VM cannot admit more than 16,777,216 distinct names.
+/// The process-wide packed-identity registry has the same aggregate ceiling;
+/// co-resident VMs still apply this limit independently.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct AtomLimit(u32);
+
+impl AtomLimit {
+    /// Smallest atom limit accepted by OTP's `+t` contract.
+    pub const MIN: u32 = 8_192;
+    /// OTP's default atom limit.
+    pub const DEFAULT: Self = Self(1_048_576);
+    /// Largest atom limit supported by DREAM's packed atom representation.
+    pub const MAX: u32 = 1 << 24;
+
+    /// Validate a per-VM atom limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AtomLimitError`] when `limit` is outside the inclusive range
+    /// from [`Self::MIN`] through [`Self::MAX`].
+    pub const fn new(limit: u32) -> Result<Self, AtomLimitError> {
+        if limit < Self::MIN || limit > Self::MAX {
+            Err(AtomLimitError { limit })
+        } else {
+            Ok(Self(limit))
+        }
+    }
+
+    /// Return the numeric atom limit.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for AtomLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl TryFrom<u32> for AtomLimit {
+    type Error = AtomLimitError;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<AtomLimit> for u32 {
+    fn from(value: AtomLimit) -> Self {
+        value.get()
+    }
+}
+
+/// Error returned when an atom-count limit is not valid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AtomLimitError {
+    limit: u32,
+}
+
+impl AtomLimitError {
+    /// Return the rejected numeric limit.
+    #[must_use]
+    pub const fn limit(self) -> u32 {
+        self.limit
+    }
+}
+
+impl std::fmt::Display for AtomLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the atom limit must be between {} and {}, got {}",
+            AtomLimit::MIN,
+            AtomLimit::MAX,
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for AtomLimitError {}
 
 /// An invalid [`AtomTable`] configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +274,12 @@ pub struct AtomTable {
 }
 
 impl AtomTable {
+    /// Construct an atom table from a checked VM-level limit.
+    #[must_use]
+    pub fn with_limit(limit: AtomLimit) -> Self {
+        Self::new(limit.get())
+    }
+
     /// Constructs a new atom table with the given cap (max atom count).
     ///
     /// Use `AtomTable::default()` for the OTP-default cap (1,048,576).
@@ -595,6 +687,42 @@ mod tests {
 
         assert!(second.by_index(index.clone()).is_none());
         assert!(second.by_raw_index(index.index()).is_none());
+    }
+
+    #[test]
+    fn atom_limit_accepts_only_the_vm_configuration_domain() {
+        assert_eq!(
+            AtomLimit::new(AtomLimit::MIN)
+                .expect("minimum atom limit")
+                .get(),
+            AtomLimit::MIN
+        );
+        assert_eq!(AtomLimit::default(), AtomLimit::DEFAULT);
+        assert_eq!(AtomLimit::DEFAULT.get(), DEFAULT_CAPACITY);
+        assert_eq!(
+            AtomLimit::new(AtomLimit::MAX)
+                .expect("maximum atom limit")
+                .get(),
+            AtomLimit::MAX
+        );
+        assert_eq!(
+            AtomLimit::new(AtomLimit::MIN - 1)
+                .expect_err("below-minimum atom limit")
+                .limit(),
+            AtomLimit::MIN - 1
+        );
+        assert_eq!(
+            AtomLimit::new(AtomLimit::MAX + 1)
+                .expect_err("above-maximum atom limit")
+                .limit(),
+            AtomLimit::MAX + 1
+        );
+    }
+
+    #[test]
+    fn checked_limit_constructs_a_table_with_the_same_capacity() {
+        let limit = AtomLimit::new(32_768).expect("supported atom limit");
+        assert_eq!(AtomTable::with_limit(limit).capacity(), limit.get());
     }
 
     #[test]

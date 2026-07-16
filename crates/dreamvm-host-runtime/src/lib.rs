@@ -171,7 +171,7 @@ pub use native_validation::{NativeBootReport, validate_native_registrations};
 // rather than force every consumer to carry a `dreamvm-fiber` edge. (Fiber's
 // `RecvTimeout` is deliberately NOT re-exported: `process_tier`'s same-named type
 // is the channel-tier one, which also carries a `Closed` arm.)
-pub use dreamvm_atom_table::AtomTableError;
+pub use dreamvm_atom_table::{AtomLimit, AtomLimitError, AtomTableError};
 pub use dreamvm_fiber::{Fiber, Timeout};
 pub use dreamvm_process::{
     PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits, ProcessLimit, ProcessLimitError,

@@ -23,13 +23,18 @@ an atomic counter.
 
 The useful entry points are:
 
+- `AtomLimit::new(capacity)` checks the VM-level configuration domain:
+  `8_192..=16_777_216`. Its default is OTP's `1_048_576`.
+- `AtomTable::with_limit(limit)` constructs a VM table from that checked
+  application-facing value.
 - `AtomTable::default()` creates a table with OTP's default one-million-atom
   limit.
 - `AtomTable::new(capacity)` sets a known-valid per-VM limit and panics when it
-  exceeds the 24-bit representation capacity. A zero capacity accepts no new
-  names.
+  exceeds the 24-bit representation capacity. This low-level constructor keeps
+  zero-capacity tables available for boundary tests and runtime internals.
 - `AtomTable::try_new(capacity)` reports invalid user-supplied configuration
-  instead of silently changing it.
+  above the representation capacity instead of silently changing it. SDK and
+  launcher configuration use `AtomLimit`, which also enforces OTP's minimum.
 - `intern(name)` returns the existing identity or admits a new UTF-8 name.
 - `intern_latin1(bytes)` decodes an ETF Latin-1 atom to the same canonical
   UTF-8 identity used by `intern`.
@@ -64,10 +69,11 @@ admits the same name therefore receives the same dense 24-bit index. This is
 important for immediate terms and for the numeric remote-node slot in the
 printed pid, port, and reference forms.
 
-The per-VM cap is checked independently. Several VMs can each stay below their
-own cap while their combined distinct names exhaust the process registry; that
-case is reported as `ProcessCapacityExceeded` without partially publishing the
-new VM entry.
+The per-VM cap is checked independently, and scheduler siblings in one VM share
+the same table. Several VMs can each stay below their own cap while their
+combined distinct names exhaust the process registry; that case is reported as
+`ProcessCapacityExceeded` without partially publishing the new VM entry. This
+process-wide representation is not a hostile-tenant isolation boundary.
 
 ## Crate boundaries
 

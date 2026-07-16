@@ -724,7 +724,7 @@ impl Scheduler {
     /// classifies local pids correctly, and the dist wire encode does not
     /// silently rewrite every local pid).
     pub fn new(atom_table: AtomTable, bif_table: BifTable) -> Self {
-        Self::build(atom_table, bif_table, None, None, None)
+        Self::build(Arc::new(atom_table), bif_table, None, None, None)
     }
 
     /// Create a scheduler whose PID generator stamps `node_name` onto every
@@ -747,7 +747,7 @@ impl Scheduler {
     ///
     /// Reverts to the [`Scheduler::new`] default if `node_name` is `None`.
     pub fn with_node(atom_table: AtomTable, bif_table: BifTable, node_name: Option<&str>) -> Self {
-        Self::build(atom_table, bif_table, node_name, None, None)
+        Self::build(Arc::new(atom_table), bif_table, node_name, None, None)
     }
 
     /// Create a named scheduler with an explicitly supplied VM environment.
@@ -758,7 +758,13 @@ impl Scheduler {
         node_name: Option<&str>,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
     ) -> Self {
-        Self::build(atom_table, bif_table, node_name, None, Some(environment))
+        Self::build(
+            Arc::new(atom_table),
+            bif_table,
+            node_name,
+            None,
+            Some(environment),
+        )
     }
 
     /// Construct a scheduler using a backend already owned by its VM facade.
@@ -768,7 +774,13 @@ impl Scheduler {
         bif_table: BifTable,
         logging_backend: Arc<dreamvm_logging::Backend>,
     ) -> Self {
-        Self::build(atom_table, bif_table, None, Some(logging_backend), None)
+        Self::build(
+            Arc::new(atom_table),
+            bif_table,
+            None,
+            Some(logging_backend),
+            None,
+        )
     }
 
     /// Construct a scheduler with VM-owned logging and environment state.
@@ -780,7 +792,7 @@ impl Scheduler {
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
     ) -> Self {
         Self::build(
-            atom_table,
+            Arc::new(atom_table),
             bif_table,
             None,
             Some(logging_backend),
@@ -798,17 +810,50 @@ impl Scheduler {
         bif_table: BifTable,
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
     ) -> Self {
-        Self::build(atom_table, bif_table, None, None, Some(environment))
+        Self::build(
+            Arc::new(atom_table),
+            bif_table,
+            None,
+            None,
+            Some(environment),
+        )
+    }
+
+    /// Construct a scheduler around an atom table already owned by a low-level
+    /// VM facade.
+    #[doc(hidden)]
+    pub fn with_shared_atom_table_and_logging_backend(
+        atom_table: Arc<AtomTable>,
+        bif_table: BifTable,
+        logging_backend: Arc<dreamvm_logging::Backend>,
+    ) -> Self {
+        Self::build(atom_table, bif_table, None, Some(logging_backend), None)
+    }
+
+    /// Construct a scheduler with shared atom, logging, and environment state.
+    #[doc(hidden)]
+    pub fn with_shared_atom_table_logging_and_environment(
+        atom_table: Arc<AtomTable>,
+        bif_table: BifTable,
+        logging_backend: Arc<dreamvm_logging::Backend>,
+        environment: Arc<dreamvm_resources::env_store::EnvStore>,
+    ) -> Self {
+        Self::build(
+            atom_table,
+            bif_table,
+            None,
+            Some(logging_backend),
+            Some(environment),
+        )
     }
 
     fn build(
-        atom_table: AtomTable,
+        atom_table: Arc<AtomTable>,
         mut bif_table: BifTable,
         node_name: Option<&str>,
         logging_backend: Option<Arc<dreamvm_logging::Backend>>,
         environment: Option<Arc<dreamvm_resources::env_store::EnvStore>>,
     ) -> Self {
-        let atom_table = Arc::new(atom_table);
         let spawn_defaults = Arc::new(dreamvm_process::SpawnDefaultsStore::new());
         // Register the bootstrap BIF before the table is frozen into the
         // dispatch structures below. The synthetic `dreamvm_fiber:boot/1`

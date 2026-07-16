@@ -243,6 +243,13 @@ separate allowances. BEAM spawns raise `error:system_limit` at the ceiling and
 Rust starts return `SpawnError::ProcessLimitReached`. Separate `Vm` values keep
 independent counters.
 
+`VmConfig::atom_limit` selects a checked `AtomLimit` before any VM table is
+constructed. Loaded BEAM names, dynamic BEAM atom creation, and
+`Node::intern_atom` share that allowance across scheduler workers. Separate
+`Vm` values have independent admission counts. Their packed atom identities
+still share one process-wide registry, so this limit is a resilience policy,
+not a hostile-tenant security boundary.
+
 BEAM-capable embedders select scheduler workers with one checked
 `SchedulerTopology` value. `SchedulerTopology::new(total)` starts every worker
 online; `with_online(total, online)` keeps the total fixed while selecting the

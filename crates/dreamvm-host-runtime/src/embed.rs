@@ -341,8 +341,8 @@ struct RuntimeServiceFactory {
 ///
 /// [`VmConfig::new`] starts with one local scheduler and an empty BEAM code
 /// path. It snapshots the host environment at [`Vm::start`]. Builder methods
-/// select the host runtime, code path, BEAM environment, process limits, and
-/// shutdown policy the application needs.
+/// select the host runtime, code path, BEAM environment, atom and process
+/// limits, and shutdown policy the application needs.
 #[derive(Clone)]
 pub struct VmConfig {
     /// Checked BEAM scheduler-worker counts for this VM.
@@ -353,6 +353,8 @@ pub struct VmConfig {
     /// The thread-tier pool ceiling: the maximum number of concurrent
     /// [`Node::spawn_process`] OS-thread processes before a spawn is refused.
     thread_ceiling: usize,
+    /// VM-local atom admission limit.
+    atom_limit: dreamvm_atom_table::AtomLimit,
     /// VM-wide live-process admission limit.
     process_limit: dreamvm_process::ProcessLimit,
     /// VM-wide defaults for pending messages and signals.
@@ -391,6 +393,7 @@ impl VmConfig {
             scheduler_topology: crate::SchedulerTopology::single(),
             tokio_handle: None,
             thread_ceiling: DEFAULT_THREAD_CEILING,
+            atom_limit: dreamvm_atom_table::AtomLimit::default(),
             process_limit: dreamvm_process::ProcessLimit::default(),
             pending_work_limits: dreamvm_process::PendingWorkLimits::new(),
             library_dirs: Vec::new(),
@@ -418,6 +421,18 @@ impl VmConfig {
     #[must_use]
     pub fn scheduler_topology(mut self, topology: crate::SchedulerTopology) -> Self {
         self.scheduler_topology = topology;
+        self
+    }
+
+    /// Set the maximum number of atom names admitted by this VM.
+    ///
+    /// The limit covers loaded BEAM names and atoms created dynamically by
+    /// BEAM or Rust code. Scheduler workers in this VM share one table; other
+    /// [`Vm`] instances keep independent admission counts. Packed atom
+    /// identities remain process-wide and are not a tenant-isolation boundary.
+    #[must_use]
+    pub fn atom_limit(mut self, limit: dreamvm_atom_table::AtomLimit) -> Self {
+        self.atom_limit = limit;
         self
     }
 
@@ -779,6 +794,7 @@ impl Vm {
         let runtime_profile = runtime_bundle.profile();
         let start_applications = config.start_applications.clone();
         let runtime_service_factories = config.runtime_service_factories.clone();
+        let atom_limit = config.atom_limit;
         let environment = config.beam_environment.store();
         let child_commands = config
             .child_commands
@@ -788,7 +804,7 @@ impl Vm {
             .map_err(|source| BootError::from(BeamBootError::from_child_commands(source)))?
             .flatten();
         let mut scheduler = std::thread::spawn(move || {
-            let mut vm = dreamvm::Vm::new();
+            let mut vm = dreamvm::Vm::with_atom_limit(atom_limit);
             let mut code_path = dreamvm_code_server::CodePath::new();
             if !library_dirs.is_empty() {
                 // The code server owns the library-dir rule: each root's
@@ -1126,11 +1142,14 @@ mod tests {
     }
 
     #[test]
-    fn process_admission_is_explicit_and_per_config() {
+    fn resource_admission_is_explicit_and_per_config() {
         let default = VmConfig::new();
         let bounded = VmConfig::new()
+            .atom_limit(dreamvm_atom_table::AtomLimit::new(32_768).expect("supported atom limit"))
             .process_limit(dreamvm_process::ProcessLimit::new(4_096).expect("nonzero limit"));
 
+        assert_eq!(default.atom_limit, dreamvm_atom_table::AtomLimit::DEFAULT);
+        assert_eq!(bounded.atom_limit.get(), 32_768);
         assert_eq!(
             default.process_limit,
             dreamvm_process::ProcessLimit::DEFAULT

@@ -1,6 +1,7 @@
 -module(node_eval_probe).
 -export([add/2, pair/2, boom/0, stuck/0, shutdown_master/0,
-         scheduler_info/0, scheduler_mask/2, park_scheduler_workers/2]).
+         atom_limit/0, scheduler_info/0, scheduler_mask/2,
+         park_scheduler_workers/2]).
 
 add(A, B) ->
     A + B.
@@ -22,6 +23,9 @@ shutdown_master() ->
     receive
         {'EXIT', _From, shutdown} -> shutdown_received
     end.
+
+atom_limit() ->
+    erlang:system_info(atom_limit).
 
 %% Public-embedding topology probe. The children remain runnable long enough
 %% for idle siblings to steal work, then report the scheduler which completed

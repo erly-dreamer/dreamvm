@@ -550,7 +550,7 @@ fn wire_scheduler_refs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_atom_table::AtomTable;
+    use dreamvm_atom_table::{AtomLimit, AtomTable};
     use dreamvm_bif_erlang::BifTable;
 
     fn primary() -> Scheduler {
@@ -590,6 +590,29 @@ mod tests {
         assert_eq!(ids, vec![1, 2, 3, 4], "ids are assigned in order");
         // The shared environment reports the complete scheduler topology.
         assert_eq!(set.primary().scheduler_count(), 4);
+    }
+
+    #[test]
+    fn scheduler_siblings_share_one_configured_atom_limit() {
+        let limit = AtomLimit::new(32_768).expect("supported atom limit");
+        let primary = Scheduler::new(AtomTable::with_limit(limit), BifTable::new());
+        let set = SchedulerSet::build(primary, 4);
+        let shared = set.schedulers[0].arc_atom_table();
+
+        for scheduler in &set.schedulers {
+            assert_eq!(scheduler.atom_table().capacity(), limit.get());
+            assert!(Arc::ptr_eq(&shared, &scheduler.arc_atom_table()));
+        }
+        set.schedulers[2]
+            .atom_table()
+            .intern("interned_on_scheduler_three")
+            .unwrap();
+        assert!(
+            set.schedulers[0]
+                .atom_table()
+                .existing("interned_on_scheduler_three")
+                .is_some()
+        );
     }
 
     #[test]

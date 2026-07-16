@@ -70,6 +70,7 @@ fn process_body() {
 fn host_handles(
     _vm: Vm,
     _config: VmConfig,
+    _atom_limit: AtomLimit,
     _outcome: ShutdownOutcome,
     _node: Node,
     _process: ProcessHandle,

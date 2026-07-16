@@ -67,6 +67,11 @@ pub fn multi_scheduler_config(total: usize) -> Result<VmConfig, SchedulerTopolog
     Ok(VmConfig::new().scheduler_topology(SchedulerTopology::new(total)?))
 }
 
+/// Configure the checked per-VM atom admission limit through the facade.
+pub fn atom_limit_config() -> Result<VmConfig, sdk::embed::AtomLimitError> {
+    Ok(VmConfig::new().atom_limit(AtomLimit::new(65_536)?))
+}
+
 /// Fixed names and lifecycle effect types have one named process-module home.
 pub fn process_facade_contract(
     error: ProcessEffectError,

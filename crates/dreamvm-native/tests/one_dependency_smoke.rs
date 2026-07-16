@@ -144,6 +144,7 @@ mod author_surface {
     // --- resources and bundle assembly use their named modules. ---
     type NamesVm = Vm;
     type NamesVmConfig = VmConfig;
+    type NamesAtomLimit = AtomLimit;
     type NamesBootError = BootError;
     type NamesBeamBootError = BeamBootError;
     type NamesBeamBootStage = BeamBootStage;

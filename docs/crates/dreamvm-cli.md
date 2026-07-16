@@ -178,6 +178,12 @@ be polled during boot and must never move to another OS thread afterward.
 Tokio workers remain available for asynchronous I/O, signals, and shutdown
 coordination; they do not own scheduler state.
 
+The immutable atom table is selected before scheduler construction. An
+explicit `+t` value is validated through `AtomLimit` and wins over the cgroup
+memory advisory; without `+t`, the advisory may choose a smaller checked
+default. The scheduler and every worker then share that exact table. Atom
+capacity cannot be corrected after boot by mutating another runtime setting.
+
 `--epmd-mode auto` uses an external EPMD when one answers and otherwise starts
 the embedded host at the configured address. `embedded` requires the in-process
 host, while `external` requires a separately managed EPMD. `ERL_DIST_PORT`

@@ -21,11 +21,13 @@ pub fn classify_atom_intern_error(error: &AtomInternError) -> &'static str {
 
 /// Build a native-only configuration through the renamed public facade.
 pub fn config() -> VmConfig {
-    VmConfig::new().pending_work_limits(
-        PendingWorkLimits::new()
-            .try_with_pending_messages(1_024)
-            .expect("valid SDK limit"),
-    )
+    VmConfig::new()
+        .atom_limit(AtomLimit::new(65_536).expect("valid SDK atom limit"))
+        .pending_work_limits(
+            PendingWorkLimits::new()
+                .try_with_pending_messages(1_024)
+                .expect("valid SDK limit"),
+        )
 }
 
 /// Classify every call failure without depending on which additive SDK

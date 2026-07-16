@@ -22,6 +22,8 @@ backend, and a current-thread Tokio runtime used by its synchronous execution
 paths.
 
 - `Vm::new` creates an empty VM with the standard linked BIF inventory.
+- `Vm::with_atom_limit` creates the same low-level VM with a checked per-VM
+  atom allowance.
 - `Vm::load` parses and loads a `.beam` file.
 - `Vm::load_bytes` loads a `.beam` image already held in memory.
 - `Vm::configure_code_path` supplies directories and embedded archives for
@@ -32,9 +34,10 @@ paths.
   that process returns. Use it for code that spawns, sends, or receives.
 - `build_bif_table` assembles the BIF resolver used by both execution paths.
 
-The crate re-exports `Term`, `AtomIndex`, `ReprView`, `Class`, `Exception`, and
-`CodePath` for this low-level API. Application protocols should prefer the
-typed codecs and canonical process identities exposed by `dreamvm-native`.
+The crate re-exports `Term`, `AtomIndex`, `ReprView`, `Class`, `Exception`,
+`CodePath`, `AtomLimit`, and `AtomLimitError` for this low-level API.
+Application protocols should prefer the typed codecs and canonical process
+identities exposed by `dreamvm-native`.
 
 ## Execution paths
 
@@ -59,10 +62,11 @@ module is absent, the scheduled path may resolve it through the configured
 entry in this facade's private module map; coordinated hot-code loading belongs
 to `dreamvm-code-server`.
 
-The persistent scheduler builders are hidden implementation seams. They clone
-the VM's loaded modules, code path, BIF table, logging state, and optional
-environment into a scheduler that `dreamvm-host-runtime` owns and drives on a
-dedicated thread.
+The persistent scheduler builders are hidden implementation seams. They share
+the VM's atom table and clone its loaded modules, code path, BIF table, logging
+state, and optional environment into a scheduler that `dreamvm-host-runtime`
+owns and drives on a dedicated thread. Sharing the table keeps loading and
+scheduled execution inside one admission budget.
 
 ## BIF composition
 

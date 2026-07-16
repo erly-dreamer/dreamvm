@@ -349,7 +349,7 @@ pub mod embed {
     //! **Stability: experimental.** This API may change before 1.0.
     //!
     //! [`Vm::start`] boots a VM from [`VmConfig::new`], with builders for
-    //! runtime ownership, process limits, and shutdown. BEAM-capable builds
+    //! runtime ownership, atom and process limits, and shutdown. BEAM-capable builds
     //! also configure the VM environment and runtime bundle. [`Vm::node`]
     //! returns its typed [`Node`](crate::process::Node) handle, and
     //! [`Vm::stop`] runs the bounded application drain and reports a
@@ -389,8 +389,8 @@ pub mod embed {
         RuntimeProfile, SchedulerTopology, SchedulerTopologyError,
     };
     pub use dreamvm_host_runtime::{
-        BeamBootError, BeamBootStage, BootError, SchedulerRuntimeError, ShutdownError,
-        ShutdownOutcome, Vm, VmConfig,
+        AtomLimit, AtomLimitError, BeamBootError, BeamBootStage, BootError, SchedulerRuntimeError,
+        ShutdownError, ShutdownOutcome, Vm, VmConfig,
     };
     #[cfg(feature = "beam")]
     pub use dreamvm_node::{
@@ -855,7 +855,7 @@ pub mod introspection {
 /// `imports`, `config`, and `interception`.
 pub mod prelude {
     pub use crate::codec::{ByteList, Bytes, Decode, DecodeRef, Encode, OwnedTerm, TermRef};
-    pub use crate::embed::{ShutdownError, ShutdownOutcome, Vm, VmConfig};
+    pub use crate::embed::{AtomLimit, ShutdownError, ShutdownOutcome, Vm, VmConfig};
     pub use crate::messaging::{Delivery, Request};
     pub use crate::process::{
         Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, PendingWorkLimits, Pid,

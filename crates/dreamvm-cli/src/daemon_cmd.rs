@@ -53,7 +53,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Args;
-use dreamvm_atom_table::{AtomTable, MAX_CAPACITY as MAX_ATOM_TABLE_CAPACITY};
+use dreamvm_atom_table::{AtomLimit, AtomTable};
 use dreamvm_bif_erlang as _;
 use dreamvm_config::{
     CliOverrides, CookieMode, DistTlsParams, DistTlsVerify, DreamToml, EnvOverrides, EnvTuple,
@@ -83,9 +83,6 @@ use crate::{EXIT_EXCEPTION, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
 /// It is a ceiling, not a reservation: tokio spawns blocking threads on demand
 /// and reaps them after an idle timeout, so an idle node holds none of these.
 const BLOCKING_POOL_SIZE: usize = 512;
-
-/// Smallest atom-table capacity accepted by OTP's `+t` runtime flag.
-const MIN_ATOM_TABLE_CAPACITY: u32 = 8_192;
 
 /// True when this process is an interactive-shell boot (`dreamvm erl` /
 /// `daemon --shell`). Set once at the top of [`run_inner`], before any
@@ -1317,7 +1314,14 @@ fn run_inner(
         .vm_args
         .as_deref()
         .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
-    let atom_table = configured_atom_table(extract_atom_table_size(&args, pre_effective_vm_args))?;
+    let memory_limit = dreamvm_config::read_memory_limit();
+    let resources = VmResourceSnapshot {
+        atom_table: configured_atom_table(
+            extract_atom_table_size(&args, pre_effective_vm_args),
+            memory_limit,
+        )?,
+        memory_limit,
+    };
 
     // 2b. Install the tracing subscriber with the resolved output format.
     //     `DREAM_LOG_FORMAT=json` / `dream.toml [logging] format = "json"` select
@@ -1550,7 +1554,7 @@ fn run_inner(
         release_layout,
         panic_capture,
         bundle,
-        atom_table,
+        resources,
     )
 }
 
@@ -1568,7 +1572,7 @@ fn run_node_on_scheduler_thread(
     release_layout: Option<crate::release_layout::ReleaseLayout>,
     panic_capture: Arc<PanicCapture>,
     bundle: dreamvm_code_server::RuntimeBundle,
-    atom_table: AtomTable,
+    resources: VmResourceSnapshot,
 ) -> Result<u8, DaemonError> {
     let run_thread = std::thread::Builder::new()
         .name("dreamvm-scheduler".into())
@@ -1580,7 +1584,7 @@ fn run_node_on_scheduler_thread(
                 release_layout,
                 panic_capture,
                 bundle,
-                atom_table,
+                resources,
             ));
 
             // Fatal-boot teardown. A boot-apply failure (e.g. `dreamvm elixir`
@@ -2857,15 +2861,19 @@ async fn run_node(
     release_layout: Option<crate::release_layout::ReleaseLayout>,
     panic_capture: Arc<PanicCapture>,
     bundle: dreamvm_code_server::RuntimeBundle,
-    atom_table: AtomTable,
+    resources: VmResourceSnapshot,
 ) -> Result<u8, DaemonError> {
+    let VmResourceSnapshot {
+        atom_table,
+        memory_limit,
+    } = resources;
     // Effective vm.args path: CLI `--vm-args` wins; fall back to the
     // release-discovered vm.args (when a layout was found). This is the same
     // precedence rule used in `resolve_config`; computing it once here keeps
     // all runtime functions (code-path, init-args, vm-flags) in lockstep.
     //
-    // Must be computed BEFORE `Scheduler::with_node` so pre-boot flags (+t)
-    // can influence the scheduler constructor.
+    // Atom selection already consumed this effective path before entering
+    // `run_node`; keep the same path for the remaining runtime flags.
     let effective_vm_args: Option<&Path> = args
         .vm_args
         .as_deref()
@@ -3102,14 +3110,10 @@ async fn run_node(
         );
     }
 
-    // Cgroup v2 memory-limit awareness: read the container memory limit and
-    // apply advisory scaled defaults for max_processes and atom_table_size.
-    // This only takes effect when the operator has NOT explicitly set `+P` or
-    // `+t`: an explicit flag always wins (highest precedence). Without this,
-    // DREAM on a 256 MiB pod inherits the full OTP defaults (1 048 576
-    // processes / atoms) and is OOM-killed silently under load.
-    // OTP 26+ applies the same scaling in erl_misc_utils.c.
-    apply_cgroup_advisory_defaults(&mut scheduler, &args, effective_vm_args)?;
+    // Cgroup v2 memory-limit awareness for max_processes. Atom-table scaling
+    // was selected before the immutable table was constructed; `+t` and `+P`
+    // still win independently over their advisory defaults.
+    apply_cgroup_advisory_defaults(&mut scheduler, &args, effective_vm_args, memory_limit)?;
 
     // File-configured limits flow through the same resolved fields as +P/+e.
     // Apply them after the cgroup advisory so an explicit dream.toml value is
@@ -6442,11 +6446,12 @@ fn apply_cgroup_advisory_defaults(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
     effective_vm_args: Option<&Path>,
+    memory_limit: Option<dreamvm_config::MemoryLimit>,
 ) -> Result<(), DaemonError> {
-    use dreamvm_config::{advisory_max_processes, parse_vm_flags, read_memory_limit};
+    use dreamvm_config::{advisory_max_processes, parse_vm_flags};
 
-    // Check whether an explicit +P or +t was supplied. If so, the operator
-    // has already overridden the default; leave the scheduler unchanged.
+    // Check whether an explicit +P was supplied. Atom selection has already
+    // happened before scheduler construction.
     let mut collected_flags: Vec<erly_config::VmFlag> = Vec::new();
     if let Some(path) = effective_vm_args
         && let Ok(parsed) = read_vm_args(path)
@@ -6465,11 +6470,8 @@ fn apply_cgroup_advisory_defaults(
         return Ok(());
     }
 
-    // Read the cgroup v2 memory.max for this process.
-    let limit = read_memory_limit();
-
     // Log what we found so operators can see the limit at startup.
-    match limit {
+    match memory_limit {
         Some(dreamvm_config::MemoryLimit::Bytes(b)) => {
             tracing::info!(
                 memory_max_bytes = b,
@@ -6488,7 +6490,7 @@ fn apply_cgroup_advisory_defaults(
     }
 
     // Apply the advisory max_processes cap when the limit warrants it.
-    let advisory = advisory_max_processes(limit);
+    let advisory = advisory_max_processes(memory_limit);
     if advisory < 1_048_576 {
         scheduler.process_table_mut().set_max_processes(advisory);
         tracing::info!(
@@ -6561,27 +6563,33 @@ fn extract_atom_table_size(args: &DaemonArgs, effective_vm_args: Option<&Path>) 
     vm_flags.atom_table_size
 }
 
-/// Builds the VM atom table from an operator-supplied `+t` value.
+/// Immutable resource decisions made before the VM and scheduler are built.
+struct VmResourceSnapshot {
+    atom_table: AtomTable,
+    memory_limit: Option<dreamvm_config::MemoryLimit>,
+}
+
+/// Builds the VM atom table from an explicit `+t` value or the cgroup advisory.
 ///
 /// OTP rejects values below `MIN_ATOM_TABLE_SIZE` instead of silently changing
 /// them. DREAM follows that startup contract and additionally rejects values
 /// which do not fit its 24-bit immediate atom representation.
-fn configured_atom_table(requested: Option<u64>) -> Result<AtomTable, DaemonError> {
-    let Some(requested) = requested else {
-        return Ok(AtomTable::default());
-    };
-
+fn configured_atom_table(
+    requested: Option<u64>,
+    memory_limit: Option<dreamvm_config::MemoryLimit>,
+) -> Result<AtomTable, DaemonError> {
+    let requested =
+        requested.unwrap_or_else(|| dreamvm_config::advisory_atom_table_size(memory_limit));
     let capacity = u32::try_from(requested).map_err(|_| invalid_atom_table_size(requested))?;
-    if capacity < MIN_ATOM_TABLE_CAPACITY {
-        return Err(invalid_atom_table_size(requested));
-    }
-
-    AtomTable::try_new(capacity).map_err(|_| invalid_atom_table_size(requested))
+    let limit = AtomLimit::new(capacity).map_err(|_| invalid_atom_table_size(requested))?;
+    Ok(AtomTable::with_limit(limit))
 }
 
 fn invalid_atom_table_size(requested: u64) -> DaemonError {
     DaemonError::usage(format!(
-        "bad atom table size {requested}; expected {MIN_ATOM_TABLE_CAPACITY}..={MAX_ATOM_TABLE_CAPACITY}"
+        "bad atom table size {requested}; expected {}..={}",
+        AtomLimit::MIN,
+        AtomLimit::MAX,
     ))
 }
 
@@ -11389,7 +11397,10 @@ mod tests {
                 None,
                 panic_capture,
                 bundle,
-                AtomTable::default(),
+                VmResourceSnapshot {
+                    atom_table: AtomTable::default(),
+                    memory_limit: None,
+                },
             )
             .unwrap_or_else(|error| panic!("{front} node boot failed: {}", error.message));
 
@@ -14926,23 +14937,40 @@ mod tests {
 
     #[test]
     fn configured_atom_table_accepts_the_supported_boundaries() {
-        let minimum = configured_atom_table(Some(MIN_ATOM_TABLE_CAPACITY.into()))
+        let minimum = configured_atom_table(Some(AtomLimit::MIN.into()), None)
             .expect("OTP's minimum +t value must be accepted");
-        assert_eq!(minimum.capacity(), MIN_ATOM_TABLE_CAPACITY);
+        assert_eq!(minimum.capacity(), AtomLimit::MIN);
 
-        let maximum = configured_atom_table(Some(MAX_ATOM_TABLE_CAPACITY.into()))
+        let maximum = configured_atom_table(Some(AtomLimit::MAX.into()), None)
             .expect("DREAM's maximum +t value must be accepted");
-        assert_eq!(maximum.capacity(), MAX_ATOM_TABLE_CAPACITY);
+        assert_eq!(maximum.capacity(), AtomLimit::MAX);
+    }
+
+    #[test]
+    fn configured_atom_table_uses_cgroup_advisory_before_construction() {
+        let table = configured_atom_table(
+            None,
+            Some(dreamvm_config::MemoryLimit::Bytes(128 * 1024 * 1024)),
+        )
+        .expect("advisory atom limit");
+        assert_eq!(table.capacity(), 262_144);
+
+        let explicit = configured_atom_table(
+            Some(524_288),
+            Some(dreamvm_config::MemoryLimit::Bytes(128 * 1024 * 1024)),
+        )
+        .expect("explicit +t overrides the cgroup advisory");
+        assert_eq!(explicit.capacity(), 524_288);
     }
 
     #[test]
     fn configured_atom_table_rejects_values_instead_of_clamping_them() {
         for requested in [
-            u64::from(MIN_ATOM_TABLE_CAPACITY - 1),
-            u64::from(MAX_ATOM_TABLE_CAPACITY) + 1,
+            u64::from(AtomLimit::MIN - 1),
+            u64::from(AtomLimit::MAX) + 1,
             u64::MAX,
         ] {
-            let error = match configured_atom_table(Some(requested)) {
+            let error = match configured_atom_table(Some(requested), None) {
                 Ok(_) => panic!("an unsupported +t value must fail startup"),
                 Err(error) => error,
             };
@@ -14950,7 +14978,9 @@ mod tests {
             assert_eq!(
                 error.message,
                 format!(
-                    "bad atom table size {requested}; expected {MIN_ATOM_TABLE_CAPACITY}..={MAX_ATOM_TABLE_CAPACITY}"
+                    "bad atom table size {requested}; expected {}..={}",
+                    AtomLimit::MIN,
+                    AtomLimit::MAX,
                 )
             );
         }
