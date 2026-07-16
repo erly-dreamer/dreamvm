@@ -119,7 +119,10 @@ ingress capacity; dropping it before ingress accepts the operation sends
 nothing. The detached task is outside the process's failure boundary: if it
 panics or is cancelled, no reply is sent. For a `TypedGenServer`, prefer
 `TypedCallReply::defer`; DREAM then owns this pattern and keeps the service
-responsive while the future runs.
+responsive while the future runs. A deferred future is service-owned: its
+panic exits the service with `{rust_panic, Message}`, and service or VM shutdown
+cancels it. Use the manual `Node::reply` form only when detached failure
+semantics are deliberate.
 
 ## Supervise a typed service
 

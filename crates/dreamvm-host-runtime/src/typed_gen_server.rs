@@ -85,9 +85,11 @@ pub enum TypedCallReply<R> {
     /// ready (OTP `{noreply, State}` followed by `gen_server:reply/2`).
     ///
     /// Construct this action with [`TypedCallReply::defer`]. The future runs on
-    /// the VM's Tokio runtime independently of the service's callback loop. A
-    /// late reply after the caller's timeout is dropped through the original
-    /// call alias, as it is for an ordinary BEAM gen_server.
+    /// the VM's Tokio runtime independently of the service's callback loop but
+    /// remains owned by the service. A panic exits the service with
+    /// `{rust_panic, Message}`; stopping the service cancels unfinished reply
+    /// futures. A late reply after the caller's timeout is dropped through the
+    /// original call alias, as it is for an ordinary BEAM gen_server.
     Defer(TypedDeferredReply<R>),
     /// Defer the reply and arm a receive timeout for the service.
     ///
@@ -134,10 +136,12 @@ pub struct TypedDeferredReply<R> {
 impl<R> TypedCallReply<R> {
     /// Continue serving messages and reply with `future`'s value when ready.
     ///
-    /// The future is spawned after the callback returns. It may outlive the
-    /// service process; VM shutdown cancels it with the rest of the VM-owned
-    /// runtime. Encode expected failures in the request's reply type because a
-    /// dropped or panicking future leaves the caller to its normal timeout.
+    /// The future is spawned after the callback returns and remains part of the
+    /// service's failure boundary. A panic exits the service with
+    /// `{rust_panic, Message}`, allowing monitored callers and supervisors to
+    /// react promptly. Stopping the service or VM cancels unfinished deferred
+    /// futures. Encode expected failures in the request's reply type instead of
+    /// panicking.
     pub fn defer(future: impl Future<Output = R> + Send + 'static) -> Self {
         Self::Defer(TypedDeferredReply {
             future: Box::pin(future),
@@ -218,16 +222,22 @@ struct TypedReplyRouter {
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     service_pid: Option<ErlPid>,
+    /// Kept by the service state and its short-lived reply contexts. Deferred
+    /// tasks hold only receivers, so dropping the service closes the channel
+    /// and cancels every outstanding reply future even on a borrowed runtime.
+    lifetime: tokio::sync::watch::Sender<()>,
 }
 
 impl TypedReplyRouter {
     fn from_scheduler(sched: &Scheduler, runtime: &Handle) -> Self {
+        let (lifetime, _receiver) = tokio::sync::watch::channel(());
         Self {
             runtime: runtime.clone(),
             host_op_tx: sched.host_op_sender(),
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
             service_pid: None,
+            lifetime,
         }
     }
 
@@ -246,10 +256,26 @@ impl TypedReplyRouter {
 
     fn spawn<R: Encode + 'static>(&self, reply_to: ReplyTo, reply: TypedDeferredReply<R>) {
         let sink = self.sink(reply_to);
-        self.runtime.spawn(async move {
-            let value = reply.future.await;
-            sink.reply(encode_owned_to_term(value));
-        });
+        let exit_route = crate::supervise::HostExitRoute {
+            pid: sink.service_pid.clone(),
+            host_op_tx: sink.host_op_tx.clone(),
+        };
+        let mut lifetime = self.lifetime.subscribe();
+        crate::supervise::spawn_supervised(
+            &self.runtime,
+            "typed deferred reply",
+            Some(exit_route),
+            async move {
+                tokio::select! {
+                    // Once the service is gone, its pending replies are no
+                    // longer useful. Prefer cancellation if shutdown races a
+                    // ready or panicking future.
+                    biased;
+                    _ = lifetime.changed() => {}
+                    value = reply.future => sink.reply(encode_owned_to_term(value)),
+                }
+            },
+        );
     }
 }
 

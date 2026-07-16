@@ -1,35 +1,18 @@
-//! Panic-surfacing for the supervised host tasks.
+//! Panic containment for VM-owned Tokio tasks.
 //!
-//! Every host in this crate runs its event loop as a tokio task
-//! (`runtime.spawn(drive(...))` / `runtime.spawn(task::run(...))`). A raw
-//! `spawn` returns a `JoinHandle` that the call sites dropped, so a panicked
-//! host task vanished silently: the task's channels closed and peers saw only a
-//! closed channel with no reason. [`spawn_supervised`] owns that handle in a
-//! sibling watcher task and surfaces a panic loudly (a structured
-//! `tracing::error!` with the service name + payload) instead of letting it
-//! disappear.
+//! Host event loops and typed deferred replies run outside the scheduler on
+//! Tokio. Dropping their raw `JoinHandle` would make a panic disappear, leaving
+//! peers with a closed channel or a caller waiting for its timeout.
+//! [`spawn_supervised`] owns that handle in a watcher task, records a structured
+//! error, and can turn the panic into the backing process's ordinary
+//! `{rust_panic, Message}` exit.
 //!
-//! This is deliberately *not* a restart supervisor: the crate's supervision
-//! shape ties a host task's lifetime to its `RustProcess` (the `Supervised*`
-//! wrappers' `Drop`), and there is no tokio-side restart loop to hook. The
-//! failure signal the host tasks support today is "the task is gone and its
-//! channels closed"; this module makes that failure *observable* rather than
-//! silent. A restart policy folds into the v0.6 cluster-ops hardening pass.
-//!
-//! ## P2 exit-to-peers (v0.8 A1)
-//!
-//! Loud logging alone still leaves a host's BEAM *peers* seeing only a closed
-//! channel, not a reason. When a call site knows the BEAM pid its task backs (a
-//! host minted via `spawn_rust_process` before the task starts -- the mint-pid-
-//! first hosts), it hands [`spawn_supervised`] a [`HostExitRoute`]. On a task
-//! panic the watcher then pushes a widened
-//! [`dreamvm_node_substrate::HostOp::TerminateLocal`] carrying a `{rust_panic,
-//! Msg}` reason, so the scheduler's drain exits the pid ABNORMALLY: linked
-//! peers receive `{'EXIT', HostPid, {rust_panic, Msg}}` and monitors a matching
-//! `{'DOWN', ..}`. The structured `error!` log (and the test hook) still fire --
-//! the exit signal is *in addition* to the loud log, not a replacement. A call
-//! site whose task has no BEAM-visible pid passes `None` and keeps today's
-//! log-only behaviour (we never invent a pid).
+//! This is not a restart supervisor. Restart policy remains with the ordinary
+//! BEAM supervision tree. When a task has a backing pid, [`HostExitRoute`]
+//! lets the watcher ask the scheduler to terminate that process, so links,
+//! monitors, and supervisors observe the same structured failure as other
+//! native process boundaries. Tasks without a BEAM-visible pid remain
+//! log-only; DREAM does not invent an owner for them.
 
 use dreamvm_node_substrate::{HostOp, HostOpSender};
 use erly_symbols::Pid;
@@ -37,13 +20,10 @@ use std::any::Any;
 use std::future::Future;
 use tokio::runtime::Handle;
 
-/// How a supervised host task's watcher reaches the scheduler to translate a
-/// panic into a BEAM exit signal (P2 exit-to-peers).
+/// How a supervised task's watcher translates a panic into a BEAM exit signal.
 ///
-/// Carries the BEAM pid the task backs plus the host-op channel the scheduler
-/// drains. Only call sites that mint their pid BEFORE starting the task can
-/// build one; a task with no BEAM-visible pid passes `None` to
-/// [`spawn_supervised`] and keeps the log-only behaviour.
+/// Carries the BEAM pid the task backs plus the scheduler's host-effect channel.
+/// A task with no BEAM-visible pid passes `None` and keeps log-only behavior.
 pub(crate) struct HostExitRoute {
     /// The BEAM pid to exit abnormally on a panic.
     pub pid: Pid,
@@ -54,26 +34,25 @@ pub(crate) struct HostExitRoute {
 /// A panic that escaped a supervised host task.
 #[derive(Debug, Clone)]
 pub(crate) struct HostTaskPanic {
-    /// The service label passed at the spawn site (`"pg"`, `"file_server_2"`,
-    /// `"global_name_server"`, ...).
+    /// The service or operation label passed at the spawn site.
     pub service: &'static str,
     /// The panic payload rendered to a string (the `&str` / `String` a
     /// `panic!` carried, or a placeholder for a non-string payload), truncated
-    /// to `dreamvm_resources::MAX_PANIC_MSG_BYTES` (P4).
+    /// to `dreamvm_resources::MAX_PANIC_MSG_BYTES`.
     pub payload: String,
 }
 
-/// Spawn `fut` on `runtime` as a supervised host task.
+/// Spawn `fut` on `runtime` as a supervised VM-owned task.
 ///
 /// Owns the task's `JoinHandle` in a sibling watcher task: when the task ends
 /// in a panic, [`report`] fires (a structured `error!` log, plus the test hook)
 /// rather than the panic vanishing into a dropped handle. Normal completion and
 /// runtime-shutdown cancellation stay quiet.
 ///
-/// When `exit_route` is `Some`, a panic ALSO pushes a widened
+/// When `exit_route` is `Some`, a panic also pushes
 /// [`HostOp::TerminateLocal`] carrying `{rust_panic, Msg}`, so the scheduler
-/// exits the backing BEAM pid abnormally and its linked / monitoring peers see
-/// a reason (P2 exit-to-peers). `None` keeps the log-only behaviour. Normal
+/// exits the backing BEAM pid abnormally and its linked or monitoring peers see
+/// a reason. `None` keeps the log-only behaviour. Normal
 /// completion and cancellation never push an exit op regardless of the route.
 pub(crate) fn spawn_supervised<F>(
     runtime: &Handle,
@@ -88,8 +67,8 @@ pub(crate) fn spawn_supervised<F>(
         match handle.await {
             Ok(()) => {}
             Err(join_err) if join_err.is_panic() => {
-                // P4: bound the payload so a runaway panic message cannot bloat
-                // the log line OR the exit reason (the same 256-byte cap the
+                // Bound the payload so a runaway panic message cannot bloat
+                // the log line or the exit reason (the same 256-byte cap the
                 // native-process tier's `{rust_panic, Msg}` exit applies).
                 let payload = dreamvm_resources::truncate_panic_message(&payload_string(
                     join_err.into_panic(),
@@ -99,10 +78,10 @@ pub(crate) fn spawn_supervised<F>(
                     service,
                     payload: payload.clone(),
                 });
-                // P2: translate the panic into a real BEAM exit signal when the
-                // call site handed us the backing pid. `rust_panic_reason`
+                // Translate the panic into a real BEAM exit signal when the
+                // call site supplied the backing pid. `rust_panic_reason`
                 // builds the same `{rust_panic, Msg}` tuple the native-process
-                // tier (P1) routes through `exit_process`. A closed channel
+                // tier routes through `exit_process`. A closed channel
                 // means the scheduler is already gone -- the host is inert
                 // anyway, so the failed push is a benign no-op.
                 if let Some(route) = exit_route {
@@ -126,7 +105,7 @@ fn report(panic: &HostTaskPanic) {
     tracing::error!(
         service = panic.service,
         payload = %panic.payload,
-        "supervised host task panicked; the host is down and its channels closed"
+        "supervised VM task panicked"
     );
     #[cfg(test)]
     test_hook::notify(panic);

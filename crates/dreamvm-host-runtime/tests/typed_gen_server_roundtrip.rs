@@ -16,8 +16,9 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    CallError, HandleCall, NoMessage, SchedulerRuntime, TypedAction, TypedCallReply,
-    TypedGenServer, calls, spawn_registered_typed_gen_server, spawn_typed_gen_server,
+    CallError, HandleCall, NoMessage, SchedulerRuntime, ShutdownOutcome, TypedAction,
+    TypedCallReply, TypedGenServer, calls, spawn_registered_typed_gen_server,
+    spawn_typed_gen_server,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_messaging::Request;
@@ -198,6 +199,7 @@ impl HandleCall<GetForeignCount> for Calc {
 
 struct DeferredCalc {
     release: Option<tokio::sync::oneshot::Receiver<()>>,
+    started: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl TypedGenServer for DeferredCalc {
@@ -209,10 +211,85 @@ impl TypedGenServer for DeferredCalc {
 impl HandleCall<DeferredAdd> for DeferredCalc {
     fn handle_call(&mut self, request: DeferredAdd) -> TypedCallReply<i64> {
         let release = self.release.take().expect("one deferred request");
+        if let Some(started) = self.started.take() {
+            let _ = started.send(());
+        }
         TypedCallReply::defer(async move {
             let _ = release.await;
             request.value + 1
         })
+    }
+}
+
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(i64)]
+struct PanicDeferred;
+
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(i64)]
+struct PendingDeferred;
+
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(i64)]
+struct StopDeferred;
+
+struct DeferredLifecycle {
+    pending: Option<PendingProbe>,
+}
+
+struct PendingProbe {
+    started: std::sync::mpsc::Sender<()>,
+    dropped: std::sync::mpsc::Sender<()>,
+}
+
+struct DropNotice(Option<std::sync::mpsc::Sender<()>>);
+
+impl Drop for DropNotice {
+    fn drop(&mut self) {
+        if let Some(dropped) = self.0.take() {
+            let _ = dropped.send(());
+        }
+    }
+}
+
+impl TypedGenServer for DeferredLifecycle {
+    type Calls = calls![PanicDeferred, PendingDeferred, StopDeferred, Ping];
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl HandleCall<PanicDeferred> for DeferredLifecycle {
+    fn handle_call(&mut self, _request: PanicDeferred) -> TypedCallReply<i64> {
+        TypedCallReply::defer(async move {
+            tokio::task::yield_now().await;
+            panic!("deferred reply failed")
+        })
+    }
+}
+
+impl HandleCall<PendingDeferred> for DeferredLifecycle {
+    fn handle_call(&mut self, _request: PendingDeferred) -> TypedCallReply<i64> {
+        let probe = self.pending.take().expect("one pending deferred request");
+        TypedCallReply::defer(async move {
+            let _drop_notice = DropNotice(Some(probe.dropped));
+            let _ = probe.started.send(());
+            std::future::pending::<i64>().await
+        })
+    }
+}
+
+impl HandleCall<StopDeferred> for DeferredLifecycle {
+    fn handle_call(&mut self, _request: StopDeferred) -> TypedCallReply<i64> {
+        TypedCallReply::stop_no_reply(atom("stop_requested"))
+    }
+}
+
+impl HandleCall<Ping> for DeferredLifecycle {
+    fn handle_call(&mut self, _request: Ping) -> TypedCallReply<i64> {
+        TypedCallReply::Reply(7)
     }
 }
 
@@ -530,6 +607,7 @@ fn typed_deferred_reply_keeps_the_service_responsive() {
         atom("deferred_calc"),
         DeferredCalc {
             release: Some(release_rx),
+            started: None,
         },
         rt.handle(),
     )
@@ -568,6 +646,162 @@ fn typed_deferred_reply_keeps_the_service_responsive() {
     assert!(matches!(reply.view(), ReprView::Int(42)));
 
     drop(rt);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_deferred_reply_panic_exits_the_service_with_rust_panic() {
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("panicking_deferred"),
+        DeferredLifecycle { pending: None },
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn deferred lifecycle service");
+    let vm = SchedulerRuntime::spawn_with_handle(sched, tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
+    let service = vm.node().assume_pid_scope(pid);
+    let waiter = service.clone();
+
+    // Register the lifecycle monitor before sending the call so both observers
+    // retain the service's real panic reason rather than seeing a later noproc.
+    let (wait_reason, call_result): (Result<OwnedTerm, _>, Result<i64, CallError>) = tokio::join!(
+        biased;
+        waiter.wait(),
+        service.call(PanicDeferred, Duration::from_secs(5)),
+    );
+
+    let wait_reason = wait_reason.expect("service monitor observes deferred panic");
+    let Err(CallError::ServerDown(call_reason)) = call_result else {
+        panic!("deferred panic must fail the call promptly, got {call_result:?}");
+    };
+    assert_eq!(call_reason, wait_reason);
+    let (tag, message): (Atom, String) = call_reason.decode().expect("rust panic reason");
+    assert_eq!(tag.as_str(), "rust_panic");
+    assert_eq!(message, "deferred reply failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_typed_service_cancels_its_pending_deferred_reply() {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("stopped_deferred"),
+        DeferredLifecycle {
+            pending: Some(PendingProbe {
+                started: started_tx,
+                dropped: dropped_tx,
+            }),
+        },
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn deferred lifecycle service");
+    let vm = SchedulerRuntime::spawn_with_handle(sched, tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
+    let service = vm.node().assume_pid_scope(pid);
+
+    let mut pending = Box::pin(service.call(PendingDeferred, Duration::from_secs(5)));
+    assert!(futures_util::poll!(pending.as_mut()).is_pending());
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("deferred future starts");
+
+    let stop_result: Result<i64, CallError> =
+        service.call(StopDeferred, Duration::from_secs(5)).await;
+    let pending_result: Result<i64, CallError> = pending.await;
+    for result in [stop_result, pending_result] {
+        let Err(CallError::ServerDown(reason)) = result else {
+            panic!("service stop must close every monitored call, got {result:?}");
+        };
+        assert_eq!(
+            reason.decode::<Atom>().expect("atom reason").as_str(),
+            "stop_requested"
+        );
+    }
+    dropped_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("service stop drops its deferred future");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vm_shutdown_cancels_pending_deferred_reply_on_borrowed_runtime() {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("shutdown_deferred"),
+        DeferredLifecycle {
+            pending: Some(PendingProbe {
+                started: started_tx,
+                dropped: dropped_tx,
+            }),
+        },
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn deferred lifecycle service");
+    let vm = SchedulerRuntime::spawn_with_handle(sched, tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
+    let service = vm.node().assume_pid_scope(pid);
+
+    let mut pending = Box::pin(service.call(PendingDeferred, Duration::from_secs(5)));
+    assert!(futures_util::poll!(pending.as_mut()).is_pending());
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("deferred future starts");
+
+    let outcome = tokio::task::spawn_blocking(move || vm.shutdown())
+        .await
+        .expect("shutdown worker completes");
+    assert_eq!(outcome, ShutdownOutcome::Drained);
+    dropped_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("VM shutdown drops the deferred future on a borrowed runtime");
+    assert!(matches!(
+        pending.await,
+        Err(CallError::VmStopped | CallError::ServerDown(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_typed_caller_reclaims_alias_and_drops_late_reply() {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("cancelled_deferred"),
+        DeferredCalc {
+            release: Some(release_rx),
+            started: Some(started_tx),
+        },
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn deferred calculator");
+    let vm = SchedulerRuntime::spawn_with_handle(sched, tokio::runtime::Handle::current())
+        .expect("scheduler runtime starts");
+    let service = vm.node().assume_pid_scope(pid);
+
+    let mut call = Box::pin(service.call(DeferredAdd { value: 41 }, Duration::from_secs(5)));
+    assert!(futures_util::poll!(call.as_mut()).is_pending());
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("deferred call reaches service");
+    drop(call);
+    assert!(vm.quiesce(), "caller cancellation reaches scheduler");
+
+    release_tx.send(()).expect("complete deferred reply");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(vm.quiesce(), "late reply reaches scheduler");
+    assert_eq!(
+        service
+            .call(Ping, Duration::from_secs(2))
+            .await
+            .expect("service remains responsive"),
+        7
+    );
 }
 
 /// A foreign call override can answer through the original reply capability.

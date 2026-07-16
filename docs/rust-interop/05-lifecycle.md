@@ -263,10 +263,20 @@ needs to receive `{'EXIT', Pid, Reason}` messages.
 `TypedCallReply::defer(future)` returns the service to its receive loop and
 sends the future's typed value later. `defer_timeout` also arms the service's
 receive timeout; `defer_hibernate` hibernates it. The future runs independently
-on the VM's Tokio runtime and may outlive the service process. If it panics or
-the runtime stops, no reply is sent. A caller that already timed out has removed
-its alias, so a late result is dropped instead of becoming mailbox garbage.
+on the VM's Tokio runtime without blocking the service's callback loop, but it
+remains part of that service's lifecycle and failure boundary. If it panics,
+the service exits with `{rust_panic, Message}`; monitored callers and
+supervisors see the failure promptly. Stopping the service or VM cancels any
+unfinished deferred replies, including when the VM borrows its Tokio runtime.
+A caller that times out or cancels does not cancel server work, but its alias is
+removed, so a late result is dropped instead of becoming mailbox garbage.
 Represent expected failures in the request's reply type.
+
+For deliberately detached work, clone a `Node` and use `Node::reply` with the
+call capability. That lower-level form is outside the service's failure
+boundary: a panic sends no reply and does not stop the service. The distinction
+is intentional—`defer` is the safe service-owned default, while `Node::reply`
+is the explicit fire-and-forget tool.
 
 A service with reconstructible caches or buffers can implement
 `TypedHibernate` and start through `ServiceSpec::hibernating_typed`. Use

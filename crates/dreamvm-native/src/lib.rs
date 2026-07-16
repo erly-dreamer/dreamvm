@@ -522,7 +522,10 @@ pub mod process {
     //!
     //! Use [`TypedCallReply::defer`] when the service should keep processing
     //! messages while an asynchronous reply is prepared. DREAM routes the
-    //! future's typed result through the original gen_call alias.
+    //! future's typed result through the original gen_call alias. The future is
+    //! service-owned: a panic exits the service with `{rust_panic, Message}`;
+    //! stopping the service or VM cancels unfinished replies. Manually replying
+    //! through a cloned [`Node`] remains the explicit detached-work alternative.
     //!
     //! By default, a typed service exits when a linked process exits, as an OTP
     //! `gen_server` does. Override

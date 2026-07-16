@@ -289,6 +289,16 @@ the same way as OTP's `after` clause. A panicking terminate callback therefore
 does not replace the declared reply with a call failure; the panic still
 becomes the process exit through the ordinary containment boundary.
 
+`TypedCallReply::defer*` moves asynchronous reply work off the callback loop
+without detaching it from the service lifecycle. Deferred tasks inherit the
+service's pid as their failure owner: a panic becomes a structured
+`{rust_panic, Message}` exit observed by call monitors and supervisors. Service
+termination and VM shutdown cancel unfinished replies even on a host-borrowed
+Tokio runtime. Caller timeout or cancellation retires the call alias but does
+not cancel the server's work; a later result is safely discarded. Applications
+that need truly detached work use a cloned `Node` and its reply capability
+directly.
+
 Hibernating services can replace working state with a smaller dormant
 representation while retaining their pid and mailbox. They may do so after an
 idle `HibernateAfter` deadline or immediately after a callback returns a

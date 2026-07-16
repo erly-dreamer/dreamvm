@@ -147,7 +147,11 @@ an unsupported cast or info channel.
 `TypedCallReply::defer(future)` keeps the service responsive while an
 asynchronous reply is prepared. DREAM encodes the future's result and routes it
 through the original gen_call alias; callers that already timed out do not
-receive stale mailbox messages.
+receive stale mailbox messages. The future remains owned by the service: a
+panic becomes its ordinary `{rust_panic, Message}` exit, and stopping the
+service or VM cancels unfinished deferred replies. Application code that
+intentionally wants detached failure semantics can keep a call capability and
+reply through a cloned `Node` instead.
 
 `TypedCallReply::stop(reply, reason)` follows OTP's stop-with-reply guarantee:
 the service's `terminate` callback runs first, the typed reply is still routed

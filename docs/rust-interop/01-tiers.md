@@ -62,7 +62,9 @@ canonical pid used in encoded protocols and diagnostics.
 Callbacks run synchronously on the service's Tokio drive task. Keep state
 updates bounded. When preparing only the reply requires async work, return
 `TypedCallReply::defer(future)`; the service can continue handling messages
-while DREAM routes the eventual result through the original call alias.
+while DREAM routes the eventual result through the original call alias. The
+future remains part of the service: a panic exits the service, and service or
+VM shutdown cancels unfinished work.
 
 Messages outside the declared protocol have safe channel-specific defaults:
 an unknown call stops with `{bad_call, Request}`, while unknown casts and info
