@@ -53,8 +53,11 @@ impl TraceTokioClient<erly_erldist_tokio::DistConnection> {
 }
 
 impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
-    /// Test-only entry point; production code calls `connect`.
-    /// `#[doc(hidden)]`.
+    /// Constructor for sharing an existing adapter across multiple BIF
+    /// families or wiring a non-default transport (TLS, bespoke).
+    /// Bypasses connect() when the caller already holds an authenticated
+    /// (adapter, rpc, peer_info) triple. Also the entry point tests use
+    /// to drive the lifecycle through a recording MockAsyncAdapter.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self;
 
     // Per-client RPC timeout (default 5 s). Applies to every control-plane RPC.
@@ -202,7 +205,8 @@ session yields). Re-exports from `erly-erldist`: `AsyncAdapter`,
   `LimitTracker`, matching the blocking sibling.
 - `TraceSummary`, `StopReason` (including `MaxEvents` /
   `MaxDuration`), `TraceTokioClientError` defined.
-- `with_adapter` constructor (`#[doc(hidden)]`) for test injection.
+- `with_adapter` constructor (ADR-0024) for sharing an existing
+  adapter across BIF families or wiring a non-default transport.
 - Mock-adapter unit tests: control-plane reply shapes (tracer-setup
   RPCs), `BadRpc` detection, `RemoteRefused`, `UnexpectedReply`,
   and `NodeDown` paths, plus a `max_duration` limit-enforcement

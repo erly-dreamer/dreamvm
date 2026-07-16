@@ -71,9 +71,14 @@ impl TraceTokioClient<erly_erldist_tokio::DistConnection> {
 impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
     /// Build a `TraceTokioClient` from caller-supplied parts.
     ///
-    /// Test-only entry point; production code calls
-    /// [`TraceTokioClient::connect`].
-    #[doc(hidden)]
+    /// Constructor for sharing an existing adapter across
+    /// multiple BIF families or wiring a non-default transport (TLS,
+    /// bespoke). Bypasses [`TraceTokioClient::connect`] when the caller
+    /// already holds an authenticated `(adapter, rpc, peer_info)`
+    /// triple -- chain several client constructors on a single
+    /// connection without re-running EPMD lookup + dist handshake.
+    /// Also the entry point tests use to drive the lifecycle through
+    /// a recording `erly_otp_harness::mock_async::MockAsyncAdapter`.
     pub fn with_adapter(adapter: A, rpc: Rpc, peer_info: PeerInfo) -> Self {
         Self {
             inner: AsyncClient::spawn(adapter, rpc),
