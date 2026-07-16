@@ -365,25 +365,30 @@ produces an empty file. The parser yields an empty
   (sum-by-`(module, function, arity, clause, line)`) are
   trivial enough that callers can do it inline; the
   [`CoverData::from_items`] constructor is the primitive a
-  caller composes the result into. *Engineering reason:*
-  a merge helper earns its place when a caller surfaces a
-  non-trivial merge variant (weighted, time-windowed, or
-  per-PR-attributed); the obvious shape is too simple to
-  justify the abstraction ahead of that signal.
+  caller composes the result into. *Engineering reason:* the
+  obvious sum-by-key merge is a five-line HashMap fold on top
+  of `from_items`; a general merge helper has design questions
+  with no OTP-faithful answer here (conflicting `FileDecl`
+  source paths for the same module, weighted or time-windowed
+  aggregation, per-PR attribution). Speculative ergonomics on
+  an already-complete parse surface.
 - **Criterion benchmarks.** Per the deferred-benchmark
-  pattern. *Engineering reason:* parse cost is dominated by
-  ETF decode of small compressed blobs, sibling profiler
-  crates (`erly-cprof`, `erly-fprof`) defensibly establish
-  the workload-described budget; a measured budget belongs in
-  this crate when a caller surfaces a latency regression.
+  pattern (ADR 0015). *Engineering reason:* parse cost is
+  dominated by ETF decode of small compressed blobs, which
+  sibling profiler crates (`erly-cprof`, `erly-fprof`)
+  already characterize. A crate-local measured budget is
+  speculative ergonomics until a caller reports a latency
+  regression pointing at this crate's parse path rather than
+  the shared ETF decoder.
 - **Round-trip writer.** Writing a `CoverData` value back out
   as a `.coverdata` file. *Engineering reason:* the typical
-  workflow is read + analyse, not read + transform + write;
+  workflow is read + analyse, not read + transform + write.
   `term_to_binary([compressed])` output is non-deterministic
   across zlib versions, so a byte-exact round-trip against OTP
   requires re-encoding through the same runtime that wrote the
-  file. Lands when a caller (e.g. a coverage-data filtering
-  or anonymising tool) surfaces with a write requirement.
+  file. A writer without byte-exactness is a filtering or
+  anonymising tool's concern; that tool would carry its own
+  encoding decisions rather than reuse a parser's.
 - **Native coverage BIF codec location: resolved as same-layer
   share.** The sans-io codec helpers for OTP 27+'s four
   coverage BIFs (`code:set_coverage_mode/1`,
