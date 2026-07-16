@@ -325,10 +325,6 @@ for integer columns (`calls`, `time_us`).
   concern (subprocess), not a parser concern; the parser
   already accepts the same byte stream from any source via
   `parse(text)`.
-- **`analyze/4` legacy form.** `eprof:analyze/4` exists for
-  backward compatibility but the public `~/0,1,2` paths
-  produce the same text. v0.1 covers the public paths
-  exhaustively; the legacy path produces identical output.
 - **Streaming iterator.** v0.1 returns the parsed analysis as
   a `Vec<EprofProcess>`. *Engineering reason:* eprof analysis
   files are post-aggregation -- size is bounded by
