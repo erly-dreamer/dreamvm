@@ -242,8 +242,13 @@ fn err_start_phases_not_list() {
 fn err_source_parse_garbage() {
     let result = from_source_bytes(b"this is not valid erlang !@#$");
     match result {
-        Err(AppResourceError::SourceParse { detail }) => {
-            assert!(!detail.is_empty(), "SourceParse detail must not be empty");
+        Err(AppResourceError::SourceParse { source }) => {
+            // The typed ParseError renders a non-empty diagnostic and
+            // remains inspectable rather than being flattened to a string.
+            assert!(
+                !source.to_string().is_empty(),
+                "SourceParse source must render a non-empty diagnostic"
+            );
         }
         other => panic!("expected SourceParse, got {other:?}"),
     }

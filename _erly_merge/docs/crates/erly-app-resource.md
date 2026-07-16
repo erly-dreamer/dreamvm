@@ -68,8 +68,8 @@ Properties}` shape; foreign shapes return
 `from_source_bytes` parses raw `.app` or `.app.src` source bytes
 via `erly_erl_term::parse_term` and routes the resulting term
 through `from_term`. Source-level parse failures surface as
-`AppResourceError::SourceParse { detail: String }` carrying the
-underlying parser's diagnostic.
+`AppResourceError::SourceParse { source: erly_erl_term::ParseError }`
+carrying the underlying parser's typed diagnostic.
 
 ### Output shape
 
@@ -226,14 +226,18 @@ pub enum AppResourceError {
     },
 
     /// Source-level parse error from `erly-erl-term`.
-    SourceParse { detail: String },
+    SourceParse {
+        #[source]
+        source: erly_erl_term::ParseError,
+    },
 }
 ```
 
 `AppResourceError` implements `std::error::Error` and `Display`.
-The `detail` string for `SourceParse` is the
-`erly_erl_term::ParseError`'s `Display` rendering; it carries
-line/column information when available.
+`SourceParse` carries the typed `erly_erl_term::ParseError` as its
+`#[source]`, so the source chain stays intact (callers can downcast)
+and line/column information is preserved rather than flattened to a
+string.
 
 ### Pretty-printer
 

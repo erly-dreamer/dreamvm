@@ -39,11 +39,13 @@ pub enum AppResourceError {
 
     /// Source-level parse error from `erly-erl-term`.
     ///
-    /// The `detail` string carries the source position and parser diagnostic
-    /// from [`erly_erl_term::ParseError`]'s `Display` rendering.
-    #[error("source-text parse error: {detail}")]
+    /// Carries the typed [`erly_erl_term::ParseError`] so the source
+    /// position and parser diagnostic remain inspectable and the error
+    /// source chain stays intact (callers can downcast).
+    #[error("source-text parse error: {source}")]
     SourceParse {
-        /// Human-readable message including line/column from erly-erl-term.
-        detail: String,
+        /// The typed parse error from erly-erl-term (line/column preserved).
+        #[source]
+        source: erly_erl_term::ParseError,
     },
 }

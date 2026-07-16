@@ -54,9 +54,8 @@ pub fn from_term(term: &Term) -> Result<App, AppResourceError> {
 /// [`AppResourceError::SourceParse`] carrying the parser's diagnostic
 /// (including line/column where available).
 pub fn from_source_bytes(bytes: &[u8]) -> Result<App, AppResourceError> {
-    let term = erly_erl_term::parse_term(bytes).map_err(|e| AppResourceError::SourceParse {
-        detail: e.to_string(),
-    })?;
+    let term = erly_erl_term::parse_term(bytes)
+        .map_err(|source| AppResourceError::SourceParse { source })?;
     from_term(&term)
 }
 
