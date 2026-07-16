@@ -236,6 +236,13 @@ behavior. When enabled, their process-owned counts follow deliveries through
 native process homes and hosted-service channels until the body receives them.
 They are resilience bounds, not hostile-tenant isolation.
 
+`VmConfig::process_limit` sets one checked live-process ceiling for the VM.
+BEAM processes, async/thread/fiber process homes, and scheduler-owned helpers
+all consume that shared budget; sibling scheduler tables do not receive
+separate allowances. BEAM spawns raise `error:system_limit` at the ceiling and
+Rust starts return `SpawnError::ProcessLimitReached`. Separate `Vm` values keep
+independent counters.
+
 BEAM-capable embedders select scheduler workers with one checked
 `SchedulerTopology` value. `SchedulerTopology::new(total)` starts every worker
 online; `with_online(total, online)` keeps the total fixed while selecting the

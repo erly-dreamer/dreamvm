@@ -353,6 +353,8 @@ pub struct VmConfig {
     /// The thread-tier pool ceiling: the maximum number of concurrent
     /// [`Node::spawn_process`] OS-thread processes before a spawn is refused.
     thread_ceiling: usize,
+    /// VM-wide live-process admission limit.
+    process_limit: dreamvm_process::ProcessLimit,
     /// VM-wide defaults for pending messages and signals.
     pending_work_limits: dreamvm_process::PendingWorkLimits,
     /// OTP-style library directories whose `<app>/ebin` children feed the code
@@ -389,6 +391,7 @@ impl VmConfig {
             scheduler_topology: crate::SchedulerTopology::single(),
             tokio_handle: None,
             thread_ceiling: DEFAULT_THREAD_CEILING,
+            process_limit: dreamvm_process::ProcessLimit::default(),
             pending_work_limits: dreamvm_process::PendingWorkLimits::new(),
             library_dirs: Vec::new(),
             runtime_bundle: RuntimeBundle::minimal(ApplicationBundle::empty()),
@@ -415,6 +418,19 @@ impl VmConfig {
     #[must_use]
     pub fn scheduler_topology(mut self, topology: crate::SchedulerTopology) -> Self {
         self.scheduler_topology = topology;
+        self
+    }
+
+    /// Set the maximum number of live processes in this VM.
+    ///
+    /// The limit covers BEAM processes, every native process home, and
+    /// runtime-owned helper processes across all scheduler workers. A rejected
+    /// spawn returns [`SpawnError::ProcessLimitReached`](crate::SpawnError), or
+    /// raises `error:system_limit` for BEAM code. Other [`Vm`] instances keep
+    /// independent limits.
+    #[must_use]
+    pub fn process_limit(mut self, limit: dreamvm_process::ProcessLimit) -> Self {
+        self.process_limit = limit;
         self
     }
 
@@ -799,6 +815,9 @@ impl Vm {
             .process_table()
             .pending_work_defaults()
             .set(config.pending_work_limits);
+        scheduler
+            .process_table()
+            .set_max_processes(config.process_limit.get());
 
         let validation = crate::validate_native_registrations(&mut scheduler);
         if validation.imports.should_fail_boot() {
@@ -1104,6 +1123,19 @@ mod tests {
 
         assert!(unbounded.pending_work_limits.is_empty());
         assert_eq!(bounded.pending_work_limits, bounded_limits);
+    }
+
+    #[test]
+    fn process_admission_is_explicit_and_per_config() {
+        let default = VmConfig::new();
+        let bounded = VmConfig::new()
+            .process_limit(dreamvm_process::ProcessLimit::new(4_096).expect("nonzero limit"));
+
+        assert_eq!(
+            default.process_limit,
+            dreamvm_process::ProcessLimit::DEFAULT
+        );
+        assert_eq!(bounded.process_limit.get(), 4_096);
     }
 
     #[test]

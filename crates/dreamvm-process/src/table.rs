@@ -1909,7 +1909,7 @@ pub struct ProcessTable {
     /// `notsup` instead of hanging.
     native_spawner: Option<Arc<dyn NativeSpawner>>,
 
-    /// Maximum number of simultaneously existing processes (`+P`).
+    /// VM-wide admission shared by every sibling scheduler table.
     ///
     /// OTP default: 1 048 576 (2^20, `ERTS_DEFAULT_MAX_PROCESSES` in
     /// `erts/emulator/beam/erl_process.h`). When the table reaches this count,
@@ -1921,7 +1921,7 @@ pub struct ProcessTable {
     /// tests) that never hit the limit; it panics on overflow with an
     /// explanatory message. BEAM code paths must use `try_spawn` /
     /// `try_spawn_link`.
-    max_processes: u32,
+    process_admission: Arc<crate::process_limit::ProcessAdmission>,
 
     /// Cross-scheduler outbox.
     ///
@@ -2022,7 +2022,7 @@ impl ProcessTable {
     /// any BEAM code runs.
     /// The OTP default for `+P` (`ERTS_DEFAULT_MAX_PROCESSES` in
     /// `erts/emulator/beam/erl_process.h`).
-    pub const DEFAULT_MAX_PROCESSES: u32 = 1_048_576;
+    pub const DEFAULT_MAX_PROCESSES: u32 = crate::ProcessLimit::DEFAULT.get();
 
     /// Create an empty process table with a local PID generator (same as
     /// [`Self::with_pid_gen`] with `PidGenerator::local()`).
@@ -2093,7 +2093,9 @@ impl ProcessTable {
             timers: TimerWheel::new(),
             export_lookup: Some(Arc::new(EmptyExportLookup)),
             native_spawner: None,
-            max_processes: Self::DEFAULT_MAX_PROCESSES,
+            process_admission: Arc::new(crate::process_limit::ProcessAdmission::new(
+                Self::DEFAULT_MAX_PROCESSES,
+            )),
             cross_sched: None,
             inbox_directory: None,
             receive_trace_hook: None,
@@ -2205,7 +2207,9 @@ impl ProcessTable {
             timers,
             export_lookup: Some(Arc::new(EmptyExportLookup)),
             native_spawner: None,
-            max_processes: Self::DEFAULT_MAX_PROCESSES,
+            process_admission: Arc::new(crate::process_limit::ProcessAdmission::new(
+                Self::DEFAULT_MAX_PROCESSES,
+            )),
             cross_sched: None,
             inbox_directory: None,
             receive_trace_hook: None,
@@ -2216,13 +2220,31 @@ impl ProcessTable {
     ///
     /// Must be called before the first `try_spawn`; changing it after processes
     /// exist is safe but the limit takes effect on the next spawn attempt.
-    pub fn set_max_processes(&mut self, limit: u32) {
-        self.max_processes = limit;
+    pub fn set_max_processes(&self, limit: u32) {
+        self.process_admission.set_limit(limit);
     }
 
     /// The configured process limit.
     pub fn max_processes(&self) -> u32 {
-        self.max_processes
+        self.process_admission.limit()
+    }
+
+    /// Join another table's VM-wide process admission state.
+    ///
+    /// Runtime assembly calls this on an empty sibling before spawning its
+    /// helper process. Standalone process tables retain an independent limit.
+    ///
+    /// # Panics
+    ///
+    /// Panics when this table already owns a process, because transferring live
+    /// reservations between VM admission domains would be ambiguous.
+    #[doc(hidden)]
+    pub fn share_process_admission_with(&mut self, owner: &Self) {
+        assert!(
+            self.processes.is_empty(),
+            "process admission can only be shared by an empty table"
+        );
+        self.process_admission = Arc::clone(&owner.process_admission);
     }
 
     /// Install the per-Scheduler export-lookup hook. Called by
@@ -5201,15 +5223,17 @@ impl ProcessTable {
         // OTP source: `bif.c::spawn_3` checks `create_process` return value;
         // `erl_process.c::create_process` returns NULL when `erts_max_processes`
         // is hit.
-        if self.processes.len() >= self.max_processes as usize {
-            return Err(SpawnLimitError);
-        }
+        let admission = self
+            .process_admission
+            .try_reserve()
+            .ok_or(SpawnLimitError)?;
 
         let has_pending_work_limits = !opts.pending_work_limits.is_empty();
         let erl_pid = self.pid_gen.next();
         let pid = Pid::new(erl_pid.clone());
         let defaults = self.spawn_defaults.get();
         let mut process = Process::new_with_defaults(pid, opts, &defaults);
+        process.admission = Some(admission);
         process.parent = parent.clone();
         process.status = ProcessStatus::Runnable;
 
@@ -13071,7 +13095,7 @@ mod tests {
     /// `set_max_processes` / `max_processes` round-trip.
     #[test]
     fn max_processes_default_and_setter() {
-        let mut t = table();
+        let t = table();
         assert_eq!(
             t.max_processes(),
             ProcessTable::DEFAULT_MAX_PROCESSES,
@@ -13080,6 +13104,41 @@ mod tests {
 
         t.set_max_processes(1024);
         assert_eq!(t.max_processes(), 1024);
+    }
+
+    #[test]
+    fn shared_process_admission_is_vm_wide_and_migration_neutral() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut owner = ProcessTable::new(Arc::clone(&atoms));
+        let mut sibling = ProcessTable::with_arc_pid_gen(owner.arc_pid_gen(), atoms);
+        sibling.share_process_admission_with(&owner);
+        owner.set_max_processes(2);
+
+        let first = owner.try_spawn(SpawnOpts::default()).expect("first slot");
+        let second = sibling
+            .try_spawn(SpawnOpts::default())
+            .expect("second slot on sibling");
+        assert_eq!(
+            owner.try_spawn(SpawnOpts::default()),
+            Err(SpawnLimitError),
+            "a sibling reservation must consume the same VM-wide limit"
+        );
+
+        let packed = owner
+            .pack_for_migration(&first)
+            .expect("first process migrates");
+        sibling.install_migrated(first.clone(), packed);
+        assert_eq!(
+            owner.try_spawn(SpawnOpts::default()),
+            Err(SpawnLimitError),
+            "migration must move the reservation rather than release it"
+        );
+
+        sibling.exit_process(&second, ExitReason::Normal);
+        assert!(
+            owner.try_spawn(SpawnOpts::default()).is_ok(),
+            "a genuine exit must return one VM-wide admission slot"
+        );
     }
 
     // -----------------------------------------------------------------------

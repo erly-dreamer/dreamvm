@@ -13,7 +13,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{ReprOwned, ReprView, Term};
 
 fn erlc_path() -> Option<PathBuf> {
@@ -229,6 +229,67 @@ fn drive_caller_with_max_processes(dir: &Path, caller: &str, max_processes: u32)
                 assert!(idle_parks <= 500, "scheduler stayed idle for five seconds");
             }
             _ => idle_parks = 0,
+        }
+    }
+    panic!("entry did not reach a terminal state in 50000 slots")
+}
+
+/// Drive real BEAM code on scheduler 1 of an N-worker VM with a shared process
+/// limit. The caller is already live when `extra_slots` is added, so its spawn
+/// count reveals whether sibling runtime helpers were included in admission.
+fn drive_caller_with_shared_process_limit(
+    dir: &Path,
+    caller: &str,
+    workers: usize,
+    extra_slots: u32,
+) -> (Term, u32) {
+    let mut primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    primary.code_path_mut().add_pathz(dir.to_path_buf());
+
+    let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(primary.atom_table()), &BifTable::new()).expect("lower caller");
+    primary.register_module(std::sync::Arc::new(module.clone()));
+
+    let set = SchedulerSet::build_with_home_of_no_steal(
+        primary,
+        workers,
+        std::sync::Arc::new(|_: &erly_symbols::Pid| 0),
+    );
+    let mut schedulers = set.into_schedulers();
+    let run_fn = schedulers[0]
+        .atom_table()
+        .intern("run")
+        .expect("intern run");
+    let entry = schedulers[0].spawn(
+        module,
+        EntryPoint {
+            function: run_fn,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let live_before = schedulers
+        .iter()
+        .map(|scheduler| scheduler.process_table().len() as u32)
+        .sum::<u32>();
+    let limit = live_before + extra_slots;
+    schedulers[0].process_table().set_max_processes(limit);
+    assert!(
+        schedulers
+            .iter()
+            .all(|scheduler| scheduler.process_table().max_processes() == limit),
+        "every scheduler table must report one shared process limit"
+    );
+
+    let mut primary = schedulers.remove(0);
+    for _ in 0..50_000 {
+        match primary.run_one() {
+            RunResult::Exited(pid, _, value) if pid == entry => return (value, limit),
+            RunResult::Exception(pid, err) if pid == entry => panic!("entry raised: {err:?}"),
+            RunResult::Drained => primary.park_for_io_public(1),
+            _ => {}
         }
     }
     panic!("entry did not reach a terminal state in 50000 slots")
@@ -3997,6 +4058,58 @@ fn spawn_past_process_limit_raises_system_limit() {
         ),
         other => panic!("reason must be the atom 'system_limit', got {other:?}"),
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A multi-scheduler VM applies one `+P` count across all resident tables.
+/// Runtime helpers on idle siblings consume slots, migration cannot create a
+/// fresh allowance, and every scheduler reports the same configured limit.
+#[test]
+fn multi_scheduler_process_limit_counts_every_table() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("multi-scheduler-process-limit");
+
+    compile(
+        &erlc,
+        &dir,
+        "shared_spawn_cap",
+        "-module(shared_spawn_cap).\n\
+         -export([run/0]).\n\
+         run() -> loop(0).\n\
+         loop(N) ->\n\
+             try spawn(fun() -> receive _ -> ok end end) of\n\
+                 _ -> loop(N + 1)\n\
+             catch\n\
+                 error:Reason -> {erlang:system_info(process_limit), N, Reason}\n\
+             end.\n",
+    );
+
+    const EXTRA_SLOTS: u32 = 7;
+    let (value, configured_limit) =
+        drive_caller_with_shared_process_limit(&dir, "shared_spawn_cap", 4, EXTRA_SLOTS);
+    let ReprView::Tuple(values) = value.view() else {
+        panic!("expected {{Limit, SpawnCount, Reason}}, got {value:?}");
+    };
+    assert_eq!(values.len(), 3);
+    let ReprView::Int(reported_limit) = values[0].view() else {
+        panic!("reported limit must be an integer, got {:?}", values[0]);
+    };
+    assert_eq!(reported_limit, configured_limit as i64);
+    let ReprView::Int(spawn_count) = values[1].view() else {
+        panic!("spawn count must be an integer, got {:?}", values[1]);
+    };
+    assert_eq!(
+        spawn_count, EXTRA_SLOTS as i64,
+        "sibling-resident helpers must consume the same VM-wide +P budget"
+    );
+    let ReprView::Atom(reason) = values[2].view() else {
+        panic!("reason must be an atom, got {:?}", values[2]);
+    };
+    assert_eq!(reason.atom().as_str(), "system_limit");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

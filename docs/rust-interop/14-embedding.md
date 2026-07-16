@@ -493,6 +493,33 @@ processes. A spawn beyond the limit returns
 The limit does not apply to Tokio tasks, scheduler fibers, or Tokio's own
 blocking pool.
 
+## Bound the VM process count
+
+`VmConfig::process_limit` applies one live-process ceiling across the whole VM:
+
+```rust
+use dreamvm_native::prelude::*;
+
+let vm = Vm::start_blocking(
+    VmConfig::new().process_limit(ProcessLimit::new(100_000)?),
+)?;
+# assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The count includes BEAM processes, native async/thread/fiber homes, and
+runtime-owned helpers on every scheduler worker. A Rust start beyond the limit
+returns `SpawnError::ProcessLimitReached`; a BEAM spawn raises
+`error:system_limit`. Process migration between scheduler workers does not
+change the count. Each `Vm` owns an independent limit, so one embedded VM cannot
+consume another's allowance.
+
+The default matches OTP's `1_048_576` process ceiling. `ProcessLimit::new`
+checks the finite `1..=134_217_727` runtime domain before VM construction.
+Rust embedders may deliberately choose a value below the OTP launcher's
+`+P 1024` minimum; this SDK setting is a per-VM resource policy rather than a
+launcher-argument parser.
+
 ## Bound VM queues
 
 An embedder can add VM-wide backstops for mailbox and in-transit signal growth:

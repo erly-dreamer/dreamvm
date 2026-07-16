@@ -285,10 +285,13 @@ Every Rust-started service and process home uses the same `SpawnError`.
 Applications can match a registered-name collision and inspect its existing
 pid or port, decode an exact `OwnedTerm` initialization reason, read the
 configured timeout or thread ceiling, and retain the `io::Error` behind thread
-or fiber allocation failures. `ProcessLimitReached` is returned when the VM's
-process table is full. `ForeignProcessHandle { pid }` identifies a
-`ProcessSpec::link_to_parent` handle from another VM before any child is
-created. `VmStopped` means the spawn request could not finish;
+or fiber allocation failures. `ProcessLimitReached` is returned when the
+VM-wide budget configured with `VmConfig::process_limit` is full.
+`ProcessLimit::new` rejects unsupported values, and the budget includes runtime
+helpers and processes resident on every scheduler worker.
+`ForeignProcessHandle { pid }` identifies a `ProcessSpec::link_to_parent`
+handle from another VM before any child is created. `VmStopped` means the spawn
+request could not finish;
 `InitInterrupted` means an accepted startup ended before reporting
 readiness or a typed initialization failure, usually because the process, its
 supervisor, or its VM stopped. A supervised child wraps those same values

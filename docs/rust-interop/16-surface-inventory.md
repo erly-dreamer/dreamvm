@@ -38,16 +38,16 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (191 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (193 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 30 common-path items.
+`use dreamvm_native::prelude::*` names 31 common-path items.
 The named modules below remain the complete facade.
 
-### Curated prelude (30 items)
+### Curated prelude (31 items)
 
 - `Atom`
 - `ByteList`
@@ -65,6 +65,7 @@ The named modules below remain the complete facade.
 - `PendingWorkLimits`
 - `Pid`
 - `ProcessHandle`
+- `ProcessLimit`
 - `ProcessSpec`
 - `Request`
 - `ServiceContext`
@@ -189,7 +190,7 @@ The named modules below remain the complete facade.
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmConfigNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` -- tier `experimental` (75 items)
+### `dreamvm_native::process` -- tier `experimental` (77 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -233,6 +234,8 @@ The named modules below remain the complete facade.
 | `ProcessEffectError` | `dreamvm-host-runtime` |
 | `ProcessHandle` | `dreamvm-host-runtime` |
 | `ProcessHome` | `dreamvm-host-runtime` |
+| `ProcessLimit` | `dreamvm-host-runtime` |
+| `ProcessLimitError` | `dreamvm-host-runtime` |
 | `ProcessMonitor` | `dreamvm-host-runtime` |
 | `ProcessSpec` | `dreamvm-host-runtime` |
 | `RecvTimeout` | `dreamvm-host-runtime` |

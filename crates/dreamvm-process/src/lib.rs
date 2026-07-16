@@ -61,6 +61,7 @@ mod pending_work_limits;
 mod pid_gen;
 mod process;
 pub mod process_bif;
+mod process_limit;
 pub mod signal_queue;
 mod signals;
 mod table;
@@ -93,6 +94,7 @@ pub use process::{
     time_warp_mode_atom_name, trace_control_word,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
+pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 pub use signals::{ExitDelivery, ExitReason, MonitorRef, SignalDispatch};
 pub use table::{

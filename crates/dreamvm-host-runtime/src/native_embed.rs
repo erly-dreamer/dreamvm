@@ -27,6 +27,7 @@ pub use crate::scheduler_runtime::ShutdownOutcome;
 pub struct VmConfig {
     pub(crate) tokio_handle: Option<tokio::runtime::Handle>,
     pub(crate) thread_ceiling: usize,
+    pub(crate) process_limit: dreamvm_process::ProcessLimit,
     pub(crate) pending_work_limits: dreamvm_process::PendingWorkLimits,
     pub(crate) shutdown_timeout: Option<Duration>,
 }
@@ -38,6 +39,7 @@ impl VmConfig {
         Self {
             tokio_handle: None,
             thread_ceiling: DEFAULT_THREAD_CEILING,
+            process_limit: dreamvm_process::ProcessLimit::default(),
             pending_work_limits: dreamvm_process::PendingWorkLimits::new(),
             shutdown_timeout: None,
         }
@@ -62,6 +64,18 @@ impl VmConfig {
     #[must_use]
     pub fn thread_ceiling(mut self, ceiling: usize) -> Self {
         self.thread_ceiling = ceiling;
+        self
+    }
+
+    /// Set the maximum number of live processes in this VM.
+    ///
+    /// The limit covers async, thread, and fiber process homes plus
+    /// runtime-owned helper processes. A rejected spawn returns
+    /// [`SpawnError::ProcessLimitReached`](crate::SpawnError). Other [`Vm`]
+    /// instances keep independent limits.
+    #[must_use]
+    pub fn process_limit(mut self, limit: dreamvm_process::ProcessLimit) -> Self {
+        self.process_limit = limit;
         self
     }
 
@@ -151,6 +165,9 @@ impl Vm {
                     .process_table()
                     .pending_work_defaults()
                     .set(config.pending_work_limits);
+                scheduler
+                    .process_table()
+                    .set_max_processes(config.process_limit.get());
                 match config.tokio_handle {
                     Some(handle) => SchedulerRuntime::spawn_with_handle_and_thread_ceiling(
                         scheduler,
@@ -229,7 +246,20 @@ fn classify_start_task_error(source: tokio::task::JoinError) -> BootError {
 
 #[cfg(test)]
 mod tests {
-    use super::{BootError, classify_start_task_error};
+    use super::{BootError, VmConfig, classify_start_task_error};
+
+    #[test]
+    fn process_admission_is_explicit_and_per_config() {
+        let default = VmConfig::new();
+        let bounded = VmConfig::new()
+            .process_limit(dreamvm_process::ProcessLimit::new(4_096).expect("nonzero limit"));
+
+        assert_eq!(
+            default.process_limit,
+            dreamvm_process::ProcessLimit::DEFAULT
+        );
+        assert_eq!(bounded.process_limit.get(), 4_096);
+    }
 
     #[tokio::test]
     async fn async_start_distinguishes_cancelled_and_panicked_host_tasks() {

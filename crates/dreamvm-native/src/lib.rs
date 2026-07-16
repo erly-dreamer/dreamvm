@@ -625,13 +625,13 @@ pub mod process {
         AsyncCtx, AtomInternError, AutoShutdown, CallError, Child, ChildType, DetachedReplyError,
         EvalError, ExitReason, ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome,
         NoMessage, Node, NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError,
-        PendingWorkLimits, ProcessEffectError, ProcessHandle, ProcessHome, ProcessMonitor,
-        ProcessSpec, RecvTimeout, RegisteredNameOwner, ResolveError, RestartType, SendError,
-        ServiceContext, ServiceSpec, ServiceStart, Shutdown, SpawnError, SpecError,
-        SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
-        SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStartError,
-        SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction, TypedCallReply,
-        TypedDeferredReply, TypedGenServer, TypedHibernate, WaitError, calls,
+        PendingWorkLimits, ProcessEffectError, ProcessHandle, ProcessHome, ProcessLimit,
+        ProcessLimitError, ProcessMonitor, ProcessSpec, RecvTimeout, RegisteredNameOwner,
+        ResolveError, RestartType, SendError, ServiceContext, ServiceSpec, ServiceStart, Shutdown,
+        SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
+        SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
+        SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
+        TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, WaitError, calls,
     };
 
     /// A reusable specification for a process hosted on a Tokio task.
@@ -859,7 +859,7 @@ pub mod prelude {
     pub use crate::messaging::{Delivery, Request};
     pub use crate::process::{
         Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, PendingWorkLimits, Pid,
-        ProcessHandle, ProcessSpec, ServiceContext, ServiceSpec, TypedAction, TypedCallReply,
-        TypedGenServer, atom, calls,
+        ProcessHandle, ProcessLimit, ProcessSpec, ServiceContext, ServiceSpec, TypedAction,
+        TypedCallReply, TypedGenServer, atom, calls,
     };
 }

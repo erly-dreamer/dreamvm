@@ -46,6 +46,7 @@ Sibling tables in one VM share the state that must have node-wide meaning:
 - registered-name and alias registries;
 - the live-pid set and inbox directory;
 - process spawn defaults and pending-work limits;
+- process admission and its configured live-process limit;
 - OS-signal ingress and scheduler routing hooks.
 
 Those values are supplied when the scheduler set is assembled. Separate VMs
@@ -81,6 +82,14 @@ public surface covers:
 The table also owns a `TimerWheel` for its resident processes. A migration
 moves the `Process` and its live receive timer together; leaving the timer on
 the old scheduler would make a legal receive timeout disappear.
+
+Process admission is VM-wide. Every sibling table reserves against one atomic
+count before publishing a new process. A genuine exit returns that reservation;
+migration moves an existing reservation with the process. `ProcessLimit` is the
+checked nonzero value used by the embedding facade, while low-level `+P` and
+daemon configuration update the same shared ceiling through `ProcessTable`.
+Standalone tables keep their own admission state unless runtime assembly joins
+them explicitly.
 
 Off-VM calls to remote BEAM servers use one reference as both the reply alias
 and the distribution monitor reference. The table keeps the request as one

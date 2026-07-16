@@ -144,6 +144,11 @@ including parked receivers, then forwards delivery and pid-query ingress that
 raced to its former table without dispatching ordinary process work there.
 Pinned residue remains its responsibility until none remains.
 
+Sibling process tables also share one process-admission counter and limit.
+Spawning on any worker consumes the VM's `+P` budget, and migration does not
+release or duplicate a slot. `erlang:system_info(process_limit)` therefore
+reports the same configured ceiling from every worker.
+
 The native-only `ProcessKernel` owns a single `ProcessTable`, native hosts,
 fibers, timers, resource-owner cleanup, and host/query ingress. `run_one`
 performs a bounded pass and returns `Progress` or `Drained`. It does not pretend
