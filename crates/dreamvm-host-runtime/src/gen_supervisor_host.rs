@@ -333,7 +333,7 @@ impl StartedSupervisor {
             Ok(Ok(())) => Ok((self.pid, self.control)),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(SupervisorStartError::Process {
-                source: SpawnError::InitializationInterrupted,
+                source: SpawnError::InitInterrupted,
             }),
         }
     }
@@ -345,7 +345,7 @@ impl StartedSupervisor {
             Ok(Ok(())) => Ok((self.pid, self.control)),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(SupervisorStartError::Process {
-                source: SpawnError::InitializationInterrupted,
+                source: SpawnError::InitInterrupted,
             }),
         }
     }
@@ -642,7 +642,7 @@ async fn spawn_child_via_scheduler(
             })?,
         _ = cancel_rx.changed() => {
             return Err(SupervisorChildStartError::Spawn {
-                source: SpawnError::InitializationInterrupted,
+                source: SpawnError::InitInterrupted,
             });
         }
     };
@@ -650,11 +650,11 @@ async fn spawn_child_via_scheduler(
     let started = tokio::select! {
         started = started_rx => started
             .map_err(|_| SupervisorChildStartError::Spawn {
-                source: SpawnError::InitializationInterrupted,
+                source: SpawnError::InitInterrupted,
             })?,
         _ = cancel_rx.changed() => {
             return Err(SupervisorChildStartError::Spawn {
-                source: SpawnError::InitializationInterrupted,
+                source: SpawnError::InitInterrupted,
             });
         }
     };
@@ -675,7 +675,7 @@ async fn spawn_child_via_scheduler(
                     result = tokio::time::timeout(timeout, init) => match result {
                         Ok(Ok(ack)) => Ok(ack),
                         Ok(Err(_)) => Err(SupervisorChildStartError::Spawn {
-                            source: SpawnError::InitializationInterrupted,
+                            source: SpawnError::InitInterrupted,
                         }),
                         Err(_) => Err(SupervisorChildStartError::Spawn {
                             source: SpawnError::InitTimeout { timeout },
@@ -683,18 +683,18 @@ async fn spawn_child_via_scheduler(
                     },
                     _ = cancel_rx.changed() => {
                         Err(SupervisorChildStartError::Spawn {
-                            source: SpawnError::InitializationInterrupted,
+                            source: SpawnError::InitInterrupted,
                         })
                     }
                 },
                 None => tokio::select! {
                     result = init => result
                         .map_err(|_| SupervisorChildStartError::Spawn {
-                            source: SpawnError::InitializationInterrupted,
+                            source: SpawnError::InitInterrupted,
                         }),
                     _ = cancel_rx.changed() => {
                         Err(SupervisorChildStartError::Spawn {
-                            source: SpawnError::InitializationInterrupted,
+                            source: SpawnError::InitInterrupted,
                         })
                     }
                 },
@@ -714,12 +714,12 @@ async fn spawn_child_via_scheduler(
                     source: Box::new(source),
                 }),
                 Err(_) => Err(SupervisorChildStartError::Spawn {
-                    source: SpawnError::InitializationInterrupted,
+                    source: SpawnError::InitInterrupted,
                 }),
             },
             _ = cancel_rx.changed() => {
                 Err(SupervisorChildStartError::Spawn {
-                    source: SpawnError::InitializationInterrupted,
+                    source: SpawnError::InitInterrupted,
                 })
             }
         },

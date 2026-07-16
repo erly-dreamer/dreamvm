@@ -909,7 +909,7 @@ async fn vm_shutdown_drops_an_async_service_factory_future() {
         .expect("spawn waiter settles on VM shutdown")
         .expect("spawn task joins");
     assert!(
-        matches!(outcome, Err(SpawnError::InitializationInterrupted)),
+        matches!(outcome, Err(SpawnError::InitInterrupted)),
         "a created service whose VM stops during init is interrupted, got {outcome:?}"
     );
     assert_eq!(dropped.load(Ordering::SeqCst), 1);

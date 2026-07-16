@@ -478,7 +478,7 @@ process table has no free slot; rejected starts do not leave a pid,
 registration, resource owner, or thread permit behind. Supervisors wrap this
 same error for child startup and reapply the limit to replacements.
 `VmStopped` means the scheduler did not complete the spawn request;
-`InitializationInterrupted` means an accepted startup ended before reporting
+`InitInterrupted` means an accepted startup ended before reporting
 readiness or a typed initialization failure, usually because the process, its
 supervisor, or its VM stopped.
 `ForeignProcessHandle { pid }` retains the canonical pid from a link parent

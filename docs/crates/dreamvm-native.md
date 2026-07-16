@@ -281,7 +281,7 @@ or fiber allocation failures. `ProcessLimitReached` is returned when the VM's
 process table is full. `ForeignProcessHandle { pid }` identifies a
 `ProcessSpec::link_to_parent` handle from another VM before any child is
 created. `VmStopped` means the spawn request could not finish;
-`InitializationInterrupted` means an accepted startup ended before reporting
+`InitInterrupted` means an accepted startup ended before reporting
 readiness or a typed initialization failure, usually because the process, its
 supervisor, or its VM stopped. A supervised child wraps those same values
 instead of translating them into a second set of startup variants.
