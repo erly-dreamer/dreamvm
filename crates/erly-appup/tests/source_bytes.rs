@@ -52,17 +52,18 @@ fn surfaces_erly_erl_term_lex_error_as_source_parse() {
     // Mismatched quote -- tokeniser-level error.
     let src = b"{\"unterminated string.\n";
     let err = from_source_bytes(src).unwrap_err();
-    let detail = match &err {
-        AppupError::SourceParse { detail } => detail.clone(),
+    let source = match &err {
+        AppupError::SourceParse { source } => source.clone(),
         other => panic!("expected SourceParse, got {other:?}"),
     };
-    // Lock the contract that source positions are surfaced in the
-    // detail string. erly-erl-term's Display format is
-    // "parse error at L:C: kind" -- if that format ever changes,
-    // this test gives a clear diagnostic.
+    // The typed ParseError carries the source position directly, so
+    // callers branch on `line` / `col` without string-parsing. Display
+    // still renders as "parse error at L:C: kind".
+    assert!(source.line >= 1, "expected 1-indexed line, got {source:?}");
+    assert!(source.col >= 1, "expected 1-indexed col, got {source:?}");
     assert!(
-        detail.starts_with("parse error at "),
-        "expected detail to start with 'parse error at ', got: {detail}"
+        source.to_string().starts_with("parse error at "),
+        "expected Display to start with 'parse error at ', got: {source}"
     );
 }
 

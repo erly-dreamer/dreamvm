@@ -116,8 +116,7 @@ pub fn from_term(term: &erly_etf::Term) -> Result<Appup, AppupError> {
 /// [`AppupError::SourceParse`]; structural errors from the appup-shape
 /// validation surface as the existing variants without source positions.
 pub fn from_source_bytes(bytes: &[u8]) -> Result<Appup, AppupError> {
-    let term = erly_erl_term::parse_term(bytes).map_err(|e| AppupError::SourceParse {
-        detail: e.to_string(),
-    })?;
+    let term =
+        erly_erl_term::parse_term(bytes).map_err(|source| AppupError::SourceParse { source })?;
     from_term(&term)
 }

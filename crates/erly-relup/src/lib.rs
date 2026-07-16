@@ -129,8 +129,7 @@ pub fn from_term(term: &erly_etf::Term) -> Result<Relup, RelupError> {
 /// position errors from the term parser surface as
 /// [`RelupError::SourceParse`].
 pub fn from_source_bytes(bytes: &[u8]) -> Result<Relup, RelupError> {
-    let term = erly_erl_term::parse_term(bytes).map_err(|e| RelupError::SourceParse {
-        detail: e.to_string(),
-    })?;
+    let term =
+        erly_erl_term::parse_term(bytes).map_err(|source| RelupError::SourceParse { source })?;
     from_term(&term)
 }

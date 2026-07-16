@@ -63,8 +63,9 @@ Two input paths. `from_term` accepts a parsed
 that captured the `.appup` term as ETF). `from_source_bytes`
 accepts raw `.appup` source bytes and composes
 `erly_erl_term::parse_term` with `from_term`; source-position
-errors from the term parser surface as `AppupError::SourceParse`
-with line/column carried in the detail string.
+errors from the term parser surface as `AppupError::SourceParse`,
+which carries the typed `erly_erl_term::ParseError` (with
+`line` / `col` fields) via `#[source]`.
 
 ### Output shape
 
@@ -234,7 +235,7 @@ pub enum AppupError {
     UnsupportedInstructionShape { tag: String, expected_arities: &'static [u8], actual_arity: usize },
     BadInstructionField { tag: &'static str, field: &'static str, detail: String },
     EtfShapeMismatch { expected: &'static str, found: &'static str },
-    SourceParse { detail: String },     // from from_source_bytes only
+    SourceParse { source: erly_erl_term::ParseError }, // from from_source_bytes only
 }
 
 pub enum VersionSide { Up, Down }
@@ -251,14 +252,11 @@ pub enum ToplevelDetail {
 Errors carry **no `Anno`**. Unlike `erly-spec`, `.appup` source
 text never reaches this crate. The Term we receive has no source
 positions; callers that want positional diagnostics carry them
-in a parallel structure. The `from_source_bytes` path collapses
-`erly-erl-term`'s typed `ParseError` into a flat `SourceParse`
-detail string (see design choices); structured position access
-means calling `erly_erl_term::parse_term` directly and routing
-the typed error yourself, then handing the parsed term to
-`from_term`. That round-trip is available today; what is out of
-scope here is a structured-position variant on this crate's own
-error enum.
+in a parallel structure. The `from_source_bytes` path preserves
+`erly-erl-term`'s typed `ParseError` in the `SourceParse` variant
+(see design choices), so structured position access (`line`,
+`col`, `kind`) is available directly off the returned error
+without re-running `erly_erl_term::parse_term`.
 
 `UnknownInstructionTag` covers a tag we do not recognise (e.g. a
 future OTP extension). It is a `Result::Err`, not a panic;
@@ -504,19 +502,18 @@ Four load-bearing decisions:
   `erly-relup` and `erly-release`. Both entries surface
   the same `AppupError` so callers can hand off to a single
   error handler regardless of which entry they used.
-- **Flat-string `SourceParse { detail }` over structured
-  `SourceParse(erly_erl_term::ParseError)`.** The source-
-  bytes path could expose `erly-erl-term`'s `ParseError`
-  type as a variant field, preserving line/col fields for
-  programmatic extraction. The flat-string shape was chosen
-  to keep this crate's public error surface decoupled from
-  erly-erl-term's internals: if erly-erl-term's error
-  type evolves, this crate's surface stays stable. Position
-  information is still available as text in the message
-  (`"at line N, col M: ..."`). Callers wanting structured
-  position access call `erly_erl_term::parse_term` directly,
-  route the typed error themselves, then call `from_term`
-  on success.
+- **Structured `SourceParse { source:
+  erly_erl_term::ParseError }` over a flat detail string.** The
+  source-bytes path preserves `erly-erl-term`'s typed
+  `ParseError` (with `#[source]`), so callers get `line` / `col`
+  / `kind` fields for programmatic extraction and can walk the
+  source chain via `std::error::Error::source`. This mirrors
+  `erly-release`'s `SourceParse { source:
+  erly_erl_term::ParseError }` and satisfies the AGENTS.md
+  resilience discipline against flattening a typed error into a
+  too-narrow slot. The coupling to `erly-erl-term`'s error type
+  is deliberate: `erly-appup` already depends on that crate for
+  parsing, so re-exposing its typed error costs no new dependency.
 - **Source-order preservation in `upgrades` / `downgrades`.**
   OTP's `appup_search_for_version/2` is a linear walk; the
   matcher's behaviour for two overlapping regex entries

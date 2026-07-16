@@ -37,13 +37,17 @@ fn rejects_high_level_instruction_in_source() {
 fn surfaces_lex_error_as_source_parse() {
     let src = b"{\"unterminated.\n";
     let err = from_source_bytes(src).unwrap_err();
-    let detail = match &err {
-        RelupError::SourceParse { detail } => detail.clone(),
+    let source = match &err {
+        RelupError::SourceParse { source } => source.clone(),
         other => panic!("expected SourceParse, got {other:?}"),
     };
+    // The typed ParseError carries the source position directly -- no
+    // string-parsing required -- and still renders through Display.
+    assert!(source.line >= 1, "expected 1-indexed line, got {source:?}");
+    assert!(source.col >= 1, "expected 1-indexed col, got {source:?}");
     assert!(
-        detail.starts_with("parse error at "),
-        "expected detail to start with 'parse error at ', got: {detail}"
+        source.to_string().starts_with("parse error at "),
+        "expected Display to start with 'parse error at ', got: {source}"
     );
 }
 

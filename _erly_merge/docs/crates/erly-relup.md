@@ -172,7 +172,7 @@ pub enum RelupError {
     BadInstructionField { tag: &'static str, field: &'static str, detail: String },
     HighLevelInstructionInRelup { tag: String },
     EtfShapeMismatch { expected: &'static str, found: &'static str },
-    SourceParse { detail: String },     // from from_source_bytes only
+    SourceParse { source: erly_erl_term::ParseError }, // from from_source_bytes only
 }
 
 pub enum ToplevelDetail {
@@ -420,17 +420,14 @@ Four load-bearing decisions:
   separate variant is one match arm; the benefit is a clear
   diagnostic for a real failure mode (build pipeline
   bypassed `systools:make_relup`).
-- **Flat-string `SourceParse { detail }` over structured
-  `SourceParse(erly_erl_term::ParseError)`.** The
-  source-bytes path stringifies `erly-erl-term`'s typed
-  `ParseError` into a `detail: String`, losing the source
-  position and error kind as structured data. This matches
-  `erly-appup`'s current shape but is weaker than
+- **Structured `SourceParse { source:
+  erly_erl_term::ParseError }` over a flat detail string.**
+  The source-bytes path preserves `erly-erl-term`'s typed
+  `ParseError` (with `#[source]`) rather than stringifying it,
+  so callers can inspect the source position (`line`, `col`)
+  and failure `kind` as structured data and walk the source
+  chain via `std::error::Error::source`. This mirrors
   `erly-release`'s `SourceParse { source:
-  erly_erl_term::ParseError }`, which preserves the typed
-  error. Widening this variant to carry the typed source is
-  a known gap (see AGENTS.md resilience discipline); it does
-  not block v0.1 because callers can call
-  `erly_erl_term::parse_term` directly for structured
-  errors, but the inconsistency with `erly-release` should
-  be resolved.
+  erly_erl_term::ParseError }` and satisfies the AGENTS.md
+  resilience discipline against flattening a typed error into
+  a too-narrow slot.

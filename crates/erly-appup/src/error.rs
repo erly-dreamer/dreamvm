@@ -84,12 +84,16 @@ pub enum AppupError {
     },
 
     /// `from_source_bytes` failed at the erly-erl-term layer (lex / parse
-    /// of the source-text input). The detail string carries the source
-    /// position and erly-erl-term's diagnostic.
-    #[error("source-text parse error: {detail}")]
+    /// of the source-text input).
+    ///
+    /// The typed [`erly_erl_term::ParseError`] is preserved so callers can
+    /// inspect the source position (`line`, `col`) and failure kind without
+    /// string-parsing the message.
+    #[error("source-text parse error: {source}")]
     SourceParse {
-        /// Human-readable message including line/column from erly-erl-term.
-        detail: String,
+        /// The structured parse error, including source position and kind.
+        #[source]
+        source: erly_erl_term::ParseError,
     },
 }
 
