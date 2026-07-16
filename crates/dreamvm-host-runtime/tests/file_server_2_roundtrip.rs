@@ -109,6 +109,7 @@ fn local_gen_call_to_file_server_2_round_trips() {
             // Push-only host: no authoritative-read query channel (ADR 0015 C10).
             query_tx: None,
         },
+        sched.process_table().process_admission_handle(),
         FileRoot::new(dir.path().to_path_buf()),
         FileHostConfig::default(),
         rt.handle(),

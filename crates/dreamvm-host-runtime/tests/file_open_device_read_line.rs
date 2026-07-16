@@ -186,6 +186,72 @@ fn open_returns_device_pid_then_get_line_reads_content() {
     );
 }
 
+#[test]
+fn open_returns_system_limit_without_publishing_a_device_pid() {
+    let rt = runtime();
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(dir.path().join("poem.txt"), b"line one\n").expect("seed file");
+
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    install_file_server_2(
+        &mut sched,
+        FileRoot::new(dir.path().to_path_buf()),
+        FileHostConfig::default(),
+        rt.handle(),
+    )
+    .expect("file_server_2 has process capacity");
+    let _ = sched.run_one();
+
+    // Leave exactly one slot beyond the runtime processes the scheduler and
+    // file host installed. The caller consumes it, so device admission must
+    // fail regardless of how that runtime-owned baseline evolves.
+    let baseline = sched.process_table().len();
+    let capped = u32::try_from(baseline + 1).expect("test process count fits u32");
+    sched.process_table_mut().set_max_processes(capped);
+    let caller_pid = sched
+        .process_table_mut()
+        .try_spawn(SpawnOpts::default())
+        .expect("caller uses the final process slot");
+    park(&mut sched, &caller_pid);
+
+    let open_mref = ErlRef::new(atom(NODE), 0, &[9, 0, 0]).expect("3-word ref");
+    let supervisor_pid =
+        match sched
+            .process_table()
+            .whereis_name(&AtomIndex::pack(atom("file_server_2"), 0, 0))
+        {
+            Some(RegName::Pid(pid)) => pid,
+            other => panic!("file_server_2 must be registered, got {other:?}"),
+        };
+    let open_envelope = DreamTerm::tuple(vec![
+        atom_term("$gen_call"),
+        DreamTerm::tuple(vec![
+            DreamTerm::pid(DreamPid::new(caller_pid.clone())),
+            DreamTerm::reference(DreamRef::new(open_mref.clone())),
+        ]),
+        DreamTerm::tuple(vec![
+            atom_term("open"),
+            charlist("poem.txt"),
+            read_mode_list(),
+        ]),
+    ]);
+    assert!(
+        sched
+            .process_table_mut()
+            .send(&supervisor_pid, open_envelope),
+        "open envelope must enqueue into file_server_2's mailbox"
+    );
+
+    let reply = poll_for_reply(&mut sched, &caller_pid, 400);
+    assert_open_error(&reply, &open_mref, "system_limit");
+    assert_eq!(
+        sched.process_table().len(),
+        baseline + 1,
+        "a rejected open must not publish a file-device process"
+    );
+}
+
 /// Drive an `io:get_line`-shaped request through the device and return the line
 /// as a String. `reply_words` seeds a unique reply-tag ref.
 fn io_get_line(
@@ -249,6 +315,32 @@ fn extract_open_ok_pid(reply: &DreamTerm, expect_mref: &ErlRef) -> ErlPid {
         }
         other => panic!("open reply must be {{ok, DevicePid}}, got {other:?}"),
     }
+}
+
+/// Assert the `gen_server:call` reply `{Mref, {error, Reason}}`.
+fn assert_open_error(reply: &DreamTerm, expect_mref: &ErlRef, expect_reason: &str) {
+    let ReprView::Tuple(pair) = reply.view() else {
+        panic!("open reply must be a 2-tuple {{Mref, Reply}}, got {reply:?}");
+    };
+    assert_eq!(pair.len(), 2, "open reply tuple arity: {pair:?}");
+    match pair[0].view() {
+        ReprView::Ref(r) => assert_eq!(r.inner(), expect_mref, "open reply tag must be the Mref"),
+        other => panic!("open reply tag must be the Mref, got {other:?}"),
+    }
+    let ReprView::Tuple(error) = pair[1].view() else {
+        panic!("open reply must be {{error, Reason}}, got {:?}", pair[1]);
+    };
+    assert_eq!(error.len(), 2, "open error tuple arity: {error:?}");
+    assert!(
+        matches!(error[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
+        "open reply must be {{error, Reason}}, got {:?}",
+        pair[1]
+    );
+    assert!(
+        matches!(error[1].view(), ReprView::Atom(a) if a.atom().as_str() == expect_reason),
+        "open error reason must be {expect_reason}, got {:?}",
+        error[1]
+    );
 }
 
 /// `{io_reply, ReplyAs, Line}` -> the line as a String (latin1 charlist).

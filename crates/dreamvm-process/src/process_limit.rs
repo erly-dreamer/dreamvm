@@ -177,11 +177,58 @@ impl ProcessAdmission {
     }
 }
 
-/// One live-process reservation. Moving a process moves this token; dropping
-/// the process after a genuine exit returns the slot to its VM.
+/// A transactional reservation in one VM's live-process count.
+///
+/// A fresh spawn commits the reservation once its process record is resident.
+/// Migration uses the same guard to retain the existing count while a record is
+/// between scheduler tables. Dropping an uncommitted guard returns the slot.
 pub(crate) struct ProcessAdmissionReservation {
     admission: std::sync::Arc<ProcessAdmission>,
     active: bool,
+}
+
+/// Cloneable access to one VM's process-admission domain.
+///
+/// Runtime adapters use this handle when an off-scheduler operation must
+/// reserve a process slot before it publishes a pid. The permit is completed
+/// only when the owning process table installs the corresponding record.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ProcessAdmissionHandle {
+    admission: std::sync::Arc<ProcessAdmission>,
+}
+
+impl ProcessAdmissionHandle {
+    pub(crate) fn new(admission: std::sync::Arc<ProcessAdmission>) -> Self {
+        Self { admission }
+    }
+
+    /// Try to reserve one process slot without publishing process state.
+    #[must_use]
+    pub fn try_reserve(&self) -> Option<ProcessAdmissionPermit> {
+        self.admission
+            .try_reserve()
+            .map(|reservation| ProcessAdmissionPermit { reservation })
+    }
+}
+
+/// An admission slot reserved before its process record is installed.
+///
+/// Dropping an unused permit returns the slot. Installation consumes it and
+/// transfers responsibility to the destination [`crate::ProcessTable`].
+#[doc(hidden)]
+pub struct ProcessAdmissionPermit {
+    reservation: ProcessAdmissionReservation,
+}
+
+impl ProcessAdmissionPermit {
+    pub(crate) fn belongs_to(&self, admission: &std::sync::Arc<ProcessAdmission>) -> bool {
+        self.reservation.belongs_to(admission)
+    }
+
+    pub(crate) fn commit(self) {
+        self.reservation.commit();
+    }
 }
 
 impl ProcessAdmissionReservation {
@@ -248,5 +295,23 @@ mod tests {
         drop(second);
         let replacement = admission.try_reserve().expect("released reservation");
         drop((first, third, replacement));
+    }
+
+    #[test]
+    fn unused_public_permit_returns_its_slot() {
+        let admission = std::sync::Arc::new(ProcessAdmission::new(1));
+        let handle = ProcessAdmissionHandle::new(std::sync::Arc::clone(&admission));
+
+        let permit = handle.try_reserve().expect("only slot is available");
+        assert!(
+            handle.try_reserve().is_none(),
+            "a live permit must consume its process slot"
+        );
+
+        drop(permit);
+        assert!(
+            handle.try_reserve().is_some(),
+            "cancelling before installation must return the slot"
+        );
     }
 }

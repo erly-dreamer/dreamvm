@@ -94,6 +94,8 @@ pub use process::{
     time_warp_mode_atom_name, trace_control_word,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
+#[doc(hidden)]
+pub use process_limit::{ProcessAdmissionHandle, ProcessAdmissionPermit};
 pub use process_limit::{ProcessLimit, ProcessLimitError};
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 pub use signals::{ExitDelivery, ExitReason, MonitorRef, SignalDispatch};

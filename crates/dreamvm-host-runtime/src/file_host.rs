@@ -38,7 +38,7 @@ use dreamvm_process::{
 use dreamvm_rust_process::{DriveRustProcess, spawn_rust_process, take_native_message};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::Term as DreamTerm;
-use erly_file_host_core::{FileHost, FileHostConfig, FileRoot};
+use erly_file_host_core::{FileHost, FileHostConfig, FileHostError, FileRoot};
 use erly_node_substrate::{
     GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
     SubstrateEvent,
@@ -150,6 +150,7 @@ impl SupervisedFileHost {
         supervisor_pid: ErlPid,
         inbound: FileHostInbound,
         wiring: SubstrateWiring,
+        process_admission: dreamvm_process::ProcessAdmissionHandle,
         root: FileRoot,
         config: FileHostConfig,
         runtime: &Handle,
@@ -198,6 +199,7 @@ impl SupervisedFileHost {
                 host_op_tx,
                 pid_gen,
                 atom_table,
+                process_admission,
                 root,
                 config,
             ),
@@ -263,6 +265,7 @@ pub fn install_file_server_2(
             // This host answers reads from its own state.
             query_tx: None,
         },
+        sched.process_table().process_admission_handle(),
         root,
         config,
         runtime,
@@ -317,7 +320,10 @@ impl dreamvm_rust_process::RustProcess for SupervisedFileHost {
 /// `HostOp::TerminateLocal`).
 enum DeviceLifecycle {
     /// A device pid was just `spawn_local`'d by `open_device`.
-    Spawned(ErlPid),
+    Spawned {
+        pid: ErlPid,
+        admission: dreamvm_process::ProcessAdmissionPermit,
+    },
     /// A device pid was just `terminate_local`'d (close / owner-DOWN).
     Terminated(ErlPid),
 }
@@ -328,8 +334,8 @@ enum DeviceLifecycle {
 /// (`Scheduler::install_rust_host`), it runs each `run_one` slot under
 /// `&mut ProcessTable` and:
 ///
-/// 1. Drains the lifecycle channel: each newly `spawn_local`'d device pid gets a
-///    real mailbox slot via [`ProcessTable::try_install_process`] (a bare
+/// 1. Drains the lifecycle channel: each newly `spawn_local`'d device pid and
+///    its pre-publication admission permit become a real mailbox slot (a bare
 ///    [`Process`]), so a caller's `{io_request, From, ReplyAs, Req}` to the
 ///    device pid is enqueued rather than dropped. A `Terminated` event removes
 ///    the pid from the tracked set.
@@ -380,12 +386,13 @@ impl FileDeviceDriver {
     fn apply_lifecycle(&mut self, table: &mut ProcessTable) {
         loop {
             match self.lifecycle_rx.try_recv() {
-                Ok(DeviceLifecycle::Spawned(pid)) => {
+                Ok(DeviceLifecycle::Spawned { pid, admission }) => {
                     // Give the host-minted device pid a real mailbox slot so a
                     // caller's `{io_request, ...}` lands. The pid came from the
-                    // same `PidGenerator` the table spawns from, so
-                    // it is unique and node-valid; `try_install_process` seats a
-                    // bare `Process` at exactly that pid.
+                    // same `PidGenerator` the table spawns from, so it is
+                    // unique and node-valid. The admission permit was reserved
+                    // before the pid became observable; installing the bare
+                    // `Process` completes that transaction.
                     if !table.owns(&pid) {
                         let defaults = table.spawn_defaults().get();
                         let process = Process::new_with_defaults(
@@ -393,12 +400,11 @@ impl FileDeviceDriver {
                             SpawnOpts::default(),
                             &defaults,
                         );
-                        if table.try_install_process(pid.clone(), process).is_err() {
-                            // The VM-wide process limit includes runtime helper
-                            // slots. Refuse to track a device which could not be
-                            // seated; subsequent sends observe the absent pid.
-                            continue;
-                        }
+                        table.install_reserved_process(pid.clone(), process, admission);
+                    } else {
+                        debug_assert!(false, "a reserved file-device pid was already resident");
+                        drop(admission);
+                        continue;
                     }
                     if !self.devices.contains(&pid) {
                         self.devices.push(pid);
@@ -499,6 +505,7 @@ impl DriveRustProcess for FileDeviceDriver {
 struct DeviceObservingTx<'a> {
     inner: &'a mut DreamSubstrateTx,
     lifecycle_tx: StdSender<DeviceLifecycle>,
+    process_admission: &'a dreamvm_process::ProcessAdmissionHandle,
 }
 
 impl NodeSubstrate for DeviceObservingTx<'_> {
@@ -517,12 +524,19 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
         &mut self,
         options: SpawnOptions,
     ) -> Result<(ErlPid, Self::Mailbox), Self::Error> {
+        let admission = self
+            .process_admission
+            .try_reserve()
+            .ok_or(dreamvm_node_substrate::SubstrateError::ProcessLimitReached)?;
         let (pid, mailbox) = self.inner.spawn_local(options)?;
         // A bare `spawn_local` is a device pid (the host's self-pid uses
         // `spawn_local_named`). Announce the birth so the driver gives it a slot.
-        let _ = self
-            .lifecycle_tx
-            .send(DeviceLifecycle::Spawned(pid.clone()));
+        self.lifecycle_tx
+            .send(DeviceLifecycle::Spawned {
+                pid: pid.clone(),
+                admission,
+            })
+            .map_err(|_| dreamvm_node_substrate::SubstrateError::ChannelClosed)?;
         Ok((pid, mailbox))
     }
 
@@ -647,6 +661,7 @@ async fn drive(
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
+    process_admission: dreamvm_process::ProcessAdmissionHandle,
     root: FileRoot,
     config: FileHostConfig,
 ) {
@@ -660,6 +675,7 @@ async fn drive(
         let mut obs = DeviceObservingTx {
             inner: &mut tx,
             lifecycle_tx: lifecycle_tx.clone(),
+            process_admission: &process_admission,
         };
         match FileHost::with_substrate(&mut obs, root, config) {
             Ok(host) => host,
@@ -681,6 +697,7 @@ async fn drive(
                     &mut host,
                     &mut tx,
                     &lifecycle_tx,
+                    &process_admission,
                     &atom_table,
                     dream_term.as_term(),
                 );
@@ -695,6 +712,7 @@ async fn drive(
                     &mut host,
                     &mut tx,
                     &lifecycle_tx,
+                    &process_admission,
                     &atom_table,
                     &device_pid,
                     dream_term.as_term(),
@@ -710,6 +728,7 @@ fn serve_gen_call(
     host: &mut FileHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     lifecycle_tx: &StdSender<DeviceLifecycle>,
+    process_admission: &dreamvm_process::ProcessAdmissionHandle,
     atom_table: &AtomTable,
     dream_term: &DreamTerm,
 ) {
@@ -725,11 +744,25 @@ fn serve_gen_call(
     let mut obs = DeviceObservingTx {
         inner: tx,
         lifecycle_tx: lifecycle_tx.clone(),
+        process_admission,
     };
-    // handle_event serves the op (whole-file directly, `{open, ...}` by spawning
-    // a device pid + replying `{ok, DevicePid}`). An Err is only a closed HostOp
-    // channel (scheduler gone); the next recv() will also fail and end the loop.
-    let _ = host.handle_event(&mut obs, SubstrateEvent::GenCall { envelope });
+    // Keep a reply route for the one adapter-owned failure. The generic erly
+    // host correctly surfaces substrate failures, but DREAM's VM-wide process
+    // cap is a BEAM-visible resource result: OTP file:open/2 specifies
+    // `{error, system_limit}` when file_io_server cannot create its process.
+    let reply_envelope = envelope.clone();
+    if let Err(FileHostError::Substrate(
+        dreamvm_node_substrate::SubstrateError::ProcessLimitReached,
+    )) = host.handle_event(&mut obs, SubstrateEvent::GenCall { envelope })
+    {
+        let system_limit = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(Atom::from_utf8(b"error").expect("static atom 'error'")),
+            erly_etf::Term::Atom(
+                Atom::from_utf8(b"system_limit").expect("static atom 'system_limit'"),
+            ),
+        ]);
+        let _ = obs.reply_gen_call(&reply_envelope, system_limit);
+    }
 }
 
 /// Route one device-pid mailbox message through `handle_device_event` (through
@@ -738,6 +771,7 @@ fn serve_device_message(
     host: &mut FileHost<HostMailbox>,
     tx: &mut DreamSubstrateTx,
     lifecycle_tx: &StdSender<DeviceLifecycle>,
+    process_admission: &dreamvm_process::ProcessAdmissionHandle,
     atom_table: &AtomTable,
     device_pid: &ErlPid,
     dream_term: &DreamTerm,
@@ -752,6 +786,7 @@ fn serve_device_message(
     let mut obs = DeviceObservingTx {
         inner: tx,
         lifecycle_tx: lifecycle_tx.clone(),
+        process_admission,
     };
     // handle_device_event decodes the request, serves it against the open
     // handle, `substrate.send`s the `{io_reply, ...}` / `{file_reply, ...}` back

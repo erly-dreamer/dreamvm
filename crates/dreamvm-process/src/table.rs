@@ -1968,11 +1968,8 @@ pub struct MigratingProcess {
 }
 
 impl MigratingProcess {
-    fn new(process: Process, admission: Arc<crate::process_limit::ProcessAdmission>) -> Self {
-        Self {
-            process,
-            admission: crate::process_limit::ProcessAdmissionReservation::existing(admission),
-        }
+    fn new(process: Process, admission: crate::process_limit::ProcessAdmissionReservation) -> Self {
+        Self { process, admission }
     }
 
     fn into_parts(self) -> (Process, crate::process_limit::ProcessAdmissionReservation) {
@@ -2288,6 +2285,13 @@ impl ProcessTable {
             "process admission can only be shared by an empty table"
         );
         self.process_admission = Arc::clone(&owner.process_admission);
+    }
+
+    /// Return a cloneable handle for reserving helper-process slots before an
+    /// off-scheduler host publishes their pids.
+    #[doc(hidden)]
+    pub fn process_admission_handle(&self) -> crate::ProcessAdmissionHandle {
+        crate::ProcessAdmissionHandle::new(Arc::clone(&self.process_admission))
     }
 
     /// Install the per-Scheduler export-lookup hook. Called by
@@ -4968,7 +4972,12 @@ impl ProcessTable {
             Some(proc) if proc.is_migratable() => {}
             _ => return None,
         }
+        // Arm the in-transit owner immediately after removal. From here on, an
+        // early return or unwind drops the reservation instead of leaking the
+        // VM-wide live-process count.
+        let admission = Arc::clone(&self.process_admission);
         let mut process = self.processes.remove(pid)?;
+        let admission = crate::process_limit::ProcessAdmissionReservation::existing(admission);
         self.pending_work_limited_processes
             .remove(&LocalPidMap::local_key(pid));
         // Migrate the `receive ... after T` timer WITH the process. Its live entry
@@ -4985,10 +4994,7 @@ impl ProcessTable {
         if let Some(timer_ref) = process.receive_timer.take() {
             self.timers.cancel(&timer_ref, 0);
         }
-        Some(MigratingProcess::new(
-            process,
-            Arc::clone(&self.process_admission),
-        ))
+        Some(MigratingProcess::new(process, admission))
     }
 
     /// Install a migrated process into this table (multi-scheduler M1).
@@ -5054,6 +5060,23 @@ impl ProcessTable {
         pid: ErlPid,
         process: Process,
     ) -> Result<(), SpawnLimitError> {
+        let permit = self
+            .process_admission_handle()
+            .try_reserve()
+            .ok_or(SpawnLimitError)?;
+        self.install_reserved_process(pid, process, permit);
+        Ok(())
+    }
+
+    /// Install a runtime-helper process whose VM slot was reserved before its
+    /// pid became observable.
+    #[doc(hidden)]
+    pub fn install_reserved_process(
+        &mut self,
+        pid: ErlPid,
+        process: Process,
+        permit: crate::ProcessAdmissionPermit,
+    ) {
         assert!(
             !self.processes.contains_key(&pid),
             "an installed process cannot replace a resident process"
@@ -5063,10 +5086,10 @@ impl ProcessTable {
             &pid,
             "the installed process record must carry the installation pid"
         );
-        let admission = self
-            .process_admission
-            .try_reserve()
-            .ok_or(SpawnLimitError)?;
+        assert!(
+            permit.belongs_to(&self.process_admission),
+            "a reserved process can only be installed in its originating VM"
+        );
         if !process.pending_work_limits().is_empty() {
             self.pending_work_limited_processes
                 .insert(LocalPidMap::local_key(&pid));
@@ -5077,8 +5100,7 @@ impl ProcessTable {
         }
         self.processes.insert(pid.clone(), process);
         self.live_set.insert(pid);
-        admission.commit();
-        Ok(())
+        permit.commit();
     }
 
     /// Whether `pid` has a live `Process` record in *this* table
