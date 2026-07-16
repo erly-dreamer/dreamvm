@@ -3698,10 +3698,12 @@ impl ProcessTable {
     /// Route `signal` to its target's home scheduler inbox if the target is
     /// owned by a *sibling* scheduler (multi-scheduler R2).
     ///
-    /// Returns `true` when the signal was enqueued onto a sibling's inbox (the
-    /// caller must NOT also deliver locally); `false` when the target is
-    /// self-owned (the caller takes the local fast path) or no outbox is
-    /// installed.
+    /// Returns `true` when the sibling route handled the signal, including a
+    /// monitor whose closed target produced an immediate `noproc` DOWN. Returns
+    /// `false` when the target is self-owned, no outbox is installed, or closure
+    /// rejected Link, Unlink, UnlinkAck, or Demonitor admission. Callers then run
+    /// that operation's dead-target fallback: `noproc` for Link, source-side
+    /// cleanup for teardown operations, and a dropped UnlinkAck.
     ///
     /// This is the single point cross-scheduler delivery leaves this table. The
     /// target scheduler drains the signal at its next slot boundary
@@ -3743,8 +3745,7 @@ impl ProcessTable {
             && is_cross_sched_delivery(&signal)
         {
             outbox.record_activity();
-            self.deliver_cross_sched_via_producer(outbox, dir, signal);
-            return true;
+            return self.deliver_cross_sched_via_producer(outbox, dir, signal);
         }
         // Coordination signal (or no directory installed -- the R2 routing unit
         // test drives the outbox without a directory): the per-scheduler inbox,
@@ -3776,12 +3777,13 @@ impl ProcessTable {
     /// is authoritative post-migration. This mirrors `deliver_alias_msg_routed`'s
     /// "directory absence is the liveness oracle" rule.
     ///
-    /// Returns `true` when the target is NOT physically resident here but the
-    /// directory has a live entry for it and the signal was staged to that entry's
-    /// home (the sibling actually owning the pid). Returns `false` when the target
-    /// is resident here (the caller handles it locally), is remote-node, the
-    /// directory has no entry (genuinely dead -> the caller's dead-target path),
-    /// or no outbox/directory is installed (N=1).
+    /// Returns `true` when the target is not physically resident here and the
+    /// directory route handled the signal. That includes Monitor admission
+    /// rejected by a closed producer, because this path sends its immediate
+    /// `noproc` DOWN. Returns `false` when the target is resident here (the caller
+    /// handles it locally), is remote-node, has no directory entry, no
+    /// outbox/directory is installed (N=1), or a closed producer rejects Link,
+    /// Unlink, UnlinkAck, or Demonitor and the caller must run its fallback.
     pub fn route_delivery_via_directory(&self, signal: CrossSchedSignal) -> bool {
         let Some(outbox) = &self.cross_sched else {
             return false;
@@ -3798,8 +3800,7 @@ impl ProcessTable {
         };
         if dir.get(target).is_some() && is_cross_sched_delivery(&signal) {
             outbox.record_activity();
-            self.deliver_cross_sched_via_producer(outbox, dir, signal);
-            return true;
+            return self.deliver_cross_sched_via_producer(outbox, dir, signal);
         }
         false
     }
@@ -3820,7 +3821,7 @@ impl ProcessTable {
         outbox: &CrossSchedOutbox,
         dir: &InboxDirectory,
         signal: CrossSchedSignal,
-    ) {
+    ) -> bool {
         let target = signal.target().clone();
         // The Wake goes to the DIRECTORY's home (published synchronously at spawn /
         // migration), NOT the pure `home_of` -- so it reaches the scheduler the
@@ -3832,15 +3833,18 @@ impl ProcessTable {
             // every other delivery signal to a dead pid is the OTP dead-process
             // no-op (drop) -- matching the old drain arms, which no-op'd when
             // `get_mut(target)` missed.
-            if let CrossSchedSignal::Monitor {
-                from,
-                mref,
-                target: watched,
-            } = signal
-            {
-                self.deliver_noproc_down(outbox, dir, from, mref, watched);
+            match signal {
+                CrossSchedSignal::Link { .. } => return false,
+                CrossSchedSignal::Monitor {
+                    from,
+                    mref,
+                    target: watched,
+                } => self.deliver_noproc_down(outbox, dir, from, mref, watched),
+                _ => {}
             }
-            return;
+            // Existing non-link deliveries treat a dead target as handled: send
+            // drops, and monitor has already emitted its single noproc DOWN.
+            return true;
         };
         match signal {
             CrossSchedSignal::Send {
@@ -3867,22 +3871,37 @@ impl ProcessTable {
             } => producer.stage_detached_signal(StagedSignal::exit_detached(
                 from, reason, link_exit, priority,
             )),
-            CrossSchedSignal::Link { from, .. } => producer.stage_signal(Signal::Link { from }),
+            CrossSchedSignal::Link { from, .. } => {
+                if !producer.stage_relationship_signal(Signal::Link { from }) {
+                    return false;
+                }
+            }
             CrossSchedSignal::Unlink { from, id, .. } => {
-                producer.stage_signal(Signal::Unlink { from, id })
+                if !producer.stage_relationship_signal(Signal::Unlink { from, id }) {
+                    return false;
+                }
             }
             CrossSchedSignal::UnlinkAck { from, id, .. } => {
-                producer.stage_signal(Signal::UnlinkAck { from, id })
+                if !producer.stage_relationship_signal(Signal::UnlinkAck { from, id }) {
+                    return false;
+                }
             }
             CrossSchedSignal::Monitor { from, mref, .. } => {
-                producer.stage_signal(Signal::Monitor {
-                    ref_id: mref.into_inner(),
-                    by: from,
-                })
+                if !producer.stage_relationship_signal(Signal::Monitor {
+                    ref_id: mref.inner().clone(),
+                    by: from.clone(),
+                }) {
+                    self.deliver_noproc_down(outbox, dir, from, mref, target);
+                    return true;
+                }
             }
-            CrossSchedSignal::Demonitor { mref, .. } => producer.stage_signal(Signal::Demonitor {
-                ref_id: mref.into_inner(),
-            }),
+            CrossSchedSignal::Demonitor { mref, .. } => {
+                if !producer.stage_relationship_signal(Signal::Demonitor {
+                    ref_id: mref.into_inner(),
+                }) {
+                    return false;
+                }
+            }
             CrossSchedSignal::MonitorDown {
                 mref,
                 watched,
@@ -3934,6 +3953,7 @@ impl ProcessTable {
             dreamvm_resources::fault_inject::Point::AfterStageBeforeWake,
         );
         self.post_wake(outbox, wake_home, target);
+        true
     }
 
     /// Deliver an immediate `noproc` DOWN to `watcher` for a `Monitor` of a pid
@@ -4010,6 +4030,163 @@ impl ProcessTable {
             Some(proc) => proc.inbox.take_staged(),
             None => return false,
         };
+        self.fold_staged(pid, staged)
+    }
+
+    /// Close relationship admission, then fold every delivery admitted first.
+    fn close_inbox_and_ingest(&mut self, pid: &ErlPid) {
+        let staged = match self.processes.get(pid) {
+            Some(proc) => proc.inbox.close_and_take_staged(),
+            None => return,
+        };
+        self.fold_staged(pid, staged);
+    }
+
+    /// Clean up queued relationship signals after process exit begins.
+    ///
+    /// A fatal signal can leave later link/monitor operations in the same
+    /// arrival-ordered inbox. OTP 29.0.1 handles those in
+    /// `erts_proc_sig_handle_exit` (`erl_proc_sig_queue.c:7245`): queued Monitor
+    /// and Link operations report `noproc` (`:7333-7353`), Unlink replies with
+    /// its correlated ack (`:7355-7371`), and Demonitor/UnlinkAck are released
+    /// (`:7342-7347`, `:7373-7377`). Process them in that order here rather than
+    /// folding them into the exiting process's relationship snapshots.
+    /// `Signal::Link` and `Signal::Monitor` carry no priority or registered-name
+    /// metadata: priority state lives on the observer/source half, while named
+    /// monitors use the table's direct name-monitor path rather than this signal.
+    fn clean_up_exit_relationship_signals(&mut self, pid: &ErlPid) {
+        let signals: Vec<Signal> = self
+            .processes
+            .get(pid)
+            .map(|process| {
+                process
+                    .inbox
+                    .signal_iter()
+                    .filter(|signal| {
+                        matches!(
+                            signal,
+                            Signal::Link { .. }
+                                | Signal::Unlink { .. }
+                                | Signal::UnlinkAck { .. }
+                                | Signal::Monitor { .. }
+                                | Signal::Demonitor { .. }
+                        )
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for signal in signals {
+            match signal {
+                Signal::Link { from } => {
+                    let from = from.into_inner();
+                    let noproc = Term::atom_indexed(
+                        self.atom_table.intern("noproc").expect("atom table cap"),
+                    );
+                    let exit = CrossSchedSignal::Exit {
+                        target: Pid::new(from.clone()),
+                        from: Pid::new(pid.clone()),
+                        reason: OffHeapTerm::detach(&noproc),
+                        link_exit: true,
+                        priority: false,
+                    };
+                    if self.route_delivery_via_directory(exit.clone())
+                        || self.try_route_cross_sched(exit)
+                    {
+                        continue;
+                    }
+                    let should_wake = if let Some(process) = self.processes.get_mut(&from) {
+                        process.push_signal(Signal::Exit {
+                            from: Pid::new(pid.clone()),
+                            reason: ExitReason::Abnormal(noproc),
+                            link_exit: true,
+                            normal_kills: false,
+                            trace_token: None,
+                            priority: false,
+                        });
+                        process.wake_eligible() || process.status == ProcessStatus::TrapWaiting
+                    } else {
+                        false
+                    };
+                    if should_wake {
+                        self.pending_wakeups.push(from);
+                    }
+                }
+                Signal::Unlink { from, id } => {
+                    let from = from.into_inner();
+                    let unlinking_back = self.processes.get(pid).is_some_and(|process| {
+                        process
+                            .rare_opt()
+                            .is_some_and(|rare| rare.links_unlinking.contains_key(&from))
+                    });
+                    if !unlinking_back && let Some(process) = self.processes.get_mut(pid) {
+                        let rare = process.rare_mut();
+                        rare.links.remove(&from);
+                        rare.priority_links.remove(&from);
+                    }
+
+                    let ack = CrossSchedSignal::UnlinkAck {
+                        target: Pid::new(from.clone()),
+                        from: Pid::new(pid.clone()),
+                        id,
+                    };
+                    if self.route_delivery_via_directory(ack.clone())
+                        || self.try_route_cross_sched(ack)
+                    {
+                        continue;
+                    }
+                    let should_wake = if let Some(process) = self.processes.get_mut(&from) {
+                        process.push_signal(Signal::UnlinkAck {
+                            from: Pid::new(pid.clone()),
+                            id,
+                        });
+                        process.wake_eligible() || process.status == ProcessStatus::TrapWaiting
+                    } else {
+                        false
+                    };
+                    if should_wake {
+                        self.pending_wakeups.push(from);
+                    }
+                }
+                Signal::UnlinkAck { .. } => {}
+                Signal::Monitor { ref_id, by } => {
+                    let by = by.into_inner();
+                    let noproc = Term::atom_indexed(
+                        self.atom_table.intern("noproc").expect("atom table cap"),
+                    );
+                    let down = CrossSchedSignal::MonitorDown {
+                        target: Pid::new(by.clone()),
+                        mref: dreamvm_term::Ref::new(ref_id.clone()),
+                        watched: Pid::new(pid.clone()),
+                        reason: OffHeapTerm::detach(&noproc),
+                    };
+                    if self.route_delivery_via_directory(down.clone())
+                        || self.try_route_cross_sched(down)
+                    {
+                        continue;
+                    }
+                    let should_wake = if let Some(process) = self.processes.get_mut(&by) {
+                        process.push_signal(Signal::Down {
+                            ref_id,
+                            object: crate::MonitorObject::Pid(Pid::new(pid.clone())),
+                            reason: noproc,
+                        });
+                        process.wake_eligible() || process.status == ProcessStatus::TrapWaiting
+                    } else {
+                        false
+                    };
+                    if should_wake {
+                        self.pending_wakeups.push(by);
+                    }
+                }
+                Signal::Demonitor { .. } => {}
+                _ => unreachable!("relationship filter admitted another signal"),
+            }
+        }
+    }
+
+    fn fold_staged(&mut self, pid: &ErlPid, staged: Vec<StagedEntry>) -> bool {
         let ingested = !staged.is_empty();
         for entry in staged {
             match entry {
@@ -6188,8 +6365,9 @@ impl ProcessTable {
         // tasks. If the target exits before executing one, OTP notifies the
         // requester with `false` rather than dropping the request.
         if self.inbox_directory.is_some() {
-            self.ingest(pid);
+            self.close_inbox_and_ingest(pid);
         }
+        self.clean_up_exit_relationship_signals(pid);
         // A fiber can be dropped while its remote gen_call is parked but before
         // the daemon drains the monitor/request queues. Cancel those unsent
         // halves together. Once the queues have drained, DreamNode's ordinary
@@ -10744,6 +10922,159 @@ mod tests {
         );
     }
 
+    #[test]
+    fn exit_cleanup_reports_noproc_for_a_queued_link() {
+        let mut t = table();
+        let source = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        t.get_mut(&target)
+            .expect("target is alive")
+            .push_signal(Signal::Link {
+                from: Pid::new(source.clone()),
+            });
+
+        t.exit_process(
+            &target,
+            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+        );
+
+        assert!(matches!(
+            t.get(&source)
+                .expect("source remains alive until it drains the exit")
+                .inbox
+                .signal_iter()
+                .next(),
+            Some(Signal::Exit {
+                from,
+                reason: ExitReason::Abnormal(reason),
+                link_exit: true,
+                ..
+            }) if from.inner() == &target
+                && *reason == Term::atom_indexed(t.atom_table().intern("noproc").expect("atom cap"))
+        ));
+    }
+
+    #[test]
+    fn exit_cleanup_preserves_queued_link_then_unlink_result_order() {
+        let mut t = table();
+        let source = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        {
+            let rare = t.get_mut(&source).expect("source is alive").rare_mut();
+            rare.links.insert(target.clone());
+            rare.links_unlinking.insert(target.clone(), 17);
+        }
+        let target_process = t.get_mut(&target).expect("target is alive");
+        target_process.push_signal(Signal::Link {
+            from: Pid::new(source.clone()),
+        });
+        target_process.push_signal(Signal::Unlink {
+            from: Pid::new(source.clone()),
+            id: 17,
+        });
+
+        t.exit_process(
+            &target,
+            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+        );
+
+        let queued: Vec<_> = t
+            .get(&source)
+            .expect("source remains alive")
+            .inbox
+            .signal_iter()
+            .collect();
+        assert!(
+            matches!(queued.as_slice(), [
+                Signal::Exit {
+                    from: exit_from,
+                    reason: ExitReason::Abnormal(reason),
+                    link_exit: true,
+                    ..
+                },
+                Signal::UnlinkAck { from: ack_from, id: 17 },
+            ] if exit_from.inner() == &target
+                && ack_from.inner() == &target
+                && *reason == Term::atom_indexed(t.atom_table().intern("noproc").expect("atom cap"))),
+            "exit cleanup preserves Link then Unlink acknowledgement order"
+        );
+    }
+
+    #[test]
+    fn exit_cleanup_emits_down_before_discarding_a_later_demonitor() {
+        let mut t = table();
+        let observer = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        let monitor_ref =
+            ErlRef::new(t.local_node().clone(), 0, &[77]).expect("valid monitor reference");
+        let target_process = t.get_mut(&target).expect("target is alive");
+        target_process.push_signal(Signal::Monitor {
+            ref_id: monitor_ref.clone(),
+            by: Pid::new(observer.clone()),
+        });
+        target_process.push_signal(Signal::Demonitor {
+            ref_id: monitor_ref.clone(),
+        });
+
+        t.exit_process(
+            &target,
+            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+        );
+
+        let noproc = Term::atom_indexed(t.atom_table().intern("noproc").expect("atom cap"));
+        let downs = t
+            .get(&observer)
+            .expect("observer remains alive")
+            .inbox
+            .signal_iter()
+            .filter(|signal| {
+                matches!(
+                    signal,
+                    Signal::Down { ref_id, reason, .. }
+                        if ref_id == &monitor_ref && reason == &noproc
+                )
+            })
+            .count();
+        assert_eq!(
+            downs, 1,
+            "queued Monitor reports noproc before the later Demonitor is discarded"
+        );
+    }
+
+    #[test]
+    fn exit_cleanup_reports_noproc_for_a_queued_monitor() {
+        let mut t = table();
+        let observer = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        let monitor_ref =
+            ErlRef::new(t.local_node().clone(), 0, &[78]).expect("valid monitor reference");
+        t.get_mut(&target)
+            .expect("target is alive")
+            .push_signal(Signal::Monitor {
+                ref_id: monitor_ref.clone(),
+                by: Pid::new(observer.clone()),
+            });
+
+        t.exit_process(
+            &target,
+            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+        );
+
+        assert!(
+            t.get(&observer)
+                .expect("observer remains alive")
+                .inbox
+                .signal_iter()
+                .any(|signal| matches!(
+                    signal,
+                    Signal::Down { ref_id, reason, .. }
+                        if ref_id == &monitor_ref
+                            && *reason == Term::atom_indexed(t.atom_table().intern("noproc").expect("atom cap"))
+                )),
+            "the queued monitor receives the target's terminal DOWN"
+        );
+    }
+
     /// Reverse-DOP_EXIT (link-death) back-propagation: a dying local process
     /// queues exactly one `PendingDistLinkExit` carrying the dying pid + the
     /// exit reason, so the daemon can back-propagate `{DOP_EXIT, DeadPid,
@@ -12250,6 +12581,76 @@ mod tests {
             sched_b.get(&receiver).expect("receiver").inbox.peek_all(),
             vec![msg],
             "the staged message is delivered into the mailbox on ingest"
+        );
+    }
+
+    #[test]
+    fn monitor_losing_admission_to_closed_sibling_delivers_noproc_down() {
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
+        let mut sched_b = ProcessTable::with_arc_pid_gen(sched_a.arc_pid_gen(), atoms);
+        let watcher = sched_a.spawn(SpawnOpts::default());
+        let target = sched_b.spawn(SpawnOpts::default());
+        let dir = Arc::new(InboxDirectory::new());
+        dir.set(
+            watcher.clone(),
+            0,
+            sched_a.get(&watcher).expect("watcher").inbox.producer(),
+        );
+        dir.set(
+            target.clone(),
+            1,
+            sched_b.get(&target).expect("target").inbox.producer(),
+        );
+        let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
+        let (b_tx, _b_rx) = Channel::<CrossSchedSignal>::new();
+        let target_for_home = target.clone();
+        sched_a.install_cross_sched_outbox(
+            0,
+            vec![a_tx, b_tx],
+            Box::new(move |pid| usize::from(pid == &target_for_home)),
+        );
+        sched_a.install_inbox_directory(Arc::clone(&dir));
+
+        // Keep the directory entry to model a sender that cloned the producer
+        // just before exit removed the entry, but let closure win its staging
+        // lock before the monitor attempts admission.
+        let _ = sched_b
+            .get(&target)
+            .expect("target")
+            .inbox
+            .close_and_take_staged();
+        let mref = ErlRef::new(watcher.node().clone(), 0, &[91]).expect("valid ref");
+        assert!(sched_a.try_route_cross_sched(CrossSchedSignal::Monitor {
+            target: Pid::new(target.clone()),
+            from: Pid::new(watcher.clone()),
+            mref: dreamvm_term::Ref::new(mref.clone()),
+        }));
+
+        sched_a.ingest(&watcher);
+        let noproc = Term::atom_indexed(sched_a.atom_table().intern("noproc").expect("atom cap"));
+        let downs = sched_a
+            .get(&watcher)
+            .expect("watcher remains alive")
+            .inbox
+            .signal_iter()
+            .filter(|signal| {
+                matches!(
+                    signal,
+                    Signal::Down {
+                        ref_id,
+                        object: crate::MonitorObject::Pid(watched),
+                        reason,
+                    } if ref_id == &mref && watched.inner() == &target && reason == &noproc
+                )
+            })
+            .count();
+        assert_eq!(
+            downs, 1,
+            "closed-target monitor admission synthesizes exactly one noproc DOWN"
         );
     }
 

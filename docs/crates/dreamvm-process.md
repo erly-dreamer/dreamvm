@@ -186,6 +186,17 @@ longer did. Scheduler wake hints are separate from delivery: an entry may be
 staged from any thread, but only the owning scheduler changes lifecycle state
 and publishes runnable work. See ADR 0022.
 
+Cross-scheduler relationship admission is serialized with target exit through
+the inbox producer. An operation admitted first is handled by exit cleanup in
+arrival order; if exit closes admission first, link reports `noproc` and
+monitor produces a `noproc` DOWN. A cloned producer therefore cannot publish a
+relationship after its process has become unreachable. Exit cleanup mirrors
+OTP's handling of queued link, unlink, unlink-ack, monitor, and demonitor
+operations: queued link and monitor setup report `noproc`, unlink receives its
+correlated ack, and teardown records are released. This keeps a fatal signal
+ahead of those operations from losing their terminal result or reordering an
+unlink handshake.
+
 ## Lifecycle and wakeups
 
 `ProcessStatus` describes whether a process is new, runnable, running, waiting,

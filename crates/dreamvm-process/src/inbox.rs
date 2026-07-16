@@ -13,7 +13,7 @@
 //! part of that root set.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dreamvm_term::{Ref, ReprView, Term};
@@ -561,6 +561,9 @@ pub struct InboxProducer {
     staged_messages: AtomicUsize,
     /// Staged signals awaiting the owning scheduler's next fold.
     staged_signals: AtomicUsize,
+    /// Set when the owner begins exit. Relationship admission checks this under
+    /// the staging lock, serializing admission with exit cleanup.
+    closed: AtomicBool,
 }
 
 impl InboxProducer {
@@ -571,6 +574,7 @@ impl InboxProducer {
             staged_len: AtomicUsize::new(0),
             staged_messages: AtomicUsize::new(0),
             staged_signals: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -648,6 +652,31 @@ impl InboxProducer {
         self.stage_detached_signal(StagedSignal::detach(signal));
     }
 
+    /// Stage a relationship operation only while the owner can account for it.
+    ///
+    /// This shares the staging lock with [`Self::close_and_take_staged`]. If
+    /// admission wins, normal signal handling or exit cleanup owns the operation.
+    /// If closure wins, the caller observes `false` and completes the operation's
+    /// dead-target path.
+    pub(crate) fn stage_relationship_signal(&self, signal: Signal) -> bool {
+        debug_assert!(matches!(
+            &signal,
+            Signal::Link { .. }
+                | Signal::Unlink { .. }
+                | Signal::UnlinkAck { .. }
+                | Signal::Monitor { .. }
+                | Signal::Demonitor { .. }
+        ));
+        let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        guard.push(StagedEntry::Signal(Box::new(StagedSignal::detach(signal))));
+        self.staged_signals.fetch_add(1, Ordering::Release);
+        self.staged_len.store(guard.len(), Ordering::Release);
+        true
+    }
+
     /// Stage a signal already converted to its detached transfer form.
     pub(crate) fn stage_detached_signal(&self, signal: StagedSignal) {
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
@@ -673,6 +702,16 @@ impl InboxProducer {
             return Vec::new();
         }
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        self.staged_len.store(0, Ordering::Release);
+        self.staged_messages.store(0, Ordering::Release);
+        self.staged_signals.store(0, Ordering::Release);
+        std::mem::take(&mut *guard)
+    }
+
+    /// Close relationship admission and take every entry admitted first.
+    fn close_and_take_staged(&self) -> Vec<StagedEntry> {
+        let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        self.closed.store(true, Ordering::Relaxed);
         self.staged_len.store(0, Ordering::Release);
         self.staged_messages.store(0, Ordering::Release);
         self.staged_signals.store(0, Ordering::Release);
@@ -839,6 +878,13 @@ impl Inbox {
         self.producer
             .get()
             .map_or_else(Vec::new, |producer| producer.take_staged())
+    }
+
+    /// Close cross-scheduler relationship admission and take prior work.
+    pub(crate) fn close_and_take_staged(&self) -> Vec<StagedEntry> {
+        self.producer
+            .get()
+            .map_or_else(Vec::new, |producer| producer.close_and_take_staged())
     }
 
     /// Push a single already-taken staged entry into the inner arrival-ordered
@@ -2780,5 +2826,46 @@ mod tests {
         // Ground truth: converted + original messages all present, in order.
         let msgs: Vec<Term> = inbox.message_iter().cloned().collect();
         assert_eq!(msgs, vec![msg(100), msg(101), msg(3), msg(4)]);
+    }
+
+    #[test]
+    fn closing_an_inbox_serializes_with_cross_scheduler_link_admission() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        let node = erly_symbols::Atom::known("nonode@nohost");
+        let first = dreamvm_term::Pid::new(erly_symbols::Pid::new(node.clone(), 1, 0, 0));
+        let late = dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 2, 0, 0));
+
+        assert!(producer.stage_relationship_signal(Signal::Link {
+            from: first.clone(),
+        }));
+        let staged = inbox.close_and_take_staged();
+        let admitted = staged.into_iter().next().expect("one admitted link");
+        let StagedEntry::Signal(signal) = admitted else {
+            panic!("link admission must stage a signal")
+        };
+        assert!(
+            matches!(signal.into_signal(), Signal::Link { from } if from == first),
+            "closure returns the admitted link to exit cleanup"
+        );
+        assert!(
+            !producer.stage_relationship_signal(Signal::Link { from: late }),
+            "a link cannot enter an abandoned producer after closure"
+        );
+    }
+
+    #[test]
+    fn closed_inbox_rejects_a_late_monitor_relationship() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        let _ = inbox.close_and_take_staged();
+        let node = erly_symbols::Atom::known("nonode@nohost");
+        let by = dreamvm_term::Pid::new(erly_symbols::Pid::new(node.clone(), 1, 0, 0));
+        let ref_id = erly_symbols::Ref::new(node, 0, &[1]).expect("valid ref");
+
+        assert!(
+            !producer.stage_relationship_signal(Signal::Monitor { ref_id, by }),
+            "a monitor cannot enter an abandoned producer after closure"
+        );
     }
 }

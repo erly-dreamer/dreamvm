@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
-use dreamvm_node_substrate::{HostOp, QuiescenceAck, SendDest, SubstrateQuery};
+use dreamvm_node_substrate::{
+    HostOp, ProcessEffectAck, ProcessEffectError, QuiescenceAck, SendDest, SubstrateQuery,
+};
 use dreamvm_process::{MsgToken, SeqTraceToken, SpawnOpts, signal_queue::Signal};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
@@ -324,6 +326,61 @@ fn traced_host_send_installs_the_senders_token_on_a_sibling_receiver() {
         Some(MsgToken::Token(token)) => assert_eq!(token.label, Term::int(88)),
         other => panic!("host send did not carry the sender token: {other:?}"),
     }
+}
+
+#[test]
+fn link_to_an_already_closed_sibling_reports_no_process_without_a_stale_half() {
+    let (mut schedulers, sender, receiver) = pinned_pair();
+    schedulers[RECEIVER_SCHED]
+        .process_table_mut()
+        .exit_process(&receiver, dreamvm_process::ExitReason::Normal);
+
+    let (ack, rx) = ProcessEffectAck::channel();
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Link {
+            from: sender.clone(),
+            to: receiver.clone(),
+            ack: Some(ack),
+        },
+    );
+
+    assert_eq!(
+        rx.blocking_recv().expect("link acknowledgement"),
+        Err(ProcessEffectError::NoProcess)
+    );
+    assert!(
+        !schedulers[SENDER_SCHED]
+            .process_table()
+            .get(&sender)
+            .and_then(|process| process.rare_opt())
+            .is_some_and(|rare| rare.links.contains(&receiver)),
+        "a rejected cross-scheduler link must not leave a source half"
+    );
+}
+
+#[test]
+fn sibling_exit_accounts_for_a_link_admitted_before_inbox_closure() {
+    let (mut schedulers, sender, receiver) = pinned_pair();
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Link {
+            from: sender.clone(),
+            to: receiver.clone(),
+            ack: None,
+        },
+    );
+
+    schedulers[RECEIVER_SCHED].process_table_mut().exit_process(
+        &receiver,
+        dreamvm_process::ExitReason::Abnormal(Term::atom(Atom::known("boom"))),
+    );
+    drain(&mut schedulers[SENDER_SCHED]);
+
+    assert!(
+        !schedulers[SENDER_SCHED].process_table().is_alive(&sender),
+        "the target exit must propagate through the link admitted before closure"
+    );
 }
 
 #[test]
