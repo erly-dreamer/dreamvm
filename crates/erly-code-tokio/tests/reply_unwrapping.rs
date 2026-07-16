@@ -168,3 +168,180 @@ async fn all_loaded_badrpc_surfaces_bad_rpc() {
         "expected BadRpc, got {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Happy paths: code-path family
+// ---------------------------------------------------------------------------
+
+/// `add_path` with `true` reply returns `Added`.
+#[tokio::test]
+async fn add_path_true_returns_added() {
+    use erly_code_tokio::AddPathOutcome;
+    let live = build_live(vec![atom_term("true")]);
+    let result = live.add_path("/tmp").await.expect("add_path");
+    assert_eq!(result, AddPathOutcome::Added);
+}
+
+/// `add_pathz` with `{error, bad_directory}` returns `BadDirectory`, not an
+/// error.
+#[tokio::test]
+async fn add_pathz_bad_directory_returns_bad_directory() {
+    use erly_code_tokio::AddPathOutcome;
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("bad_directory")]);
+    let live = build_live(vec![reply]);
+    let result = live.add_pathz("/does/not/exist").await.expect("add_pathz");
+    assert_eq!(result, AddPathOutcome::BadDirectory);
+}
+
+/// `add_path_cache` (explicit cache flag) with `true` reply returns
+/// `Added`, same shape as the 1-arity form.
+#[tokio::test]
+async fn add_path_cache_true_returns_added() {
+    use erly_code_tokio::{AddPathOutcome, PathCache};
+    let live = build_live(vec![atom_term("true")]);
+    let result = live
+        .add_path_cache("/tmp", PathCache::Cache)
+        .await
+        .expect("add_path_cache");
+    assert_eq!(result, AddPathOutcome::Added);
+}
+
+/// `set_path_cache` (explicit cache flag) with `true` reply returns `Set`.
+#[tokio::test]
+async fn set_path_cache_true_returns_set() {
+    use erly_code_tokio::{PathCache, SetPathOutcome};
+    let live = build_live(vec![atom_term("true")]);
+    let result = live
+        .set_path_cache(&["/tmp".to_owned()], PathCache::NoCache)
+        .await
+        .expect("set_path_cache");
+    assert_eq!(result, SetPathOutcome::Set);
+}
+
+/// `del_path` with `false` reply returns `NotFound` (not an error).
+#[tokio::test]
+async fn del_path_false_returns_not_found() {
+    use erly_code_tokio::{DelPathOutcome, PathNameOrDir};
+    let live = build_live(vec![atom_term("false")]);
+    let result = live
+        .del_path(&PathNameOrDir::Dir("/does/not/exist".to_owned()))
+        .await
+        .expect("del_path");
+    assert_eq!(result, DelPathOutcome::NotFound);
+}
+
+/// `set_path` with `true` reply returns `Set`.
+#[tokio::test]
+async fn set_path_true_returns_set() {
+    use erly_code_tokio::SetPathOutcome;
+    let live = build_live(vec![atom_term("true")]);
+    let result = live.set_path(&["/tmp".to_owned()]).await.expect("set_path");
+    assert_eq!(result, SetPathOutcome::Set);
+}
+
+/// `replace_path` with `true` reply returns `Replaced`.
+#[tokio::test]
+async fn replace_path_true_returns_replaced() {
+    use erly_code_tokio::ReplacePathOutcome;
+    let live = build_live(vec![atom_term("true")]);
+    let result = live
+        .replace_path(&Atom::known("mnesia"), "/new/mnesia/ebin")
+        .await
+        .expect("replace_path");
+    assert_eq!(result, ReplacePathOutcome::Replaced);
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: code-loading family
+// ---------------------------------------------------------------------------
+
+fn module_reply(m: &str) -> Term {
+    Term::Tuple(vec![atom_term("module"), atom_term(m)])
+}
+
+/// `load_file` with `{module, Mod}` reply returns `Loaded(Mod)`.
+#[tokio::test]
+async fn load_file_module_returns_loaded() {
+    use erly_code_tokio::LoadOutcome;
+    let live = build_live(vec![module_reply("oracle_eph")]);
+    let result = live
+        .load_file(&Atom::known("oracle_eph"))
+        .await
+        .expect("load_file");
+    assert_eq!(result, LoadOutcome::Loaded(Atom::known("oracle_eph")));
+}
+
+/// `load_file` with `{error, nofile}` reply returns `Failed(NoFile)`, not
+/// an error.
+#[tokio::test]
+async fn load_file_nofile_returns_failed() {
+    use erly_code_tokio::{LoadErrorReason, LoadOutcome};
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("nofile")]);
+    let live = build_live(vec![reply]);
+    let result = live
+        .load_file(&Atom::known("nonexistent_module_xyz"))
+        .await
+        .expect("load_file");
+    assert_eq!(result, LoadOutcome::Failed(LoadErrorReason::NoFile));
+}
+
+/// `load_binary` with `{module, Mod}` reply returns `Loaded(Mod)`.
+#[tokio::test]
+async fn load_binary_module_returns_loaded() {
+    use erly_code_tokio::LoadOutcome;
+    let live = build_live(vec![module_reply("oracle_lb")]);
+    let result = live
+        .load_binary(&Atom::known("oracle_lb"), "oracle_lb.beam", &[1, 2, 3])
+        .await
+        .expect("load_binary");
+    assert_eq!(result, LoadOutcome::Loaded(Atom::known("oracle_lb")));
+}
+
+/// `ensure_loaded` with `{module, Mod}` reply returns `Loaded(Mod)`.
+#[tokio::test]
+async fn ensure_loaded_module_returns_loaded() {
+    use erly_code_tokio::LoadOutcome;
+    let live = build_live(vec![module_reply("lists")]);
+    let result = live
+        .ensure_loaded(&Atom::known("lists"))
+        .await
+        .expect("ensure_loaded");
+    assert_eq!(result, LoadOutcome::Loaded(Atom::known("lists")));
+}
+
+/// `ensure_modules_loaded` with `ok` reply returns `AllLoaded`.
+#[tokio::test]
+async fn ensure_modules_loaded_ok_returns_all_loaded() {
+    use erly_code_tokio::EnsureModulesLoadedOutcome;
+    let live = build_live(vec![atom_term("ok")]);
+    let result = live
+        .ensure_modules_loaded(&[Atom::known("lists"), Atom::known("kernel")])
+        .await
+        .expect("ensure_modules_loaded");
+    assert_eq!(result, EnsureModulesLoadedOutcome::AllLoaded);
+}
+
+/// `delete` with `true` reply returns `DeleteResult { deleted: true }`.
+#[tokio::test]
+async fn delete_true_returns_deleted_true() {
+    use erly_code_tokio::DeleteResult;
+    let live = build_live(vec![atom_term("true")]);
+    let result = live
+        .delete(&Atom::known("oracle_lb"))
+        .await
+        .expect("delete");
+    assert_eq!(result, DeleteResult { deleted: true });
+}
+
+/// `delete` with `false` reply returns `DeleteResult { deleted: false }`,
+/// not an error.
+#[tokio::test]
+async fn delete_false_returns_deleted_false() {
+    use erly_code_tokio::DeleteResult;
+    let live = build_live(vec![atom_term("false")]);
+    let result = live
+        .delete(&Atom::known("busy_module"))
+        .await
+        .expect("delete");
+    assert_eq!(result, DeleteResult { deleted: false });
+}

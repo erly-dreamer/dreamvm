@@ -60,7 +60,11 @@
 //!   `module_status`, `module_status_all`, `get_path`, `get_mode`.
 //! - **Mutation methods** (all `async`): `purge` (kills processes still
 //!   running old code), `soft_purge` (refuses to purge when a process is
-//!   still on the old version; returns `SoftPurgeResult::BlockedByProcess`).
+//!   still on the old version; returns `SoftPurgeResult::BlockedByProcess`),
+//!   `add_path` / `add_patha` / `add_pathz`, `del_path`, `set_path`,
+//!   `replace_path` / `replace_path_cache`, `load_file`, `load_abs` /
+//!   `load_abs2`, `load_binary`, `ensure_loaded`, `ensure_modules_loaded`,
+//!   `delete`.
 //! - `close` - async shutdown.
 //!
 //! The codec types are re-exported from [`erly_code`] so you do not need
@@ -91,12 +95,23 @@ pub use error::CodeTokioClientError;
 // Re-export the sans-io sibling's public surface so callers do not need a
 // second dep just to name `CodeError`, `ModuleEntry`, etc.
 pub use erly_code::{
-    CodeError, CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, RpcEnvelope,
-    SoftPurgeResult, TermDescription, encode_all_loaded_call, encode_get_mode_call,
-    encode_get_path_call, encode_module_status_all_call, encode_module_status_call,
-    encode_purge_call, encode_soft_purge_call, encode_which_call, parse_all_loaded_reply,
-    parse_get_mode_reply, parse_get_path_reply, parse_module_status_all_reply,
-    parse_module_status_reply, parse_purge_reply, parse_soft_purge_reply, parse_which_reply,
+    AddPathOutcome, CodeError, CodeMode, DelPathOutcome, DeleteResult, EnsureModulesLoadedOutcome,
+    LoadErrorReason, LoadOutcome, ModuleEntry, ModuleSource, ModuleStatus, PathCache,
+    PathNameOrDir, PurgeResult, ReplacePathOutcome, RpcEnvelope, SetPathOutcome, SoftPurgeResult,
+    TermDescription, encode_add_path_cache_call, encode_add_path_call, encode_add_patha_cache_call,
+    encode_add_patha_call, encode_add_pathz_cache_call, encode_add_pathz_call,
+    encode_all_loaded_call, encode_del_path_call, encode_delete_call, encode_ensure_loaded_call,
+    encode_ensure_modules_loaded_call, encode_get_mode_call, encode_get_path_call,
+    encode_load_abs_call, encode_load_abs2_call, encode_load_binary_call, encode_load_file_call,
+    encode_module_status_all_call, encode_module_status_call, encode_purge_call,
+    encode_replace_path_cache_call, encode_replace_path_call, encode_set_path_cache_call,
+    encode_set_path_call, encode_soft_purge_call, encode_which_call, parse_add_path_reply,
+    parse_add_patha_reply, parse_add_pathz_reply, parse_all_loaded_reply, parse_del_path_reply,
+    parse_delete_reply, parse_ensure_loaded_reply, parse_ensure_modules_loaded_reply,
+    parse_get_mode_reply, parse_get_path_reply, parse_load_abs_reply, parse_load_abs2_reply,
+    parse_load_binary_reply, parse_load_file_reply, parse_module_status_all_reply,
+    parse_module_status_reply, parse_purge_reply, parse_replace_path_reply, parse_set_path_reply,
+    parse_soft_purge_reply, parse_which_reply,
 };
 
 // Re-export upstream dist / connection types callers compose with.

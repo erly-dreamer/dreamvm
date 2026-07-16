@@ -2,8 +2,10 @@
 //!
 //! The probe (`oracles/code/probe.erl`) starts one real OTP peer node via
 //! the `peer` module. The peer has all kernel/stdlib modules loaded at boot.
-//! Two ephemeral modules (`oracle_eph`, `oracle_eph2`) are compiled and
-//! loaded on the peer before the purge/soft_purge scenarios run.
+//! Ephemeral modules (`oracle_eph`, `oracle_eph2`, `oracle_lb`) are compiled
+//! and loaded on the peer before the purge/soft_purge/load_binary/delete
+//! scenarios run. `oracle_lb` is loaded via the RPC path (not `peer:call`)
+//! so the `load_binary_loaded` scenario captures the real wire reply.
 //!
 //! For each scenario the probe:
 //!
@@ -28,6 +30,23 @@
 //!   - `get_mode`          -> `CodeMode::Interactive`
 //!   - `purge_no_kill`     -> `PurgeResult { did_kill: false }`
 //!   - `soft_purge_purged` -> `SoftPurgeResult::Purged`
+//!   - `load_binary_loaded` -> `LoadOutcome::Loaded`
+//!   - `load_file_nofile`   -> `LoadOutcome::Failed(NoFile)`
+//!   - `load_abs_nofile`    -> `LoadOutcome::Failed(NoFile)`
+//!   - `ensure_loaded_already` -> `LoadOutcome::Loaded`
+//!   - `ensure_loaded_nofile`  -> `LoadOutcome::Failed(NoFile)`
+//!   - `ensure_modules_loaded_ok` -> `EnsureModulesLoadedOutcome::AllLoaded`
+//!   - `delete_true`        -> `DeleteResult { deleted: true }`
+//!   - `add_path_added`         -> `AddPathOutcome::Added`
+//!   - `add_path_bad_directory` -> `AddPathOutcome::BadDirectory`
+//!   - `del_path_not_found`     -> `DelPathOutcome::NotFound`
+//!   - `del_path_deleted`       -> `DelPathOutcome::Deleted`
+//!   - `replace_path_added`         -> `ReplacePathOutcome::Replaced`
+//!   - `replace_path_bad_directory` -> `ReplacePathOutcome::BadDirectory`
+//!   - `set_path_set`       -> `SetPathOutcome::Set`
+//!
+//! The five code-path-mutating scenarios above run in a fixed dependency
+//! order (see probe.erl); do not reorder them relative to each other.
 //!
 
 use serde::{Deserialize, Serialize};
@@ -121,7 +140,9 @@ pub fn gen_code_oracle() -> Result<(), String> {
     let header = format!(
         "# code_oracle.toml -- committed differential oracle for\n\
          # erly-code's BIF decoders (all_loaded, which, module_status,\n\
-         # get_path, get_mode, purge, soft_purge).\n\
+         # get_path, get_mode, purge, soft_purge, load_binary, load_file,\n\
+         # load_abs, ensure_loaded, ensure_modules_loaded, delete,\n\
+         # add_pathz, del_path, replace_path, set_path).\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-code-oracle\n\

@@ -2,7 +2,8 @@
 #
 # Goal: one scenario per distinct decode branch in the code BIF decoder
 # surface. The probe starts a real OTP peer node (all kernel/stdlib modules
-# are loaded at boot) and loads two ephemeral modules for purge/soft_purge.
+# are loaded at boot) and loads ephemeral modules for purge/soft_purge/
+# load_binary/delete.
 #
 # Decoder branches covered:
 #   all_loaded        -> Vec<ModuleEntry> non-empty (all loaded modules)
@@ -15,6 +16,26 @@
 #   get_mode          -> CodeMode::Interactive           (default peer mode)
 #   purge             -> PurgeResult { did_kill: false } (no old code slot)
 #   soft_purge        -> SoftPurgeResult::Purged         (no blocking procs)
+#   load_binary       -> LoadOutcome::Loaded             (oracle_lb)
+#   load_file         -> LoadOutcome::Failed(NoFile)     (absent module)
+#   load_abs          -> LoadOutcome::Failed(NoFile)     (absent file)
+#   ensure_loaded     -> LoadOutcome::Loaded             (lists, already loaded)
+#   ensure_loaded     -> LoadOutcome::Failed(NoFile)     (absent module)
+#   ensure_modules_loaded -> EnsureModulesLoadedOutcome::AllLoaded
+#   delete            -> DeleteResult { deleted: true }  (fresh module)
+#   add_pathz         -> AddPathOutcome::Added
+#   add_pathz         -> AddPathOutcome::BadDirectory
+#   del_path          -> DelPathOutcome::NotFound
+#   del_path          -> DelPathOutcome::Deleted
+#   replace_path      -> ReplacePathOutcome::Replaced
+#   replace_path      -> ReplacePathOutcome::BadDirectory
+#   set_path          -> SetPathOutcome::Set
+#
+# The five code-path-mutating scenarios (add_pathz x2, del_path x2,
+# replace_path x2, set_path) run in a fixed dependency order -- see the
+# "Architecture" note at the top of probe.erl: add_pathz adds "/tmp",
+# del_path removes it again, replace_path re-adds it, set_path appends it
+# once more. Do not reorder those entries relative to each other.
 #
 # Fields:
 #   description  -- human-readable label (echoed back in the oracle)
@@ -97,4 +118,110 @@ call_arg    = "-"
 [[input]]
 description = "soft_purge oracle_eph2 returns Purged (no blocking procs)"
 bif         = "soft_purge_purged"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# load_binary -- Loaded (fresh module, real load_binary/3 wire shape)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "load_binary oracle_lb returns {module, oracle_lb}"
+bif         = "load_binary_loaded"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# load_file / load_abs -- Failed(NoFile) (absent module / file)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "load_file oracle_absent_xyz returns {error, nofile}"
+bif         = "load_file_nofile"
+call_arg    = "-"
+
+[[input]]
+description = "load_abs of an absent file returns {error, nofile}"
+bif         = "load_abs_nofile"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# ensure_loaded -- Loaded (already loaded) and Failed(NoFile) (absent)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "ensure_loaded lists returns {module, lists} (already loaded)"
+bif         = "ensure_loaded_already"
+call_arg    = "-"
+
+[[input]]
+description = "ensure_loaded oracle_absent_xyz2 returns {error, nofile}"
+bif         = "ensure_loaded_nofile"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# ensure_modules_loaded -- AllLoaded (lists and kernel already loaded)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "ensure_modules_loaded([lists, kernel]) returns ok"
+bif         = "ensure_modules_loaded_ok"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# delete -- deleted true (fresh module, no old version)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "delete oracle_lb returns true (fresh load, no old version)"
+bif         = "delete_true"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# add_pathz -- Added and BadDirectory
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "add_pathz /tmp returns true (Added)"
+bif         = "add_path_added"
+call_arg    = "-"
+
+[[input]]
+description = "add_pathz of an absent directory returns {error, bad_directory}"
+bif         = "add_path_bad_directory"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# del_path -- NotFound and Deleted
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "del_path of an absent directory returns false (NotFound)"
+bif         = "del_path_not_found"
+call_arg    = "-"
+
+[[input]]
+description = "del_path /tmp returns true (Deleted; removes the add_pathz entry above)"
+bif         = "del_path_deleted"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# replace_path -- Replaced and BadDirectory
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "replace_path(tmp, /tmp) returns true (Replaced; Name matches Dir's basename)"
+bif         = "replace_path_added"
+call_arg    = "-"
+
+[[input]]
+description = "replace_path(dir_xyz3, /definitely/absent/dir_xyz3) returns {error, bad_directory}"
+bif         = "replace_path_bad_directory"
+call_arg    = "-"
+
+# ---------------------------------------------------------------------------
+# set_path -- Set
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "set_path(CurrentPath ++ [/tmp]) returns true (Set)"
+bif         = "set_path_set"
 call_arg    = "-"

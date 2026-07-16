@@ -8,7 +8,8 @@
 //! - `call_arg`  -- the arg passed (for provenance).
 //!
 //! The oracle starts a real OTP peer with all kernel/stdlib modules loaded
-//! and loads two ephemeral modules for purge/soft_purge scenarios.
+//! and loads ephemeral modules for purge/soft_purge/load_binary/delete
+//! scenarios.
 //!
 //! Scenarios covered:
 //!   all_loaded        -> Vec<ModuleEntry> non-empty list
@@ -21,14 +22,33 @@
 //!   get_mode          -> CodeMode::Interactive
 //!   purge_no_kill     -> PurgeResult { did_kill: false }
 //!   soft_purge_purged -> SoftPurgeResult::Purged
+//!   load_binary_loaded    -> LoadOutcome::Loaded
+//!   load_file_nofile      -> LoadOutcome::Failed(NoFile)
+//!   load_abs_nofile       -> LoadOutcome::Failed(NoFile)
+//!   ensure_loaded_already -> LoadOutcome::Loaded
+//!   ensure_loaded_nofile  -> LoadOutcome::Failed(NoFile)
+//!   ensure_modules_loaded_ok -> EnsureModulesLoadedOutcome::AllLoaded
+//!   delete_true               -> DeleteResult { deleted: true }
+//!   add_path_added            -> AddPathOutcome::Added
+//!   add_path_bad_directory    -> AddPathOutcome::BadDirectory
+//!   del_path_not_found        -> DelPathOutcome::NotFound
+//!   del_path_deleted          -> DelPathOutcome::Deleted
+//!   replace_path_added         -> ReplacePathOutcome::Replaced
+//!   replace_path_bad_directory -> ReplacePathOutcome::BadDirectory
+//!   set_path_set                -> SetPathOutcome::Set
 //!
 //! Test runs by default -- committed bytes need no live OTP at test time.
 //!
 //! See ADR 0008 for the oracle discipline.
 
 use erly_code::{
-    CodeMode, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult, parse_all_loaded_reply,
-    parse_get_mode_reply, parse_get_path_reply, parse_module_status_reply, parse_purge_reply,
+    AddPathOutcome, CodeMode, DelPathOutcome, DeleteResult, EnsureModulesLoadedOutcome,
+    LoadErrorReason, LoadOutcome, ModuleSource, ModuleStatus, PurgeResult, ReplacePathOutcome,
+    SetPathOutcome, SoftPurgeResult, parse_add_path_reply, parse_all_loaded_reply,
+    parse_del_path_reply, parse_delete_reply, parse_ensure_loaded_reply,
+    parse_ensure_modules_loaded_reply, parse_get_mode_reply, parse_get_path_reply,
+    parse_load_abs_reply, parse_load_binary_reply, parse_load_file_reply,
+    parse_module_status_reply, parse_purge_reply, parse_replace_path_reply, parse_set_path_reply,
     parse_soft_purge_reply, parse_which_reply,
 };
 use erly_etf::{Term, decode_with_prefix};
@@ -100,6 +120,20 @@ fn code_decoders_match_otp() {
             "get_mode" => assert_get_mode(entry, reply),
             "purge_no_kill" => assert_purge_no_kill(entry, reply),
             "soft_purge_purged" => assert_soft_purge_purged(entry, reply),
+            "load_binary_loaded" => assert_load_binary_loaded(entry, reply),
+            "load_file_nofile" => assert_load_file_nofile(entry, reply),
+            "load_abs_nofile" => assert_load_abs_nofile(entry, reply),
+            "ensure_loaded_already" => assert_ensure_loaded_already(entry, reply),
+            "ensure_loaded_nofile" => assert_ensure_loaded_nofile(entry, reply),
+            "ensure_modules_loaded_ok" => assert_ensure_modules_loaded_ok(entry, reply),
+            "delete_true" => assert_delete_true(entry, reply),
+            "add_path_added" => assert_add_path_added(entry, reply),
+            "add_path_bad_directory" => assert_add_path_bad_directory(entry, reply),
+            "del_path_not_found" => assert_del_path_not_found(entry, reply),
+            "del_path_deleted" => assert_del_path_deleted(entry, reply),
+            "replace_path_added" => assert_replace_path_added(entry, reply),
+            "replace_path_bad_directory" => assert_replace_path_bad_directory(entry, reply),
+            "set_path_set" => assert_set_path_set(entry, reply),
             other => panic!("unknown bif in oracle entry: {other:?}"),
         }
     }
@@ -304,6 +338,219 @@ fn assert_soft_purge_purged(entry: &Entry, reply: Term) {
         result,
         SoftPurgeResult::Purged,
         "{}: soft_purge with no blocking procs must return Purged",
+        entry.description
+    );
+}
+
+/// Verify a `load_binary` reply for a freshly-compiled ephemeral module:
+/// must return `LoadOutcome::Loaded(oracle_lb)`.
+fn assert_load_binary_loaded(entry: &Entry, reply: Term) {
+    let result = parse_load_binary_reply(reply).unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_load_binary_reply failed: {e:?}",
+            entry.description
+        )
+    });
+    assert_eq!(
+        result,
+        LoadOutcome::Loaded(erly_symbols::Atom::known("oracle_lb")),
+        "{}: load_binary of a fresh module must return Loaded",
+        entry.description
+    );
+}
+
+/// Verify a `load_file` reply for an absent module: must return
+/// `LoadOutcome::Failed(NoFile)`.
+fn assert_load_file_nofile(entry: &Entry, reply: Term) {
+    let result = parse_load_file_reply(reply)
+        .unwrap_or_else(|e| panic!("{}: parse_load_file_reply failed: {e:?}", entry.description));
+    assert_eq!(
+        result,
+        LoadOutcome::Failed(LoadErrorReason::NoFile),
+        "{}: load_file of an absent module must return Failed(NoFile)",
+        entry.description
+    );
+}
+
+/// Verify a `load_abs` reply for an absent file: must return
+/// `LoadOutcome::Failed(NoFile)`.
+fn assert_load_abs_nofile(entry: &Entry, reply: Term) {
+    let result = parse_load_abs_reply(reply)
+        .unwrap_or_else(|e| panic!("{}: parse_load_abs_reply failed: {e:?}", entry.description));
+    assert_eq!(
+        result,
+        LoadOutcome::Failed(LoadErrorReason::NoFile),
+        "{}: load_abs of an absent file must return Failed(NoFile)",
+        entry.description
+    );
+}
+
+/// Verify an `ensure_loaded` reply for an already-loaded module (`lists`):
+/// must return `LoadOutcome::Loaded(lists)`.
+fn assert_ensure_loaded_already(entry: &Entry, reply: Term) {
+    let result = parse_ensure_loaded_reply(reply).unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_ensure_loaded_reply failed: {e:?}",
+            entry.description
+        )
+    });
+    assert_eq!(
+        result,
+        LoadOutcome::Loaded(erly_symbols::Atom::known("lists")),
+        "{}: ensure_loaded of an already-loaded module must return Loaded",
+        entry.description
+    );
+}
+
+/// Verify an `ensure_loaded` reply for an absent module: must return
+/// `LoadOutcome::Failed(NoFile)`.
+fn assert_ensure_loaded_nofile(entry: &Entry, reply: Term) {
+    let result = parse_ensure_loaded_reply(reply).unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_ensure_loaded_reply (absent) failed: {e:?}",
+            entry.description
+        )
+    });
+    assert_eq!(
+        result,
+        LoadOutcome::Failed(LoadErrorReason::NoFile),
+        "{}: ensure_loaded of an absent module must return Failed(NoFile)",
+        entry.description
+    );
+}
+
+/// Verify an `ensure_modules_loaded` reply for two already-loaded modules:
+/// must return `EnsureModulesLoadedOutcome::AllLoaded`.
+fn assert_ensure_modules_loaded_ok(entry: &Entry, reply: Term) {
+    let result = parse_ensure_modules_loaded_reply(reply).unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_ensure_modules_loaded_reply failed: {e:?}",
+            entry.description
+        )
+    });
+    assert_eq!(
+        result,
+        EnsureModulesLoadedOutcome::AllLoaded,
+        "{}: ensure_modules_loaded([lists, kernel]) must return AllLoaded",
+        entry.description
+    );
+}
+
+/// Verify a `delete` reply for a freshly-loaded module with no old version:
+/// must return `DeleteResult { deleted: true }`.
+fn assert_delete_true(entry: &Entry, reply: Term) {
+    let result = parse_delete_reply(reply)
+        .unwrap_or_else(|e| panic!("{}: parse_delete_reply failed: {e:?}", entry.description));
+    assert_eq!(
+        result,
+        DeleteResult { deleted: true },
+        "{}: delete of a fresh module with no old version must return deleted: true",
+        entry.description
+    );
+}
+
+/// Verify an `add_pathz` reply for `/tmp`: must return `AddPathOutcome::Added`.
+fn assert_add_path_added(entry: &Entry, reply: Term) {
+    let result = parse_add_path_reply(reply)
+        .unwrap_or_else(|e| panic!("{}: parse_add_path_reply failed: {e:?}", entry.description));
+    assert_eq!(
+        result,
+        AddPathOutcome::Added,
+        "{}: add_pathz /tmp must return Added",
+        entry.description
+    );
+}
+
+/// Verify an `add_pathz` reply for an absent directory: must return
+/// `AddPathOutcome::BadDirectory`.
+fn assert_add_path_bad_directory(entry: &Entry, reply: Term) {
+    let result = parse_add_path_reply(reply).unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_add_path_reply (bad dir) failed: {e:?}",
+            entry.description
+        )
+    });
+    assert_eq!(
+        result,
+        AddPathOutcome::BadDirectory,
+        "{}: add_pathz of an absent directory must return BadDirectory",
+        entry.description
+    );
+}
+
+/// Verify a `del_path` reply for a directory never on the path: must
+/// return `DelPathOutcome::NotFound`.
+fn assert_del_path_not_found(entry: &Entry, reply: Term) {
+    let result = parse_del_path_reply(reply)
+        .unwrap_or_else(|e| panic!("{}: parse_del_path_reply failed: {e:?}", entry.description));
+    assert_eq!(
+        result,
+        DelPathOutcome::NotFound,
+        "{}: del_path of an absent directory must return NotFound",
+        entry.description
+    );
+}
+
+/// Verify a `del_path` reply removing the `/tmp` entry added by
+/// `add_path_added`: must return `DelPathOutcome::Deleted`.
+fn assert_del_path_deleted(entry: &Entry, reply: Term) {
+    let result = parse_del_path_reply(reply).unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_del_path_reply (deleted) failed: {e:?}",
+            entry.description
+        )
+    });
+    assert_eq!(
+        result,
+        DelPathOutcome::Deleted,
+        "{}: del_path /tmp must return Deleted",
+        entry.description
+    );
+}
+
+/// Verify a `replace_path(tmp, "/tmp")` reply: must return
+/// `ReplacePathOutcome::Replaced`.
+fn assert_replace_path_added(entry: &Entry, reply: Term) {
+    let result = parse_replace_path_reply(reply).unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_replace_path_reply failed: {e:?}",
+            entry.description
+        )
+    });
+    assert_eq!(
+        result,
+        ReplacePathOutcome::Replaced,
+        "{}: replace_path(tmp, /tmp) must return Replaced",
+        entry.description
+    );
+}
+
+/// Verify a `replace_path` reply where `Dir` does not exist: must return
+/// `ReplacePathOutcome::BadDirectory`.
+fn assert_replace_path_bad_directory(entry: &Entry, reply: Term) {
+    let result = parse_replace_path_reply(reply).unwrap_or_else(|e| {
+        panic!(
+            "{}: parse_replace_path_reply (bad dir) failed: {e:?}",
+            entry.description
+        )
+    });
+    assert_eq!(
+        result,
+        ReplacePathOutcome::BadDirectory,
+        "{}: replace_path with an absent directory must return BadDirectory",
+        entry.description
+    );
+}
+
+/// Verify a `set_path` reply appending `/tmp` to the current path: must
+/// return `SetPathOutcome::Set`.
+fn assert_set_path_set(entry: &Entry, reply: Term) {
+    let result = parse_set_path_reply(reply)
+        .unwrap_or_else(|e| panic!("{}: parse_set_path_reply failed: {e:?}", entry.description));
+    assert_eq!(
+        result,
+        SetPathOutcome::Set,
+        "{}: set_path(CurrentPath ++ [/tmp]) must return Set",
         entry.description
     );
 }

@@ -1,9 +1,12 @@
 //! ETF encoding for `code:all_loaded/0`, `code:which/1`,
 //! `code:module_status/0`, `code:module_status/1` (single and list forms),
-//! `code:get_path/0`, `code:get_mode/0`, `code:purge/1`, and
-//! `code:soft_purge/1` RPC envelopes.
+//! `code:get_path/0`, `code:get_mode/0`, `code:purge/1`,
+//! `code:soft_purge/1`, the code-path family (`add_path/1`, `add_patha/1`,
+//! `add_pathz/1`, `del_path/1`, `set_path/1`, `replace_path/2,3`), and the
+//! code-loading family (`load_file/1`, `load_abs/1,2`, `load_binary/3`,
+//! `ensure_loaded/1`, `ensure_modules_loaded/1`, `delete/1`) RPC envelopes.
 //!
-//! Nine entry points:
+//! Read-only / status entry points:
 //! - [`encode_all_loaded_call`]: `code:all_loaded()` -- list all loaded
 //!   modules with their source paths.
 //! - [`encode_which_call`]: `code:which(Module)` -- find where a module's
@@ -16,16 +19,34 @@
 //!   of every loaded module in one call.
 //! - [`encode_get_path_call`]: `code:get_path()` -- the current code path.
 //! - [`encode_get_mode_call`]: `code:get_mode()` -- interactive or embedded.
+//!
+//! Mutating entry points:
 //! - [`encode_purge_call`]: `code:purge(Module)` -- remove old code for
 //!   a module. Destructive; kills processes still in old code.
 //! - [`encode_soft_purge_call`]: `code:soft_purge(Module)` -- remove old
 //!   code only if no processes are still using it. Destructive but safe;
 //!   returns `BlockedByProcess` rather than killing processes.
+//! - [`encode_add_path_call`], [`encode_add_patha_call`],
+//!   [`encode_add_pathz_call`]: add a directory to the code path.
+//! - [`encode_del_path_call`]: remove a directory from the code path.
+//! - [`encode_set_path_call`]: replace the whole code path.
+//! - [`encode_replace_path_call`], [`encode_replace_path_cache_call`]:
+//!   replace one code-path entry by application name.
+//! - [`encode_load_file_call`], [`encode_load_abs_call`],
+//!   [`encode_load_abs2_call`], [`encode_load_binary_call`]: load object
+//!   code for a module.
+//! - [`encode_ensure_loaded_call`]: load a module only if not already
+//!   loaded.
+//! - [`encode_ensure_modules_loaded_call`]: load a list of modules,
+//!   collecting per-module failures rather than stopping at the first.
+//! - [`encode_delete_call`]: mark the current version of a module as old.
 //!
-//! All nine return an [`RpcEnvelope`] ready to feed to `Rpc::call`.
+//! All entry points return an [`RpcEnvelope`] ready to feed to `Rpc::call`.
 
 use erly_etf::Term;
 use erly_symbols::Atom;
+
+use crate::types::{PathCache, PathNameOrDir};
 
 pub use erly_rpc::RpcEnvelope;
 
@@ -203,6 +224,342 @@ pub fn encode_soft_purge_call(module: &Atom) -> RpcEnvelope {
 }
 
 // ---------------------------------------------------------------------------
+// Code-path family
+// ---------------------------------------------------------------------------
+
+/// Encode a `code:add_path(Dir)` envelope.
+///
+/// Adds `Dir` last in the code path. `add_path/1` is OTP's alias for
+/// `add_pathz(Dir, nocache)`.
+///
+/// Reference: `lib/kernel/src/code.erl:1071` (`add_path/1`, forwards to
+/// `add_path/2` -> `add_pathz/2`).
+pub fn encode_add_path_call(dir: &str) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("add_path"),
+        args: list1(str_to_charlist(dir)),
+        label: "code:add_path",
+    }
+}
+
+/// Encode a `code:add_patha(Dir)` envelope.
+///
+/// Adds `Dir` first in the code path. If `Dir` already exists, it is moved
+/// from its old position.
+///
+/// Reference: `lib/kernel/src/code.erl:1106` (`add_patha/1`).
+pub fn encode_add_patha_call(dir: &str) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("add_patha"),
+        args: list1(str_to_charlist(dir)),
+        label: "code:add_patha",
+    }
+}
+
+/// Encode a `code:add_pathz(Dir)` envelope.
+///
+/// Adds `Dir` last in the code path. If `Dir` already exists, it is not
+/// added again.
+///
+/// Reference: `lib/kernel/src/code.erl:1082` (`add_pathz/1`).
+pub fn encode_add_pathz_call(dir: &str) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("add_pathz"),
+        args: list1(str_to_charlist(dir)),
+        label: "code:add_pathz",
+    }
+}
+
+/// Encode a `code:add_path(Dir, Cache)` envelope.
+///
+/// Same as [`encode_add_path_call`] with an explicit cache flag. Reply
+/// shape and decoder (`parse_add_path_reply`) are identical to the 1-arity
+/// form.
+///
+/// Reference: `lib/kernel/src/code.erl:1077` (`add_path/2`).
+pub fn encode_add_path_cache_call(dir: &str, cache: PathCache) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("add_path"),
+        args: Term::List {
+            elements: vec![str_to_charlist(dir), cache_atom(cache)],
+            tail: Box::new(Term::Nil),
+        },
+        label: "code:add_path",
+    }
+}
+
+/// Encode a `code:add_patha(Dir, Cache)` envelope.
+///
+/// Same as [`encode_add_patha_call`] with an explicit cache flag. Reply
+/// shape and decoder (`parse_add_patha_reply`) are identical to the
+/// 1-arity form.
+///
+/// Reference: `lib/kernel/src/code.erl:1123` (`add_patha/2`).
+pub fn encode_add_patha_cache_call(dir: &str, cache: PathCache) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("add_patha"),
+        args: Term::List {
+            elements: vec![str_to_charlist(dir), cache_atom(cache)],
+            tail: Box::new(Term::Nil),
+        },
+        label: "code:add_patha",
+    }
+}
+
+/// Encode a `code:add_pathz(Dir, Cache)` envelope.
+///
+/// Same as [`encode_add_pathz_call`] with an explicit cache flag. Reply
+/// shape and decoder (`parse_add_pathz_reply`) are identical to the
+/// 1-arity form.
+///
+/// Reference: `lib/kernel/src/code.erl:1099` (`add_pathz/2`).
+pub fn encode_add_pathz_cache_call(dir: &str, cache: PathCache) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("add_pathz"),
+        args: Term::List {
+            elements: vec![str_to_charlist(dir), cache_atom(cache)],
+            tail: Box::new(Term::Nil),
+        },
+        label: "code:add_pathz",
+    }
+}
+
+/// Encode a `code:del_path(NameOrDir)` envelope.
+///
+/// Deletes a directory from the code path, matched either by application
+/// name atom (`.../Name[-Vsn]/ebin`) or by full directory path.
+///
+/// Reference: `lib/kernel/src/code.erl:1209` (`del_path/1`).
+pub fn encode_del_path_call(name_or_dir: &PathNameOrDir) -> RpcEnvelope {
+    let arg = match name_or_dir {
+        PathNameOrDir::Name(name) => Term::Atom(name.clone()),
+        PathNameOrDir::Dir(dir) => str_to_charlist(dir),
+    };
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("del_path"),
+        args: list1(arg),
+        label: "code:del_path",
+    }
+}
+
+/// Encode a `code:set_path(PathList)` envelope.
+///
+/// **Destructive.** Replaces the entire code path with `paths`.
+///
+/// Reference: `lib/kernel/src/code.erl:1022` (`set_path/1`).
+pub fn encode_set_path_call(paths: &[String]) -> RpcEnvelope {
+    let path_list = string_list(paths);
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("set_path"),
+        args: list1(path_list),
+        label: "code:set_path",
+    }
+}
+
+/// Encode a `code:set_path(PathList, Cache)` envelope.
+///
+/// Same as [`encode_set_path_call`] with an explicit cache flag. Reply
+/// shape and decoder (`parse_set_path_reply`) are identical to the
+/// 1-arity form.
+///
+/// **Destructive.** Replaces the entire code path with `paths`.
+///
+/// Reference: `lib/kernel/src/code.erl:1040` (`set_path/2`).
+pub fn encode_set_path_cache_call(paths: &[String], cache: PathCache) -> RpcEnvelope {
+    let path_list = string_list(paths);
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("set_path"),
+        args: Term::List {
+            elements: vec![path_list, cache_atom(cache)],
+            tail: Box::new(Term::Nil),
+        },
+        label: "code:set_path",
+    }
+}
+
+/// Encode a `code:replace_path(Name, Dir)` envelope.
+///
+/// Replaces the code-path entry named `Name` with `dir`; if `Name` does not
+/// already exist, appends `dir` last in the path. Defaults to `nocache`
+/// (OTP's `replace_path/2` forwards to `replace_path/3` with `nocache`).
+///
+/// Reference: `lib/kernel/src/code.erl:1234-1235` (`replace_path/2`).
+pub fn encode_replace_path_call(name: &Atom, dir: &str) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("replace_path"),
+        args: Term::List {
+            elements: vec![Term::Atom(name.clone()), str_to_charlist(dir)],
+            tail: Box::new(Term::Nil),
+        },
+        label: "code:replace_path/2",
+    }
+}
+
+/// Encode a `code:replace_path(Name, Dir, Cache)` envelope.
+///
+/// Same as [`encode_replace_path_call`] with an explicit cache flag.
+///
+/// Reference: `lib/kernel/src/code.erl:1264-1266` (`replace_path/3`).
+pub fn encode_replace_path_cache_call(name: &Atom, dir: &str, cache: PathCache) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("replace_path"),
+        args: Term::List {
+            elements: vec![
+                Term::Atom(name.clone()),
+                str_to_charlist(dir),
+                cache_atom(cache),
+            ],
+            tail: Box::new(Term::Nil),
+        },
+        label: "code:replace_path/3",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Code-loading family
+// ---------------------------------------------------------------------------
+
+/// Encode a `code:load_file(Module)` envelope.
+///
+/// Loads `Module` by searching the code path for its object code file.
+///
+/// Reference: `lib/kernel/src/code.erl:559` (`load_file/1`).
+pub fn encode_load_file_call(module: &Atom) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("load_file"),
+        args: list1(Term::Atom(module.clone())),
+        label: "code:load_file",
+    }
+}
+
+/// Encode a `code:load_abs(Filename)` envelope.
+///
+/// Like `load_file/1`, except `Filename` is an absolute or relative
+/// filename (no extension) and the code path is not searched. The target
+/// module name is derived from `Filename`'s basename.
+///
+/// Reference: `lib/kernel/src/code.erl:627-628` (`load_abs/1`).
+pub fn encode_load_abs_call(file: &str) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("load_abs"),
+        args: list1(str_to_charlist(file)),
+        label: "code:load_abs/1",
+    }
+}
+
+/// Encode a `code:load_abs(Filename, Module)` envelope.
+///
+/// Same as [`encode_load_abs_call`], but names the target module
+/// explicitly rather than deriving it from `Filename`.
+///
+/// Reference: `lib/kernel/src/code.erl:633` (`load_abs/2`).
+pub fn encode_load_abs2_call(file: &str, module: &Atom) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("load_abs"),
+        args: Term::List {
+            elements: vec![str_to_charlist(file), Term::Atom(module.clone())],
+            tail: Box::new(Term::Nil),
+        },
+        label: "code:load_abs/2",
+    }
+}
+
+/// Encode a `code:load_binary(Module, Filename, Binary)` envelope.
+///
+/// Loads object code for `Module` directly from `binary`. `filename` is a
+/// record-keeping label only; the code server does not open or read it.
+/// This is the load path that works even when the peer's code server is in
+/// `embedded` mode.
+///
+/// Reference: `lib/kernel/src/code.erl:667-668` (`load_binary/3`).
+pub fn encode_load_binary_call(module: &Atom, filename: &str, binary: &[u8]) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("load_binary"),
+        args: Term::List {
+            elements: vec![
+                Term::Atom(module.clone()),
+                str_to_charlist(filename),
+                Term::Binary(binary.to_vec()),
+            ],
+            tail: Box::new(Term::Nil),
+        },
+        label: "code:load_binary",
+    }
+}
+
+/// Encode a `code:ensure_loaded(Module)` envelope.
+///
+/// Loads `Module` like `load_file/1`, unless it is already loaded. In
+/// `embedded` mode, returns `{error, embedded}` instead of loading on
+/// demand.
+///
+/// Reference: `lib/kernel/src/code.erl:581` (`ensure_loaded/1`).
+pub fn encode_ensure_loaded_call(module: &Atom) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("ensure_loaded"),
+        args: list1(Term::Atom(module.clone())),
+        label: "code:ensure_loaded",
+    }
+}
+
+/// Encode a `code:ensure_modules_loaded(Modules)` envelope.
+///
+/// Loads any module in `modules` not already loaded, like `load_file/1` --
+/// even in `embedded` mode (unlike `ensure_loaded/1`). Collects per-module
+/// failures rather than stopping at the first.
+///
+/// Reference: `lib/kernel/src/code.erl:1319` (`ensure_modules_loaded/1`).
+pub fn encode_ensure_modules_loaded_call(modules: &[Atom]) -> RpcEnvelope {
+    let module_list = if modules.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: modules.iter().map(|m| Term::Atom(m.clone())).collect(),
+            tail: Box::new(Term::Nil),
+        }
+    };
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("ensure_modules_loaded"),
+        args: list1(module_list),
+        label: "code:ensure_modules_loaded",
+    }
+}
+
+/// Encode a `code:delete(Module)` envelope.
+///
+/// **Destructive.** Marks the current code for `Module` as old. Processes
+/// already running the code may continue; no new calls into it are
+/// possible until it is reloaded. Use `purge/1` or `soft_purge/1` to
+/// retire an existing old version first if `delete/1` returns `false`.
+///
+/// Reference: `lib/kernel/src/code.erl:702` (`delete/1`).
+pub fn encode_delete_call(module: &Atom) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("code"),
+        function: Atom::known("delete"),
+        args: list1(Term::Atom(module.clone())),
+        label: "code:delete",
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
@@ -210,5 +567,41 @@ fn list1(elem: Term) -> Term {
     Term::List {
         elements: vec![elem],
         tail: Box::new(Term::Nil),
+    }
+}
+
+fn cache_atom(cache: PathCache) -> Term {
+    match cache {
+        PathCache::Cache => Term::Atom(Atom::known("cache")),
+        PathCache::NoCache => Term::Atom(Atom::known("nocache")),
+    }
+}
+
+fn string_list(items: &[String]) -> Term {
+    if items.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements: items.iter().map(|s| str_to_charlist(s)).collect(),
+            tail: Box::new(Term::Nil),
+        }
+    }
+}
+
+/// Encode a Rust `&str` as an Erlang charlist.
+///
+/// Each Unicode scalar is encoded as `Term::Integer(codepoint as i32)`.
+/// Empty strings produce `Term::Nil`. Mirrors `erly-file`'s
+/// `str_to_charlist` helper; `code`'s path and filename arguments are
+/// `file:filename()` over dist, the same charlist-only wire shape.
+fn str_to_charlist(s: &str) -> Term {
+    let elements: Vec<Term> = s.chars().map(|c| Term::Integer(c as i32)).collect();
+    if elements.is_empty() {
+        Term::Nil
+    } else {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
     }
 }

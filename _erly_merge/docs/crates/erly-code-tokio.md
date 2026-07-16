@@ -16,8 +16,7 @@ connection-driving client.
 
 A tool builder calls `CodeTokioClient::connect(...).await` and gets typed
 code-server information back without hand-assembling RPC envelopes or
-per-reply term decoding. The eight methods cover all eight BIFs in
-`erly-code`:
+per-reply term decoding. The methods cover every BIF `erly-code` exposes:
 
 Read-only:
 - `all_loaded()` -- list all loaded modules with source locations.
@@ -32,6 +31,25 @@ Destructive:
   `docs/crates/erly-code-blocking.md`.
 - `soft_purge(module)` -- conditionally remove old code. Returns a typed
   sum (`SoftPurgeResult`) not a boolean.
+- `add_path(dir)` / `add_patha(dir)` / `add_pathz(dir)` -- add a directory
+  to the code path. Returns `AddPathOutcome`. `add_path_cache(dir, cache)`
+  / `add_patha_cache(dir, cache)` / `add_pathz_cache(dir, cache)` are the
+  explicit-cache-flag siblings.
+- `del_path(name_or_dir)` -- remove a directory from the code path.
+  Returns `DelPathOutcome`.
+- `set_path(paths)` -- replace the entire code path. Returns
+  `SetPathOutcome`. `set_path_cache(paths, cache)` is the explicit-cache-
+  flag sibling.
+- `replace_path(name, dir)` / `replace_path_cache(name, dir, cache)` --
+  replace one code-path entry by application name. Returns
+  `ReplacePathOutcome`.
+- `load_file(module)`, `load_abs(file)` / `load_abs2(file, module)`,
+  `load_binary(module, filename, binary)`, `ensure_loaded(module)` -- load
+  object code for a module. Return `LoadOutcome`.
+- `ensure_modules_loaded(modules)` -- load a list of modules, collecting
+  per-module failures. Returns `EnsureModulesLoadedOutcome`.
+- `delete(module)` -- mark the current version of a module as old.
+  Returns `DeleteResult`.
 
 Caller profile: same as `erly-code` -- deployment orchestration tools,
 HCR safety auditors, module-state dashboards. The tokio client serves the
@@ -54,7 +72,7 @@ test strategy).
 ### Crate-wide shape
 
 One struct (`CodeTokioClient<A: AsyncAdapter + Send + 'static>`), two
-entry-point constructors, eight async BIF-wrapper methods, two timeout
+entry-point constructors, twenty-six async BIF-wrapper methods, two timeout
 accessors, one peer accessor, one graceful shutdown method, one error type
 (`CodeTokioClientError`), and re-exports of the codec's public surface.
 
@@ -78,10 +96,10 @@ accessors, one peer accessor, one graceful shutdown method, one error type
 
 ### Async BIF methods
 
-All eight methods are `async fn`, taking `&self`. Each encodes via the
-codec's encoder, drives the round trip via `AsyncClient::run_rpc`, and
-decodes the reply via the codec's decoder. Return types mirror the blocking
-sibling exactly:
+All methods are `async fn`, taking `&self`. Each encodes via the codec's
+encoder, drives the round trip via `AsyncClient::run_rpc`, and decodes the
+reply via the codec's decoder. Return types mirror the blocking sibling
+exactly:
 
 - `all_loaded(&self) -> Result<Vec<ModuleEntry>, CodeTokioClientError>`
 - `which(&self, module: &Atom) -> Result<Option<ModuleSource>, CodeTokioClientError>`
@@ -91,11 +109,28 @@ sibling exactly:
 - `get_mode(&self) -> Result<CodeMode, CodeTokioClientError>`
 - `purge(&self, module: &Atom) -> Result<PurgeResult, CodeTokioClientError>` -- **DESTRUCTIVE**
 - `soft_purge(&self, module: &Atom) -> Result<SoftPurgeResult, CodeTokioClientError>` -- **DESTRUCTIVE, safe**
+- `add_path` / `add_patha` / `add_pathz(&self, dir: &str) -> Result<AddPathOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
+- `add_path_cache` / `add_patha_cache` / `add_pathz_cache(&self, dir: &str, cache: PathCache) -> Result<AddPathOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
+- `del_path(&self, name_or_dir: &PathNameOrDir) -> Result<DelPathOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
+- `set_path(&self, paths: &[String]) -> Result<SetPathOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
+- `set_path_cache(&self, paths: &[String], cache: PathCache) -> Result<SetPathOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
+- `replace_path(&self, name: &Atom, dir: &str) -> Result<ReplacePathOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
+- `replace_path_cache(&self, name: &Atom, dir: &str, cache: PathCache) -> Result<ReplacePathOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
+- `load_file(&self, module: &Atom) -> Result<LoadOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
+- `load_abs(&self, file: &str) -> Result<LoadOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
+- `load_abs2(&self, file: &str, module: &Atom) -> Result<LoadOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
+- `load_binary(&self, module: &Atom, filename: &str, binary: &[u8]) -> Result<LoadOutcome, CodeTokioClientError>` -- **DESTRUCTIVE**
+- `ensure_loaded(&self, module: &Atom) -> Result<LoadOutcome, CodeTokioClientError>` -- **DESTRUCTIVE (conditionally)**
+- `ensure_modules_loaded(&self, modules: &[Atom]) -> Result<EnsureModulesLoadedOutcome, CodeTokioClientError>` -- **DESTRUCTIVE (conditionally)**
+- `delete(&self, module: &Atom) -> Result<DeleteResult, CodeTokioClientError>` -- **DESTRUCTIVE**
 
 `soft_purge` returns `Ok(SoftPurgeResult::BlockedByProcess)` for a `false`
 wire reply; `BlockedByProcess` is not an error variant in
 `CodeTokioClientError`. Callers must handle it explicitly; the type system
-enforces it.
+enforces it. The same non-error-outcome discipline applies to the
+`AddPathOutcome`, `DelPathOutcome`, `SetPathOutcome`, `ReplacePathOutcome`,
+`LoadOutcome`, `EnsureModulesLoadedOutcome`, and `DeleteResult` error-shaped
+variants -- every one is a domain result carried in `Ok`.
 
 ### Error type
 
@@ -132,7 +167,8 @@ the codec, not errors at this layer.
 ## Out of scope
 
 See `docs/crates/erly-code.md` *Out of scope*; all entries there apply
-here. The tokio client does not add new verbs beyond the codec's eight.
+here. The tokio client does not add new verbs beyond what the codec
+exposes.
 
 ### Out of domain
 
@@ -173,16 +209,22 @@ here. The tokio client does not add new verbs beyond the codec's eight.
 - [x] `all_loaded`, `which`, `module_status`, `module_status_all`,
   `get_path`, `get_mode`, `purge`, `soft_purge` methods implemented
   and tested.
-- [x] `purge` and `soft_purge` have doc-comments marking them destructive.
+- [x] `add_path`, `add_patha`, `add_pathz`, `add_path_cache`,
+  `add_patha_cache`, `add_pathz_cache`, `del_path`, `set_path`,
+  `set_path_cache`, `replace_path`, `replace_path_cache`, `load_file`,
+  `load_abs`, `load_abs2`, `load_binary`, `ensure_loaded`,
+  `ensure_modules_loaded`, `delete` methods implemented and tested.
+- [x] `purge`, `soft_purge`, and the code-path / code-loading family
+  methods have doc-comments marking them destructive.
 - [x] `soft_purge` returns `Ok(SoftPurgeResult::BlockedByProcess)` for a
   `false` wire reply; `BlockedByProcess` is not an error variant in
   `CodeTokioClientError`.
 - [x] `CodeTokioClientError` implements `From<DriveError<A::Error>>` and
   `From<CodeError>`; lifts `BadRpc` top-level; adds `Connect`, `Adapter`,
   `RpcTimeout`, `NodeDown`, `DriverGone`.
-- [x] `tests/reply_unwrapping.rs` -- 11 async tests: happy-path drive-loop
-  sanity tests for all eight BIFs plus adapter-send-error (`NodeDown`) and
-  `BadRpc` detection.
+- [x] `tests/reply_unwrapping.rs` -- 25 async tests: happy-path drive-loop
+  sanity tests for every BIF method plus adapter-send-error (`NodeDown`)
+  and `BadRpc` detection.
 - [x] `src/error.rs` inline tests (8) -- `From` impl round-trips, display
   assertions, and timeout / node-down mapping.
 - [x] Layer 5 entry in `crates/xtask/src/main.rs::layer_map`.
@@ -212,10 +254,11 @@ ADR 0015.
 
 ## Test strategy
 
-**`tests/reply_unwrapping.rs`** (`MockAsyncAdapter`). Happy-path drive-loop
-sanity tests for each of the eight BIFs via `MockAsyncAdapter`. Mirrors the
-blocking sibling's `tests/reply_unwrapping.rs` with async shapes. Also
-covers the critical async-specific failure paths:
+**`tests/reply_unwrapping.rs` (25 tests)** (`MockAsyncAdapter`). Happy-path
+drive-loop sanity tests for every BIF method via `MockAsyncAdapter`,
+including the explicit-cache arities (`add_path_cache`, `set_path_cache`).
+Mirrors the blocking sibling's `tests/reply_unwrapping.rs` with async
+shapes. Also covers the critical async-specific failure paths:
 - Adapter send error surfaces as `NodeDown` (the async tier drains wakers
   on send failure; see *Notes on design choices*).
 - `BadRpc` surfaces when OTP wraps the reply in `{badrpc, Reason}`.

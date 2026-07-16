@@ -14,7 +14,7 @@ shapes and decoders; this crate owns the connection-driving client.
 
 A tool builder calls `CodeClient::connect` and gets typed code-server
 information back without hand-assembling RPC envelopes or per-reply term
-decoding. The eight methods cover all eight BIFs in `erly-code`:
+decoding. The methods cover every BIF `erly-code` exposes:
 
 Read-only (remote-state semantics -- these BIFs do not mutate the
 peer's code server; the receiver is `&mut self` because the underlying
@@ -30,6 +30,25 @@ Destructive:
 - `purge(module)` -- remove old code. See *Destructive verbs* note.
 - `soft_purge(module)` -- conditionally remove old code. Returns a typed
   sum (`SoftPurgeResult`) not a boolean.
+- `add_path(dir)` / `add_patha(dir)` / `add_pathz(dir)` -- add a directory
+  to the code path. Returns `AddPathOutcome`. `add_path_cache(dir, cache)`
+  / `add_patha_cache(dir, cache)` / `add_pathz_cache(dir, cache)` are the
+  explicit-cache-flag siblings.
+- `del_path(name_or_dir)` -- remove a directory from the code path.
+  Returns `DelPathOutcome`.
+- `set_path(paths)` -- replace the entire code path. Returns
+  `SetPathOutcome`. `set_path_cache(paths, cache)` is the explicit-cache-
+  flag sibling.
+- `replace_path(name, dir)` / `replace_path_cache(name, dir, cache)` --
+  replace one code-path entry by application name. Returns
+  `ReplacePathOutcome`.
+- `load_file(module)`, `load_abs(file)` / `load_abs2(file, module)`,
+  `load_binary(module, filename, binary)`, `ensure_loaded(module)` -- load
+  object code for a module. Return `LoadOutcome`.
+- `ensure_modules_loaded(modules)` -- load a list of modules, collecting
+  per-module failures. Returns `EnsureModulesLoadedOutcome`.
+- `delete(module)` -- mark the current version of a module as old.
+  Returns `DeleteResult`.
 
 Caller profile: same as `erly-code` -- deployment orchestration tools,
 HCR safety auditors, module-state dashboards. The blocking client is the
@@ -52,9 +71,9 @@ test strategy).
 
 ### Crate-wide shape
 
-One struct (`CodeClient<A: Adapter>`), three entry-point constructors, eight
-BIF-wrapper methods, one error type (`CodeClientError`), and re-exports of
-the codec's public surface.
+One struct (`CodeClient<A: Adapter>`), three entry-point constructors,
+twenty-six BIF-wrapper methods, one error type (`CodeClientError`), and
+re-exports of the codec's public surface.
 
 ### Entry points
 
@@ -77,16 +96,23 @@ the codec's public surface.
 
 ### Destructive verbs
 
-`purge` and `soft_purge` are exposed here with explicit doc-comments
-marking them as destructive. The method signatures are not restricted by
-type; tool builders calling them have already opted into the `CodeClient`
-client. The distinction from `port_info`-style read-only pairs is
-documented in each method's doc-comment.
+`purge`, `soft_purge`, and the full code-path and code-loading families are
+exposed here with explicit doc-comments marking them as destructive. The
+method signatures are not restricted by type; tool builders calling them
+have already opted into the `CodeClient` client. The distinction from
+`port_info`-style read-only pairs is documented in each method's
+doc-comment.
 
 `soft_purge` returns `Ok(SoftPurgeResult::BlockedByProcess)` when a
 process is still using the old version. This is NOT an error variant in
 `CodeClientError`. Callers must handle `BlockedByProcess` explicitly; the
-type system enforces it.
+type system enforces it. The same non-error-outcome discipline applies to
+`AddPathOutcome::BadDirectory`, `DelPathOutcome::NotFound` /
+`BadName`, `SetPathOutcome::BadDirectory`, `ReplacePathOutcome::BadName` /
+`BadDirectory` / `BadArg`, `LoadOutcome::Failed(reason)`,
+`EnsureModulesLoadedOutcome::Failed(failures)`, and
+`DeleteResult { deleted: false }` -- every one of these is a domain result
+carried in `Ok`, never coerced into `CodeClientError`.
 
 ### Error type
 
@@ -114,7 +140,8 @@ the codec, not errors at this layer.
 ## Out of scope
 
 See `docs/crates/erly-code.md` *Out of scope*; all entries there apply
-here. The blocking client does not add new verbs beyond the codec's eight.
+here. The blocking client does not add new verbs beyond what the codec
+exposes.
 
 **Tokio runtime** -- handled by the sibling crate `erly-code-tokio` per ADR 0028.
 This crate is blocking-only.
@@ -126,7 +153,13 @@ This crate is blocking-only.
 - [x] `all_loaded`, `which`, `module_status`, `module_status_all`,
   `get_path`, `get_mode`, `purge`, `soft_purge` methods implemented
   and tested.
-- [x] `purge` and `soft_purge` have doc-comments marking them destructive.
+- [x] `add_path`, `add_patha`, `add_pathz`, `add_path_cache`,
+  `add_patha_cache`, `add_pathz_cache`, `del_path`, `set_path`,
+  `set_path_cache`, `replace_path`, `replace_path_cache`, `load_file`,
+  `load_abs`, `load_abs2`, `load_binary`, `ensure_loaded`,
+  `ensure_modules_loaded`, `delete` methods implemented and tested.
+- [x] `purge`, `soft_purge`, and the code-path / code-loading family
+  methods have doc-comments marking them destructive.
 - [x] `soft_purge` returns `Ok(BlockedByProcess)` for a `false` wire
   reply; `BlockedByProcess` is not an error variant in `CodeClientError`.
 - [x] `CodeClientError` wraps `CodeError` via explicit `From<CodeError>`; lifts
@@ -167,10 +200,13 @@ added value is the drive loop and typed client surface.
 invariant for sequential calls, drop-does-not-send, codec-error recovery,
 adapter failure, peer accessor, NodeDown routing.
 
-**`tests/reply_unwrapping.rs` (25 tests)** (MockAdapter). Happy-path
-drive-loop sanity tests for each of the eight BIFs. Includes the critical
+**`tests/reply_unwrapping.rs` (44 tests)** (MockAdapter). Happy-path
+drive-loop sanity tests for every BIF method, including the explicit-cache
+arities (`add_path_cache`, `set_path_cache`). Includes the critical
 `soft_purge false -> BlockedByProcess` test: a `false` wire reply must
-produce `Ok(SoftPurgeResult::BlockedByProcess)`, not an error.
+produce `Ok(SoftPurgeResult::BlockedByProcess)`, not an error; and the
+matching non-error-outcome checks for `add_path`/`add_patha`, `del_path`,
+`replace_path`/`replace_path_cache`, `load_file`, and `delete`.
 
 **`tests/realotp.rs` (3 tests)** (real BEAM). Self-skipping when the pinned
 OTP toolchain is absent. Coverage:

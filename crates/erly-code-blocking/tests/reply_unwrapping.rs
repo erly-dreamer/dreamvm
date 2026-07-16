@@ -15,7 +15,9 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom, atom_term, mock_peer_info, mock_rpc};
 
 use erly_code_blocking::{
-    CodeClient, CodeClientError, CodeMode, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,
+    AddPathOutcome, CodeClient, CodeClientError, CodeMode, DelPathOutcome, DeleteResult,
+    EnsureModulesLoadedOutcome, LoadErrorReason, LoadOutcome, ModuleSource, ModuleStatus,
+    PathNameOrDir, PurgeResult, ReplacePathOutcome, SetPathOutcome, SoftPurgeResult,
 };
 
 fn build_live(replies: Vec<Term>) -> CodeClient<MockAdapter> {
@@ -361,4 +363,215 @@ fn get_path_non_list_reply_is_codec_error() {
         matches!(err, CodeClientError::Codec(_)),
         "expected Codec error for non-list get_path reply, got {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: add_path / add_patha / add_pathz
+// ---------------------------------------------------------------------------
+
+/// `add_path` with `true` reply returns `Added`.
+#[test]
+fn add_path_true_reply_returns_added() {
+    let mut live = build_live(vec![atom_term("true")]);
+    let result = live.add_path("/tmp").expect("add_path");
+    assert_eq!(result, AddPathOutcome::Added);
+}
+
+/// `add_patha` with `{error, bad_directory}` returns `BadDirectory`, not an
+/// error -- OTP's `add_path_ret()` is a domain result, not an exception.
+#[test]
+fn add_patha_bad_directory_reply_returns_bad_directory() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("bad_directory")]);
+    let mut live = build_live(vec![reply]);
+    let result = live.add_patha("/does/not/exist").expect("add_patha");
+    assert_eq!(result, AddPathOutcome::BadDirectory);
+}
+
+/// `add_pathz` with `true` reply returns `Added`.
+#[test]
+fn add_pathz_true_reply_returns_added() {
+    let mut live = build_live(vec![atom_term("true")]);
+    let result = live.add_pathz("/tmp").expect("add_pathz");
+    assert_eq!(result, AddPathOutcome::Added);
+}
+
+/// `add_path_cache` (explicit cache flag) with `true` reply returns
+/// `Added`, same shape as the 1-arity form.
+#[test]
+fn add_path_cache_true_reply_returns_added() {
+    let mut live = build_live(vec![atom_term("true")]);
+    let result = live
+        .add_path_cache("/tmp", erly_code_blocking::PathCache::Cache)
+        .expect("add_path_cache");
+    assert_eq!(result, AddPathOutcome::Added);
+}
+
+/// `set_path_cache` (explicit cache flag) with `true` reply returns `Set`.
+#[test]
+fn set_path_cache_true_reply_returns_set() {
+    let mut live = build_live(vec![atom_term("true")]);
+    let result = live
+        .set_path_cache(&["/tmp".to_owned()], erly_code_blocking::PathCache::NoCache)
+        .expect("set_path_cache");
+    assert_eq!(result, SetPathOutcome::Set);
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: del_path / set_path / replace_path
+// ---------------------------------------------------------------------------
+
+/// `del_path` with `false` reply returns `NotFound` (not an error).
+#[test]
+fn del_path_false_reply_returns_not_found() {
+    let mut live = build_live(vec![atom_term("false")]);
+    let result = live
+        .del_path(&PathNameOrDir::Dir("/does/not/exist".to_owned()))
+        .expect("del_path");
+    assert_eq!(result, DelPathOutcome::NotFound);
+}
+
+/// `set_path` with `true` reply returns `Set`.
+#[test]
+fn set_path_true_reply_returns_set() {
+    let mut live = build_live(vec![atom_term("true")]);
+    let result = live.set_path(&["/tmp".to_owned()]).expect("set_path");
+    assert_eq!(result, SetPathOutcome::Set);
+}
+
+/// `replace_path` with `true` reply returns `Replaced`.
+#[test]
+fn replace_path_true_reply_returns_replaced() {
+    let mut live = build_live(vec![atom_term("true")]);
+    let result = live
+        .replace_path(&atom("mnesia"), "/new/mnesia/ebin")
+        .expect("replace_path");
+    assert_eq!(result, ReplacePathOutcome::Replaced);
+}
+
+/// `replace_path_cache` with `true` reply returns `Replaced`.
+#[test]
+fn replace_path_cache_true_reply_returns_replaced() {
+    let mut live = build_live(vec![atom_term("true")]);
+    let result = live
+        .replace_path_cache(
+            &atom("mnesia"),
+            "/new/mnesia/ebin",
+            erly_code_blocking::PathCache::Cache,
+        )
+        .expect("replace_path_cache");
+    assert_eq!(result, ReplacePathOutcome::Replaced);
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: load_file / load_abs / load_binary / ensure_loaded
+// ---------------------------------------------------------------------------
+
+fn module_reply(m: &str) -> Term {
+    Term::Tuple(vec![atom_term("module"), atom_term(m)])
+}
+
+/// `load_file` with `{module, Mod}` reply returns `Loaded(Mod)`.
+#[test]
+fn load_file_module_reply_returns_loaded() {
+    let mut live = build_live(vec![module_reply("oracle_eph")]);
+    let result = live.load_file(&atom("oracle_eph")).expect("load_file");
+    assert_eq!(result, LoadOutcome::Loaded(atom("oracle_eph")));
+}
+
+/// `load_file` with `{error, nofile}` reply returns `Failed(NoFile)`, not
+/// an error -- the caller must be able to distinguish load failure reasons.
+#[test]
+fn load_file_nofile_reply_returns_failed() {
+    let reply = Term::Tuple(vec![atom_term("error"), atom_term("nofile")]);
+    let mut live = build_live(vec![reply]);
+    let result = live
+        .load_file(&atom("nonexistent_module_xyz"))
+        .expect("load_file");
+    assert_eq!(result, LoadOutcome::Failed(LoadErrorReason::NoFile));
+}
+
+/// `load_abs` with `{module, Mod}` reply returns `Loaded(Mod)`.
+#[test]
+fn load_abs_module_reply_returns_loaded() {
+    let mut live = build_live(vec![module_reply("oracle_eph")]);
+    let result = live.load_abs("/tmp/oracle_eph").expect("load_abs");
+    assert_eq!(result, LoadOutcome::Loaded(atom("oracle_eph")));
+}
+
+/// `load_abs2` with `{module, Mod}` reply returns `Loaded(Mod)`.
+#[test]
+fn load_abs2_module_reply_returns_loaded() {
+    let mut live = build_live(vec![module_reply("oracle_eph")]);
+    let result = live
+        .load_abs2("/tmp/oracle_eph", &atom("oracle_eph"))
+        .expect("load_abs2");
+    assert_eq!(result, LoadOutcome::Loaded(atom("oracle_eph")));
+}
+
+/// `load_binary` with `{module, Mod}` reply returns `Loaded(Mod)`.
+#[test]
+fn load_binary_module_reply_returns_loaded() {
+    let mut live = build_live(vec![module_reply("oracle_lb")]);
+    let result = live
+        .load_binary(&atom("oracle_lb"), "oracle_lb.beam", &[1, 2, 3])
+        .expect("load_binary");
+    assert_eq!(result, LoadOutcome::Loaded(atom("oracle_lb")));
+}
+
+/// `ensure_loaded` with `{module, Mod}` reply returns `Loaded(Mod)`.
+#[test]
+fn ensure_loaded_module_reply_returns_loaded() {
+    let mut live = build_live(vec![module_reply("lists")]);
+    let result = live.ensure_loaded(&atom("lists")).expect("ensure_loaded");
+    assert_eq!(result, LoadOutcome::Loaded(atom("lists")));
+}
+
+// ---------------------------------------------------------------------------
+// Happy paths: ensure_modules_loaded / delete
+// ---------------------------------------------------------------------------
+
+/// `ensure_modules_loaded` with `ok` reply returns `AllLoaded`.
+#[test]
+fn ensure_modules_loaded_ok_reply_returns_all_loaded() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    let result = live
+        .ensure_modules_loaded(&[atom("lists"), atom("kernel")])
+        .expect("ensure_modules_loaded");
+    assert_eq!(result, EnsureModulesLoadedOutcome::AllLoaded);
+}
+
+/// `ensure_modules_loaded` with `{error, [{Module, What}]}` decodes the
+/// per-module failure list.
+#[test]
+fn ensure_modules_loaded_error_reply_decodes_failures() {
+    let failures = Term::List {
+        elements: vec![Term::Tuple(vec![atom_term("modx"), atom_term("nofile")])],
+        tail: Box::new(Term::Nil),
+    };
+    let reply = Term::Tuple(vec![atom_term("error"), failures]);
+    let mut live = build_live(vec![reply]);
+    let result = live
+        .ensure_modules_loaded(&[atom("modx")])
+        .expect("ensure_modules_loaded");
+    assert_eq!(
+        result,
+        EnsureModulesLoadedOutcome::Failed(vec![(atom("modx"), LoadErrorReason::NoFile)])
+    );
+}
+
+/// `delete` with `true` reply returns `DeleteResult { deleted: true }`.
+#[test]
+fn delete_true_reply_returns_deleted_true() {
+    let mut live = build_live(vec![atom_term("true")]);
+    let result = live.delete(&atom("oracle_lb")).expect("delete");
+    assert_eq!(result, DeleteResult { deleted: true });
+}
+
+/// `delete` with `false` reply returns `DeleteResult { deleted: false }`,
+/// not an error.
+#[test]
+fn delete_false_reply_returns_deleted_false() {
+    let mut live = build_live(vec![atom_term("false")]);
+    let result = live.delete(&atom("busy_module")).expect("delete");
+    assert_eq!(result, DeleteResult { deleted: false });
 }

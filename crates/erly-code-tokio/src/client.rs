@@ -3,12 +3,23 @@
 use std::time::Duration;
 
 use erly_code::{
-    CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,
-    encode_all_loaded_call, encode_get_mode_call, encode_get_path_call,
+    AddPathOutcome, CodeMode, DelPathOutcome, DeleteResult, EnsureModulesLoadedOutcome,
+    LoadOutcome, ModuleEntry, ModuleSource, ModuleStatus, PathCache, PathNameOrDir, PurgeResult,
+    ReplacePathOutcome, SetPathOutcome, SoftPurgeResult, encode_add_path_cache_call,
+    encode_add_path_call, encode_add_patha_cache_call, encode_add_patha_call,
+    encode_add_pathz_cache_call, encode_add_pathz_call, encode_all_loaded_call,
+    encode_del_path_call, encode_delete_call, encode_ensure_loaded_call,
+    encode_ensure_modules_loaded_call, encode_get_mode_call, encode_get_path_call,
+    encode_load_abs_call, encode_load_abs2_call, encode_load_binary_call, encode_load_file_call,
     encode_module_status_all_call, encode_module_status_call, encode_purge_call,
-    encode_soft_purge_call, encode_which_call, parse_all_loaded_reply, parse_get_mode_reply,
-    parse_get_path_reply, parse_module_status_all_reply, parse_module_status_reply,
-    parse_purge_reply, parse_soft_purge_reply, parse_which_reply,
+    encode_replace_path_cache_call, encode_replace_path_call, encode_set_path_cache_call,
+    encode_set_path_call, encode_soft_purge_call, encode_which_call, parse_add_path_reply,
+    parse_add_patha_reply, parse_add_pathz_reply, parse_all_loaded_reply, parse_del_path_reply,
+    parse_delete_reply, parse_ensure_loaded_reply, parse_ensure_modules_loaded_reply,
+    parse_get_mode_reply, parse_get_path_reply, parse_load_abs_reply, parse_load_abs2_reply,
+    parse_load_binary_reply, parse_load_file_reply, parse_module_status_all_reply,
+    parse_module_status_reply, parse_purge_reply, parse_replace_path_reply, parse_set_path_reply,
+    parse_soft_purge_reply, parse_which_reply,
 };
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_rpc::{LocalCaller, Rpc};
@@ -22,7 +33,12 @@ use crate::error::CodeTokioClientError;
 ///
 /// Wraps `code:all_loaded/0`, `code:which/1`, `code:module_status/1`,
 /// `code:module_status_all/0`, `code:get_path/0`, `code:get_mode/0`,
-/// `code:purge/1`, and `code:soft_purge/1` via the BEAM distribution protocol.
+/// `code:purge/1`, `code:soft_purge/1`, the code-path family
+/// (`add_path/1`, `add_patha/1`, `add_pathz/1`, `del_path/1`,
+/// `set_path/1`, `replace_path/2,3`), and the code-loading family
+/// (`load_file/1`, `load_abs/1,2`, `load_binary/3`, `ensure_loaded/1`,
+/// `ensure_modules_loaded/1`, `delete/1`) via the BEAM distribution
+/// protocol.
 ///
 /// A thin newtype over [`AsyncClient`] (which owns the adapter task, the RPC
 /// correlation state machine, and the per-call timeout); this type adds the
@@ -226,5 +242,284 @@ impl<A: AsyncAdapter + Send + 'static> CodeTokioClient<A> {
     pub async fn get_mode(&self) -> Result<CodeMode, CodeTokioClientError> {
         let reply = self.0.run_rpc(encode_get_mode_call()).await?;
         parse_get_mode_reply(reply).map_err(Into::into)
+    }
+
+    // ----- add_path / add_patha / add_pathz -----
+
+    /// Call `code:add_path(Dir)`.
+    ///
+    /// **Destructive.** Adds `dir` last in the code path.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1071`.
+    pub async fn add_path(&self, dir: &str) -> Result<AddPathOutcome, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_add_path_call(dir)).await?;
+        parse_add_path_reply(reply).map_err(Into::into)
+    }
+
+    /// Call `code:add_patha(Dir)`.
+    ///
+    /// **Destructive.** Adds `dir` first in the code path, moving it from
+    /// its old position if already present.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1106`.
+    pub async fn add_patha(&self, dir: &str) -> Result<AddPathOutcome, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_add_patha_call(dir)).await?;
+        parse_add_patha_reply(reply).map_err(Into::into)
+    }
+
+    /// Call `code:add_pathz(Dir)`.
+    ///
+    /// **Destructive.** Adds `dir` last in the code path.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1082`.
+    pub async fn add_pathz(&self, dir: &str) -> Result<AddPathOutcome, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_add_pathz_call(dir)).await?;
+        parse_add_pathz_reply(reply).map_err(Into::into)
+    }
+
+    /// Call `code:add_path(Dir, Cache)`.
+    ///
+    /// Same as [`add_path`](Self::add_path) with an explicit cache flag.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1077`.
+    pub async fn add_path_cache(
+        &self,
+        dir: &str,
+        cache: PathCache,
+    ) -> Result<AddPathOutcome, CodeTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_add_path_cache_call(dir, cache))
+            .await?;
+        parse_add_path_reply(reply).map_err(Into::into)
+    }
+
+    /// Call `code:add_patha(Dir, Cache)`.
+    ///
+    /// Same as [`add_patha`](Self::add_patha) with an explicit cache flag.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1123`.
+    pub async fn add_patha_cache(
+        &self,
+        dir: &str,
+        cache: PathCache,
+    ) -> Result<AddPathOutcome, CodeTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_add_patha_cache_call(dir, cache))
+            .await?;
+        parse_add_patha_reply(reply).map_err(Into::into)
+    }
+
+    /// Call `code:add_pathz(Dir, Cache)`.
+    ///
+    /// Same as [`add_pathz`](Self::add_pathz) with an explicit cache flag.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1099`.
+    pub async fn add_pathz_cache(
+        &self,
+        dir: &str,
+        cache: PathCache,
+    ) -> Result<AddPathOutcome, CodeTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_add_pathz_cache_call(dir, cache))
+            .await?;
+        parse_add_pathz_reply(reply).map_err(Into::into)
+    }
+
+    // ----- del_path -----
+
+    /// Call `code:del_path(NameOrDir)`.
+    ///
+    /// **Destructive.** Removes a directory from the code path, matched
+    /// either by application name atom or by full directory path.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1209`.
+    pub async fn del_path(
+        &self,
+        name_or_dir: &PathNameOrDir,
+    ) -> Result<DelPathOutcome, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_del_path_call(name_or_dir)).await?;
+        parse_del_path_reply(reply).map_err(Into::into)
+    }
+
+    // ----- set_path -----
+
+    /// Call `code:set_path(PathList)`.
+    ///
+    /// **Destructive.** Replaces the entire code path with `paths`.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1022`.
+    pub async fn set_path(&self, paths: &[String]) -> Result<SetPathOutcome, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_set_path_call(paths)).await?;
+        parse_set_path_reply(reply).map_err(Into::into)
+    }
+
+    /// Call `code:set_path(PathList, Cache)`.
+    ///
+    /// Same as [`set_path`](Self::set_path) with an explicit cache flag.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1040`.
+    pub async fn set_path_cache(
+        &self,
+        paths: &[String],
+        cache: PathCache,
+    ) -> Result<SetPathOutcome, CodeTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_set_path_cache_call(paths, cache))
+            .await?;
+        parse_set_path_reply(reply).map_err(Into::into)
+    }
+
+    // ----- replace_path -----
+
+    /// Call `code:replace_path(Name, Dir)`.
+    ///
+    /// **Destructive.** Replaces the code-path entry named `name` with
+    /// `dir` (or appends `dir` if `name` is not found). Defaults to
+    /// `nocache`.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1234-1235`.
+    pub async fn replace_path(
+        &self,
+        name: &Atom,
+        dir: &str,
+    ) -> Result<ReplacePathOutcome, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_replace_path_call(name, dir)).await?;
+        parse_replace_path_reply(reply).map_err(Into::into)
+    }
+
+    /// Call `code:replace_path(Name, Dir, Cache)`.
+    ///
+    /// Same as [`replace_path`](Self::replace_path) with an explicit cache
+    /// flag.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1264-1266`.
+    pub async fn replace_path_cache(
+        &self,
+        name: &Atom,
+        dir: &str,
+        cache: PathCache,
+    ) -> Result<ReplacePathOutcome, CodeTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_replace_path_cache_call(name, dir, cache))
+            .await?;
+        parse_replace_path_reply(reply).map_err(Into::into)
+    }
+
+    // ----- load_file -----
+
+    /// Call `code:load_file(Module)`.
+    ///
+    /// **Destructive.** Loads `module` by searching the code path for its
+    /// object code file.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:559`.
+    pub async fn load_file(&self, module: &Atom) -> Result<LoadOutcome, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_load_file_call(module)).await?;
+        parse_load_file_reply(reply).map_err(Into::into)
+    }
+
+    // ----- load_abs -----
+
+    /// Call `code:load_abs(Filename)`.
+    ///
+    /// **Destructive.** Loads object code directly from `file` (no
+    /// extension, no code-path search); the target module name is derived
+    /// from `file`'s basename.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:627-628`.
+    pub async fn load_abs(&self, file: &str) -> Result<LoadOutcome, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_load_abs_call(file)).await?;
+        parse_load_abs_reply(reply).map_err(Into::into)
+    }
+
+    /// Call `code:load_abs(Filename, Module)`.
+    ///
+    /// Same as [`load_abs`](Self::load_abs), but names the target module
+    /// explicitly.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:633`.
+    pub async fn load_abs2(
+        &self,
+        file: &str,
+        module: &Atom,
+    ) -> Result<LoadOutcome, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_load_abs2_call(file, module)).await?;
+        parse_load_abs2_reply(reply).map_err(Into::into)
+    }
+
+    // ----- load_binary -----
+
+    /// Call `code:load_binary(Module, Filename, Binary)`.
+    ///
+    /// **Destructive.** Loads object code for `module` directly from
+    /// `binary`. Works even when the peer's code server is in `embedded`
+    /// mode. `filename` is a record-keeping label only.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:667-668`.
+    pub async fn load_binary(
+        &self,
+        module: &Atom,
+        filename: &str,
+        binary: &[u8],
+    ) -> Result<LoadOutcome, CodeTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_load_binary_call(module, filename, binary))
+            .await?;
+        parse_load_binary_reply(reply).map_err(Into::into)
+    }
+
+    // ----- ensure_loaded -----
+
+    /// Call `code:ensure_loaded(Module)`.
+    ///
+    /// **Destructive (conditionally).** Loads `module` like `load_file/1`
+    /// unless it is already loaded. Returns `{error, embedded}` on a peer
+    /// in `embedded` mode.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:581`.
+    pub async fn ensure_loaded(&self, module: &Atom) -> Result<LoadOutcome, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_ensure_loaded_call(module)).await?;
+        parse_ensure_loaded_reply(reply).map_err(Into::into)
+    }
+
+    // ----- ensure_modules_loaded -----
+
+    /// Call `code:ensure_modules_loaded(Modules)`.
+    ///
+    /// **Destructive (conditionally).** Loads any module in `modules` not
+    /// already loaded, even on a peer in `embedded` mode. Collects
+    /// per-module failures rather than stopping at the first.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:1319`.
+    pub async fn ensure_modules_loaded(
+        &self,
+        modules: &[Atom],
+    ) -> Result<EnsureModulesLoadedOutcome, CodeTokioClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_ensure_modules_loaded_call(modules))
+            .await?;
+        parse_ensure_modules_loaded_reply(reply).map_err(Into::into)
+    }
+
+    // ----- delete -----
+
+    /// Call `code:delete(Module)`.
+    ///
+    /// **Destructive.** Marks the current code for `module` as old.
+    /// Returns `DeleteResult { deleted: false }` if old code already
+    /// exists and must be purged first (`purge` / `soft_purge`), or if
+    /// `module` is not loaded.
+    ///
+    /// Reference: `lib/kernel/src/code.erl:702`.
+    pub async fn delete(&self, module: &Atom) -> Result<DeleteResult, CodeTokioClientError> {
+        let reply = self.0.run_rpc(encode_delete_call(module)).await?;
+        parse_delete_reply(reply).map_err(Into::into)
     }
 }

@@ -1,8 +1,9 @@
 //! Decoding of `code:all_loaded/0`, `code:which/1`, `code:module_status/1`
 //! (single and list forms), `code:module_status/0`, `code:get_path/0`,
-//! `code:get_mode/0`, `code:purge/1`, and `code:soft_purge/1` RPC replies.
+//! `code:get_mode/0`, `code:purge/1`, `code:soft_purge/1`, the code-path
+//! family, and the code-loading family RPC replies.
 //!
-//! Nine public entry points:
+//! Read-only / status entry points:
 //! - [`parse_all_loaded_reply`]: decodes the `all_loaded/0` module list.
 //! - [`parse_which_reply`]: decodes the `which/1` source location.
 //!   Returns `Ok(None)` when OTP returned `non_existing`.
@@ -15,11 +16,27 @@
 //! - [`parse_get_path_reply`]: decodes the `get_path/0` path list.
 //! - [`parse_get_mode_reply`]: decodes the `get_mode/0` atom as a typed
 //!   `CodeMode`.
+//!
+//! Mutating entry points:
 //! - [`parse_purge_reply`]: decodes the `purge/1` boolean as a typed
 //!   `PurgeResult`.
 //! - [`parse_soft_purge_reply`]: decodes the `soft_purge/1` boolean as a
 //!   typed `SoftPurgeResult`. **`false` -> `BlockedByProcess`, not an
 //!   error.** Callers must handle this variant explicitly.
+//! - [`parse_add_path_reply`], [`parse_add_patha_reply`],
+//!   [`parse_add_pathz_reply`]: decode the shared `true | {error,
+//!   bad_directory}` shape as `AddPathOutcome`.
+//! - [`parse_del_path_reply`]: decodes `del_path/1` as `DelPathOutcome`.
+//! - [`parse_set_path_reply`]: decodes `set_path/1` as `SetPathOutcome`.
+//! - [`parse_replace_path_reply`]: decodes `replace_path/2,3` as
+//!   `ReplacePathOutcome`.
+//! - [`parse_load_file_reply`], [`parse_load_abs_reply`],
+//!   [`parse_load_abs2_reply`], [`parse_load_binary_reply`],
+//!   [`parse_ensure_loaded_reply`]: decode the shared `{module, Module} |
+//!   {error, Reason}` shape as `LoadOutcome`.
+//! - [`parse_ensure_modules_loaded_reply`]: decodes `ok | {error,
+//!   [{Module, What}]}` as `EnsureModulesLoadedOutcome`.
+//! - [`parse_delete_reply`]: decodes `delete/1` as `DeleteResult`.
 //!
 //! Any unexpected shape returns a typed error carrying a
 //! `TermDescription` of the bad term; no value is synthesised.
@@ -29,7 +46,9 @@ use erly_rpc::is_badrpc;
 
 use crate::error::{CodeError, describe_term};
 use crate::types::{
-    CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,
+    AddPathOutcome, CodeMode, DelPathOutcome, DeleteResult, EnsureModulesLoadedOutcome,
+    LoadErrorReason, LoadOutcome, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult,
+    ReplacePathOutcome, SetPathOutcome, SoftPurgeResult,
 };
 
 // ---------------------------------------------------------------------------
@@ -399,8 +418,482 @@ pub fn parse_get_mode_reply(term: Term) -> Result<CodeMode, CodeError> {
 }
 
 // ---------------------------------------------------------------------------
+// code:add_path/1, code:add_patha/1, code:add_pathz/1
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `code:add_path(Dir)`.
+///
+/// Reference: `lib/kernel/src/code.erl:1071`.
+pub fn parse_add_path_reply(term: Term) -> Result<AddPathOutcome, CodeError> {
+    let call = "code:add_path";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    decode_add_path_outcome(term, call)
+}
+
+/// Parse the reply from `code:add_patha(Dir)`.
+///
+/// Reference: `lib/kernel/src/code.erl:1106`.
+pub fn parse_add_patha_reply(term: Term) -> Result<AddPathOutcome, CodeError> {
+    let call = "code:add_patha";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    decode_add_path_outcome(term, call)
+}
+
+/// Parse the reply from `code:add_pathz(Dir)`.
+///
+/// Reference: `lib/kernel/src/code.erl:1082`.
+pub fn parse_add_pathz_reply(term: Term) -> Result<AddPathOutcome, CodeError> {
+    let call = "code:add_pathz";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    decode_add_path_outcome(term, call)
+}
+
+// ---------------------------------------------------------------------------
+// code:del_path/1
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `code:del_path(NameOrDir)`.
+///
+/// OTP returns `true` (deleted), `false` (not found), or
+/// `{error, bad_name}` (invalid argument).
+///
+/// Reference: `lib/kernel/src/code.erl:1209`.
+pub fn parse_del_path_reply(term: Term) -> Result<DelPathOutcome, CodeError> {
+    let call = "code:del_path";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(a) if a.as_str() == "true" => return Ok(DelPathOutcome::Deleted),
+        Term::Atom(a) if a.as_str() == "false" => return Ok(DelPathOutcome::NotFound),
+        _ => {}
+    }
+    match term {
+        Term::Tuple(fields) if fields.len() == 2 => match (&fields[0], &fields[1]) {
+            (Term::Atom(tag), Term::Atom(reason)) if tag.as_str() == "error" => {
+                match reason.as_str() {
+                    "bad_name" => Ok(DelPathOutcome::BadName),
+                    other => Err(CodeError::UnknownAtomValue {
+                        what: "del_path_error",
+                        value: other.to_owned(),
+                        call,
+                    }),
+                }
+            }
+            _ => Err(CodeError::UnexpectedReply {
+                call,
+                got: describe_term(&Term::Tuple(fields)),
+            }),
+        },
+        other => Err(CodeError::UnexpectedReply {
+            call,
+            got: describe_term(&other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// code:set_path/1
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `code:set_path(PathList)`.
+///
+/// Reference: `lib/kernel/src/code.erl:1022`.
+pub fn parse_set_path_reply(term: Term) -> Result<SetPathOutcome, CodeError> {
+    let call = "code:set_path";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(a) if a.as_str() == "true" => return Ok(SetPathOutcome::Set),
+        _ => {}
+    }
+    match term {
+        Term::Tuple(fields) if fields.len() == 2 => match (&fields[0], &fields[1]) {
+            (Term::Atom(tag), Term::Atom(reason)) if tag.as_str() == "error" => {
+                match reason.as_str() {
+                    "bad_directory" => Ok(SetPathOutcome::BadDirectory),
+                    other => Err(CodeError::UnknownAtomValue {
+                        what: "set_path_error",
+                        value: other.to_owned(),
+                        call,
+                    }),
+                }
+            }
+            _ => Err(CodeError::UnexpectedReply {
+                call,
+                got: describe_term(&Term::Tuple(fields)),
+            }),
+        },
+        other => Err(CodeError::UnexpectedReply {
+            call,
+            got: describe_term(&other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// code:replace_path/2,3
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `code:replace_path(Name, Dir)` or
+/// `code:replace_path(Name, Dir, Cache)`. Both arities share this reply
+/// shape.
+///
+/// Reference: `lib/kernel/src/code.erl:1228-1266`.
+pub fn parse_replace_path_reply(term: Term) -> Result<ReplacePathOutcome, CodeError> {
+    let call = "code:replace_path";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(a) if a.as_str() == "true" => return Ok(ReplacePathOutcome::Replaced),
+        _ => {}
+    }
+    match term {
+        Term::Tuple(fields) if fields.len() == 2 => {
+            let is_error = matches!(&fields[0], Term::Atom(tag) if tag.as_str() == "error");
+            if !is_error {
+                return Err(CodeError::UnexpectedReply {
+                    call,
+                    got: describe_term(&Term::Tuple(fields)),
+                });
+            }
+            match &fields[1] {
+                Term::Atom(reason) => match reason.as_str() {
+                    "bad_name" => Ok(ReplacePathOutcome::BadName),
+                    "bad_directory" => Ok(ReplacePathOutcome::BadDirectory),
+                    other => Err(CodeError::UnknownAtomValue {
+                        what: "replace_path_error",
+                        value: other.to_owned(),
+                        call,
+                    }),
+                },
+                Term::Tuple(inner) if inner.len() == 2 => match &inner[0] {
+                    Term::Atom(tag) if tag.as_str() == "badarg" => Ok(ReplacePathOutcome::BadArg),
+                    _ => Err(CodeError::WrongValueType {
+                        key: "reason",
+                        call,
+                        got: describe_term(&Term::Tuple(inner.clone())),
+                    }),
+                },
+                other => Err(CodeError::WrongValueType {
+                    key: "reason",
+                    call,
+                    got: describe_term(other),
+                }),
+            }
+        }
+        other => Err(CodeError::UnexpectedReply {
+            call,
+            got: describe_term(&other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// code:load_file/1, code:load_abs/1,2, code:load_binary/3,
+// code:ensure_loaded/1
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `code:load_file(Module)`.
+///
+/// Reference: `lib/kernel/src/code.erl:559`.
+pub fn parse_load_file_reply(term: Term) -> Result<LoadOutcome, CodeError> {
+    let call = "code:load_file";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    decode_load_outcome(term, call)
+}
+
+/// Parse the reply from `code:load_abs(Filename)`.
+///
+/// Reference: `lib/kernel/src/code.erl:627-628`.
+pub fn parse_load_abs_reply(term: Term) -> Result<LoadOutcome, CodeError> {
+    let call = "code:load_abs/1";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    decode_load_outcome(term, call)
+}
+
+/// Parse the reply from `code:load_abs(Filename, Module)`.
+///
+/// Reference: `lib/kernel/src/code.erl:633`.
+pub fn parse_load_abs2_reply(term: Term) -> Result<LoadOutcome, CodeError> {
+    let call = "code:load_abs/2";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    decode_load_outcome(term, call)
+}
+
+/// Parse the reply from `code:load_binary(Module, Filename, Binary)`.
+///
+/// Reference: `lib/kernel/src/code.erl:667-668`.
+pub fn parse_load_binary_reply(term: Term) -> Result<LoadOutcome, CodeError> {
+    let call = "code:load_binary";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    decode_load_outcome(term, call)
+}
+
+/// Parse the reply from `code:ensure_loaded(Module)`.
+///
+/// Reference: `lib/kernel/src/code.erl:581`.
+pub fn parse_ensure_loaded_reply(term: Term) -> Result<LoadOutcome, CodeError> {
+    let call = "code:ensure_loaded";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    decode_load_outcome(term, call)
+}
+
+// ---------------------------------------------------------------------------
+// code:ensure_modules_loaded/1
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `code:ensure_modules_loaded(Modules)`.
+///
+/// OTP returns `ok` when every module loaded, or `{error, [{Module,
+/// What}]}` listing the modules that failed (successfully loaded modules
+/// are not listed).
+///
+/// Reference: `lib/kernel/src/code.erl:1314-1317`.
+pub fn parse_ensure_modules_loaded_reply(
+    term: Term,
+) -> Result<EnsureModulesLoadedOutcome, CodeError> {
+    let call = "code:ensure_modules_loaded";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(a) if a.as_str() == "ok" => return Ok(EnsureModulesLoadedOutcome::AllLoaded),
+        _ => {}
+    }
+    match term {
+        Term::Tuple(fields) if fields.len() == 2 => {
+            let is_error = matches!(&fields[0], Term::Atom(tag) if tag.as_str() == "error");
+            if !is_error {
+                return Err(CodeError::UnexpectedReply {
+                    call,
+                    got: describe_term(&Term::Tuple(fields)),
+                });
+            }
+            let elements = match &fields[1] {
+                Term::Nil => Vec::new(),
+                Term::List { elements, .. } => elements.clone(),
+                other => {
+                    return Err(CodeError::WrongValueType {
+                        key: "errors",
+                        call,
+                        got: describe_term(other),
+                    });
+                }
+            };
+            let mut failures = Vec::with_capacity(elements.len());
+            for elem in elements {
+                let (module_term, what_term) = match elem {
+                    Term::Tuple(mut pair) if pair.len() == 2 => {
+                        let what = pair.remove(1);
+                        let module = pair.remove(0);
+                        (module, what)
+                    }
+                    other => {
+                        return Err(CodeError::WrongElementType {
+                            call,
+                            got: describe_term(&other),
+                        });
+                    }
+                };
+                let module = match module_term {
+                    Term::Atom(a) => a,
+                    other => {
+                        return Err(CodeError::WrongValueType {
+                            key: "module",
+                            call,
+                            got: describe_term(&other),
+                        });
+                    }
+                };
+                let reason = decode_load_error_reason(what_term, call)?;
+                failures.push((module, reason));
+            }
+            Ok(EnsureModulesLoadedOutcome::Failed(failures))
+        }
+        other => Err(CodeError::UnexpectedReply {
+            call,
+            got: describe_term(&other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// code:delete/1
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `code:delete(Module)`.
+///
+/// Reference: `lib/kernel/src/code.erl:702`.
+pub fn parse_delete_reply(term: Term) -> Result<DeleteResult, CodeError> {
+    let call = "code:delete";
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(CodeError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(a) if a.as_str() == "true" => Ok(DeleteResult { deleted: true }),
+        Term::Atom(a) if a.as_str() == "false" => Ok(DeleteResult { deleted: false }),
+        other => Err(CodeError::UnexpectedReply {
+            call,
+            got: describe_term(other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Decode the shared `true | {error, bad_directory}` shape used by
+/// `add_path/1`, `add_patha/1`, and `add_pathz/1`.
+fn decode_add_path_outcome(term: Term, call: &'static str) -> Result<AddPathOutcome, CodeError> {
+    match &term {
+        Term::Atom(a) if a.as_str() == "true" => return Ok(AddPathOutcome::Added),
+        _ => {}
+    }
+    match term {
+        Term::Tuple(fields) if fields.len() == 2 => match (&fields[0], &fields[1]) {
+            (Term::Atom(tag), Term::Atom(reason)) if tag.as_str() == "error" => {
+                match reason.as_str() {
+                    "bad_directory" => Ok(AddPathOutcome::BadDirectory),
+                    other => Err(CodeError::UnknownAtomValue {
+                        what: "add_path_error",
+                        value: other.to_owned(),
+                        call,
+                    }),
+                }
+            }
+            _ => Err(CodeError::UnexpectedReply {
+                call,
+                got: describe_term(&Term::Tuple(fields)),
+            }),
+        },
+        other => Err(CodeError::UnexpectedReply {
+            call,
+            got: describe_term(&other),
+        }),
+    }
+}
+
+/// Decode the shared `{module, Module} | {error, Reason}` shape used by
+/// `load_file/1`, `load_abs/1,2`, `load_binary/3`, and `ensure_loaded/1`.
+fn decode_load_outcome(term: Term, call: &'static str) -> Result<LoadOutcome, CodeError> {
+    match term {
+        Term::Tuple(ref fields) if fields.len() == 2 => match term {
+            Term::Tuple(mut fields) => {
+                let value = fields.remove(1);
+                let tag = fields.remove(0);
+                match tag {
+                    Term::Atom(t) if t.as_str() == "module" => match value {
+                        Term::Atom(m) => Ok(LoadOutcome::Loaded(m)),
+                        other => Err(CodeError::WrongValueType {
+                            key: "module",
+                            call,
+                            got: describe_term(&other),
+                        }),
+                    },
+                    Term::Atom(t) if t.as_str() == "error" => {
+                        let reason = decode_load_error_reason(value, call)?;
+                        Ok(LoadOutcome::Failed(reason))
+                    }
+                    other => Err(CodeError::UnexpectedReply {
+                        call,
+                        got: describe_term(&other),
+                    }),
+                }
+            }
+            _ => unreachable!(),
+        },
+        other => Err(CodeError::UnexpectedReply {
+            call,
+            got: describe_term(&other),
+        }),
+    }
+}
+
+/// Decode a `load_error_rsn()` / `What` atom into a typed
+/// [`LoadErrorReason`]. Shared by [`decode_load_outcome`] and
+/// [`parse_ensure_modules_loaded_reply`].
+fn decode_load_error_reason(term: Term, call: &'static str) -> Result<LoadErrorReason, CodeError> {
+    match term {
+        Term::Atom(a) => match a.as_str() {
+            "badfile" => Ok(LoadErrorReason::BadFile),
+            "nofile" => Ok(LoadErrorReason::NoFile),
+            "not_purged" => Ok(LoadErrorReason::NotPurged),
+            "on_load_failure" => Ok(LoadErrorReason::OnLoadFailure),
+            "sticky_directory" => Ok(LoadErrorReason::StickyDirectory),
+            "embedded" => Ok(LoadErrorReason::Embedded),
+            "badarg" => Ok(LoadErrorReason::BadArg),
+            other => Err(CodeError::UnknownAtomValue {
+                what: "load_error_reason",
+                value: other.to_owned(),
+                call,
+            }),
+        },
+        other => Err(CodeError::WrongValueType {
+            key: "reason",
+            call,
+            got: describe_term(&other),
+        }),
+    }
+}
 
 /// Decode a `[{module(), module_status()}]` list to a typed pair vec.
 ///

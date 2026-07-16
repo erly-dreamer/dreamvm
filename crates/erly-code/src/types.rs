@@ -9,6 +9,23 @@
 //!   caller must distinguish "purge succeeded" from "purge was blocked
 //!   because a process is still using the old version"; that is why this
 //!   is a sum type rather than a boolean.
+//! - [`PathCache`] -- the `cache | nocache` flag accepted by the cache-aware
+//!   path-management BIFs.
+//! - [`PathNameOrDir`] -- the `atom() | file:filename()` union `del_path/1`
+//!   accepts.
+//! - [`AddPathOutcome`] -- result of `add_path/1`, `add_patha/1`,
+//!   `add_pathz/1`.
+//! - [`SetPathOutcome`] -- result of `set_path/1`.
+//! - [`DelPathOutcome`] -- result of `del_path/1`.
+//! - [`ReplacePathOutcome`] -- result of `replace_path/2,3`.
+//! - [`LoadErrorReason`] -- the shared error-atom family for code-loading
+//!   BIFs (`load_file/1`, `load_abs/1,2`, `load_binary/3`,
+//!   `ensure_loaded/1`, `ensure_modules_loaded/1`).
+//! - [`LoadOutcome`] -- `{module, Module} | {error, Reason}` result for the
+//!   single-module load BIFs.
+//! - [`EnsureModulesLoadedOutcome`] -- `ok | {error, [{Module, What}]}`
+//!   result of `ensure_modules_loaded/1`.
+//! - [`DeleteResult`] -- wraps the `delete/1` boolean as `deleted`.
 //!
 //! Reference: `lib/kernel/src/code.erl` and
 //! `lib/kernel/doc/references/code.md`.
@@ -164,4 +181,229 @@ pub enum CodeMode {
     Interactive,
     /// `embedded` -- modules must be pre-loaded; demand loading is disabled.
     Embedded,
+}
+
+// ---------------------------------------------------------------------------
+// PathCache
+// ---------------------------------------------------------------------------
+
+/// The `cache | nocache` flag accepted by the explicit-cache arity of the
+/// path-management BIFs (`replace_path/3`, and OTP's `add_path/2`,
+/// `add_patha/2`, `add_pathz/2`, `set_path/2` -- not yet exposed by this
+/// codec; see the crate's scope doc "Known gaps").
+///
+/// Controls whether the code server caches the directory's contents on
+/// first traversal. Does not affect the reply shape.
+///
+/// Reference: `lib/kernel/src/code.erl:457-458` (`-define(is_cache(T), ...)`,
+/// `-type cache() :: cache | nocache`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathCache {
+    /// `cache` -- cache the directory's contents on first traversal.
+    Cache,
+    /// `nocache` -- do not cache; re-scan the directory on each lookup.
+    NoCache,
+}
+
+// ---------------------------------------------------------------------------
+// PathNameOrDir
+// ---------------------------------------------------------------------------
+
+/// The `Name :: atom() | Dir :: file:filename()` union `del_path/1` accepts.
+///
+/// OTP's `del_path/1` deletes a directory from the code path either by
+/// application name (an atom; matches `.../Name[-Vsn]/ebin`) or by full
+/// directory path (a string).
+///
+/// Reference: `lib/kernel/src/code.erl:1189-1209`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathNameOrDir {
+    /// An application name atom, e.g. `mnesia`. OTP matches this against
+    /// `.../mnesia[-Vsn]/ebin` on the code path.
+    Name(Atom),
+    /// A full directory path, e.g. `/usr/lib/erlang/lib/mnesia-4.21/ebin`.
+    Dir(String),
+}
+
+// ---------------------------------------------------------------------------
+// AddPathOutcome
+// ---------------------------------------------------------------------------
+
+/// Result of `code:add_path/1`, `code:add_patha/1`, or `code:add_pathz/1`.
+///
+/// All three share the identical `true | {error, bad_directory}` reply
+/// shape; they differ only in where the directory lands in the code path
+/// (last for `add_path`/`add_pathz`, first for `add_patha`).
+///
+/// Reference: `lib/kernel/src/code.erl:1018` (`add_path_ret()`),
+/// `:1071` (`add_path/1`), `:1082` (`add_pathz/1`), `:1106` (`add_patha/1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddPathOutcome {
+    /// `true` -- the directory was added (or already present).
+    Added,
+    /// `{error, bad_directory}` -- the argument is not the name of a
+    /// directory.
+    BadDirectory,
+}
+
+// ---------------------------------------------------------------------------
+// SetPathOutcome
+// ---------------------------------------------------------------------------
+
+/// Result of `code:set_path/1`.
+///
+/// Reference: `lib/kernel/src/code.erl:1018-1022` (`set_path_ret()`,
+/// `set_path/1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetPathOutcome {
+    /// `true` -- the code path was replaced.
+    Set,
+    /// `{error, bad_directory}` -- at least one entry in the given path
+    /// list is not a directory name.
+    BadDirectory,
+}
+
+// ---------------------------------------------------------------------------
+// DelPathOutcome
+// ---------------------------------------------------------------------------
+
+/// Result of `code:del_path/1`.
+///
+/// Reference: `lib/kernel/src/code.erl:1189-1209`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DelPathOutcome {
+    /// `true` -- the directory was found and removed from the code path.
+    Deleted,
+    /// `false` -- the directory was not found on the code path.
+    NotFound,
+    /// `{error, bad_name}` -- the argument is not a valid name or
+    /// directory.
+    BadName,
+}
+
+// ---------------------------------------------------------------------------
+// ReplacePathOutcome
+// ---------------------------------------------------------------------------
+
+/// Result of `code:replace_path/2` or `code:replace_path/3`.
+///
+/// `BadArg` does not carry OTP's `{badarg, [Name, Dir]}` payload -- the same
+/// "drop the OTP-internal detail, keep the caller-facing outcome" choice
+/// [`PurgeResult`] makes for `WasOld` (see its docs).
+///
+/// Reference: `lib/kernel/src/code.erl:1228-1266`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplacePathOutcome {
+    /// `true` -- the directory named `Name` was replaced by `Dir`, or (if
+    /// `Name` did not already exist in the code path) `Dir` was appended.
+    Replaced,
+    /// `{error, bad_name}` -- `Name` was not found and could not be
+    /// resolved to a code-path entry.
+    BadName,
+    /// `{error, bad_directory}` -- `Dir` does not exist.
+    BadDirectory,
+    /// `{error, {badarg, [Name, Dir]}}` -- `Name` or `Dir` is invalid.
+    BadArg,
+}
+
+// ---------------------------------------------------------------------------
+// LoadErrorReason
+// ---------------------------------------------------------------------------
+
+/// The shared `Reason` / `What` atom family for code-loading BIFs.
+///
+/// OTP's `load_error_rsn()` covers `badfile | nofile | not_purged |
+/// on_load_failure | sticky_directory` (`lib/kernel/src/code.erl:459-463`).
+/// `load_binary/3` additionally reaches `badarg` (its own `modp/1` filename
+/// guard; `What :: badarg | load_error_rsn()`, line 666).
+/// `ensure_loaded/1` additionally reaches `embedded` (its own spec,
+/// line 580: `What :: embedded | badfile | nofile | on_load_failure`) --
+/// `not_purged`, `sticky_directory`, and `badarg` are not reachable from
+/// `ensure_loaded/1`, but the decoder does not enforce that restriction
+/// per-call; an unexpected variant from a given call is still a real OTP
+/// atom, just not one that call's own doc lists.
+///
+/// Reference: `lib/kernel/src/code.erl:459-463`, `:580`, `:666`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadErrorReason {
+    /// `badfile` -- the object code has an incorrect format, or the module
+    /// name inside it does not match the requested module name.
+    BadFile,
+    /// `nofile` -- no file with object code was found.
+    NoFile,
+    /// `not_purged` -- an old version of the code already exists and has
+    /// not been purged.
+    NotPurged,
+    /// `on_load_failure` -- the module's `-on_load` function raised.
+    OnLoadFailure,
+    /// `sticky_directory` -- the object code resides in a sticky directory.
+    StickyDirectory,
+    /// `embedded` -- `ensure_loaded/1` only: the code server is in
+    /// `embedded` mode, which does not load modules on demand.
+    Embedded,
+    /// `badarg` -- `load_binary/3` only: the `Filename` argument failed the
+    /// `modp/1` guard (not a valid atom or printable-character list).
+    BadArg,
+}
+
+// ---------------------------------------------------------------------------
+// LoadOutcome
+// ---------------------------------------------------------------------------
+
+/// Result of a single-module code-loading BIF: `load_file/1`, `load_abs/1,2`,
+/// `load_binary/3`, or `ensure_loaded/1`.
+///
+/// OTP type: `load_ret() :: {error, load_error_rsn()} | {module, module()}`
+/// (`lib/kernel/src/code.erl:464-465`), widened per-call as documented on
+/// [`LoadErrorReason`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadOutcome {
+    /// `{module, Module}` -- the module loaded successfully.
+    Loaded(Atom),
+    /// `{error, Reason}` -- the load failed.
+    Failed(LoadErrorReason),
+}
+
+// ---------------------------------------------------------------------------
+// EnsureModulesLoadedOutcome
+// ---------------------------------------------------------------------------
+
+/// Result of `code:ensure_modules_loaded/1`.
+///
+/// Unlike the single-module load BIFs, this call reports a list of
+/// per-module failures rather than stopping at the first one.
+///
+/// OTP type: `'ok' | {'error', [{Module, What}]}` where
+/// `What :: badfile | nofile | on_load_failure`
+/// (`lib/kernel/src/code.erl:1314-1317`).
+///
+/// Reference: `lib/kernel/src/code.erl:1302-1347`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnsureModulesLoadedOutcome {
+    /// `ok` -- every module in the input list is now loaded.
+    AllLoaded,
+    /// `{error, [{Module, What}]}` -- one or more modules failed to load;
+    /// modules that loaded successfully are not listed.
+    Failed(Vec<(Atom, LoadErrorReason)>),
+}
+
+// ---------------------------------------------------------------------------
+// DeleteResult
+// ---------------------------------------------------------------------------
+
+/// Result of `code:delete/1`.
+///
+/// OTP returns `true` if the current version of `Module` became old
+/// (the delete succeeded), `false` if `Module` has old code that must be
+/// purged first, or if `Module` is not a loaded module. Both are success;
+/// `deleted` tells the caller which happened. Mirrors [`PurgeResult`]'s
+/// "informational bool on a struct" shape.
+///
+/// Reference: `lib/kernel/src/code.erl:690-702`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteResult {
+    /// `true` when the current code became old; `false` when old code
+    /// already existed and needed to be purged first, or `Module` was not
+    /// loaded.
+    pub deleted: bool,
 }

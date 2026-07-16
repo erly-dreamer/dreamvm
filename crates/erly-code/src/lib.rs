@@ -34,9 +34,12 @@
 //! `code:soft_purge/1` retire the old version. `code:module_status/1`
 //! tells you whether the loaded code still matches the file on disk.
 //!
-//! The codec covers nine BIF surfaces, split between read-only
-//! inspection (`all_loaded`, `which`, `module_status`, `get_path`,
-//! `get_mode`) and destructive mutation (`purge`, `soft_purge`).
+//! The codec covers read-only inspection (`all_loaded`, `which`,
+//! `module_status`, `get_path`, `get_mode`) and destructive mutation:
+//! `purge`, `soft_purge`, the code-path family (`add_path`, `add_patha`,
+//! `add_pathz`, `del_path`, `set_path`, `replace_path`), and the
+//! code-loading family (`load_file`, `load_abs`, `load_binary`,
+//! `ensure_loaded`, `ensure_modules_loaded`, `delete`).
 //!
 //! **Sans-io** means these are pure encode/decode functions. You call
 //! `encode_*` to build the wire term, send it through whatever
@@ -50,17 +53,36 @@
 //!   [`encode_module_status_call`], [`encode_module_status_list_call`],
 //!   [`encode_module_status_all_call`], [`encode_get_path_call`],
 //!   [`encode_get_mode_call`].
-//! - Mutating: [`encode_purge_call`], [`encode_soft_purge_call`].
+//! - Mutating: [`encode_purge_call`], [`encode_soft_purge_call`],
+//!   [`encode_add_path_call`], [`encode_add_patha_call`],
+//!   [`encode_add_pathz_call`], [`encode_add_path_cache_call`],
+//!   [`encode_add_patha_cache_call`], [`encode_add_pathz_cache_call`],
+//!   [`encode_del_path_call`], [`encode_set_path_call`],
+//!   [`encode_set_path_cache_call`], [`encode_replace_path_call`],
+//!   [`encode_replace_path_cache_call`], [`encode_load_file_call`],
+//!   [`encode_load_abs_call`], [`encode_load_abs2_call`],
+//!   [`encode_load_binary_call`], [`encode_ensure_loaded_call`],
+//!   [`encode_ensure_modules_loaded_call`], [`encode_delete_call`].
 //!
 //! **Decoding** (parse reply terms):
 //! - [`parse_all_loaded_reply`], [`parse_which_reply`],
 //!   [`parse_module_status_reply`], [`parse_module_status_list_reply`],
 //!   [`parse_module_status_all_reply`], [`parse_get_path_reply`],
 //!   [`parse_get_mode_reply`].
-//! - Mutating: [`parse_purge_reply`], [`parse_soft_purge_reply`].
+//! - Mutating: [`parse_purge_reply`], [`parse_soft_purge_reply`],
+//!   [`parse_add_path_reply`], [`parse_add_patha_reply`],
+//!   [`parse_add_pathz_reply`], [`parse_del_path_reply`],
+//!   [`parse_set_path_reply`], [`parse_replace_path_reply`],
+//!   [`parse_load_file_reply`], [`parse_load_abs_reply`],
+//!   [`parse_load_abs2_reply`], [`parse_load_binary_reply`],
+//!   [`parse_ensure_loaded_reply`], [`parse_ensure_modules_loaded_reply`],
+//!   [`parse_delete_reply`].
 //!
 //! **Types**: [`ModuleEntry`], [`ModuleSource`], [`ModuleStatus`],
-//! [`CodeMode`], [`PurgeResult`], [`SoftPurgeResult`].
+//! [`CodeMode`], [`PurgeResult`], [`SoftPurgeResult`], [`PathCache`],
+//! [`PathNameOrDir`], [`AddPathOutcome`], [`SetPathOutcome`],
+//! [`DelPathOutcome`], [`ReplacePathOutcome`], [`LoadErrorReason`],
+//! [`LoadOutcome`], [`EnsureModulesLoadedOutcome`], [`DeleteResult`].
 //!
 //! **Errors**: [`CodeError`] carries typed failures including `BadRpc`
 //! (the peer's RPC layer returned an error), `UnexpectedReply` (the
@@ -88,14 +110,27 @@ mod error;
 mod types;
 
 pub use decoding::{
-    parse_all_loaded_reply, parse_get_mode_reply, parse_get_path_reply,
+    parse_add_path_reply, parse_add_patha_reply, parse_add_pathz_reply, parse_all_loaded_reply,
+    parse_del_path_reply, parse_delete_reply, parse_ensure_loaded_reply,
+    parse_ensure_modules_loaded_reply, parse_get_mode_reply, parse_get_path_reply,
+    parse_load_abs_reply, parse_load_abs2_reply, parse_load_binary_reply, parse_load_file_reply,
     parse_module_status_all_reply, parse_module_status_list_reply, parse_module_status_reply,
-    parse_purge_reply, parse_soft_purge_reply, parse_which_reply,
+    parse_purge_reply, parse_replace_path_reply, parse_set_path_reply, parse_soft_purge_reply,
+    parse_which_reply,
 };
 pub use encoding::{
-    RpcEnvelope, encode_all_loaded_call, encode_get_mode_call, encode_get_path_call,
+    RpcEnvelope, encode_add_path_cache_call, encode_add_path_call, encode_add_patha_cache_call,
+    encode_add_patha_call, encode_add_pathz_cache_call, encode_add_pathz_call,
+    encode_all_loaded_call, encode_del_path_call, encode_delete_call, encode_ensure_loaded_call,
+    encode_ensure_modules_loaded_call, encode_get_mode_call, encode_get_path_call,
+    encode_load_abs_call, encode_load_abs2_call, encode_load_binary_call, encode_load_file_call,
     encode_module_status_all_call, encode_module_status_call, encode_module_status_list_call,
-    encode_purge_call, encode_soft_purge_call, encode_which_call,
+    encode_purge_call, encode_replace_path_cache_call, encode_replace_path_call,
+    encode_set_path_cache_call, encode_set_path_call, encode_soft_purge_call, encode_which_call,
 };
 pub use error::{CodeError, TermDescription};
-pub use types::{CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult};
+pub use types::{
+    AddPathOutcome, CodeMode, DelPathOutcome, DeleteResult, EnsureModulesLoadedOutcome,
+    LoadErrorReason, LoadOutcome, ModuleEntry, ModuleSource, ModuleStatus, PathCache,
+    PathNameOrDir, PurgeResult, ReplacePathOutcome, SetPathOutcome, SoftPurgeResult,
+};

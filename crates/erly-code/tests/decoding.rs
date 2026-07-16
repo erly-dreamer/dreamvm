@@ -6,10 +6,15 @@
 //! The real-OTP round-trip lives in `erly-code-blocking/tests/realotp.rs`.
 
 use erly_code::{
-    CodeError, CodeMode, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult, SoftPurgeResult,
-    parse_all_loaded_reply, parse_get_mode_reply, parse_get_path_reply,
-    parse_module_status_all_reply, parse_module_status_list_reply, parse_module_status_reply,
-    parse_purge_reply, parse_soft_purge_reply, parse_which_reply,
+    AddPathOutcome, CodeError, CodeMode, DelPathOutcome, DeleteResult, EnsureModulesLoadedOutcome,
+    LoadErrorReason, LoadOutcome, ModuleEntry, ModuleSource, ModuleStatus, PurgeResult,
+    ReplacePathOutcome, SetPathOutcome, SoftPurgeResult, parse_add_path_reply,
+    parse_add_patha_reply, parse_add_pathz_reply, parse_all_loaded_reply, parse_del_path_reply,
+    parse_delete_reply, parse_ensure_loaded_reply, parse_ensure_modules_loaded_reply,
+    parse_get_mode_reply, parse_get_path_reply, parse_load_abs_reply, parse_load_abs2_reply,
+    parse_load_binary_reply, parse_load_file_reply, parse_module_status_all_reply,
+    parse_module_status_list_reply, parse_module_status_reply, parse_purge_reply,
+    parse_replace_path_reply, parse_set_path_reply, parse_soft_purge_reply, parse_which_reply,
 };
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -758,5 +763,374 @@ fn all_loaded_improper_charlist_path_is_error() {
     assert!(
         matches!(result, Err(CodeError::WrongValueType { key: "loaded", .. })),
         "expected WrongValueType for improper charlist, got {result:?}"
+    );
+}
+
+fn error_tuple(reason: Term) -> Term {
+    Term::Tuple(vec![atom_term("error"), reason])
+}
+
+// ---------------------------------------------------------------------------
+// add_path / add_patha / add_pathz
+// ---------------------------------------------------------------------------
+
+#[test]
+fn add_path_true_is_added() {
+    assert_eq!(
+        parse_add_path_reply(atom_term("true")).unwrap(),
+        AddPathOutcome::Added
+    );
+}
+
+#[test]
+fn add_path_bad_directory_error() {
+    let result = parse_add_path_reply(error_tuple(atom_term("bad_directory")));
+    assert_eq!(result.unwrap(), AddPathOutcome::BadDirectory);
+}
+
+#[test]
+fn add_path_unknown_error_atom_is_unknown_atom_value() {
+    let result = parse_add_path_reply(error_tuple(atom_term("something_else")));
+    assert!(
+        matches!(
+            result,
+            Err(CodeError::UnknownAtomValue {
+                what: "add_path_error",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn add_path_unexpected_term_is_error() {
+    let result = parse_add_path_reply(Term::SmallInteger(1));
+    assert!(
+        matches!(result, Err(CodeError::UnexpectedReply { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn add_patha_true_is_added() {
+    assert_eq!(
+        parse_add_patha_reply(atom_term("true")).unwrap(),
+        AddPathOutcome::Added
+    );
+}
+
+#[test]
+fn add_patha_bad_directory_error() {
+    let result = parse_add_patha_reply(error_tuple(atom_term("bad_directory")));
+    assert_eq!(result.unwrap(), AddPathOutcome::BadDirectory);
+}
+
+#[test]
+fn add_pathz_true_is_added() {
+    assert_eq!(
+        parse_add_pathz_reply(atom_term("true")).unwrap(),
+        AddPathOutcome::Added
+    );
+}
+
+#[test]
+fn add_pathz_bad_directory_error() {
+    let result = parse_add_pathz_reply(error_tuple(atom_term("bad_directory")));
+    assert_eq!(result.unwrap(), AddPathOutcome::BadDirectory);
+}
+
+#[test]
+fn add_path_badrpc_nodedown_returns_bad_rpc() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let result = parse_add_path_reply(reply);
+    assert!(
+        matches!(
+            result,
+            Err(CodeError::BadRpc {
+                call: "code:add_path",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// del_path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn del_path_true_is_deleted() {
+    assert_eq!(
+        parse_del_path_reply(atom_term("true")).unwrap(),
+        DelPathOutcome::Deleted
+    );
+}
+
+#[test]
+fn del_path_false_is_not_found() {
+    assert_eq!(
+        parse_del_path_reply(atom_term("false")).unwrap(),
+        DelPathOutcome::NotFound
+    );
+}
+
+#[test]
+fn del_path_bad_name_error() {
+    let result = parse_del_path_reply(error_tuple(atom_term("bad_name")));
+    assert_eq!(result.unwrap(), DelPathOutcome::BadName);
+}
+
+#[test]
+fn del_path_unknown_error_atom_is_unknown_atom_value() {
+    let result = parse_del_path_reply(error_tuple(atom_term("weird")));
+    assert!(
+        matches!(
+            result,
+            Err(CodeError::UnknownAtomValue {
+                what: "del_path_error",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// set_path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn set_path_true_is_set() {
+    assert_eq!(
+        parse_set_path_reply(atom_term("true")).unwrap(),
+        SetPathOutcome::Set
+    );
+}
+
+#[test]
+fn set_path_bad_directory_error() {
+    let result = parse_set_path_reply(error_tuple(atom_term("bad_directory")));
+    assert_eq!(result.unwrap(), SetPathOutcome::BadDirectory);
+}
+
+// ---------------------------------------------------------------------------
+// replace_path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn replace_path_true_is_replaced() {
+    assert_eq!(
+        parse_replace_path_reply(atom_term("true")).unwrap(),
+        ReplacePathOutcome::Replaced
+    );
+}
+
+#[test]
+fn replace_path_bad_name_error() {
+    let result = parse_replace_path_reply(error_tuple(atom_term("bad_name")));
+    assert_eq!(result.unwrap(), ReplacePathOutcome::BadName);
+}
+
+#[test]
+fn replace_path_bad_directory_error() {
+    let result = parse_replace_path_reply(error_tuple(atom_term("bad_directory")));
+    assert_eq!(result.unwrap(), ReplacePathOutcome::BadDirectory);
+}
+
+#[test]
+fn replace_path_badarg_error() {
+    let badarg = Term::Tuple(vec![
+        atom_term("badarg"),
+        proper_list(vec![atom_term("name"), charlist("/dir")]),
+    ]);
+    let result = parse_replace_path_reply(error_tuple(badarg));
+    assert_eq!(result.unwrap(), ReplacePathOutcome::BadArg);
+}
+
+#[test]
+fn replace_path_unknown_error_atom_is_unknown_atom_value() {
+    let result = parse_replace_path_reply(error_tuple(atom_term("weird")));
+    assert!(
+        matches!(
+            result,
+            Err(CodeError::UnknownAtomValue {
+                what: "replace_path_error",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// load_file / load_abs / load_abs2 / load_binary / ensure_loaded
+// ---------------------------------------------------------------------------
+
+fn module_tuple(m: &str) -> Term {
+    Term::Tuple(vec![atom_term("module"), atom_term(m)])
+}
+
+#[test]
+fn load_file_module_tuple_is_loaded() {
+    let result = parse_load_file_reply(module_tuple("oracle_eph")).unwrap();
+    assert_eq!(result, LoadOutcome::Loaded(Atom::known("oracle_eph")));
+}
+
+#[test]
+fn load_file_nofile_error() {
+    let result = parse_load_file_reply(error_tuple(atom_term("nofile"))).unwrap();
+    assert_eq!(result, LoadOutcome::Failed(LoadErrorReason::NoFile));
+}
+
+#[test]
+fn load_file_all_error_reasons_decode() {
+    let cases = [
+        ("badfile", LoadErrorReason::BadFile),
+        ("nofile", LoadErrorReason::NoFile),
+        ("not_purged", LoadErrorReason::NotPurged),
+        ("on_load_failure", LoadErrorReason::OnLoadFailure),
+        ("sticky_directory", LoadErrorReason::StickyDirectory),
+    ];
+    for (atom, expected) in cases {
+        let result = parse_load_file_reply(error_tuple(atom_term(atom))).unwrap();
+        assert_eq!(result, LoadOutcome::Failed(expected), "atom {atom}");
+    }
+}
+
+#[test]
+fn load_file_unexpected_term_is_error() {
+    let result = parse_load_file_reply(atom_term("true"));
+    assert!(
+        matches!(result, Err(CodeError::UnexpectedReply { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn load_file_unknown_error_reason_is_unknown_atom_value() {
+    let result = parse_load_file_reply(error_tuple(atom_term("weird_reason")));
+    assert!(
+        matches!(
+            result,
+            Err(CodeError::UnknownAtomValue {
+                what: "load_error_reason",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn load_abs_module_tuple_is_loaded() {
+    let result = parse_load_abs_reply(module_tuple("oracle_eph")).unwrap();
+    assert_eq!(result, LoadOutcome::Loaded(Atom::known("oracle_eph")));
+}
+
+#[test]
+fn load_abs2_module_tuple_is_loaded() {
+    let result = parse_load_abs2_reply(module_tuple("oracle_eph")).unwrap();
+    assert_eq!(result, LoadOutcome::Loaded(Atom::known("oracle_eph")));
+}
+
+#[test]
+fn load_binary_module_tuple_is_loaded() {
+    let result = parse_load_binary_reply(module_tuple("oracle_lb")).unwrap();
+    assert_eq!(result, LoadOutcome::Loaded(Atom::known("oracle_lb")));
+}
+
+#[test]
+fn load_binary_badarg_error() {
+    let result = parse_load_binary_reply(error_tuple(atom_term("badarg"))).unwrap();
+    assert_eq!(result, LoadOutcome::Failed(LoadErrorReason::BadArg));
+}
+
+#[test]
+fn ensure_loaded_module_tuple_is_loaded() {
+    let result = parse_ensure_loaded_reply(module_tuple("lists")).unwrap();
+    assert_eq!(result, LoadOutcome::Loaded(Atom::known("lists")));
+}
+
+#[test]
+fn ensure_loaded_embedded_error() {
+    let result = parse_ensure_loaded_reply(error_tuple(atom_term("embedded"))).unwrap();
+    assert_eq!(result, LoadOutcome::Failed(LoadErrorReason::Embedded));
+}
+
+// ---------------------------------------------------------------------------
+// ensure_modules_loaded
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ensure_modules_loaded_ok_is_all_loaded() {
+    let result = parse_ensure_modules_loaded_reply(atom_term("ok")).unwrap();
+    assert_eq!(result, EnsureModulesLoadedOutcome::AllLoaded);
+}
+
+#[test]
+fn ensure_modules_loaded_error_list_decodes_failures() {
+    let failures = proper_list(vec![
+        tuple2(atom_term("modx"), atom_term("nofile")),
+        tuple2(atom_term("mody"), atom_term("badfile")),
+    ]);
+    let result = parse_ensure_modules_loaded_reply(error_tuple(failures)).unwrap();
+    assert_eq!(
+        result,
+        EnsureModulesLoadedOutcome::Failed(vec![
+            (Atom::known("modx"), LoadErrorReason::NoFile),
+            (Atom::known("mody"), LoadErrorReason::BadFile),
+        ])
+    );
+}
+
+#[test]
+fn ensure_modules_loaded_empty_error_list_decodes() {
+    let result = parse_ensure_modules_loaded_reply(error_tuple(Term::Nil)).unwrap();
+    assert_eq!(result, EnsureModulesLoadedOutcome::Failed(vec![]));
+}
+
+#[test]
+fn ensure_modules_loaded_non_tuple_element_is_wrong_element_type() {
+    let failures = proper_list(vec![atom_term("not_a_tuple")]);
+    let result = parse_ensure_modules_loaded_reply(error_tuple(failures));
+    assert!(
+        matches!(result, Err(CodeError::WrongElementType { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn ensure_modules_loaded_unexpected_term_is_error() {
+    let result = parse_ensure_modules_loaded_reply(Term::SmallInteger(1));
+    assert!(
+        matches!(result, Err(CodeError::UnexpectedReply { .. })),
+        "{result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// delete
+// ---------------------------------------------------------------------------
+
+#[test]
+fn delete_true_is_deleted() {
+    let result = parse_delete_reply(atom_term("true")).unwrap();
+    assert_eq!(result, DeleteResult { deleted: true });
+}
+
+#[test]
+fn delete_false_is_not_deleted() {
+    let result = parse_delete_reply(atom_term("false")).unwrap();
+    assert_eq!(result, DeleteResult { deleted: false });
+}
+
+#[test]
+fn delete_unexpected_term_is_error() {
+    let result = parse_delete_reply(Term::SmallInteger(1));
+    assert!(
+        matches!(result, Err(CodeError::UnexpectedReply { .. })),
+        "{result:?}"
     );
 }
