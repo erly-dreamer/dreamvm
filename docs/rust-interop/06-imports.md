@@ -141,8 +141,8 @@ let result: i64 = node
 ```
 
 `eval_mfa` checks that the MFA's arity matches the argument count before it
-dispatches. `eval_terms_mfa`, `eval_blocking_mfa`, and
-`eval_blocking_terms_mfa` provide the same target form for heterogeneous terms
+dispatches. `eval_terms_mfa`, `eval_mfa_blocking`, and
+`eval_terms_mfa_blocking` provide the same target form for heterogeneous terms
 and OS-thread callers. The existing string methods remain convenient for
 one-off calls.
 
@@ -175,7 +175,7 @@ let reply = node
 
 `eval_terms` consumes its `OwnedTerm` arguments and returns the result as an
 `OwnedTerm`. It has the same timeout, exception, and cancellation behavior as
-`eval`. Its blocking counterpart is `eval_blocking_terms`, which also requires
+`eval`. Its blocking counterpart is `eval_terms_blocking`, which also requires
 an explicit timeout.
 
 An async process home can capture its `Node` and await `Node::eval`. A thread

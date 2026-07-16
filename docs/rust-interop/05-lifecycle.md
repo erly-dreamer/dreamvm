@@ -427,7 +427,7 @@ Request/reply operations clean up the work governed by their explicit timeout:
   irrevocable. `Node::reply_blocking` applies the same queueing contract from an
   ordinary OS thread.
 - `Node::eval_blocking(..., timeout)` and
-  `Node::eval_blocking_terms(..., timeout)` unregister the reply alias and kill
+  `Node::eval_terms_blocking(..., timeout)` unregister the reply alias and kill
   the transient runner on timeout.
 - `Node::compile_and_load_blocking(..., timeout)` shares one deadline across
   scan, parse, compile, and load. A completed stage is not rolled back.

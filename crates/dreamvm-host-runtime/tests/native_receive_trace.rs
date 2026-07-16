@@ -92,7 +92,7 @@ fn enable_receive_trace(
     tracer: &ProcessHandle,
 ) {
     let result = node
-        .eval_blocking_terms(
+        .eval_terms_blocking(
             "trace_events",
             "enable_receive_trace",
             vec![
@@ -111,7 +111,7 @@ fn enable_send_trace(
     tracer: &ProcessHandle,
 ) {
     let result = node
-        .eval_blocking_terms(
+        .eval_terms_blocking(
             "trace_events",
             "enable_send_trace",
             vec![

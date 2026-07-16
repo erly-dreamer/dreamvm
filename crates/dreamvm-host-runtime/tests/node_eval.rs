@@ -125,13 +125,13 @@ async fn eval_async_rejects_an_invalid_module_name_without_dispatching() {
 }
 
 #[test]
-fn eval_blocking_mfa_checks_arity_before_dispatching() {
+fn eval_mfa_blocking_checks_arity_before_dispatching() {
     let sched = Scheduler::new(AtomTable::default(), BifTable::new());
     let node = node_without_runtime(&sched);
     let target: Mfa = "node_eval_probe:add/2".parse().expect("valid MFA");
 
     let outcome: Result<i64, EvalError> =
-        node.eval_blocking_mfa(&target, &[20_i64], Duration::from_secs(1));
+        node.eval_mfa_blocking(&target, &[20_i64], Duration::from_secs(1));
 
     assert!(matches!(
         outcome,
@@ -164,13 +164,13 @@ fn eval_blocking_runs_a_real_mfa_and_decodes_the_value() {
 }
 
 #[test]
-fn eval_blocking_mfa_runs_a_reusable_typed_target() {
+fn eval_mfa_blocking_runs_a_reusable_typed_target() {
     let vm = boot();
     let target: Mfa = "node_eval_probe:add/2".parse().expect("valid MFA");
 
     let result: i64 = vm
         .node()
-        .eval_blocking_mfa(&target, &[7_i64, 35], Duration::from_secs(5))
+        .eval_mfa_blocking(&target, &[7_i64, 35], Duration::from_secs(5))
         .expect("eval typed add/2 target");
     assert_eq!(result, 42);
 

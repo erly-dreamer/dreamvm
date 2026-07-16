@@ -149,7 +149,7 @@ fn expect_tagged(t: &Term, tag: &str) -> Vec<Term> {
 }
 
 fn eval_terms(node: &Node, module: &str, function: &str, args: Vec<Term>) -> Term {
-    node.eval_blocking_terms(
+    node.eval_terms_blocking(
         module,
         function,
         args.iter().map(OwnedTerm::from_raw).collect(),
@@ -358,7 +358,7 @@ fn compile_and_load_async_runs_the_complete_pipeline() {
 
     let target = Mfa::new(module, Atom::known("add"), 2);
     let sum: i64 = node
-        .eval_blocking_mfa(&target, &[2i64, 40i64], Duration::from_secs(2))
+        .eval_mfa_blocking(&target, &[2i64, 40i64], Duration::from_secs(2))
         .expect("the freshly-compiled Erlang calls the Rust server");
     assert_eq!(sum, 42);
 

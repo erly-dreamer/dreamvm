@@ -452,7 +452,7 @@ fn request_termination(host_op_tx: &HostOpSender, pid: Pid) -> Result<(), crate:
 }
 
 /// `TermCall` over a live VM. Each apply runs in a transient process through
-/// `Node::eval_blocking_terms`. Entry modules autoload from the code path.
+/// `Node::eval_terms_blocking`. Entry modules autoload from the code path.
 struct LiveCall<'a> {
     vm: &'a LiveVm,
     started: std::time::Instant,
@@ -480,7 +480,7 @@ impl crate::source::TermCall for LiveCall<'_> {
         let remaining = self.timeout.saturating_sub(self.started.elapsed());
         self.vm
             .node()
-            .eval_blocking_terms(module, function, args, remaining)
+            .eval_terms_blocking(module, function, args, remaining)
             .map(OwnedTerm::into_raw)
             .map_err(crate::TestVmError::Eval)
     }

@@ -704,8 +704,8 @@ pub fn eval_mfa_from_thread(
     terms: Vec<OwnedTerm>,
     timeout: std::time::Duration,
 ) -> Result<(i64, OwnedTerm), EvalError> {
-    let typed = node.eval_blocking_mfa(target, values, timeout)?;
-    let open = node.eval_blocking_terms_mfa(target, terms, timeout)?;
+    let typed = node.eval_mfa_blocking(target, values, timeout)?;
+    let open = node.eval_terms_mfa_blocking(target, terms, timeout)?;
     Ok((typed, open))
 }
 

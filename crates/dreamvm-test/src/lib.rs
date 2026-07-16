@@ -534,7 +534,7 @@ impl Vm {
         let remaining = timeout.saturating_sub(started.elapsed());
         let result = runtime
             .node()
-            .eval_blocking_terms(module, function, args, remaining);
+            .eval_terms_blocking(module, function, args, remaining);
 
         // `SchedulerRuntime::drop` sets the stop flag and joins the scheduler
         // thread before releasing its owned Tokio runtime. Do this before

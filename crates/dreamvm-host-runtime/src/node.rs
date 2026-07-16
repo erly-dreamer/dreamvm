@@ -1587,7 +1587,7 @@ impl Node {
     /// This is the blocking counterpart to [`Self::eval_mfa`]. It has the same
     /// runtime-context contract as [`Self::eval_blocking`].
     #[cfg(feature = "beam")]
-    pub fn eval_blocking_mfa<T: Decode, A: Encode>(
+    pub fn eval_mfa_blocking<T: Decode, A: Encode>(
         &self,
         target: &Mfa,
         args: &[A],
@@ -1618,7 +1618,7 @@ impl Node {
     /// VM term words. Crash classification and blocking behavior match
     /// [`Self::eval_blocking`].
     #[cfg(feature = "beam")]
-    pub fn eval_blocking_terms(
+    pub fn eval_terms_blocking(
         &self,
         module: &str,
         function: &str,
@@ -1641,7 +1641,7 @@ impl Node {
     /// This is the blocking counterpart to [`Self::eval_terms_mfa`] and follows
     /// [`Self::eval_blocking`]'s runtime-context contract.
     #[cfg(feature = "beam")]
-    pub fn eval_blocking_terms_mfa(
+    pub fn eval_terms_mfa_blocking(
         &self,
         target: &Mfa,
         args: Vec<OwnedTerm>,
@@ -1665,7 +1665,7 @@ impl Node {
     }
 
     /// Raw-term implementation for [`Self::compile_and_load_blocking`] and
-    /// [`Self::eval_blocking_terms`].
+    /// [`Self::eval_terms_blocking`].
     #[cfg(feature = "beam")]
     fn eval_blocking_raw_terms(
         &self,
