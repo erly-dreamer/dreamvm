@@ -92,6 +92,48 @@ main(_) ->
     halt(0).
 "#;
 
+/// Public `socket:sendto/5` result shapes across every Unix timeout/handle
+/// entry mode. Loopback sends complete immediately; blocked-send cancellation
+/// races are covered deterministically in the native host's focused tests.
+const SENDTO_MODES_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok, Receiver} = socket:open(inet, dgram, udp),
+    ok = socket:bind(
+           Receiver, #{family => inet, addr => loopback, port => 0}),
+    {ok, #{port := Port}} = socket:sockname(Receiver),
+    {ok, Sender} = socket:open(inet, dgram, udp),
+    ok = socket:bind(Sender, #{family => inet, addr => loopback, port => 0}),
+    Dest = #{family => inet, addr => loopback, port => Port},
+    Send = fun(Payload, Timeout) ->
+        Result = socket:sendto(Sender, Payload, Dest, [], Timeout),
+        Received = case socket:recvfrom(Receiver, 0, [], 1000) of
+            {ok, {_Source, Data}} -> Data;
+            Error -> Error
+        end,
+        {Result, Received}
+    end,
+
+    {Nowait, NowaitData} = Send(<<"nowait">>, nowait),
+    Handle = make_ref(),
+    {Explicit, ExplicitData} = Send(<<"handle">>, Handle),
+    {Zero, ZeroData} = Send(<<"zero">>, 0),
+    {Infinity, InfinityData} = Send(<<"infinity">>, infinity),
+    {Deadline, DeadlineData} = Send(<<"deadline">>, 25),
+    Oversize = socket:sendto(
+                 Sender, <<0:(65508 * 8)>>, Dest, [], nowait),
+    Mailbox = receive _ -> message after 0 -> empty end,
+
+    ok = socket:close(Sender),
+    ok = socket:close(Receiver),
+    io:format(
+      "sendto_modes=~0p~n",
+      [{Nowait, NowaitData, Explicit, ExplicitData, Zero, ZeroData,
+        Infinity, InfinityData, Deadline, DeadlineData,
+        Oversize, Mailbox}]),
+    halt(0).
+"#;
+
 /// The Unix select-mode state machine for `socket:accept/2`. Each cancellation
 /// case then accepts the same queued connection, proving that readiness alone
 /// never dequeues or abandons a client.
@@ -1014,7 +1056,16 @@ fn dream_line(script: &Path, prefix: &str) -> Option<String> {
         .output()
         .expect("spawn dreamvm escript");
     let s = String::from_utf8_lossy(&out.stdout);
-    line_starting(&s, prefix).map(str::to_string)
+    let line = line_starting(&s, prefix).map(str::to_string);
+    if line.is_none() {
+        eprintln!(
+            "dreamvm probe produced no {prefix:?} line (status {}):\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            s,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    line
 }
 
 fn otp_line(otp_root: &Path, script: &Path, prefix: &str) -> Option<String> {
@@ -1070,6 +1121,31 @@ fn dream_socket_module_udp_roundtrip_matches_otp() {
     assert_eq!(
         dream, otp,
         "DREAM socket:* UDP round-trip diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
+/// Immediate datagram sends must retain OTP's public result and error shapes
+/// for nowait, explicit-handle, poll, deadline, and blocking entry modes.
+#[test]
+fn dream_socket_sendto_modes_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-sendto-modes", SENDTO_MODES_PROBE);
+    let otp = otp_line(&otp_root, &script, "sendto_modes=");
+    let dream = dream_line(&script, "sendto_modes=");
+
+    let expected = "sendto_modes={ok,<<\"nowait\">>,ok,<<\"handle\">>,ok,<<\"zero\">>,ok,<<\"infinity\">>,ok,<<\"deadline\">>,{error,emsgsize},empty}";
+    assert_eq!(
+        otp.as_deref(),
+        Some(expected),
+        "sanity: OTP 29.0.1 sendto result contract changed"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM socket:sendto/5 modes diverged from OTP 29.0.1:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }

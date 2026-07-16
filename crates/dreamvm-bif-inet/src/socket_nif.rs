@@ -32,13 +32,9 @@
 //!   an indistinguishable `reference()` handle for both the nowait and the
 //!   blocking paths, the blocking (`*_deadline`) path is driven by `socket.erl`'s
 //!   own `receive`-loop off those same messages.
-//! - `sendto` returns
-//!   `NativeOutcome::Trap(future)` via [`crate::trap::trap_io`]: the I/O future
-//!   is driven on a tokio worker thread while the scheduler parks the caller and
-//!   resumes it with the final result. `socket.erl`'s driver clauses accept a
-//!   direct `ok` / `{ok, _}` / `{error, _}`, so the completed trap result
-//!   composes without a select message. They do not yet implement the complete
-//!   `nowait` select/completion contract.
+//! - UDP `sendto` uses the same nonblocking write-select discipline. On Unix,
+//!   explicit asynchronous handles are select handles; completion handles are
+//!   the Windows IOCP form and are not produced by this host.
 //!
 //! Host-side non-waiting ops (`bind`, `listen`, `shutdown`, `getopt`, endpoint
 //! queries, metadata, and capability queries) stay synchronous. An `open`,
@@ -134,6 +130,7 @@ fn io_reason(e: &io::Error) -> &'static str {
             Some(code) if code == libc::EPROTONOSUPPORT => "eprotonosupport",
             Some(code) if code == libc::ENOPROTOOPT => "enoprotoopt",
             Some(code) if code == libc::EOPNOTSUPP => "enotsup",
+            Some(code) if code == libc::EMSGSIZE => "emsgsize",
             _ => "einval",
         },
     }
@@ -355,7 +352,7 @@ struct Slot {
     pending_recv: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
     /// UDP `recvfrom` readiness registrations keyed by their select handle.
     pending_recvfrom: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
-    /// Stream-send writability registrations keyed by their select handle.
+    /// Stream and datagram send writability registrations by select handle.
     pending_send: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
 }
 
@@ -976,6 +973,43 @@ fn arm_send_ready(
     install_select_abort(&registration, task.abort_handle());
 }
 
+fn arm_sendto_ready(
+    slot: &Arc<Slot>,
+    socket_ref: &Term,
+    handle: &Term,
+    owner: Pid,
+    udp: Arc<UdpSocket>,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Some(registration) = insert_select_registration(&slot.pending_send, handle, owner) else {
+        return;
+    };
+
+    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let registration_task = Arc::clone(&registration);
+    let task = runtime.spawn(async move {
+        let message = match udp.writable().await {
+            Ok(()) => socket_async_msg(
+                socket_ref.as_term(),
+                "select",
+                registration_task.handle.as_term().clone(),
+            ),
+            Err(error) => socket_async_msg(
+                socket_ref.as_term(),
+                "abort",
+                Term::tuple(vec![
+                    registration_task.handle.as_term().clone(),
+                    atom(io_reason(&error)),
+                ]),
+            ),
+        };
+        queue_select_notification(&registration_task, message);
+    });
+    install_select_abort(&registration, task.abort_handle());
+}
+
 fn arm_recvfrom_ready(
     slot: &Arc<Slot>,
     socket_ref: &Term,
@@ -1445,7 +1479,7 @@ pub fn bif_ps_open_4(
 /// `prim_socket:bind(SockRef, SockAddr) -> ok | {error, _}`
 ///
 /// For a UDP (`dgram`) socket we also convert to a `tokio::net::UdpSocket` here
-/// so later `sendto`/`recvfrom` traps can drive it via the reactor.
+/// so later `sendto`/`recvfrom` readiness waits can use the reactor.
 ///
 /// OTP: `prim_socket.erl` `bind/2` -> `nif_bind/2`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "bind", arity = 2, cost = 15)]
@@ -1467,7 +1501,7 @@ pub fn bif_ps_bind_2(sref: Term, addr: Term) -> Result<Term, Exception> {
                 return Ok(io_err(&e));
             }
             // A dgram socket is usable immediately after bind; promote it to a
-            // reactor-registered tokio UdpSocket so sendto/recvfrom can await.
+            // reactor-registered Tokio socket for sendto/recvfrom readiness.
             if slot.typ == SockType::Dgram {
                 if let Err(e) = sock.set_nonblocking(true) {
                     return Ok(io_err(&e));
@@ -2066,21 +2100,66 @@ fn try_read_now(rd: &Arc<tokio::sync::Mutex<OwnedReadHalf>>, want: usize) -> Rea
 }
 
 // ---------------------------------------------------------------------------
-// prim_socket:sendto/5  (UDP, traps)
+// prim_socket:sendto/4,5  (UDP, select protocol)
 // ---------------------------------------------------------------------------
 
-/// `prim_socket:sendto(SockRef, Bin, To, Flags, SendRef) -> ok | {error, _}`
+/// `prim_socket:sendto(SockRef, Bin, To, Flags, SendRef) ->`
+///     `ok | {ok, Rest} | {select, Cont} | {error, _}`
 ///
-/// OTP: `prim_socket.erl` `sendto/5` -> `nif_sendto/5`.
+/// Performs one nonblocking datagram send. `sendto(2)` is packet-oriented, so
+/// a complete send returns `ok` and the unusual host partial-success case
+/// returns `{ok, Rest}` without retrying the remainder as another datagram. A
+/// blocked send arms writability and returns the opaque continuation consumed
+/// by `prim_socket:sendto/4` after the select notification.
+///
+/// OTP: `prim_socket.erl` `sendto/4,5` -> `nif_sendto/5`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendto", arity = 5, cost = 15)]
 pub fn bif_ps_sendto_5(
     sref: Term,
     bin: Term,
     to: Term,
-    _flags: Term,
-    _sendref: Term,
+    flags: Term,
+    sendref: Term,
 ) -> Result<NativeOutcome, Exception> {
-    let slot = match get_slot(&sref) {
+    if !matches!(flags.view(), ReprView::Nil | ReprView::Cons(_, _)) {
+        return Err(Exception::function_clause_no_interner());
+    }
+    let encoded_flags = if matches!(flags.view(), ReprView::Nil) {
+        Term::from(0i64)
+    } else {
+        // DREAM advertises no message flags yet. Retain a non-empty raw list in
+        // the opaque continuation instead of inventing a host encoding.
+        flags
+    };
+    let continuation = Term::tuple(vec![to.clone(), to.clone(), encoded_flags]);
+    ps_sendto(&sref, &bin, &to, &sendref, continuation)
+}
+
+/// Continue a `sendto` after its select message. The three-element continuation
+/// mirrors `prim_socket.erl`'s `{OriginalTo, EncodedTo, EncodedFlags}` shape;
+/// DREAM retains the original address because it hosts the encoder itself.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendto", arity = 4, cost = 15)]
+pub fn bif_ps_sendto_4(
+    sref: Term,
+    bin: Term,
+    continuation: Term,
+    sendref: Term,
+) -> Result<NativeOutcome, Exception> {
+    let to = match continuation.view() {
+        ReprView::Tuple(parts) if parts.len() == 3 => parts[0].clone(),
+        _ => return Err(Exception::function_clause_no_interner()),
+    };
+    ps_sendto(&sref, &bin, &to, &sendref, continuation)
+}
+
+fn ps_sendto(
+    sref: &Term,
+    bin: &Term,
+    to: &Term,
+    sendref: &Term,
+    continuation: Term,
+) -> Result<NativeOutcome, Exception> {
+    let slot = match get_slot(sref) {
         Some(s) => s,
         None => return Ok(NativeOutcome::Return(err_atom("closed"))),
     };
@@ -2092,16 +2171,16 @@ pub fn bif_ps_sendto_5(
             _ => return Ok(NativeOutcome::Return(err_atom("einval"))),
         }
     };
-    let dest = match parse_sockaddr(&to) {
+    let dest = match parse_sockaddr(to) {
         Some(sa) => sa,
         None => {
             return Ok(NativeOutcome::Return(err_invalid(Term::tuple(vec![
                 atom("sockaddr"),
-                to,
+                to.clone(),
             ]))));
         }
     };
-    let data = match iodata_bytes(&bin) {
+    let data = match iodata_bytes(bin) {
         Some(d) => d,
         None => {
             return Ok(NativeOutcome::Return(err_invalid(Term::tuple(vec![atom(
@@ -2109,31 +2188,62 @@ pub fn bif_ps_sendto_5(
             )]))));
         }
     };
+    let Some(handle) = select_handle(sendref) else {
+        return Err(Exception::badarg());
+    };
+    let owner = async_bif::owning_pid_attribution();
+    retire_owner_select(&slot.pending_send, owner.as_ref());
     slot.counters
         .lock()
         .expect("socket counters poisoned")
         .write_tries += 1;
-    let counters_slot = Arc::clone(&slot);
-    trap_io(async move {
-        match udp.send_to(&data, dest).await {
-            Ok(n) => {
-                counters_slot
-                    .counters
-                    .lock()
-                    .expect("socket counters poisoned")
-                    .write_success(n);
-                ok()
-            }
-            Err(e) => {
-                counters_slot
-                    .counters
-                    .lock()
-                    .expect("socket counters poisoned")
-                    .write_fails += 1;
-                io_err(&e)
-            }
+    let destination: socket2::SockAddr = dest.into();
+    match socket2::SockRef::from(udp.as_ref()).send_to(&data, &destination) {
+        Ok(written) if written == data.len() => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_success(written);
+            Ok(NativeOutcome::Return(ok()))
         }
-    })
+        Ok(written) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_success(written);
+            Ok(NativeOutcome::Return(ok_tuple(Term::binary(
+                data[written..].to_vec(),
+            ))))
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            // The syscall runs through `socket2` so the first attempt can be
+            // immediate, like OTP's sendto(2). If Tokio retained an earlier
+            // writable readiness bit, explicitly consume it before arming the
+            // next wait; otherwise a still-full socket could spin through
+            // select messages without another host readiness edge.
+            let _ = udp.try_io(tokio::io::Interest::WRITABLE, || {
+                Err::<(), _>(io::ErrorKind::WouldBlock.into())
+            });
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_waits += 1;
+            if let Some(owner) = owner {
+                arm_sendto_ready(&slot, sref, &handle, owner, udp);
+            }
+            Ok(NativeOutcome::Return(Term::tuple(vec![
+                atom("select"),
+                continuation,
+            ])))
+        }
+        Err(error) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_fails += 1;
+            Ok(NativeOutcome::Return(io_err(&error)))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2859,7 +2969,7 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
 /// `prim_socket:cancel(SockRef, Op, Ref) ->
 ///      ok | select_sent | not_found | {error, closed}`
 ///
-/// `accept`, `connect`, `send`, `recv`, and `recvfrom` registrations are
+/// `accept`, `connect`, `send`, `sendto`, `recv`, and `recvfrom` registrations are
 /// cancellable through both the Tokio readiness task and the per-VM
 /// native-message ingress. `socket.erl` flushes an already delivered mailbox
 /// message after `select_sent`, completing OTP's guarantee that no
@@ -2876,7 +2986,7 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
     let operation = atom_name(&op);
     if !matches!(
         operation,
-        Some("accept" | "connect" | "recv" | "recvfrom" | "send")
+        Some("accept" | "connect" | "recv" | "recvfrom" | "send" | "sendto")
     ) {
         return Ok(ok());
     }
@@ -2890,6 +3000,7 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
         Some("recv") => take_owned_select(&slot.pending_recv, &key, owner.as_ref()),
         Some("recvfrom") => take_owned_select(&slot.pending_recvfrom, &key, owner.as_ref()),
         Some("send") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
+        Some("sendto") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
         _ => unreachable!("operation filtered above"),
     };
     let result = registration
@@ -3117,6 +3228,23 @@ mod tests {
             SockState::Udp(udp) => udp.local_addr().expect("UDP local address"),
             _ => panic!("expected bound UDP socket"),
         }
+    }
+
+    fn arm_sendto_select_for_test(socket: &Term, handle: &Term, owner: Pid) {
+        let slot = get_slot(socket).expect("live UDP slot");
+        let udp = {
+            let state = slot.state.lock().expect("slot");
+            match &*state {
+                SockState::Udp(udp) => Arc::clone(udp),
+                _ => panic!("expected bound UDP socket"),
+            }
+        };
+        arm_sendto_ready(&slot, socket, handle, owner, udp);
+    }
+
+    fn sendto_continuation(address: SocketAddr) -> Term {
+        let address = sockaddr_term(&address);
+        Term::tuple(vec![address.clone(), address, Term::from(0i64)])
     }
 
     #[test]
@@ -3572,6 +3700,214 @@ mod tests {
         assert!(
             inbox.drain().is_empty(),
             "owner cleanup emitted an accept lifecycle notification"
+        );
+
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn sendto_public_entrypoints_preserve_the_continuation_contract() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 61, 0, 0));
+        set_current_prim_socket_registry(registry);
+        native_message_inbox::set_current_inbox(inbox);
+        async_bif::set_current_pid(owner);
+
+        let receiver = bound_udp_for_select_test();
+        let sender = bound_udp_for_select_test();
+        let destination = udp_local_addr(&receiver);
+        let receiver_udp = {
+            let slot = get_slot(&receiver).expect("receiver slot");
+            let state = slot.state.lock().expect("receiver state");
+            match &*state {
+                SockState::Udp(udp) => Arc::clone(udp),
+                _ => panic!("expected UDP receiver"),
+            }
+        };
+        let (first_handle, _) = mint_ref();
+        assert_eq!(
+            returned_term(bif_ps_sendto_5_inner(
+                sender.clone(),
+                Term::binary(b"first".to_vec()),
+                sockaddr_term(&destination),
+                Term::nil(),
+                first_handle,
+            )),
+            ok()
+        );
+        let mut first = [0u8; 16];
+        let (first_len, _) = runtime
+            .block_on(receiver_udp.recv_from(&mut first))
+            .expect("receive initial sendto");
+        assert_eq!(&first[..first_len], b"first");
+
+        let (continuation_handle, _) = mint_ref();
+        assert_eq!(
+            returned_term(bif_ps_sendto_4_inner(
+                sender.clone(),
+                Term::binary(b"continued".to_vec()),
+                sendto_continuation(destination),
+                continuation_handle,
+            )),
+            ok()
+        );
+        let mut continued = [0u8; 16];
+        let (continued_len, _) = runtime
+            .block_on(receiver_udp.recv_from(&mut continued))
+            .expect("receive continued sendto");
+        assert_eq!(&continued[..continued_len], b"continued");
+
+        let _ = bif_ps_close_1_inner(sender);
+        let _ = bif_ps_close_1_inner(receiver);
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn sendto_cancel_wins_before_writability_task_poll() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 62, 0, 0));
+        set_current_prim_socket_registry(registry);
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner.clone());
+
+        let socket = bound_udp_for_select_test();
+        let (handle, _) = mint_ref();
+        arm_sendto_select_for_test(&socket, &handle, owner);
+        assert_eq!(
+            bif_ps_cancel_3_inner(socket.clone(), atom("sendto"), handle.clone())
+                .expect("cancel sendto"),
+            ok()
+        );
+        assert_eq!(
+            bif_ps_cancel_3_inner(socket.clone(), atom("sendto"), handle).expect("repeat cancel"),
+            atom("not_found")
+        );
+
+        runtime.block_on(async { tokio::task::yield_now().await });
+        assert!(
+            inbox.drain().is_empty(),
+            "cancel left a late sendto notification"
+        );
+
+        let _ = bif_ps_close_1_inner(socket);
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn sendto_cancel_removes_writability_already_queued() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 63, 0, 0));
+        set_current_prim_socket_registry(registry);
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner.clone());
+
+        let socket = bound_udp_for_select_test();
+        let (handle, key) = mint_ref();
+        arm_sendto_select_for_test(&socket, &handle, owner);
+        let registration = get_slot(&socket)
+            .expect("slot")
+            .pending_send
+            .lock()
+            .expect("pending sendto")
+            .get(&key)
+            .cloned()
+            .expect("sendto registration");
+        runtime.block_on(async {
+            for _ in 0..100 {
+                if matches!(
+                    &*registration.state.lock().expect("sendto state"),
+                    SelectRegistrationState::NotificationQueued(_)
+                ) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            panic!("writability task did not queue sendto select");
+        });
+
+        assert_eq!(
+            bif_ps_cancel_3_inner(socket.clone(), atom("sendto"), handle)
+                .expect("cancel queued sendto"),
+            atom("select_sent")
+        );
+        assert!(
+            inbox.drain().is_empty(),
+            "queued sendto select survived cancellation"
+        );
+
+        let _ = bif_ps_close_1_inner(socket);
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn close_and_owner_cleanup_retire_pending_sendto() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 64, 0, 0));
+        set_current_prim_socket_registry(Arc::clone(&registry));
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner.clone());
+
+        let closed = bound_udp_for_select_test();
+        let (close_handle, _) = mint_ref();
+        arm_sendto_select_for_test(&closed, &close_handle, owner.clone());
+        assert_eq!(returned_term(bif_ps_close_1_inner(closed.clone())), ok());
+        let messages = inbox.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].to, owner);
+        assert_eq!(
+            messages[0].msg.as_term(),
+            &socket_async_msg(
+                &closed,
+                "abort",
+                Term::tuple(vec![close_handle, atom("closed")])
+            )
+        );
+
+        let cleaned = bound_udp_for_select_test();
+        let (cleanup_handle, _) = mint_ref();
+        arm_sendto_select_for_test(&cleaned, &cleanup_handle, owner.clone());
+        assert_eq!(registry.close_owned_by(&owner), 1);
+        assert!(get_slot(&cleaned).is_none());
+        runtime.block_on(async { tokio::task::yield_now().await });
+        assert!(
+            inbox.drain().is_empty(),
+            "owner cleanup emitted a sendto lifecycle notification"
         );
 
         async_bif::clear_current_pid();

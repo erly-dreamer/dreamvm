@@ -50,8 +50,8 @@ VM's `PrimSocketRegistry`.
 
 - A wait-bearing operation must never call `block_on` from a scheduler slot.
   Classic operations trap and park the calling process. `prim_socket`
-  `accept`, `connect`, `send`, `recv`, and `recvfrom` use nonblocking attempts
-  plus OTP-compatible select notifications.
+  `accept`, `connect`, `send`, `sendto`, `recv`, and `recvfrom` use nonblocking
+  attempts plus OTP-compatible select notifications.
 - Trap producers store their result before waking the scheduler. Term
   construction that depends on a process region happens after resume, not on a
   worker. The shared blocking-trap producer uses Tokio's blocking pool when a
@@ -145,17 +145,20 @@ Setters and getters operate on the live descriptor; unsupported or read-only
 setters return OTP's structured `invalid` error instead of reporting a
 no-effect success. `shutdown` applies `read`, `write`, and `read_write`
 half-closes synchronously to the live descriptor. `accept`, `connect`, `send`,
-`recv`, and `recvfrom` implement the select-handle protocol needed by blocking,
-deadline, and `nowait` calls in `socket.erl`. Stream sends preserve the unsent
-binary after a partial write and retry only after writability; cancellation
-does not write abandoned data. Partial stream receives preserve the bytes
-already read in the public result, and cancellation does not consume later
-data. Accept readiness does not dequeue a connection before the caller retries.
-Connect readiness leaves result verification to the caller's `connect/1`
-finalizer. Accept, connect, send, stream-receive, and `recvfrom` registrations
-can be canceled without leaving a select notification for the caller, while
-closing the socket sends the standard `{Handle, closed}` abort. Owner exit
-retires the same readiness tasks silently.
+`sendto`, `recv`, and `recvfrom` implement the select-handle protocol needed by
+blocking, deadline, and `nowait` calls in `socket.erl`. Stream sends preserve
+the unsent binary after a partial write and retry only after writability;
+cancellation does not write abandoned data. Datagram sends remain atomic and
+use the opaque continuation shape expected by `prim_socket:sendto/4`. Partial
+stream receives preserve the bytes already read in the public result, and
+cancellation does not consume later data. Accept readiness does not dequeue a
+connection before the caller retries. Connect readiness leaves result
+verification to the caller's `connect/1` finalizer. Accept, connect, stream and
+datagram send, stream receive, and `recvfrom` registrations can be canceled
+without leaving a select notification for the caller, while closing the socket
+sends the standard `{Handle, closed}` abort. Owner exit retires the same
+readiness tasks silently. DREAM's Unix host produces select notifications;
+completion notifications are the Windows IOCP contract and are not produced.
 
 ## Compatibility gaps
 
@@ -228,8 +231,10 @@ claims that the behavior is permanently out of scope.
   `invalid` socket-option error; capability queries advertise only the hosted
   subset. This includes commonly used options such as buffer sizing, linger,
   timeouts, multicast controls, and ancillary-data controls.
-- `sendto` traps to completion and does not honor all select/completion handle
-  modes.
+- An unbound datagram socket is not implicitly bound by its first `sendto`;
+  DREAM returns `einval` until the caller binds it, while OTP lets the host
+  choose a local address and port. Message flags are not yet advertised, and
+  non-empty flag lists are not guaranteed to affect the host send.
 - OTP serializes concurrent operations of the same class and queues other
   calling processes behind the current reader, writer, or acceptor. DREAM does
   not yet model those per-socket operation queues; concurrent readers can all
