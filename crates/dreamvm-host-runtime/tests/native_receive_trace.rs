@@ -8,6 +8,8 @@
 
 #![cfg(feature = "beam")]
 
+use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
+
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -296,7 +298,7 @@ impl GenServer for EchoGenServer {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
         let EtfTerm::Tuple(ref request) = call.request else {
             panic!("expected tagged TraceReq")
         };
@@ -308,11 +310,11 @@ impl GenServer for EchoGenServer {
         call.reply(EtfTerm::Integer(sequence as i32), state)
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
         CastReply::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
     }
 }

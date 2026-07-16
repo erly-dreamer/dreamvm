@@ -11,6 +11,8 @@
 //! running scheduler thread, both runtime-ownership modes serve calls, and
 //! concurrent starts produce independent VMs.
 
+use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
+
 use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
 use dreamvm_host_runtime::{ProcessSpec, ServiceSpec, ShutdownOutcome, SpawnError, Vm, VmConfig};
 use dreamvm_messaging::Request;
@@ -52,7 +54,7 @@ impl GenServer for Sum {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
         match &call.request {
             EtfTerm::Tuple(els)
                 if els.len() == 3
@@ -65,11 +67,11 @@ impl GenServer for Sum {
         }
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
         CastReply::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
     }
 }

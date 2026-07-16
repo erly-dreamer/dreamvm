@@ -21,24 +21,22 @@
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::{dream_to_etf_for_format, dream_to_etf_unindexed};
-use dreamvm_messaging::ReplyTo;
-use dreamvm_messaging::Request;
+use dreamvm_messaging::{IntoDest, ProcessEffectError, ReplyTo, Request};
 use dreamvm_nif::{ConvError, Decode, Encode, Inspect, OwnedTerm, TermRef, encode_owned_to_term};
 #[cfg(feature = "beam")]
 use dreamvm_nif::{ConvErrorKind, encode_to_term};
-use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender, SubstrateError};
+use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender, SubstrateError};
 use dreamvm_process::PidGenerator;
-#[cfg(feature = "beam")]
-use dreamvm_term::OffHeapTerm;
-use dreamvm_term::Term as DreamTerm;
+use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, GenServer, GenServerError, SysReply, SystemMessage};
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use tokio::runtime::Handle;
 
 use dreamvm_sched::Scheduler;
@@ -55,6 +53,155 @@ use crate::hibernate::Hibernate;
 // the codec would add. Re-exported so a `TypedGenServer` author names them
 // without a direct `erly-genserver-core` dependency.
 pub use erly_genserver_core::{CastReply, InfoReply};
+
+/// VM effects available while a typed service callback is running.
+///
+/// The context is borrowed for one callback. It cannot be cloned, sent to
+/// another thread, or retained in service state. Successful methods enqueue
+/// work on the service's ordered VM lane and return immediately. The scheduler
+/// may apply queued work before the callback returns, while effects queued
+/// through this context retain their enqueue order. Callback code never waits
+/// for scheduler acknowledgement.
+///
+/// ```compile_fail
+/// use dreamvm_host_runtime::ServiceContext;
+/// fn require_send<T: Send>() {}
+/// require_send::<ServiceContext<'static>>();
+/// ```
+///
+/// ```compile_fail
+/// use dreamvm_host_runtime::ServiceContext;
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<ServiceContext<'static>>();
+/// ```
+///
+/// ```compile_fail
+/// use dreamvm_host_runtime::ServiceContext;
+/// fn require_clone<T: Clone>() {}
+/// require_clone::<ServiceContext<'static>>();
+/// ```
+pub struct ServiceContext<'a> {
+    host_op_tx: &'a HostOpSender,
+    service_pid: &'a ErlPid,
+    _callback_scope: PhantomData<Rc<()>>,
+}
+
+impl std::fmt::Debug for ServiceContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceContext")
+            .field("self_pid", self.service_pid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> ServiceContext<'a> {
+    fn new(router: &'a TypedReplyRouter) -> Self {
+        Self {
+            host_op_tx: &router.host_op_tx,
+            service_pid: router
+                .service_pid
+                .as_ref()
+                .expect("typed callback context is bound before callbacks run"),
+            _callback_scope: PhantomData,
+        }
+    }
+
+    /// This service's BEAM pid.
+    pub fn self_pid(&self) -> &ErlPid {
+        self.service_pid
+    }
+
+    /// Queue a typed message to a pid or registered name.
+    ///
+    /// A successful return means the VM accepted the effect, not that the
+    /// recipient consumed it. Sending to a dead pid therefore succeeds, as it
+    /// does for BEAM's `!` operator.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::UnroutableDestination`] for `global` or
+    /// `via` destinations and [`ProcessEffectError::VmStopped`] after the VM
+    /// closes its effect lane.
+    pub fn send(
+        &mut self,
+        destination: impl IntoDest,
+        message: impl Encode,
+    ) -> Result<(), ProcessEffectError> {
+        crate::process_tier::send_from_process_home(
+            self.service_pid,
+            self.host_op_tx,
+            destination,
+            message,
+        )
+    }
+
+    /// Queue a typed message back to this service.
+    pub fn send_self(&mut self, message: impl Encode) -> Result<(), ProcessEffectError> {
+        self.send(self.service_pid, message)
+    }
+
+    /// Queue a one-shot timer that sends `{timeout, Ref, Message}`.
+    ///
+    /// The scheduler uses millisecond precision. A nonzero fractional
+    /// millisecond rounds up, so the timer cannot fire earlier than requested.
+    pub fn start_timer(
+        &mut self,
+        destination: impl IntoDest,
+        delay: Duration,
+        message: impl Encode,
+    ) -> Result<ErlRef, ProcessEffectError> {
+        self.arm_timer(destination, delay, message, true)
+    }
+
+    /// Queue a one-shot timer that sends the bare typed message.
+    pub fn send_after(
+        &mut self,
+        destination: impl IntoDest,
+        delay: Duration,
+        message: impl Encode,
+    ) -> Result<ErlRef, ProcessEffectError> {
+        self.arm_timer(destination, delay, message, false)
+    }
+
+    /// Queue cancellation of a timer.
+    ///
+    /// Cancellation is idempotent and enqueue-only. It does not wait for the
+    /// scheduler to report whether the timer remained active.
+    pub fn cancel_timer(&mut self, timer: &ErlRef) -> Result<(), ProcessEffectError> {
+        if timer.node() != self.service_pid.node() {
+            return Err(ProcessEffectError::RemoteUnsupported);
+        }
+        self.host_op_tx
+            .send(HostOp::CancelNativeTimer {
+                ref_: timer.clone(),
+                ack: None,
+            })
+            .map_err(|_| ProcessEffectError::VmStopped)
+    }
+
+    fn arm_timer(
+        &mut self,
+        destination: impl IntoDest,
+        delay: Duration,
+        message: impl Encode,
+        wrapped: bool,
+    ) -> Result<ErlRef, ProcessEffectError> {
+        let destination = crate::process_tier::timer_dest_to_term(self.service_pid, destination)?;
+        let reference = crate::process_tier::fresh_process_ref(self.service_pid.node());
+        self.host_op_tx
+            .send(HostOp::ArmNativeTimer {
+                ref_: reference.clone(),
+                dest: OffHeapTerm::detach(&destination),
+                after_ms: crate::process_tier::duration_to_relative_ms(delay),
+                msg: OffHeapTerm::detach(&encode_owned_to_term(message)),
+                wrapped,
+                deferred: false,
+                ack: None,
+            })
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        Ok(reference)
+    }
+}
 
 /// The result of handling a typed call.
 ///
@@ -341,7 +488,11 @@ impl Decode for NoMessage {
 )]
 pub trait HandleCall<R: Request> {
     /// Handle `request` and choose the reply action.
-    fn handle_call(&mut self, request: R) -> TypedCallReply<R::Reply>;
+    fn handle_call(
+        &mut self,
+        request: R,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<R::Reply>;
 }
 
 #[doc(hidden)]
@@ -373,7 +524,12 @@ pub enum TypedCallDispatch<S> {
 pub trait CallSet<S> {
     /// Dispatch a matched request, or retain the untouched service and reply
     /// context in [`TypedCallDispatch::Unmatched`].
-    fn dispatch(state: S, term: TermRef<'_>, reply: TypedReplyContext) -> TypedCallDispatch<S>;
+    fn dispatch(
+        state: S,
+        term: TermRef<'_>,
+        reply: TypedReplyContext,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallDispatch<S>;
 }
 
 /// One request followed by the remaining request set.
@@ -391,6 +547,7 @@ where
         mut state: S,
         term: TermRef<'_>,
         reply_context: TypedReplyContext,
+        context: &mut ServiceContext<'_>,
     ) -> TypedCallDispatch<S> {
         let request = match R::decode(term) {
             Ok(request) => request,
@@ -401,7 +558,7 @@ where
                 };
             }
         };
-        let reply = <S as HandleCall<R>>::handle_call(&mut state, request);
+        let reply = <S as HandleCall<R>>::handle_call(&mut state, request, context);
         dispatch_call_reply(reply, state, reply_context)
     }
 }
@@ -417,19 +574,25 @@ where
         mut state: S,
         term: TermRef<'_>,
         reply_context: TypedReplyContext,
+        context: &mut ServiceContext<'_>,
     ) -> TypedCallDispatch<S> {
         match Head::decode(term) {
             Ok(request) => {
-                let reply = <S as HandleCall<Head>>::handle_call(&mut state, request);
+                let reply = <S as HandleCall<Head>>::handle_call(&mut state, request, context);
                 dispatch_call_reply(reply, state, reply_context)
             }
-            Err(_) => Tail::dispatch(state, term, reply_context),
+            Err(_) => Tail::dispatch(state, term, reply_context, context),
         }
     }
 }
 
 impl<S> CallSet<S> for NoMessage {
-    fn dispatch(state: S, _term: TermRef<'_>, reply: TypedReplyContext) -> TypedCallDispatch<S> {
+    fn dispatch(
+        state: S,
+        _term: TermRef<'_>,
+        reply: TypedReplyContext,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedCallDispatch<S> {
         TypedCallDispatch::Unmatched { state, reply }
     }
 }
@@ -470,11 +633,20 @@ pub trait TypedGenServer: Send + Sized + 'static {
     /// The typed info protocol (decoded from a plain inbound message).
     type Info: Decode;
 
+    /// Run once after the service pid is live and before its first message.
+    ///
+    /// Use this callback to arm an initial timer or announce the service to
+    /// another process. Construction remains state-only, so a service cannot
+    /// retain scheduler ownership while it is being built.
+    fn started(&mut self, _context: &mut ServiceContext<'_>) -> TypedAction {
+        TypedAction::Continue
+    }
+
     /// Handle a decoded cast (fire-and-forget).
     ///
     /// The default drops the cast. Call-only services can pair it with
     /// [`NoMessage`] so this method is never reached.
-    fn handle_cast(&mut self, _msg: Self::Cast) -> TypedAction {
+    fn handle_cast(&mut self, _msg: Self::Cast, _context: &mut ServiceContext<'_>) -> TypedAction {
         TypedAction::Continue
     }
 
@@ -482,7 +654,7 @@ pub trait TypedGenServer: Send + Sized + 'static {
     ///
     /// The default drops the message. Call-only services can pair it with
     /// [`NoMessage`] so this method is never reached.
-    fn handle_info(&mut self, _msg: Self::Info) -> TypedAction {
+    fn handle_info(&mut self, _msg: Self::Info, _context: &mut ServiceContext<'_>) -> TypedAction {
         TypedAction::Continue
     }
 
@@ -492,7 +664,11 @@ pub trait TypedGenServer: Send + Sized + 'static {
     /// `gen_server:multi_call` alias tags. The default stops with the exact
     /// owned reason `{bad_call, Request}`, so a monitored caller receives a
     /// prompt DOWN instead of waiting for an unexplained timeout.
-    fn handle_foreign_call(&mut self, request: TermRef<'_>) -> TypedCallReply<OwnedTerm> {
+    fn handle_foreign_call(
+        &mut self,
+        request: TermRef<'_>,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<OwnedTerm> {
         let reason = DreamTerm::tuple2(
             DreamTerm::atom(Atom::known("bad_call")),
             request.raw().clone(),
@@ -505,14 +681,22 @@ pub trait TypedGenServer: Send + Sized + 'static {
     /// Handle a `$gen_cast` payload that did not decode as [`Self::Cast`].
     ///
     /// The default drops the cast and keeps serving messages.
-    fn handle_foreign_cast(&mut self, _message: TermRef<'_>) -> TypedAction {
+    fn handle_foreign_cast(
+        &mut self,
+        _message: TermRef<'_>,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedAction {
         TypedAction::Continue
     }
 
     /// Handle an info message that did not decode as [`Self::Info`].
     ///
     /// The default drops the message and keeps serving messages.
-    fn handle_foreign_info(&mut self, _message: TermRef<'_>) -> TypedAction {
+    fn handle_foreign_info(
+        &mut self,
+        _message: TermRef<'_>,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedAction {
         TypedAction::Continue
     }
 
@@ -662,6 +846,23 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
 
     fn bind_pid(state: &mut Self::State, pid: &ErlPid) {
         state.reply_router.service_pid = Some(pid.clone());
+    }
+
+    fn started(
+        tx: &mut DreamSubstrateTx,
+        timer: &mut ReceiveTimeout,
+        pid: &ErlPid,
+        state: Self::State,
+    ) -> Served<Self::State> {
+        let TypedState {
+            mut service,
+            reply_router,
+        } = state;
+        let action = {
+            let mut context = ServiceContext::new(&reply_router);
+            service.started(&mut context)
+        };
+        apply_action(tx, timer, pid, reply_router, service, action)
     }
 
     fn run_continue(
@@ -1097,29 +1298,48 @@ fn serve_typed<T: TypedGenServer>(
                 router: reply_router.clone(),
                 reply_to,
             };
-            let dispatch = match T::Calls::dispatch(service, TermRef::new(&request), context) {
-                TypedCallDispatch::Unmatched {
-                    state: mut foreign,
-                    reply: context,
-                } => {
-                    let reply = foreign.handle_foreign_call(TermRef::new(&request));
-                    dispatch_call_reply(reply, foreign, context)
+            let dispatch = {
+                let mut callback_context = ServiceContext::new(&reply_router);
+                match T::Calls::dispatch(
+                    service,
+                    TermRef::new(&request),
+                    context,
+                    &mut callback_context,
+                ) {
+                    TypedCallDispatch::Unmatched {
+                        state: mut foreign,
+                        reply: context,
+                    } => {
+                        let reply = foreign
+                            .handle_foreign_call(TermRef::new(&request), &mut callback_context);
+                        dispatch_call_reply(reply, foreign, context)
+                    }
+                    dispatch => dispatch,
                 }
-                dispatch => dispatch,
             };
             apply_call_dispatch(tx, timer, pid, reply_router, dispatch)
         }
         TypedInbound::Cast(message) => {
-            let action = match T::Cast::decode(TermRef::new(&message)) {
-                Ok(message) => service.handle_cast(message),
-                Err(_) => service.handle_foreign_cast(TermRef::new(&message)),
+            let action = {
+                let mut callback_context = ServiceContext::new(&reply_router);
+                match T::Cast::decode(TermRef::new(&message)) {
+                    Ok(message) => service.handle_cast(message, &mut callback_context),
+                    Err(_) => {
+                        service.handle_foreign_cast(TermRef::new(&message), &mut callback_context)
+                    }
+                }
             };
             apply_action(tx, timer, pid, reply_router, service, action)
         }
         TypedInbound::Info(message) => {
-            let action = match T::Info::decode(TermRef::new(&message)) {
-                Ok(message) => service.handle_info(message),
-                Err(_) => service.handle_foreign_info(TermRef::new(&message)),
+            let action = {
+                let mut callback_context = ServiceContext::new(&reply_router);
+                match T::Info::decode(TermRef::new(&message)) {
+                    Ok(message) => service.handle_info(message, &mut callback_context),
+                    Err(_) => {
+                        service.handle_foreign_info(TermRef::new(&message), &mut callback_context)
+                    }
+                }
             };
             apply_action(tx, timer, pid, reply_router, service, action)
         }

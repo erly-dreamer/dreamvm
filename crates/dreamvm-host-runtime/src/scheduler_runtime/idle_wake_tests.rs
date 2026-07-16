@@ -1,3 +1,5 @@
+use crate::ServiceContext as SvcCtx;
+
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -39,7 +41,7 @@ impl TypedGenServer for DelayedReply {
 }
 
 impl HandleCall<Ping> for DelayedReply {
-    fn handle_call(&mut self, _request: Ping) -> TypedCallReply<i64> {
+    fn handle_call(&mut self, _request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
         self.entered.send(()).expect("test observes callback entry");
         let (released, ready) = &*self.release;
         let mut released = released.lock().expect("release mutex poisoned");

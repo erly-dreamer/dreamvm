@@ -190,7 +190,11 @@ impl TypedGenServer for Counter {
 }
 
 impl HandleCall<GetCount> for Counter {
-    fn handle_call(&mut self, _request: GetCount) -> TypedCallReply<u64> {
+    fn handle_call(
+        &mut self,
+        _request: GetCount,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<u64> {
         TypedCallReply::Reply(self.state.count)
     }
 }

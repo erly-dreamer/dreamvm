@@ -1,3 +1,7 @@
+use sdk::process::ServiceContext as SvcCtx;
+
+use sdk::process::raw::Context as Ctx;
+
 use sdk::prelude::*;
 use sdk::bif::{CancelToken, EnvOps, Exception, Term, bif};
 use sdk::codec::{
@@ -1180,7 +1184,7 @@ impl TypedGenServer for Counter {
 }
 
 impl HandleCall<Ping> for Counter {
-    fn handle_call(&mut self, request: Ping) -> TypedCallReply<Pong> {
+    fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong> {
         self.calls += 1;
         TypedCallReply::Reply(Pong {
             sequence: request.sequence,
@@ -1204,7 +1208,7 @@ impl TypedGenServer for PanickingTerminate {
 
 #[cfg(test)]
 impl HandleCall<Ping> for PanickingTerminate {
-    fn handle_call(&mut self, request: Ping) -> TypedCallReply<Pong> {
+    fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong> {
         TypedCallReply::stop(
             Pong {
                 sequence: request.sequence,
@@ -1250,7 +1254,7 @@ impl GenServer for RawPlanner {
         }
     }
 
-    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
         let EtfTerm::Tuple(elements) = &call.request else {
             return call.reply(EtfTerm::Atom(atom("bad_request")), state);
         };
@@ -1274,11 +1278,11 @@ impl GenServer for RawPlanner {
         call.reply(EtfTerm::Integer(reply), next)
     }
 
-    fn handle_cast(state: Self::State, _message: EtfTerm) -> CastReply<Self::State> {
+    fn handle_cast(state: Self::State, _message: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
         CastReply::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _message: EtfTerm) -> InfoReply<Self::State> {
+    fn handle_info(state: Self::State, _message: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
     }
 }

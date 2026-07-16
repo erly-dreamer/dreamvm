@@ -28,6 +28,10 @@
 
 #![allow(missing_docs)]
 
+use dreamvm_native::process::ServiceContext as SvcCtx;
+
+use dreamvm_native::process::raw::Context as Ctx;
+
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -136,7 +140,11 @@ impl TypedGenServer for EchoService {
 }
 
 impl HandleCall<BoundaryCall> for EchoService {
-    fn handle_call(&mut self, request: BoundaryCall) -> TypedCallReply<BoundaryReply> {
+    fn handle_call(
+        &mut self,
+        request: BoundaryCall,
+        _: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<BoundaryReply> {
         TypedCallReply::Reply(reply_for(request))
     }
 }
@@ -150,18 +158,18 @@ impl GenServer for RawEchoService {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
         // BoundaryCall and BoundaryReply intentionally have the same wire
         // shape. Returning the request by value is the least-work raw ETF echo
         // and leaves the host boundary conversions visible in this row.
         call.echo(state)
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
         CastReply::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
     }
 }

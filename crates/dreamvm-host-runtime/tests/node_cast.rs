@@ -1,5 +1,7 @@
 //! Rust-facing gen_server casts use the ordinary destination and ingress path.
 
+use dreamvm_host_runtime::ServiceContext as SvcCtx;
+
 use std::time::Duration;
 
 #[cfg(feature = "beam")]
@@ -52,30 +54,38 @@ impl TypedGenServer for ChannelCounter {
     type Cast = Bump;
     type Info = Bump;
 
-    fn handle_cast(&mut self, message: Bump) -> TypedAction {
+    fn handle_cast(&mut self, message: Bump, _: &mut SvcCtx<'_>) -> TypedAction {
         self.casts += message.0;
         TypedAction::Continue
     }
 
-    fn handle_info(&mut self, message: Bump) -> TypedAction {
+    fn handle_info(&mut self, message: Bump, _: &mut SvcCtx<'_>) -> TypedAction {
         self.infos += message.0;
         TypedAction::Continue
     }
 
-    fn handle_foreign_cast(&mut self, _term: TermRef<'_>) -> TypedAction {
+    fn handle_foreign_cast(&mut self, _term: TermRef<'_>, _: &mut SvcCtx<'_>) -> TypedAction {
         self.foreign_casts += 1;
         TypedAction::Continue
     }
 }
 
 impl HandleCall<ChannelCounts> for ChannelCounter {
-    fn handle_call(&mut self, _request: ChannelCounts) -> TypedCallReply<(i64, i64, i64)> {
+    fn handle_call(
+        &mut self,
+        _request: ChannelCounts,
+        _: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<(i64, i64, i64)> {
         TypedCallReply::Reply((self.casts, self.infos, self.foreign_casts))
     }
 }
 
 impl HandleCall<StopChannelCounter> for ChannelCounter {
-    fn handle_call(&mut self, _request: StopChannelCounter) -> TypedCallReply<i64> {
+    fn handle_call(
+        &mut self,
+        _request: StopChannelCounter,
+        _: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<i64> {
         TypedCallReply::stop(0, Atom::known("normal"))
     }
 }

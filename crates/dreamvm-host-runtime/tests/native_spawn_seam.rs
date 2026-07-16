@@ -12,6 +12,8 @@
 
 #![cfg(feature = "beam")]
 
+use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
+
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -61,7 +63,7 @@ impl GenServer for Planner {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
         let reply_term = match &call.request {
             EtfTerm::Atom(a) if a.as_str() == "ping" => EtfTerm::Atom(atom("pong")),
             _ => EtfTerm::Atom(atom("bad_request")),
@@ -69,11 +71,11 @@ impl GenServer for Planner {
         call.reply(reply_term, state)
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
         CastReply::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
     }
 }

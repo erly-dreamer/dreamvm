@@ -1,5 +1,9 @@
 //! One-dependency consumer for DREAM's native process capability.
 
+use sdk::process::ServiceContext as SvcCtx;
+
+use sdk::process::raw::Context as Ctx;
+
 use sdk::embed::BootError;
 use sdk::prelude::*;
 use sdk::process::{
@@ -108,7 +112,7 @@ impl TypedGenServer for Echo {
 }
 
 impl HandleCall<Ping> for Echo {
-    fn handle_call(&mut self, request: Ping) -> TypedCallReply<Pong> {
+    fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong> {
         TypedCallReply::Reply(Pong {
             sequence: request.sequence,
         })
@@ -257,13 +261,13 @@ mod tests {
     }
 
     impl HandleCall<Generation> for RestartingEcho {
-        fn handle_call(&mut self, _call: Generation) -> TypedCallReply<u64> {
+        fn handle_call(&mut self, _call: Generation, _: &mut SvcCtx<'_>) -> TypedCallReply<u64> {
             TypedCallReply::Reply(self.generation)
         }
     }
 
     impl HandleCall<Restart> for RestartingEcho {
-        fn handle_call(&mut self, _call: Restart) -> TypedCallReply<bool> {
+        fn handle_call(&mut self, _call: Restart, _: &mut SvcCtx<'_>) -> TypedCallReply<bool> {
             TypedCallReply::stop(true, atom("restart_requested"))
         }
     }
@@ -285,7 +289,7 @@ mod tests {
     }
 
     impl HandleCall<Ping> for HibernatingEcho {
-        fn handle_call(&mut self, request: Ping) -> TypedCallReply<Pong> {
+        fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong> {
             TypedCallReply::Reply(Pong {
                 sequence: request.sequence,
             })
@@ -331,16 +335,17 @@ mod tests {
         fn handle_call(
             state: Self::State,
             call: Call,
+            _: &mut Ctx<'_>,
         ) -> CallReply<Self::State> {
             let next = state + 1;
             call.reply(EtfTerm::Integer(i32::try_from(next).expect("test value fits in ETF")), next)
         }
 
-        fn handle_cast(state: Self::State, _message: EtfTerm) -> CastReply<Self::State> {
+        fn handle_cast(state: Self::State, _message: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
             CastReply::Continue { state }
         }
 
-        fn handle_info(state: Self::State, _message: EtfTerm) -> InfoReply<Self::State> {
+        fn handle_info(state: Self::State, _message: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
             InfoReply::Continue { state }
         }
     }

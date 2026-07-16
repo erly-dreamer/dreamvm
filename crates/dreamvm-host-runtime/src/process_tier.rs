@@ -229,13 +229,16 @@ impl RustProcess for TaskBridge {
     }
 }
 
-fn fresh_process_ref(node: &Atom) -> ErlRef {
+pub(crate) fn fresh_process_ref(node: &Atom) -> ErlRef {
     let (low, high) = ref_counter_words(next_ref_counter());
     ErlRef::new(node.clone(), 0, &[low, high, 0])
         .expect("fresh process monitor ref uses valid words")
 }
 
-fn timer_dest_to_term(from: &ErlPid, dest: impl IntoDest) -> Result<Term, ProcessEffectError> {
+pub(crate) fn timer_dest_to_term(
+    from: &ErlPid,
+    dest: impl IntoDest,
+) -> Result<Term, ProcessEffectError> {
     match dest.into_dest() {
         Dest::Pid(pid) if pid.node() == from.node() => Ok(Term::pid(DreamPid::new(pid))),
         Dest::Name(name) => Ok(Term::atom(name)),
@@ -789,7 +792,7 @@ mod async_effect_cancellation_tests {
     }
 }
 
-fn send_from_process_home(
+pub(crate) fn send_from_process_home(
     from: &ErlPid,
     host_op_tx: &HostOpSender,
     dest: impl IntoDest,

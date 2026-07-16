@@ -10,7 +10,7 @@ not keep resolved items.
 
 ## Missing runtime mechanisms
 
-### `os_mon` services need a VM-bound effect context
+### `os_mon` needs its observable services
 
 DREAM currently starts `os_mon_sup` with no children and intercepts supported
 `cpu_sup`, `memsup`, and `disksup` metric calls. This keeps monitoring clients
@@ -27,14 +27,11 @@ should remain ordinary BEAM clients of those registered services. Emulating the
 private C-port and shell protocols is unnecessary; matching their observable
 service behavior is required.
 
-Before adding the services, the registered raw `GenServer` API needs a
-VM-bound effect context that can send messages and arm explicit timers without
-handing scheduler-owned state to callbacks. Its current callbacks receive
-state and messages, while their timeout actions are receive timeouts that reset
-when ordinary messages arrive. Substituting those timeouts would change OTP's
-periodic-check cadence, and callback intercepts around placeholder BEAM
-gen_servers would split state from direct calls, `sys`, upgrades, and
-termination.
+Raw and typed hosted services now receive a callback-scoped VM effect context
+for sends and explicit timers. The remaining work is to implement the three
+observable services with that context. Their periodic checks must use explicit
+timers rather than receive timeouts, which reset when an ordinary message
+arrives.
 
 Close this issue with differential coverage for registered names and
 `supervisor:which_children/1`, cached reads, interval changes, alarm
@@ -44,6 +41,24 @@ covers application startup and metric shapes only.
 
 Owner: native service runtime and `os_mon` compatibility in the
 [interop buildout](../process/backlog.md#1-the-interop-buildout).
+
+### Hosted-service termination needs a completion fence
+
+A normal hosted-service exit currently removes the process and publishes its
+`DOWN` before the drive task is guaranteed to finish `terminate`. A termination
+callback therefore cannot promise that cleanup messages or timer cancellations
+are ordered before observers see the process exit.
+
+Graceful exit needs two phases. Mark the process exiting and deliver its final
+event first; after `terminate` returns, enqueue its cleanup effects and a final
+completion operation on the same host-effect lane. Only that completion should
+remove the process and publish links and monitors. Untrappable kills, callback
+panics, and process-isolation escape paths still need an immediate teardown
+path. Until this fence exists, callback effect contexts are deliberately absent
+from `terminate`.
+
+Owner: hosted-service lifecycle in `dreamvm-host-runtime` and
+`dreamvm-sched`.
 
 ### Assembly is not hermetic; development coverage is incomplete
 

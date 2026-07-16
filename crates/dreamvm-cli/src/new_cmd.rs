@@ -579,7 +579,11 @@ impl TypedGenServer for Counter {
 }
 
 impl HandleCall<CounterCall> for Counter {
-    fn handle_call(&mut self, request: CounterCall) -> TypedCallReply<CounterReply> {
+    fn handle_call(
+        &mut self,
+        request: CounterCall,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<CounterReply> {
         let CounterCall::Increment(by) = request;
         self.0 += by;
         TypedCallReply::Reply(CounterReply::Count(self.0))

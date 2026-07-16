@@ -399,6 +399,13 @@ pub(crate) trait HostedDriver: Send + 'static {
 
     fn bind_pid(_state: &mut Self::State, _pid: &ErlPid) {}
 
+    fn started(
+        tx: &mut DreamSubstrateTx,
+        timer: &mut ReceiveTimeout,
+        pid: &ErlPid,
+        state: Self::State,
+    ) -> Served<Self::State>;
+
     fn run_continue(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
@@ -596,7 +603,11 @@ impl<G: RawGenServer> GenServer for FacadeAdapter<G> {
         state: Self::State,
         msg: EtfTerm,
     ) -> erly_genserver_core::ContinueReply<Self::State> {
-        map_continue_reply(G::handle_continue(state.inner, msg), state.reply_router)
+        let reply = {
+            let mut context = raw::Context::new(&state.reply_router);
+            G::handle_continue(state.inner, msg, &mut context)
+        };
+        map_continue_reply(reply, state.reply_router)
     }
 
     fn handle_call(
@@ -610,21 +621,33 @@ impl<G: RawGenServer> GenServer for FacadeAdapter<G> {
         state: Self::State,
         msg: EtfTerm,
     ) -> erly_genserver_core::CastReply<Self::State> {
-        map_cast_reply(G::handle_cast(state.inner, msg), state.reply_router)
+        let reply = {
+            let mut context = raw::Context::new(&state.reply_router);
+            G::handle_cast(state.inner, msg, &mut context)
+        };
+        map_cast_reply(reply, state.reply_router)
     }
 
     fn handle_info(
         state: Self::State,
         msg: EtfTerm,
     ) -> erly_genserver_core::InfoReply<Self::State> {
-        map_info_reply(G::handle_info(state.inner, msg), state.reply_router)
+        let reply = {
+            let mut context = raw::Context::new(&state.reply_router);
+            G::handle_info(state.inner, msg, &mut context)
+        };
+        map_info_reply(reply, state.reply_router)
     }
 
     fn handle_sys(
         state: Self::State,
         message: erly_genserver_core::SystemMessage,
     ) -> erly_genserver_core::SysReply<Self::State> {
-        map_sys_reply(G::handle_sys(state.inner, message), state.reply_router)
+        let reply = {
+            let mut context = raw::Context::new(&state.reply_router);
+            G::handle_sys(state.inner, message, &mut context)
+        };
+        map_sys_reply(reply, state.reply_router)
     }
 
     fn trap_exit() -> bool {
@@ -661,6 +684,15 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
 
     fn bind_pid(state: &mut Self::State, pid: &ErlPid) {
         state.reply_router.bind_pid(pid);
+    }
+
+    fn started(
+        _tx: &mut DreamSubstrateTx,
+        _timer: &mut ReceiveTimeout,
+        _pid: &ErlPid,
+        state: Self::State,
+    ) -> Served<Self::State> {
+        Served::Continue(state)
     }
 
     fn run_continue(
@@ -1313,6 +1345,11 @@ async fn drive<D: HostedDriver>(
     );
     let mut timer = ReceiveTimeout::new();
 
+    state = match D::started(&mut tx, &mut timer, &pid, state) {
+        Served::Continue(next) | Served::Hibernate(next) => next,
+        Served::Stopped => return,
+    };
+
     // OTP `{ok, State, {continue, C}}`: run the init continue chain BEFORE
     // arming the init timeout and BEFORE the first mailbox message.
     if let Some(cont) = init_continue {
@@ -1387,7 +1424,7 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     pid: ErlPid,
-    mut state: D::State,
+    state: D::State,
     init_timeout: Timeout,
     init_continue: Option<EtfTerm>,
     hibernate_after: HibernateAfter,
@@ -1400,7 +1437,11 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
     );
     let mut timer = ReceiveTimeout::new();
 
-    let mut hibernate_now = false;
+    let (mut state, mut hibernate_now) = match D::started(&mut tx, &mut timer, &pid, state) {
+        Served::Continue(next) => (next, false),
+        Served::Hibernate(next) => (next, true),
+        Served::Stopped => return,
+    };
     if let Some(cont) = init_continue {
         match D::run_continue(&mut tx, &mut timer, &pid, state, cont) {
             ContinueControl::Continue(next) => state = next,
@@ -1593,8 +1634,12 @@ fn serve_one_facade<G: RawGenServer>(
         request,
         reply_to: raw::ReplyTo::new(&state.reply_router, reply_to),
     };
+    let reply = {
+        let mut context = raw::Context::new(&state.reply_router);
+        G::handle_call(state.inner, call, &mut context)
+    };
     let reply_router = state.reply_router;
-    match G::handle_call(state.inner, call) {
+    match reply {
         raw::CallReply::Reply(reply) => {
             if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
             {

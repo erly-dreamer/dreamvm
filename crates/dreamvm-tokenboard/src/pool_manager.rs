@@ -33,6 +33,8 @@
 //! the ones a hand-written Erlang clause would read: a unit variant is a bare
 //! atom (`:stats`), a tuple variant is a tagged tuple (`{:reserve, Bytes}`).
 
+use dreamvm_host_runtime::ServiceContext as SvcCtx;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -149,26 +151,10 @@ impl PoolManager {
             idle_timeouts: 0,
         })
     }
-}
 
-impl TypedGenServer for PoolManager {
-    type Calls = PoolCall;
-    type Cast = PoolCast;
-    type Info = PoolInfo;
-
-    fn handle_cast(&mut self, msg: PoolCast) -> TypedAction {
-        let PoolCast::Reset = msg;
-        self.in_use = 0;
-        self.jobs_admitted = 0;
-        TypedAction::Continue
-    }
-
-    fn handle_info(&mut self, msg: PoolInfo) -> TypedAction {
+    fn apply_info(&mut self, msg: PoolInfo) -> TypedAction {
         match msg {
             PoolInfo::Ping => TypedAction::Continue,
-
-            // A Rust-armed `Env::send_after` fired. Take the leaked slot back
-            // and arm OTP's `{noreply, State, Timeout}` receive timeout.
             PoolInfo::Reap => {
                 self.in_use = (self.in_use - 1).max(0);
                 self.reaped += 1;
@@ -176,9 +162,6 @@ impl TypedGenServer for PoolManager {
                     after: IDLE_TIMEOUT,
                 }
             }
-
-            // Count the receive timeout without re-arming it. Re-arming here
-            // would leave a 10 Hz heartbeat running while the service is idle.
             PoolInfo::Timeout => {
                 self.idle_timeouts += 1;
                 TypedAction::Continue
@@ -186,30 +169,11 @@ impl TypedGenServer for PoolManager {
         }
     }
 
-    /// Keep the demo's public call endpoint open without turning an unknown
-    /// request into a service crash. Casts and info use the default drop policy.
-    fn handle_foreign_call(&mut self, request: TermRef<'_>) -> TypedCallReply<OwnedTerm> {
-        let reason = DreamTerm::tuple2(
-            DreamTerm::atom(Atom::known("bad_call")),
-            request.raw().clone(),
-        );
-        let reply = DreamTerm::tuple2(DreamTerm::atom(Atom::known("error")), reason);
-        TypedCallReply::Reply(OwnedTerm::from_raw(&reply))
-    }
-}
-
-impl HandleCall<PoolCall> for PoolManager {
-    fn handle_call(&mut self, request: PoolCall) -> TypedCallReply<PoolReply> {
+    fn apply_call(&mut self, request: PoolCall) -> TypedCallReply<PoolReply> {
         match request {
-            // A refusal is a reply, not an exception: the
-            // caller is not wrong to ask, and OTP services answer "no" rather
-            // than killing their caller for asking at a busy moment.
             PoolCall::Reserve(_bytes) if self.in_use >= self.capacity => {
                 TypedCallReply::Reply(PoolReply::AtCapacity)
             }
-            // An admitted document arms the service's receive-timeout: OTP's
-            // `{reply, R, S, Timeout}`. A slot is out in the world now, so the
-            // service wants to notice if the world goes quiet.
             PoolCall::Reserve(_bytes) => {
                 self.in_use += 1;
                 self.jobs_admitted += 1;
@@ -232,6 +196,44 @@ impl HandleCall<PoolCall> for PoolManager {
                 TypedCallReply::Reply(PoolReply::Timers(self.reaped, self.idle_timeouts))
             }
         }
+    }
+}
+
+impl TypedGenServer for PoolManager {
+    type Calls = PoolCall;
+    type Cast = PoolCast;
+    type Info = PoolInfo;
+
+    fn handle_cast(&mut self, msg: PoolCast, _: &mut SvcCtx<'_>) -> TypedAction {
+        let PoolCast::Reset = msg;
+        self.in_use = 0;
+        self.jobs_admitted = 0;
+        TypedAction::Continue
+    }
+
+    fn handle_info(&mut self, msg: PoolInfo, _: &mut SvcCtx<'_>) -> TypedAction {
+        self.apply_info(msg)
+    }
+
+    /// Keep the demo's public call endpoint open without turning an unknown
+    /// request into a service crash. Casts and info use the default drop policy.
+    fn handle_foreign_call(
+        &mut self,
+        request: TermRef<'_>,
+        _: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<OwnedTerm> {
+        let reason = DreamTerm::tuple2(
+            DreamTerm::atom(Atom::known("bad_call")),
+            request.raw().clone(),
+        );
+        let reply = DreamTerm::tuple2(DreamTerm::atom(Atom::known("error")), reason);
+        TypedCallReply::Reply(OwnedTerm::from_raw(&reply))
+    }
+}
+
+impl HandleCall<PoolCall> for PoolManager {
+    fn handle_call(&mut self, request: PoolCall, _: &mut SvcCtx<'_>) -> TypedCallReply<PoolReply> {
+        self.apply_call(request)
     }
 }
 
@@ -272,7 +274,7 @@ mod tests {
         let mut manager = manager(2_i64);
         assert_eq!(manager.capacity, 2, "capacity comes from the init argument");
 
-        match manager.handle_call(PoolCall::Reserve(1)) {
+        match manager.apply_call(PoolCall::Reserve(1)) {
             TypedCallReply::ReplyTimeout {
                 reply: PoolReply::Reserved(n),
                 ..
@@ -282,7 +284,7 @@ mod tests {
             _ => panic!("the first document must be admitted"),
         }
 
-        match manager.handle_call(PoolCall::Reserve(1)) {
+        match manager.apply_call(PoolCall::Reserve(1)) {
             TypedCallReply::ReplyTimeout {
                 reply: PoolReply::Reserved(n),
                 ..
@@ -292,7 +294,7 @@ mod tests {
             _ => panic!("the second document must be admitted"),
         }
 
-        match manager.handle_call(PoolCall::Reserve(1)) {
+        match manager.apply_call(PoolCall::Reserve(1)) {
             TypedCallReply::Reply(PoolReply::AtCapacity) => {}
             _ => panic!("the third document must be refused at capacity"),
         }
@@ -302,17 +304,17 @@ mod tests {
     #[test]
     fn releasing_a_slot_admits_the_next_document() {
         let mut manager = manager(1_i64);
-        match manager.handle_call(PoolCall::Reserve(1)) {
+        match manager.apply_call(PoolCall::Reserve(1)) {
             TypedCallReply::ReplyTimeout { .. } => {}
             _ => unreachable!(),
         }
-        match manager.handle_call(PoolCall::Release) {
+        match manager.apply_call(PoolCall::Release) {
             TypedCallReply::Reply(PoolReply::Released(n)) => {
                 assert_eq!(n, 0, "the slot came back");
             }
             _ => panic!("release must answer"),
         }
-        match manager.handle_call(PoolCall::Reserve(1)) {
+        match manager.apply_call(PoolCall::Reserve(1)) {
             TypedCallReply::ReplyTimeout {
                 reply: PoolReply::Reserved(_),
                 ..
@@ -345,7 +347,7 @@ mod tests {
     #[test]
     fn a_reap_reclaims_the_leaked_slot_and_arms_the_receive_timeout() {
         let mut manager = manager(1_i64);
-        match manager.handle_call(PoolCall::Reserve(1)) {
+        match manager.apply_call(PoolCall::Reserve(1)) {
             // An admitted document arms the timeout: `{reply, R, S, Timeout}`.
             TypedCallReply::ReplyTimeout {
                 reply: PoolReply::Reserved(_),
@@ -357,7 +359,7 @@ mod tests {
         }
         assert_eq!(manager.in_use, 1, "the slot is out in the world");
 
-        match manager.handle_info(PoolInfo::Reap) {
+        match manager.apply_info(PoolInfo::Reap) {
             TypedAction::ContinueTimeout { after } => {
                 assert_eq!(manager.in_use, 0, "the reap timer took the slot back");
                 assert_eq!(manager.reaped, 1);
@@ -370,10 +372,10 @@ mod tests {
     #[test]
     fn a_fired_receive_timeout_is_counted_and_does_not_re_arm() {
         let mut manager = manager(Vec::<i64>::new());
-        match manager.handle_info(PoolInfo::Timeout) {
+        match manager.apply_info(PoolInfo::Timeout) {
             TypedAction::Continue => {
                 assert_eq!(manager.idle_timeouts, 1);
-                match manager.handle_call(PoolCall::Timers) {
+                match manager.apply_call(PoolCall::Timers) {
                     TypedCallReply::Reply(PoolReply::Timers(reaped, idle)) => {
                         assert_eq!((reaped, idle), (0, 1), "counters report fired timers");
                     }

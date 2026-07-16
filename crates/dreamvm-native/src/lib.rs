@@ -52,7 +52,11 @@
 //! }
 //!
 //! impl HandleCall<Add> for Calculator {
-//!     fn handle_call(&mut self, request: Add) -> TypedCallReply<i64> {
+//!     fn handle_call(
+//!         &mut self,
+//!         request: Add,
+//!         _context: &mut ServiceContext<'_>,
+//!     ) -> TypedCallReply<i64> {
 //!         TypedCallReply::Reply(request.left + request.right)
 //!     }
 //! }
@@ -622,11 +626,11 @@ pub mod process {
         NoMessage, Node, NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError,
         PendingWorkLimits, ProcessEffectError, ProcessHandle, ProcessHome, ProcessMonitor,
         ProcessSpec, RecvTimeout, RegisteredNameOwner, ResolveError, RestartType, SendError,
-        ServiceSpec, ServiceStart, Shutdown, SpawnError, SpecError, SupervisorChild,
-        SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
-        SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
-        ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer,
-        TypedHibernate, WaitError, calls,
+        ServiceContext, ServiceSpec, ServiceStart, Shutdown, SpawnError, SpecError,
+        SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
+        SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStartError,
+        SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction, TypedCallReply,
+        TypedDeferredReply, TypedGenServer, TypedHibernate, WaitError, calls,
     };
 
     /// A reusable specification for a process hosted on a Tokio task.
@@ -663,8 +667,8 @@ pub mod process {
     /// representation.
     pub mod raw {
         pub use dreamvm_host_runtime::raw_gen_server::{
-            Call, CallReply, CastReply, ContinueReply, GenServer, Hibernate, InfoReply, ReplyError,
-            ReplyTo, SysReply, SystemMessage, TermConversionError, Timeout,
+            Call, CallReply, CastReply, Context, ContinueReply, EffectError, GenServer, Hibernate,
+            InfoReply, ReplyError, ReplyTo, SysReply, SystemMessage, TermConversionError, Timeout,
         };
         #[cfg(feature = "beam")]
         pub use dreamvm_host_runtime::{
@@ -854,7 +858,7 @@ pub mod prelude {
     pub use crate::messaging::{Delivery, Request};
     pub use crate::process::{
         Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, PendingWorkLimits, Pid,
-        ProcessHandle, ProcessSpec, ServiceSpec, TypedAction, TypedCallReply, TypedGenServer, atom,
-        calls,
+        ProcessHandle, ProcessSpec, ServiceContext, ServiceSpec, TypedAction, TypedCallReply,
+        TypedGenServer, atom, calls,
     };
 }

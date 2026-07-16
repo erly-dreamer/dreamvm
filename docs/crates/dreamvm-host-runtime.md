@@ -178,6 +178,15 @@ effects. An explicit query channel covers the small set of authoritative reads
 that cannot be answered from host-owned state. An idle scheduler is notified
 when new effects arrive.
 
+Raw and typed gen-server callbacks receive a borrowed effect context after the
+service pid is live. It exposes that pid, sends, and explicit one-shot timers
+without lending the callback a scheduler, substrate handle, or runtime handle.
+Each operation queues directly on the service's ordered `HostOp` lane and never
+waits for scheduler acknowledgement. The context is neither cloneable nor
+`Send`/`Sync`, so service state and detached work cannot retain it. Raw `init`
+and typed constructors remain state-only; raw `handle_continue` and typed
+`started` provide the first context-aware callback before mailbox delivery.
+
 Every adapter-side termination, including setup rollback and supervisor stop,
 uses the scheduler's owner-aware termination seam. Adapters may inspect or
 mutate a process table while running inside a child-spawn closure, but do not

@@ -10,6 +10,8 @@
 
 #![cfg(feature = "beam")]
 
+use dreamvm_host_runtime::ServiceContext as SvcCtx;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -139,7 +141,7 @@ impl TypedGenServer for EchoOwnedService {
 }
 
 impl HandleCall<EchoOwned> for EchoOwnedService {
-    fn handle_call(&mut self, request: EchoOwned) -> TypedCallReply<OwnedTerm> {
+    fn handle_call(&mut self, request: EchoOwned, _: &mut SvcCtx<'_>) -> TypedCallReply<OwnedTerm> {
         TypedCallReply::Reply(request.0)
     }
 }
@@ -169,30 +171,38 @@ impl TypedGenServer for Calc {
     type Cast = NoMessage;
     type Info = NoMessage;
 
-    fn handle_foreign_call(&mut self, _term: TermRef<'_>) -> TypedCallReply<OwnedTerm> {
+    fn handle_foreign_call(
+        &mut self,
+        _term: TermRef<'_>,
+        _: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<OwnedTerm> {
         self.foreign_count += 1;
         TypedCallReply::Reply(OwnedTerm::encode_owned(atom("unsupported_call")))
     }
 
-    fn handle_foreign_cast(&mut self, _term: TermRef<'_>) -> TypedAction {
+    fn handle_foreign_cast(&mut self, _term: TermRef<'_>, _: &mut SvcCtx<'_>) -> TypedAction {
         self.foreign_count += 1;
         TypedAction::Continue
     }
 
-    fn handle_foreign_info(&mut self, _term: TermRef<'_>) -> TypedAction {
+    fn handle_foreign_info(&mut self, _term: TermRef<'_>, _: &mut SvcCtx<'_>) -> TypedAction {
         self.foreign_count += 1;
         TypedAction::Continue
     }
 }
 
 impl HandleCall<Add> for Calc {
-    fn handle_call(&mut self, req: Add) -> TypedCallReply<(i64, i64)> {
+    fn handle_call(&mut self, req: Add, _: &mut SvcCtx<'_>) -> TypedCallReply<(i64, i64)> {
         TypedCallReply::Reply((req.a + req.b, self.foreign_count))
     }
 }
 
 impl HandleCall<GetForeignCount> for Calc {
-    fn handle_call(&mut self, _request: GetForeignCount) -> TypedCallReply<i64> {
+    fn handle_call(
+        &mut self,
+        _request: GetForeignCount,
+        _: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<i64> {
         TypedCallReply::Reply(self.foreign_count)
     }
 }
@@ -209,7 +219,7 @@ impl TypedGenServer for DeferredCalc {
 }
 
 impl HandleCall<DeferredAdd> for DeferredCalc {
-    fn handle_call(&mut self, request: DeferredAdd) -> TypedCallReply<i64> {
+    fn handle_call(&mut self, request: DeferredAdd, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
         let release = self.release.take().expect("one deferred request");
         if let Some(started) = self.started.take() {
             let _ = started.send(());
@@ -262,7 +272,7 @@ impl TypedGenServer for DeferredLifecycle {
 }
 
 impl HandleCall<PanicDeferred> for DeferredLifecycle {
-    fn handle_call(&mut self, _request: PanicDeferred) -> TypedCallReply<i64> {
+    fn handle_call(&mut self, _request: PanicDeferred, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
         TypedCallReply::defer(async move {
             tokio::task::yield_now().await;
             panic!("deferred reply failed")
@@ -271,7 +281,11 @@ impl HandleCall<PanicDeferred> for DeferredLifecycle {
 }
 
 impl HandleCall<PendingDeferred> for DeferredLifecycle {
-    fn handle_call(&mut self, _request: PendingDeferred) -> TypedCallReply<i64> {
+    fn handle_call(
+        &mut self,
+        _request: PendingDeferred,
+        _: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<i64> {
         let probe = self.pending.take().expect("one pending deferred request");
         TypedCallReply::defer(async move {
             let _drop_notice = DropNotice(Some(probe.dropped));
@@ -282,19 +296,19 @@ impl HandleCall<PendingDeferred> for DeferredLifecycle {
 }
 
 impl HandleCall<StopDeferred> for DeferredLifecycle {
-    fn handle_call(&mut self, _request: StopDeferred) -> TypedCallReply<i64> {
+    fn handle_call(&mut self, _request: StopDeferred, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
         TypedCallReply::stop_no_reply(atom("stop_requested"))
     }
 }
 
 impl HandleCall<Ping> for DeferredLifecycle {
-    fn handle_call(&mut self, _request: Ping) -> TypedCallReply<i64> {
+    fn handle_call(&mut self, _request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
         TypedCallReply::Reply(7)
     }
 }
 
 impl HandleCall<Ping> for DeferredCalc {
-    fn handle_call(&mut self, _request: Ping) -> TypedCallReply<i64> {
+    fn handle_call(&mut self, _request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
         TypedCallReply::Reply(7)
     }
 }
@@ -309,6 +323,44 @@ impl TypedGenServer for TrappingTypedService {
 
     fn trap_exit() -> bool {
         true
+    }
+}
+
+struct StartedEffects {
+    deliveries: i64,
+}
+
+impl TypedGenServer for StartedEffects {
+    type Calls = Ping;
+    type Cast = NoMessage;
+    type Info = i64;
+
+    fn started(&mut self, context: &mut SvcCtx<'_>) -> TypedAction {
+        assert_eq!(self.deliveries, -1, "started runs exactly once");
+        self.deliveries = 0;
+        let destination = context.self_pid().clone();
+        context.send_self(1_i64).expect("self-send queues");
+        let cancelled = context
+            .start_timer(destination.clone(), Duration::ZERO, 9_i64)
+            .expect("wrapped timer queues");
+        context
+            .cancel_timer(&cancelled)
+            .expect("cancellation queues after its arm");
+        context
+            .send_after(destination, Duration::ZERO, 2_i64)
+            .expect("bare timer queues");
+        TypedAction::Continue
+    }
+
+    fn handle_info(&mut self, message: i64, _context: &mut SvcCtx<'_>) -> TypedAction {
+        self.deliveries = self.deliveries * 10 + message;
+        TypedAction::Continue
+    }
+}
+
+impl HandleCall<Ping> for StartedEffects {
+    fn handle_call(&mut self, _request: Ping, _context: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
+        TypedCallReply::Reply(self.deliveries)
     }
 }
 
@@ -336,11 +388,11 @@ impl TypedGenServer for Session {
     type Cast = Add;
     type Info = Add;
 
-    fn handle_cast(&mut self, _msg: Add) -> TypedAction {
+    fn handle_cast(&mut self, _msg: Add, _: &mut SvcCtx<'_>) -> TypedAction {
         TypedAction::Continue
     }
 
-    fn handle_info(&mut self, _msg: Add) -> TypedAction {
+    fn handle_info(&mut self, _msg: Add, _: &mut SvcCtx<'_>) -> TypedAction {
         TypedAction::Continue
     }
 
@@ -351,7 +403,7 @@ impl TypedGenServer for Session {
 }
 
 impl HandleCall<Add> for Session {
-    fn handle_call(&mut self, _req: Add) -> TypedCallReply<(i64, i64)> {
+    fn handle_call(&mut self, _req: Add, _: &mut SvcCtx<'_>) -> TypedCallReply<(i64, i64)> {
         TypedCallReply::Reply((self.state.hits, 0))
     }
 }
@@ -482,6 +534,50 @@ fn sum_and_foreign(reply: &DreamTerm) -> (i64, i64) {
 // ===========================================================================
 // Tests.
 // ===========================================================================
+
+#[test]
+fn started_runs_before_first_mailbox_and_its_effects_keep_fifo_order() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("started_effects"),
+        StartedEffects { deliveries: -1 },
+        rt.handle(),
+    )
+    .expect("spawn started-effect probe");
+
+    // Queue a call immediately, while the drive task may not have run yet.
+    // It must never observe the pre-start sentinel. The exact nonnegative
+    // value depends on how far the scheduler has applied the queued effects.
+    let caller = spawn_caller(&mut sched);
+    let first_ref = ErlRef::new(atom(NODE), 0, &[9_000, 0, 0]).expect("ref");
+    send_gen_call(
+        &mut sched,
+        &pid,
+        &caller,
+        &first_ref,
+        DreamTerm::tuple(vec![atom_term("ping")]),
+    );
+    let first_reply = poll_reply(&mut sched, &caller, &first_ref, 400).expect("typed reply");
+    assert!(matches!(first_reply.as_int(), Some(0 | 1 | 12)));
+
+    for _ in 0..60 {
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let mref = ErlRef::new(atom(NODE), 0, &[9_001, 0, 0]).expect("ref");
+    send_gen_call(
+        &mut sched,
+        &pid,
+        &caller,
+        &mref,
+        DreamTerm::tuple(vec![atom_term("ping")]),
+    );
+    let reply = poll_reply(&mut sched, &caller, &mref, 400).expect("typed reply");
+    assert_eq!(reply.as_int(), Some(12));
+}
 
 #[test]
 fn typed_gen_server_propagates_link_exits_by_default_and_can_opt_in_to_trapping() {

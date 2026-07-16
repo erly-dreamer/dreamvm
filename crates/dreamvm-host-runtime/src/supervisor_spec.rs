@@ -716,7 +716,7 @@ fn default_child_spec(id: Atom, child_type: ChildType) -> AuthoredChildSpec {
 
 #[cfg(test)]
 mod tests {
-    use crate::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
+    use crate::raw_gen_server::{Call, CallReply, CastReply, Context as Ctx, GenServer, InfoReply};
     use erly_etf::Term as EtfTerm;
 
     use super::*;
@@ -730,18 +730,26 @@ mod tests {
             Ok(())
         }
 
-        fn handle_call(state: Self::State, _call: Call) -> CallReply<Self::State> {
+        fn handle_call(state: Self::State, _call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
             CallReply::StopNoReply {
                 reason: EtfTerm::Atom(Atom::known("normal")),
                 state,
             }
         }
 
-        fn handle_cast(state: Self::State, _message: EtfTerm) -> CastReply<Self::State> {
+        fn handle_cast(
+            state: Self::State,
+            _message: EtfTerm,
+            _: &mut Ctx<'_>,
+        ) -> CastReply<Self::State> {
             CastReply::Continue { state }
         }
 
-        fn handle_info(state: Self::State, _message: EtfTerm) -> InfoReply<Self::State> {
+        fn handle_info(
+            state: Self::State,
+            _message: EtfTerm,
+            _: &mut Ctx<'_>,
+        ) -> InfoReply<Self::State> {
             InfoReply::Continue { state }
         }
     }

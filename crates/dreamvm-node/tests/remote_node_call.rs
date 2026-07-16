@@ -1,5 +1,7 @@
 //! Public `Node::call` behavior across a live two-VM distribution link.
 
+use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -75,7 +77,7 @@ impl GenServer for ProbeServer {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
         let action = match &call.request {
             EtfTerm::Tuple(fields)
                 if fields.len() == 2
@@ -105,11 +107,11 @@ impl GenServer for ProbeServer {
         }
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
         CastReply::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
     }
 }

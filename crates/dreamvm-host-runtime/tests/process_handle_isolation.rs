@@ -1,5 +1,7 @@
 //! Off-VM process handles keep colliding local pid values attached to one VM.
 
+use dreamvm_host_runtime::ServiceContext as SvcCtx;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,14 +47,14 @@ impl TypedGenServer for Counter {
 }
 
 impl HandleCall<Add> for Counter {
-    fn handle_call(&mut self, request: Add) -> TypedCallReply<i64> {
+    fn handle_call(&mut self, request: Add, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
         self.0 += request.0;
         TypedCallReply::Reply(self.0)
     }
 }
 
 impl HandleCall<Get> for Counter {
-    fn handle_call(&mut self, _request: Get) -> TypedCallReply<i64> {
+    fn handle_call(&mut self, _request: Get, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
         TypedCallReply::Reply(self.0)
     }
 }

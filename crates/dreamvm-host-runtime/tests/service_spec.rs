@@ -1,5 +1,9 @@
 //! Public `ServiceSpec` lifecycle and policy coverage.
 
+use dreamvm_host_runtime::ServiceContext as SvcCtx;
+
+use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -96,15 +100,23 @@ impl GenServer for UnadmittedReply {
         Ok(())
     }
 
-    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
         call.reply(EtfTerm::Atom(atom("reply_atom_beyond_cap")), state)
     }
 
-    fn handle_cast(state: Self::State, _message: EtfTerm) -> CastReply<Self::State> {
+    fn handle_cast(
+        state: Self::State,
+        _message: EtfTerm,
+        _: &mut Ctx<'_>,
+    ) -> CastReply<Self::State> {
         CastReply::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _message: EtfTerm) -> InfoReply<Self::State> {
+    fn handle_info(
+        state: Self::State,
+        _message: EtfTerm,
+        _: &mut Ctx<'_>,
+    ) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
     }
 }
@@ -119,18 +131,26 @@ impl GenServer for RawService {
         }
     }
 
-    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
         call.reply(
             EtfTerm::Integer(i32::try_from(state).expect("test state fits")),
             state,
         )
     }
 
-    fn handle_cast(state: Self::State, _message: EtfTerm) -> CastReply<Self::State> {
+    fn handle_cast(
+        state: Self::State,
+        _message: EtfTerm,
+        _: &mut Ctx<'_>,
+    ) -> CastReply<Self::State> {
         CastReply::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _message: EtfTerm) -> InfoReply<Self::State> {
+    fn handle_info(
+        state: Self::State,
+        _message: EtfTerm,
+        _: &mut Ctx<'_>,
+    ) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
     }
 }
@@ -353,13 +373,13 @@ impl TypedGenServer for RestartingService {
 }
 
 impl HandleCall<Generation> for RestartingService {
-    fn handle_call(&mut self, _call: Generation) -> TypedCallReply<u64> {
+    fn handle_call(&mut self, _call: Generation, _: &mut SvcCtx<'_>) -> TypedCallReply<u64> {
         TypedCallReply::Reply(self.generation)
     }
 }
 
 impl HandleCall<Restart> for RestartingService {
-    fn handle_call(&mut self, _call: Restart) -> TypedCallReply<bool> {
+    fn handle_call(&mut self, _call: Restart, _: &mut SvcCtx<'_>) -> TypedCallReply<bool> {
         TypedCallReply::stop(true, atom("restart_requested"))
     }
 }

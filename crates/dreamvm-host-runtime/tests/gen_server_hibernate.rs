@@ -17,6 +17,10 @@
 
 #![cfg(feature = "beam")]
 
+use dreamvm_host_runtime::ServiceContext as SvcCtx;
+
+use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -111,7 +115,7 @@ impl GenServer for Cached {
         })
     }
 
-    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+    fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
         match &call.request {
             EtfTerm::Atom(a) if a.as_str() == "bump" => {
                 let next = Working {
@@ -124,11 +128,11 @@ impl GenServer for Cached {
         }
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
         CastReply::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
         InfoReply::Continue { state }
     }
 }
@@ -256,7 +260,11 @@ impl TypedGenServer for TypedCached {
 }
 
 impl HandleCall<BumpAndHibernate> for TypedCached {
-    fn handle_call(&mut self, request: BumpAndHibernate) -> TypedCallReply<i64> {
+    fn handle_call(
+        &mut self,
+        request: BumpAndHibernate,
+        _: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<i64> {
         self.count += request.amount;
         TypedCallReply::ReplyHibernate(self.count)
     }
@@ -287,7 +295,11 @@ impl TypedGenServer for FailingResume {
 }
 
 impl HandleCall<BumpAndHibernate> for FailingResume {
-    fn handle_call(&mut self, request: BumpAndHibernate) -> TypedCallReply<i64> {
+    fn handle_call(
+        &mut self,
+        request: BumpAndHibernate,
+        _: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<i64> {
         TypedCallReply::ReplyHibernate(request.amount)
     }
 }

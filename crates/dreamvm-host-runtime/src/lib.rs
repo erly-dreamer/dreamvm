@@ -181,8 +181,9 @@ pub use typed_gen_server::spawn_registered_typed_gen_server;
 #[doc(hidden)]
 pub use typed_gen_server::spawn_typed_gen_server;
 pub use typed_gen_server::{
-    CallCons, CallSet, CastReply, HandleCall, InfoReply, NoMessage, TypedAction, TypedCallDispatch,
-    TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, TypedReplyContext,
+    CallCons, CallSet, CastReply, HandleCall, InfoReply, NoMessage, ServiceContext, TypedAction,
+    TypedCallDispatch, TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate,
+    TypedReplyContext,
 };
 // Run an OTP-style supervisor tree over Rust services.
 pub use gen_supervisor_host::{

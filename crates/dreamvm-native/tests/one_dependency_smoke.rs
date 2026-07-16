@@ -205,7 +205,9 @@ mod end_to_end {
     // Typed callbacks use the prelude. The raw ETF callback opts into the
     // lower-level process vocabulary explicitly.
     use dreamvm_native::prelude::*;
-    use dreamvm_native::process::raw::{Call, CallReply, CastReply, EtfTerm, GenServer, InfoReply};
+    use dreamvm_native::process::raw::{
+        Call, CallReply, CastReply, Context as Ctx, EtfTerm, GenServer, InfoReply,
+    };
     use dreamvm_native::process::{CallError, IntoNodeDest, NodeDest, NodeDestError};
 
     const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -221,7 +223,7 @@ mod end_to_end {
             Ok(0)
         }
 
-        fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State> {
+        fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
             // Requests arrive as the codec tagged-tuple shapes the `Get` / `Add`
             // Request types encode to: `{get}` and `{add, N}`.
             match &call.request {
@@ -250,11 +252,19 @@ mod end_to_end {
             }
         }
 
-        fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        fn handle_cast(
+            state: Self::State,
+            _msg: EtfTerm,
+            _: &mut Ctx<'_>,
+        ) -> CastReply<Self::State> {
             CastReply::Continue { state }
         }
 
-        fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        fn handle_info(
+            state: Self::State,
+            _msg: EtfTerm,
+            _: &mut Ctx<'_>,
+        ) -> InfoReply<Self::State> {
             InfoReply::Continue { state }
         }
     }
@@ -298,7 +308,7 @@ mod end_to_end {
     }
 
     impl HandleCall<AddPair> for TypedCounter {
-        fn handle_call(&mut self, req: AddPair) -> TypedCallReply<i64> {
+        fn handle_call(&mut self, req: AddPair, _: &mut ServiceContext<'_>) -> TypedCallReply<i64> {
             let sum = req.a + req.b;
             self.total += sum;
             TypedCallReply::Reply(sum)
@@ -306,7 +316,11 @@ mod end_to_end {
     }
 
     impl HandleCall<ReadTotal> for TypedCounter {
-        fn handle_call(&mut self, _req: ReadTotal) -> TypedCallReply<Total> {
+        fn handle_call(
+            &mut self,
+            _req: ReadTotal,
+            _: &mut ServiceContext<'_>,
+        ) -> TypedCallReply<Total> {
             TypedCallReply::Reply(Total { value: self.total })
         }
     }

@@ -9,17 +9,255 @@
 //! contract and the erly action types re-exported here. The typed service API
 //! uses Rust [`std::time::Duration`] values instead.
 
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender, SubstrateError};
+use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender, SendDest, SubstrateError};
 use dreamvm_process::PidGenerator;
+use dreamvm_term::{OffHeapTerm, Term as DreamTerm, next_ref_counter, ref_counter_words};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Pid, Pid as ErlPid};
+use erly_symbols::{Atom, Pid, Pid as ErlPid, Ref};
 
 pub use erly_genserver_core::{
     CastReply, ContinueReply, InfoReply, SysReply, SystemMessage, Timeout,
 };
+
+/// VM effects available while a raw service callback is running.
+///
+/// The context belongs to one callback invocation. It cannot be cloned, sent
+/// to another thread, or retained in service state. Each successful method
+/// queues an effect on the service's ordered VM lane and returns immediately.
+/// The scheduler applies queued effects asynchronously and may do so before
+/// the callback returns; effects queued through this context retain their
+/// enqueue order.
+///
+/// Destinations use ordinary ETF process addresses: a pid, a registered-name
+/// atom, or `{Name, Node}`. Timers are local to the service's VM and therefore
+/// accept only a local pid or registered name.
+///
+/// The compiler prevents moving a callback context into detached work:
+///
+/// ```compile_fail
+/// use dreamvm_host_runtime::raw_gen_server::Context;
+/// fn require_send<T: Send>() {}
+/// require_send::<Context<'static>>();
+/// ```
+///
+/// Nor can shared references cross thread boundaries:
+///
+/// ```compile_fail
+/// use dreamvm_host_runtime::raw_gen_server::Context;
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<Context<'static>>();
+/// ```
+///
+/// It is deliberately non-cloneable as well:
+///
+/// ```compile_fail
+/// use dreamvm_host_runtime::raw_gen_server::Context;
+/// fn require_clone<T: Clone>() {}
+/// require_clone::<Context<'static>>();
+/// ```
+pub struct Context<'a> {
+    host_op_tx: &'a HostOpSender,
+    atom_table: &'a AtomTable,
+    service_pid: &'a ErlPid,
+    _callback_scope: PhantomData<Rc<()>>,
+}
+
+impl std::fmt::Debug for Context<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Context")
+            .field("self_pid", self.service_pid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Context<'a> {
+    pub(crate) fn new(router: &'a ReplyRouter) -> Self {
+        Self {
+            host_op_tx: &router.host_op_tx,
+            atom_table: &router.atom_table,
+            service_pid: router
+                .service_pid
+                .as_ref()
+                .expect("raw callback context is bound before callbacks run"),
+            _callback_scope: PhantomData,
+        }
+    }
+
+    /// This service's BEAM pid.
+    pub fn self_pid(&self) -> &Pid {
+        self.service_pid
+    }
+
+    /// Queue an ETF message to a pid or registered name.
+    ///
+    /// The send has ordinary BEAM `!` semantics: a dead pid silently drops the
+    /// message. A successful return means the VM accepted the effect, not that
+    /// the recipient consumed it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError::InvalidDestination`] for a value that is not a
+    /// pid, atom, or `{Name, Node}` pair, [`EffectError::TermConversion`] when
+    /// the message cannot be represented by DREAM, or
+    /// [`EffectError::VmStopped`] after the VM closes its effect lane.
+    pub fn send(&mut self, destination: EtfTerm, message: EtfTerm) -> Result<(), EffectError> {
+        let dest = send_destination(&destination, self.service_pid.node())
+            .ok_or_else(|| EffectError::InvalidDestination(destination.clone()))?;
+        let message = dreamvm_etf::etf_to_dream(&message, self.atom_table)
+            .map_err(|error| EffectError::TermConversion(error.into()))?;
+        self.queue(HostOp::Send {
+            from: self.service_pid.clone(),
+            dest,
+            msg: OffHeapTerm::detach(&message),
+        })
+    }
+
+    /// Queue an ETF message back to this service.
+    ///
+    /// This is shorthand for [`send`](Self::send) with [`self_pid`](Self::self_pid).
+    pub fn send_self(&mut self, message: EtfTerm) -> Result<(), EffectError> {
+        let message = dreamvm_etf::etf_to_dream(&message, self.atom_table)
+            .map_err(|error| EffectError::TermConversion(error.into()))?;
+        self.queue(HostOp::Send {
+            from: self.service_pid.clone(),
+            dest: SendDest::LocalPid(self.service_pid.clone()),
+            msg: OffHeapTerm::detach(&message),
+        })
+    }
+
+    /// Queue a one-shot timer that sends `{timeout, Ref, Message}`.
+    ///
+    /// `after_ms` uses the same millisecond clock as OTP's raw timer APIs. The
+    /// returned reference is valid as soon as the arm is queued. Calling
+    /// [`cancel_timer`](Self::cancel_timer) later in the same callback orders
+    /// the cancellation after the arm.
+    pub fn start_timer(
+        &mut self,
+        destination: EtfTerm,
+        after_ms: u64,
+        message: EtfTerm,
+    ) -> Result<Ref, EffectError> {
+        self.arm_timer(destination, after_ms, message, true)
+    }
+
+    /// Queue a one-shot timer that sends the bare ETF message.
+    pub fn send_after(
+        &mut self,
+        destination: EtfTerm,
+        after_ms: u64,
+        message: EtfTerm,
+    ) -> Result<Ref, EffectError> {
+        self.arm_timer(destination, after_ms, message, false)
+    }
+
+    /// Queue cancellation of a timer created by this VM.
+    ///
+    /// Cancellation is idempotent and enqueue-only. It does not wait for the
+    /// scheduler to report whether the timer was still active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError::ForeignTimer`] when the reference belongs to a
+    /// different node, or [`EffectError::VmStopped`] when the VM has stopped.
+    pub fn cancel_timer(&mut self, timer: &Ref) -> Result<(), EffectError> {
+        if timer.node() != self.service_pid.node() {
+            return Err(EffectError::ForeignTimer(timer.clone()));
+        }
+        self.queue(HostOp::CancelNativeTimer {
+            ref_: timer.clone(),
+            ack: None,
+        })
+    }
+
+    fn arm_timer(
+        &mut self,
+        destination: EtfTerm,
+        after_ms: u64,
+        message: EtfTerm,
+        wrapped: bool,
+    ) -> Result<Ref, EffectError> {
+        let dest = timer_destination(&destination, self.service_pid.node())
+            .ok_or_else(|| EffectError::InvalidTimerDestination(destination.clone()))?;
+        let message = dreamvm_etf::etf_to_dream(&message, self.atom_table)
+            .map_err(|error| EffectError::TermConversion(error.into()))?;
+        let (low, high) = ref_counter_words(next_ref_counter());
+        let reference = Ref::new(self.service_pid.node().clone(), 0, &[low, high, 0])
+            .expect("fresh callback timer ref uses valid words");
+        self.queue(HostOp::ArmNativeTimer {
+            ref_: reference.clone(),
+            dest: OffHeapTerm::detach(&dest),
+            after_ms,
+            msg: OffHeapTerm::detach(&message),
+            wrapped,
+            deferred: false,
+            ack: None,
+        })?;
+        Ok(reference)
+    }
+
+    fn queue(&self, operation: HostOp) -> Result<(), EffectError> {
+        self.host_op_tx
+            .send(operation)
+            .map_err(|_| EffectError::VmStopped)
+    }
+}
+
+/// Why a raw callback effect could not be queued.
+#[derive(Debug, thiserror::Error)]
+pub enum EffectError {
+    /// The ETF message could not be represented by DREAM.
+    #[error("message term could not be converted for this VM: {0}")]
+    TermConversion(#[source] TermConversionError),
+    /// A send destination was not a pid, atom, or `{Name, Node}` pair.
+    #[error("invalid process destination: {0:?}")]
+    InvalidDestination(EtfTerm),
+    /// A timer destination was not a local pid or registered-name atom.
+    #[error("timer destination must be a local pid or registered name: {0:?}")]
+    InvalidTimerDestination(EtfTerm),
+    /// A timer reference belongs to a different node.
+    #[error("timer reference belongs to a different node: {0:?}")]
+    ForeignTimer(Ref),
+    /// The VM has stopped accepting service effects.
+    #[error("VM stopped before the effect could be queued")]
+    VmStopped,
+}
+
+fn send_destination(destination: &EtfTerm, local_node: &Atom) -> Option<SendDest> {
+    match destination {
+        EtfTerm::Pid(pid) if pid.node() == local_node => Some(SendDest::LocalPid(pid.clone())),
+        EtfTerm::Pid(pid) => Some(SendDest::RemotePid(pid.clone())),
+        EtfTerm::Atom(name) => Some(SendDest::LocalName(name.clone())),
+        EtfTerm::Tuple(elements) if elements.len() == 2 => {
+            let (EtfTerm::Atom(name), EtfTerm::Atom(node)) = (&elements[0], &elements[1]) else {
+                return None;
+            };
+            if node == local_node {
+                Some(SendDest::LocalName(name.clone()))
+            } else {
+                Some(SendDest::RemoteName {
+                    node: node.clone(),
+                    name: name.clone(),
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn timer_destination(destination: &EtfTerm, local_node: &Atom) -> Option<DreamTerm> {
+    match destination {
+        EtfTerm::Pid(pid) if pid.node() == local_node => {
+            Some(DreamTerm::pid(dreamvm_term::Pid::new(pid.clone())))
+        }
+        EtfTerm::Atom(name) => Some(DreamTerm::atom(name.clone())),
+        _ => None,
+    }
+}
 
 /// One raw `gen_server:call` request.
 ///
@@ -283,7 +521,11 @@ pub trait GenServer: Send + 'static {
     }
 
     /// Handle a continue instruction.
-    fn handle_continue(state: Self::State, msg: EtfTerm) -> ContinueReply<Self::State> {
+    fn handle_continue(
+        state: Self::State,
+        msg: EtfTerm,
+        _context: &mut Context<'_>,
+    ) -> ContinueReply<Self::State> {
         ContinueReply::Stop {
             reason: EtfTerm::Tuple(vec![
                 EtfTerm::Atom(erly_symbols::Atom::known("bad_continue")),
@@ -294,16 +536,32 @@ pub trait GenServer: Send + 'static {
     }
 
     /// Handle a raw call.
-    fn handle_call(state: Self::State, call: Call) -> CallReply<Self::State>;
+    fn handle_call(
+        state: Self::State,
+        call: Call,
+        context: &mut Context<'_>,
+    ) -> CallReply<Self::State>;
 
     /// Handle a cast after DREAM removes its `$gen_cast` envelope.
-    fn handle_cast(state: Self::State, msg: EtfTerm) -> CastReply<Self::State>;
+    fn handle_cast(
+        state: Self::State,
+        msg: EtfTerm,
+        context: &mut Context<'_>,
+    ) -> CastReply<Self::State>;
 
     /// Handle any other mailbox message.
-    fn handle_info(state: Self::State, msg: EtfTerm) -> InfoReply<Self::State>;
+    fn handle_info(
+        state: Self::State,
+        msg: EtfTerm,
+        context: &mut Context<'_>,
+    ) -> InfoReply<Self::State>;
 
     /// Handle an OTP `sys` request. The default ignores it.
-    fn handle_sys(state: Self::State, _message: SystemMessage) -> SysReply<Self::State> {
+    fn handle_sys(
+        state: Self::State,
+        _message: SystemMessage,
+        _context: &mut Context<'_>,
+    ) -> SysReply<Self::State> {
         SysReply::Ignore { state }
     }
 
@@ -348,5 +606,87 @@ impl ReplyRouter {
 
     pub(crate) fn bind_pid(&mut self, pid: &ErlPid) {
         self.service_pid = Some(pid.clone());
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    const NODE: &str = "callback@host";
+
+    fn atom(name: &str) -> Atom {
+        Atom::from_utf8(name.as_bytes()).expect("valid atom")
+    }
+
+    fn router() -> (ReplyRouter, mpsc::Receiver<HostOp>) {
+        let (tx, rx) = mpsc::channel();
+        let mut router = ReplyRouter {
+            host_op_tx: HostOpSender::without_wake(tx),
+            pid_gen: Arc::new(PidGenerator::new(atom(NODE))),
+            atom_table: Arc::new(AtomTable::new(1_024)),
+            service_pid: None,
+        };
+        router.bind_pid(&Pid::new(atom(NODE), 7, 0, 0));
+        (router, rx)
+    }
+
+    #[test]
+    fn effects_queue_in_callback_order() {
+        let (router, rx) = router();
+        let mut context = Context::new(&router);
+        let destination = EtfTerm::Pid(context.self_pid().clone());
+
+        context
+            .send_self(EtfTerm::Atom(atom("first")))
+            .expect("send queues");
+        let timer = context
+            .send_after(destination, 5, EtfTerm::Atom(atom("second")))
+            .expect("timer queues");
+        context.cancel_timer(&timer).expect("cancel queues");
+
+        assert!(matches!(rx.recv().expect("send"), HostOp::Send { .. }));
+        assert!(matches!(
+            rx.recv().expect("arm"),
+            HostOp::ArmNativeTimer {
+                ref_,
+                wrapped: false,
+                deferred: false,
+                ack: None,
+                ..
+            } if ref_ == timer
+        ));
+        assert!(matches!(
+            rx.recv().expect("cancel"),
+            HostOp::CancelNativeTimer { ref_, ack: None } if ref_ == timer
+        ));
+    }
+
+    #[test]
+    fn invalid_values_and_closed_vm_return_typed_errors_without_queueing() {
+        let (router, rx) = router();
+        let mut context = Context::new(&router);
+        let invalid = EtfTerm::Binary(b"not a destination".to_vec());
+
+        assert!(matches!(
+            context.send(invalid.clone(), EtfTerm::Nil),
+            Err(EffectError::InvalidDestination(value)) if value == invalid
+        ));
+        assert!(matches!(
+            context.start_timer(
+                EtfTerm::Pid(Pid::new(atom("other@host"), 1, 0, 0)),
+                1,
+                EtfTerm::Nil,
+            ),
+            Err(EffectError::InvalidTimerDestination(_))
+        ));
+        assert!(rx.try_recv().is_err(), "rejected effects must not queue");
+
+        drop(rx);
+        assert!(matches!(
+            context.send_self(EtfTerm::Nil),
+            Err(EffectError::VmStopped)
+        ));
     }
 }

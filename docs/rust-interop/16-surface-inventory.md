@@ -43,17 +43,17 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (185 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (188 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 29 common-path items.
+`use dreamvm_native::prelude::*` names 30 common-path items.
 The named modules below remain the complete facade. The inventory check
 requires every prelude item to have a tiered named-module owner.
 
-### Curated prelude (29 items)
+### Curated prelude (30 items)
 
 - `Atom`
 - `ByteList`
@@ -73,6 +73,7 @@ requires every prelude item to have a tiered named-module owner.
 - `ProcessHandle`
 - `ProcessSpec`
 - `Request`
+- `ServiceContext`
 - `ServiceSpec`
 - `ShutdownError`
 - `ShutdownOutcome`
@@ -191,7 +192,7 @@ requires every prelude item to have a tiered named-module owner.
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmConfigNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` -- tier `experimental` (74 items)
+### `dreamvm_native::process` -- tier `experimental` (75 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -243,6 +244,7 @@ requires every prelude item to have a tiered named-module owner.
 | `ResolveError` | `dreamvm-host-runtime` |
 | `RestartType` | `dreamvm-host-runtime` |
 | `SendError` | `dreamvm-host-runtime` |
+| `ServiceContext` | `dreamvm-host-runtime` |
 | `ServiceSpec` | `dreamvm-host-runtime` |
 | `ServiceStart` | `dreamvm-host-runtime` |
 | `Shutdown` | `dreamvm-host-runtime` |
@@ -270,14 +272,16 @@ requires every prelude item to have a tiered named-module owner.
 | `calls` | `dreamvm-host-runtime` |
 | `register_native_typed_gen_server` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process::raw` -- tier `experimental` (17 items)
+### `dreamvm_native::process::raw` -- tier `experimental` (19 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `Call` | `dreamvm-host-runtime` |
 | `CallReply` | `dreamvm-host-runtime` |
 | `CastReply` | `dreamvm-host-runtime` |
+| `Context` | `dreamvm-host-runtime` |
 | `ContinueReply` | `dreamvm-host-runtime` |
+| `EffectError` | `dreamvm-host-runtime` |
 | `EtfTerm` | `erly-etf` |
 | `GenServer` | `dreamvm-host-runtime` |
 | `Hibernate` | `dreamvm-host-runtime` |

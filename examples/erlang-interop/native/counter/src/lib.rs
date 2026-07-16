@@ -1,5 +1,7 @@
 //! Typed Rust counter called by the Erlang half of the example.
 
+use dreamvm_native::process::ServiceContext as SvcCtx;
+
 use dreamvm_native::prelude::*;
 use dreamvm_native::process::register_native_typed_gen_server;
 
@@ -33,7 +35,7 @@ impl TypedGenServer for Counter {
 }
 
 impl HandleCall<CounterCall> for Counter {
-    fn handle_call(&mut self, request: CounterCall) -> TypedCallReply<CounterReply> {
+    fn handle_call(&mut self, request: CounterCall, _: &mut SvcCtx<'_>) -> TypedCallReply<CounterReply> {
         let CounterCall::Increment(by) = request;
         self.value += by;
         TypedCallReply::Reply(CounterReply::Count(self.value))

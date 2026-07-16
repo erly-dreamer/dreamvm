@@ -1,3 +1,5 @@
+use dreamvm_native::process::ServiceContext as SvcCtx;
+
 use std::io;
 use std::time::Duration;
 
@@ -45,7 +47,7 @@ impl TypedGenServer for DiscountRules {
 }
 
 impl HandleCall<ApplyDiscount> for DiscountRules {
-    fn handle_call(&mut self, request: ApplyDiscount) -> TypedCallReply<Discounted> {
+    fn handle_call(&mut self, request: ApplyDiscount, _: &mut SvcCtx<'_>) -> TypedCallReply<Discounted> {
         TypedCallReply::Reply(Discounted {
             net: request.subtotal.saturating_sub(request.credits),
         })

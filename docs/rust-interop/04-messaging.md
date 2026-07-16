@@ -423,6 +423,41 @@ snapshot, not the subscription, and later topology events remain typed.
 
 ## Schedule process messages
 
+Typed gen-server callbacks receive a borrowed `ServiceContext`. Use it for a
+send or timer that belongs to the service process:
+
+```rust,ignore
+fn started(&mut self, context: &mut ServiceContext<'_>) -> TypedAction {
+    let service = context.self_pid().clone();
+    if let Err(error) = context.send_after(
+        service,
+        Duration::from_secs(1),
+        Sweep,
+    ) {
+        eprintln!("could not arm sweep timer: {error}");
+    }
+    TypedAction::Continue
+}
+```
+
+`started` runs after the service has a live pid and before its first mailbox
+message. `handle_call`, `handle_cast`, `handle_info`, and the foreign-message
+callbacks receive the same kind of context. Its methods enqueue work and do not
+wait for scheduler acknowledgement. Calls made through one context keep their
+enqueue order, although the scheduler may apply an effect before the callback
+returns. The context cannot be cloned, sent to another task, or stored in the
+service. Move independent work out explicitly and use a `Node` when it needs to
+send after the callback ends.
+
+Raw ETF services receive `raw::Context` with the same lifetime and ordering
+contract. Its messages and destinations are `EtfTerm` values, and its timer
+delays are integer milliseconds.
+
+Both callback contexts provide `start_timer`, `send_after`, and `cancel_timer`.
+Cancellation is enqueue-only and idempotent; it does not return the remaining
+time. Process-home contexts provide the acknowledged timer surface below when
+the caller needs that result.
+
 `AsyncCtx`, `ThreadCtx`, and `Fiber` share four one-shot timer methods:
 
 - `start_timer(dest, delay, message)` delivers `{timeout, Ref, Message}`;

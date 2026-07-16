@@ -37,7 +37,11 @@ impl TypedGenServer for Counter {
 }
 
 impl HandleCall<Increment> for Counter {
-    fn handle_call(&mut self, request: Increment) -> TypedCallReply<Count> {
+    fn handle_call(
+        &mut self,
+        request: Increment,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Count> {
         self.value += request.by;
         TypedCallReply::Reply(Count { value: self.value })
     }

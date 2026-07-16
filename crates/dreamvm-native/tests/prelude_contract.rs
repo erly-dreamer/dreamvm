@@ -6,6 +6,8 @@
 
 #![allow(dead_code)]
 
+use dreamvm_native::process::ServiceContext as SvcCtx;
+
 use dreamvm_native::prelude::*;
 
 #[derive(Clone, Debug, Decode, Encode)]
@@ -41,7 +43,7 @@ impl TypedGenServer for Echo {
 }
 
 impl HandleCall<Ping> for Echo {
-    fn handle_call(&mut self, request: Ping) -> TypedCallReply<Pong> {
+    fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong> {
         TypedCallReply::Reply(Pong {
             sequence: request.sequence,
         })

@@ -1,5 +1,7 @@
 //! Typed test servers backed by DREAM's gen-server runtime.
 
+use dreamvm_host_runtime::ServiceContext as SvcCtx;
+
 use std::marker::PhantomData;
 
 use dreamvm_host_runtime::{
@@ -115,7 +117,7 @@ where
     R: Request,
     F: FnMut(R) -> R::Reply,
 {
-    fn handle_call(&mut self, request: R) -> TypedCallReply<R::Reply> {
+    fn handle_call(&mut self, request: R, _: &mut SvcCtx<'_>) -> TypedCallReply<R::Reply> {
         TypedCallReply::Reply((self.handler)(request))
     }
 }
