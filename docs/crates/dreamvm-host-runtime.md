@@ -276,10 +276,12 @@ Application boot failure after construction also invokes abort before the
 scheduler is joined. The service is owned by one `SchedulerRuntime`; two
 embedded VMs never share one accidentally.
 
-The BEAM `VmConfig` carries one type-erased service factory through both
-owned and borrowed Tokio runtime boot. Factory failure joins the scheduler
-before returning a typed boot error. The doc-hidden `runtime_assembly` module
-lets a higher workspace layer attach and inspect that service without placing
+The BEAM `VmConfig` carries type-erased service factories through both owned
+and borrowed Tokio runtime boot. Factories start and drive in attachment order;
+shutdown and abort release them in reverse order. If a later factory fails,
+DREAM aborts the services already constructed before joining the scheduler and
+returning the typed boot error. The doc-hidden `runtime_assembly` module lets a
+higher workspace layer attach these services without placing
 type-erased methods on `VmConfig` or `Node`. `dreamvm-node` supplies the public
 named-node configuration built on this lower-layer seam.
 

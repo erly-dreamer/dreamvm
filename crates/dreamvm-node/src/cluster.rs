@@ -121,8 +121,8 @@ impl LocalClusterConfig {
     ///
     /// `config` sets this member's code, applications, environment, and
     /// process limits. Cluster composition supplies its Tokio handle and named
-    /// distribution service. A config which already carries another VM-local
-    /// runtime service is rejected at startup rather than silently replaced.
+    /// distribution service. VM-local services already attached to `config`
+    /// remain attached and start before the distribution service.
     #[must_use]
     pub fn node(mut self, name: impl Into<String>, config: VmConfig) -> Self {
         self.members.push(MemberConfig {
@@ -154,12 +154,6 @@ pub enum LocalClusterStartError {
     #[error("duplicate local-cluster member {node:?}")]
     DuplicateNode {
         /// The repeated name.
-        node: String,
-    },
-    /// Cluster composition would otherwise replace a VM-local service.
-    #[error("local-cluster member {node:?} already has a VM-local runtime service")]
-    RuntimeServiceAlreadyConfigured {
-        /// The member whose `VmConfig` is already composed.
         node: String,
     },
     /// The cluster-owned Tokio runtime could not be constructed.
@@ -592,11 +586,6 @@ fn validate_config(config: &LocalClusterConfig) -> Result<(), LocalClusterStartE
         })?;
         if !names.insert(member.name.clone()) {
             return Err(LocalClusterStartError::DuplicateNode {
-                node: member.name.clone(),
-            });
-        }
-        if dreamvm_host_runtime::runtime_assembly::has_runtime_service(&member.config) {
-            return Err(LocalClusterStartError::RuntimeServiceAlreadyConfigured {
                 node: member.name.clone(),
             });
         }

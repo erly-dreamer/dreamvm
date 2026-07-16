@@ -363,7 +363,7 @@ pub struct VmConfig {
     /// `shutdown_timeout` environment value win, then falls back to five seconds.
     shutdown_timeout: Option<Duration>,
     /// Higher-layer VM service construction, kept out of the application facade.
-    runtime_service_factory: Option<RuntimeServiceFactory>,
+    runtime_service_factories: Vec<RuntimeServiceFactory>,
 }
 
 impl VmConfig {
@@ -385,7 +385,7 @@ impl VmConfig {
             child_commands: None,
             strict_imports: false,
             shutdown_timeout: None,
-            runtime_service_factory: None,
+            runtime_service_factories: Vec::new(),
         }
     }
 
@@ -610,16 +610,13 @@ impl VmConfig {
         S: SchedulerRuntimeService,
         E: std::error::Error + Send + Sync + 'static,
     {
-        self.runtime_service_factory = Some(Arc::new(move |scheduler, runtime| {
-            factory(scheduler, runtime)
-                .map(|service| Box::new(service) as RuntimeService)
-                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
-        }));
+        self.runtime_service_factories
+            .push(Arc::new(move |scheduler, runtime| {
+                factory(scheduler, runtime)
+                    .map(|service| Box::new(service) as RuntimeService)
+                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+            }));
         self
-    }
-
-    pub(crate) fn carries_runtime_service(&self) -> bool {
-        self.runtime_service_factory.is_some()
     }
 }
 
@@ -703,7 +700,7 @@ impl Vm {
         let runtime_bundle = config.runtime_bundle.clone();
         let runtime_profile = runtime_bundle.profile();
         let start_applications = config.start_applications.clone();
-        let runtime_service_factory = config.runtime_service_factory.clone();
+        let runtime_service_factories = config.runtime_service_factories.clone();
         let environment = config.beam_environment.store();
         let child_commands = config
             .child_commands
@@ -752,14 +749,21 @@ impl Vm {
                          handle: &tokio::runtime::Handle| {
             let mut service = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::install_native_spawner(scheduler, handle);
-                runtime_service_factory
-                    .as_ref()
-                    .map(|factory| {
-                        factory(scheduler, handle).map_err(|source| {
-                            BootError::from(BeamBootError::from_runtime_service(source))
-                        })
-                    })
-                    .transpose()
+                let mut services = Vec::with_capacity(runtime_service_factories.len());
+                for factory in &runtime_service_factories {
+                    match factory(scheduler, handle) {
+                        Ok(service) => services.push(service),
+                        Err(source) => {
+                            while let Some(service) = services.pop() {
+                                service.abort(scheduler, handle);
+                            }
+                            return Err(BootError::from(BeamBootError::from_runtime_service(
+                                source,
+                            )));
+                        }
+                    }
+                }
+                Ok(crate::scheduler_runtime::RuntimeServiceSet::boxed(services))
             }))
             .map_err(|_| BootError::BootPanicked)??;
 

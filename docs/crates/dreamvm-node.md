@@ -98,10 +98,10 @@ Default EPMD ownership is a private embedded daemon on an OS-assigned loopback
 port. `tokio_handle` borrows a host runtime instead of creating one; `epmd`
 selects embedded, auto, or external ownership.
 
-Each member's `VmConfig` still controls its code, applications,
-environment, process limits, and shutdown deadline. The cluster supplies the
-runtime handle and named-node service. A config which already carries another
-VM-local runtime service is rejected instead of silently replaced.
+Each member's `VmConfig` still controls its code, applications, environment,
+process limits, shutdown deadline, and any previously attached VM-local
+services. The cluster supplies the runtime handle and appends its named-node
+service without replacing those services.
 
 `DreamNode::start` validates the local node name and constructs an idle
 coordinator. It performs no network I/O. `with_epmd` selects a non-default EPMD

@@ -2,8 +2,8 @@
 //!
 //! [`SchedulerRuntime`] pairs the scheduler with the [`Node`] handle used by
 //! off-VM callers. It can own a Tokio runtime or borrow one supplied by the host.
-//! A higher layer can attach one [`SchedulerRuntimeService`] without making
-//! host-runtime depend on that service's crate.
+//! Higher layers can attach [`SchedulerRuntimeService`] implementations without
+//! making host-runtime depend on those services' crates.
 //! Application authors normally use `Vm`; this module is the lower-level
 //! bridge used by runtime assembly and `dreamvm-test`.
 
@@ -167,6 +167,54 @@ pub trait SchedulerRuntimeService: Send + 'static {
 }
 
 pub(crate) type RuntimeService = Box<dyn SchedulerRuntimeService>;
+
+/// Several VM-local services composed behind the runtime's single drive hook.
+///
+/// Services start and drive in attachment order. Shutdown begins and resources
+/// are released in reverse order, so a later service can depend on an earlier
+/// one for its complete lifetime.
+#[cfg(feature = "beam")]
+pub(crate) struct RuntimeServiceSet {
+    services: Vec<RuntimeService>,
+}
+
+#[cfg(feature = "beam")]
+impl RuntimeServiceSet {
+    pub(crate) fn boxed(services: Vec<RuntimeService>) -> Option<RuntimeService> {
+        (!services.is_empty()).then(|| Box::new(Self { services }) as RuntimeService)
+    }
+}
+
+#[cfg(feature = "beam")]
+impl SchedulerRuntimeService for RuntimeServiceSet {
+    fn drive(&mut self, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
+        for service in &mut self.services {
+            service.drive(scheduler, runtime);
+        }
+    }
+
+    fn begin_shutdown(&mut self, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
+        for service in self.services.iter_mut().rev() {
+            service.begin_shutdown(scheduler, runtime);
+        }
+    }
+
+    fn finish_shutdown(
+        mut self: Box<Self>,
+        scheduler: &mut Scheduler,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        while let Some(service) = self.services.pop() {
+            service.finish_shutdown(scheduler, runtime);
+        }
+    }
+
+    fn abort(mut self: Box<Self>, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
+        while let Some(service) = self.services.pop() {
+            service.abort(scheduler, runtime);
+        }
+    }
+}
 
 struct ShutdownRequest {
     started: Instant,

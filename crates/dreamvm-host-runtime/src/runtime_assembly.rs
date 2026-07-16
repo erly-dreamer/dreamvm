@@ -8,13 +8,15 @@
 #[cfg(feature = "beam")]
 use crate::{Node, SchedulerRuntimeService, ThreadTierPool, VmConfig};
 
-/// Attach one VM-local runtime service factory.
+/// Attach a VM-local runtime service factory.
 ///
 /// The factory runs on the scheduler thread after the VM substrate is wired
 /// and before OTP applications start. Its error becomes
 /// [`BootError::Beam`](crate::BootError::Beam) with
 /// [`BeamBootStage::RuntimeService`](crate::BeamBootStage::RuntimeService).
-/// The factory owns cleanup of resources it creates before returning an error.
+/// Factories run in attachment order. If one fails, DREAM aborts the services
+/// which were already constructed in reverse order. The failing factory owns
+/// cleanup of resources it created before returning its error.
 #[cfg(feature = "beam")]
 pub fn attach_runtime_service<F, S, E>(config: VmConfig, factory: F) -> VmConfig
 where
@@ -26,13 +28,6 @@ where
     E: std::error::Error + Send + Sync + 'static,
 {
     config.attach_runtime_service(factory)
-}
-
-/// Whether a higher runtime layer already attached a VM-local service.
-#[cfg(feature = "beam")]
-#[must_use]
-pub fn has_runtime_service(config: &VmConfig) -> bool {
-    config.carries_runtime_service()
 }
 
 /// Assemble a node handle from one scheduler's runtime parts.

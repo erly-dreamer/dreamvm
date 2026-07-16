@@ -4,10 +4,15 @@ use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dreamvm_host_runtime::{BeamBootStage, BootError, ShutdownOutcome, Vm, VmConfig};
+use dreamvm_host_runtime::{
+    BeamBootStage, BootError, SchedulerRuntimeService, ShutdownOutcome, Vm, VmConfig,
+    runtime_assembly,
+};
 use dreamvm_node::{EpmdStrategy, NamedNodeBootError, NamedNodeConfig, VmConfigNodeExt};
+use dreamvm_sched::Scheduler;
 use erly_epmd_tokio::{EpmdClient, PortResponse};
 use erly_symbols::Atom;
 
@@ -87,6 +92,52 @@ fn assert_identity(vm: &Vm, expected: &str) {
     assert_eq!(cookie.as_str(), COOKIE);
     assert!(creation > 0);
     assert!(net_kernel);
+}
+
+struct MemberService {
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl SchedulerRuntimeService for MemberService {
+    fn drive(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {}
+
+    fn begin_shutdown(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        self.events.lock().expect("events lock").push("begin");
+    }
+
+    fn finish_shutdown(
+        self: Box<Self>,
+        _scheduler: &mut Scheduler,
+        _runtime: &tokio::runtime::Handle,
+    ) {
+        self.events.lock().expect("events lock").push("finish");
+    }
+}
+
+#[test]
+fn named_distribution_composes_with_an_attached_vm_service() {
+    let _serial = serial_test();
+    let fixture = FixtureLibrary::named_boot_probe();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let service_events = Arc::clone(&events);
+    let config = runtime_assembly::attach_runtime_service(
+        VmConfig::new().library_dir(fixture.root()),
+        move |_, _| {
+            service_events.lock().expect("events lock").push("factory");
+            Ok::<_, std::convert::Infallible>(MemberService {
+                events: Arc::clone(&service_events),
+            })
+        },
+    )
+    .named_node(private_node("composed_embed@127.0.0.1", unused_address()));
+
+    let vm = Vm::start_blocking(config).expect("composed named VM boots");
+    assert_identity(&vm, "composed_embed@127.0.0.1");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(
+        *events.lock().expect("events lock"),
+        vec!["factory", "begin", "finish"]
+    );
 }
 
 #[test]

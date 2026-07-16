@@ -84,6 +84,127 @@ impl SchedulerRuntimeService for RecordingService {
     }
 }
 
+struct OrderedService {
+    events: Events,
+    drive_event: &'static str,
+    begin_event: &'static str,
+    finish_event: &'static str,
+    abort_event: &'static str,
+    drove: bool,
+}
+
+impl SchedulerRuntimeService for OrderedService {
+    fn drive(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        if !self.drove {
+            self.drove = true;
+            record(&self.events, self.drive_event);
+        }
+    }
+
+    fn begin_shutdown(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        record(&self.events, self.begin_event);
+    }
+
+    fn finish_shutdown(
+        self: Box<Self>,
+        _scheduler: &mut Scheduler,
+        _runtime: &tokio::runtime::Handle,
+    ) {
+        record(&self.events, self.finish_event);
+    }
+
+    fn abort(self: Box<Self>, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        record(&self.events, self.abort_event);
+    }
+}
+
+fn event_position(events: &[&'static str], event: &'static str) -> usize {
+    events
+        .iter()
+        .position(|candidate| *candidate == event)
+        .unwrap_or_else(|| panic!("missing event {event:?} in {events:?}"))
+}
+
+#[test]
+fn attached_services_start_and_drive_in_order_then_stop_in_reverse() {
+    let _serial = serial_test();
+    let events = Arc::new(Mutex::new(Vec::new()));
+
+    let first_events = Arc::clone(&events);
+    let config = runtime_assembly::attach_runtime_service(VmConfig::new(), move |_, _| {
+        record(&first_events, "factory-a");
+        Ok::<_, Infallible>(OrderedService {
+            events: Arc::clone(&first_events),
+            drive_event: "drive-a",
+            begin_event: "begin-a",
+            finish_event: "finish-a",
+            abort_event: "abort-a",
+            drove: false,
+        })
+    });
+    let second_events = Arc::clone(&events);
+    let config = runtime_assembly::attach_runtime_service(config, move |_, _| {
+        record(&second_events, "factory-b");
+        Ok::<_, Infallible>(OrderedService {
+            events: Arc::clone(&second_events),
+            drive_event: "drive-b",
+            begin_event: "begin-b",
+            finish_event: "finish-b",
+            abort_event: "abort-b",
+            drove: false,
+        })
+    });
+
+    let vm = Vm::start_blocking(config).expect("multi-service VM boots");
+    wait_for(&events, "drive-b");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+
+    let events = events.lock().expect("events lock");
+    assert!(event_position(&events, "factory-a") < event_position(&events, "factory-b"));
+    assert!(event_position(&events, "drive-a") < event_position(&events, "drive-b"));
+    assert!(event_position(&events, "begin-b") < event_position(&events, "begin-a"));
+    assert!(event_position(&events, "finish-b") < event_position(&events, "finish-a"));
+    assert!(!events.contains(&"abort-a"));
+    assert!(!events.contains(&"abort-b"));
+}
+
+#[test]
+fn later_factory_failure_aborts_started_services_in_reverse() {
+    let _serial = serial_test();
+    let events = Arc::new(Mutex::new(Vec::new()));
+
+    let first_events = Arc::clone(&events);
+    let config = runtime_assembly::attach_runtime_service(VmConfig::new(), move |_, _| {
+        record(&first_events, "factory-a");
+        Ok::<_, Infallible>(OrderedService {
+            events: Arc::clone(&first_events),
+            drive_event: "drive-a",
+            begin_event: "begin-a",
+            finish_event: "finish-a",
+            abort_event: "abort-a",
+            drove: false,
+        })
+    });
+    let second_events = Arc::clone(&events);
+    let config = runtime_assembly::attach_runtime_service(
+        config,
+        move |_, _| -> Result<OrderedService, FactoryFailure> {
+            record(&second_events, "factory-b");
+            Err(FactoryFailure)
+        },
+    );
+
+    let error = expect_boot_error(Vm::start_blocking(config));
+    assert!(matches!(
+        error,
+        BootError::Beam(ref source) if source.stage() == BeamBootStage::RuntimeService
+    ));
+    assert_eq!(
+        *events.lock().expect("events lock"),
+        vec!["factory-a", "factory-b", "abort-a"]
+    );
+}
+
 fn configured_service(handle: Option<tokio::runtime::Handle>, events: Events) -> VmConfig {
     let config = VmConfig::new().thread_ceiling(1);
     let config = runtime_assembly::attach_runtime_service(config, move |_, _| {
