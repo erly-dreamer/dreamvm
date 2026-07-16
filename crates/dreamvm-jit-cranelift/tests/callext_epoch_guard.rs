@@ -110,6 +110,99 @@ fn caller_module(
     (module, acall)
 }
 
+/// A module-agnostic callee whose native heap check can exit under pressure.
+fn heap_callee_module(table: &AtomTable) -> (DreamModule, AtomIndex, AtomIndex) {
+    let bmod = table.intern("heap_bmod").expect("intern heap_bmod");
+    let keep = table.intern("keep").expect("intern keep");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: bmod.clone(),
+            function: keep.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Allocate {
+            stack_need: 1,
+            live: 1,
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::Y(0),
+        },
+        Instruction::TestHeap {
+            heap_need: 9,
+            live: 1,
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::Y(0)),
+            dst: Register::X(0),
+        },
+        Instruction::Deallocate { n: 1 },
+        Instruction::Return,
+    ];
+    let mut offsets = dreamvm_ir::LabelOffsets::new();
+    offsets.insert(Label(1), 0);
+    offsets.insert(Label(2), 2);
+    let module = DreamModule::with_defaults(
+        bmod.clone(),
+        vec![FunctionIr {
+            name: keep.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        offsets,
+    );
+    (module, bmod, keep)
+}
+
+fn heap_caller_module(
+    table: &AtomTable,
+    bmod: &AtomIndex,
+    keep: &AtomIndex,
+    tail: bool,
+) -> (DreamModule, AtomIndex) {
+    let amod = table
+        .intern(if tail { "heap_tail_amod" } else { "heap_amod" })
+        .expect("intern heap caller module");
+    let call = table.intern("call").expect("intern call");
+    let dest = ExtFunc {
+        module: bmod.clone(),
+        function: keep.clone(),
+        arity: 1,
+        bif_slot: None,
+    };
+    let mut instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: amod.clone(),
+            function: call.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+    ];
+    if tail {
+        instrs.push(Instruction::CallExtOnly { arity: 1, dest });
+    } else {
+        instrs.extend([Instruction::CallExt { arity: 1, dest }, Instruction::Return]);
+    }
+    let mut offsets = dreamvm_ir::LabelOffsets::new();
+    offsets.insert(Label(1), 0);
+    offsets.insert(Label(2), 2);
+    let module = DreamModule::with_defaults(
+        amod,
+        vec![FunctionIr {
+            name: call.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        offsets,
+    );
+    (module, call)
+}
+
 /// A MIXED caller module `cmod` where `cmixed/0` combines a cross-module
 /// `CallExt` (`bmod:bval/0`, non-tail) with a LOCAL same-module tail call
 /// (`cinc/1`) -- the #110 mixed-head admission. `cinc/1` is a pure,
@@ -283,6 +376,93 @@ fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
         "after a code-load epoch bump the mixed head's CallExt guard MUST deopt \
          (reinterpret -> NotCompiled), never call the stale native entry"
     );
+}
+
+#[test]
+fn cross_module_heap_shortfall_reenters_the_live_interpreter() {
+    let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
+    let table = AtomTable::default();
+    let bif = Arc::new(BifTable::new());
+    let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
+    let (bmod, bmod_name, keep) = heap_callee_module(&table);
+    let b_compiled = compiler
+        .compile_function(&bmod, keep.clone(), 1)
+        .expect("compile heap-checking cross-module target");
+    assert!(b_compiled.ext_callable);
+
+    let arg = Term::int(37);
+    let expected =
+        dreamvm_interp::call_function(&bmod, keep.clone(), std::slice::from_ref(&arg), &bif)
+            .expect("interpreter oracle");
+    assert_eq!(expected, arg);
+
+    let mut ext_view = ExtView::new();
+    ext_view.insert(
+        (bmod_name.clone(), keep.clone(), 1),
+        ExtTargetView::new(b_compiled.func_id, true),
+    );
+
+    for tail in [false, true] {
+        let (amod, call) = heap_caller_module(&table, &bmod_name, &keep, tail);
+        let compiled = compiler
+            .compile_function_with_ext(&amod, call.clone(), 1, &ext_view, &epoch)
+            .expect("compile cross-module heap caller");
+        assert!(compiled.has_ext_calls);
+
+        let mut x = vec![Term::nil(); 1024];
+        x[0] = arg.clone();
+        let mut fcalls = 4000;
+        let normal = execute_jit(
+            compiled.code_ptr,
+            call.clone(),
+            1,
+            &amod,
+            None,
+            &mut x,
+            &bif,
+            &mut fcalls,
+            true,
+            false,
+            None,
+            None,
+        );
+        assert!(
+            matches!(normal, dreamvm_interp::LeafJitOutcome::Ran(Ok(ref value)) if *value == expected),
+            "unpressured native CallExt must match the interpreter oracle"
+        );
+
+        let mut x = vec![Term::nil(); 1024];
+        x[0] = arg.clone();
+        let mut fcalls = 4000;
+        dreamvm_gc::arm_alloc_pressure_cap(8, 0);
+        let pressured = execute_jit(
+            compiled.code_ptr,
+            call,
+            1,
+            &amod,
+            None,
+            &mut x,
+            &bif,
+            &mut fcalls,
+            true,
+            false,
+            None,
+            None,
+        );
+        let request = dreamvm_gc::take_young_capacity_request();
+        dreamvm_gc::clear_alloc_pressure_cap();
+
+        assert!(
+            matches!(pressured, dreamvm_interp::LeafJitOutcome::NotCompiled),
+            "a foreign-module unwind must deopt for live interpreter re-entry"
+        );
+        assert_eq!(x[0], arg, "deopt restores the caller's entry argument");
+        assert_eq!(
+            request,
+            Some(9),
+            "the scheduler still sees the heap request"
+        );
+    }
 }
 
 #[test]

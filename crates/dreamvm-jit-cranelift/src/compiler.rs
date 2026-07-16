@@ -7978,7 +7978,8 @@ fn emit_instrs(
             //      `execute_jit`, which -- because this function has ext calls --
             //      RE-RUNS the whole region in the interpreter WITH the process's
             //      `module_table` (the `has_ext_calls` reinterpret path), sound
-            //      because the region is pure.
+            //      because the region is pure. A heap UNWIND is first translated
+            //      to DEOPT because its resume IP belongs to the callee module.
             Instruction::CallExt { arity: _, dest } => {
                 if block_terminated {
                     continue;
@@ -8054,6 +8055,7 @@ fn emit_instrs(
                 let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
                 let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
                 let status = builder.inst_results(call)[0];
+                emit_ext_unwind_deopt_guard(builder, status);
                 let fail = builder.create_block();
                 let cont_block = builder.create_block();
                 builder.ins().brif(status, fail, &[], cont_block, &[]);
@@ -8070,7 +8072,8 @@ fn emit_instrs(
             // call has no continuation: the callee has already written the tail
             // result to X0 (== our return value), so its status is returned
             // DIRECTLY (OK propagates the result; a non-OK deopt/exception
-            // propagates to the outermost interpreter re-run).
+            // propagates to the outermost interpreter re-run). As above, a heap
+            // UNWIND becomes DEOPT before it crosses the module boundary.
             Instruction::CallExtOnly { arity: _, dest } => {
                 if block_terminated {
                     continue;
@@ -8092,6 +8095,7 @@ fn emit_instrs(
                 let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
                 let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
                 let status = builder.inst_results(call)[0];
+                emit_ext_unwind_deopt_guard(builder, status);
                 builder.ins().return_(&[status]);
                 block_terminated = true;
             }
@@ -9600,6 +9604,32 @@ fn emit_ext_epoch_guard(
     builder.ins().brif(changed, deopt_block, &[], guard_ok, &[]);
     builder.switch_to_block(guard_ok);
     builder.seal_block(guard_ok);
+}
+
+/// Keep a heap-reservation unwind inside its module boundary.
+///
+/// [`dreamvm_interp::UnwoundFrame`] stores an instruction offset but not the
+/// module that owns it. A native cross-module callee therefore cannot hand its
+/// unwind record directly to the caller's interpreter. Cross-module regions
+/// are admitted only when whole-region replay is safe, so reinterpret this one
+/// status as a deopt; `execute_jit` restores the entry arguments and the live
+/// interpreter reaches the same heap check through the ordinary module table.
+fn emit_ext_unwind_deopt_guard(
+    builder: &mut FunctionBuilder<'_>,
+    status: cranelift_codegen::ir::Value,
+) {
+    let is_unwind = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, status, i64::from(JITFRAME_UNWIND));
+    let deopt = builder.create_block();
+    let keep_status = builder.create_block();
+    builder.ins().brif(is_unwind, deopt, &[], keep_status, &[]);
+    builder.switch_to_block(deopt);
+    builder.seal_block(deopt);
+    let deopt_status = builder.ins().iconst(I64, JITFRAME_DEOPT as i64);
+    builder.ins().return_(&[deopt_status]);
+    builder.switch_to_block(keep_status);
+    builder.seal_block(keep_status);
 }
 
 fn emit_move(

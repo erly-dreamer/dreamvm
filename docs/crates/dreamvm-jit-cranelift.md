@@ -73,13 +73,22 @@ wrong.
 
 Heap checks remain instruction boundaries in native code. A small shim tests
 the requested words against the running process heap. On a shortfall, a leaf
-spills one unwind frame at the exact `TestHeap` or `AllocateHeap` offset;
-recursive regions use their existing per-activation unwind; process-aware
-regions return their precise process exit. Native prefixes are never replayed,
-and `AllocateHeap` does not open its Y frame until the reservation succeeds.
+spills its activation at the exact `TestHeap` or `AllocateHeap` offset, plus
+each inlined or native same-module caller as a distinct frame. Recursive
+regions use their existing per-activation unwind; process-aware regions return
+their precise process exit. Native prefixes are never replayed, and
+`AllocateHeap` does not open its Y frame until the reservation succeeds.
 The specialized list-filter shim fuses several reservation points, so it
 preflights the complete output and deopts without mutation when it does not
 fit.
+
+A native cross-module call uses whole-region replay for this boundary instead.
+An unwind record contains a module-relative instruction offset but no module
+identity, so propagating a foreign callee's record would resume it against the
+caller module. The call site converts only that heap-shortfall status to a
+deopt; the existing cross-module fallback restores the entry arguments and the
+live interpreter reaches the check through its module table. The scheduler's
+heap request remains pending.
 
 Calls use several native shapes:
 
@@ -140,6 +149,9 @@ shapes:
   recursive, and process-aware regions preserve their live X/Y state and let
   the scheduler collect before the following allocation. Fused specializations
   must instead preflight their complete allocation before mutating VM state.
+  Cross-module native calls are the narrow exception: they replay the admitted
+  pure region because an instruction offset alone cannot describe a foreign
+  module continuation.
 
 Whole-region replay is allowed only while the admitted region has no externally
 visible effect before its deopt points. Adding an instruction is therefore not
