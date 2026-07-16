@@ -62,6 +62,7 @@ tokio = { workspace = true }
 # paths as external consumers.
 dreamvm-test = { path = "../dreamvm-test" }
 criterion = { workspace = true }
+stats_alloc = "0.1"
 trybuild = { workspace = true }
 
 [[bench]]

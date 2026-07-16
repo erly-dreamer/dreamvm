@@ -3291,7 +3291,7 @@ mod tests {
         let stored_true = x[0].clone();
         assert_eq!(stored_true, Term::atom("true".parse().unwrap()));
         assert!(
-            stored_true.is_atomically_boxed(),
+            stored_true.is_atomically_owned(),
             "cached `true` term must be safe to clone and drop across schedulers"
         );
 
@@ -3300,7 +3300,7 @@ mod tests {
         let stored_false = x[0].clone();
         assert_eq!(stored_false, Term::atom("false".parse().unwrap()));
         assert!(
-            stored_false.is_atomically_boxed(),
+            stored_false.is_atomically_owned(),
             "cached `false` term must be safe to clone and drop across schedulers"
         );
     }

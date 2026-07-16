@@ -625,9 +625,9 @@ pub fn leak_poison_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some())
 }
 
-/// RAII guard that forces every `Term::cons` on the calling thread into the
-/// heap-independent off-heap `Box`-RAII (immortal) form for the guard's scope,
-/// restoring the prior arena on drop.
+/// RAII guard that forces every `Term::cons` on the calling thread into
+/// heap-independent off-heap storage for the guard's scope, restoring the
+/// prior arena on drop.
 ///
 /// Module literals (`convert_etf_to_term`'s cons chains, `binary_to_term` of a
 /// term destined for long-lived Rust state, etc.) must NOT land in a process's
@@ -639,7 +639,7 @@ pub fn leak_poison_enabled() -> bool {
 /// region; the next collection then reclaims those cells out from under the
 /// module, and a later read of the literal (e.g. the `ets:new(_, Opts)` options
 /// list) dereferences a freed cell. Wrapping the literal build in an
-/// `OffHeapScope` forces the `Box`-RAII immortal form -- the OTP-faithful
+/// `OffHeapScope` forces detached, non-moving storage -- the OTP-faithful
 /// "literals live in a separate non-moving literal area"
 /// (`erts_garbage_collect_literals`) behaviour.
 pub struct OffHeapScope {
@@ -654,10 +654,10 @@ pub struct OffHeapScope {
 
 impl OffHeapScope {
     /// Enter an off-heap literal-build scope. Every `Term::cons` until the guard
-    /// drops allocates the immortal `Box`-RAII form; arc A: every boxed PAYLOAD
-    /// allocates the ATOMIC (`Arc`) form too -- off-heap terms (module literals,
-    /// table storage) are SHARED cross-thread, so their non-atomic-`Rc` counterparts
-    /// would race (an ASan-confirmed UAF on module literals).
+    /// drops allocates heap-independent storage. With the arena representation,
+    /// cons cells and boxed payloads use atomic (`Arc`) ownership because
+    /// off-heap terms such as module literals and table values can be shared
+    /// across scheduler threads.
     #[inline]
     pub fn enter() -> OffHeapScope {
         let prev = CURRENT_ARENA.with(|c| c.replace(copy_into_sentinel()));

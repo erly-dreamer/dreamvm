@@ -585,11 +585,12 @@ impl Term {
         tagged::first_arena_resident(self)
     }
 
-    /// Debug guard for the ownership-boundary escape audit: panic if this term is
-    /// NOT fully off-heap, but only when `DREAMVM_GC_LEAK_POISON` is enabled.
+    /// Debug guard for the ownership-boundary escape audit: panic if any
+    /// reachable cons is process-arena-owned or any reachable box has a
+    /// process-local refcount.
     ///
     /// Call at every ETS / `persistent_term` write on the term being stored. A
-    /// table / persistent store must hold off-heap (`Box`-RAII) cells only; a
+    /// table / persistent store must hold fully detached, atomically-owned cells; a
     /// write that shared a process-collectable young-`Region` cell dangles after
     /// that process GCs (the use-after-free class the ETS object-writer and
     /// heir-data bugs were). This turns a forgotten `copy_into(Arena::off_heap())`
@@ -608,12 +609,12 @@ impl Term {
     pub fn debug_assert_off_heap(&self, ctx: &str) {
         #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
         if (cfg!(debug_assertions) || crate::arena::leak_poison_enabled())
-            && let Some(addr) = self.first_arena_resident()
+            && let Some((addr, kind)) = tagged::first_non_detached_storage(self)
         {
             panic!(
-                "off-heap store invariant violated at {ctx}: stored term shares a \
-                 collectable young-Region cell at {addr:#x} -- a write path skipped \
-                 copy_into(Arena::off_heap()) (the ETS / persistent_term UAF class)"
+                "off-heap store invariant violated at {ctx}: stored term reaches \
+                 {kind} at {addr:#x} -- a write path skipped \
+                 copy_into(Arena::off_heap())"
             );
         }
         #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
@@ -714,19 +715,22 @@ impl Term {
         matches!(self.view(), ReprView::BigInt(_))
     }
 
-    /// Returns `true` iff this term is safe to `clone`/`drop` from more than
-    /// one scheduler thread: an immediate, or a boxed payload with an ATOMIC
-    /// (`Arc`) refcount (built off-heap or under
-    /// [`with_shared_boxes`](crate::with_shared_boxes)). A process-local,
-    /// non-atomically (`Rc`) refcounted box returns `false` -- such a box must
+    /// Returns `true` iff this term's outer storage is safe to `clone`/`drop`
+    /// from more than one scheduler thread: an immediate, an atomically-owned
+    /// off-heap cons cell, or a boxed payload with an ATOMIC (`Arc`) refcount
+    /// (built through [`OffHeapTerm`](crate::OffHeapTerm)). A process-local,
+    /// process-arena cons or non-atomically (`Rc`) refcounted box returns
+    /// `false` -- such a value must
     /// never be cached in a cross-thread-shared `static`, put in ETS /
     /// `persistent_term`, or staged cross-scheduler without a detach, or its
-    /// non-atomic refcount races and double-frees. See arc A
-    /// (`docs/perf/experiments/arc-a-refcount.md`). Assert this at any
-    /// static-store / cross-thread-cache site to uphold the shared-box invariant.
+    /// non-atomic refcount races and double-frees.
+    ///
+    /// This check is deliberately shallow: an atomically owned tuple could
+    /// still contain process-local children. Use [`OffHeapTerm::detach`](crate::OffHeapTerm::detach)
+    /// to prepare a complete graph for storage or transfer.
     #[inline]
-    pub fn is_atomically_boxed(&self) -> bool {
-        tagged::is_atomically_boxed_word(self.raw_word())
+    pub fn is_atomically_owned(&self) -> bool {
+        tagged::is_atomically_owned_word(self.raw_word())
     }
 
     /// Returns `true` iff this term is an integer (either `Int` or `BigInt`).

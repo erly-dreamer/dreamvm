@@ -117,12 +117,27 @@ const BOXED_ATOMIC_FLAG: u64 = 1 << 48;
 /// Pointer bits of a boxed word, excluding both the tag and the atomic flag.
 const BOXED_PTR_MASK: u64 = PTR_MASK & !BOXED_ATOMIC_FLAG;
 
+/// Marks a `TAG_CONS` word whose cell is heap-independent and owned by an
+/// atomic `Arc`, rather than by a process arena. The primary tag determines
+/// whether bit 48 qualifies a box or a cons cell. Arena cells leave it clear
+/// and retain their bulk-lifetime discipline.
+pub(crate) const CONS_SHARED_FLAG: u64 = BOXED_ATOMIC_FLAG;
+/// Pointer bits of a cons word, excluding both the tag and the shared-cell flag.
+const CONS_PTR_MASK: u64 = PTR_MASK & !CONS_SHARED_FLAG;
+
 /// Address of the boxed allocation named by `w`, with both DREAM tag bits
 /// stripped. Kept here so callers do not duplicate the atomic-box flag mask.
 #[inline]
 #[cfg(feature = "unsafe-arena")]
 pub(crate) fn boxed_addr(w: u64) -> usize {
     (w & BOXED_PTR_MASK) as usize
+}
+
+/// Address of the cons cell named by `w`, with the tag and shared-cell flag
+/// stripped.
+#[inline]
+fn cons_addr(w: u64) -> usize {
+    (w & CONS_PTR_MASK) as usize
 }
 
 thread_local! {
@@ -136,7 +151,8 @@ thread_local! {
 /// and panic-safe (restores the previous mode on scope exit). Wrap the construction of
 /// any term that will be SHARED across scheduler threads -- module literals and the
 /// off-heap form. A no-op under the `Box`-RAII flip (no refcount). arc A.
-pub fn with_shared_boxes<R>(f: impl FnOnce() -> R) -> R {
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub(crate) fn with_shared_boxes<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -152,10 +168,25 @@ pub fn with_shared_boxes<R>(f: impl FnOnce() -> R) -> R {
 /// Only the refcounting collector flip (`unsafe-arena`, non-`safe-cons-box`)
 /// distinguishes `Arc` from `Rc` boxes; the RAII flip has no refcount to
 /// dispatch on, so this and its callers are gated to that build.
-#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+#[cfg(feature = "unsafe-arena")]
 #[inline]
 pub(crate) fn boxed_is_atomic(w: u64) -> bool {
-    w & BOXED_ATOMIC_FLAG != 0
+    #[cfg(not(feature = "safe-cons-box"))]
+    {
+        w & BOXED_ATOMIC_FLAG != 0
+    }
+    #[cfg(feature = "safe-cons-box")]
+    {
+        let _ = w;
+        false
+    }
+}
+
+/// True when `w` names an atomically reference-counted off-heap cons cell.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+#[inline]
+fn cons_is_shared(w: u64) -> bool {
+    w & CONS_SHARED_FLAG != 0
 }
 
 /// Set the atomic-box allocation mode, returning the previous value (for RAII
@@ -166,23 +197,24 @@ pub(crate) fn set_alloc_atomic(v: bool) -> bool {
 }
 
 /// True if word `w` is safe to `clone`/`drop` from more than one scheduler
-/// thread: a non-boxed word (immediate / cons -- no boxed refcount) or a boxed
-/// word whose payload is ATOMICALLY (`Arc`) refcounted (built off-heap or under
-/// [`with_shared_boxes`]). A process-local, NON-atomic (`Rc`) box returns
-/// `false` -- caching one in a cross-thread-shared `static` is the arc-A UAF
-/// class (`docs/perf/experiments/arc-a-refcount.md`). Under the `Box`-RAII flip
-/// there is no refcount and every box is immortal, so this is always `true`.
+/// thread: an immediate, an off-heap cons cell with atomic ownership, or a
+/// boxed word whose payload is ATOMICALLY (`Arc`) refcounted (built off-heap or
+/// under [`with_shared_boxes`]). Process-local arena cons cells and non-atomic
+/// (`Rc`) boxes return `false`. The independently owned safe representations
+/// clone their storage instead of sharing it, so this is always `true` there.
 #[inline]
-pub(crate) fn is_atomically_boxed_word(w: u64) -> bool {
+pub(crate) fn is_atomically_owned_word(w: u64) -> bool {
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     {
-        // Non-boxed words (immediates / cons) carry no boxed refcount to race;
-        // a boxed word is shareable iff its payload is atomically refcounted.
-        w & TAG_MASK != TAG_BOXED || boxed_is_atomic(w)
+        match w & TAG_MASK {
+            TAG_BOXED => boxed_is_atomic(w),
+            TAG_CONS => cons_is_shared(w),
+            _ => true,
+        }
     }
     #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
     {
-        // Box-RAII flip: no refcount, every box is immortal and shareable.
+        // The safe representations deep-clone independently owned storage.
         let _ = w;
         true
     }
@@ -441,7 +473,7 @@ unsafe fn boxed_ptr(w: u64) -> *mut Boxed {
 /// As [`boxed_ptr`], for a `0b001`-tagged cons word.
 #[inline]
 unsafe fn cons_ptr(w: u64) -> *mut ConsCell {
-    core::ptr::with_exposed_provenance_mut((w & PTR_MASK) as usize)
+    core::ptr::with_exposed_provenance_mut(cons_addr(w))
 }
 
 /// Allocate a boxed payload, expose its provenance, and return the tagged word.
@@ -549,24 +581,35 @@ pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
 /// process's young heap and reclaimed in bulk by the Cheney scan, never freed by
 /// `Drop`.
 ///
-/// **The `Box`-RAII fallback (SE-6).** When no arena is installed -- the pointer
+/// **The reference-counted fallback (SE-6).** When no arena is installed -- the pointer
 /// is null (outside any process slot: loader literals, BIF setup, the test
 /// harness) or the copy-into sentinel (an S1 `copy_into` scope with no scheduler
 /// arena) -- fall back to the heap-independent `Box` form, exactly as
 /// `safe-cons-box` does. A literal cons list built outside a slot is GC-
-/// independent and immortal, mirroring OTP's separate non-moving literal area
-/// (`erts_garbage_collect_literals`, `erl_gc.c:1105`); the `Box` form is its
-/// DREAM analogue. Cons `Drop` is a TOTAL no-op under the flip (the arena owns
-/// in-slot cells; the bounded out-of-slot `Box` fallback is immortal-or-test-
-/// transient, design section 9.3.2), so this path never threads a free-list.
+/// independent, mirroring OTP's separate non-moving literal area
+/// (`erts_garbage_collect_literals`, `erl_gc.c:1105`). An atomic `Arc` owns the
+/// out-of-slot cell because the same path also backs detached messages, ETS
+/// values, and other finite-lived off-heap terms. Bit 48 distinguishes these
+/// cells from arena-owned cells so ordinary `Term` drop can reclaim them.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 #[inline]
 pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
     let arena = crate::arena::current_arena_ptr();
     if arena.is_null() || arena == crate::arena::copy_into_sentinel() {
-        // No process arena in scope: the heap-independent `Box` form (SE-6).
-        let addr = Box::into_raw(Box::new(ConsCell { head, tail })).expose_provenance();
-        (addr as u64) | TAG_CONS
+        // No process arena in scope: immutable, heap-independent shared storage.
+        // `ConsCell` is structurally !Send because its nested `Term`s carry the
+        // process-local marker. The raw tagged word erases that type property;
+        // `OffHeapTerm` is the boundary that certifies the complete nested graph
+        // was detached before it may cross threads.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let cell = std::sync::Arc::new(ConsCell { head, tail });
+        let addr = std::sync::Arc::into_raw(cell).expose_provenance() as u64;
+        debug_assert_eq!(
+            addr & (TAG_MASK | CONS_SHARED_FLAG),
+            0,
+            "cons pointer must be 8-aligned and not use bit 48"
+        );
+        addr | TAG_CONS | CONS_SHARED_FLAG
     } else {
         // In a process slot: bump the running process's young `Region`. The
         // head/tail words are MOVED in (`into_raw_forget`), so the cell owns
@@ -880,30 +923,32 @@ pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
     }
 }
 
-/// Arena-era variant of [`cons_take`] (the C4 copying-collector flip, C2). Under
-/// the flip a cons cell does NOT uniquely own its head/tail: the young `Region`
-/// owns the cell, and any number of `Term` word-copies may alias it (cons
-/// `Clone` is a word copy, design section 9.3). So "moving the head out and
-/// freeing the cell" -- the RAII contract -- is unsound: it would hand the
-/// caller a head a still-live arena cell also references (a dangling/double-owned
-/// boxed payload). Instead this CLONES head and tail into independent owned
-/// values (deep for boxed, word-copy for immediates/cons via [`clone_word`]) and
-/// does NOT free the cell: an arena cell is reclaimed in bulk by the Cheney scan,
-/// and a `Box`-RAII fallback cell is immortal-or-bounded (cons `Drop` is a total
-/// no-op under the flip, design section 9.3.2). This is the `into_owned` /
-/// `into_repr_owned` consuming-projection seam made share-safe.
+/// Arena-era variant of [`cons_take`] (the C4 copying-collector flip, C2).
+/// Arena cells do not uniquely own their head/tail, so the projection clones
+/// those fields and leaves bulk reclamation to the region. A flagged off-heap
+/// cell is reference-counted: if this is its last owner, move the fields out;
+/// otherwise clone them and release only this reference.
 ///
 /// # Safety
-/// `w` is a live `0b001` cons word (arena-resident or `Box`-RAII fallback). The
-/// cell is only borrowed (read) here, never freed.
+/// `w` is a live `0b001` cons word consumed exactly once.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 #[inline]
 pub(crate) unsafe fn cons_take(w: u64) -> (Term, Term) {
-    // SAFETY: by the fn contract `w` is a live cons word; `cons_ref` borrows the
-    // cell read-only for the duration of the two clones, which do not free it.
-    unsafe {
-        let cell = cons_ref(w);
-        (cell.head.clone(), cell.tail.clone())
+    if cons_is_shared(w) {
+        // SAFETY: the shared flag proves `cons_alloc` produced this exact raw
+        // `Arc` pointer, and the consumed word owns one strong reference.
+        let cell = unsafe { std::sync::Arc::from_raw(cons_ptr(w) as *const ConsCell) };
+        match std::sync::Arc::try_unwrap(cell) {
+            Ok(cell) => (cell.head, cell.tail),
+            Err(cell) => (cell.head.clone(), cell.tail.clone()),
+        }
+    } else {
+        // SAFETY: an unflagged word names an arena-owned cell. Borrow it for the
+        // two share-safe clones; the region retains the original fields.
+        unsafe {
+            let cell = cons_ref(w);
+            (cell.head.clone(), cell.tail.clone())
+        }
     }
 }
 
@@ -923,17 +968,38 @@ pub(crate) fn drop_word(w: u64) {
             // zero, decrementing the `Arc` otherwise -- 9.11).
             unsafe { boxed_drop(w) };
         }
-        // C4 copying-collector flip (C2 component 2, design section 9.3.2): cons
-        // `Drop` is a TOTAL no-op. A cons cell going out of scope on the
-        // interpreter stack must NOT free its cell -- the young `Region` owns it
-        // and the Cheney scan reclaims it (or it is unreachable and bulk-
-        // discarded with from-space). A `Box`-RAII fallback cell (literals, out-
-        // of-slot) is immortal-or-bounded (SE-6). This collapses the spine-walk
-        // free -- the hot-path `Drop` cost -- to nothing. The boxed heads a
-        // dead list used to drop here are reclaimed by the GC's `reclaim_dead`
-        // pass (design section 9.5), not by `Drop`.
+        // C4 copying-collector flip (C2 component 2, design section 9.3.2): an
+        // unflagged process-arena cons still needs no per-Term release here; its
+        // Region owns the cell and reclaims it in bulk. A flagged off-heap cons instead
+        // owns one atomic reference and must release it. Walk unique tails
+        // iteratively so dropping a long detached list does not recurse through
+        // `Arc<ConsCell>` destructors.
         #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
-        TAG_CONS => {}
+        TAG_CONS => {
+            let mut cur = w;
+            while cur & TAG_MASK == TAG_CONS && cons_is_shared(cur) {
+                // SAFETY: the shared flag proves this word came from the Arc
+                // fallback, and this `Term` owns one strong reference.
+                let cell = unsafe { std::sync::Arc::from_raw(cons_ptr(cur) as *const ConsCell) };
+                match std::sync::Arc::try_unwrap(cell) {
+                    Ok(cell) => {
+                        drop(cell.head);
+                        cur = cell.tail.into_raw_forget();
+                    }
+                    Err(cell) => {
+                        // Another root owns the complete suffix. Release this
+                        // reference and leave its interior intact.
+                        drop(cell);
+                        return;
+                    }
+                }
+            }
+            // Arena-owned cons suffixes are bulk-owned and need no drop. A
+            // non-cons terminal still owns any boxed payload it names.
+            if cur & TAG_MASK != TAG_CONS {
+                drop_word(cur);
+            }
+        }
         #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
         TAG_CONS => {
             // Iterative spine walk. Each step takes ownership of one cons cell,
@@ -967,15 +1033,22 @@ pub(crate) fn clone_word(w: u64) -> u64 {
         // `Box`; flip ON: the same `Arc` word with its strong count bumped --
         // intra-process sharing, SE-10/9.11.2 #1).
         TAG_BOXED => unsafe { boxed_clone_word(w) },
-        // C4 copying-collector flip (C2 component 2, design section 9.3.3): cons
-        // `Clone` is the verbatim tagged word -- two `Term`s pointing at one cons
-        // cell is the intended shared state; the GC trace decides lifetime. This
-        // collapses the spine-rebuild allocation pass to a register move (the
-        // single largest hot-path win after the slab pool). A copy that must be
-        // INDEPENDENT (cross the process/arena boundary) goes through
-        // `Term::copy_into` (design section 9.4 / SE-5), NOT `clone`.
+        // C4 copying-collector flip (C2 component 2, design section 9.3.3): an
+        // arena cons is a verbatim word copy because the GC decides its
+        // lifetime. A flagged off-heap cons is also a word copy after acquiring
+        // one atomic strong reference. A copy that must be independent still
+        // goes through `Term::copy_into`.
         #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
-        TAG_CONS => w,
+        TAG_CONS => {
+            if cons_is_shared(w) {
+                // SAFETY: the shared flag proves `cons_alloc` produced this
+                // live Arc pointer. The returned word owns the new reference.
+                unsafe {
+                    std::sync::Arc::increment_strong_count(cons_ptr(w) as *const ConsCell);
+                }
+            }
+            w
+        }
         #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
         TAG_CONS => {
             // Collect cloned heads down the original spine, then fold from the
@@ -1262,7 +1335,7 @@ pub(crate) fn contains_poison_word(t: &Term) -> bool {
         }
         match w & TAG_MASK {
             TAG_CONS => {
-                let addr = (w & PTR_MASK) as usize;
+                let addr = cons_addr(w);
                 if !seen.insert(addr) {
                     continue;
                 }
@@ -1274,7 +1347,7 @@ pub(crate) fn contains_poison_word(t: &Term) -> bool {
                 work.push(cell.tail.raw_word());
             }
             TAG_BOXED => {
-                let addr = (w & PTR_MASK) as usize;
+                let addr = boxed_addr(w);
                 if !seen.insert(addr) {
                     continue;
                 }
@@ -1298,7 +1371,19 @@ pub(crate) fn contains_poison_word(t: &Term) -> bool {
                             work.push(v.raw_word());
                         }
                     }
-                    _ => {}
+                    // These payloads contain identities, byte storage, numeric
+                    // values, an opaque type-erased program, or a binary match
+                    // cursor. None contains a nested `Term` slot.
+                    Boxed::BigInt(_)
+                    | Boxed::Float(_)
+                    | Boxed::Ref(_)
+                    | Boxed::MagicRef(_)
+                    | Boxed::Port(_)
+                    | Boxed::Resource(_)
+                    | Boxed::Pid(_)
+                    | Boxed::Binary(_)
+                    | Boxed::BitBinary(_)
+                    | Boxed::MatchContext(_) => {}
                 }
             }
             _ => {} // immediate: inert.
@@ -1311,7 +1396,7 @@ pub(crate) fn contains_poison_word(t: &Term) -> bool {
 /// return the first cons cell that is a dangling cross-process pointer relative
 /// to `self_id` -- either a LIVE region owned by another process, or an
 /// already-freed region. Returns `(owner, freed, cons_addr)`. `None` when every
-/// cons is owned by `self_id`'s live region or is off-heap (`Box`-RAII).
+/// cons is owned by `self_id`'s live region or uses detached storage.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 pub(crate) fn first_foreign_cons(t: &Term, self_id: u64) -> Option<(u64, bool, usize)> {
     let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -1319,7 +1404,7 @@ pub(crate) fn first_foreign_cons(t: &Term, self_id: u64) -> Option<(u64, bool, u
     while let Some(w) = work.pop() {
         match w & TAG_MASK {
             TAG_CONS => {
-                let addr = (w & PTR_MASK) as usize;
+                let addr = cons_addr(w);
                 if !seen.insert(addr) {
                     continue;
                 }
@@ -1332,7 +1417,7 @@ pub(crate) fn first_foreign_cons(t: &Term, self_id: u64) -> Option<(u64, bool, u
                 work.push(cell.tail.raw_word());
             }
             TAG_BOXED => {
-                let addr = (w & PTR_MASK) as usize;
+                let addr = boxed_addr(w);
                 if !seen.insert(addr) {
                     continue;
                 }
@@ -1362,8 +1447,8 @@ pub(crate) fn first_foreign_cons(t: &Term, self_id: u64) -> Option<(u64, bool, u
 /// closure and return the address of the first cell that is resident in a
 /// registered young `Region` (live or freed) -- i.e. a process-collectable arena
 /// cell that has NO business in a table / persistent_term store. `None` when the
-/// term is fully off-heap (`Box`-RAII / literal), which is the invariant every
-/// ETS / `persistent_term` write must uphold (via `copy_into(off_heap)`).
+/// term has no registered arena cells, which is the invariant every ETS /
+/// `persistent_term` write must uphold (via `copy_into(off_heap)`).
 ///
 /// Two signals make a cell collectable: it is owned by the currently-installed
 /// process arena ([`crate::arena::addr_in_current_arena`], the registry-free
@@ -1386,7 +1471,7 @@ pub(crate) fn first_arena_resident(t: &Term) -> Option<usize> {
     while let Some(w) = work.pop() {
         match w & TAG_MASK {
             TAG_CONS => {
-                let addr = (w & PTR_MASK) as usize;
+                let addr = cons_addr(w);
                 if !seen.insert(addr) {
                     continue;
                 }
@@ -1399,7 +1484,7 @@ pub(crate) fn first_arena_resident(t: &Term) -> Option<usize> {
                 work.push(cell.tail.raw_word());
             }
             TAG_BOXED => {
-                let addr = (w & PTR_MASK) as usize;
+                let addr = boxed_addr(w);
                 if !seen.insert(addr) {
                     continue;
                 }
@@ -1423,6 +1508,77 @@ pub(crate) fn first_arena_resident(t: &Term) -> Option<usize> {
                         }
                     }
                     _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Return the first heap word whose ownership is not detached and atomic.
+/// Unlike the region-range diagnostic above, this is a representation-level
+/// certificate: every reachable cons must carry the shared-cell flag and every
+/// reachable box must carry the atomic-box flag.
+#[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+pub(crate) fn first_non_detached_storage(t: &Term) -> Option<(usize, &'static str)> {
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut work: Vec<u64> = vec![t.raw_word()];
+    while let Some(w) = work.pop() {
+        match w & TAG_MASK {
+            TAG_CONS => {
+                let addr = cons_addr(w);
+                if !cons_is_shared(w) {
+                    return Some((addr, "process-arena cons"));
+                }
+                if !seen.insert(addr) {
+                    continue;
+                }
+                // SAFETY: `w` is a live cons word borrowed for this traversal.
+                let cell = unsafe { cons_ref(w) };
+                work.push(cell.head.raw_word());
+                work.push(cell.tail.raw_word());
+            }
+            TAG_BOXED => {
+                let addr = boxed_addr(w);
+                if !boxed_is_atomic(w) {
+                    return Some((addr, "process-local box"));
+                }
+                if !seen.insert(addr) {
+                    continue;
+                }
+                // SAFETY: `w` is a live boxed word borrowed for this traversal.
+                match unsafe { boxed_ref(w) } {
+                    Boxed::Tuple(elems) => work.extend(elems.iter().map(Term::raw_word)),
+                    Boxed::Map(sm) => {
+                        for (k, v) in sm.iter() {
+                            work.push(k.raw_word());
+                            work.push(v.raw_word());
+                        }
+                    }
+                    Boxed::Fun(c) => work.extend(c.env.iter().map(Term::raw_word)),
+                    Boxed::NativeRecord(rec) => {
+                        work.extend(rec.fields.iter().map(|(_, v)| v.raw_word()));
+                    }
+                    Boxed::HamtMap(hamt) => {
+                        for (k, v) in hamt.iter() {
+                            work.push(k.raw_word());
+                            work.push(v.raw_word());
+                        }
+                    }
+                    // `MagicRef`'s payload is an opaque `Arc<dyn Any>` and a
+                    // match context holds only shared bytes plus bit offsets.
+                    // The remaining arms likewise contain no nested `Term`.
+                    Boxed::BigInt(_)
+                    | Boxed::Float(_)
+                    | Boxed::Ref(_)
+                    | Boxed::MagicRef(_)
+                    | Boxed::Port(_)
+                    | Boxed::Resource(_)
+                    | Boxed::Pid(_)
+                    | Boxed::Binary(_)
+                    | Boxed::BitBinary(_)
+                    | Boxed::MatchContext(_) => {}
                 }
             }
             _ => {}
@@ -1565,7 +1721,7 @@ mod tests {
         );
         // Register a range covering the head cons cell -> now it reads as a
         // collectable arena cell (simulating a process's young region owning it).
-        let addr = (list.raw_word() & PTR_MASK) as usize;
+        let addr = cons_addr(list.raw_word());
         crate::arena::record_owner_ranges(99, &[(addr, addr + 16)]);
         assert_eq!(
             list.first_arena_resident(),
@@ -1704,6 +1860,42 @@ mod tests {
         assert!(tail.is_nil());
     }
 
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn out_of_slot_cons_releases_nested_storage_after_last_clone() {
+        use std::any::Any;
+
+        struct Probe;
+
+        impl crate::ErasedResource for Probe {
+            fn is_closed(&self) -> bool {
+                false
+            }
+
+            fn force_close(&self) {}
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let inner: std::sync::Arc<dyn crate::ErasedResource> = std::sync::Arc::new(Probe);
+        let weak = std::sync::Arc::downgrade(&inner);
+        let list = Term::cons(
+            Term::resource(crate::ResourceRef::from_erased(inner, "test::Probe")),
+            Term::nil(),
+        );
+        let sibling = list.clone();
+
+        drop(list);
+        assert!(weak.upgrade().is_some());
+        drop(sibling);
+        assert!(
+            weak.upgrade().is_none(),
+            "the out-of-slot Arc cons path must release its nested graph"
+        );
+    }
+
     /// `deep_copy_word` creates a fresh outer box and retains the binary's
     /// shared byte storage for every size.
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
@@ -1781,7 +1973,10 @@ mod tests {
         drop(arena);
         std::mem::forget(resident);
         source_region.bulk_reclaim();
-        source.debug_assert_off_heap("promoted HAMT source");
+        assert!(
+            source.first_arena_resident().is_none(),
+            "promoted HAMT entries must not retain the reclaimed source arena"
+        );
 
         let source_word = source.raw_word();
         let copy = source.copy_into(&mut crate::Arena::off_heap());

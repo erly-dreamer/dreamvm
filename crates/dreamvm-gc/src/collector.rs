@@ -209,9 +209,16 @@ struct Scan<F> {
 }
 
 /// Evacuate the cons pointer in `word` (if it is one) into `to_space`, returning
-/// the rewritten word. There are three cases:
+/// the rewritten word. There are five cases:
 ///
 /// - **Cons:** relocate the cell, return the re-tagged to-space word.
+/// - **Shared cons:** return the word unchanged. Detached cons cells are
+///   immutable and their complete closure is independent of process regions;
+///   scanning one in place could mutate an allocation shared by another root
+///   or scheduler thread.
+/// - **Shared boxed:** likewise return the word unchanged without obtaining a
+///   mutable interior view of an atomic box that another detached owner may
+///   observe.
 /// - **Boxed:** the box is not moved,
 ///   but its interior `Term` slots must be walked. Rather than recurse (which a
 ///   deep `{{{...}}}` would stack-overflow), enqueue the box on
@@ -262,6 +269,8 @@ fn evacuate_word<F: Fn(usize) -> Option<usize>>(
                 word
             }
         }
+        ConsWord::Shared => word,
+        ConsWord::SharedBoxed => word,
         ConsWord::Boxed(boxed_word) => {
             // The box's address keys the visited set;
             // first sight enqueues it for the iterative interior walk. O(distinct
@@ -554,19 +563,13 @@ fn cheney_collect_with_origins<'a, F: Fn(usize) -> Option<usize>>(
 ///
 /// Forwarded cells transferred ownership of their head and tail words to
 /// to-space and are skipped. An unforwarded cell retains its original words;
-/// boxed words are reconstructed and dropped once, while cons and immediate
-/// words require no destructor work.
+/// boxed and shared-cons words are reconstructed and dropped once, while arena
+/// cons and immediate words require no destructor work.
 pub(crate) fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) {
-    // A boxed word is the only thing a dead cell owns that this walk must free;
-    // cons and immediate words need no destructor work. If no cell in this region was ever
-    // bumped with a boxed head/tail (`saw_boxed`), no dead cell owns a boxed
-    // payload, so the whole per-cell walk -- reconstitute head+tail, classify,
-    // drop -- is pure overhead. Skip it. This is the pure-list (integer-element)
-    // case: sieve, and most list-heavy code. The `saw_boxed` flag is a
-    // conservative over-approximation set on `Region::bump` (see its field doc);
-    // if any boxed word entered the region -- live OR dead -- we fall through to
-    // the full walk, so a boxed payload is never leaked.
-    if !from_space.saw_boxed() {
+    // Boxed words and flagged shared cons references require individual drops.
+    // When neither has ever entered the region, this is a pure arena-list case
+    // and the whole walk is overhead.
+    if !from_space.saw_destructor_word() {
         return;
     }
     // Walk cells slab-by-slab. Repeated indexed lookup starts at the first slab
@@ -581,9 +584,9 @@ pub(crate) fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHo
         // SAFETY: a dead from-space cell's head/tail are its ORIGINAL words; this
         // cell is unreachable (never forwarded), so we are the sole owner.
         // `from_word` takes ownership; dropping fires the hook for boxed heads
-        // and is a no-op for cons / immediates (cons `Drop` is a total no-op
-        // in the arena representation). Each boxed payload word is owned here, so
-        // no double-free.
+        // and is a no-op for immediates and arena-owned cons cells. A flagged
+        // detached cons releases its atomic reference. Each owning word occurs
+        // in exactly one dead cell here, so no reference is released twice.
         unsafe {
             let (hw, tw) = (cell.head_word(), cell.tail_word());
             for w in [hw, tw] {
@@ -592,7 +595,7 @@ pub(crate) fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHo
                 // immediate word (small int, nil, ...) never does. Gate the hook's
                 // virtual dispatch on the tag so pure-list workloads pay no
                 // per-word hook cost. Resource terms are always boxed.
-                if matches!(classify_word(w), ConsWord::Boxed(_))
+                if matches!(classify_word(w), ConsWord::Boxed(_) | ConsWord::SharedBoxed)
                     && let Some(h) = hook
                 {
                     h.on_term_dropped(&t);
@@ -645,7 +648,14 @@ pub(crate) fn verify_no_dangling_young<'a>(
         match w & 0b111 {
             0b001 => {
                 // Cons: must NOT address the freed young region.
-                let addr = (w & !0b111) as usize;
+                let p = match classify_word(w) {
+                    // A detached graph is immutable and process-independent by
+                    // construction; do not descend into a shared allocation.
+                    ConsWord::Shared => continue,
+                    ConsWord::Cons(p) => p,
+                    _ => unreachable!("primary cons tag classified otherwise"),
+                };
+                let addr = p.addr();
                 assert!(
                     !young_from.owns_addr(addr),
                     "DANGLING young cons pointer survived the collection: {w:#x} \
@@ -654,10 +664,6 @@ pub(crate) fn verify_no_dangling_young<'a>(
                 if !seen.insert(addr) {
                     continue;
                 }
-                let p = match classify_word(w) {
-                    ConsWord::Cons(p) => p,
-                    _ => continue,
-                };
                 // SAFETY: a live (relocated) cons cell; read its words.
                 let (h, t) = unsafe { (p.head_word(), p.tail_word()) };
                 work.push(h);
@@ -666,7 +672,12 @@ pub(crate) fn verify_no_dangling_young<'a>(
             0b000 => {
                 // Boxed: must not address freed young (boxes are off-arena, but a
                 // CORRUPT box word could); recurse into its interior slots.
-                let addr = (w & !0b111) as usize;
+                let boxed_word = match classify_word(w) {
+                    ConsWord::SharedBoxed => continue,
+                    ConsWord::Boxed(boxed_word) => boxed_word,
+                    _ => unreachable!("primary boxed tag classified otherwise"),
+                };
+                let addr = boxed_word_addr(boxed_word);
                 assert!(
                     !young_from.owns_addr(addr),
                     "DANGLING young boxed pointer survived the collection: {w:#x}"
@@ -676,7 +687,9 @@ pub(crate) fn verify_no_dangling_young<'a>(
                 }
                 // SAFETY: a live boxed word uniquely owned by the collector here.
                 unsafe {
-                    visit_boxed_interior_slots(w, &mut |slot| work.push(slot_word(slot)));
+                    visit_boxed_interior_slots(boxed_word, &mut |slot| {
+                        work.push(slot_word(slot));
+                    });
                 }
             }
             0b010 | 0b110 => {} // small int / nil-special: inert.
@@ -750,7 +763,12 @@ fn check_word_no_young(
             // `young_from`. We descend into live (relocated) cells to find a stale
             // interior tail.
             0b001 => {
-                let addr = (w & !0b111) as usize;
+                let p = match classify_word(w) {
+                    ConsWord::Shared => continue,
+                    ConsWord::Cons(p) => p,
+                    _ => unreachable!("primary cons tag classified otherwise"),
+                };
+                let addr = p.addr();
                 assert!(
                     !young_from.owns_addr(addr),
                     "{holder}: cons word {w:#x} still points into the freed young region \
@@ -759,10 +777,6 @@ fn check_word_no_young(
                 if !seen_cons.insert(addr) {
                     continue;
                 }
-                let p = match classify_word(w) {
-                    ConsWord::Cons(p) => p,
-                    _ => continue,
-                };
                 // SAFETY: under LEAK_POISON every freed cons region is leaked, so
                 // reading any cons cell's words is in-bounds (it reads POISON if the
                 // cell was freed). We only READ.
@@ -781,7 +795,12 @@ fn check_word_no_young(
             // never moves, so it is not itself a young pointer; its INTERIOR may
             // be.
             0b000 => {
-                let box_addr = (w & !0b111) as usize;
+                let boxed_word = match classify_word(w) {
+                    ConsWord::SharedBoxed => continue,
+                    ConsWord::Boxed(boxed_word) => boxed_word,
+                    _ => unreachable!("primary boxed tag classified otherwise"),
+                };
+                let box_addr = boxed_word_addr(boxed_word);
                 if box_addr == 0 || !seen_boxes.insert(box_addr) {
                     continue;
                 }
@@ -789,7 +808,7 @@ fn check_word_no_young(
                 // during the stop-the-world post-GC verify the collector holds the
                 // only handle to this payload. We only READ each interior slot.
                 unsafe {
-                    visit_boxed_interior_slots(w, &mut |slot| {
+                    visit_boxed_interior_slots(boxed_word, &mut |slot| {
                         work.push((slot_word(slot), format!("{holder} -> boxed interior")));
                     });
                 }
@@ -804,7 +823,90 @@ fn check_word_no_young(
 mod tests {
     use super::*;
     use dreamvm_term::arena_kernel::{from_word, into_word, slot_word};
-    use dreamvm_term::{ReprView, Term};
+    use dreamvm_term::{OffHeapTerm, ReprView, Term};
+
+    #[test]
+    fn shared_offheap_cons_is_not_relocated_or_scanned_in_place() {
+        let source = Term::cons(
+            Term::tuple2(Term::int(1), Term::int(2)),
+            Term::cons(Term::int(3), Term::nil()),
+        );
+        let detached = OffHeapTerm::detach(&source);
+        drop(source);
+        let sibling = detached.clone();
+        let mut root = detached.into_term();
+        let root_word = slot_word(&root);
+        let mut to = Region::new();
+
+        // `cheney_collect` treats every ordinary cons address as from-space.
+        // A shared cons must be classified before that predicate is consulted,
+        // otherwise the collector would relocate and overwrite the immutable
+        // cell still observed by `sibling`.
+        cheney_collect([&mut root], &mut to);
+
+        assert_eq!(slot_word(&root), root_word);
+        assert!(
+            to.is_empty(),
+            "a detached graph must not enter process to-space"
+        );
+        assert_eq!(root, *sibling);
+        drop(root);
+        assert!(matches!(sibling.view(), ReprView::Cons(_, _)));
+    }
+
+    #[test]
+    fn shared_offheap_box_is_not_mutably_scanned() {
+        let source = Term::tuple2(Term::cons(Term::int(1), Term::nil()), Term::int(2));
+        let detached = OffHeapTerm::detach(&source);
+        drop(source);
+        let sibling = detached.clone();
+        let mut root = detached.into_term();
+        let root_word = slot_word(&root);
+        let mut to = Region::new();
+
+        // An atomic box may be observed through `sibling` on another thread.
+        // The collector must classify it as detached before the boxed-interior
+        // path obtains `&mut Boxed` and rewrites any slot.
+        cheney_collect([&mut root], &mut to);
+
+        assert_eq!(slot_word(&root), root_word);
+        assert!(
+            to.is_empty(),
+            "a detached graph must not enter process to-space"
+        );
+        assert_eq!(root, *sibling);
+        drop(root);
+        assert!(matches!(sibling.view(), ReprView::Tuple(_)));
+    }
+
+    #[test]
+    fn dangling_pointer_verifier_skips_shared_detached_graphs() {
+        let shared_cons = OffHeapTerm::detach(&Term::cons(Term::int(1), Term::nil()));
+        let shared_box = OffHeapTerm::detach(&Term::tuple2(
+            Term::cons(Term::int(2), Term::nil()),
+            Term::int(3),
+        ));
+        let cons_sibling = shared_cons.clone();
+        let box_sibling = shared_box.clone();
+        let young = Region::new();
+        let mut seen_boxes = HashSet::new();
+
+        check_word_no_young(
+            slot_word(shared_cons.as_term()),
+            &young,
+            &mut seen_boxes,
+            "shared cons root",
+        );
+        check_word_no_young(
+            slot_word(shared_box.as_term()),
+            &young,
+            &mut seen_boxes,
+            "shared boxed root",
+        );
+
+        assert_eq!(shared_cons, cons_sibling);
+        assert_eq!(shared_box, box_sibling);
+    }
 
     // -- C8: the reuse-sensitive minor-GC kernel reproduction --------------------
     //
@@ -1531,8 +1633,8 @@ mod tests {
         let mut pending: Vec<u64> = Vec::new();
         let mut seen: HashSet<usize> = HashSet::new();
         let push_if_box = |w: u64, pending: &mut Vec<u64>| {
-            if w & 0b111 == 0 {
-                pending.push(w);
+            if let ConsWord::Boxed(boxed_word) = classify_word(w) {
+                pending.push(boxed_word);
             }
         };
         for r in roots {
@@ -1546,7 +1648,7 @@ mod tests {
             push_if_box(t, &mut pending);
         }
         while let Some(w) = pending.pop() {
-            let addr = (w & !0b111) as usize;
+            let addr = boxed_word_addr(w);
             if !seen.insert(addr) {
                 continue;
             }
@@ -2023,8 +2125,8 @@ mod tests {
         // The `reclaim_dead` boxed-head skip (lead 1) must fire ONLY when the
         // region provably holds no boxed word. Here a region mixes many pure-list
         // dead cells (int head, cons/nil tail -- which alone would leave
-        // `saw_boxed` false and take the skip) with ONE dead cell whose head is a
-        // resource (boxed). `saw_boxed` must be TRUE, the skip must NOT fire, and
+        // `saw_destructor_word` false and take the skip) with ONE dead cell whose
+        // head is a resource (boxed). The flag must be TRUE, the skip must NOT fire, and
         // the resource MUST be closed -- proving the flag catches the boxed cell
         // and the skip never leaks a real reclaim.
         let mut from = Region::new();
@@ -2034,7 +2136,7 @@ mod tests {
         for i in 0..64i64 {
             from.bump(into_word(Term::int(i)), nil);
         }
-        // The one boxed cell: [resource | nil], also dead. This flips saw_boxed.
+        // The one boxed cell: [resource | nil], also dead. This flips the flag.
         let (res, closes) = resource_term();
         assert_eq!(res.boxed_strong_count(), 1, "sole holder is the dead cell");
         bump_owning(&mut from, res, nil);
@@ -2043,8 +2145,8 @@ mod tests {
         }
 
         assert!(
-            from.saw_boxed(),
-            "a region with a boxed head must report saw_boxed = true"
+            from.saw_destructor_word(),
+            "a region with a boxed head must report destructor work"
         );
 
         // Nothing was forwarded (no collection ran / nothing rooted), so every
@@ -2062,9 +2164,49 @@ mod tests {
 
     #[test]
     #[cfg(feature = "unsafe-arena")]
+    fn destructor_skip_never_swallows_a_shared_cons_reference() {
+        let mut from = Region::new();
+        let closes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inner: std::sync::Arc<dyn dreamvm_term::ErasedResource> =
+            std::sync::Arc::new(CloseFlagResource {
+                closed: std::sync::atomic::AtomicBool::new(false),
+                closes,
+            });
+        let weak = std::sync::Arc::downgrade(&inner);
+        let source = Term::cons(
+            Term::resource(dreamvm_term::ResourceRef::from_erased(
+                inner,
+                "test::CloseFlagResource",
+            )),
+            Term::nil(),
+        );
+        let shared = OffHeapTerm::detach(&source).into_term();
+        drop(source);
+
+        // The arena cell owns the only detached-cons reference. Its head is a
+        // cons word rather than a boxed word, but releasing that cons must drop
+        // the resource in its transitive closure.
+        bump_owning(&mut from, shared, into_word(Term::nil()));
+        assert!(
+            from.saw_destructor_word(),
+            "a shared cons word must arm dead-cell destructor processing"
+        );
+        assert!(weak.upgrade().is_some());
+
+        reclaim_dead(&from, None);
+
+        assert!(
+            weak.upgrade().is_none(),
+            "reclaiming the dead arena cell must release its shared-cons graph"
+        );
+        from.bulk_reclaim();
+    }
+
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
     fn boxed_skip_fires_on_a_pure_list_region() {
         // The positive case: a region built entirely of integer-element cons
-        // cells reports saw_boxed = false, so reclaim_dead takes the skip. There
+        // cells reports no destructor words, so reclaim_dead takes the skip. There
         // is nothing boxed to free, so the skip is trivially correct; we assert
         // the flag stays false (the skip is actually reached) and reclaim_dead is
         // a no-op that leaves the region readable.
@@ -2075,8 +2217,8 @@ mod tests {
             tail = from.bump(into_word(Term::int(i)), tail).retag_word();
         }
         assert!(
-            !from.saw_boxed(),
-            "a pure integer-list region must report saw_boxed = false"
+            !from.saw_destructor_word(),
+            "a pure integer-list region must report no destructor work"
         );
         // Skip path: no hook can fire (nothing boxed), no panic, region intact.
         reclaim_dead(&from, Some(&CloseOnDrop));

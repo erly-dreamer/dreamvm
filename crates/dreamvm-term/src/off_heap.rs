@@ -74,8 +74,8 @@ impl OffHeapTerm {
     /// Detach `t` into heap-independent storage.
     ///
     /// In a debug / test build (or under `DREAMVM_GC_LEAK_POISON`) the
-    /// ownership check panics if the result still reaches a collectable
-    /// process-region cell.
+    /// ownership check panics if the result still reaches a process-arena cons
+    /// or process-local boxed payload.
     #[inline]
     pub fn detach(t: &Term) -> OffHeapTerm {
         let off = t.copy_into(&mut Arena::off_heap());
@@ -197,6 +197,59 @@ impl PartialEq<Term> for OffHeapTerm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    #[test]
+    fn cloned_detached_list_releases_its_nested_resource_after_last_drop() {
+        use crate::{ErasedResource, ResourceRef};
+        use std::any::Any;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DropProbe(Arc<AtomicUsize>);
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        impl ErasedResource for DropProbe {
+            fn is_closed(&self) -> bool {
+                false
+            }
+
+            fn force_close(&self) {}
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let detached = {
+            let resource: Arc<dyn ErasedResource> = Arc::new(DropProbe(Arc::clone(&drops)));
+            let source = Term::cons(
+                Term::resource(ResourceRef::from_erased(resource, "test::DropProbe")),
+                Term::nil(),
+            );
+            let detached = OffHeapTerm::detach(&source);
+            drop(source);
+            detached
+        };
+        let sibling = detached.clone();
+
+        drop(detached);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert!(matches!(sibling.view(), crate::ReprView::Cons(_, _)));
+
+        drop(sibling);
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            1,
+            "the last detached cons owner must release nested terms"
+        );
+    }
 
     /// A constructed value passes `debug_assert_off_heap` -- the detach put it
     /// off-heap. Under flip-OFF the checker is a vacuous no-op; under flip-ON it

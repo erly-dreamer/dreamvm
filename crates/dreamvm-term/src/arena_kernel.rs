@@ -19,7 +19,9 @@
 //! [`ConsPtr`](crate::arena_kernel::ConsPtr) state the lifetime and exclusivity
 //! requirements for each dereference.
 
-use crate::tagged::{Boxed, ConsCell, TAG_BOXED, TAG_CONS, TAG_MASK};
+use crate::tagged::{
+    Boxed, CONS_SHARED_FLAG, ConsCell, TAG_BOXED, TAG_CONS, TAG_MASK, boxed_is_atomic,
+};
 use crate::term::Term;
 use std::collections::HashSet;
 
@@ -42,6 +44,14 @@ pub const TAG_MOVED: u64 = 0b111;
 pub enum ConsWord {
     /// A `0b001` cons pointer into some heap -- the only relocatable shape.
     Cons(ConsPtr),
+    /// An immutable, atomically reference-counted off-heap cons cell. Its
+    /// complete closure was detached before crossing the process boundary, so
+    /// the collector must neither relocate it nor mutate its interior slots.
+    Shared,
+    /// An immutable, atomically reference-counted off-heap boxed payload. As
+    /// with [`ConsWord::Shared`], the collector must not obtain a mutable
+    /// reference to it or scan its detached interior in place.
+    SharedBoxed,
     /// A `0b000` boxed payload pointer. The box is not moved, but its interior
     /// `Term` slots (tuple elements, map keys/values, fun env) are scanned for
     /// arena-resident cons via [`visit_boxed_interior_slots`]. The word carries
@@ -58,11 +68,13 @@ pub enum ConsWord {
 #[inline]
 pub fn classify_word(w: u64) -> ConsWord {
     match w & TAG_MASK {
+        TAG_CONS if w & CONS_SHARED_FLAG != 0 => ConsWord::Shared,
         // SAFETY: the word is `0b001`-tagged, so masking off the tag and
         // recovering via exposed provenance yields the live cons pointer
         // (identical to `tagged::cons_ptr`). The pointer's *use* is contracted
         // on `ConsPtr`'s methods, not here.
         TAG_CONS => ConsWord::Cons(ConsPtr::from_cons_word(w)),
+        TAG_BOXED if boxed_is_atomic(w) => ConsWord::SharedBoxed,
         // A `0b000` boxed pointer: not relocated, but recursed into for interior
         // cons. (`TAG_BOXED` is `0b000`; nil / non_value are `0b110`, ints
         // `0b010`, so the only `0b000`-tagged words are live boxed pointers.)
@@ -258,6 +270,9 @@ fn word_is_arena_cons(w: u64) -> bool {
     if w & TAG_MASK != TAG_CONS {
         return false;
     }
+    if w & CONS_SHARED_FLAG != 0 {
+        return false;
+    }
     let arena = crate::arena::current_arena_ptr();
     if arena.is_null() || arena == crate::arena::copy_into_sentinel() {
         return false;
@@ -285,9 +300,10 @@ impl ConsPtr {
     /// `0b001` cons word.
     #[inline]
     fn from_cons_word(w: u64) -> ConsPtr {
-        // PTR_MASK is `!TAG_MASK`; recover via exposed provenance (NO int-to-ptr
-        // cast). This mirrors `tagged::cons_ptr` exactly.
-        let addr = (w & !TAG_MASK) as usize;
+        // Bit 48 marks heap-independent shared cells; strip it alongside the
+        // primary tag before recovering provenance. This mirrors
+        // `tagged::cons_ptr` exactly.
+        let addr = (w & !TAG_MASK & !CONS_SHARED_FLAG) as usize;
         ConsPtr {
             ptr: core::ptr::with_exposed_provenance_mut(addr),
         }
@@ -664,16 +680,12 @@ pub struct Region {
     boxed_allocations: Vec<BoxAllocation>,
     /// Sum of `words` across `boxed_allocations`, maintained incrementally.
     boxed_words: usize,
-    /// Whether any cell in this region has ever been bumped with a BOXED
-    /// (`0b000`-tagged) head or tail word. A boxed word is the only word whose
-    /// reclamation needs real work (`reclaim_dead` fires the resource drop hook
-    /// and frees the payload); cons and immediate words need no boxed-payload
-    /// cleanup. `bump` sets this (the class of a word -- boxed vs cons vs immediate
-    /// -- is invariant under the GC's in-place rewrites, which only relocate cons
-    /// pointers and never turn a non-boxed word boxed), so if it is still `false`
-    /// no cell owns a boxed payload and [`reclaim_dead`](crate) can skip its
-    /// entire dead-cell walk for a pure-list region.
-    saw_boxed: bool,
+    /// Whether any cell has ever been bumped with a word whose ownership needs
+    /// an individual destructor: a boxed payload or a flagged shared cons cell.
+    /// Ordinary arena cons and immediates remain bulk-reclaimable. `bump` tracks
+    /// this conservatively so [`reclaim_dead`](crate) may skip its dead-cell walk
+    /// only for regions that contain no individually-owned references.
+    saw_destructor_word: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -701,7 +713,7 @@ impl Region {
             total_len: 0,
             boxed_allocations: Vec::new(),
             boxed_words: 0,
-            saw_boxed: false,
+            saw_destructor_word: false,
         }
     }
 
@@ -715,7 +727,7 @@ impl Region {
             total_len: 0,
             boxed_allocations: Vec::new(),
             boxed_words: 0,
-            saw_boxed: false,
+            saw_destructor_word: false,
         }
     }
 
@@ -782,15 +794,12 @@ impl Region {
         }
     }
 
-    /// Whether any cell in this region was ever bumped with a BOXED head or tail
-    /// word. When `false`, no cell owns a boxed payload, so `reclaim_dead` has
-    /// nothing to free or hook and can skip its entire dead-cell walk -- the
-    /// common pure-list (integer-element) case. Conservative: a `true` only means
-    /// a boxed word entered the region (live OR dead), so the skip is taken only
-    /// when provably safe. See the [`saw_boxed`](Region::saw_boxed) field doc.
+    /// Whether any cell in this region has owned a boxed word or shared cons
+    /// reference. When `false`, `reclaim_dead` has no per-word destructor to run
+    /// and can skip the dead-cell walk for the common pure-list case.
     #[inline]
-    pub fn saw_boxed(&self) -> bool {
-        self.saw_boxed
+    pub fn saw_destructor_word(&self) -> bool {
+        self.saw_destructor_word
     }
 
     /// Whether the region has handed out no cons or boxed allocations.
@@ -825,13 +834,13 @@ impl Region {
         // one regardless of whether we bumped the last slab or rolled a fresh one
         // (keeps `len()` O(1); see the `total_len` invariant).
         self.total_len += 1;
-        // Record whether this region has ever held a boxed head/tail so
-        // `reclaim_dead` can skip its whole dead-cell walk for a pure-list region.
-        // A boxed word is `TAG_BOXED` (`0b000`); cons is `0b001`, immediates are
-        // `0b010`/`0b110`. Bitwise `|` (not `||`) keeps this branchless on the
-        // pure-list hot path where the flag stays `false` (see the `saw_boxed`
-        // field doc for why bump is the correct and complete place to set it).
-        self.saw_boxed |= (head_word & TAG_MASK == TAG_BOXED) | (tail_word & TAG_MASK == TAG_BOXED);
+        // Record words that retain an individually-owned allocation. Bitwise
+        // operators keep the common pure-arena-list path branchless.
+        let needs_drop = |word: u64| {
+            (word & TAG_MASK == TAG_BOXED)
+                | ((word & TAG_MASK == TAG_CONS) & (word & CONS_SHARED_FLAG != 0))
+        };
+        self.saw_destructor_word |= needs_drop(head_word) | needs_drop(tail_word);
         if let Some(last) = self.slabs.last_mut()
             && let Some(p) = last.bump(head_word, tail_word)
         {
@@ -1105,9 +1114,19 @@ mod tests {
     use crate::ReprView;
 
     #[test]
-    fn classify_distinguishes_cons_boxed_and_immediate() {
+    fn classify_distinguishes_shared_cons_boxed_and_immediate() {
         let list = Term::cons(Term::int(1), Term::nil());
+        #[cfg(not(feature = "safe-cons-box"))]
+        assert!(matches!(classify_word(slot_word(&list)), ConsWord::Shared));
+        #[cfg(feature = "safe-cons-box")]
         assert!(matches!(classify_word(slot_word(&list)), ConsWord::Cons(_)));
+        #[cfg(not(feature = "safe-cons-box"))]
+        let shared_box = crate::tagged::with_shared_boxes(|| Term::tuple(vec![Term::int(1)]));
+        #[cfg(not(feature = "safe-cons-box"))]
+        assert!(matches!(
+            classify_word(slot_word(&shared_box)),
+            ConsWord::SharedBoxed
+        ));
         // Immediates classify as Other (inert to the trace).
         assert!(matches!(
             classify_word(slot_word(&Term::int(7))),

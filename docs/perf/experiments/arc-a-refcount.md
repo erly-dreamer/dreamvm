@@ -46,7 +46,7 @@ stored-term-outlives-arena class). See `experiments/serving-multisched-stall.md`
   macro-workload (`dreamvm mix compile`, ~1-in-5 aborts: `malloc(): unaligned
   tcache chunk` / SIGSEGV / wrong-value compiler crashes). Fix: build the cached
   term under [`with_shared_boxes`] (the module-literal idiom -> atomic `Arc`
-  box). Guard: `Term::is_atomically_boxed()` + the `store_bool_caches_thread_
+  box). Guard: `Term::is_atomically_owned()` + the `store_bool_caches_thread_
   shareable_terms` unit test; end-to-end proof was the nightly ASan
   `dreamvm mix compile` repro (fired within 2 rounds pre-fix, 0/20 post-fix).
 - **Confirmed the top structural lever (2026-07-02):** `perf` of

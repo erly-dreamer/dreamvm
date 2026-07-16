@@ -310,22 +310,21 @@ impl EtsRegistry {
         // premature free + heap-use-after-free (ASan-confirmed 2026-07-03,
         // `docs/perf/experiments/serving-multisched-stall.md`; the freed box
         // reused with a garbage length manifested as a ~3PB alloc abort). Mint
-        // it through `with_shared_boxes` so the box is ATOMIC (`Arc`) -- the
-        // same rule module literals and off-heap terms follow; every subsequent
-        // clone inherits the atomic flag from the box word. A no-op under the
-        // RAII flip (no refcount).
+        // Detach it before either shared store sees it so the box is ATOMIC
+        // (`Arc`) and its complete closure is heap-independent. The detached
+        // wrapper is the public boundary for this invariant; a caller cannot
+        // merely make an outer box atomic around process-local children.
         let er = mint_local_ref();
         self.ref_to_id.insert(er.clone(), id);
-        let tid_term = dreamvm_term::with_shared_boxes(|| Term::reference(DreamRef::new(er)));
-        self.tid_refs
-            .insert(id, dreamvm_term::OffHeapTerm::detach(&tid_term));
+        let tid_term = dreamvm_term::OffHeapTerm::detach(&Term::reference(DreamRef::new(er)));
+        self.tid_refs.insert(id, tid_term.clone());
 
         // Store the tid reference inside the table so `ets:info(T, id)` can
         // return it directly. OTP `erl_db.c::ets_info_2` `am_id` case:
         // `RETVAL(tb->common.id)` -- the same magic ref the BIF returned.
         // `set_tid_ref` writes the interior `RwLock`; no table-wide lock needed.
         let arc = self.tables.get(&id).expect("just inserted");
-        arc.set_tid_ref(tid_term);
+        arc.set_tid_ref(tid_term.into_term());
 
         Ok(id)
     }

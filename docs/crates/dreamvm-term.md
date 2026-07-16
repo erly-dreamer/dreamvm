@@ -98,7 +98,9 @@ off-heap sharing where that is safe.
 Use `OffHeapTerm::detach()` when a value must outlive its source process or be
 stored outside a process GC root. Its private field ensures construction goes
 through the detach operation. `Arena::off_heap()` and `with_shared_boxes()` are
-lower-level runtime tools for the same boundary.
+lower-level implementation tools for the same boundary; the atomic-allocation
+scope is crate-private so callers cannot wrap an atomic outer box around
+process-local children and mistake the result for a detached graph.
 
 `Arena::for_region(&mut Region)` is an unsafe scheduler/collector capability.
 The caller keeps every escaped term in the owning process's GC root set until

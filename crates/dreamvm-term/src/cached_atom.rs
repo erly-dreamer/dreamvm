@@ -126,19 +126,19 @@ mod tests {
     fn cached_atoms_are_shareable_immediates() {
         // The cache is a cross-scheduler-shared `static`. Immediate atoms carry
         // no refcount, so they are trivially safe to clone/drop across scheduler
-        // threads -- `is_atomically_boxed()` reports `true` for a non-boxed word,
+        // threads -- `is_atomically_owned()` reports `true` for a non-boxed word,
         // which is exactly the cross-scheduler-share safety the cache needs
         // (the arc-A boxed-atom double-free class does not exist for immediates).
         assert!(
-            Term::cached_ok().is_atomically_boxed(),
+            Term::cached_ok().is_atomically_owned(),
             "cached `ok` is an immediate word -- safe cross-scheduler clone/drop"
         );
         assert!(
-            Term::cached_undefined().is_atomically_boxed(),
+            Term::cached_undefined().is_atomically_owned(),
             "cached `undefined` is an immediate word"
         );
         assert!(
-            Term::cached_down().is_atomically_boxed(),
+            Term::cached_down().is_atomically_owned(),
             "cached `DOWN` is an immediate word"
         );
     }

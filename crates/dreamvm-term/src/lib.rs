@@ -138,9 +138,4 @@ pub use match_context::{BinaryMatchContext, BitExtractError, BitPositionError, F
 pub use off_heap::{OffHeapTerm, TupleElementError};
 pub use repr_view::{ReprOwned, ReprView, ReprViewMut};
 pub use resource::{ErasedResource, ResourceRef};
-/// Run `f` while newly constructed boxed terms use atomic reference counting.
-///
-/// Runtime code uses this for values that may cross threads, such as module
-/// literals and off-heap copies.
-pub use tagged::with_shared_boxes;
 pub use term::{FunClosure, FunKind, NativeRecord, SortedMap, Term};
