@@ -202,8 +202,9 @@ to stale scheduler state. Tracing never waits for a tracer process to run.
 - Trace and profile terms are detached before they cross process or scheduler
   ownership boundaries.
 
-Most malformed public arguments return `badarg`. The option-validation gap
-below is the current exception.
+Malformed trace-pattern option lists return `badarg` before changing the
+session. This includes unknown entries, improper tails, malformed meta-tracer
+tuples, and conflicting global and breakpoint scopes.
 
 ## Known compatibility limits
 
@@ -217,8 +218,8 @@ backlog](../process/backlog.md). The limits that affect this design are:
 - A concrete port trace target is accepted but does not install live port
   tracing. The `ports`, `running_procs`, `running_ports`, and `scheduler_id`
   flags are stored and read back without their corresponding event behavior.
-- `trace_pattern` option parsing is not yet OTP-strict: unknown entries and an
-  improper list tail can be ignored instead of raising `badarg`.
+- `trace_pattern` validates meta-tracer tuple shapes, but meta breakpoints and
+  OTP's linked-in tracer-module lookup are not implemented yet.
 - A few match-spec edge semantics remain: enable/disable actions that reshape
   the current event take effect on the next event, three-argument trace actions
   resolve only PID targets, and uncaught exception tracing does not cover every

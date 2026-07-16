@@ -1254,10 +1254,7 @@ fn parse_match_spec(ms: &Term) -> Result<MatchSpecValue, Exception> {
 
 /// The breakpoint-flag verdict from `trace_pattern/3`'s third argument.
 ///
-/// `call_time` (the `:eprof` substrate) joins `call_count` (`:cprof`) as a
-/// recognised per-MFA breakpoint flag; `call_memory` and the rest are still
-/// accepted-and-ignored. OTP source: `erts/emulator/beam/erl_bif_trace.c::
-/// erts_trace_flags` (`ERTS_TPFLG_CALL_COUNT` / `ERTS_TPFLG_CALL_TIME`).
+/// OTP source: `erts/emulator/beam/erl_bif_trace.c::trace_pattern`.
 #[derive(Debug, Clone, Copy, Default)]
 struct PatternFlags {
     /// `call_count` present (cprof).
@@ -1266,16 +1263,27 @@ struct PatternFlags {
     call_time: bool,
     /// `call_memory` present (tprof `call_memory` type, OTP 27+).
     call_memory: bool,
-    /// `reset` present (re-arm + zero the accumulator).
-    reset: bool,
     /// `local` present: install a per-call (local) call-trace breakpoint that
     /// also arms `return_to`, vs the default `global` (exported-entry-only)
     /// pattern. Reported by `trace_info(MFA, traced)` as `local` vs `global`.
     local: bool,
+    /// At least one breakpoint option (`local`, `meta`, or a profile flag).
+    breakpoint: bool,
+    /// The explicit `global` scope option is mutually exclusive with every
+    /// breakpoint option, regardless of list order.
+    global: bool,
 }
 
-/// Parse the flag list for `trace_pattern/3`'s third argument.
-fn parse_pattern_flag_list(flag_list: &Term) -> PatternFlags {
+/// Parse the option list for `trace_pattern/3,4` with OTP's strict boundary.
+///
+/// Unknown entries, malformed tracer tuples, improper tails, and conflicting
+/// `global`/breakpoint scopes are `badarg`; no entry is accepted merely because
+/// DREAM does not consume it yet. A `{meta, ...}` tuple is only legal when the
+/// session has no tracer, matching `erl_bif_trace.c::trace_pattern`.
+fn parse_pattern_flag_list(
+    flag_list: &Term,
+    session_has_tracer: bool,
+) -> Result<PatternFlags, Exception> {
     let mut out = PatternFlags::default();
     let mut cur = flag_list;
     loop {
@@ -1283,24 +1291,75 @@ fn parse_pattern_flag_list(flag_list: &Term) -> PatternFlags {
             ReprView::Nil => break,
             ReprView::Cons(cell_h, cell_t) => {
                 let (head, tail) = (cell_h, cell_t);
-                if let ReprView::Atom(a) = head.view() {
-                    match a.atom().as_str() {
-                        "call_count" => out.call_count = true,
-                        "call_time" => out.call_time = true,
-                        "call_memory" => out.call_memory = true,
-                        "reset" => out.reset = true,
-                        "local" => out.local = true,
-                        // `global` is the default scope; named explicitly it is
-                        // a no-op (out.local stays false).
-                        _ => {} // other flags -- accepted/ignored
+                match head.view() {
+                    ReprView::Atom(a) => match a.atom().as_str() {
+                        "global" => {
+                            if out.breakpoint {
+                                return Err(Exception::badarg_no_interner());
+                            }
+                            out.global = true;
+                        }
+                        "local" => {
+                            if out.global {
+                                return Err(Exception::badarg_no_interner());
+                            }
+                            out.breakpoint = true;
+                            out.local = true;
+                        }
+                        "meta" => {
+                            if out.global {
+                                return Err(Exception::badarg_no_interner());
+                            }
+                            out.breakpoint = true;
+                        }
+                        "call_count" => {
+                            if out.global {
+                                return Err(Exception::badarg_no_interner());
+                            }
+                            out.breakpoint = true;
+                            out.call_count = true;
+                        }
+                        "call_time" => {
+                            if out.global {
+                                return Err(Exception::badarg_no_interner());
+                            }
+                            out.breakpoint = true;
+                            out.call_time = true;
+                        }
+                        "call_memory" => {
+                            if out.global {
+                                return Err(Exception::badarg_no_interner());
+                            }
+                            out.breakpoint = true;
+                            out.call_memory = true;
+                        }
+                        _ => return Err(Exception::badarg_no_interner()),
+                    },
+                    ReprView::Tuple(elems) if !session_has_tracer => {
+                        let valid_meta_tracer = match elems {
+                            [tag, target] if matches!(tag.view(), ReprView::Atom(a) if a.atom().as_str() == "meta") =>
+                            {
+                                matches!(target.view(), ReprView::Pid(_) | ReprView::Port(_))
+                            }
+                            [tag, module, _state] if matches!(tag.view(), ReprView::Atom(a) if a.atom().as_str() == "meta") =>
+                            {
+                                matches!(module.view(), ReprView::Atom(_))
+                            }
+                            _ => false,
+                        };
+                        if !valid_meta_tracer || out.global {
+                            return Err(Exception::badarg_no_interner());
+                        }
+                        out.breakpoint = true;
                     }
+                    _ => return Err(Exception::badarg_no_interner()),
                 }
                 cur = tail;
             }
-            _ => break,
+            _ => return Err(Exception::badarg_no_interner()),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Thin wrapper preserving the legacy 4-arg signature used by the unit tests
@@ -1333,7 +1392,25 @@ fn apply_trace_pattern_body_with_exports(
     let (m_opt, f_opt, a_opt) = parse_mfa_spec(mfa)?;
     let msv = parse_match_spec(match_spec)?;
 
+    let session_has_tracer = {
+        let vm = trace_vm();
+        let map = vm.trace.read().unwrap();
+        if session_id == SESSION_DEFAULT {
+            map.get(session_id)
+                .is_some_and(|reg| reg.session_tracer.is_some())
+        } else {
+            map.get(session_id)
+                .ok_or_else(Exception::badarg_no_interner)?
+                .session_tracer
+                .is_some()
+        }
+    };
+    let pflags = parse_pattern_flag_list(flag_list, session_has_tracer)?;
+
     if m_opt.as_deref() == Some("$event$") {
+        if pflags.global || pflags.breakpoint {
+            return Err(Exception::badarg_no_interner());
+        }
         return Ok(Term::int(0));
     }
 
@@ -1346,11 +1423,9 @@ fn apply_trace_pattern_body_with_exports(
         return Ok(Term::int(0));
     }
 
-    let pflags = parse_pattern_flag_list(flag_list);
     let call_count_flag = pflags.call_count;
     let call_time_flag = pflags.call_time;
     let call_memory_flag = pflags.call_memory;
-    let reset_flag = pflags.reset;
 
     // `trace_pattern/3` returns the count of functions the pattern matched. OTP
     // enumerates the target module's code-info function table (the exported
@@ -1471,11 +1546,8 @@ fn apply_trace_pattern_body_with_exports(
     // `ERTS_BPF_COUNT` too (beam_bp.c:2224 vs erts_clear_count_break).
     // `cprof:pause/0` relies on the preserved-and-readable semantics.
     let is_pause = matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "pause");
-    // `restart` is the match_spec atom (second arg to trace_pattern/3), not a flag.
-    // OTP: `erts_bif_trace.c::erts_bif_trace_pattern_helper` routes `restart` as
-    // `ERTS_BPF_COUNT` with a zero-and-reenable: `erts_reset_count_break`.
-    // The `reset_flag` in PatternFlags comes from the flag LIST (third arg having
-    // the `reset` atom), but the canonical reset is the `restart` match_spec.
+    // `restart` is the match-spec atom (second argument), not an option.
+    // OTP routes it to the zero-and-reenable operation for profile breakpoints.
     let is_restart =
         matches!(match_spec.view(), ReprView::Atom(a) if a.atom().as_str() == "restart");
     let had_call_count = !reg.call_count_enabled.is_empty();
@@ -1494,7 +1566,7 @@ fn apply_trace_pattern_body_with_exports(
                 reg.call_counts.remove(&key);
             }
             MatchSpecValue::Enable => {
-                if is_restart || reset_flag {
+                if is_restart {
                     // restart + call_count: reset counter to 0 and re-enable.
                     // OTP: erts_reset_count_break -> erts_atomic_set_nob(acount, 0).
                     reg.call_counts.insert(key.clone(), 0);
@@ -1551,7 +1623,7 @@ fn apply_trace_pattern_body_with_exports(
                 reg.call_times.remove(&key);
             }
             MatchSpecValue::Enable => {
-                if reset_flag || is_restart {
+                if is_restart {
                     // restart + call_time: zero accumulator and re-enable.
                     reg.call_times.remove(&key);
                 }
@@ -1608,7 +1680,7 @@ fn apply_trace_pattern_body_with_exports(
                 reg.call_memories.remove(&key);
             }
             MatchSpecValue::Enable => {
-                if reset_flag || is_restart {
+                if is_restart {
                     // restart + call_memory: zero counts and re-enable.
                     reg.call_memories.remove(&key);
                 }
@@ -1632,12 +1704,6 @@ fn apply_trace_pattern_body_with_exports(
         (false, true) => call_memory_session_delta(1),
         (true, false) => call_memory_session_delta(-1),
         _ => {}
-    }
-
-    // restart atom: reset the counter (clear to 0) even without call_count flag.
-    // OTP: `trace_pattern(MFA, restart, ...)` resets the call_count accumulator.
-    if reset_flag && !call_count_flag {
-        reg.call_counts.insert(key, 0);
     }
 
     Ok(Term::int(match_count as i64))

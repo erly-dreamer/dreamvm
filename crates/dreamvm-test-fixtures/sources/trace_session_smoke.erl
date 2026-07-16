@@ -40,6 +40,7 @@
 %%   - erts/emulator/beam/erl_trace.c           (per-session erts_call_trace / send / recv)
 -module(trace_session_smoke).
 -export([run/0, session_info_probe/0, session_handle_errors/0,
+         trace_pattern_option_errors/0,
          worker/0, compute/1, tracer_loop/1]).
 
 %% The traced function. Returns a list so the `call` event carries an
@@ -196,6 +197,41 @@ session_handle_errors() ->
     InvalidResults ++ InvalidShapes ++
         [DeadTrace, DeadPattern, DeadInfo,
          DeadMonitorGet, DeadMonitorSet, DeadDestroy].
+
+%% `trace_pattern` validates its option list before changing any pattern.
+%% Exercise the public legacy wrapper, its `erts_internal` substrate, and the
+%% session-scoped form against the same malformed inputs. OTP 29.0.1 returns
+%% `badarg` for every entry, including conflicting flags and flags on the
+%% send-event target (which accepts only `[]`).
+trace_pattern_option_errors() ->
+    MFA = {?MODULE, compute, 1},
+    Cases =
+        [[unknown_option],
+         [local | improper_tail],
+         local,
+         [42],
+         [{unknown_option, self()}],
+         [reset],
+         [global, local],
+         [local, global],
+         [global, call_count]],
+    Legacy =
+        [outcome(fun() -> erts_internal:trace_pattern(MFA, true, Opts) end)
+         || Opts <- Cases],
+    Public =
+        [outcome(fun() -> erlang:trace_pattern(MFA, true, Opts) end)
+         || Opts <- Cases],
+    Session = erts_internal:trace_session_create(option_probe, undefined, []),
+    Scoped =
+        [outcome(fun() ->
+                         erts_internal:trace_pattern(Session, MFA, true, Opts)
+                 end)
+         || Opts <- Cases],
+    Event =
+        [outcome(fun() -> erts_internal:trace_pattern(send, true, Opts) end)
+         || Opts <- [[local], [unknown_option], [local | improper_tail]]],
+    true = erts_internal:trace_session_destroy(Session),
+    {Legacy, Public, Scoped, Event}.
 
 dead_outcome(Fun) ->
     S = erts_internal:trace_session_create(dead_probe, undefined, []),

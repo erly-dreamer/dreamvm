@@ -95,6 +95,9 @@ and destroyed handles raise `badarg` before they can touch legacy trace state;
 `trace_session_destroy/1` separately recognizes an already-destroyed strong
 handle and returns `false`. Custom-session writes also refuse to lazily insert
 missing registry entries, closing the teardown race at the write boundary.
+Trace-pattern option lists are validated in full before a registry write:
+unknown entries, improper tails, malformed meta-tracer tuples, and conflicting
+global and breakpoint scopes raise `badarg` on both legacy and custom sessions.
 
 Some host facts are intentionally process-wide, including native code,
 terminal ownership, host CPU topology, and monotonic identity sources. Moving

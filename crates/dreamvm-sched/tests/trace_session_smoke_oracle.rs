@@ -372,3 +372,31 @@ fn trace_session_handle_validation_matches_otp_29() {
     }
     assert_atom(&outcomes[13], "false");
 }
+
+/// Unknown entries, improper lists, non-list arguments, malformed entries,
+/// DREAM's former non-OTP `reset` flag, and conflicting `global`/`local`
+/// scopes all raise `badarg`. The contract is identical through the public
+/// legacy wrapper, its internal substrate, and a live custom session. Event
+/// patterns reject every non-empty option list as well.
+#[test]
+fn trace_pattern_option_validation_matches_otp_29() {
+    let result = run_entry("trace_pattern_option_errors");
+    let groups = tuple_elems(&result);
+    assert_eq!(groups.len(), 4, "fixture result shape: {result:?}");
+
+    for (name, group, expected_len) in [
+        ("erts_internal legacy", &groups[0], 9),
+        ("public legacy", &groups[1], 9),
+        ("session scoped", &groups[2], 9),
+        ("send event", &groups[3], 3),
+    ] {
+        let outcomes = term_list_to_vec(group);
+        assert_eq!(outcomes.len(), expected_len, "{name} fixture result shape");
+        for (index, outcome) in outcomes.iter().enumerate() {
+            assert!(
+                matches!(outcome.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
+                "{name} option probe {index} diverged from OTP 29.0.1: {outcome:?}"
+            );
+        }
+    }
+}
