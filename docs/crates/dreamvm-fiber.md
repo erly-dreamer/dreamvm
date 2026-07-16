@@ -70,6 +70,7 @@ Fiber processes also use off-heap message queues for the same ownership reason.
   `{Name, Node}`, `global`, and `via` destinations;
 - typed `multi_call` to local or remote pids;
 - `monitor_nodes`, with typed node-up and node-down deliveries;
+- `trap_signal`, with typed OS-signal deliveries on a BEAM-capable runtime;
 - crash-isolated `eval` and `eval_terms` with a finite deadline, plus `*_mfa`
   forms for a reusable canonical target;
 - generated typed BEAM imports through each import's `_fiber` wrapper;
@@ -127,9 +128,12 @@ use Erlang distribution on a named BEAM runtime, including `noconnection`
 delivery when the peer is unreachable. A native-only runtime returns
 `ProcessEffectError::RemoteUnsupported`. `demonitor` reports whether its
 monitor was still active. `monitor_nodes` arms typed topology deliveries and
-returns the connected-node snapshot taken after subscription. A fiber answers
-a received call with `Fiber::reply`, preserving the fiber pid as the sender for
-tracing and sequential-trace propagation.
+returns the connected-node snapshot taken after subscription. `trap_signal`
+arms one typed OS-signal source; native-only runtimes return
+`ProcessEffectError::SignalUnsupported` instead of accepting a subscription
+that cannot deliver. A fiber answers a received call with `Fiber::reply`,
+preserving the fiber pid as the sender for tracing and sequential-trace
+propagation.
 `Node::reply` handles a reply capability that moves into detached work, waits
 for VM ingress capacity, and rejects one received by another VM. An ordinary
 OS thread uses `Node::reply_blocking`.

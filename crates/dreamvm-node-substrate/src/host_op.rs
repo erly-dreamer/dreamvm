@@ -9,6 +9,7 @@
 //! Conversion therefore happens next to the native caller, before an effect
 //! becomes visible to the scheduler.
 
+use dreamvm_bif_traits::Sig;
 use dreamvm_messaging::{ProcessEffectError, ReplyScope};
 use dreamvm_term::OffHeapTerm;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
@@ -670,6 +671,16 @@ pub enum HostOp {
         /// The subscribing process.
         subscriber: Pid,
         /// Result channel carrying the subscribe-then-snapshot view.
+        ack: ProcessEffectAck,
+    },
+
+    /// Subscribe a native process to typed OS-signal deliveries.
+    TrapSignal {
+        /// The subscribing process.
+        subscriber: Pid,
+        /// The host signal to route to the process.
+        signal: Sig,
+        /// Result channel completed after the subscription is recorded.
         ack: ProcessEffectAck,
     },
 

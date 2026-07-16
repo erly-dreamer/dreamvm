@@ -10,7 +10,7 @@ use dreamvm_host_runtime::{
     ExitReason, ExitReasonExt, PendingWorkLimit, PendingWorkLimits, ProcessSpec, RecvTimeout,
     SchedulerRuntime, SpawnError, TryRecvError,
 };
-use dreamvm_messaging::{Delivery, ProcessEffectError, Request};
+use dreamvm_messaging::{Delivery, ProcessEffectError, Request, Sig};
 use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
@@ -378,6 +378,30 @@ fn async_context_subscribes_to_node_events() {
             .is_empty(),
         "a fresh runtime has no connected peers"
     );
+    drop(vm);
+}
+
+#[test]
+fn async_context_reports_the_runtime_signal_capability() {
+    let vm = booted_vm();
+    let node = vm.node().clone();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+
+    node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+        seen_tx
+            .send(ctx.trap_signal(Sig::Winch).await)
+            .expect("report signal subscription");
+        Ok(())
+    }))
+    .expect("spawn signal subscriber");
+
+    let result = seen_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("signal subscription completes");
+    #[cfg(feature = "beam")]
+    assert_eq!(result, Ok(()));
+    #[cfg(not(feature = "beam"))]
+    assert_eq!(result, Err(ProcessEffectError::SignalUnsupported));
     drop(vm);
 }
 

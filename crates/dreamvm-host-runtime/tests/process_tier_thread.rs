@@ -14,7 +14,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
     ExitReason, ExitReasonExt, ProcessSpec, RecvTimeout, SchedulerRuntime, SpawnError, TryRecvError,
 };
-use dreamvm_messaging::{Delivery, Request};
+use dreamvm_messaging::{Delivery, Request, Sig};
 use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_sched::Scheduler;
 use erly_symbols::{Atom, NodeName};
@@ -91,6 +91,33 @@ fn process_summary_keeps_forwarded_thread_messages_pending_until_receive() {
     }
 
     release_tx.send(()).expect("release process body");
+}
+
+#[test]
+fn thread_context_reports_the_runtime_signal_capability() {
+    let vm = vm_with_ceiling(1);
+    let node = vm.node().clone();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+
+    node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+        seen_tx
+            .send(ctx.trap_signal(Sig::Winch))
+            .expect("report signal subscription");
+        Ok(())
+    }))
+    .expect("spawn signal subscriber");
+
+    let result = seen_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("signal subscription completes");
+    #[cfg(feature = "beam")]
+    assert_eq!(result, Ok(()));
+    #[cfg(not(feature = "beam"))]
+    assert_eq!(
+        result,
+        Err(dreamvm_messaging::ProcessEffectError::SignalUnsupported)
+    );
+    drop(vm);
 }
 
 #[test]

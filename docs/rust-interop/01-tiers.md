@@ -210,8 +210,10 @@ identity and lifecycle:
 Async, thread, and fiber contexts expose home-appropriate forms of typed send,
 reply, link, monitor, and timer operations. Their delivery types retain BEAM
 behavior such as an immediate `DOWN ... noproc` for a dead local monitor
-target. Remote pids require a named BEAM-capable runtime with distribution;
-the Rust-only runtime reports `RemoteUnsupported`.
+target. The same contexts expose `monitor_nodes` and `trap_signal` for typed
+kernel events. Remote pids require a named BEAM-capable runtime with
+distribution; the Rust-only runtime reports `RemoteUnsupported` for those
+lifecycle effects and `SignalUnsupported` for OS-signal subscriptions.
 
 Process bodies must respond to teardown. Async and thread mailbox receives
 return `None` after their pid is removed. DREAM cannot interrupt a thread

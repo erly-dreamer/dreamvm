@@ -21,7 +21,7 @@ use sdk::imports::{EnvImportHost, ImportError, beam_module};
 use sdk::interception::register_nif_interception;
 use sdk::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
 use sdk::messaging::{
-    Dest, DestError, NodeDownReason, NodeInfo, ReplyError, ReplyScopeError, ReplyTo,
+    Dest, DestError, NodeDownReason, NodeInfo, ReplyError, ReplyScopeError, ReplyTo, Sig,
 };
 use sdk::process::{
     AsyncCtx, AtomError, AtomInternError, AtomTableError, CallError, Child, CompileError,
@@ -86,10 +86,24 @@ pub fn classify_process_effect_error(error: &ProcessEffectError) -> &'static str
         ProcessEffectError::ProcessGone => "process_gone",
         ProcessEffectError::NoProcess => "no_process",
         ProcessEffectError::RemoteUnsupported => "remote_unsupported",
+        ProcessEffectError::SignalUnsupported => "signal_unsupported",
         ProcessEffectError::UnroutableDestination => "unroutable_destination",
         ProcessEffectError::VmStopped => "vm_stopped",
         ProcessEffectError::ReplyScope(_) => "reply_scope",
     }
+}
+
+/// Subscribe from each public process home without reaching through the SDK.
+pub async fn trap_winch_async(ctx: &mut AsyncCtx) -> Result<(), ProcessEffectError> {
+    ctx.trap_signal(Sig::Winch).await
+}
+
+pub fn trap_winch_thread(ctx: &mut ThreadCtx) -> Result<(), ProcessEffectError> {
+    ctx.trap_signal(Sig::Winch)
+}
+
+pub fn trap_winch_fiber(fiber: &mut Fiber<'_>) -> Result<(), ProcessEffectError> {
+    fiber.trap_signal(Sig::Winch)
 }
 
 /// Build the checked VM and per-service pending-work API through the renamed

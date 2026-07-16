@@ -64,7 +64,8 @@ The `HostOp` surface covers:
 
 - local, registered-name, alias, remote-pid, and remote-name sends;
 - `gen_call` replies and distributed spawn replies;
-- registration, process teardown, monitors, links, exits, and node monitors;
+- registration, process teardown, monitors, links, exits, node monitors, and
+  native OS-signal subscriptions;
 - native timers;
 - BEAM applies requested by a native device or callback;
 - off-VM eval and direct `gen_call` requests; and

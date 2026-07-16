@@ -32,7 +32,7 @@ use dreamvm_fiber::{
 use crate::node::{ProcessHandle, SpawnError, VmScopeId, registered_name_collision};
 use dreamvm_messaging::runtime::{ReplyTarget, into_scoped_reply_parts};
 use dreamvm_messaging::{
-    Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo,
+    Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Sig,
     classify_with_kernel_scoped,
 };
 use dreamvm_nif::{Decode, Encode, OwnedTerm, encode_owned_to_term};
@@ -791,6 +791,62 @@ mod async_effect_cancellation_tests {
         drop(subscribe);
         assert_eq!(ctx.kernel_mask, KernelMask::EMPTY);
     }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn dropped_signal_subscription_future_keeps_events_typed() {
+        let TestContext {
+            mut ctx,
+            inbound,
+            host_ops,
+            ..
+        } = test_context("signal-cancel@localhost");
+
+        let mut subscribe = Box::pin(ctx.trap_signal(Sig::Term));
+        let mut task_context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            subscribe.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        match host_ops.recv().expect("queued signal subscription") {
+            HostOp::TrapSignal { signal, ack, .. } => {
+                assert_eq!(signal, Sig::Term);
+                ack.complete(Ok(ProcessEffectOutcome::Done));
+            }
+            other => panic!("expected signal subscription, got {other:?}"),
+        }
+        drop(subscribe);
+
+        let event = Term::tuple2(
+            Term::atom(Atom::known("notify")),
+            Term::atom(Atom::known("sigterm")),
+        );
+        inbound
+            .send(PendingMessageTracker::new().track(OffHeapTerm::detach(&event)))
+            .expect("queue signal event");
+        assert!(matches!(
+            ctx.try_recv::<u64>().expect("queued typed signal event"),
+            Delivery::Signal(Sig::Term)
+        ));
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn failed_signal_subscription_enqueue_restores_decode_mask() {
+        let TestContext {
+            mut ctx, host_ops, ..
+        } = test_context("signal-stop@localhost");
+        drop(host_ops);
+
+        let mut subscribe = Box::pin(ctx.trap_signal(Sig::Term));
+        let mut task_context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            subscribe.as_mut().poll(&mut task_context),
+            Poll::Ready(Err(ProcessEffectError::VmStopped))
+        ));
+        drop(subscribe);
+        assert_eq!(ctx.kernel_mask, KernelMask::EMPTY);
+    }
 }
 
 pub(crate) fn send_from_process_home(
@@ -1176,6 +1232,47 @@ impl AsyncCtx {
         }
     }
 
+    /// Subscribe this process to typed deliveries for `signal`.
+    ///
+    /// Each occurrence arrives as [`Delivery::Signal`]. The subscription lasts
+    /// until the process exits. Multiple calls for the same signal are
+    /// idempotent. Native-only runtimes return
+    /// [`ProcessEffectError::SignalUnsupported`].
+    pub async fn trap_signal(&mut self, signal: Sig) -> Result<(), ProcessEffectError> {
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = signal;
+            return Err(ProcessEffectError::SignalUnsupported);
+        }
+
+        #[cfg(feature = "beam")]
+        {
+            let (ack, rx) = ProcessEffectAck::channel();
+            let previous_mask = self.kernel_mask;
+            self.kernel_mask = self.kernel_mask.with(KernelMask::SIGNALS);
+            if self
+                .host_op_tx
+                .send(HostOp::TrapSignal {
+                    subscriber: self.pid.clone(),
+                    signal,
+                    ack,
+                })
+                .is_err()
+            {
+                self.kernel_mask = previous_mask;
+                return Err(ProcessEffectError::VmStopped);
+            }
+            match rx.await.map_err(|_| ProcessEffectError::VmStopped)? {
+                Ok(ProcessEffectOutcome::Done) => Ok(()),
+                Ok(other) => unreachable!("trap signal returned {other:?}"),
+                Err(error) => {
+                    self.kernel_mask = previous_mask;
+                    Err(error)
+                }
+            }
+        }
+    }
+
     /// Await the next message, classified into a typed [`Delivery`]. The first
     /// call acknowledges successful initialization. Returns `None` when the mailbox channel
     /// closes -- the pid was torn down VM-side (a non-trapping exit, or VM
@@ -1542,6 +1639,42 @@ impl ThreadCtx {
                 Ok(nodes)
             }
             other => unreachable!("monitor nodes returned {other:?}"),
+        }
+    }
+
+    /// Subscribe this process to typed deliveries for `signal`.
+    ///
+    /// Each occurrence arrives as [`Delivery::Signal`]. The subscription lasts
+    /// until the process exits. Multiple calls for the same signal are
+    /// idempotent. Native-only runtimes return
+    /// [`ProcessEffectError::SignalUnsupported`].
+    pub fn trap_signal(&mut self, signal: Sig) -> Result<(), ProcessEffectError> {
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = signal;
+            return Err(ProcessEffectError::SignalUnsupported);
+        }
+
+        #[cfg(feature = "beam")]
+        {
+            let (ack, rx) = ProcessEffectAck::channel();
+            self.host_op_tx
+                .send(HostOp::TrapSignal {
+                    subscriber: self.pid.clone(),
+                    signal,
+                    ack,
+                })
+                .map_err(|_| ProcessEffectError::VmStopped)?;
+            match rx
+                .blocking_recv()
+                .map_err(|_| ProcessEffectError::VmStopped)??
+            {
+                ProcessEffectOutcome::Done => {
+                    self.kernel_mask = self.kernel_mask.with(KernelMask::SIGNALS);
+                    Ok(())
+                }
+                other => unreachable!("trap signal returned {other:?}"),
+            }
         }
     }
 

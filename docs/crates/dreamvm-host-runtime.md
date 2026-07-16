@@ -567,6 +567,13 @@ node-up event; consumers should treat that duplicate as idempotent. For
 abandons only the snapshot; the context keeps decoding later node events as
 typed deliveries.
 
+Each context also exposes `trap_signal`. On a BEAM-capable runtime it records a
+process-owned subscription and classifies later `{notify, Signal}` events as
+`Delivery::Signal`. Repeated subscriptions are idempotent and process exit
+removes the subscriber. The native-only runtime has no OS-signal watcher and
+returns `ProcessEffectError::SignalUnsupported`; it never reports success for a
+source that cannot deliver.
+
 Process bodies return `Result<(), ExitReason>`. Panics are caught at native
 process boundaries and become abnormal exits. Every service and process home
 uses `SpawnError`: name collisions retain the existing pid or port,
@@ -762,7 +769,8 @@ scheduler-facing distribution routing, inbound listener tasks, public embedded
 node configuration, and network teardown. Its `DistributionRuntime` implements
 `SchedulerRuntimeService`, so it can be driven by an embedded VM without
 reversing that dependency. The CLI retains its process-level configuration,
-topology/reconnect cadence, OS signals, and process shutdown policy.
+topology/reconnect cadence, command-level OS-signal policy, and process
+shutdown policy.
 `dreamvm-native` sits above it as the public SDK facade. Keep protocol behavior
 in its lower-level owner; this crate should add only the composition required
 to run that behavior inside DREAM.

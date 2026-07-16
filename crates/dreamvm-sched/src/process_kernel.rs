@@ -1425,6 +1425,9 @@ impl ProcessKernel {
                     ack.complete(Err(ProcessEffectError::ProcessGone));
                 }
             }
+            HostOp::TrapSignal { ack, .. } => {
+                ack.complete(Err(ProcessEffectError::SignalUnsupported));
+            }
             HostOp::Exit { from, to, reason } => {
                 if let Some(process) = self.table.get_mut(&to) {
                     let normal_kills = from == to;
@@ -2192,6 +2195,11 @@ impl ProcessKernel {
                             fiber.resume = Resume::NodeSnapshot(Vec::new());
                             NativeFiberPark::Ready
                         }
+                        Desire::TrapSignal { .. } => {
+                            let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
+                            fiber.resume = Resume::EffectSignalUnsupported;
+                            NativeFiberPark::Ready
+                        }
                         Desire::Eval { .. } => {
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
                             fiber.resume = Resume::EvalUnavailable;
@@ -2740,7 +2748,7 @@ impl Default for ProcessKernel {
 #[cfg(test)]
 mod tests {
     use dreamvm_fiber::{CallError, DEFAULT_STACK_BYTES, FiberBuild, Timeout, normal_result_term};
-    use dreamvm_messaging::Request;
+    use dreamvm_messaging::{ProcessEffectError, Request, Sig};
     use dreamvm_nif::{Decode, Encode};
     use dreamvm_node_substrate::ProcessEffectAck;
     use dreamvm_process::SpawnOpts;
@@ -2820,6 +2828,40 @@ mod tests {
             }
         }
         panic!("native multi-call fiber did not complete");
+    }
+
+    #[test]
+    fn native_fiber_reports_signal_delivery_as_unavailable() {
+        let mut kernel = ProcessKernel::new();
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_in_body = Arc::clone(&completed);
+        let future = FiberFuture::from_body(
+            FiberBuild {
+                label: "native-signal".to_owned(),
+                stack_bytes: DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            move |fiber| {
+                assert_eq!(
+                    fiber.trap_signal(Sig::Winch),
+                    Err(ProcessEffectError::SignalUnsupported)
+                );
+                completed_in_body.store(true, Ordering::SeqCst);
+                Ok(normal_result_term())
+            },
+        )
+        .expect("fiber stack allocation");
+        let pid = kernel.spawn_fiber(future, SpawnOpts::default());
+
+        for _ in 0..100 {
+            let _ = kernel.run_one();
+            if !kernel.table.is_alive(&pid) {
+                assert!(completed.load(Ordering::SeqCst));
+                return;
+            }
+        }
+        panic!("native signal fiber did not complete");
     }
 
     #[test]

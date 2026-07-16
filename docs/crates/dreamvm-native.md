@@ -68,13 +68,15 @@ can inspect cluster EPMD ownership and match concrete startup sources without
 adding `dreamvm-node` or `dreamvm-process` as dependencies. These detailed
 types stay out of the common prelude.
 
-`Fiber::eval*` is the deliberate exception to compile-time removal in a
-native-only build. A fiber records an evaluation request without depending on
-the interpreter crates, and receives `FiberEvalError::Unavailable` when its VM
-has no BEAM engine. Keeping that typed result lets one process body select a
+Two process-home capabilities stay nameable in a native-only build while
+reporting that their runtime service is absent. `Fiber::eval*` receives
+`FiberEvalError::Unavailable` when its VM has no BEAM engine. `trap_signal` on
+an async, thread, or fiber context returns
+`ProcessEffectError::SignalUnsupported` when there is no OS-signal delivery
+service. Keeping these typed results lets one reusable process body select a
 fallback across native-only and BEAM-backed runtime profiles. APIs whose
-implementation would pull the BEAM dependency graph into the native-only build,
-including `Node::eval*`, remain feature-gated.
+implementation would pull the BEAM dependency graph into the native-only
+build, including `Node::eval*`, remain feature-gated.
 
 The native-only normal dependency graph must not contain the VM, interpreter,
 IR, loader, code server, ETS, distribution, ports, or BIF implementation

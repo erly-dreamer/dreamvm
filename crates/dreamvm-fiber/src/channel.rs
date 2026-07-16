@@ -11,7 +11,7 @@
 
 use std::cell::RefCell;
 
-use dreamvm_messaging::ReplyScope;
+use dreamvm_messaging::{ReplyScope, Sig};
 use dreamvm_nif::ExceptionClass;
 use dreamvm_term::{OffHeapTerm, Pid, Ref, Term};
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
@@ -59,6 +59,8 @@ pub enum Resume {
     EffectNoProcess,
     /// The runtime cannot route this lifecycle effect to a remote process.
     EffectRemoteUnsupported,
+    /// This runtime has no OS-signal delivery service.
+    EffectSignalUnsupported,
     /// A demonitor completed; `true` means the monitor was active.
     Demonitored(bool),
     /// A timer read or cancel completed with its remaining milliseconds.
@@ -144,6 +146,11 @@ pub enum Desire {
     /// Subscribe this process to node-up and node-down deliveries and return
     /// the connected-node snapshot observed after subscription.
     MonitorNodes,
+    /// Subscribe this process to typed deliveries for one OS signal.
+    TrapSignal {
+        /// The signal to route to this process.
+        signal: Sig,
+    },
     /// Run an MFA in a crash-isolated transient BEAM process.
     Eval {
         /// Target module.

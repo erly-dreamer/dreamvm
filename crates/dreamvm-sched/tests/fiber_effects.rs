@@ -14,7 +14,7 @@ use dreamvm_fiber::{
     FiberOutcome, Timeout, normal_result_term,
 };
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
-use dreamvm_messaging::{Delivery, ProcessEffectError, Request, classify};
+use dreamvm_messaging::{Delivery, ProcessEffectError, Request, Sig, classify};
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_process::{DistSendTarget, ExitReason, SpawnOpts};
 use dreamvm_sched::fiber::spawn_fiber;
@@ -786,6 +786,50 @@ fn fiber_monitors_nodes_with_a_snapshot_and_typed_deliveries() {
     }]);
     let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
         .expect("fiber receives a typed nodeup delivery");
+    assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
+fn fiber_traps_and_classifies_os_signals() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+
+    let observer = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("trap-signal"), move |fiber| {
+            fiber
+                .trap_signal(Sig::Winch)
+                .expect("BEAM runtime provides signal delivery");
+            match fiber.recv::<i64>() {
+                Delivery::Signal(Sig::Winch) => {}
+                other => panic!("signal subscriber received {other:?}"),
+            }
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    for _ in 0..20_000 {
+        let _ = sched.run_one();
+        if sched
+            .process_table()
+            .signal_subscribers_for("sigwinch")
+            .contains(&observer)
+        {
+            break;
+        }
+    }
+    assert!(
+        sched
+            .process_table()
+            .signal_subscribers_for("sigwinch")
+            .contains(&observer),
+        "fiber must subscribe before the event is injected"
+    );
+
+    sched.vm_registries().os_signal_inbox.push("sigwinch");
+    let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
+        .expect("fiber receives typed signal delivery");
     assert_eq!(reason, ExitReason::Normal);
 }
 

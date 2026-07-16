@@ -46,6 +46,8 @@ pub enum ProcessEffectError {
     NoProcess,
     /// This runtime cannot route the effect to a remote process.
     RemoteUnsupported,
+    /// This runtime does not provide OS-signal delivery to native processes.
+    SignalUnsupported,
     /// The destination needs a BEAM callback that process homes cannot run yet.
     UnroutableDestination,
     /// The VM stopped before applying the queued effect.
@@ -61,6 +63,9 @@ impl std::fmt::Display for ProcessEffectError {
             Self::NoProcess => f.write_str("the target process does not exist"),
             Self::RemoteUnsupported => {
                 f.write_str("this runtime cannot route remote process lifecycle effects")
+            }
+            Self::SignalUnsupported => {
+                f.write_str("this runtime does not provide native OS-signal delivery")
             }
             Self::UnroutableDestination => {
                 f.write_str("destination requires a BEAM resolver callback")

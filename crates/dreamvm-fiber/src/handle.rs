@@ -20,7 +20,8 @@
 //! [`start_timer`](Fiber::start_timer), [`send_after`](Fiber::send_after),
 //! [`read_timer`](Fiber::read_timer), [`cancel_timer`](Fiber::cancel_timer),
 //! [`call`](Fiber::call), [`multi_call`](Fiber::multi_call),
-//! [`monitor_nodes`](Fiber::monitor_nodes), [`eval`](Fiber::eval), and
+//! [`monitor_nodes`](Fiber::monitor_nodes), [`trap_signal`](Fiber::trap_signal),
+//! [`eval`](Fiber::eval), and
 //! [`pg_monitor`](Fiber::pg_monitor).
 //!
 //! Receive methods classify with this fiber's kernel-event mask. Once
@@ -38,7 +39,7 @@ use corosensei::Yielder;
 use dreamvm_error::Exception;
 use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Request,
-    classify_with_kernel, classify_with_kernel_scoped,
+    Sig, classify_with_kernel, classify_with_kernel_scoped,
 };
 use dreamvm_nif::imports::{
     BeamImportRegistration, FiberImportHost, ImportError, raised_import_error,
@@ -840,6 +841,25 @@ impl<'y> Fiber<'y> {
                 nodes
             }
             other => unreachable!("monitor_nodes resumed with {other:?}"),
+        }
+    }
+
+    /// Subscribe this process to typed deliveries for `signal`.
+    ///
+    /// Each occurrence arrives as [`Delivery::Signal`]. The subscription lasts
+    /// until the process exits. Multiple calls for the same signal are
+    /// idempotent. A native-only runtime reports
+    /// [`ProcessEffectError::SignalUnsupported`].
+    pub fn trap_signal(&mut self, signal: Sig) -> Result<(), ProcessEffectError> {
+        channel::record_desire(Desire::TrapSignal { signal });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::EffectDone => {
+                self.kernel_mask = self.kernel_mask.with(KernelMask::SIGNALS);
+                Ok(())
+            }
+            Resume::EffectSignalUnsupported => Err(ProcessEffectError::SignalUnsupported),
+            other => unreachable!("trap_signal resumed with {other:?}"),
         }
     }
 

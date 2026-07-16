@@ -2927,6 +2927,24 @@ impl Scheduler {
                 }
             }
 
+            HostOp::TrapSignal {
+                subscriber,
+                signal,
+                ack,
+            } => {
+                if let Some(process) = self.kernel.table.get_mut(&subscriber) {
+                    process
+                        .flags
+                        .arm_kernel(dreamvm_process::KernelMask::SIGNALS);
+                    self.kernel
+                        .table
+                        .subscribe_signal(subscriber, signal.atom_name());
+                    ack.complete(Ok(ProcessEffectOutcome::Done));
+                } else {
+                    ack.complete(Err(ProcessEffectError::ProcessGone));
+                }
+            }
+
             // Deliver an exit SIGNAL to `to` (the `exit/2` path): push
             // `Signal::Exit` into the target's queue + a wakeup, so a trapping
             // target converts it to `{'EXIT', From, Reason}` and a
@@ -6245,6 +6263,18 @@ impl Scheduler {
                     .collect();
                 if let Some(proc) = self.kernel.table.get_mut(pid) {
                     proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::NodeSnapshot(nodes)));
+                }
+            }
+            Desire::TrapSignal { signal } => {
+                if let Some(proc) = self.kernel.table.get_mut(pid) {
+                    proc.flags
+                        .arm_kernel(dreamvm_process::KernelMask::SIGNALS);
+                    self.kernel
+                        .table
+                        .subscribe_signal(pid.clone(), signal.atom_name());
+                    if let Some(proc) = self.kernel.table.get_mut(pid) {
+                        proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
+                    }
                 }
             }
             Desire::Eval {

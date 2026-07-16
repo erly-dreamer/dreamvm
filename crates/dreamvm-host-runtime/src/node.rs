@@ -703,8 +703,8 @@ impl ProcessHandle {
     /// This handle is a scoped address, not an owning join handle. If the
     /// process has already exited before the monitor is registered, the result
     /// is `noproc`; a monitor registered first observes the process's later
-    /// reason. The wait has no built-in timeout. Compose one around this future
-    /// when needed; dropping it unregisters the monitor.
+    /// reason. Use [`Self::wait_timeout`] when the wait needs a deadline.
+    /// Dropping either future unregisters its monitor.
     pub async fn wait(&self) -> Result<OwnedTerm, WaitError> {
         let eval = self.node.eval.clone();
         let alias = eval.mint_alias();

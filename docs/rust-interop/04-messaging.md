@@ -139,8 +139,7 @@ Kernel event variants are only classified after the corresponding source has
 been enabled. Fibers can enable pg membership events with `Fiber::pg_monitor`,
 whose returned ref matches the `subscription` field on later `PgJoin` and
 `PgLeave` deliveries. Every process home can subscribe to node topology with
-`monitor_nodes`. OS-signal subscription is not yet exposed through the
-application-facing process homes.
+`monitor_nodes` and to selected host signals with `trap_signal`.
 
 ## Reply now or later
 
@@ -420,6 +419,29 @@ missed connection. A node that connects during the operation may appear in
 both places, so update topology state idempotently. `AsyncCtx` commits the
 subscription once it is queued; dropping the pending future abandons the
 snapshot, not the subscription, and later topology events remain typed.
+
+## Trap OS signals
+
+Every process home can subscribe to an OS signal with `trap_signal`:
+
+```rust,ignore
+use dreamvm_native::messaging::Sig;
+
+ctx.trap_signal(Sig::Term).await?;
+match ctx.recv::<Command>().await {
+    Some(Delivery::Signal(Sig::Term)) => begin_shutdown(),
+    _ => {}
+}
+```
+
+Thread and fiber bodies use the same method without `.await`. A subscription
+lasts until its process exits, and subscribing to the same signal again is
+idempotent. The host signal is broadcast to every VM that subscribed to it;
+each VM delivers the event only to its own subscribers. `Sig::Stop` and
+`Sig::Info` are accepted for parity with OTP's signal vocabulary but do not
+produce portable deliveries. A native-only runtime has no OS-signal delivery
+service and returns `ProcessEffectError::SignalUnsupported`, so a reusable
+process body can choose a Rust-native fallback explicitly.
 
 ## Schedule process messages
 
