@@ -1,67 +1,61 @@
-//! `SchedulerSet` -- the N-scheduler cardinality flip (multi-scheduler R6).
+//! Builds and wires the BEAM schedulers that belong to one VM.
 //!
-//! This is the consumer of every seam R1-R5 built. It constructs `N` sibling
-//! [`Scheduler`]s over one shared `Arc<Environment>` (decomposition chunk 8 +
-//! [`Scheduler::new_sibling`]), each owning a distinct `ProcessTable` / `Pool` /
-//! `SchedulerIo` and a distinct [`SchedulerId`] (`1..=N`), and cross-wires them:
+//! Each [`Scheduler`] owns its process table, task pool, run queues, timers, and
+//! scheduler-local I/O state. Siblings share the VM environment, identity
+//! generators, name and alias registries, and VM-wide live-process set. This
+//! module connects the owned schedulers without making their process tables
+//! concurrently mutable.
 //!
-//! - Every scheduler's cross-scheduler inbox `Sender` is collected into a flat
-//!   `Vec` (indexed by `home` = `id - 1`), and each scheduler's `ProcessTable`
-//!   gets that vector installed via `install_cross_sched_outbox` together with
-//!   the home resolver and a `notify` so a routed signal wakes the parked
-//!   target sibling (R2's transport, made load-bearing here).
-//! - The runtime scheduler count is set to `N` (R5's `set_scheduler_count`), so
-//!   `erlang:system_info(schedulers / schedulers_online)` reports `N`.
-//!   `smp_support` is OTP-truth (unconditionally `true`, even at `+S 1`, since
-//!   OTP 21 made SMP mandatory) and `multi_scheduling` reports `enabled` -- both
-//!   set at the R6 cardinality flip (see `run_loop`'s `SchedulerInfo`).
-//! - Each scheduler's per-priority `Stealer` handles (R3) are collected so the
-//!   steal-on-idle probe can reach siblings' run queues.
+//! [`SchedulerSet`] installs the shared topology:
 //!
-//! # Routing: home-by-pid-id (the v0.6 R6 resolver)
+//! - a control inbox and wake notification for each scheduler;
+//! - owner-routed host and process queries;
+//! - one migration-stable inbox directory for process messages and signals;
+//! - a base pid-home resolver plus residency overrides for migrated or
+//!   otherwise non-default residents;
+//! - optional run-queue stealing and migration support; and
+//! - VM-wide scheduler counts, run-queue observation, and quiescence tracking.
 //!
-//! A pid resolves to its home scheduler by `pid.id() % N` (0-based home index).
-//! This is the same routing function the `DistInboxRouter` sharding documents
-//! (`pid.id() % shards.len()`, `dist_inbox.rs`); it needs no pid-layout change
-//! (the reserved home-in-pid-bits encoding stays reserved) and no shared
-//! migration directory (there is no migration at v0.6 -- see below). It is a
-//! pure function of the existing pid id, so any scheduler resolves any pid's
-//! home with zero shared state.
+//! # Ownership and lifecycle
 //!
-//! For routing to be *coherent*, a process must actually live in the table of
-//! its home scheduler. The shared `Arc<PidGenerator>` mints globally-unique
-//! pids across the N tables. A process placed on scheduler `k` is owned by `k`;
-//! the home resolver reports `k` iff `pid.id() % N == k`. The daemon + the
-//! stress harness seed independent process trees onto specific schedulers via
-//! [`Scheduler::spawn`], and `home_is_local` is consulted with the same `id % N`
-//! resolver, so a send to a sibling-owned pid routes onto that sibling's inbox
-//! and is delivered under the sibling's `&mut` -- the cross-thread keystone.
+//! Construction is single-threaded. Scheduler IDs are one-based, while vectors
+//! and routing indices are zero-based. Scheduler 1 is the primary used by boot
+//! and lifecycle coordination; the remaining schedulers are equivalent owners
+//! of resident processes.
 //!
-//! **BEAM-initiated `spawn` placement is local at R6.** A BEAM process calling
-//! `spawn/1,3` creates its child on its *own* scheduler (the child's `Process`
-//! is inserted into the running scheduler's table inside `try_spawn`, before the
-//! spawn-intent drain). Re-homing that child onto a sibling whose index matches
-//! `child.id() % N` would mean moving a freshly-created `Process` record across
-//! tables -- the same cross-table migration the steal path defers (OTP's proxy /
-//! `check_balance`). So at R6 a spawn-burst from one BEAM process stays on that
-//! process's scheduler; multi-core distribution comes from independent trees
-//! seeded across schedulers (the daemon's root-process placement + the stress
-//! harness). Re-homing BEAM spawns is the migration follow-on, with the same
-//! trigger as steal-on-idle (ADR 0014 "After R6").
+//! A runtime owner consumes the set with [`SchedulerSet::into_schedulers`] and
+//! moves each scheduler to its dedicated OS thread. The set does not run or join
+//! those threads. The owner must keep every worker driving scheduler control
+//! work through startup rollback, shutdown, and drain, including workers that
+//! are offline for ordinary BEAM reductions. The shared halt state coordinates
+//! VM-wide termination; dropping one worker is not a VM shutdown protocol.
 //!
-//! # Work-stealing / migration scope at R6
+//! # Routing and migration
 //!
-//! Steal-on-idle's run-queue probe seam (R3 `Stealer`s) is wired and reachable
-//! ([`SchedulerSet::sibling_stealers`]), but **cross-table process migration is
-//! the documented post-R6 follow-on** (ADR 0014 "After R6"; the design's
-//! negative-consequences list). A stolen run-queue entry is only a pid; the
-//! process's `Task` (interp state) + `Process` (heap/mailbox) live in the
-//! victim scheduler's table, so a coherent steal must *migrate the records*,
-//! which is OTP's `check_balance` / proxy subsystem -- large, subtle, and gated
-//! on a fairness oracle. R6 distributes load at **spawn time** (home-by-pid-id
-//! placement spreads children across the N tables), which covers the named
-//! ring / spawn / list-compute workloads without migration. The steal probe is
-//! held dormant (the seam exists; pulling work across tables is the follow-on).
+//! The production base home is [`home_index`], `pid.id() % N`. Actual residency
+//! may differ: processes created before sibling wiring and processes moved by
+//! load balancing have entries in the shared residency override directory.
+//! Process messages and signals use a stable per-process inbox producer, so
+//! delivery remains addressable while the lifecycle and interpreter records
+//! move between scheduler-owned tables. Scheduler control work uses the current
+//! owner and waits for or follows an in-progress handoff.
+//!
+//! Migration runs only at scheduler boundaries. The old owner removes the
+//! process and task records, and the new owner installs both before making the
+//! process runnable. Enabling stealing wires both idle pulls and bounded
+//! rebalancing; disabling it is useful for tests that require fixed placement.
+//!
+//! # Invariants and errors
+//!
+//! Public constructors panic on an invalid topology because they are low-level
+//! runtime assembly APIs. User configuration must be validated before reaching
+//! them. A custom home resolver must return an index in the scheduler set and
+//! must agree with the caller's initial placement. Only the owning scheduler may
+//! mutate a process or task; a missing owner, duplicate installation, or invalid
+//! handoff is an internal runtime error rather than a recoverable user failure.
+//!
+//! The maintained design is in `docs/design/multi-scheduler-runtime.md` and
+//! `docs/design/scheduler-migration.md`. ADR 0014 records the ownership choice.
 
 use std::sync::Arc;
 
@@ -72,74 +66,71 @@ use dreamvm_process::inbox_directory::InboxDirectory;
 use dreamvm_resources::cross_sched::{CrossSchedSignal, Sender as CrossSchedSender};
 use erly_symbols::Pid as ErlPid;
 
-/// Resolve a pid to its 0-based home-scheduler index for an `N`-scheduler VM.
+/// Resolve a pid to its zero-based default scheduler index.
 ///
-/// `pid.id() % N`. This is the production resolver installed into every
-/// scheduler's `ProcessTable` outbox at R6 and the function spawn placement
-/// uses to decide whether a child stays local or routes to a sibling.
+/// The production resolver is `pid.id() % n`. This is a placement default, not
+/// an authoritative residency lookup: the scheduler set consults its shared
+/// override directory after a process moves or starts somewhere else.
 ///
-/// At `N == 1` this is always `0` (every pid is self-owned) -- the no-op path
-/// that keeps the single-scheduler suite byte-identical.
+/// At `n == 1`, every pid resolves to index `0`.
+///
+/// # Panics
+///
+/// Panics when `n` is zero.
 #[inline]
 pub fn home_index(pid: &ErlPid, n: usize) -> usize {
     debug_assert!(n >= 1, "scheduler count must be >= 1");
     (pid.id() as usize) % n
 }
 
-/// The N-scheduler runtime: the owned set of sibling [`Scheduler`]s plus the
-/// cross-scheduler wakeup registry (multi-scheduler R6).
+/// An owned, fully wired set of BEAM schedulers for one VM.
 ///
-/// The daemon spawns one OS thread per scheduler in the set; each thread takes
-/// its `Scheduler` by value (it is `Send`) and runs the existing `run_one` slot
-/// state machine. The set is constructed single-threaded at VM start, fully
-/// wired (outboxes + count + notifies), then [`SchedulerSet::into_schedulers`]
-/// hands ownership of each `Scheduler` out to its thread.
+/// The set is an assembly-time owner. Call [`Self::into_schedulers`] to transfer
+/// each scheduler to the runtime thread that will drive and eventually drain it.
 pub struct SchedulerSet {
-    /// The N schedulers, index `i` carrying `SchedulerId(i + 1)`. `schedulers[0]`
-    /// is the primary (it holds the live AC + boot fixtures); `1..N` are siblings
-    /// over the shared `Arc<Environment>`.
+    /// Schedulers in ID order. Index `0` is the primary with scheduler ID 1.
     schedulers: Vec<Scheduler>,
-    /// Per-scheduler cross-scheduler inbox wake signals, index `i` = scheduler
-    /// `i`'s notify. A scheduler that routes a signal to sibling `j` signals
-    /// `notifies[j]` so a parked `j` wakes and drains. Held here so the daemon
-    /// can clone the relevant notify into each thread's routing closure.
+    /// Wake notifications for scheduler control inboxes, in scheduler-ID order.
     notifies: Vec<Arc<tokio::sync::Notify>>,
-    /// Per-scheduler steal handles (R3), index `i` = scheduler `i`'s run-queue
-    /// `Stealer`s. The steal-on-idle probe (dormant at R6 pending migration)
-    /// reads a sibling's handles from here.
+    /// Run-queue steal handles in scheduler-ID order.
     stealers: Vec<StealHandles>,
 }
 
 impl SchedulerSet {
-    /// Build an `N`-scheduler set over `primary`'s shared `Arc<Environment>`.
+    /// Build a scheduler set with every worker initially online.
     ///
-    /// `primary` is a fully-constructed `Scheduler` (the daemon builds it the
-    /// usual way: node identity, code path, boot fixtures, AC). `n` is the `+S`
-    /// scheduler count (`>= 1`). At `n == 1` the set holds just the primary,
-    /// installs no outbox, and leaves the runtime count at 1 -- byte-identical to
-    /// the pre-R6 single scheduler. At `n > 1` it builds `n - 1` siblings, wires
-    /// the full cross-scheduler registry, and sets the runtime count to `n`.
+    /// `primary` supplies the shared VM environment and becomes scheduler 1.
+    /// The method creates `n - 1` siblings, assigns IDs in ascending order, and
+    /// wires routing, observation, and load balancing. With `n == 1`, it retains
+    /// only the primary and does not install sibling transports.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `n` is zero.
     pub fn build(primary: Scheduler, n: usize) -> Self {
         Self::build_with_online(primary, n, n)
     }
 
     /// Build `total` scheduler workers with only `online` initially online.
     ///
-    /// This implements startup `+S N:M`: all `N` workers and run queues exist,
-    /// while workers `M+1..=N` are gated by `run_one_gated` until the online
-    /// count is raised. `build(primary, N)` is the `M == N` convenience form.
+    /// This is the low-level form of `+S N:M`. All workers and their control
+    /// lanes exist immediately. [`Scheduler::run_one_gated`] prevents workers
+    /// above `online` from running ordinary BEAM reductions, but they must still
+    /// be driven so they can process evacuation, topology, fence, and shutdown
+    /// work. [`Self::build`] is the all-online convenience form.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `total` is zero, `online` is zero, or `online > total`.
     pub fn build_with_online(primary: Scheduler, total: usize, online: usize) -> Self {
         assert!(online >= 1, "online scheduler count must be >= 1");
         assert!(online <= total, "online schedulers cannot exceed total");
-        // Production resolver: home = pid.id() % N (see the module doc + the
-        // `home_index` rationale). Pairs with home-by-pid-id placement.
+        // The production base resolver is pid.id() % total. Residency overrides
+        // account for processes that do not live at that default index.
         //
-        // `publish_residency = true`: the pure `pid.id() % N` resolver names a
-        // pre-existing process's home by its pid id, which need NOT match where it
-        // actually lives (the daemon boots its whole kernel/AC tree on the primary
-        // BEFORE wiring, so a primary-resident pid whose `id % N != 0` must get a
-        // residency override or a sibling send strands). The custom-resolver
-        // builders pass `false` -- they own placement explicitly.
+        // Processes may predate sibling wiring, so the production builders
+        // publish overrides for existing residents whose actual owner differs
+        // from the base resolver. Custom-resolver builders own that agreement.
         Self::build_inner(
             primary,
             total,
@@ -150,45 +141,48 @@ impl SchedulerSet {
         )
     }
 
-    /// Build an `N`-scheduler set with an explicit pid-home resolver
-    /// (multi-scheduler R6).
+    /// Build an all-online scheduler set with a custom base-home resolver.
     ///
-    /// Identical to [`build`](Self::build) except the caller supplies
-    /// `home_of`, the function mapping a target pid to its 0-based home index.
-    /// `build` installs the production `pid.id() % N` resolver; this variant lets
-    /// a caller that places processes by an explicit policy (the real-thread
-    /// stress test, or a future placement layer that tracks ownership directly)
-    /// install a matching resolver, so `home_is_local` / `try_route_cross_sched`
-    /// agree with where processes actually live. The resolver is shared (`Arc`)
-    /// and cloned into each scheduler's outbox.
+    /// `home_of` maps a pid to a zero-based scheduler index. The scheduler set
+    /// wraps it with the migration override directory, but it does not publish
+    /// initial overrides for processes that already exist. The caller must make
+    /// the resolver agree with that initial placement.
+    ///
+    /// This constructor is primarily useful for deterministic routing tests and
+    /// custom low-level runtime assembly. Normal runtimes use [`Self::build`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when `n` is zero. A resolver result outside `0..n` violates the
+    /// routing contract and may panic when used.
     pub fn build_with_home_of(
         primary: Scheduler,
         n: usize,
         home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
     ) -> Self {
-        // Custom resolver: the caller owns placement, so no automatic residency
-        // override is published (the resolver already names each pid's true home).
+        // The custom resolver owns initial placement, so no automatic residency
+        // overrides are published. Migration still writes later overrides.
         Self::build_inner(primary, n, n, home_of, true, false)
     }
 
-    /// Build an `N`-scheduler set with an explicit resolver and steal-on-idle
-    /// DISABLED (multi-scheduler M2).
+    /// Build an all-online set with a custom resolver and fixed placement.
     ///
-    /// Identical to [`build_with_home_of`](Self::build_with_home_of) except the M2
-    /// steal trigger is not installed, so no process ever migrates. This is for
-    /// tests that isolate the cross-scheduler *transport* (the R6 send/signal
-    /// routing) and rely on a *fixed* process placement -- a process spawned on
-    /// scheduler `k` stays on `k`, so a send from a sibling always takes the
-    /// cross-scheduler arm. With steal active a woken receiver could migrate to the
-    /// sender's scheduler and make that send local, defeating the transport
-    /// isolation. M2's redistribution is proven by its own dedicated test
-    /// (`steal_on_idle.rs`), not by the transport test.
+    /// This has the same resolver contract as [`Self::build_with_home_of`], but
+    /// does not install the idle-pull or periodic-push balancing state. Tests use
+    /// it when a process must remain on a known scheduler so a cross-scheduler
+    /// delivery path stays observable.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `n` is zero. A resolver result outside `0..n` violates the
+    /// routing contract and may panic when used.
     pub fn build_with_home_of_no_steal(
         primary: Scheduler,
         n: usize,
         home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
     ) -> Self {
-        // Custom resolver, no auto residency publish (see `build_with_home_of`).
+        // Custom initial placement; migration support remains available to
+        // explicitly routed control work, but balancing is not installed.
         Self::build_inner(primary, n, n, home_of, false, false)
     }
 
@@ -204,18 +198,13 @@ impl SchedulerSet {
         assert!(online >= 1, "online scheduler count must be >= 1");
         assert!(online <= n, "online schedulers cannot exceed total");
 
-        // The shared count drives system_info(schedulers / schedulers_online)
-        // + smp_support + multi_scheduling across every scheduler (R5 seam).
+        // All siblings share these observable topology counts through the VM
+        // environment. The workers themselves are created below.
         primary.set_scheduler_counts(n as u32, online as u32);
 
-        // M1: wrap the pure resolver with the post-migration override directory.
-        // `home_of(pid) = override.get(pid).unwrap_or_else(|| pure(pid))`. The
-        // override is the shared `Arc<MigrationOverride>` on the `Environment`,
-        // empty until the first migration -- so at N=1 (and for every un-migrated
-        // pid at N>1) the `is_empty` guard short-circuits to the pure resolver and
-        // routing is byte-identical. The victim publishes `pid -> thief_home` into
-        // this directory when it packs a process; this wrapped resolver then
-        // routes subsequent sends to the new home.
+        // The base resolver describes initial placement. The shared override
+        // directory is authoritative after migration or any other explicit
+        // re-homing. Exit cleanup removes stale entries.
         let override_dir = primary.migration_override();
         let pure_resolver = Arc::clone(&home_of);
         let home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync> = Arc::new(move |pid: &ErlPid| {
@@ -246,23 +235,22 @@ impl SchedulerSet {
         set
     }
 
-    /// Build the `n - 1` sibling schedulers for a BORROWED primary, wiring the
-    /// full cross-scheduler registry across the primary + siblings, and return the
-    /// siblings (index `i` carrying `SchedulerId(i + 2)`).
+    /// Build and wire siblings while leaving the primary borrowed by the caller.
     ///
-    /// This is the `&mut`-primary counterpart of [`build`](Self::build): the
-    /// caller keeps ownership of the primary (it is still being driven on the
-    /// caller's thread -- e.g. the daemon's synchronous `-eval` boot pump) and
-    /// moves the returned siblings into their own threads. The cross-scheduler
-    /// outbox + steal state are installed identically to `build`, so a process
-    /// spawned on the primary routes/steals across the siblings exactly as in the
-    /// owned-set path.
+    /// This is the borrowed-primary counterpart of [`Self::build`]. It returns
+    /// schedulers 2 through `n` in ID order while the caller retains scheduler 1,
+    /// which is useful when boot code must keep driving the primary on the
+    /// current thread. Routing, residency, observation, and optional balancing
+    /// are wired across the primary and every returned sibling before this method
+    /// returns.
     ///
-    /// `enable_steal` controls whether the steal-on-idle probe is wired (the
-    /// daemon passes `true` so idle siblings pull runnable compute off the busy
-    /// primary). The production `pid.id() % n` resolver is installed (same as
-    /// [`Self::build`]). At `n <= 1` this returns an empty vec and installs nothing --
-    /// byte-identical to the single-scheduler path.
+    /// Set `enable_steal` to install idle pulls and bounded push rebalancing. At
+    /// `n == 1`, the method returns an empty vector and leaves sibling routing
+    /// uninstalled.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `n` is zero.
     pub fn build_siblings_for(
         primary: &mut Scheduler,
         n: usize,
@@ -272,6 +260,14 @@ impl SchedulerSet {
     }
 
     /// Borrowed-primary form of [`Self::build_with_online`].
+    ///
+    /// All `n` workers are assembled, but only the first `online` may initially
+    /// run ordinary BEAM reductions. The caller retains the primary and receives
+    /// the remaining workers in scheduler-ID order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `n` is zero, `online` is zero, or `online > n`.
     pub fn build_siblings_for_with_online(
         primary: &mut Scheduler,
         n: usize,
@@ -286,20 +282,20 @@ impl SchedulerSet {
             return Vec::new();
         }
 
-        // Shared count drives system_info(schedulers) across every scheduler.
+        // Publish the topology before constructing siblings so every worker
+        // reads the same total and online counts from the shared environment.
         primary.set_scheduler_counts(n as u32, online as u32);
 
-        // Production resolver wrapped with the M1 migration-override directory --
-        // identical to `build_inner`. Empty until the first migration, so routing
-        // is the pure `id % n` until then.
+        // Use the production base resolver, with actual residency taking
+        // precedence after migration or explicit placement.
         let pure: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync> =
             Arc::new(move |pid: &ErlPid| home_index(pid, n));
         let override_dir = primary.migration_override();
         let home_of: Arc<dyn Fn(&ErlPid) -> usize + Send + Sync> =
             Arc::new(move |pid: &ErlPid| override_dir.get(pid).unwrap_or_else(|| pure(pid)));
 
-        // Build the siblings (ids 2..=n) off the borrowed primary, then assemble a
-        // unified `&mut` slice (primary at index 0) and run the SAME wiring.
+        // Build schedulers 2 through n, then lend all workers to the common
+        // wiring routine while retaining ownership in their original containers.
         let mut siblings: Vec<Scheduler> = (1..n)
             .map(|i| primary.new_sibling(SchedulerId(i as u32 + 1)))
             .collect();
@@ -307,10 +303,8 @@ impl SchedulerSet {
             let mut all: Vec<&mut Scheduler> = Vec::with_capacity(n);
             all.push(primary);
             all.extend(siblings.iter_mut());
-            // `publish_residency = true`: the daemon boots its kernel/AC tree on
-            // the (borrowed) primary BEFORE this wiring, so pre-existing primary-
-            // resident pids whose `id % n` names a sibling must get a residency
-            // override or a sibling send strands. Pure `id % n` resolver.
+            // The primary may already contain boot processes. Publish overrides
+            // for any resident whose default pid home names another scheduler.
             wire_scheduler_refs(
                 &mut all,
                 &home_of,
@@ -319,10 +313,8 @@ impl SchedulerSet {
                 n,
             );
         }
-        // Install the live run-queue observer over the assembled primary +
-        // siblings (id order: primary = id 1, then siblings id 2..=n) so
-        // `statistics(run_queue_lengths | active_tasks | total_* | run_queues)`
-        // can snapshot every scheduler's queue depth + executing state.
+        // The observer reads every run queue and current-slot state in
+        // scheduler-ID order for VM-wide scheduler statistics.
         let mut rq_entries = Vec::with_capacity(n);
         rq_entries.push((primary.pool_stealers(), primary.async_bif_vm_state()));
         rq_entries.extend(
@@ -334,35 +326,44 @@ impl SchedulerSet {
         siblings
     }
 
-    /// The number of schedulers in the set (`N`).
+    /// Return the total scheduler count.
     pub fn len(&self) -> usize {
         self.schedulers.len()
     }
 
-    /// Whether the set is empty (never true: `build` requires `n >= 1`).
+    /// Return whether the set contains no schedulers.
+    ///
+    /// Valid constructors always create at least the primary, so this returns
+    /// `false` for every successfully built set.
     pub fn is_empty(&self) -> bool {
         self.schedulers.is_empty()
     }
 
-    /// The wake signal for scheduler `i`'s cross-scheduler inbox. A routing
-    /// thread clones this to poke a parked sibling after enqueuing a signal.
+    /// Clone the control-inbox wake notification for zero-based scheduler `i`.
+    ///
+    /// Producers notify this handle after queueing scheduler-owned work so a
+    /// parked or offline worker can service control traffic promptly.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `i >= self.len()`.
     pub fn notify(&self, i: usize) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.notifies[i])
     }
 
-    /// The steal handles for every scheduler (index = scheduler home). The
-    /// steal-on-idle probe reads a sibling's handles from this; dormant at R6
-    /// pending cross-table migration (see the module doc).
+    /// Borrow every scheduler's run-queue steal handles in scheduler-ID order.
+    ///
+    /// These handles expose queue candidates only. Ownership moves through the
+    /// migration request and handoff protocol before a sibling may run a process.
     pub fn sibling_stealers(&self) -> &[StealHandles] {
         &self.stealers
     }
 
-    /// Install the live per-scheduler run-queue observer for
+    /// Install the per-scheduler run-queue observer for
     /// `statistics(run_queue_lengths | active_tasks | total_* | run_queues)`.
     ///
-    /// Gathers one `(StealHandles, AsyncBifVmState)` pair per scheduler in
-    /// scheduler-id order (index 0 = primary = id 1) and installs the closure
-    /// into the shared `VmRegistries`. Called once at pool build. See
+    /// Gathers one `(StealHandles, AsyncBifVmState)` pair per scheduler in ID
+    /// order and installs the closure into the shared VM registries. See
     /// [`Scheduler::install_run_queue_observer`].
     fn install_run_queue_observer(&self) {
         let entries = self
@@ -373,31 +374,32 @@ impl SchedulerSet {
         self.schedulers[0].install_run_queue_observer(entries);
     }
 
-    /// Borrow the primary scheduler (`SchedulerId(1)`), the one that holds the
-    /// live application controller + boot fixtures. The daemon boot path
-    /// (`run_boot_script`, `run_start_apps`) drives the primary before the N
-    /// threads spawn.
+    /// Borrow scheduler 1, the primary used for boot and lifecycle coordination.
     pub fn primary(&self) -> &Scheduler {
         &self.schedulers[0]
     }
 
-    /// Mutably borrow the primary scheduler for the boot path.
+    /// Mutably borrow scheduler 1 for boot or lifecycle coordination.
     pub fn primary_mut(&mut self) -> &mut Scheduler {
         &mut self.schedulers[0]
     }
 
-    /// Consume the set, returning the N owned `Scheduler`s (index `i` =
-    /// `SchedulerId(i + 1)`). Runtime owners spawn one thread per returned
-    /// scheduler, moving each worker by value into its thread.
+    /// Consume the set and return its schedulers in ID order.
+    ///
+    /// Runtime owners move each scheduler to its dedicated thread and remain
+    /// responsible for driving offline control work, coordinating the shared
+    /// halt and shutdown state, and joining every worker. A scheduler that has
+    /// polled a fiber must also be destroyed on its owning thread.
     pub fn into_schedulers(self) -> Vec<Scheduler> {
         self.schedulers
     }
 }
 
-/// Cross-wire an owned `&mut [Scheduler]` (index 0 = primary) and return the
-/// collected `(notifies, stealers)` the [`SchedulerSet`] keeps. Thin owned-slice
-/// adapter over [`wire_scheduler_refs`] so both `build_inner` (owned vec) and
-/// `build_siblings_for` (borrowed primary + sibling vec) share one wiring body.
+/// Wire an owned scheduler slice and return the handles retained by the set.
+///
+/// The slice is in scheduler-ID order, with the primary at index `0`. This
+/// adapter lets owned-set and borrowed-primary construction use the same wiring
+/// routine.
 fn wire_schedulers(
     schedulers: &mut [Scheduler],
     home_of: &Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
@@ -409,16 +411,11 @@ fn wire_schedulers(
     wire_scheduler_refs(&mut refs, home_of, enable_steal, publish_residency, n)
 }
 
-/// Install the cross-scheduler outbox + wakeup waker + (optionally) steal-on-idle
-/// state across every scheduler in `scheds` (index = home), at `N > 1`.
+/// Install the shared routing, delivery, wake, residency, and balancing state.
 ///
-/// This is the single wiring body shared by [`SchedulerSet::build`] (owned set)
-/// and [`SchedulerSet::build_siblings_for`] (borrowed primary). It collects each
-/// scheduler's inbox sender / notify / stealer handles, then installs the full
-/// vectors onto every scheduler so any scheduler can route a signal to (and wake)
-/// any other and -- when `enable_steal` -- probe any sibling's run queue. At
-/// `len <= 1` it installs nothing (no sibling to route to / steal from), keeping
-/// the single-scheduler path byte-identical.
+/// `scheds` is in scheduler-ID order, so each index is also that scheduler's
+/// routing index. A one-scheduler slice needs no sibling transports and is left
+/// on the direct local path.
 fn wire_scheduler_refs(
     scheds: &mut [&mut Scheduler],
     home_of: &Arc<dyn Fn(&ErlPid) -> usize + Send + Sync>,
@@ -426,8 +423,8 @@ fn wire_scheduler_refs(
     publish_residency: bool,
     n: usize,
 ) -> (Vec<Arc<tokio::sync::Notify>>, Vec<StealHandles>) {
-    // Collect the per-scheduler inbox senders + notifies + stealers BEFORE
-    // installing outboxes (each outbox needs the full sender vector).
+    // Collect every endpoint before installation because each scheduler needs
+    // the complete vector to address its siblings.
     let senders: Vec<CrossSchedSender<CrossSchedSignal>> = scheds
         .iter()
         .map(|s| s.cross_sched_inbox_sender())
@@ -451,18 +448,10 @@ fn wire_scheduler_refs(
         .collect();
     let cross_sched_activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
-    // Install the cross-scheduler outbox on every scheduler's table at N>1.
-    // Each scheduler's own home index is its 0-based position; the shared
-    // resolver maps every target pid to its home. At N=1 we install nothing
-    // (no sibling to route to), so home_is_local stays the pure node check
-    // and the inbox stays empty -- byte-identical to the pre-R6 scheduler.
-    // Decoupled delivery (ADR 0022): ONE shared `InboxProducer` directory across
-    // all siblings, so a sender on any scheduler resolves any receiver's
-    // migration-stable producer without `&mut` on the owning table. Installed at
-    // N>1 alongside the outbox; the delivery signals (Send/Exit/Link/Unlink/
-    // UnlinkAck/Monitor/Demonitor/MonitorDown/GroupLeader) route through it, the
-    // coordination signals keep the per-scheduler inbox. At N=1 it is never
-    // created -- byte-identical.
+    // Every scheduler shares one producer directory. Process messages and
+    // signals resolve through it without mutably borrowing the owning process
+    // table, and the producer remains stable when the process migrates.
+    // Scheduler-control traffic continues to use the per-scheduler inboxes.
     let inbox_directory = Arc::new(InboxDirectory::new());
     if scheds.len() > 1 {
         for (i, sched) in scheds.iter_mut().enumerate() {
@@ -485,16 +474,10 @@ fn wire_scheduler_refs(
             sched
                 .process_table_mut()
                 .install_cross_sched_activity_generation(Arc::clone(&cross_sched_activity));
-            // Install the shared producer directory + back-fill every process
-            // ALREADY resident at wiring time. The spawn-time publish (Part A,
-            // `spawn_impl`) only covers processes spawned AFTER a directory is
-            // installed; the daemon boots its whole kernel/app tree BEFORE wiring
-            // siblings, so those predate it and MUST be published here or a
-            // cross-scheduler delivery to a pre-wiring process would find no
-            // producer and wrongly drop it as a dead pid (the directory-absence
-            // liveness oracle). Every live process is addressable (unlike the
-            // residency override, which stays minimal): a delivery can target any
-            // of them.
+            // Install the producer directory and publish processes that existed
+            // before sibling wiring. Later spawns publish themselves. Directory
+            // absence is the delivery path's liveness check, so every live
+            // process needs an entry even when it lives at its default home.
             sched
                 .process_table_mut()
                 .install_inbox_directory(Arc::clone(&inbox_directory));
@@ -504,12 +487,8 @@ fn wire_scheduler_refs(
                     inbox_directory.set(pid, i, proc.inbox.producer());
                 }
             }
-            // R6 wakeup: poke the destination sibling's inbox notify after a
-            // cross-scheduler route, so a parked sibling drains the signal
-            // within the same loop trip instead of waiting out its bounded
-            // `park_for_io` interval. Without this the serving-IO chain (an
-            // acceptor handing a connection to a handler on a sibling) stalls
-            // under load -- the multi-scheduler inbound-IO bug (ADR 0014).
+            // Wake a destination after queueing scheduler-control traffic so a
+            // parked worker does not wait for its next I/O polling interval.
             let notifies_for_i = notifies.clone();
             sched
                 .process_table_mut()
@@ -518,35 +497,19 @@ fn wire_scheduler_refs(
                         n.notify_one();
                     }
                 }));
-            // Install the steal-on-idle state (multi-scheduler M2): the full
-            // sibling stealer + notify vectors (index = home), so scheduler `i`'s
-            // idle-arm probe can reach any sibling's run queue and poke any
-            // sibling's inbox. The steal probe skips its own slot (`home == i`).
-            // Skipped when `enable_steal` is false (transport-isolation tests
-            // that rely on fixed placement).
+            // Balancing needs the complete run-queue and wake vectors. A worker
+            // skips its own index when probing siblings. Fixed-placement tests
+            // disable this state while keeping routing and migration available.
             if enable_steal {
                 sched.install_steal_state(i, stealers.clone(), notifies.clone());
             }
 
-            // Multi-scheduler residency coherence (M3): publish `pid -> i` for every
-            // process that ALREADY lives in this scheduler's table at wiring time so
-            // the pure `pid.id() % N` resolver agrees with actual residency. This
-            // matters when the set is wired AFTER processes were placed (the daemon
-            // boots its whole kernel/app tree on the primary, THEN wires siblings):
-            // without it a sibling sending to a pre-existing primary-resident process
-            // whose `pid.id() % N != i` would route to the wrong scheduler and strand
-            // the message. New processes spawned after wiring publish their own
-            // residency (`Scheduler::spawn` + `drain_spawn_intents`); this closes the
-            // gap for the ones that predate the wiring.
-            //
-            // Only the PURE-resolver builders (`build`, `build_siblings_for`) opt in
-            // (`publish_residency`): a custom-resolver caller owns placement and its
-            // resolver already names each pid's true home, so an override would be
-            // redundant. Within those, we publish ONLY when residency DIVERGES from
-            // the pure resolver (`i != home_index(pid, n)`) -- exactly the
-            // `pack_and_route_migration` principle (no entry when the pure resolver
-            // already routes there), so the directory stays minimal / `is_empty()`
-            // hot for the pids that happen to home where they live.
+            // Production builders publish overrides for processes placed before
+            // sibling wiring when their actual owner differs from `pid.id() % N`.
+            // Later spawns and migrations maintain their own residency entries.
+            // Custom-resolver builders skip this step because the caller owns the
+            // agreement between initial placement and its resolver. Default-home
+            // residents need no override, keeping the common lookup inexpensive.
             if publish_residency {
                 let override_dir = sched.migration_override();
                 let existing: Vec<_> = sched.process_table().iter_pids().collect();
@@ -576,7 +539,7 @@ mod tests {
     fn home_index_is_pid_id_modulo_n() {
         let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
         let p = ErlPid::new(node, 7, 0, 0);
-        assert_eq!(home_index(&p, 1), 0, "N=1: every pid homes on scheduler 0");
+        assert_eq!(home_index(&p, 1), 0, "one scheduler always has index 0");
         assert_eq!(home_index(&p, 4), 3, "7 % 4 == 3");
         assert_eq!(home_index(&p, 3), 1, "7 % 3 == 1");
     }
@@ -585,11 +548,11 @@ mod tests {
     fn n1_set_holds_only_primary_and_leaves_count_at_one() {
         let set = SchedulerSet::build(primary(), 1);
         assert_eq!(set.len(), 1);
-        // N=1: no outbox installed, so every local pid is self-owned.
+        // With no siblings, local delivery stays on the direct process-table path.
         assert_eq!(
             set.primary().scheduler_count(),
             1,
-            "the runtime scheduler count stays 1 at N=1"
+            "the runtime scheduler count stays 1"
         );
     }
 
@@ -602,13 +565,13 @@ mod tests {
             .iter()
             .map(|s| s.scheduler_id().get())
             .collect();
-        assert_eq!(ids, vec![1, 2, 3, 4], "ids are 1..=N in order");
-        // The runtime count is N, so system_info reports 4 + smp_support flips.
+        assert_eq!(ids, vec![1, 2, 3, 4], "ids are assigned in order");
+        // The shared environment reports the complete scheduler topology.
         assert_eq!(set.primary().scheduler_count(), 4);
     }
 
     #[test]
-    fn n4_m2_set_builds_all_workers_but_starts_two_online() {
+    fn n4_set_builds_all_workers_but_starts_two_online() {
         let set = SchedulerSet::build_with_online(primary(), 4, 2);
         assert_eq!(set.len(), 4);
         assert_eq!(set.primary().scheduler_count(), 4);
@@ -619,8 +582,7 @@ mod tests {
 
     #[test]
     fn n4_set_routes_a_sibling_owned_send_off_the_local_table() {
-        // After wiring, a pid whose id % 4 != home reports home_is_local == false
-        // on the schedulers that do not own it -- the cross-scheduler arm.
+        // Each process table uses the same base resolver after wiring.
         let set = SchedulerSet::build(primary(), 4);
         let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
         // id 6 homes on scheduler index 2 (6 % 4 == 2).
@@ -635,26 +597,19 @@ mod tests {
         );
     }
 
-    // K-A: the borrowed-primary `build_siblings_for` path wires the primary the
-    // same way `build` does (count set, cross-scheduler outbox installed, routing
-    // coherent), and returns the N-1 siblings with ids 2..=N. This is the path the
-    // daemon uses to make the synchronous `-eval` shim scale at `+S N` without
-    // moving the (still-being-driven) primary into a `SchedulerSet`.
     #[test]
     fn build_siblings_for_wires_borrowed_primary_like_build() {
         let mut prim = primary();
         let siblings = SchedulerSet::build_siblings_for(&mut prim, 4, /* enable_steal */ true);
 
-        // N-1 siblings, ids 2..=4.
         assert_eq!(siblings.len(), 3, "n=4 yields 3 siblings");
         let ids: Vec<u32> = siblings.iter().map(|s| s.scheduler_id().get()).collect();
-        assert_eq!(ids, vec![2, 3, 4], "sibling ids are 2..=N in order");
+        assert_eq!(ids, vec![2, 3, 4], "sibling ids follow the primary");
 
-        // The shared count is set so system_info(schedulers) reports N.
+        // The borrowed primary observes the shared scheduler count.
         assert_eq!(prim.scheduler_count(), 4);
 
-        // The primary's table got the cross-scheduler outbox installed, so a pid
-        // it does not home is routed off-table (the cross-scheduler arm).
+        // The primary routes pids assigned to siblings through its outbox.
         assert!(
             prim.process_table().has_cross_sched_outbox(),
             "the borrowed primary gets the cross-scheduler outbox installed"
@@ -665,7 +620,7 @@ mod tests {
             !prim.process_table().home_is_local(&pid),
             "primary does not own pid id 6 (homes on sibling index 2) after wiring"
         );
-        // A pid the primary DOES home stays local (id 8 % 4 == 0).
+        // A pid assigned to the primary stays local (id 8 % 4 == 0).
         let local = ErlPid::new(node, 8, 0, 0);
         assert!(
             prim.process_table().home_is_local(&local),
@@ -673,8 +628,6 @@ mod tests {
         );
     }
 
-    // K-A: at n=1 the borrowed-primary path is inert -- no siblings, no outbox,
-    // byte-identical to the single-scheduler runtime.
     #[test]
     fn build_siblings_for_is_inert_at_n1() {
         let mut prim = primary();
@@ -682,7 +635,7 @@ mod tests {
         assert!(siblings.is_empty(), "n=1 yields no siblings");
         assert!(
             !prim.process_table().has_cross_sched_outbox(),
-            "n=1 installs no cross-scheduler outbox (single-scheduler byte-identical)"
+            "n=1 installs no cross-scheduler outbox"
         );
     }
 }
