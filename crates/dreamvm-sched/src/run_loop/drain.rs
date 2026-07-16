@@ -37,7 +37,9 @@ use crate::{NoprocReply, Priority, Scheduler, Task};
 
 enum SpawnTargetBifDispatch {
     Complete(ExitReason),
+    Trapping(dreamvm_process::TrapFuture),
     Yielding(Box<dyn dreamvm_error::YieldingBifContinuation>),
+    Awaiting(dreamvm_error::MailboxAwait),
 }
 
 impl Scheduler {
@@ -7031,13 +7033,17 @@ impl Scheduler {
                     // and the spawn-intent path jumps *into* the body. So
                     // intercept a registered BIF here, mirroring the
                     // `op_call_ext` precedence (native BIF wins over the autoloaded
-                    // stub). Immediate results terminate the child; a CPU-yielding
-                    // result becomes ordinary task state and resumes across slots.
-                    // Async and higher-order spawn targets remain a documented
-                    // residual. The module/function are
+                    // stub). Immediate results terminate the child. Async traps,
+                    // CPU continuations, and mailbox awaits become ordinary
+                    // process-owned state and resume across slots. Higher-order
+                    // callbacks remain a documented residual because the
+                    // scheduler-level shortcut has no interpreter callback frame.
+                    // The module/function are
                     // gated on the BIF tables, so a user `M:F/A` that shares a
                     // BIF's name is never mis-dispatched (it is not registered).
                     let mut yielding_spawn_bif = None;
+                    let mut trapping_spawn_bif = None;
+                    let mut awaiting_spawn_bif = None;
                     if let Some(outcome) = self.dispatch_spawn_target_bif(
                         &pid,
                         &intent_module,
@@ -7051,6 +7057,12 @@ impl Scheduler {
                             }
                             SpawnTargetBifDispatch::Yielding(continuation) => {
                                 yielding_spawn_bif = Some(continuation);
+                            }
+                            SpawnTargetBifDispatch::Trapping(future) => {
+                                trapping_spawn_bif = Some(future);
+                            }
+                            SpawnTargetBifDispatch::Awaiting(spec) => {
+                                awaiting_spawn_bif = Some(spec);
                             }
                         }
                     }
@@ -7096,12 +7108,15 @@ impl Scheduler {
                     };
 
                     // Resolve the entry IP by function name + arity.
-                    let entry_ip = if yielding_spawn_bif.is_some() {
-                        // A CPU continuation resumes in the slot-entry prelude
-                        // and either yields again or terminates the child. It
-                        // never enters the native module's nif_error stub; zero
-                        // is only a valid bookkeeping anchor for trace/module
-                        // ownership while the continuation is in flight.
+                    let entry_ip = if yielding_spawn_bif.is_some()
+                        || trapping_spawn_bif.is_some()
+                        || awaiting_spawn_bif.is_some()
+                    {
+                        // A native continuation resumes in the slot-entry
+                        // prelude and either parks, yields again, or terminates
+                        // the child. It never enters the native module's
+                        // nif_error stub; zero is only a bookkeeping anchor for
+                        // trace/module ownership while the continuation lives.
                         Some(0)
                     } else {
                         module
@@ -7161,8 +7176,16 @@ impl Scheduler {
                     interp.ip = entry_ip;
                     if let Some(continuation) = yielding_spawn_bif {
                         interp.yielding_bif = Some(continuation);
+                    }
+                    if awaiting_spawn_bif.is_some() {
+                        interp.mailbox_await_parked = true;
+                    }
+                    if interp.yielding_bif.is_some()
+                        || trapping_spawn_bif.is_some()
+                        || awaiting_spawn_bif.is_some()
+                    {
                         // spawn(M,F,A) discards the BIF value and exits normal
-                        // once the final slice completes. An exception clears
+                        // once the continuation completes. An exception clears
                         // this one-shot in the ordinary slot-entry unwind path.
                         interp.terminate_on_resume = true;
                     }
@@ -7233,7 +7256,28 @@ impl Scheduler {
                     //
                     // Regression pinned by:
                     // `spawn_intent_child_precedes_existing_runnable_process`.
-                    self.pool.enqueue_front(pid.clone(), task, proc_priority);
+                    if let Some(future) = trapping_spawn_bif {
+                        self.pool.insert_parked(&pid, task);
+                        self.kernel.table.install_pending_trap(&pid, future);
+                    } else {
+                        self.pool.enqueue_front(pid.clone(), task, proc_priority);
+                    }
+                    if let Some(spec) = awaiting_spawn_bif {
+                        let deadline = spec.deadline_ms.map(|ms| dreamvm_timer::now_ms() + ms);
+                        let timeout_ref =
+                            deadline.and_then(|at| self.kernel.table.arm_await_timeout(&pid, at));
+                        if let Some(proc) = self.kernel.table.get_mut(&pid) {
+                            let removals_snapshot = proc.inbox.removals();
+                            proc.mailbox_await = Some(Box::new(MailboxAwaitState {
+                                spec,
+                                watermark: 0,
+                                removals_snapshot,
+                                timed_out: false,
+                                timeout_ref,
+                            }));
+                            proc.trap_wants_mailbox = true;
+                        }
+                    }
                     // M3: this child is now a candidate for spawn-placement
                     // re-homing (re-homed below iff its pid-id home is a sibling).
                     freshly_spawned.push(pid);
@@ -7336,15 +7380,17 @@ impl Scheduler {
         // process toward a less-loaded run queue (`erl_process.c:6660`). M6 applies
         // that emigrate-at-first-enqueue to DREAM.
         //
-        // A freshly-spawned child has run ZERO instructions, so it holds no trap
-        // future and no in-flight async I/O of its OWN -- the record-move that
-        // re-homes it carries no scheduler-bound execution state. This makes M6
-        // safe + load-spreading for workloads whose spawned children inherit no
-        // I/O resource (the ring/spawn/compute trees). It is NOT safe for the
-        // SERVING connection-handler, though: ThousandIsland hands the accepted
-        // connection SOCKET to the handler it spawns, so that "fresh" child DOES
-        // carry a socket resource bound to the acceptor's scheduler -- re-homing it
-        // severs the socket and the connection stalls (measured at `+S 32`). So
+        // An ordinary freshly-spawned bytecode child has run zero instructions,
+        // so the record move carries no scheduler-bound execution state. A native
+        // BIF entry may already have installed a trap; `is_migratable` pins that
+        // child here and the local override published below keeps routing coherent.
+        // This makes M6 safe + load-spreading for workloads whose spawned
+        // children inherit no I/O resource (the ring/spawn/compute trees). It is
+        // NOT safe for the SERVING connection-handler, though: ThousandIsland
+        // hands the accepted connection SOCKET to the handler it spawns, so that
+        // "fresh" child DOES carry a socket resource bound to the acceptor's
+        // scheduler -- re-homing it severs the socket and the connection stalls
+        // (measured at `+S 32`). So
         // the serving daemon keeps M6 OFF (`daemon_cmd.rs`); enabling it is for
         // resource-free spawn workloads only, until the inherited socket resource
         // can migrate with the process (the sequenced R6 plan, ADR 0014 "After
@@ -7463,15 +7509,15 @@ impl Scheduler {
     }
 
     /// Dispatch a spawn-target MFA that is a registered native BIF, returning
-    /// its immediate exit reason or CPU continuation. Returns `None` when
-    /// `M:F/arity` is not a BIF so the caller resolves bytecode as usual.
+    /// its immediate exit reason or process-owned continuation. Returns `None`
+    /// when `M:F/arity` is not a BIF so the caller resolves bytecode as usual.
     ///
     /// Mirrors OTP's `spawn_init({M,F,A}) -> apply(M, F, A)`: a process whose
     /// initial call is a BIF runs the BIF and exits (the return value is
     /// discarded). On success -> `Normal`; on a raised exception -> the
-    /// OTP-faithful crash reason for the class. A CPU-yielding result is retained
-    /// on the child's interpreter task and driven through the ordinary runnable
-    /// continuation path.
+    /// OTP-faithful crash reason for the class. Async traps, CPU continuations,
+    /// and mailbox awaits are retained on the child and driven through the same
+    /// scheduler paths as an ordinary BIF call.
     ///
     /// The process-BIF table (`wants_process` BIFs like `erlang:node/0`,
     /// `erlang:self/0`) is checked first because those are the common spawn-as-BIF
@@ -7514,8 +7560,14 @@ impl Scheduler {
                 dreamvm_error::extra_reductions::take_extra_reductions(),
             );
             return Some(match result {
+                dreamvm_error::NativeOutcome::Trap(future) => {
+                    SpawnTargetBifDispatch::Trapping(future)
+                }
                 dreamvm_error::NativeOutcome::Yielding(continuation) => {
                     SpawnTargetBifDispatch::Yielding(continuation)
+                }
+                dreamvm_error::NativeOutcome::AwaitMailbox(spec) => {
+                    SpawnTargetBifDispatch::Awaiting(spec)
                 }
                 result => SpawnTargetBifDispatch::Complete(
                     self.spawn_target_bif_exit_reason(result),
@@ -7540,8 +7592,14 @@ impl Scheduler {
                 dreamvm_error::extra_reductions::take_extra_reductions(),
             );
             return Some(match result {
+                dreamvm_error::NativeOutcome::Trap(future) => {
+                    SpawnTargetBifDispatch::Trapping(future)
+                }
                 dreamvm_error::NativeOutcome::Yielding(continuation) => {
                     SpawnTargetBifDispatch::Yielding(continuation)
+                }
+                dreamvm_error::NativeOutcome::AwaitMailbox(spec) => {
+                    SpawnTargetBifDispatch::Awaiting(spec)
                 }
                 result => SpawnTargetBifDispatch::Complete(
                     self.spawn_target_bif_exit_reason(result),
@@ -7576,15 +7634,15 @@ impl Scheduler {
     fn spawn_target_bif_exit_reason(&self, result: dreamvm_error::NativeOutcome) -> ExitReason {
         use dreamvm_error::NativeOutcome;
         match result {
-            // Immediate values return normally. Async, mailbox, and
-            // higher-order outcomes are not yet represented by this shortcut;
-            // the backlog records that residual. Yielding is intercepted before
-            // this helper and remains here only for exhaustive matching.
+            // Immediate values return normally. Async, CPU-yielding, and
+            // mailbox-await outcomes are intercepted before this helper.
+            // Higher-order callbacks still lack the interpreter frame required
+            // to resume through this scheduler-level shortcut.
             NativeOutcome::Return(_)
-            | NativeOutcome::Trap(_)
-            | NativeOutcome::Yielding(_)
-            | NativeOutcome::AwaitMailbox(_)
             | NativeOutcome::ApplyFunCall { .. } => ExitReason::Normal,
+            NativeOutcome::Trap(_) | NativeOutcome::Yielding(_) | NativeOutcome::AwaitMailbox(_) => {
+                unreachable!("spawn-target continuation must be classified before exit mapping")
+            }
             NativeOutcome::Except(exc) => {
                 let reason = match exc.class {
                     dreamvm_error::Class::Exit => exc.value,

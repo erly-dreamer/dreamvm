@@ -1,7 +1,7 @@
 //! BEAM-compat: spawning a process whose entry MFA is a native BIF must run
 //! the BIF and exit `normal`, not exit `undef`.
 //!
-//! ## The divergence
+//! ## Compatibility surface
 //!
 //! `spawn(erlang, send, [Pid, Msg])` (and analogous calls where the target
 //! M:F/A is a registered native BIF) must:
@@ -10,21 +10,12 @@
 //! 2. Exit the child `normal` (the BIF return value is discarded by OTP's
 //!    `spawn_init`).
 //!
-//! Before the `drain_spawn_intents` fix, DREAM resolved the entry IP from the
-//! loaded module's bytecode `functions` map. For a C-BIF declaration the
-//! preloaded OTP `.beam` body is `erlang:nif_error(undefined)`, so DREAM
-//! jumped into that stub body and the child exited `{undefined, []}` instead
-//! of `normal`. The BIF intercept that normally fires at the `call_ext` CALL
-//! SITE was bypassed because the spawn-intent path jumped directly into the
-//! body, skipping the dispatch-table check.
-//!
-//! ## The fix
-//!
 //! `drain_spawn_intents` now calls `dispatch_spawn_target_bif` before falling
-//! through to the bytecode IP lookup. If the MFA resolves to a synchronous
-//! registered BIF (process-context or context-free), it is dispatched directly
-//! and the child's `ExitReason` is derived from the BIF result -- mirroring
-//! OTP's `spawn_init({M,F,A}) -> apply(M, F, A)` path.
+//! through to bytecode lookup. Immediate native results determine the child's
+//! exit, while traps, bounded CPU continuations, and mailbox awaits stay owned
+//! by the child and resume through the ordinary scheduler paths. This mirrors
+//! OTP's `spawn_init({M,F,A}) -> apply(M, F, A)` path instead of entering the
+//! `nif_error` stub stored in a preloaded module's `.beam` body.
 //!
 //! ## Differential anchor (OTP 29.0.1, verified live)
 //!
@@ -50,7 +41,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_erlang::{BifFn, BifTable};
+use dreamvm_error::{Exception, MailboxAwait, NativeOutcome};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
@@ -97,7 +89,11 @@ impl AtomLowerer for TableLowerer<'_> {
 /// Build a scheduler, register `<caller>.beam`, spawn `caller:run()`, drive to
 /// completion, return the entry pid's exit value.
 fn drive_caller(dir: &Path, caller: &str) -> Term {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    drive_caller_with_bifs(dir, caller, BifTable::new())
+}
+
+fn drive_caller_with_bifs(dir: &Path, caller: &str, bifs: BifTable) -> Term {
+    let mut sched = Scheduler::new(AtomTable::default(), bifs);
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
@@ -121,11 +117,63 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("entry raised: {err:?}")
             }
-            RunResult::Drained => panic!("scheduler drained with no exit"),
+            // A spawned native continuation can leave every BEAM task parked
+            // for a slot while its trap or mailbox event is pending. The real
+            // scheduler loop parks and drives another slot; mirror that here.
+            RunResult::Drained => std::thread::sleep(std::time::Duration::from_millis(1)),
             _ => {}
         }
     }
     panic!("entry did not reach a terminal state in 20000 slots")
+}
+
+fn exit_exception(reason: &str) -> Exception {
+    Exception::exit(Term::atom(
+        erly_symbols::Atom::from_utf8(reason.as_bytes()).expect("test atom"),
+    ))
+}
+
+fn trapping_spawn_target(_args: &[Term]) -> NativeOutcome {
+    let mut first_poll = true;
+    NativeOutcome::Trap(Box::pin(std::future::poll_fn(move |_cx| {
+        if std::mem::take(&mut first_poll) {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(Err(exit_exception("trap_completed")))
+        }
+    })))
+}
+
+fn awaiting_spawn_target(args: &[Term]) -> NativeOutcome {
+    let ReprView::Ref(watched) = args.first().expect("watched ref argument").view() else {
+        panic!("spawn-target await test requires a reference argument")
+    };
+    NativeOutcome::AwaitMailbox(MailboxAwait::resume(
+        std::iter::once(watched.clone()),
+        Some(2_000),
+        |_event| Err(exit_exception("await_completed")),
+    ))
+}
+
+fn continuation_bifs() -> BifTable {
+    let mut table = BifTable::new();
+    table.extend([
+        (
+            "test_spawn_target",
+            "trap",
+            0,
+            1,
+            trapping_spawn_target as BifFn,
+        ),
+        (
+            "test_spawn_target",
+            "await",
+            1,
+            1,
+            awaiting_spawn_target as BifFn,
+        ),
+    ]);
+    table
 }
 
 fn atom_str(t: &Term) -> String {
@@ -248,6 +296,74 @@ fn spawn_into_context_free_bif_exits_normal() {
         "context-free BIF entry child must exit `normal`, got {:?}",
         down[1]
     );
+}
+
+/// A trapping BIF used as an MFA spawn target must keep the child alive until
+/// its future resolves. The future raises `exit:trap_completed`; observing that
+/// exact DOWN reason proves the future was not discarded as an immediate
+/// successful return.
+#[test]
+fn spawn_into_trapping_bif_resumes_before_child_exit() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("trap");
+    compile(
+        &erlc,
+        &dir,
+        "spawn_bif_trap",
+        "-module(spawn_bif_trap).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             {_Child, Ref} = erlang:spawn_monitor(test_spawn_target, trap, []),\n\
+             receive\n\
+                 {'DOWN', Ref, process, _, Why} -> {down, Why}\n\
+             after 2000 -> no_down\n\
+             end.\n",
+    );
+
+    let value = drive_caller_with_bifs(&dir, "spawn_bif_trap", continuation_bifs());
+    let ReprView::Tuple(down) = value.view() else {
+        panic!("expected {{down, trap_completed}}, got {value:?}");
+    };
+    assert_eq!(atom_str(&down[0]), "down");
+    assert_eq!(atom_str(&down[1]), "trap_completed");
+}
+
+/// A mailbox-awaiting BIF used as an MFA spawn target must install its native
+/// selective receive on the child. The parent sends the watched reference; the
+/// continuation then raises `exit:await_completed`, proving the await resumed
+/// before the child exited.
+#[test]
+fn spawn_into_mailbox_awaiting_bif_resumes_before_child_exit() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("await");
+    compile(
+        &erlc,
+        &dir,
+        "spawn_bif_await",
+        "-module(spawn_bif_await).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Watched = make_ref(),\n\
+             {Child, Ref} = erlang:spawn_monitor(test_spawn_target, await, [Watched]),\n\
+             Child ! {Watched, reply},\n\
+             receive\n\
+                 {'DOWN', Ref, process, Child, Why} -> {down, Why}\n\
+             after 2000 -> no_down\n\
+             end.\n",
+    );
+
+    let value = drive_caller_with_bifs(&dir, "spawn_bif_await", continuation_bifs());
+    let ReprView::Tuple(down) = value.view() else {
+        panic!("expected {{down, await_completed}}, got {value:?}");
+    };
+    assert_eq!(atom_str(&down[0]), "down");
+    assert_eq!(atom_str(&down[1]), "await_completed");
 }
 
 /// `spawn_monitor(no_mod, no_fun, [])`:

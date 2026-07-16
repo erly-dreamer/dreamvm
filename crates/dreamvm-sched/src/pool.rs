@@ -133,6 +133,19 @@ impl<P: SchedulingPolicy> Pool<P> {
         }
     }
 
+    /// Install a task that begins its life parked.
+    ///
+    /// The task is retained in the task map so a later [`Self::wake`] can make
+    /// it runnable, but no run-queue token is created. This is distinct from
+    /// [`Self::park`], whose caller has already dequeued an existing task.
+    pub fn insert_parked(&mut self, pid: &ErlPid, task: Task<P>) {
+        debug_assert!(
+            !self.in_queue.contains(&pool_key(pid)),
+            "a newly parked task must not already have a run-queue token"
+        );
+        self.tasks.insert(pool_key(pid), task);
+    }
+
     /// Dequeue the next runnable PID from the run queue.
     ///
     /// Returns `None` if no runnable processes exist. The task remains in
@@ -569,6 +582,21 @@ mod tests {
         pool.reenqueue(erl_pid.clone()); // put back
         let dequeued = pool.dequeue();
         assert_eq!(dequeued, Some(erl_pid));
+    }
+
+    #[test]
+    fn parked_task_is_retained_without_becoming_runnable() {
+        let atom_table = AtomTable::default();
+        let mut pool: Pool<LatencyPolicy> = Pool::new();
+        let erl_pid = make_pid(1);
+        let task = make_task(1, &atom_table, Priority::Normal);
+
+        pool.insert_parked(&erl_pid, task);
+
+        assert_eq!(pool.task_count(), 1);
+        assert!(pool.dequeue().is_none());
+        pool.wake(erl_pid.clone());
+        assert_eq!(pool.dequeue(), Some(erl_pid));
     }
 
     #[test]

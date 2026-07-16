@@ -254,10 +254,11 @@ Current quality-of-life candidates:
   scope names their bounds. Audit other operations whose pinned OTP
   implementation traps and migrate only those needing a tighter single-turn
   bound.
-- **Async BIFs as `spawn(M, F, A)` targets.** The spawn-target shortcut now
-  carries CPU-yielding BIFs through the normal continuation path. It still
-  treats an async `Trap`, mailbox await, or higher-order outcome as a normal
-  child exit. No known registered spawn target currently exercises those
+- **Higher-order BIFs as `spawn(M, F, A)` targets.** The spawn-target shortcut
+  carries async traps, CPU-yielding work, and mailbox awaits through their
+  normal continuation paths. It still treats a higher-order callback outcome
+  as a normal child exit because the scheduler-level entry has no interpreter
+  callback frame. No known registered spawn target currently exercises those
   shapes, but adding one requires a real process task rather than silently
   discarding the continuation.
 - **Runtime boundary follow-ups.** Keep the maintainer detail in

@@ -61,6 +61,11 @@ priority, and scheduler bookkeeping. It deliberately does not contain a second
 `Process`. Mailbox, heap, links, monitors, signals, flags, and lifecycle status
 live once, in `ProcessTable`.
 
+A task may be installed already parked when its initial MFA is a native BIF
+that returns an async trap. Trap futures, yielding native continuations, and
+native mailbox awaits remain process-owned and resume through the same slot
+boundaries as those outcomes reached from bytecode.
+
 Sibling schedulers share one `Arc<Environment>`. The environment contains
 per-VM state such as atoms, immutable BIF dispatch tables, module and code
 state, ETS, persistent terms, native imports, resource and socket registries,
