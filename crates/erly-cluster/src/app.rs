@@ -463,11 +463,13 @@ fn parse_master_child_reply(t: Term) -> Result<Option<Pid>, ReplyParseError> {
 /// Map `erly-app-runtime`'s sans-io codec error onto cluster's
 /// `ReplyParseError`.
 ///
-/// `AppRuntimeError` carries the two codec-side variants:
-/// `UnexpectedReply` and `DecodeKey` (decoder shape errors). The
-/// live-wrapper-only variants (`Connect`, `Adapter`, `RpcTimeout`,
-/// `NodeDown`) live one crate up in `erly-app-runtime-blocking` and
-/// never reach this mapping.
+/// `AppRuntimeError` carries the codec-side variants: `BadRpc`,
+/// `UnexpectedReply`, `DecodeKey` (decoder shape errors), and the
+/// mutation-reply error variants `MutationFailed` /
+/// `EnsureAllStartedFailed` (a remote `{error, Reason}` from a
+/// lifecycle mutation). The live-wrapper-only variants (`Connect`,
+/// `Adapter`, `RpcTimeout`, `NodeDown`) live one crate up in
+/// `erly-app-runtime-blocking` and never reach this mapping.
 ///
 /// The source codec's `TermDescription` carries list / map / binary
 /// counts (matching cluster's shape), so the mapping is information-
@@ -504,6 +506,18 @@ fn reply_parse_error_from_app_runtime(err: AppRuntimeError) -> ReplyParseError {
             context: call,
             got: map_td(got),
         },
+        // A remote `{error, Reason}` from a lifecycle mutation. Funnelled
+        // through the same channel as `BadRpc`: the reason term is
+        // summarised to cluster's `TermDescription` (the `app` field of
+        // `EnsureAllStartedFailed` has no slot in `ReplyParseError` and is
+        // dropped -- the reason is the load-bearing diagnostic).
+        AppRuntimeError::MutationFailed { call, reason }
+        | AppRuntimeError::EnsureAllStartedFailed { call, reason, .. } => {
+            ReplyParseError::UnexpectedShape {
+                context: call,
+                got: crate::error::describe_term(&reason),
+            }
+        }
     }
 }
 
