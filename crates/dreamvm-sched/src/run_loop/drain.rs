@@ -1230,11 +1230,21 @@ impl Scheduler {
                     // FIFO so the coordinator emits `MONITOR_P_EXIT(noproc)` on
                     // the owning connection.
                     if !self.kernel.table.is_local_node(from.inner().node()) {
+                        let ref_ = mref.into_inner();
+                        // A registered-name setup records its selected pid
+                        // before routing here. Retire that shared binding now;
+                        // otherwise a peer that correctly accepts this noproc
+                        // reply without sending DEMONITOR_P would leave one
+                        // stale entry until disconnect. Pid-target monitors do
+                        // not have an entry, so this is harmless for them.
+                        self.kernel
+                            .table
+                            .cancel_inbound_dist_name_monitor(&ref_);
                         self.kernel.table.pending_dist_relationship_noprocs.push(
                             PendingDistRelationshipNoproc::Monitor {
                                 local: key,
                                 watcher: from.into_inner(),
-                                ref_: mref.into_inner(),
+                                ref_,
                             },
                         );
                         return;

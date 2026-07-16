@@ -5746,6 +5746,9 @@ mod tests {
         let dead = make_erl_pid_remote("nonode@nohost");
         let watcher = make_erl_pid_remote("watcher@host");
         let ref_ = make_erl_ref_sched(92);
+        sched
+            .process_table_mut()
+            .remember_inbound_dist_name_monitor(ref_.clone(), dead.clone());
 
         sched.apply_cross_sched_signal(CrossSchedSignal::Monitor {
             target: DreamPid::new(dead.clone()),
@@ -5760,8 +5763,15 @@ mod tests {
             vec![PendingDistRelationshipNoproc::Monitor {
                 local: dead,
                 watcher,
-                ref_,
+                ref_: ref_.clone(),
             }]
+        );
+        assert_eq!(
+            sched
+                .process_table_mut()
+                .cancel_inbound_dist_name_monitor(&ref_),
+            None,
+            "the noproc reply retires a registered-name selection immediately"
         );
     }
 
