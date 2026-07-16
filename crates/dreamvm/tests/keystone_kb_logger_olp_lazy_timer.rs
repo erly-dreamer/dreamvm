@@ -1,6 +1,4 @@
-//! `logger_olp` smoke test and lazy-`timer` proof.
-//!
-//! ## What this pins
+//! Verifies logger supervision and OTP's lazy timer-server startup.
 //!
 //! `logger_olp`'s overload-kill restart path
 //! (`logger_olp:terminate({shutdown,{overloaded,...}}, _)`) calls
@@ -10,36 +8,21 @@
 //! and, on `exit:{noproc,_}`, lazily `do_start()`s the `timer_server` as a
 //! `kernel_sup` child, then retries (`timer.erl:778-786`).
 //!
-//! This is OTP's OWN lazy-start contract: stock OTP does NOT eager-start
-//! `timer` at boot (it is a `start_timer`-gated `kernel_safe_sup` child, only
-//! brought up when a consumer first calls a server-backed `timer` function).
-//! Eager-starting `timer` at boot polluted the
-//! profiling call-count diffs (`dream_eprof_*`, `dream_cprof_*`,
-//! `dream_call_time_*`) -- the timer process adds calls/timing the exact-count
-//! diffs catch. The fix is to satisfy logger_olp's dependency the way OTP does:
-//! LAZILY, via `timer.beam`'s own self-start. No DREAM-side eager start.
+//! OTP does not start `timer_server` during an ordinary kernel boot. It starts
+//! when a caller first uses a server-backed timer function. DREAM must preserve
+//! that behavior: eager startup changes the process tree and profiler output.
 //!
-//! The smoke proves two things on the real AC-driven kernel boot:
+//! The probe boots the kernel through `BootExecutor`, then checks that:
 //!
-//! 1. **A log event flows through the supervised default `logger_std_h`** --
-//!    `logger:log(notice, ...)` returns `ok` with `logger_sup` /
-//!    `logger_std_h` live (the supervision the default handler needs).
-//! 2. **The lazy `timer` path works** -- `timer_server` is unregistered before
-//!    the probe, `timer:apply_after(SmallMs, erlang, send, [self(), Msg])`
-//!    fires (the probe receives `Msg`), and `timer_server` is registered
-//!    afterwards (the lazy `do_start` ran). The probe `badmatch`es -> the boot
-//!    `apply` crashes -> the test fails if any step is wrong.
+//! - a notice reaches the supervised default logger;
+//! - `timer_server` is absent before the first timer call;
+//! - `timer:apply_after/4` delivers its message; and
+//! - `timer_server` is live afterward.
 //!
-//! The post-boot assertions then confirm `timer_server` is up (the consumer
-//! needed it). A boot that never touches the timer must still leave it down so
-//! profiling results remain clean.
-//!
-//! ## Skipped (not failed) when the pinned toolchain is absent
-//!
-//! The test uses the OTP selected by `DREAM_OTP_ROOT` or the `erl` on `PATH`.
-//! When neither source provides `erlc`, it prints a skip notice and exits.
+//! Set `DREAM_OTP_ROOT` or put the pinned OTP tools on `PATH`. The test reports
+//! a skip when `erlc` is unavailable.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use dreamvm_atom_table::AtomTable;
@@ -56,18 +39,11 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
 
-fn unique_tmpdir(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push(format!(
-        "dreamvm-kb-ka1-{tag}-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&p).expect("mkdir tmp");
-    p
+fn tempdir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("dreamvm-logger-lazy-timer-{tag}-"))
+        .tempdir()
+        .expect("create temporary probe directory")
 }
 
 fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
@@ -84,42 +60,30 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 
 fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
     BootScript {
-        name: "keystone_kb_ka1_logger_olp_lazy_timer".into(),
+        name: "logger_olp_lazy_timer".into(),
         version: "1.0".into(),
         instructions,
     }
 }
 
-/// The probe source. Runs inline on the boot driver during the `apply`
-/// directive:
+/// Probe run by the boot driver's `apply` instruction.
 ///
-/// 1. Asserts `timer_server` is NOT registered yet (lazy precondition).
+/// 1. Asserts `timer_server` is not registered yet.
 /// 2. Emits a log event through the supervised default handler.
-/// 3. Drives `timer:apply_after/4` (positive Time -> the `req`/`do_start`
-///    lazy path) to send itself a message, and receives it (proving the
-///    timer fired and the lazy server start worked).
-/// 4. Asserts `timer_server` IS registered now (the lazy `do_start` ran).
-///
-/// Any mismatch is a `badmatch` / `receive` timeout -> the boot `apply`
-/// crashes -> the test's `expect("...")` on the boot outcome fails loudly.
-const PROBE_SRC: &str = r#"-module(kb_ka1_probe).
+/// 3. Uses `timer:apply_after/4` to send itself a message and receives it.
+/// 4. Asserts `timer_server` is now registered.
+const PROBE_SRC: &str = r#"-module(logger_lazy_timer_probe).
 -export([go/0]).
 
 go() ->
-    %% (1) lazy precondition: the timer server must not be up yet.
     undefined = whereis(timer_server),
-    %% (2) a real log event flows through the supervised default logger_std_h.
-    ok = logger:log(notice, "kb-ka1 smoke log event ~p", [smoke]),
-    %% (3) the lazy timer path: positive Time routes through timer:req/2,
-    %%     which lazily do_start()s timer_server, then the timer fires and
-    %%     sends us the message.
-    {ok, _TRef} = timer:apply_after(1, erlang, send, [self(), kb_ka1_fired]),
+    ok = logger:log(notice, "lazy timer probe ~p", [smoke]),
+    {ok, _TRef} = timer:apply_after(1, erlang, send, [self(), timer_fired]),
     receive
-        kb_ka1_fired -> ok
+        timer_fired -> ok
     after 5000 ->
-        error({kb_ka1_timer_never_fired, whereis(timer_server)})
+        error({timer_never_fired, whereis(timer_server)})
     end,
-    %% (4) the lazy do_start must have registered the timer server.
     TimerPid = whereis(timer_server),
     true = is_pid(TimerPid),
     ok.
@@ -127,7 +91,7 @@ go() ->
 
 /// The logger smoke and lazy-timer proof described in the module docs.
 #[test]
-fn keystone_kb_logger_olp_lazy_timer_smoke() {
+fn logger_olp_uses_the_supervised_logger_and_lazy_timer() {
     let (otp, erlc) = match OtpInstallation::discover().and_then(|otp| {
         let erlc = otp.executable("erlc")?;
         Ok((otp, erlc))
@@ -140,21 +104,28 @@ fn keystone_kb_logger_olp_lazy_timer_smoke() {
     };
     let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let probe_dir = unique_tmpdir("probe");
-    compile(&erlc, &probe_dir, "kb_ka1_probe", PROBE_SRC);
+    let probe_dir = tempdir("probe");
+    compile(
+        &erlc,
+        probe_dir.path(),
+        "logger_lazy_timer_probe",
+        PROBE_SRC,
+    );
 
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
     }
-    sched.code_path_mut().add_pathz(probe_dir.clone());
+    sched
+        .code_path_mut()
+        .add_pathz(probe_dir.path().to_path_buf());
 
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
-        .expect("kernel.app must be on the code path for the KA-1 smoke");
+        .expect("kernel.app must be on the code path for the lazy-timer probe");
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
 
-    // OTP-faithful synthetic boot, then primLoad + apply the probe.
+    // Boot the same kernel processes used by the daemon, then load the probe.
     let script = make_script(vec![
         BootInstruction::KernelProcess(KernelProcessEntry {
             name: atom("application_controller"),
@@ -173,44 +144,35 @@ fn keystone_kb_logger_olp_lazy_timer_smoke() {
             function: atom("ensure_all_started"),
             args: vec![EtfTerm::Atom(atom("kernel"))],
         }),
-        BootInstruction::PrimLoad(vec![atom("kb_ka1_probe")]),
+        BootInstruction::PrimLoad(vec![atom("logger_lazy_timer_probe")]),
         BootInstruction::Apply(ApplyEntry {
-            module: atom("kb_ka1_probe"),
+            module: atom("logger_lazy_timer_probe"),
             function: atom("go"),
             args: vec![],
         }),
     ]);
 
-    let outcome = BootExecutor::new(&mut sched).run(&script);
-    let _ = std::fs::remove_dir_all(&probe_dir);
-    if let Err(e) = outcome {
-        panic!(
-            "KA-1 logger_olp lazy-timer smoke: boot/probe failed (a step in the \
-             lazy-timer + log-event path did not hold):\n  {e}"
-        );
+    if let Err(error) = BootExecutor::new(&mut sched).run(&script) {
+        panic!("logger and lazy-timer probe failed:\n  {error}");
     }
 
-    // Post-boot: the probe consumed the timer, so timer_server is now a live
-    // pid -- the lazy do_start ran exactly when the consumer needed it.
+    // The first timer call should have started a live timer server.
     let timer_name = atoms.intern("timer_server").expect("atom");
     match sched.process_table().whereis_name(&timer_name) {
         Some(RegName::Pid(pid)) => assert!(
             sched.process_table().get(&pid).is_some(),
             "timer_server resolved to a pid but the process is not alive"
         ),
-        other => panic!(
-            "timer_server must be registered as a live Pid after the probe drove \
-             timer:apply_after/4 (the lazy do_start path); got {other:?}"
-        ),
+        other => panic!("timer_server must be a live pid after timer:apply_after/4; got {other:?}"),
     }
 
-    // logger_sup is still the live supervision the default handler needs.
+    // The default handler remains supervised after the probe.
     let logger_sup = atoms.intern("logger_sup").expect("atom");
     assert!(
         matches!(
             sched.process_table().whereis_name(&logger_sup),
             Some(RegName::Pid(_))
         ),
-        "logger_sup must remain a live supervised pid through the smoke"
+        "logger_sup must remain registered after the probe"
     );
 }
