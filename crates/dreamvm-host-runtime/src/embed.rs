@@ -786,9 +786,6 @@ impl Vm {
             (factory.preflight)(config.scheduler_topology)
                 .map_err(|source| BootError::from(BeamBootError::from_runtime_service(source)))?;
         }
-        // The transient `dreamvm::Vm` owns a current-thread Tokio runtime.
-        // Construct and drop it on a helper thread because an async host cannot
-        // synchronously drop that runtime. The resulting scheduler is `Send`.
         let library_dirs = config.library_dirs.clone();
         let runtime_bundle = config.runtime_bundle.clone();
         let runtime_profile = runtime_bundle.profile();
@@ -803,8 +800,12 @@ impl Vm {
             .transpose()
             .map_err(|source| BootError::from(BeamBootError::from_child_commands(source)))?
             .flatten();
-        let mut scheduler = std::thread::spawn(move || {
-            let mut vm = dreamvm::Vm::with_atom_limit(atom_limit);
+        let mut scheduler = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Scheduler assembly owns no async runtime. The low-level
+            // synchronous `dreamvm::Vm` composes this same seed with a private
+            // current-thread runtime, but embedded startup lends or creates its
+            // long-lived runtime below and must not construct a disposable one.
+            let mut seed = dreamvm::SchedulerSeed::with_atom_limit(atom_limit);
             let mut code_path = dreamvm_code_server::CodePath::new();
             if !library_dirs.is_empty() {
                 // The code server owns the library-dir rule: each root's
@@ -817,11 +818,10 @@ impl Vm {
             }
             runtime_bundle.install(&mut code_path);
             if !code_path.is_empty() {
-                vm.configure_code_path(code_path);
+                seed.configure_code_path(code_path);
             }
-            vm.build_persistent_scheduler_with_environment(environment)
-        })
-        .join()
+            seed.build_persistent_scheduler_with_environment(environment)
+        }))
         .map_err(|_| BootError::BootPanicked)?;
 
         scheduler

@@ -236,6 +236,12 @@ behavior. When enabled, their process-owned counts follow deliveries through
 native process homes and hosted-service channels until the body receives them.
 They are resilience bounds, not hostile-tenant isolation.
 
+BEAM-enabled startup assembles its scheduler from `dreamvm::SchedulerSeed`, a
+runtime-free code and registry image. The scheduler then runs with either the
+host's lent Tokio handle or the runtime this crate creates for the VM. Startup
+does not construct a temporary low-level `dreamvm::Vm`, create a disposable
+current-thread runtime, or require a helper thread merely to drop one.
+
 `VmConfig::process_limit` sets one checked live-process ceiling for the VM.
 BEAM processes, async/thread/fiber process homes, and scheduler-owned helpers
 all consume that shared budget; sibling scheduler tables do not receive

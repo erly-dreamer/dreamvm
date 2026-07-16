@@ -44,10 +44,10 @@ analogue for differential testing. Public Erlang-visible extensions use a
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 32 common-path items.
+`use dreamvm_native::prelude::*` names 33 common-path items.
 The named modules below remain the complete facade.
 
-### Curated prelude (32 items)
+### Curated prelude (33 items)
 
 - `Atom`
 - `AtomLimit`
@@ -62,6 +62,7 @@ The named modules below remain the complete facade.
 - `HandleCall`
 - `NoMessage`
 - `Node`
+- `NodeName`
 - `OwnedTerm`
 - `PendingWorkLimits`
 - `Pid`

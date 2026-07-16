@@ -62,11 +62,14 @@ module is absent, the scheduled path may resolve it through the configured
 entry in this facade's private module map; coordinated hot-code loading belongs
 to `dreamvm-code-server`.
 
-The persistent scheduler builders are hidden implementation seams. They share
-the VM's atom table and clone its loaded modules, code path, BIF table, logging
-state, and optional environment into a scheduler that `dreamvm-host-runtime`
-owns and drives on a dedicated thread. Sharing the table keeps loading and
-scheduled execution inside one admission budget.
+The doc-hidden `SchedulerSeed` is internal plumbing between this crate and
+`dreamvm-host-runtime`. It is the runtime-free image behind persistent scheduler
+assembly: atom admission, loaded modules, code sources, and logging state, but
+no Tokio runtime. The low-level `Vm` composes that seed with the private runtime
+needed by its synchronous call paths. The host runtime builds directly from a
+seed, so embedded startup does not create and discard a synchronous VM or its
+runtime. Schedulers built from one seed share its atom table and clone its
+modules, code path, logging state, and optional environment.
 
 ## BIF composition
 

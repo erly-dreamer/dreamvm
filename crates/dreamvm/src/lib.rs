@@ -345,6 +345,86 @@ pub enum VmError {
 // Vm
 // ---------------------------------------------------------------------------
 
+/// Runtime-free state used to assemble a persistent scheduler.
+///
+/// This is the image side of the low-level VM: atom admission, loaded modules,
+/// code sources, and logging state. It deliberately owns no Tokio runtime, so
+/// application embedding can build a scheduler without first constructing and
+/// discarding the synchronous [`Vm`] facade's private runtime.
+#[doc(hidden)]
+pub struct SchedulerSeed {
+    atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
+    modules: ModuleStore,
+    code_path: dreamvm_code_server::CodePath,
+    logging_backend: std::sync::Arc<dreamvm_logging::Backend>,
+}
+
+impl SchedulerSeed {
+    /// Build an empty scheduler image with a checked per-VM atom limit.
+    #[must_use]
+    pub fn with_atom_limit(atom_limit: AtomLimit) -> Self {
+        Self {
+            atom_table: std::sync::Arc::new(dreamvm_atom_table::AtomTable::with_limit(atom_limit)),
+            modules: ModuleStore::new(),
+            code_path: dreamvm_code_server::CodePath::default(),
+            logging_backend: std::sync::Arc::new(dreamvm_logging::Backend::default()),
+        }
+    }
+
+    /// Replace the code sources copied into schedulers built from this seed.
+    pub fn configure_code_path(&mut self, path: dreamvm_code_server::CodePath) {
+        self.code_path = path;
+    }
+
+    fn configure_logging(&mut self, capacity: usize, threshold: dreamvm_logging::Threshold) {
+        self.logging_backend.configure(capacity, threshold);
+    }
+
+    /// Build a persistent scheduler without an explicit BEAM environment.
+    #[must_use]
+    fn build_persistent_scheduler(&self) -> dreamvm_sched::Scheduler {
+        self.build_persistent_scheduler_with(None)
+    }
+
+    /// Build a persistent scheduler with an explicitly owned BEAM environment.
+    #[must_use]
+    pub fn build_persistent_scheduler_with_environment(
+        &self,
+        environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
+    ) -> dreamvm_sched::Scheduler {
+        self.build_persistent_scheduler_with(Some(environment))
+    }
+
+    fn build_persistent_scheduler_with(
+        &self,
+        environment: Option<std::sync::Arc<dreamvm_resources::env_store::EnvStore>>,
+    ) -> dreamvm_sched::Scheduler {
+        let mut sched = match environment {
+            Some(environment) => {
+                dreamvm_sched::Scheduler::with_shared_atom_table_logging_and_environment(
+                    std::sync::Arc::clone(&self.atom_table),
+                    build_bif_table(),
+                    std::sync::Arc::clone(&self.logging_backend),
+                    environment,
+                )
+            }
+            None => dreamvm_sched::Scheduler::with_shared_atom_table_and_logging_backend(
+                std::sync::Arc::clone(&self.atom_table),
+                build_bif_table(),
+                std::sync::Arc::clone(&self.logging_backend),
+            ),
+        };
+        if !self.code_path.is_empty() {
+            *sched.code_path_mut() = self.code_path.clone();
+        }
+        for (_, dream_mod) in self.modules.by_name.values() {
+            sched.register_module(std::sync::Arc::new(dream_mod.clone()));
+        }
+        sched.init_otp_logger_ets();
+        sched
+    }
+}
+
 /// The top-level DREAM VM handle.
 ///
 /// Owns the atom table, BIF registry, module store, code path, and runtime used
@@ -357,9 +437,8 @@ pub enum VmError {
 /// [`Vm::run_scheduled`] for code that uses process messaging. Reuse the same
 /// handle when calls should share its loaded module set.
 pub struct Vm {
-    atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
+    seed: SchedulerSeed,
     bif_table: dreamvm_bif_erlang::BifTable,
-    modules: ModuleStore,
     /// Current-thread tokio runtime kept alive for the VM's lifetime.
     ///
     /// The async BIFs (`gen_tcp:*`, `ssl:*`) resolve the ambient runtime via
@@ -376,29 +455,21 @@ pub struct Vm {
     /// path. `block_on` on a `current_thread` runtime entered via its `Handle`
     /// is valid on this non-worker thread and drives a future inline.
     runtime: tokio::runtime::Runtime,
-    /// Code search path for lazy module loading in `run_scheduled`.
-    ///
-    /// When `run_scheduled` dispatches a cross-module call to a not-yet-loaded
-    /// module, the scheduler's `ensure_module_loaded` hook resolves
-    /// `<module>.beam` from these directories and loads it on the fly.
-    /// Empty by default (no lazy loading); set via [`Vm::configure_code_path`].
-    ///
-    /// This is the `run` path's analogue of the daemon's `configure_code_path`
-    /// call (`dreamvm-cli/src/daemon_cmd.rs`), which wires `--pa`/`--pz`/
-    /// `ERL_LIBS`/`dream.toml [code] paths` into the same scheduler field.
-    code_path: dreamvm_code_server::CodePath,
-    /// Logging state shared by schedulers seeded from this VM facade.
-    logging_backend: std::sync::Arc<dreamvm_logging::Backend>,
 }
 
 impl Vm {
     /// Construct a new VM with empty module registry and the standard BIF
     /// inventory pre-registered.
     ///
-    /// No I/O is performed. No background threads are started. The atom
-    /// table is initialised with OTP's default 1M-atom cap. The BIF
-    /// inventory contains every BIF implementation linked into this crate.
+    /// No background threads are started. The atom table is initialised with
+    /// OTP's default 1M-atom cap. The BIF inventory contains every BIF
+    /// implementation linked into this crate.
     ///
+    /// # Panics
+    ///
+    /// Panics if Tokio cannot allocate the private runtime used by synchronous
+    /// calls. Applications embedding DREAM should use `dreamvm-native`, which
+    /// composes with a host runtime and preserves startup failures as values.
     pub fn new() -> Self {
         Self::with_atom_limit(AtomLimit::default())
     }
@@ -409,6 +480,12 @@ impl Vm {
     /// every scheduler seeded by this VM. Co-resident [`Vm`] values keep
     /// independent admission counts even though their packed atom identities
     /// share the process-wide registry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if Tokio cannot allocate the private runtime used by synchronous
+    /// calls. Applications embedding DREAM should use `dreamvm-native`, which
+    /// composes with a host runtime and preserves startup failures as values.
     #[must_use]
     pub fn with_atom_limit(atom_limit: AtomLimit) -> Self {
         // The leaf-JIT factory is registered at the application composition
@@ -417,20 +494,14 @@ impl Vm {
         // `dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory)`
         // itself once at startup. See `dreamvm-cli/src/main.rs`.
 
-        // Build the runtime once at construction. A failure here is an
-        // unrecoverable init fault (no OS threads / fd exhaustion), so
-        // fail-fast is correct: there is no VM to run without it.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("failed to build tokio runtime for DREAM VM");
         Self {
-            atom_table: std::sync::Arc::new(dreamvm_atom_table::AtomTable::with_limit(atom_limit)),
+            seed: SchedulerSeed::with_atom_limit(atom_limit),
             bif_table: build_bif_table(),
-            modules: ModuleStore::new(),
             runtime,
-            code_path: dreamvm_code_server::CodePath::default(),
-            logging_backend: std::sync::Arc::new(dreamvm_logging::Backend::default()),
         }
     }
 
@@ -453,13 +524,13 @@ impl Vm {
     ///
     /// Replaces any previously-configured path in full.
     pub fn configure_code_path(&mut self, path: dreamvm_code_server::CodePath) {
-        self.code_path = path;
+        self.seed.configure_code_path(path);
     }
 
     /// Configure the backend of schedulers subsequently seeded by this VM.
     #[doc(hidden)]
     pub fn configure_logging(&mut self, capacity: usize, threshold: dreamvm_logging::Threshold) {
-        self.logging_backend.configure(capacity, threshold);
+        self.seed.configure_logging(capacity, threshold);
     }
 
     /// Load a `.beam` file into the module registry.
@@ -481,13 +552,14 @@ impl Vm {
     ///
     pub fn load(&mut self, path: impl AsRef<Path>) -> Result<(), VmError> {
         let module_repr = dreamvm_loader::load_beam(path)?;
-        let lowerer = TableLowerer(&self.atom_table);
+        let lowerer = TableLowerer(&self.seed.atom_table);
         let dream_module = dreamvm_ir::lower(&module_repr, &lowerer, &self.bif_table)?;
         // Intern the module name to get the AtomIndex key. The name comes from
         // a loaded `.beam`; a cap/length failure here is a typed error, never
         // a VM panic (resilience.md `unwrap` discipline).
-        let name_idx = self.atom_table.intern(module_repr.name.as_str())?;
-        self.modules
+        let name_idx = self.seed.atom_table.intern(module_repr.name.as_str())?;
+        self.seed
+            .modules
             .by_name
             .insert(name_idx, (module_repr, dream_module));
         Ok(())
@@ -507,10 +579,11 @@ impl Vm {
     ///   unknown BIF, malformed operand).
     pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<(), VmError> {
         let module_repr = dreamvm_loader::parse_beam(bytes)?;
-        let lowerer = TableLowerer(&self.atom_table);
+        let lowerer = TableLowerer(&self.seed.atom_table);
         let dream_module = dreamvm_ir::lower(&module_repr, &lowerer, &self.bif_table)?;
-        let name_idx = self.atom_table.intern(module_repr.name.as_str())?;
-        self.modules
+        let name_idx = self.seed.atom_table.intern(module_repr.name.as_str())?;
+        self.seed
+            .modules
             .by_name
             .insert(name_idx, (module_repr, dream_module));
         Ok(())
@@ -542,15 +615,16 @@ impl Vm {
 
         // `module` and `function` are caller-supplied; a cap/length failure is
         // a typed error, never a VM panic (resilience.md `unwrap` discipline).
-        let module_idx = self.atom_table.intern(module)?;
+        let module_idx = self.seed.atom_table.intern(module)?;
 
         let (_, dream_module) = self
+            .seed
             .modules
             .by_name
             .get(&module_idx)
             .ok_or_else(|| VmError::UnknownModule(module.to_string()))?;
 
-        let function_idx = self.atom_table.intern(function)?;
+        let function_idx = self.seed.atom_table.intern(function)?;
 
         let arity = args.len() as u32;
 
@@ -594,6 +668,7 @@ impl Vm {
         &self,
     ) -> std::sync::Arc<HashMap<AtomIndex, std::sync::Arc<dreamvm_ir::DreamModule>>> {
         let table: HashMap<AtomIndex, std::sync::Arc<dreamvm_ir::DreamModule>> = self
+            .seed
             .modules
             .by_name
             .iter()
@@ -633,15 +708,16 @@ impl Vm {
 
         // `module` and `function` are caller-supplied; a cap/length failure is
         // a typed error, never a VM panic (resilience.md `unwrap` discipline).
-        let module_idx = self.atom_table.intern(module)?;
+        let module_idx = self.seed.atom_table.intern(module)?;
 
         let (_, dream_module) = self
+            .seed
             .modules
             .by_name
             .get(&module_idx)
             .ok_or_else(|| VmError::UnknownModule(module.to_string()))?;
 
-        let function_idx = self.atom_table.intern(function)?;
+        let function_idx = self.seed.atom_table.intern(function)?;
 
         let arity = args.len() as u32;
 
@@ -661,48 +737,7 @@ impl Vm {
         // Module lowering and scheduled execution are one VM admission domain.
         // Sharing the table prevents repeated scheduler construction from
         // granting another copy of the configured atom allowance.
-        let mut sched = dreamvm_sched::Scheduler::with_shared_atom_table_and_logging_backend(
-            std::sync::Arc::clone(&self.atom_table),
-            build_bif_table(),
-            std::sync::Arc::clone(&self.logging_backend),
-        );
-
-        // Wire the code search path so the scheduler's auto-load hook can
-        // resolve cross-module calls at runtime.  When `configure_code_path` was
-        // not called (the path is empty / default), auto-load falls back to the
-        // already-registered modules only -- preserving the prior behaviour.
-        //
-        // Transfer the whole `CodePath`, not just its directory list: an embedded
-        // OTP set (the in-memory stdlib blob registered as an embedded archive)
-        // is the *byte source* for its virtual `<EMBEDDED_OTP_ROOT>/lib/*/ebin`
-        // dirs. Copying only `get_path()` left those dirs on the scheduler with
-        // no archive behind them, so callee auto-load found the virtual dir but
-        // read `nofile` -- the embedded stdlib was unreachable from a scheduled
-        // run (e.g. the `dreamvm run` result printer driving `io_lib:format`).
-        if !self.code_path.is_empty() {
-            *sched.code_path_mut() = self.code_path.clone();
-        }
-
-        // Register all loaded modules for cross-module dispatch.
-        // This populates the module_table so CallExt/CallExtOnly can resolve
-        // inter-module calls (e.g. gen_server -> gen -> proc_lib).
-        for (_, dream_mod) in self.modules.by_name.values() {
-            sched.register_module(std::sync::Arc::new(dream_mod.clone()));
-        }
-
-        // Initialize the OTP `logger` ETS table when `logger.beam` is loaded
-        // but `logger_server` hasn't been started as a gen_server process.
-        // This allows `proc_lib:crash_report` -> `logger:macro_log/4` ->
-        // `logger.beam::log_allowed` -> `logger_config:get(Tid, primary)` to
-        // succeed without a running `logger_server`. The initialisation is a
-        // no-op when the table already exists (e.g., when the caller uses
-        // `Vm` from a path that runs the OTP boot script -- logger_server
-        // creates the table itself in that case). Required for the gen_server
-        // / supervisor unit tests in `build_gen_server_vm` /
-        // `build_supervisor_vm` (no boot script, no logger_server start) so
-        // crash-report formatting on a child exit reaches a populated table
-        // rather than badarg'ing on logger_config:get.
-        sched.init_otp_logger_ets();
+        let mut sched = self.seed.build_persistent_scheduler();
 
         let entry_pid = sched.spawn(
             dream_module.clone(),
@@ -741,45 +776,7 @@ impl Vm {
     /// API. Applications use `dreamvm-native::Vm::start`.
     #[doc(hidden)]
     pub fn build_persistent_scheduler(&self) -> dreamvm_sched::Scheduler {
-        self.build_persistent_scheduler_with(None)
-    }
-
-    /// Build a persistent scheduler with an explicitly owned environment.
-    #[doc(hidden)]
-    pub fn build_persistent_scheduler_with_environment(
-        &self,
-        environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
-    ) -> dreamvm_sched::Scheduler {
-        self.build_persistent_scheduler_with(Some(environment))
-    }
-
-    fn build_persistent_scheduler_with(
-        &self,
-        environment: Option<std::sync::Arc<dreamvm_resources::env_store::EnvStore>>,
-    ) -> dreamvm_sched::Scheduler {
-        let mut sched = match environment {
-            Some(environment) => {
-                dreamvm_sched::Scheduler::with_shared_atom_table_logging_and_environment(
-                    std::sync::Arc::clone(&self.atom_table),
-                    build_bif_table(),
-                    std::sync::Arc::clone(&self.logging_backend),
-                    environment,
-                )
-            }
-            None => dreamvm_sched::Scheduler::with_shared_atom_table_and_logging_backend(
-                std::sync::Arc::clone(&self.atom_table),
-                build_bif_table(),
-                std::sync::Arc::clone(&self.logging_backend),
-            ),
-        };
-        if !self.code_path.is_empty() {
-            *sched.code_path_mut() = self.code_path.clone();
-        }
-        for (_, dream_mod) in self.modules.by_name.values() {
-            sched.register_module(std::sync::Arc::new(dream_mod.clone()));
-        }
-        sched.init_otp_logger_ets();
-        sched
+        self.seed.build_persistent_scheduler()
     }
 }
 
@@ -812,6 +809,23 @@ mod tests {
             matches!(err, VmError::UnknownModule(_)),
             "expected UnknownModule before any load, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn scheduler_seed_builds_and_drops_inside_an_async_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let seed = SchedulerSeed::with_atom_limit(AtomLimit::default());
+            let scheduler = seed.build_persistent_scheduler();
+            assert_eq!(
+                scheduler.atom_table().capacity(),
+                AtomLimit::default().get()
+            );
+            drop(scheduler);
+        });
     }
 
     #[test]
@@ -1108,7 +1122,11 @@ mod tests {
 
     /// Build an atom term using the VM's own atom table.
     fn atom_term(vm: &Vm, name: &str) -> Term {
-        let idx = vm.atom_table.intern(name).expect("atom table cap exceeded");
+        let idx = vm
+            .seed
+            .atom_table
+            .intern(name)
+            .expect("atom table cap exceeded");
         Term::atom_indexed(idx)
     }
 
