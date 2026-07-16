@@ -627,7 +627,14 @@ impl Parser {
     ) -> Result<Option<Result<Term, Exception>>, Exception> {
         match active {
             Active::String(mut token) => {
-                if self.step_string(&mut token, input, work)? {
+                let mut complete = false;
+                while *work < limit {
+                    if self.step_string(&mut token, input, work)? {
+                        complete = true;
+                        break;
+                    }
+                }
+                if complete {
                     let term = Term::binary(token.bytes);
                     match token.role {
                         StringRole::Value => self.accept_value(term),
@@ -638,7 +645,14 @@ impl Parser {
                 }
             }
             Active::Number(mut token) => {
-                if self.step_number(&mut token, input, work)? {
+                let mut complete = false;
+                while *work < limit {
+                    if self.step_number(&mut token, input, work)? {
+                        complete = true;
+                        break;
+                    }
+                }
+                if complete {
                     let source = std::str::from_utf8(&token.bytes)
                         .expect("number scanner only stores ASCII");
                     self.accept_value(number_token_to_term(source)?);
@@ -647,7 +661,14 @@ impl Parser {
                 }
             }
             Active::Literal(mut token) => {
-                if self.step_literal(&mut token, input, work)? {
+                let mut complete = false;
+                while *work < limit {
+                    if self.step_literal(&mut token, input, work)? {
+                        complete = true;
+                        break;
+                    }
+                }
+                if complete {
                     let value = match token.value {
                         LiteralValue::Null => opts.null_term.clone(),
                         LiteralValue::True => atom("true"),
@@ -662,20 +683,33 @@ impl Parser {
                 mut items,
                 mut tail,
             } => {
-                if let Some(item) = items.pop() {
+                // Keep an empty builder active when its final member consumes
+                // the slice's last work unit. The former one-member-per-step
+                // path also yielded before the following zero-work completion
+                // pass, so accepting only when we enter with budget preserves
+                // both the yield boundary and reduction charging.
+                while *work < limit {
+                    let Some(item) = items.pop() else {
+                        self.accept_value(tail);
+                        return Ok(None);
+                    };
                     tail = Term::cons(item, tail);
                     *work += 1;
-                    self.active = Some(Active::BuildArray { items, tail });
-                } else {
-                    self.accept_value(tail);
                 }
+                self.active = Some(Active::BuildArray { items, tail });
             }
             Active::BuildObject {
                 mut pairs,
                 mut tail,
                 mut seen,
             } => {
-                if let Some((key, value)) = pairs.pop() {
+                // As with arrays, finishing the last member exactly at the
+                // limit must leave the empty builder for the next slice.
+                while *work < limit {
+                    let Some((key, value)) = pairs.pop() else {
+                        self.accept_value(Term::tuple1(tail));
+                        return Ok(None);
+                    };
                     let keep = match &mut seen {
                         Some(seen) => {
                             let bytes = match key.view() {
@@ -690,10 +724,8 @@ impl Parser {
                         tail = Term::cons(Term::tuple2(key, value), tail);
                     }
                     *work += 1;
-                    self.active = Some(Active::BuildObject { pairs, tail, seen });
-                } else {
-                    self.accept_value(Term::tuple1(tail));
                 }
+                self.active = Some(Active::BuildObject { pairs, tail, seen });
             }
             Active::BuildMap { pairs } => {
                 *work = work.saturating_add(pairs.len().max(1));

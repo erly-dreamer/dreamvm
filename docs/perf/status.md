@@ -97,10 +97,12 @@ resident service, and cross-runtime comparison rules are described in
 The current split record is
 [Jiffy encode and decode, measured separately](runs/jiffy-split-2026-07-15.md).
 At roughly 23 KiB, encode is 1.30x OTP instructions and 1.88x cycles, within the
-2x Jiffy guidance. Decode remains 4.07x instructions and 5.13x cycles. Large
-decode profiles point to term construction and ownership; small calls are
-instead dominated by fixed loaded-module resolution and dispatch work. The old
-combined Jiffy ratio predates the direct parser and should not be used.
+2x Jiffy guidance. The latest decode follow-up is 4.09x instructions and 4.83x
+cycles. Batching parser phases to the existing scheduler-slice limit reduced
+the current-tree 23 KiB row by 12.31% in instructions and 17.07% in cycles.
+The earlier small-call loaded-module lookup problem is fixed; current profiles
+point to general term construction, result ownership, and GC live-box tracking.
+The old combined Jiffy ratio predates the direct parser and should not be used.
 
 ## Application compiler workload
 
@@ -118,7 +120,7 @@ The current measured gaps are:
 
 - process and message machinery in ring and gen-server workloads;
 - term construction and copying in ETF, list socket delivery, and counters;
-- Jiffy decode term construction and small-call module-resolution overhead;
+- Jiffy decode term construction, result ownership, and GC live-box tracking;
 - bytecode/JIT coverage in binary parsing;
 - a fresh mixed-application latency run on the v0.8 codebase; and
 - a release rebaseline after the Rust interop surface settles.

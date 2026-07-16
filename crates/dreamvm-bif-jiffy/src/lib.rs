@@ -1491,6 +1491,104 @@ mod tests {
     }
 
     #[test]
+    fn decode_active_phases_resume_at_the_exact_slice_boundary() {
+        let prefixed = |spaces: usize, json: &[u8]| {
+            let mut input = vec![b' '; spaces];
+            input.extend_from_slice(json);
+            input
+        };
+
+        // With one byte per reduction, a parser slice has exactly 4,000
+        // units of work. Pin all three sides of that boundary for a scanner:
+        // below it completes immediately, while at and above it yields after
+        // charging exactly one full slice.
+        for total_work in [3_999, 4_000, 4_001] {
+            let json = prefixed(total_work - 3, br#""a""#);
+            let outcome = bif_decode2_dispatch_inner(
+                Term::binary(json),
+                opts(vec![opt_tuple("bytes_per_red", Term::from(1i64))]),
+            )
+            .expect("valid decode options");
+            let charged = dreamvm_error::extra_reductions::take_extra_reductions();
+
+            if total_work == 3_999 {
+                assert_eq!(charged, 3_999);
+                let NativeOutcome::Return(value) = outcome else {
+                    panic!("3,999 units of scanner work should complete in one slice");
+                };
+                assert_eq!(value, binary(b"a"));
+            } else {
+                assert_eq!(charged, 4_000);
+                let NativeOutcome::Yielding(mut continuation) = outcome else {
+                    panic!("{total_work} units of scanner work should yield at 4,000");
+                };
+                let YieldingBifStep::Complete { result, reductions } = continuation.resume() else {
+                    panic!("the scanner should complete on its second slice");
+                };
+                assert_eq!(reductions, 1);
+                assert_eq!(result.unwrap(), binary(b"a"));
+            }
+        }
+
+        // These prefixes put the closing delimiter at work 3,999. Building
+        // the only member reaches 4,000 exactly. Both builders must yield with
+        // their now-empty state intact and finish on the next zero-work pass.
+        let builder_cases = [
+            (prefixed(3_996, b"[1]"), list(vec![Term::from(1i64)])),
+            (
+                prefixed(3_992, br#"{"a":1}"#),
+                ejson(vec![(binary(b"a"), Term::from(1i64))]),
+            ),
+        ];
+        for (json, expected) in builder_cases {
+            let outcome = bif_decode2_dispatch_inner(
+                Term::binary(json),
+                opts(vec![opt_tuple("bytes_per_red", Term::from(1i64))]),
+            )
+            .expect("valid decode options");
+            assert_eq!(
+                dreamvm_error::extra_reductions::take_extra_reductions(),
+                4_000
+            );
+            let NativeOutcome::Yielding(mut continuation) = outcome else {
+                panic!("a builder finishing at work 4,000 should yield");
+            };
+            let YieldingBifStep::Complete { result, reductions } = continuation.resume() else {
+                panic!("an empty builder should complete on its next slice");
+            };
+            assert_eq!(reductions, 1);
+            assert_eq!(result.unwrap(), expected);
+        }
+
+        // Exercise the other scanner states across a boundary as a semantic
+        // guard; the exact accounting above is intentionally kept narrow.
+        let cases = [
+            (prefixed(3_998, br#""ab""#), binary(b"ab")),
+            (prefixed(3_998, br#""\n""#), binary(b"\n")),
+            (prefixed(3_998, "\"é\"".as_bytes()), binary("é".as_bytes())),
+            (prefixed(3_999, b"12"), Term::from(12i64)),
+            (prefixed(3_999, b"true"), atom("true")),
+            (prefixed(3_997, b"[1]"), list(vec![Term::from(1i64)])),
+            (
+                prefixed(3_993, br#"{"a":1}"#),
+                ejson(vec![(binary(b"a"), Term::from(1i64))]),
+            ),
+        ];
+
+        for (json, expected) in cases {
+            let outcome = decode2_outcome(
+                Term::binary(json),
+                opts(vec![opt_tuple("bytes_per_red", Term::from(1i64))]),
+            );
+            assert!(
+                matches!(outcome, NativeOutcome::Yielding(_)),
+                "the active phase should cross the 4,000-work slice boundary"
+            );
+            assert_eq!(finish_yielding(outcome).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn decode_flattens_large_iodata_across_scheduler_slices() {
         let mut input = Term::cons(Term::from(b'1' as i64), Term::nil());
         for _ in 0..5_000 {
@@ -1564,6 +1662,11 @@ mod tests {
                 [vec![b' '; 3_999], b"t".to_vec()].concat(),
                 4_000,
                 "invalid_literal",
+            ),
+            (
+                [vec![b' '; 3_998], vec![b'\"', 0xc3, b'A', b'\"']].concat(),
+                4_000,
+                "invalid_string",
             ),
         ];
         for (json, position, reason_atom) in cases {
