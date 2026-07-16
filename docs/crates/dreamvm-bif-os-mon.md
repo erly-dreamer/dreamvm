@@ -1,6 +1,6 @@
 # dreamvm-bif-os-mon
 
-Status: implemented for the documented native surface
+Status: metric readers implemented; OTP service lifecycle incomplete
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 OTP reference: 29.0.1 (per `mise.toml`)
 Authority for all OTP-behaviour + return-shape claims:
@@ -16,8 +16,10 @@ resolves to a non-existent binary). Rather than emulate the C port
 programs, DREAM intercepts the public-API MFAs (`cpu_sup:avg1/0`,
 `memsup:get_system_memory_data/0`, ...) at the interpreter dispatch
 level and serves them from a native backend that reads the host `/proc`
-pseudo-files directly. The `cpu_sup`/`memsup`/`disksup` gen_servers need
-not boot.
+pseudo-files directly. The current application bridge does not boot the
+`cpu_sup`/`memsup`/`disksup` gen_servers. That is enough for supported direct
+metric reads, but not for OTP service compatibility; the missing lifecycle is
+tracked in the [Rust interop issue register](../rust-interop/known-issues.md#os_mon-services-need-a-vm-bound-effect-context).
 
 The current runtime contract, native-interception rationale, semantic
 constraints, and maintainer map live in `docs/design/os-mon.md`. This scope doc
@@ -169,12 +171,15 @@ Application startup:
   `application:ensure_all_started(os_mon)` fails with
   `{shutdown, {failed_to_start_child, disksup, badarg}}`. Returning the OTP
   unix `SupFlags` (`os_mon.erl::init/1`, non-win32 clause) with an EMPTY
-  child list makes `os_mon_sup` start cleanly with zero children; the
-  gen_servers' public API is served by the native intercepts above, so the
-  children are not needed for data. `os_mon:stop/1` is also intercepted to
-  clear the native running state. `os_mon:start/2`, `call/3`, `get_env/2`,
-  and `open_port/2` run as real BEAM bytecode. Proven end-to-end by
-  `crates/dreamvm/tests/os_mon_callback_probe.rs`.
+  child list makes `os_mon_sup` start cleanly with zero children. The native
+  intercepts above keep the supported metric calls useful, but the empty child
+  list is an incomplete bridge rather than an OTP-compatible supervisor:
+  registered services, cached samples, periodic checks, and alarms are absent.
+  `os_mon:stop/1` is also intercepted to clear the native running state.
+  `os_mon:start/2`, `call/3`, `get_env/2`, and `open_port/2` run as real BEAM
+  bytecode. `crates/dreamvm/tests/os_mon_callback_probe.rs` proves application
+  startup and direct metric shapes; it does not prove service lifecycle or
+  alarm parity.
 
 ## Dispatch-level interception
 
@@ -188,12 +193,12 @@ exact pattern of `try_intercept_password_nif`):
 2. A **recognised module, unrecognised function** falls through
    (`None`), so the generic dispatch path handles it (an os_mon MFA
    DREAM does not back natively reaches the normal `.beam` path or an
-   `undef`). Unlike the password intercept there is no fail-loud
+   `undef`). Unlike the password intercept there is no forced-error
    branch: os_mon's own modules are pure-Erlang; a hard error here
    would regress any call that the unmodified gen_server could still
    serve.
 
-## Honest-degrade on non-Linux
+## Non-Linux fallback
 
 Linux is the only implemented backend today. The readers are guarded by
 `cfg!(target_os = "linux")`; on a non-Linux host the BIFs return the
@@ -245,13 +250,27 @@ anti-pattern). The tests cover:
   `"/"` present; an invalid `get_disk_info(Path)` returns the zeroed
   `[{Path,0,0,0}]` dummy shape.
 
+## Known compatibility work
+
+OTP 29.0.1 starts registered `cpu_sup`, `memsup`, and `disksup` workers under
+`os_mon_sup` on Linux. The memory and disk services retain their latest sample,
+schedule explicit periodic checks, deduplicate `alarm_handler` notifications,
+and clear their alarms when they terminate. Native public-MFA interception does
+not reproduce those contracts.
+
+The intended replacement is supervised native services which reuse this
+crate's readers and term builders while leaving OTP's public modules as the
+BEAM clients of the registered services. The native service callback API first
+needs a VM-bound effect context for explicit timers and sends without exposing
+scheduler ownership. The [confirmed interop issue](../rust-interop/known-issues.md#os_mon-services-need-a-vm-bound-effect-context)
+owns that cross-cutting work and its differential acceptance cases.
+
 ## Out of scope
 
 ### Out of domain
 
 - **Emulating the os_mon C port programs** (`cpu_sup`/`memsup`
   executables, the `sh -s disksup`/`df` text protocol). The rationale for
-  intercepting public MFAs instead is in `docs/design/os-mon.md`.
-- **`{disk_almost_full, MntOn}` alarm_handler alarms.** The read API
-  (the dashboard path) does not depend on alarms; replicated only
-  if/when alarm_handler is wired.
+  using native readers instead is in `docs/design/os-mon.md`. Native services
+  still need to match the observable process, sampling, and alarm behavior;
+  they do not need to reproduce OTP's private port framing.

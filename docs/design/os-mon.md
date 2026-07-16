@@ -170,8 +170,10 @@ percentage, while disksup's threshold rounds.
 ## Current limitations
 
 - The empty supervisor does not register the OTP service processes or run their
-  periodic checks. Code that observes those processes differs from OTP.
-- Memory and disk alarms are not sent to `alarm_handler`.
+  periodic checks. Memory and disk alarms are not sent to `alarm_handler`.
+  This is confirmed compatibility work, including a native-service API
+  prerequisite, rather than an optional monitoring feature; see
+  [the interop issue](../rust-interop/known-issues.md#os_mon-services-need-a-vm-bound-effect-context).
 - Linux is the only metrics backend. Other hosts receive dummy values.
 - `statvfs(2)` is synchronous and can stall on a filesystem that does not
   respond, even though known network filesystem types are skipped.

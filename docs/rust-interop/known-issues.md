@@ -10,6 +10,41 @@ not keep resolved items.
 
 ## Missing runtime mechanisms
 
+### `os_mon` services need a VM-bound effect context
+
+DREAM currently starts `os_mon_sup` with no children and intercepts supported
+`cpu_sup`, `memsup`, and `disksup` metric calls. This keeps monitoring clients
+useful, but it is not equivalent to OTP 29.0.1. On Linux, OTP starts all three
+registered workers. `memsup` and `disksup` retain their latest samples, run
+periodic checks, deduplicate memory and disk alarms, and clear those alarms on
+termination. Code that observes the supervision tree, calls the registered
+services directly, or consumes `alarm_handler` therefore sees different
+behavior on DREAM.
+
+The compatible shape is three supervised native services backed by the readers
+in [`dreamvm-bif-os-mon`](../crates/dreamvm-bif-os-mon.md). OTP's public modules
+should remain ordinary BEAM clients of those registered services. Emulating the
+private C-port and shell protocols is unnecessary; matching their observable
+service behavior is required.
+
+Before adding the services, the registered raw `GenServer` API needs a
+VM-bound effect context that can send messages and arm explicit timers without
+handing scheduler-owned state to callbacks. Its current callbacks receive
+state and messages, while their timeout actions are receive timeouts that reset
+when ordinary messages arrive. Substituting those timeouts would change OTP's
+periodic-check cadence, and callback intercepts around placeholder BEAM
+gen_servers would split state from direct calls, `sys`, upgrades, and
+termination.
+
+Close this issue with differential coverage for registered names and
+`supervisor:which_children/1`, cached reads, interval changes, alarm
+deduplication, service restart, and application-stop cleanup. The existing
+[`os_mon_callback_probe`](../design/os-mon.md#maintaining-the-implementation)
+covers application startup and metric shapes only.
+
+Owner: native service runtime and `os_mon` compatibility in the
+[interop buildout](../process/backlog.md#1-the-interop-buildout).
+
 ### Assembly is not hermetic; development coverage is incomplete
 
 Runtime inspection is self-contained: `dreamvm doctor` validates the selected
