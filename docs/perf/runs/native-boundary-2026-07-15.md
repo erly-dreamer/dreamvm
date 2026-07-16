@@ -1,4 +1,4 @@
-# Native Rust boundary comparison, 2026-07-15
+# Native Rust boundary comparison, 2026-07-15 and 2026-07-16
 
 This shared-host diagnostic compares the direct typed gen-server boundary with
 the raw ETF callback boundary on the same request protocol. It also caught and
@@ -93,11 +93,79 @@ These estimates return the fiber to the same broad range as the other homes.
 The ordering inside that range remains host noise; choose a home for its
 scheduling contract and measure the application workload.
 
+## Lifecycle rerun and profile
+
+The benchmark was rerun after the monitored-call lifecycle work on July 16.
+Point estimates from the first complete run were:
+
+| Path | Control, eight-call batch | Shared binary, eight-call batch |
+| --- | ---: | ---: |
+| Codec only | 483.74 ns | 796.84 ns |
+| Raw gen_server | 28.521 us | 31.956 us |
+| Typed gen_server | 26.195 us | 29.908 us |
+| Async task | 26.430 us | 28.642 us |
+| Thread | 23.095 us | 28.163 us |
+| Fiber | 35.594 us | 40.912 us |
+
+The raw and typed control confidence intervals overlapped. The typed path had
+no separate ordinary-call penalty to explain; the useful target was machinery
+shared by every `ProcessHandle::call`.
+
+Ten-second `perf` profiles of the raw and typed control rows used Criterion's
+profiling mode and DWARF call graphs:
+
+```console
+perf record -F 999 -g --call-graph dwarf -- \
+  target/release/deps/native_boundary-<hash> --bench \
+  typed_gen_server/control --profile-time 10 --noplot --discard-baseline
+```
+
+Term copying and destruction, atom lookup, reference-count operations, and
+callback dispatch were the largest named costs. The local monitored-alias
+lifecycle was real but small: inserting, consuming, and removing its monitor
+indexes accounted for roughly 2–3% of self samples in each profile. The raw
+profile also contained ETF conversion and envelope parsing that the typed path
+does not perform.
+
+The alias registry kept the same monitor relationship in three places: the
+alias-to-channel table, an alias-to-target table, and a target-to-aliases table.
+The forward monitor table duplicated both the alias key and target already
+associated with the one-shot channel. It also required another hash-table
+insert and removal on every successful call.
+
+The forward target now lives as private bookkeeping on `CompletionSender`; the
+reverse target-to-aliases index remains for process-exit fan-out. Reply lookup
+also removes the channel in one alias-table probe instead of probing and then
+removing it. A focused Criterion A/B recreated the old two-index shape beside
+the current implementation and timed monitored insert followed by reply
+consumption. Two runs, with the order reversed, measured:
+
+| Run | Previous two-index shape | Target beside sender | Change |
+| --- | ---: | ---: | ---: |
+| Previous first | 299.87 ns | 245.89 ns | -18.0% |
+| Current first | 292.78 ns | 231.27 ns | -21.0% |
+
+The diagnostic benchmark was removed after the comparison; the maintained
+end-to-end benchmark and lifecycle correctness tests remain. This is a narrow
+shared-call improvement, not a new public boundary. `CompletionSender`
+constructors and behavior, the typed codec, direct-term
+ownership, reply capabilities, timeout behavior, and server-down result remain
+unchanged.
+
+A second complete boundary run was not usable as an end-to-end before/after:
+even the codec-only rows, which do not touch the alias registry, slowed by
+16–32%, and all process homes showed similarly broad contention. The focused
+result supports the data-structure change, while the profile bounds its likely
+complete-call effect to the low single digits. A quiet-host run is still
+required before making an overall throughput claim.
+
 ## Decision
 
 Keep the direct typed design. It removes avoidable ETF allocation and binary
 copying without a measurable control-message penalty, preserves the public
 protocol and lifecycle contracts, and keeps shared terms shared. Keep the raw
-surface for code that genuinely needs ETF access. Do not complicate the typed
-API to chase router-clone or tuple-wrapper costs that remain below the noise of
-the complete boundary.
+surface for code that genuinely needs ETF access. Keep the simpler monitored
+alias representation because it removes duplicate state and improves the
+isolated lifecycle without changing those contracts. Do not complicate the
+typed API to chase router-clone or tuple-wrapper costs that remain below the
+noise of the complete boundary.

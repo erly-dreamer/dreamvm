@@ -51,20 +51,27 @@ pub fn new_shared() -> SharedAliasRegistry {
 /// `Send + Sync` because the whole registry is shared across scheduler threads
 /// behind an `Arc<RwLock<_>>` ([`SharedAliasRegistry`]); the reply channels this
 /// wraps (e.g. `tokio::sync::oneshot::Sender`) are themselves `Send + Sync`.
-pub struct CompletionSender(
-    Box<dyn FnOnce(Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>) + Send + Sync>,
-);
+pub struct CompletionSender {
+    send:
+        Box<dyn FnOnce(Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>) + Send + Sync>,
+    /// Local call-monitor bookkeeping. Keeping the target beside its one-shot
+    /// route avoids a second alias-keyed map in [`AliasRegistry`].
+    monitor_target: Option<ErlPid>,
+}
 
 impl CompletionSender {
     /// Wrap a non-blocking, one-shot send closure. The scheduler / host layer
     /// builds this around its reply channel (e.g. `tokio::sync::oneshot::Sender`)
     /// so the runtime dependency never reaches this crate.
     pub fn new(send: impl FnOnce(dreamvm_term::OffHeapTerm) + Send + Sync + 'static) -> Self {
-        Self(Box::new(move |result| {
-            if let Ok(reply) = result {
-                send(reply);
-            }
-        }))
+        Self {
+            send: Box::new(move |result| {
+                if let Ok(reply) = result {
+                    send(reply);
+                }
+            }),
+            monitor_target: None,
+        }
     }
 
     /// Wrap a one-shot sender that distinguishes an ordinary reply from the
@@ -80,19 +87,22 @@ impl CompletionSender {
         + Sync
         + 'static,
     ) -> Self {
-        Self(Box::new(send))
+        Self {
+            send: Box::new(send),
+            monitor_target: None,
+        }
     }
 
     /// Hand the reply term to the channel. Non-blocking; a dropped receiver (the
     /// caller gave up) is a silent no-op, matching BEAM's drop of a reply to a
     /// departed process.
     pub fn send(self, term: Term) {
-        (self.0)(Ok(dreamvm_term::OffHeapTerm::detach(&term)))
+        (self.send)(Ok(dreamvm_term::OffHeapTerm::detach(&term)))
     }
 
     /// Complete a monitored off-VM call with the server's BEAM exit reason.
     pub fn server_down(self, reason: Term) {
-        (self.0)(Err(dreamvm_term::OffHeapTerm::detach(&reason)))
+        (self.send)(Err(dreamvm_term::OffHeapTerm::detach(&reason)))
     }
 }
 
@@ -122,10 +132,11 @@ pub enum AliasTarget {
 #[derive(Debug, Default)]
 pub struct AliasRegistry {
     alias_to_target: HashMap<ErlRef, AliasTarget>,
-    /// Monitored off-VM channel routes, indexed in both directions so completion
-    /// or cancellation can remove one route and process exit can complete every
-    /// operation watching that process without scanning unrelated aliases.
-    channel_monitor_target: HashMap<ErlRef, ErlPid>,
+    /// Monitored off-VM channel routes indexed by target, so process exit can
+    /// complete every operation watching that process without scanning
+    /// unrelated aliases. The matching forward edge lives on the channel entry
+    /// itself; completion and cancellation therefore do not maintain a second
+    /// alias-keyed map.
     channel_monitors_by_target: HashMap<ErlPid, HashSet<ErlRef>>,
     /// The subset of live aliases created as *priority aliases*
     /// (`erlang:alias([priority])`, OTP 28+ / EEP-76). A message sent to one of
@@ -174,13 +185,12 @@ impl AliasRegistry {
         &mut self,
         alias: ErlRef,
         target: ErlPid,
-        sender: CompletionSender,
+        mut sender: CompletionSender,
     ) {
         self.remove_channel_monitor(&alias);
+        sender.monitor_target = Some(target.clone());
         self.alias_to_target
             .insert(alias.clone(), AliasTarget::Channel(sender));
-        self.channel_monitor_target
-            .insert(alias.clone(), target.clone());
         self.channel_monitors_by_target
             .entry(target)
             .or_default()
@@ -214,17 +224,19 @@ impl AliasRegistry {
     /// unregister, a late second completion resolves to nothing and drops
     /// silently.
     pub fn take_channel(&mut self, alias: &ErlRef) -> Option<CompletionSender> {
-        match self.alias_to_target.get(alias) {
-            Some(AliasTarget::Channel(_)) => {}
-            Some(AliasTarget::Pid(_)) | None => return None,
-        }
-        // Keep the op total even though channel aliases are never priority.
-        self.priority_aliases.remove(alias);
-        self.remove_channel_monitor(alias);
-        match self.alias_to_target.remove(alias) {
-            Some(AliasTarget::Channel(sender)) => Some(sender),
-            _ => None,
-        }
+        let mut sender = match self.alias_to_target.remove(alias) {
+            Some(AliasTarget::Channel(sender)) => sender,
+            Some(target @ AliasTarget::Pid(_)) => {
+                // `take_channel` is also a public total operation. Restore a
+                // process alias unchanged if a caller asks about the wrong
+                // kind of alias.
+                self.alias_to_target.insert(alias.clone(), target);
+                return None;
+            }
+            None => return None,
+        };
+        self.remove_channel_monitor_target(alias, sender.monitor_target.take());
+        Some(sender)
     }
 
     /// Whether `alias` is currently a live off-VM channel route.
@@ -276,8 +288,6 @@ impl AliasRegistry {
             .unwrap_or_default();
         let mut senders = Vec::with_capacity(aliases.len());
         for alias in aliases {
-            self.channel_monitor_target.remove(&alias);
-            self.priority_aliases.remove(&alias);
             if let Some(AliasTarget::Channel(sender)) = self.alias_to_target.remove(&alias) {
                 senders.push(sender);
             }
@@ -286,9 +296,15 @@ impl AliasRegistry {
     }
 
     fn remove_channel_monitor(&mut self, alias: &ErlRef) {
-        let Some(target) = self.channel_monitor_target.remove(alias) else {
-            return;
+        let target = match self.alias_to_target.get_mut(alias) {
+            Some(AliasTarget::Channel(sender)) => sender.monitor_target.take(),
+            Some(AliasTarget::Pid(_)) | None => None,
         };
+        self.remove_channel_monitor_target(alias, target);
+    }
+
+    fn remove_channel_monitor_target(&mut self, alias: &ErlRef, target: Option<ErlPid>) {
+        let Some(target) = target else { return };
         let remove_target = self
             .channel_monitors_by_target
             .get_mut(&target)
@@ -433,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn monitored_channel_reply_removes_both_monitor_indexes() {
+    fn monitored_channel_reply_removes_monitor_index() {
         let mut reg = AliasRegistry::default();
         let alias = alias_ref(7);
         let target = pid(30);
@@ -447,7 +463,6 @@ mod tests {
             .expect("reply wins")
             .send(Term::from(1));
 
-        assert!(reg.channel_monitor_target.is_empty());
         assert!(reg.channel_monitors_by_target.is_empty());
         assert!(reg.take_channel_monitors(&target).is_empty());
     }
@@ -480,7 +495,24 @@ mod tests {
         assert!(results[0].is_err());
         assert!(reg.take_channel(&alias).is_none(), "late reply is dropped");
         assert!(reg.take_channel_monitors(&target).is_empty());
-        assert!(reg.channel_monitor_target.is_empty());
+        assert!(reg.channel_monitors_by_target.is_empty());
+    }
+
+    #[test]
+    fn replacing_monitored_channel_removes_old_target_index() {
+        let mut reg = AliasRegistry::default();
+        let alias = alias_ref(9);
+        let old_target = pid(32);
+        reg.insert_monitored_channel(
+            alias.clone(),
+            old_target.clone(),
+            CompletionSender::new_monitored(|_| {}),
+        );
+
+        reg.insert(alias.clone(), pid(33));
+
+        assert!(reg.take_channel_monitors(&old_target).is_empty());
+        assert_eq!(reg.get(&alias), Some(pid(33)));
         assert!(reg.channel_monitors_by_target.is_empty());
     }
 }
