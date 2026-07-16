@@ -94,8 +94,6 @@ pub use udp::close_owned_udp_for_owner_with_reason;
 // The interpreter drives the sweep; this predicate identifies which queued
 // messages belong to the transferred socket (OTP inet.erl:4666 udp_sync_input/2).
 pub use udp::is_udp_sync_input_message;
-// Blocking-I/O trap helpers shared with the other native host crates.
-pub use trap::{
-    closed_dead, trap_blocking_slot, trap_blocking_slot_with, trap_future_with, trap_io,
-    trap_io_build,
-};
+// I/O-shaped trap adapters. The neutral scheduling machinery lives in
+// dreamvm-resources so unrelated layer-6 crates do not depend on networking.
+pub use trap::{trap_io, trap_io_build};

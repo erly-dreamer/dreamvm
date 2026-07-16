@@ -189,7 +189,7 @@ fn argon2_reference_phc_hash_verifies_through_verify_nif() {
 fn argon2_dream_produced_hash_round_trips_through_hash_then_verify_nif() {
     let table = BifTable::new();
     // hash_nif(t=1, M=8 [256 KiB], p=1, pwd, salt, raw=0, hashlen=32,
-    //          encodedlen=0, type=2, version=0) -> {HashHex, Encoded}.
+    //          encodedlen=96, type=2, version=0) -> {HashHex, Encoded}.
     let result = call(
         &table,
         "Elixir.Argon2.Base",
@@ -202,7 +202,7 @@ fn argon2_dream_produced_hash_round_trips_through_hash_then_verify_nif() {
             Term::binary(b"0123456789abcdef".to_vec()),
             Term::int(0),
             Term::int(32),
-            Term::int(0),
+            Term::int(96),
             Term::int(2),
             Term::int(0),
         ],

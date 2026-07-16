@@ -80,10 +80,10 @@
 
 use std::sync::OnceLock;
 
-use argon2::password_hash::{PasswordHasher, SaltString};
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use base64::Engine;
-use dreamvm_error::Exception;
+use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_resources::CancelToken;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -103,6 +103,88 @@ fn badarg() -> Exception {
     Exception::error(atom_badarg())
 }
 
+fn rust_panic() -> Exception {
+    Exception::error(Term::atom(
+        Atom::from_utf8(b"rust_panic").expect("rust_panic is valid ASCII"),
+    ))
+}
+
+fn rust_panic_dead() -> Result<Term, Exception> {
+    Err(rust_panic())
+}
+
+#[derive(Debug)]
+enum PasswordWorkError {
+    Badarg,
+    Cancelled,
+}
+
+type PasswordWork<T> = Result<T, PasswordWorkError>;
+
+fn finish_password_work<T>(
+    result: PasswordWork<T>,
+    build: impl FnOnce(T) -> Term,
+) -> Result<Term, Exception> {
+    match result {
+        Ok(value) => Ok(build(value)),
+        Err(PasswordWorkError::Badarg) => Err(badarg()),
+        // Cancellation is normally observed by dropping the parked future, so
+        // this branch has no live caller. Keep a loud typed fallback for a
+        // cancellation that races with an explicit final poll.
+        Err(PasswordWorkError::Cancelled) => Err(rust_panic()),
+    }
+}
+
+fn run_password_work<T, Op, Build>(op: Op, build: Build) -> Result<NativeOutcome, Exception>
+where
+    T: Send + 'static,
+    Op: FnOnce(CancelToken) -> PasswordWork<T> + Send + 'static,
+    Build: FnOnce(T) -> Term + Send + 'static,
+{
+    dreamvm_resources::native_trap::trap_blocking_with(
+        op,
+        move |result| finish_password_work(result, build),
+        rust_panic_dead,
+    )
+}
+
+fn run_uninterruptible<T>(
+    cancel: CancelToken,
+    op: impl FnOnce() -> PasswordWork<T>,
+) -> PasswordWork<T> {
+    if cancel.is_cancelled() {
+        return Err(PasswordWorkError::Cancelled);
+    }
+    let result = op()?;
+    if cancel.is_cancelled() {
+        Err(PasswordWorkError::Cancelled)
+    } else {
+        Ok(result)
+    }
+}
+
+fn try_default_vec<T: Clone + Default>(len: usize) -> Result<Vec<T>, ()> {
+    try_default_vec_with(len, |values, additional| {
+        values.try_reserve_exact(additional).map_err(|_| ())
+    })
+}
+
+fn try_empty_vec<T>(capacity: usize) -> Result<Vec<T>, ()> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(capacity).map_err(|_| ())?;
+    Ok(values)
+}
+
+fn try_default_vec_with<T: Clone + Default>(
+    len: usize,
+    reserve: impl FnOnce(&mut Vec<T>, usize) -> Result<(), ()>,
+) -> Result<Vec<T>, ()> {
+    let mut values = Vec::new();
+    reserve(&mut values, len)?;
+    values.resize(len, T::default());
+    Ok(values)
+}
+
 // ---------------------------------------------------------------------------
 // Term marshalling helpers
 // ---------------------------------------------------------------------------
@@ -120,6 +202,7 @@ fn binary_bytes(term: &Term) -> Option<Vec<u8>> {
 /// not a proper list of integers in `0..=255`. Mirrors `enif_get_string`
 /// with `ERL_NIF_LATIN1`, which the bcrypt + argon2 NIFs use for their string
 /// arguments (the wrappers pass `:binary.bin_to_list/1` results).
+#[cfg(test)]
 fn charlist_bytes(term: &Term) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut cursor = term.clone();
@@ -137,6 +220,42 @@ fn charlist_bytes(term: &Term) -> Option<Vec<u8>> {
             _ => return None,
         }
     }
+}
+
+/// Read the fixed-buffer C strings used by the pinned password NIFs.
+///
+/// The package tests `enif_get_string` with `!`. A too-small buffer returns a
+/// negative truncation result, which C treats as success, so the observable
+/// contract is truncation to `capacity - 1`, not `badarg`. Embedded NUL also
+/// ends the C string.
+fn fixed_c_string(term: &Term, capacity: usize) -> Option<Vec<u8>> {
+    let limit = capacity.checked_sub(1)?;
+    let mut bytes = Vec::with_capacity(limit);
+    let mut cursor = term.clone();
+    loop {
+        match cursor.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(head, tail) => {
+                let byte = match head.view() {
+                    ReprView::Int(value) if (0..=255).contains(&value) => value as u8,
+                    _ => return None,
+                };
+                // `enif_get_string` validates and copies this one extra byte,
+                // replaces it with NUL, then returns immediately. It does not
+                // inspect the rest of an oversized list.
+                if bytes.len() == limit {
+                    break;
+                }
+                bytes.push(byte);
+                cursor = tail.clone();
+            }
+            _ => return None,
+        }
+    }
+    if let Some(nul) = bytes.iter().position(|byte| *byte == 0) {
+        bytes.truncate(nul);
+    }
+    Some(bytes)
 }
 
 /// Build a LATIN1 charlist (`[byte()]`) term from bytes. The bcrypt/argon2
@@ -199,16 +318,18 @@ pub fn bif_bcrypt_gensalt_nif_3(
 
     // C NIF clamps: <4 -> 4, >31 -> 31.
     let logr = log_rounds.clamp(4, 31);
-    // Minor is the ASCII byte for the version char ('a' = 97, 'b' = 98).
-    let minor_char = u8::try_from(minor).map_err(|_| badarg())?;
-    if minor_char != b'a' && minor_char != b'b' {
-        return Err(badarg());
-    }
+    // bcrypt_initsalt receives `(uint8_t)minor`, including values other than
+    // the usual wrapper-supplied `a` and `b`.
+    let minor_char = minor as u8;
 
     let b64 = bcrypt::BASE_64.encode(&csalt);
-    let salt = format!("$2{}${:02}${}", minor_char as char, logr, b64);
+    let mut salt = Vec::with_capacity(BCRYPT_SALTSPACE);
+    salt.extend_from_slice(b"$2");
+    salt.push(minor_char);
+    salt.extend_from_slice(format!("${logr:02}$").as_bytes());
+    salt.extend_from_slice(b64.as_bytes());
     debug_assert_eq!(salt.len(), BCRYPT_SALTSPACE);
-    Ok(Term::binary(salt.into_bytes()))
+    Ok(Term::binary(salt))
 }
 
 /// `Elixir.Bcrypt.Base:hash_nif/2`.
@@ -222,21 +343,29 @@ pub fn bif_bcrypt_gensalt_nif_3(
     arity = 2,
     cost = 100
 )]
-pub fn bif_bcrypt_hash_nif_2(password: Term, salt: Term) -> Result<Term, Exception> {
-    let password = charlist_bytes(&password).ok_or_else(badarg)?;
-    let salt = charlist_bytes(&salt).ok_or_else(badarg)?;
+pub fn bif_bcrypt_hash_nif_2(password: Term, salt: Term) -> Result<NativeOutcome, Exception> {
+    let password = fixed_c_string(&password, 256).ok_or_else(badarg)?;
+    let salt = fixed_c_string(&salt, 30).ok_or_else(badarg)?;
     let salt_str = std::str::from_utf8(&salt).map_err(|_| badarg())?;
 
     // Salt shape: "$2{minor}${NN}${22-char-b64}". Split into version + cost +
     // base64 salt and decode the 16-byte raw salt.
     let (minor_char, cost, raw_salt) = parse_bcrypt_salt(salt_str).ok_or_else(badarg)?;
-    let parts = bcrypt::hash_with_salt(&password, cost, raw_salt).map_err(|_| badarg())?;
     let version = if minor_char == b'a' {
         bcrypt::Version::TwoA
     } else {
         bcrypt::Version::TwoB
     };
-    Ok(Term::binary(parts.format_for_version(version).into_bytes()))
+    run_password_work(
+        move |cancel| {
+            run_uninterruptible(cancel, || {
+                bcrypt::hash_with_salt(&password, cost, raw_salt)
+                    .map(|parts| parts.format_for_version(version).into_bytes())
+                    .map_err(|_| PasswordWorkError::Badarg)
+            })
+        },
+        Term::binary,
+    )
 }
 
 /// `Elixir.Bcrypt.Base:checkpass_nif/2`.
@@ -250,14 +379,24 @@ pub fn bif_bcrypt_hash_nif_2(password: Term, salt: Term) -> Result<Term, Excepti
     arity = 2,
     cost = 100
 )]
-pub fn bif_bcrypt_checkpass_nif_2(password: Term, stored_hash: Term) -> Result<Term, Exception> {
-    let password = charlist_bytes(&password).ok_or_else(badarg)?;
-    let stored = charlist_bytes(&stored_hash).ok_or_else(badarg)?;
+pub fn bif_bcrypt_checkpass_nif_2(
+    password: Term,
+    stored_hash: Term,
+) -> Result<NativeOutcome, Exception> {
+    let password = fixed_c_string(&password, 256).ok_or_else(badarg)?;
+    let stored = fixed_c_string(&stored_hash, 61).ok_or_else(badarg)?;
     let stored_str = std::str::from_utf8(&stored).map_err(|_| badarg())?;
     // The C NIF returns -1 on any hash failure (e.g. malformed stored hash),
     // never raises; mirror that (a malformed stored hash is a non-match).
-    let matched = crate::verify_bcrypt(&password, stored_str).unwrap_or(false);
-    Ok(Term::int(if matched { 0 } else { -1 }))
+    let stored = stored_str.to_owned();
+    run_password_work(
+        move |cancel| {
+            run_uninterruptible(cancel, || {
+                Ok(crate::verify_bcrypt(&password, &stored).unwrap_or(false))
+            })
+        },
+        |matched| Term::int(if matched { 0 } else { -1 }),
+    )
 }
 
 /// Parse a 29-byte bcrypt salt string `$2{minor}${NN}${22-char-b64}` into
@@ -304,60 +443,152 @@ pub fn bif_argon2_hash_nif_10(
     salt: Term,
     raw: Term,
     hashlen: Term,
-    _encodedlen: Term,
+    encodedlen: Term,
     argon2_type: Term,
     version: Term,
-) -> Result<Term, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let t_cost = uint(&t_cost).ok_or_else(badarg)?;
     let m = uint(&m).ok_or_else(badarg)?;
     let parallelism = uint(&parallelism).ok_or_else(badarg)?;
     let password = binary_bytes(&password).ok_or_else(badarg)?;
     let salt = binary_bytes(&salt).ok_or_else(badarg)?;
     let raw = uint(&raw).ok_or_else(badarg)?;
-    let hashlen = uint(&hashlen).ok_or_else(badarg)? as usize;
+    let hashlen = uint(&hashlen).ok_or_else(badarg)?;
+    let encodedlen = uint(&encodedlen).ok_or_else(badarg)?;
     let type_int = uint(&argon2_type).ok_or_else(badarg)?;
     let version = uint(&version).ok_or_else(badarg)?;
 
-    // m_cost is 2^M KiB (the wrapper passes the log2 exponent).
-    let m_cost = 1u32.checked_shl(m).ok_or_else(badarg)?;
-    let algo = argon2_algo(type_int).ok_or_else(badarg)?;
-    let ver = if version == 0 {
-        Version::V0x13
+    // The C package computes this with a u32 shift. `wrapping_shl` reproduces
+    // the executable target's masked shift count without introducing a Rust
+    // debug-build panic for direct calls outside the wrapper's normal range.
+    let m_cost = 1u32.wrapping_shl(m);
+    let effective_version = if version == 0 {
+        ARGON2_VERSION_13
     } else {
-        argon2_version(version).ok_or_else(badarg)?
+        version
     };
-
-    let params = Params::new(m_cost, t_cost, parallelism, Some(hashlen)).map_err(|_| badarg())?;
-    let hasher = Argon2::new(algo, ver, params);
-
-    // Raw hash bytes (always computed; the wrapper selects which element to
-    // keep). `hash_password_into` produces exactly the raw output bytes.
-    let mut raw_out = vec![0u8; hashlen];
-    hasher
-        .hash_password_into(&password, &salt, &mut raw_out)
-        .map_err(|_| badarg())?;
-
-    // First tuple element: lowercase-hex of the raw hash, but ONLY when the
-    // wrapper asked for raw output (`Raw` truthy). The C NIF leaves the hash
-    // buffer uninitialised otherwise; the wrapper ignores it for format 0, so
-    // an empty charlist is the safe, deterministic stand-in.
-    let hash_elem = if raw != 0 {
-        charlist_of(hex_lower(&raw_out).as_bytes())
+    let validation = if !matches!(effective_version, 0x10 | ARGON2_VERSION_13) {
+        Some(ARGON2_INCORRECT_TYPE)
     } else {
-        Term::nil()
+        validate_argon2_hash(t_cost, m_cost, parallelism, salt.len(), hashlen, type_int)
     };
+    let algo = argon2_algo(type_int);
 
-    // Second tuple element: the PHC-encoded string, produced from the SAME raw
-    // salt so it round-trips with `:argon2_elixir` and C BEAM byte-for-byte.
-    // `hash_password` uses the hasher's configured algorithm/version/params.
-    let salt_b64 = SaltString::encode_b64(&salt).map_err(|_| badarg())?;
-    let encoded = hasher
-        .hash_password(&password, &salt_b64)
-        .map_err(|_| badarg())?
-        .to_string();
-    let encoded_elem = charlist_of(encoded.as_bytes());
+    run_password_work(
+        move |cancel| {
+            run_uninterruptible(cancel, || {
+                if let Some(code) = validation {
+                    return Ok(Argon2HashOutcome::Error(code));
+                }
+                let algo = algo.expect("validated Argon2 type");
+                let ver = if effective_version == 0x10 {
+                    Version::V0x10
+                } else {
+                    Version::V0x13
+                };
+                let params = Params::new(m_cost, t_cost, parallelism, Some(hashlen as usize))
+                    .expect("reference-compatible Argon2 params were validated");
+                let block_count = params.block_count();
+                let hasher = Argon2::new(algo, ver, params);
+                let mut raw_out = match try_default_vec(hashlen as usize) {
+                    Ok(output) => output,
+                    Err(()) => {
+                        return Ok(Argon2HashOutcome::Error(ARGON2_MEMORY_ALLOCATION_ERROR));
+                    }
+                };
+                let mut memory = match try_default_vec::<Block>(block_count) {
+                    Ok(memory) => memory,
+                    Err(()) => {
+                        return Ok(Argon2HashOutcome::Error(ARGON2_MEMORY_ALLOCATION_ERROR));
+                    }
+                };
+                if let Err(error) = hasher.hash_password_into_with_memory(
+                    &password,
+                    &salt,
+                    &mut raw_out,
+                    &mut memory,
+                ) {
+                    return Ok(Argon2HashOutcome::Error(argon2_compute_error(error)));
+                }
 
-    Ok(Term::tuple(vec![hash_elem, encoded_elem]))
+                let encoded = if encodedlen == 0 {
+                    Vec::new()
+                } else {
+                    let salt_b64 = match encode_argon2_base64(&salt) {
+                        Ok(encoded) => encoded,
+                        Err(code) => return Ok(Argon2HashOutcome::Error(code)),
+                    };
+                    let hash_b64 = match encode_argon2_base64(&raw_out) {
+                        Ok(encoded) => encoded,
+                        Err(code) => return Ok(Argon2HashOutcome::Error(code)),
+                    };
+                    let prefix = format!(
+                        "${}$v={}$m={},t={},p={}$",
+                        algo.ident(),
+                        effective_version,
+                        m_cost,
+                        t_cost,
+                        parallelism,
+                    );
+                    let required = prefix
+                        .len()
+                        .saturating_add(salt_b64.len())
+                        .saturating_add(1)
+                        .saturating_add(hash_b64.len())
+                        .saturating_add(1);
+                    if required > encodedlen as usize {
+                        return Ok(Argon2HashOutcome::Error(ARGON2_ENCODING_FAIL));
+                    }
+                    let mut encoded = match try_empty_vec(encodedlen as usize) {
+                        Ok(encoded) => encoded,
+                        Err(()) => {
+                            return Ok(Argon2HashOutcome::Error(ARGON2_MEMORY_ALLOCATION_ERROR));
+                        }
+                    };
+                    encoded.extend_from_slice(prefix.as_bytes());
+                    encoded.extend_from_slice(&salt_b64);
+                    encoded.push(b'$');
+                    encoded.extend_from_slice(&hash_b64);
+                    encoded
+                };
+
+                let raw_hex = if raw != 0 {
+                    match hex_lower(&raw_out) {
+                        Ok(hex) => Some(hex),
+                        Err(()) => {
+                            return Ok(Argon2HashOutcome::Error(ARGON2_MEMORY_ALLOCATION_ERROR));
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok(Argon2HashOutcome::Success(Argon2HashResult {
+                    raw_hex,
+                    encoded,
+                }))
+            })
+        },
+        |outcome| match outcome {
+            Argon2HashOutcome::Success(result) => {
+                let hash_elem = result
+                    .raw_hex
+                    .as_deref()
+                    .map_or_else(Term::nil, charlist_of);
+                Term::tuple(vec![hash_elem, charlist_of(&result.encoded)])
+            }
+            Argon2HashOutcome::Error(code) => Term::int(code),
+        },
+    )
+}
+
+enum Argon2HashOutcome {
+    Success(Argon2HashResult),
+    Error(i64),
+}
+
+struct Argon2HashResult {
+    raw_hex: Option<Vec<u8>>,
+    encoded: Vec<u8>,
 }
 
 /// `Elixir.Argon2.Base:verify_nif/3`.
@@ -374,31 +605,270 @@ pub fn bif_argon2_hash_nif_10(
 pub fn bif_argon2_verify_nif_3(
     stored_hash: Term,
     password: Term,
-    _argon2_type: Term,
-) -> Result<Term, Exception> {
-    let stored = charlist_bytes(&stored_hash).ok_or_else(badarg)?;
-    let stored_str = std::str::from_utf8(&stored).map_err(|_| badarg())?;
+    argon2_type: Term,
+) -> Result<NativeOutcome, Exception> {
+    let stored = fixed_c_string(&stored_hash, 1024).ok_or_else(badarg)?;
     let password = binary_bytes(&password).ok_or_else(badarg)?;
-    // `verify_argon2id` parses the PHC string (which carries the variant) and
-    // verifies; the RustCrypto verifier dispatches on the parsed ident, so the
-    // explicit Type arg is advisory (the C NIF also derives params from the
-    // encoded string). A malformed stored hash is a non-match, not a raise.
-    let matched = crate::verify_argon2id(&password, stored_str).unwrap_or(false);
-    Ok(Term::int(if matched { 0 } else { ARGON2_VERIFY_MISMATCH }))
+    let type_int = uint(&argon2_type).ok_or_else(badarg)?;
+    let algo = match argon2_algo(type_int) {
+        Some(algo) => algo,
+        None => return Ok(NativeOutcome::Return(Term::int(ARGON2_INCORRECT_TYPE))),
+    };
+    let stored = match String::from_utf8(stored) {
+        Ok(stored) => stored,
+        Err(_) => return Ok(NativeOutcome::Return(Term::int(ARGON2_DECODING_FAIL))),
+    };
+    run_password_work(
+        move |cancel| {
+            run_uninterruptible(cancel, || {
+                let parsed = match parse_argon2_phc(&stored, algo, password.len()) {
+                    Ok(parsed) => parsed,
+                    Err(code) => return Ok(code),
+                };
+                let params = Params::new(
+                    parsed.m_cost,
+                    parsed.t_cost,
+                    parsed.parallelism,
+                    Some(parsed.expected.len()),
+                )
+                .expect("reference-compatible Argon2 PHC params were validated");
+                let block_count = params.block_count();
+                let version = if parsed.version == 0x10 {
+                    Version::V0x10
+                } else {
+                    Version::V0x13
+                };
+                let hasher = Argon2::new(algo, version, params);
+                let mut computed = match try_default_vec(parsed.expected.len()) {
+                    Ok(output) => output,
+                    Err(()) => return Ok(ARGON2_MEMORY_ALLOCATION_ERROR),
+                };
+                let mut memory = match try_default_vec::<Block>(block_count) {
+                    Ok(memory) => memory,
+                    Err(()) => return Ok(ARGON2_MEMORY_ALLOCATION_ERROR),
+                };
+                if let Err(error) = hasher.hash_password_into_with_memory(
+                    &password,
+                    &parsed.salt,
+                    &mut computed,
+                    &mut memory,
+                ) {
+                    return Ok(argon2_compute_error(error));
+                }
+                Ok(if constant_time_eq(&computed, &parsed.expected) {
+                    0
+                } else {
+                    ARGON2_VERIFY_MISMATCH
+                })
+            })
+        },
+        Term::int,
+    )
 }
 
+/// Error codes from the argon2 reference enum used by `argon2_elixir`.
+const ARGON2_OUTPUT_TOO_SHORT: i64 = -2;
+const ARGON2_OUTPUT_TOO_LONG: i64 = -3;
+const ARGON2_SALT_TOO_SHORT: i64 = -6;
+const ARGON2_SALT_TOO_LONG: i64 = -7;
+const ARGON2_TIME_TOO_SMALL: i64 = -12;
+const ARGON2_MEMORY_TOO_LITTLE: i64 = -14;
+const ARGON2_LANES_TOO_FEW: i64 = -16;
+const ARGON2_LANES_TOO_MANY: i64 = -17;
+const ARGON2_MEMORY_ALLOCATION_ERROR: i64 = -22;
+const ARGON2_INCORRECT_TYPE: i64 = -26;
+const ARGON2_ENCODING_FAIL: i64 = -31;
+const ARGON2_DECODING_FAIL: i64 = -32;
 /// `ARGON2_VERIFY_MISMATCH` error code from the argon2 reference enum.
 const ARGON2_VERIFY_MISMATCH: i64 = -35;
+
+fn validate_argon2_hash(
+    t_cost: u32,
+    m_cost: u32,
+    parallelism: u32,
+    salt_len: usize,
+    hash_len: u32,
+    type_int: u32,
+) -> Option<i64> {
+    if hash_len < Params::MIN_OUTPUT_LEN as u32 {
+        return Some(ARGON2_OUTPUT_TOO_SHORT);
+    }
+    if salt_len < 8 {
+        return Some(ARGON2_SALT_TOO_SHORT);
+    }
+    if m_cost < Params::MIN_M_COST || m_cost < parallelism.wrapping_mul(8) {
+        return Some(ARGON2_MEMORY_TOO_LITTLE);
+    }
+    if t_cost == 0 {
+        return Some(ARGON2_TIME_TOO_SMALL);
+    }
+    if parallelism == 0 {
+        return Some(ARGON2_LANES_TOO_FEW);
+    }
+    if parallelism > Params::MAX_P_COST {
+        return Some(ARGON2_LANES_TOO_MANY);
+    }
+    if argon2_algo(type_int).is_none() {
+        return Some(ARGON2_INCORRECT_TYPE);
+    }
+    None
+}
+
+struct ParsedArgon2Phc {
+    version: u32,
+    m_cost: u32,
+    t_cost: u32,
+    parallelism: u32,
+    salt: Vec<u8>,
+    expected: Vec<u8>,
+}
+
+fn parse_argon2_phc(
+    encoded: &str,
+    algorithm: Algorithm,
+    password_len: usize,
+) -> Result<ParsedArgon2Phc, i64> {
+    let fields: Vec<&str> = encoded.split('$').collect();
+    if fields.first() != Some(&"") {
+        return Err(ARGON2_DECODING_FAIL);
+    }
+    let expected_ident = match algorithm {
+        Algorithm::Argon2d => "argon2d",
+        Algorithm::Argon2i => "argon2i",
+        Algorithm::Argon2id => "argon2id",
+    };
+    if fields.get(1) != Some(&expected_ident) {
+        return Err(ARGON2_DECODING_FAIL);
+    }
+
+    let (version, params_index, salt_index, hash_index) = match fields.as_slice() {
+        [_, _, version, _, _, _] if version.starts_with("v=") => {
+            (parse_argon2_decimal(&version[2..])?, 3, 4, 5)
+        }
+        [_, _, _, _, _] => (0x10, 2, 3, 4),
+        _ => return Err(ARGON2_DECODING_FAIL),
+    };
+    if !matches!(version, 0x10 | ARGON2_VERSION_13) {
+        return Err(ARGON2_INCORRECT_TYPE);
+    }
+    let mut params = fields[params_index].split(',');
+    let m_cost = parse_argon2_parameter(params.next(), "m=")?;
+    let t_cost = parse_argon2_parameter(params.next(), "t=")?;
+    let parallelism = parse_argon2_parameter(params.next(), "p=")?;
+    if params.next().is_some() {
+        return Err(ARGON2_DECODING_FAIL);
+    }
+
+    let salt = decode_argon2_base64(fields[salt_index])?;
+    let expected = decode_argon2_base64(fields[hash_index])?;
+    if password_len > u32::MAX as usize {
+        return Err(-5);
+    }
+    if let Some(code) = validate_argon2_hash(
+        t_cost,
+        m_cost,
+        parallelism,
+        salt.len(),
+        u32::try_from(expected.len()).map_err(|_| ARGON2_OUTPUT_TOO_LONG)?,
+        algorithm as u32,
+    ) {
+        return Err(code);
+    }
+
+    Ok(ParsedArgon2Phc {
+        version,
+        m_cost,
+        t_cost,
+        parallelism,
+        salt,
+        expected,
+    })
+}
+
+fn parse_argon2_parameter(field: Option<&str>, prefix: &str) -> Result<u32, i64> {
+    let field = field
+        .and_then(|field| field.strip_prefix(prefix))
+        .ok_or(ARGON2_DECODING_FAIL)?;
+    parse_argon2_decimal(field)
+}
+
+fn parse_argon2_decimal(value: &str) -> Result<u32, i64> {
+    if value.is_empty() || (value.starts_with('0') && value.len() != 1) {
+        return Err(ARGON2_DECODING_FAIL);
+    }
+    value.parse().map_err(|_| ARGON2_DECODING_FAIL)
+}
+
+fn decode_argon2_base64(value: &str) -> Result<Vec<u8>, i64> {
+    let capacity = value
+        .len()
+        .checked_mul(3)
+        .and_then(|len| len.checked_div(4))
+        .and_then(|len| len.checked_add(3))
+        .ok_or(ARGON2_MEMORY_ALLOCATION_ERROR)?;
+    let mut decoded = try_default_vec(capacity).map_err(|()| ARGON2_MEMORY_ALLOCATION_ERROR)?;
+    let length = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode_slice(value, &mut decoded)
+        .map_err(|_| ARGON2_DECODING_FAIL)?;
+    decoded.truncate(length);
+    Ok(decoded)
+}
+
+fn encode_argon2_base64(value: &[u8]) -> Result<Vec<u8>, i64> {
+    let capacity = value
+        .len()
+        .checked_add(2)
+        .and_then(|len| len.checked_div(3))
+        .and_then(|len| len.checked_mul(4))
+        .ok_or(ARGON2_MEMORY_ALLOCATION_ERROR)?;
+    let mut encoded = try_default_vec(capacity).map_err(|()| ARGON2_MEMORY_ALLOCATION_ERROR)?;
+    let length = base64::engine::general_purpose::STANDARD_NO_PAD
+        .encode_slice(value, &mut encoded)
+        .map_err(|_| ARGON2_ENCODING_FAIL)?;
+    encoded.truncate(length);
+    Ok(encoded)
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0_u8, |difference, (left, right)| {
+            difference | (left ^ right)
+        })
+        == 0
+}
+
+fn argon2_compute_error(error: argon2::Error) -> i64 {
+    match error {
+        argon2::Error::MemoryTooLittle => ARGON2_MEMORY_TOO_LITTLE,
+        argon2::Error::MemoryTooMuch => -15,
+        argon2::Error::OutputTooShort => ARGON2_OUTPUT_TOO_SHORT,
+        argon2::Error::OutputTooLong => ARGON2_OUTPUT_TOO_LONG,
+        argon2::Error::PwdTooLong => -5,
+        argon2::Error::SaltTooShort => ARGON2_SALT_TOO_SHORT,
+        argon2::Error::SaltTooLong => ARGON2_SALT_TOO_LONG,
+        argon2::Error::ThreadsTooFew => -28,
+        argon2::Error::ThreadsTooMany => -29,
+        argon2::Error::TimeTooSmall => ARGON2_TIME_TOO_SMALL,
+        argon2::Error::AlgorithmInvalid => ARGON2_INCORRECT_TYPE,
+        // These cannot arise from the package-facing context, which supplies
+        // no secret, associated data, or key id.
+        _ => ARGON2_MEMORY_ALLOCATION_ERROR,
+    }
+}
 
 /// `Elixir.Argon2.Base:error_nif/1`.
 ///
 /// `error_nif(ErrorCode::int) -> charlist`. Maps the argon2 error code to its
-/// reference message string. Only the codes DREAM's native path can produce
-/// are mapped specifically; others get a generic message (the wrapper only
-/// calls this to `raise ArgumentError` with the text).
+/// reference message string.
 #[dreamvm_bif_macro::bif(module = "Elixir.Argon2.Base", name = "error_nif", arity = 1, cost = 5)]
 pub fn bif_argon2_error_nif_1(error_code: Term) -> Result<Term, Exception> {
-    let code = int(&error_code).ok_or_else(badarg)?;
+    let code = int(&error_code)
+        .filter(|code| (i32::MIN as i64..=i32::MAX as i64).contains(code))
+        .ok_or_else(badarg)?;
     let msg = argon2_error_message(code);
     Ok(charlist_of(msg.as_bytes()))
 }
@@ -445,26 +915,20 @@ fn argon2_algo(type_int: u32) -> Option<Algorithm> {
     }
 }
 
-fn argon2_version(v: u32) -> Option<Version> {
-    match v {
-        0x10 => Some(Version::V0x10),
-        ARGON2_VERSION_13 => Some(Version::V0x13),
-        _ => None,
-    }
-}
+fn hex_lower(bytes: &[u8]) -> Result<Vec<u8>, ()> {
+    use std::fmt::Write;
 
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
+    let capacity = bytes.len().checked_mul(2).ok_or(())?;
+    let mut s = String::from_utf8(try_empty_vec(capacity)?).expect("empty UTF-8 string");
     for b in bytes {
-        s.push_str(&format!("{b:02x}"));
+        write!(&mut s, "{b:02x}").expect("writing to a String cannot fail");
     }
-    s
+    Ok(s.into_bytes())
 }
 
 /// Compute the encoded PHC string length, mirroring the argon2 reference
-/// `argon2_encodedlen`:
-///   strlen("$argon2id$v=") + ... numeric fields ... + b64len(saltlen)
-///   + b64len(hashlen) + null. We compute the exact PHC string length here.
+/// `argon2_encodedlen`. It combines the fixed PHC fields, decimal parameters,
+/// base64 salt and hash lengths, and the trailing NUL required by the C buffer.
 fn argon2_encodedlen(
     t_cost: u32,
     m_cost: u32,
@@ -514,16 +978,48 @@ fn argon2_encodedlen(
         + b64len(saltlen)
         + 1
         + b64len(hashlen)
+        + 1 // trailing NUL in argon2_encodedlen's C buffer size
 }
 
-/// argon2 reference error messages (`argon2_error_message`), subset DREAM can
-/// produce or that a caller might pass back through `error_nif`.
+/// Complete argon2 reference error-message table (`argon2_error_message`).
 fn argon2_error_message(code: i64) -> &'static str {
     match code {
         0 => "OK",
-        -35 => "The password does not match the supplied hash",
-        -32 => "Output pointer is NULL",
+        -1 => "Output pointer is NULL",
+        -2 => "Output is too short",
+        -3 => "Output is too long",
+        -4 => "Password is too short",
+        -5 => "Password is too long",
+        -6 => "Salt is too short",
+        -7 => "Salt is too long",
+        -8 => "Associated data is too short",
+        -9 => "Associated data is too long",
+        -10 => "Secret is too short",
+        -11 => "Secret is too long",
+        -12 => "Time cost is too small",
+        -13 => "Time cost is too large",
+        -14 => "Memory cost is too small",
+        -15 => "Memory cost is too large",
+        -16 => "Too few lanes",
+        -17 => "Too many lanes",
+        -18 => "Password pointer is NULL, but password length is not 0",
+        -19 => "Salt pointer is NULL, but salt length is not 0",
+        -20 => "Secret pointer is NULL, but secret length is not 0",
+        -21 => "Associated data pointer is NULL, but ad length is not 0",
         -22 => "Memory allocation error",
+        -23 => "The free memory callback is NULL",
+        -24 => "The allocate memory callback is NULL",
+        -25 => "Argon2_Context context is NULL",
+        -26 => "There is no such version of Argon2",
+        -27 => "Output pointer mismatch",
+        -28 => "Not enough threads",
+        -29 => "Too many threads",
+        -30 => "Missing arguments",
+        -31 => "Encoding failed",
+        -32 => "Decoding failed",
+        -33 => "Threading failure",
+        -34 => "Some of encoded parameters are too long or too short",
+        -35 => "The password does not match the supplied hash",
         _ => "Unknown error code",
     }
 }
@@ -534,6 +1030,13 @@ mod tests {
 
     fn cl(s: &[u8]) -> Term {
         charlist_of(s)
+    }
+
+    fn returned(outcome: NativeOutcome) -> Term {
+        match outcome {
+            NativeOutcome::Return(term) => term,
+            other => panic!("off-slot password call must return directly, got {other:?}"),
+        }
     }
 
     // -- term helpers -------------------------------------------------------
@@ -551,6 +1054,40 @@ mod tests {
         assert!(charlist_bytes(&t).is_none());
     }
 
+    #[test]
+    fn fixed_c_string_stops_only_after_a_valid_overflow_byte() {
+        let bad_tail = Term::atom(Atom::from_utf8(b"bad_tail").expect("atom"));
+        let oversized = Term::cons(
+            Term::int(1),
+            Term::cons(
+                Term::int(2),
+                Term::cons(Term::int(3), Term::cons(Term::int(4), bad_tail.clone())),
+            ),
+        );
+        assert_eq!(fixed_c_string(&oversized, 4), Some(vec![1, 2, 3]));
+
+        let invalid_overflow = Term::cons(
+            Term::int(1),
+            Term::cons(
+                Term::int(2),
+                Term::cons(Term::int(3), Term::cons(bad_tail.clone(), Term::nil())),
+            ),
+        );
+        assert_eq!(fixed_c_string(&invalid_overflow, 4), None);
+
+        let improper_at_limit = Term::cons(
+            Term::int(1),
+            Term::cons(Term::int(2), Term::cons(Term::int(3), bad_tail)),
+        );
+        assert_eq!(fixed_c_string(&improper_at_limit, 4), None);
+    }
+
+    #[test]
+    fn fallible_argon2_buffer_helper_surfaces_reservation_failure() {
+        let result = try_default_vec_with::<Block>(8, |_values, _additional| Err(()));
+        assert!(result.is_err());
+    }
+
     // -- bcrypt -------------------------------------------------------------
 
     #[test]
@@ -564,17 +1101,21 @@ mod tests {
         assert!(salt_bytes.starts_with(b"$2b$04$"));
 
         // hash_nif takes charlists for password + salt.
-        let hash_term =
-            bif_bcrypt_hash_nif_2_inner(cl(b"password"), charlist_of(&salt_bytes)).unwrap();
+        let hash_term = returned(
+            bif_bcrypt_hash_nif_2_inner(cl(b"password"), charlist_of(&salt_bytes)).unwrap(),
+        );
         let hash_bytes = binary_bytes(&hash_term).unwrap();
         assert_eq!(hash_bytes.len(), 60, "bcrypt hash must be 60 bytes");
         assert!(hash_bytes.starts_with(b"$2b$04$"));
 
         // checkpass_nif: correct password -> 0, wrong -> -1.
-        let ok =
-            bif_bcrypt_checkpass_nif_2_inner(cl(b"password"), charlist_of(&hash_bytes)).unwrap();
+        let ok = returned(
+            bif_bcrypt_checkpass_nif_2_inner(cl(b"password"), charlist_of(&hash_bytes)).unwrap(),
+        );
         assert_eq!(int(&ok).unwrap(), 0);
-        let bad = bif_bcrypt_checkpass_nif_2_inner(cl(b"wrong"), charlist_of(&hash_bytes)).unwrap();
+        let bad = returned(
+            bif_bcrypt_checkpass_nif_2_inner(cl(b"wrong"), charlist_of(&hash_bytes)).unwrap(),
+        );
         assert_eq!(int(&bad).unwrap(), -1);
     }
 
@@ -587,10 +1128,30 @@ mod tests {
     }
 
     #[test]
+    fn bcrypt_fixed_buffers_truncate_like_the_pinned_c_nif() {
+        let csalt = Term::binary(vec![0x42; 16]);
+        let cast_minor = bif_bcrypt_gensalt_nif_3_inner(csalt, Term::int(4), Term::int(353))
+            .expect("uint minor is cast to uint8");
+        assert!(binary_bytes(&cast_minor).unwrap().starts_with(b"$2a$04$"));
+
+        let salt = b"$2b$04$OiHAOiHAOiHAOiHAOiHAOe";
+        let mut extended_salt = salt.to_vec();
+        extended_salt.extend_from_slice(b"trailing");
+        let expected =
+            returned(bif_bcrypt_hash_nif_2_inner(cl(b"password"), charlist_of(salt)).unwrap());
+        let truncated = returned(
+            bif_bcrypt_hash_nif_2_inner(cl(b"password"), charlist_of(&extended_salt)).unwrap(),
+        );
+        assert_eq!(truncated, expected);
+    }
+
+    #[test]
     fn bcrypt_checkpass_known_2a_hash() {
         // Known $2a$ hash from the bcrypt crate test suite: password "password".
         let known = b"$2a$04$UuTkLRZZ6QofpDOlMz32MuuxEHA43WOemOYHPz6.SjsVsyO1tDU96";
-        let ok = bif_bcrypt_checkpass_nif_2_inner(cl(b"password"), charlist_of(known)).unwrap();
+        let ok = returned(
+            bif_bcrypt_checkpass_nif_2_inner(cl(b"password"), charlist_of(known)).unwrap(),
+        );
         assert_eq!(int(&ok).unwrap(), 0);
     }
 
@@ -599,20 +1160,22 @@ mod tests {
     #[test]
     fn argon2_hash_nif_encoded_round_trips_with_verify() {
         // t=1, m=8 (256 KiB), p=1, type=2 (Argon2id), version 0 -> 0x13.
-        // raw=0 (encoded format), hashlen=32, encodedlen ignored.
-        let result = bif_argon2_hash_nif_10_inner(
-            Term::int(1),
-            Term::int(8),
-            Term::int(1),
-            Term::binary(b"password".to_vec()),
-            Term::binary(b"somesalt16bytes!".to_vec()),
-            Term::int(0),
-            Term::int(32),
-            Term::int(0),
-            Term::int(2),
-            Term::int(0),
-        )
-        .unwrap();
+        // raw=0 (encoded format), hashlen=32, encodedlen includes the C NUL.
+        let result = returned(
+            bif_argon2_hash_nif_10_inner(
+                Term::int(1),
+                Term::int(8),
+                Term::int(1),
+                Term::binary(b"password".to_vec()),
+                Term::binary(b"somesalt16bytes!".to_vec()),
+                Term::int(0),
+                Term::int(32),
+                Term::int(96),
+                Term::int(2),
+                Term::int(0),
+            )
+            .unwrap(),
+        );
         let elems = match result.view() {
             ReprView::Tuple(t) => t.to_vec(),
             _ => panic!("expected a 2-tuple"),
@@ -626,38 +1189,44 @@ mod tests {
         );
 
         // verify_nif: correct -> 0, wrong -> -35.
-        let ok = bif_argon2_verify_nif_3_inner(
-            charlist_of(&encoded),
-            Term::binary(b"password".to_vec()),
-            Term::int(2),
-        )
-        .unwrap();
+        let ok = returned(
+            bif_argon2_verify_nif_3_inner(
+                charlist_of(&encoded),
+                Term::binary(b"password".to_vec()),
+                Term::int(2),
+            )
+            .unwrap(),
+        );
         assert_eq!(int(&ok).unwrap(), 0);
-        let bad = bif_argon2_verify_nif_3_inner(
-            charlist_of(&encoded),
-            Term::binary(b"wrong".to_vec()),
-            Term::int(2),
-        )
-        .unwrap();
+        let bad = returned(
+            bif_argon2_verify_nif_3_inner(
+                charlist_of(&encoded),
+                Term::binary(b"wrong".to_vec()),
+                Term::int(2),
+            )
+            .unwrap(),
+        );
         assert_eq!(int(&bad).unwrap(), ARGON2_VERIFY_MISMATCH);
     }
 
     #[test]
     fn argon2_hash_nif_raw_format_returns_hex() {
         // raw=1 -> first element is lowercase-hex of the 32-byte raw hash.
-        let result = bif_argon2_hash_nif_10_inner(
-            Term::int(1),
-            Term::int(8),
-            Term::int(1),
-            Term::binary(b"password".to_vec()),
-            Term::binary(b"somesalt16bytes!".to_vec()),
-            Term::int(1),
-            Term::int(32),
-            Term::int(0),
-            Term::int(2),
-            Term::int(0),
-        )
-        .unwrap();
+        let result = returned(
+            bif_argon2_hash_nif_10_inner(
+                Term::int(1),
+                Term::int(8),
+                Term::int(1),
+                Term::binary(b"password".to_vec()),
+                Term::binary(b"somesalt16bytes!".to_vec()),
+                Term::int(1),
+                Term::int(32),
+                Term::int(0),
+                Term::int(2),
+                Term::int(0),
+            )
+            .unwrap(),
+        );
         let elems = match result.view() {
             ReprView::Tuple(t) => t.to_vec(),
             _ => panic!("expected a 2-tuple"),
@@ -665,6 +1234,28 @@ mod tests {
         let hex = charlist_bytes(&elems[0]).unwrap();
         assert_eq!(hex.len(), 64, "32-byte hash -> 64 hex chars");
         assert!(hex.iter().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn unsupported_raw_argon2_version_is_a_loud_temporary_divergence() {
+        // The reference accepts v=17, but RustCrypto's public model is closed
+        // over v=16 and v=19. Keep this explicit until the backlog item lands.
+        let result = returned(
+            bif_argon2_hash_nif_10_inner(
+                Term::int(1),
+                Term::int(8),
+                Term::int(1),
+                Term::binary(b"password".to_vec()),
+                Term::binary(b"0123456789abcdef".to_vec()),
+                Term::int(0),
+                Term::int(32),
+                Term::int(96),
+                Term::int(2),
+                Term::int(17),
+            )
+            .unwrap(),
+        );
+        assert_eq!(int(&result), Some(ARGON2_INCORRECT_TYPE));
     }
 
     #[test]
@@ -681,40 +1272,77 @@ mod tests {
         .unwrap();
         let reported = int(&len_term).unwrap() as usize;
 
-        let result = bif_argon2_hash_nif_10_inner(
-            Term::int(1),
-            Term::int(8),
-            Term::int(1),
-            Term::binary(b"password".to_vec()),
-            Term::binary(b"0123456789abcdef".to_vec()),
-            Term::int(0),
-            Term::int(32),
-            Term::int(reported as i64),
-            Term::int(2),
-            Term::int(0),
-        )
-        .unwrap();
+        let result = returned(
+            bif_argon2_hash_nif_10_inner(
+                Term::int(1),
+                Term::int(8),
+                Term::int(1),
+                Term::binary(b"password".to_vec()),
+                Term::binary(b"0123456789abcdef".to_vec()),
+                Term::int(0),
+                Term::int(32),
+                Term::int(reported as i64),
+                Term::int(2),
+                Term::int(0),
+            )
+            .unwrap(),
+        );
         let elems = match result.view() {
             ReprView::Tuple(t) => t.to_vec(),
             _ => panic!("expected a 2-tuple"),
         };
         let encoded = charlist_bytes(&elems[1]).unwrap();
-        // The reference's argon2_encodedlen includes the NUL terminator; the
-        // PHC string itself is one shorter. Assert the encoding fits.
-        assert!(
-            encoded.len() == reported || encoded.len() + 1 == reported,
-            "encodedlen {reported} vs actual {} -- off by more than the NUL",
-            encoded.len()
+        assert_eq!(
+            encoded.len() + 1,
+            reported,
+            "argon2_encodedlen includes the C string's trailing NUL"
         );
     }
 
     #[test]
-    fn argon2_error_nif_known_codes() {
-        let m = bif_argon2_error_nif_1_inner(Term::int(-35)).unwrap();
-        let msg = charlist_bytes(&m).unwrap();
-        assert_eq!(
-            msg,
-            b"The password does not match the supplied hash".to_vec()
-        );
+    fn argon2_error_nif_matches_the_complete_reference_table() {
+        let expected = [
+            "OK",
+            "Output pointer is NULL",
+            "Output is too short",
+            "Output is too long",
+            "Password is too short",
+            "Password is too long",
+            "Salt is too short",
+            "Salt is too long",
+            "Associated data is too short",
+            "Associated data is too long",
+            "Secret is too short",
+            "Secret is too long",
+            "Time cost is too small",
+            "Time cost is too large",
+            "Memory cost is too small",
+            "Memory cost is too large",
+            "Too few lanes",
+            "Too many lanes",
+            "Password pointer is NULL, but password length is not 0",
+            "Salt pointer is NULL, but salt length is not 0",
+            "Secret pointer is NULL, but secret length is not 0",
+            "Associated data pointer is NULL, but ad length is not 0",
+            "Memory allocation error",
+            "The free memory callback is NULL",
+            "The allocate memory callback is NULL",
+            "Argon2_Context context is NULL",
+            "There is no such version of Argon2",
+            "Output pointer mismatch",
+            "Not enough threads",
+            "Too many threads",
+            "Missing arguments",
+            "Encoding failed",
+            "Decoding failed",
+            "Threading failure",
+            "Some of encoded parameters are too long or too short",
+            "The password does not match the supplied hash",
+        ];
+        for (magnitude, expected) in expected.iter().enumerate() {
+            let code = -(magnitude as i64);
+            let term = bif_argon2_error_nif_1_inner(Term::int(code)).unwrap();
+            assert_eq!(charlist_bytes(&term).unwrap(), expected.as_bytes());
+        }
     }
 }

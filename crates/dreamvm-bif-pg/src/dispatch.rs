@@ -31,7 +31,8 @@
 //! Each pg BIF is a genuine async RPC -- the underlying `PgScope` methods
 //! drive a real network round-trip over the distribution connection.
 //! `PgBifDispatch::dispatch` returns `Result<NativeOutcome, Exception>`, and the
-//! RPC routes through the shared [`dreamvm_bif_inet::trap_future_with`] seam
+//! RPC routes through the shared
+//! [`dreamvm_resources::native_trap::trap_future_with`] seam
 //! (the trap-completion and wake path also used by
 //! the socket and file BIFs):
 //!
@@ -188,7 +189,7 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
         // built in the `build` closure -- which the shared helper runs at resume,
         // in-slot, on the resuming process's `Region` -- so the list is
         // GC-reclaimable rather than off-slot immortal `Box`-RAII.
-        dreamvm_bif_inet::trap_future_with(
+        dreamvm_resources::native_trap::trap_future_with(
             async move { scope.which_groups(scope_atom).await },
             move |res| {
                 res.map_err(|e| PgBifError::Client(e).into_exception())
@@ -225,9 +226,9 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
 
         let scope = Arc::clone(&self.scope);
 
-        // Split the RPC from the pid-list BUILD (#53): `etf_pids_to_dream_list`'s
+        // Split the RPC from pid-list construction: `etf_pids_to_dream_list`'s
         // cons spine is built in-slot at resume (see `bif_which_groups`).
-        dreamvm_bif_inet::trap_future_with(
+        dreamvm_resources::native_trap::trap_future_with(
             async move { scope.get_members(scope_atom, group_etf).await },
             move |res| {
                 res.map(etf_pids_to_dream_list)
@@ -259,8 +260,9 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
 
         let scope = Arc::clone(&self.scope);
 
-        // Split the RPC from the pid-list BUILD (#53): in-slot cons at resume.
-        dreamvm_bif_inet::trap_future_with(
+        // Split the RPC from pid-list construction so consing happens in-slot
+        // at resume.
+        dreamvm_resources::native_trap::trap_future_with(
             async move { scope.get_local_members(scope_atom, group_etf).await },
             move |res| {
                 res.map(etf_pids_to_dream_list)
@@ -276,7 +278,7 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
 // ---------------------------------------------------------------------------
 
 /// The `dead` arm for pg RPC traps handed to
-/// [`dreamvm_bif_inet::trap_future_with`]: a spawned task that ends without
+/// [`dreamvm_resources::native_trap::trap_future_with`]: a spawned task that ends without
 /// filling its result slot (panic / abort) surfaces `badarg` rather than
 /// leaking a wedged process -- matching the pre-consolidation `JoinError` arm.
 ///

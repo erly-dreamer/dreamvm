@@ -272,10 +272,13 @@ first, and then rebuild DREAM against the result.
   until a mature runtime-sized constant-time Rust modular-exponentiation
   backend exists. Keep SLH-DSA under its separate dependency trigger and the
   optional-backend boundary established by ADRs 0026 and 0027.
-- **Password hashing fairness.** Move bcrypt, Argon2, and scrypt-compatible
-  hashing and verification to dirty CPU work or a trap. Add ticker-progress
-  and output differentials. Check whether `Argon2.Base:hash_nif/10` performs
-  the hash twice and reuse raw output only if PHC formatting stays byte-identical.
+- **Argon2 direct-MFA version edge.** The reference C NIF accepts any `u32`
+  version and includes it in the Argon2 initial hash. RustCrypto 0.5 models
+  only versions 16 and 19. DREAM is exact for those versions (the package
+  wrapper normalizes to 19) and temporarily returns `-26` for other version
+  integers. Revisit when the backend can represent a raw reference version;
+  do not fork or locally reimplement Argon2 solely for this uncommon direct
+  NIF-stub call.
 - **Portable spawn options.** Implement non-Unix `arg0`, stdio, and child-handle
   behavior with target-local differentials. Unix already matches the pinned
   OTP and Elixir behavior.

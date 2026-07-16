@@ -27,12 +27,15 @@
 //!   empirically against the locked hex packages. The interpreter intercepts
 //!   these MFAs (`dreamvm-interp::try_intercept_password_nif`) so the pure-
 //!   Elixir wrappers run unchanged and only the C kernel is replaced.
+//!   Expensive hash and verify calls park the BEAM process on a blocking native
+//!   trap; formatting-only calls stay synchronous.
 //!
 //! ## Layer
 //!
-//! Layer 6. Same tier as `dreamvm-bif-crypto`. Pure sans-io computation.
+//! Layer 6. Same tier as `dreamvm-bif-crypto`. Pure computation.
 //! Depends downward on `dreamvm-term` (4), `dreamvm-error` (5),
-//! `dreamvm-bif-traits` (5). No async, no I/O beyond OS entropy for salts.
+//! `dreamvm-bif-traits` (5), and `dreamvm-resources` (5). No I/O beyond OS
+//! entropy for salts.
 //!
 //! ## erly-migration candidate
 //!

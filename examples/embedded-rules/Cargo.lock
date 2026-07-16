@@ -764,7 +764,6 @@ dependencies = [
  "ctr",
  "des",
  "digest 0.10.7",
- "dreamvm-bif-inet",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
@@ -968,6 +967,7 @@ dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
+ "dreamvm-resources",
  "dreamvm-term",
  "erly-symbols",
  "inventory",
@@ -1474,11 +1474,14 @@ dependencies = [
 name = "dreamvm-resources"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-error",
  "dreamvm-term",
  "erly-symbols",
  "inventory",
  "loom",
  "num-bigint",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

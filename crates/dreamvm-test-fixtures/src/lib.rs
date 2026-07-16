@@ -70,6 +70,12 @@ static CONV_BIF_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/conv_bif_oracle
 // the regression runs through the scheduler's current-VM installation.
 static CACERTS_VM_ISOLATION_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/cacerts_vm_isolation_probe.beam");
+// Real-bytecode fairness and package-parity probe for the password NIF
+// compatibility surface. Source: sources/password_fairness_probe.erl.
+static PASSWORD_FAIRNESS_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/password_fairness_probe.beam");
+static PASSWORD_BCRYPT_STUB_BEAM: &[u8] = include_bytes!("../fixtures/password_bcrypt_stub.beam");
+static PASSWORD_ARGON2_STUB_BEAM: &[u8] = include_bytes!("../fixtures/password_argon2_stub.beam");
 // Exception-surface differential sweep: every auto-generated exception class
 // caught with C:R:Stk, returning {Class, Reason, {M, F, ArgsOrArity}} so the
 // reason term and top stacktrace frame can be diffed against OTP 29.0.1.
@@ -1889,6 +1895,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // Closure with an environment passed to lists:foldl/3.
         "foldl_closure_env_test" => FOLDL_CLOSURE_ENV_TEST_BEAM,
         "parallel_pool_apply_test" => PARALLEL_POOL_APPLY_TEST_BEAM,
+        "password_argon2_stub" => PASSWORD_ARGON2_STUB_BEAM,
+        "password_bcrypt_stub" => PASSWORD_BCRYPT_STUB_BEAM,
+        "password_fairness_probe" => PASSWORD_FAIRNESS_PROBE_BEAM,
         "meck_apply_fun_trap_test" => MECK_APPLY_FUN_TRAP_TEST_BEAM,
         "eep76_priority_msg_test" => EEP76_PRIORITY_MSG_TEST_BEAM,
         "phx_channel_stress" => PHX_CHANNEL_STRESS_BEAM,
@@ -2554,6 +2563,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/unicode_util",
         "otp/uri_string",
         "parallel_pool_apply_test",
+        "password_argon2_stub",
+        "password_bcrypt_stub",
+        "password_fairness_probe",
         "phx_channel_stress",
         "ping_pong_bench",
         "proc_info_self_my_info",

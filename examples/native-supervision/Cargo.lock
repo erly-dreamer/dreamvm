@@ -324,11 +324,14 @@ dependencies = [
 name = "dreamvm-resources"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-error",
  "dreamvm-term",
  "erly-symbols",
  "inventory",
  "loom",
  "num-bigint",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

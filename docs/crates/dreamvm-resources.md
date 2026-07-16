@@ -4,7 +4,10 @@ Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 `dreamvm-resources` is the sans-I/O home for native resource lifecycles and
 small pieces of VM-owned coordination state that several higher layers share.
-It contains no scheduler, Tokio driver, socket implementation, or process heap.
+It contains no scheduler, socket implementation, process heap, or direct I/O.
+Its runtime-neutral trap coordination may use an entered Tokio handle to launch
+work, but higher layers still supply every future, blocking closure, and
+BEAM-visible result shape.
 
 The crate has two related jobs:
 
@@ -116,7 +119,12 @@ Independent or recreated VMs receive independent instances:
 - `runtime_metrics`: reductions, VM epoch, and destructive statistics
   baselines;
 - `blocking_pool`: configured DREAM blocking-pool ceiling, active offload
-  count, and the bounded standard-worker fallback for drives without Tokio;
+  count, bounded per-VM Tokio admission, and the bounded standard-worker
+  fallback for drives without Tokio;
+- `native_trap`: workspace-internal result-slot, completion-wake,
+  cancellation, and resume-time construction for async and blocking native
+  traps. It is public so sibling BIF crates can share it, but it is not a
+  supported Rust SDK contract;
 - `vm_services`: the single type-erased logging bridge attached by the
   scheduler layer; and
 - `build_info`: immutable assembled-executable provenance.
@@ -193,12 +201,24 @@ per-thread fallback state; two production VMs install distinct owners.
 
 `CancelToken` and `CancelOnDrop` provide cooperative cancellation for blocking
 closures. Dropping the parked future flips the token, but a closure that never
-checks it cannot be interrupted. Tokio offload remains in the BIF adapter. The
-standard fallback lives with blocking-pool accounting so sibling schedulers in
-one VM reuse four workers rather than creating one thread per operation. Its
-queue is bounded and admission fails explicitly at capacity. The pool executes
-closures supplied by higher layers; it does not perform filesystem or network
-I/O itself.
+checks it cannot be interrupted. `native_trap` launches an admitted closure on
+Tokio's blocking workers when a runtime is entered, or on the VM's bounded
+standard-worker fallback otherwise. Both paths publish owned Rust data before
+waking the scheduler; the resumed process constructs its BEAM result while its
+arena is installed. Higher layers own operation-specific errors and result
+terms. Tokio's own blocking queue is unbounded, so DREAM admits at most the
+configured worker allowance plus a short per-VM queue; host-lent runtimes with
+an unknown ceiling receive only that queue allowance. The fallback lets sibling
+schedulers in one VM reuse four workers rather than creating one thread per
+operation. Both admission paths fail explicitly at capacity. This crate never
+performs filesystem, network, or cryptographic work itself.
+
+The native-trap seam is internal infrastructure rather than an SDK extension
+point. Its synchronous future path is only for calls with no BEAM process to
+park. It drives the future on a short-lived external thread, avoiding nested
+`Handle::block_on` when the caller is already inside Tokio, then constructs the
+term back on the caller. Calls from a scheduler slot without pid attribution
+fail an invariant check instead of blocking that scheduler.
 
 ## Panic and termination boundaries
 
@@ -217,11 +237,14 @@ and allocation are unsafe in that state.
 
 ## Layer boundaries
 
-This crate depends on `dreamvm-term` for the canonical in-VM resource reference
-and on `erly-symbols` for identity types. It uses `inventory` for NIF resource
-type registration. It must remain free of Tokio and higher DREAM runtime
-crates. Its standard-worker fallback is deliberately runtime-independent and
-contains no Tokio driver.
+This crate depends on `dreamvm-term` for the canonical in-VM resource reference,
+`dreamvm-error` for the common trap outcome, and `erly-symbols` for identity
+types. The layer-5 dependency on `dreamvm-error` is acyclic: the error crate
+depends only on lower layers. It uses `inventory` for NIF resource type
+registration and Tokio only to launch a caller-supplied future or blocking
+closure when the embedding runtime is entered. The standard-worker fallback
+remains runtime-independent. This crate must stay free of higher DREAM runtime
+crates and direct I/O implementations.
 
 Concrete sockets, files, TLS sessions, HTTP clients, distribution connections,
 and logging backends live in their owning crates. Process-heap allocation and

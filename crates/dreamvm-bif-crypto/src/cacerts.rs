@@ -46,9 +46,10 @@ use std::path::{Path, PathBuf};
 use std::os::unix::ffi::OsStringExt;
 
 use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_resources::CancelToken;
+#[cfg(test)]
 use dreamvm_resources::async_bif;
 use dreamvm_resources::cacerts_cache::CaCertsCache;
-use dreamvm_resources::{CancelOnDrop, CancelToken};
 use dreamvm_term::{Arena, OffHeapTerm, Term};
 use erly_symbols::Atom;
 use rustls_pemfile::{Item, read_one_from_slice};
@@ -400,32 +401,18 @@ pub fn bif_cacerts_get_0() -> Result<NativeOutcome, Exception> {
         None => load_default(&cancel, true).map(GetWork::Loaded),
     };
 
-    if async_bif::owning_pid_attribution().is_some() {
-        let token = CancelToken::new();
-        let worker_token = token.clone();
-        let closure_token = token.clone();
-        let guard = CancelOnDrop::new(token);
-        return dreamvm_bif_inet::trap_blocking_slot_with(
-            move || work(closure_token),
-            worker_token,
-            guard,
-            move |result| {
-                finish_get(result, |ders| match cache {
-                    Some(cache) => cache.replace(ders),
-                    None => dreamvm_resources::vm_settings::with_current_cacerts(|cache| {
-                        cache.replace(ders);
-                    }),
-                })
-            },
-            rust_panic_dead,
-        );
-    }
-
-    let result = work(CancelToken::never());
-    let term = finish_get(result, |ders| {
-        dreamvm_resources::vm_settings::with_current_cacerts(|cache| cache.replace(ders));
-    })?;
-    Ok(NativeOutcome::Return(term))
+    dreamvm_resources::native_trap::trap_blocking_with(
+        work,
+        move |result| {
+            finish_get(result, |ders| match cache {
+                Some(cache) => cache.replace(ders),
+                None => dreamvm_resources::vm_settings::with_current_cacerts(|cache| {
+                    cache.replace(ders);
+                }),
+            })
+        },
+        rust_panic_dead,
+    )
 }
 
 /// `public_key:cacerts_load() -> ok | {error, Reason}`.
@@ -483,32 +470,18 @@ where
     Op: FnOnce(&CancelToken) -> WorkerResult<LoadedCerts> + Send + 'static,
 {
     let cache = dreamvm_resources::vm_settings::current_cacerts();
-    if async_bif::owning_pid_attribution().is_some() {
-        let token = CancelToken::new();
-        let worker_token = token.clone();
-        let closure_token = token.clone();
-        let guard = CancelOnDrop::new(token);
-        return dreamvm_bif_inet::trap_blocking_slot_with(
-            move || op(&closure_token),
-            worker_token,
-            guard,
-            move |result| {
-                finish_load(result, |ders| match cache {
-                    Some(cache) => cache.replace(ders),
-                    None => dreamvm_resources::vm_settings::with_current_cacerts(|cache| {
-                        cache.replace(ders);
-                    }),
-                })
-            },
-            rust_panic_dead,
-        );
-    }
-
-    let result = op(&CancelToken::never());
-    let term = finish_load(result, |ders| {
-        dreamvm_resources::vm_settings::with_current_cacerts(|cache| cache.replace(ders));
-    })?;
-    Ok(NativeOutcome::Return(term))
+    dreamvm_resources::native_trap::trap_blocking_with(
+        move |cancel| op(&cancel),
+        move |result| {
+            finish_load(result, |ders| match cache {
+                Some(cache) => cache.replace(ders),
+                None => dreamvm_resources::vm_settings::with_current_cacerts(|cache| {
+                    cache.replace(ders);
+                }),
+            })
+        },
+        rust_panic_dead,
+    )
 }
 
 fn finish_load(

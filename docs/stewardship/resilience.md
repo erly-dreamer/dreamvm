@@ -202,8 +202,9 @@ The old `run_blocking_io` helper combined `block_in_place` with
 `Handle::block_on`; it has been removed. Each new BIF must still classify its
 operation explicitly: use the synchronous standard-library API when the work is
 synchronous, or return a trap for work that genuinely waits on asynchronous I/O.
-The `dreamvm-bif-inet` resource modules and `dreamvm-bif-file::trap` document
-the current boundary-specific patterns.
+`dreamvm-resources::native_trap` owns the shared completion and cancellation
+mechanism. The networking and file trap adapters document their
+boundary-specific result shapes.
 
 ## Review substrate decisions through user journeys
 

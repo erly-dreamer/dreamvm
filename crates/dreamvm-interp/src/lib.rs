@@ -17288,8 +17288,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         let bif_table = self.bif_table;
-        // Recognised kernel -> route to the native BIF (synchronous; password
-        // hashing is pure CPU compute, never a Trap).
+        // Recognised kernel -> route to the native BIF. The cheap salt/error/
+        // length helpers return directly; bcrypt and Argon2 hash/verify return
+        // traps so their intentionally expensive CPU work cannot occupy the
+        // scheduler slot.
         if let Some(bif_ref) = bif_table.lookup(module_name, func_name, dest_arity) {
             let args: Vec<Term> = (0..arity as usize)
                 .map(|i| self.process.x_regs[i].clone())
@@ -17300,9 +17302,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 NativeOutcome::Yielding(_) => {
                     unreachable!("password-NIF BIFs do not yield CPU continuations")
                 }
-                NativeOutcome::Trap(_) => {
-                    unreachable!("password-NIF BIFs are pure compute, never trap")
-                }
+                NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
                 NativeOutcome::AwaitMailbox(_) => {
                     unreachable!("password-NIF BIFs are pure compute, never await")
                 }

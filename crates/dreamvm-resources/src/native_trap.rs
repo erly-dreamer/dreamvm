@@ -1,0 +1,655 @@
+//! Trap completion for caller-supplied async and blocking native work.
+//!
+//! A wait-bearing native operation must not block a scheduler thread. It runs
+//! on a runtime or blocking worker and returns `NativeOutcome::Trap`; the
+//! interpreter parks the calling process and resumes it when the trap resolves.
+//!
+//! Every producer follows one completion rule: store the result, then wake the
+//! scheduler. The trap future resolves from the shared result slot rather than
+//! from the producer handle, so a scheduler awakened for that completion always
+//! observes the stored value. A task or thread that ends without filling the
+//! slot resolves through the caller-supplied `dead` result.
+//!
+//! [`trap_future_with`] and [`trap_blocking_with`] separate host work from BEAM
+//! term construction. The producer returns owned Rust data; the resumed process
+//! builds the final term while its region is installed. Callers own their
+//! operation-specific success and failure shapes.
+//!
+//! ## Off-slot path
+//!
+//! When no scheduler slot is active, the helpers may drive the future
+//! synchronously. This supports tests and native re-entry from an external
+//! thread where no BEAM process exists to park. The future is driven on a
+//! short-lived external thread so callers already inside a Tokio task do not
+//! attempt a nested `Handle::block_on`. Synchronous work must never run on a
+//! scheduler thread.
+//!
+//! This module is workspace infrastructure for DREAM's native-operation
+//! adapters. It is public only because those adapters live in sibling crates;
+//! it is not part of the supported Rust SDK.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+
+use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_term::Term;
+
+use crate::async_bif;
+use crate::cancel::{CancelOnDrop, CancelToken};
+use crate::socket_delivery::{self, SocketDeliveryWaker};
+
+/// Result produced when a parked native operation resumes.
+#[doc(hidden)]
+pub type TrapResult = Result<Term, Exception>;
+
+/// A boxed, pinned trap future the interpreter installs on `pending_trap`.
+type TrapFuture = Pin<Box<dyn Future<Output = TrapResult> + Send + 'static>>;
+
+/// Store `data` in `slot`, then fire the completion wake. The store
+/// happens-before the wake (they share the slot's lock), so a scheduler
+/// re-polling on the wake sees the filled slot. This ordering is the anti-latch
+/// invariant; it lives here, once, for every trap producer.
+fn store_and_wake<T>(slot: &Arc<Mutex<Option<T>>>, wake: &SocketDeliveryWaker, data: T) {
+    *slot.lock().expect("trap slot poisoned") = Some(data);
+    wake.wake();
+}
+
+/// The outcome of one trap poll: a filled slot, a genuinely dead producer, or
+/// still-in-flight. Factored out of the poll_fn so the intra-poll race between
+/// the slot read and the producer-finished check is unit-testable ([`poll_slot`]).
+enum SlotPoll<T> {
+    Ready(T),
+    Dead,
+    Pending,
+}
+
+/// Decide a trap poll off the slot and the producer's finished-ness.
+///
+/// The producer stores its result before it finishes. The second slot read is
+/// required because the store can land between the first read and the finished
+/// check. Once `is_finished()` is true, that second read must observe the prior
+/// store. An empty slot after both checks means the producer ended without
+/// publishing a result.
+fn poll_slot<T>(slot: &Mutex<Option<T>>, is_finished: impl Fn() -> bool) -> SlotPoll<T> {
+    if let Some(data) = slot.lock().expect("trap slot poisoned").take() {
+        return SlotPoll::Ready(data);
+    }
+    if is_finished() {
+        if let Some(data) = slot.lock().expect("trap slot poisoned").take() {
+            return SlotPoll::Ready(data);
+        }
+        return SlotPoll::Dead;
+    }
+    SlotPoll::Pending
+}
+
+enum TrapProducer {
+    Tokio(tokio::task::JoinHandle<()>),
+    Fallback(crate::blocking_pool::FallbackTask<()>),
+}
+
+impl TrapProducer {
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Tokio(handle) => handle.is_finished(),
+            Self::Fallback(handle) => handle.is_finished(),
+        }
+    }
+}
+
+/// Build the trap future that resolves off `slot` (the anti-latch core).
+///
+/// `build` runs from this future's poll with the resuming process's region
+/// installed, so it can safely construct the final term. Dropping the future
+/// also drops `guard`, cancelling work after the caller exits.
+fn finish_slot_trap<T, B>(
+    slot: Arc<Mutex<Option<T>>>,
+    producer: TrapProducer,
+    guard: Option<CancelOnDrop>,
+    build: B,
+    dead: fn() -> TrapResult,
+) -> NativeOutcome
+where
+    T: Send + 'static,
+    B: FnOnce(T) -> TrapResult + Send + 'static,
+{
+    // `build` runs at most once (the slot yields exactly once); carry it in an
+    // `Option` so the `FnMut` poll_fn can consume it.
+    let mut build = Some(build);
+    let trap: TrapFuture = Box::pin(std::future::poll_fn(move |_cx| {
+        // Capture the guard for the future's full lifetime, including when the
+        // future is dropped before its first poll.
+        let _keep_guard = &guard;
+        match poll_slot(&slot, || producer.is_finished()) {
+            SlotPoll::Ready(data) => {
+                let build = build.take().expect("trap build consumed twice");
+                Poll::Ready(build(data))
+            }
+            SlotPoll::Dead => {
+                tracing::warn!(
+                    target: "dreamvm_resources::trap",
+                    "trap task ended without publishing a result; using the caller's dead-task result"
+                );
+                Poll::Ready(dead())
+            }
+            SlotPoll::Pending => Poll::Pending,
+        }
+    }));
+    NativeOutcome::Trap(trap)
+}
+
+/// Drive an async future as a trap, keeping host work separate from term
+/// construction.
+///
+/// `io` performs the async work and resolves to a plain data value `T`; it runs
+/// on a spawned Tokio task. `build` maps `T` into the final term at resume with
+/// the process arena installed. `dead` supplies the resume value when the task
+/// ends without filling the slot.
+///
+/// A Tokio runtime is required. On a scheduler slot this always returns a trap.
+/// Off-slot it returns synchronously after a short-lived external thread drives
+/// `Handle::block_on`; final term construction still runs on the caller.
+#[doc(hidden)]
+pub fn trap_future_with<F, T, B>(
+    io: F,
+    build: B,
+    dead: fn() -> TrapResult,
+) -> Result<NativeOutcome, Exception>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+    B: FnOnce(T) -> TrapResult + Send + 'static,
+{
+    let handle = match tokio::runtime::Handle::try_current() {
+        Ok(h) => h,
+        Err(_) => return Err(Exception::badarg_no_interner()),
+    };
+
+    if async_bif::owning_pid_attribution().is_some() {
+        // Spawn only the host work. Term construction remains on resume.
+        let wake = socket_delivery::waker();
+        let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+        let store = Arc::clone(&slot);
+        let join_handle = handle.spawn(async move {
+            let data = io.await;
+            store_and_wake(&store, &wake, data);
+        });
+        tracing::trace!(target: "dreamvm_resources::trap", "trap_future_armed");
+        Ok(finish_slot_trap(
+            slot,
+            TrapProducer::Tokio(join_handle),
+            None,
+            build,
+            dead,
+        ))
+    } else {
+        assert_off_scheduler_slot();
+        let driver = std::thread::Builder::new()
+            .name("dream-native-trap".to_owned())
+            .spawn(move || handle.block_on(io))
+            .map_err(|error| {
+                tracing::warn!(
+                    target: "dreamvm_resources::trap",
+                    ?error,
+                    "could not start the off-slot future driver"
+                );
+                Exception::system_limit()
+            })?;
+        match driver.join() {
+            Ok(data) => match build(data) {
+                Ok(term) => Ok(NativeOutcome::Return(term)),
+                Err(exc) => Err(exc),
+            },
+            Err(_) => {
+                // Match the ordinary trap path: a producer that panics before
+                // publishing a value resolves through the caller's dead arm.
+                tracing::warn!(
+                    target: "dreamvm_resources::trap",
+                    "off-slot future driver ended without a result"
+                );
+                match dead() {
+                    Ok(term) => Ok(NativeOutcome::Return(term)),
+                    Err(exc) => Err(exc),
+                }
+            }
+        }
+    }
+}
+
+/// Drive blocking work as a cancellable native trap.
+///
+/// `op` runs on Tokio's blocking pool when a runtime handle is present,
+/// including a current-thread runtime. Without a Tokio handle it runs on the
+/// VM's bounded standard-worker fallback. Both producers use the same result
+/// slot, completion wake, and per-VM blocking-pool accounting. Tokio submission
+/// and fallback queues are bounded; saturated or unavailable admission raises
+/// `error:system_limit` without running `op`. Off-slot work runs synchronously
+/// with a never-cancelled token.
+///
+/// The helper creates the cancellation token and keeps its cancel-on-drop guard
+/// in the parked future. `op` receives a clone and should check it between
+/// bounded units of work. `build` runs at resume with the process arena
+/// installed. `dead` owns the caller's failure shape for a worker that ends
+/// without publishing a result.
+#[doc(hidden)]
+pub fn trap_blocking_with<T, OP, B>(
+    op: OP,
+    build: B,
+    dead: fn() -> TrapResult,
+) -> Result<NativeOutcome, Exception>
+where
+    T: Send + 'static,
+    OP: FnOnce(CancelToken) -> T + Send + 'static,
+    B: FnOnce(T) -> TrapResult + Send + 'static,
+{
+    if async_bif::owning_pid_attribution().is_none() {
+        assert_off_scheduler_slot();
+        return match build(op(CancelToken::never())) {
+            Ok(term) => Ok(NativeOutcome::Return(term)),
+            Err(error) => Err(error),
+        };
+    }
+
+    let cancel = CancelToken::new();
+    let guard = CancelOnDrop::new(cancel.clone());
+    let wake = socket_delivery::waker();
+    let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+    let blocking_pool = crate::blocking_pool::current();
+    let producer = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            let admission =
+                crate::blocking_pool::admit_tokio(blocking_pool.clone()).map_err(|error| {
+                    tracing::warn!(
+                        target: "dreamvm_resources::trap",
+                        ?error,
+                        "could not admit blocking trap to the Tokio worker pool"
+                    );
+                    Exception::system_limit()
+                })?;
+            let store = Arc::clone(&slot);
+            let worker_wake = wake.clone();
+            let worker_cancel = cancel.clone();
+            let work = move || {
+                let _admission = admission;
+                if worker_cancel.is_cancelled() {
+                    worker_wake.wake();
+                    return;
+                }
+                crate::blocking_pool::run_tracked(blocking_pool.as_deref(), move || {
+                    let result = op(worker_cancel);
+                    store_and_wake(&store, &worker_wake, result)
+                })
+            };
+            TrapProducer::Tokio(handle.spawn_blocking(work))
+        }
+        Err(_) => {
+            let store = Arc::clone(&slot);
+            let worker_wake = wake.clone();
+            let op_cancel = cancel.clone();
+            let task =
+                crate::blocking_pool::spawn_fallback(blocking_pool.as_deref(), cancel, move || {
+                    let result = op(op_cancel);
+                    store_and_wake(&store, &worker_wake, result)
+                })
+                .map_err(|error| {
+                    tracing::warn!(
+                        target: "dreamvm_resources::trap",
+                        ?error,
+                        "could not admit blocking trap to the fallback worker pool"
+                    );
+                    Exception::system_limit()
+                })?;
+            TrapProducer::Fallback(task)
+        }
+    };
+    tracing::trace!(target: "dreamvm_resources::trap", "trap_blocking_armed");
+    Ok(finish_slot_trap(slot, producer, Some(guard), build, dead))
+}
+
+/// Assert that a synchronous fallback cannot be running inside DREAM's scheduler.
+///
+/// The scheduler installs its VM state for the outer run loop, then publishes a
+/// pid before dispatching every process or Rust-host slot. Missing pid
+/// attribution while that state is installed is a framework bug, not permission
+/// to block the scheduler thread.
+fn assert_off_scheduler_slot() {
+    assert!(
+        async_bif::current_vm_state().is_none(),
+        "native trap dispatch reached a live scheduler without pid attribution"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_term::OffHeapTerm;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    fn test_pid() -> dreamvm_term::Pid {
+        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
+        dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 1, 0, 0))
+    }
+
+    fn ok_atom() -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("atom"))
+    }
+
+    fn detached_ok_atom() -> OffHeapTerm {
+        OffHeapTerm::detach(&ok_atom())
+    }
+
+    fn materialize(term: OffHeapTerm) -> Result<Term, Exception> {
+        Ok(term.into_term())
+    }
+
+    fn custom_dead() -> TrapResult {
+        Err(Exception::error(Term::atom(
+            erly_symbols::Atom::from_utf8(b"worker_dead").expect("atom"),
+        )))
+    }
+
+    fn closed_dead() -> TrapResult {
+        let atom =
+            |name: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(name).expect("static atom"));
+        Ok(Term::tuple(vec![atom(b"error"), atom(b"closed")]))
+    }
+
+    async fn await_trap(mut trap: TrapFuture) -> TrapResult {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            match trap.as_mut().poll(&mut cx) {
+                Poll::Ready(result) => return result,
+                Poll::Pending if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Poll::Pending => panic!("blocking trap did not complete"),
+            }
+        }
+    }
+
+    /// The shared future-spawn arm resolves a trap first-polled mid-flight.
+    ///
+    /// The socket / sendfile / copy / pg producers all funnel through
+    /// [`trap_future_with`], so this one test covers the anti-latch invariant
+    /// for the whole future path: arm over a slow future, poll mid-flight
+    /// (Pending), then re-poll after completion -- must resolve off the slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trap_future_resolves_after_midflight_poll() {
+        use std::task::Context;
+
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_future_with(
+            async {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                detached_ok_atom()
+            },
+            materialize,
+            closed_dead,
+        )
+        .expect("traps under a slot");
+        let mut fut = match outcome {
+            NativeOutcome::Trap(f) => f,
+            other => panic!("expected Trap, got {other:?}"),
+        };
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(
+            matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+            "first poll lands mid-flight"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(_))),
+            "resolves off the slot once the task fills it"
+        );
+        async_bif::clear_current_pid();
+    }
+
+    /// A completing future trap pokes the socket-delivery waker so an idle
+    /// scheduler resumes it within one loop trip (the prompt-resume seam every
+    /// producer now shares).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trap_future_completion_pokes_delivery_waker() {
+        let fired = Arc::new(AtomicBool::new(false));
+        let observer = Arc::clone(&fired);
+        socket_delivery::current_or_fallback()
+            .register_waker(Arc::new(move || observer.store(true, Ordering::SeqCst)));
+
+        async_bif::set_current_pid(test_pid());
+        let _outcome = trap_future_with(
+            async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                detached_ok_atom()
+            },
+            materialize,
+            closed_dead,
+        )
+        .expect("traps under a slot");
+
+        let start = Instant::now();
+        while !fired.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "trap completion must poke the socket-delivery waker"
+        );
+        async_bif::clear_current_pid();
+    }
+
+    /// Off a scheduler slot the future is driven synchronously and built inline.
+    ///
+    /// A plain test thread enters a runtime so `try_current()` yields a handle;
+    /// the helper's external driver waits for the result and term construction
+    /// returns to this caller.
+    #[test]
+    fn off_slot_drives_synchronously() {
+        use std::sync::OnceLock;
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        let rt = RT.get_or_init(|| tokio::runtime::Runtime::new().expect("test rt"));
+        let _guard = rt.enter();
+
+        // No `set_current_pid`: attribution is None on this test thread.
+        let outcome = trap_future_with(async { detached_ok_atom() }, materialize, closed_dead)
+            .expect("off-slot drives synchronously");
+        match outcome {
+            NativeOutcome::Return(t) => assert_eq!(t, ok_atom()),
+            other => panic!("expected synchronous Return off-slot, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn off_slot_future_from_tokio_task_avoids_nested_block_on() {
+        // No scheduler attribution: this exercises accidental use from a
+        // Tokio task rather than DREAM's ordinary trap path.
+        let outcome = trap_future_with(async { detached_ok_atom() }, materialize, closed_dead)
+            .expect("the external driver avoids nested block_on");
+        match outcome {
+            NativeOutcome::Return(t) => assert_eq!(t, ok_atom()),
+            other => panic!("expected synchronous Return off-slot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_pid_attribution_cannot_enable_sync_fallback_on_a_scheduler() {
+        let state = Arc::new(async_bif::AsyncBifVmState::new());
+        async_bif::set_current_vm_state(state);
+
+        let panic = std::panic::catch_unwind(|| {
+            trap_blocking_with(|_cancel| 42_u32, |_value| Ok(ok_atom()), custom_dead)
+        });
+        async_bif::clear_current_vm_state();
+
+        assert!(
+            panic.is_err(),
+            "missing slot attribution must fail instead of blocking a live scheduler"
+        );
+    }
+
+    /// A result stored between the first slot read and the producer-finished
+    /// check must win over the dead-task arm.
+    #[test]
+    fn intra_poll_store_then_finish_is_not_the_dead_arm() {
+        let slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        let store = Arc::clone(&slot);
+
+        let decision = poll_slot(&slot, || {
+            *store.lock().expect("slot") = Some(42);
+            true
+        });
+
+        assert!(
+            matches!(decision, SlotPoll::Ready(42)),
+            "a producer that stored its result before finishing must resolve to \
+             that result, not the {{error, closed}} dead arm"
+        );
+    }
+
+    /// A producer that finishes without ever filling the slot (a genuine
+    /// panic / abort) still takes the dead arm.
+    #[test]
+    fn finished_with_empty_slot_is_the_dead_arm() {
+        let slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        assert!(
+            matches!(poll_slot(&slot, || true), SlotPoll::Dead),
+            "an empty slot on a finished producer is a real task death"
+        );
+    }
+
+    /// An in-flight producer (slot empty, not finished) stays pending.
+    #[test]
+    fn empty_slot_unfinished_is_pending() {
+        let slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        assert!(matches!(poll_slot(&slot, || false), SlotPoll::Pending));
+    }
+
+    /// The `dead` arm surfaces when the spawned task panics without filling the
+    /// slot -- `{error, closed}` for the I/O producers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dead_arm_surfaces_on_task_panic() {
+        use std::task::Context;
+
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_future_with(
+            async {
+                panic!("simulated trap task failure");
+                #[allow(unreachable_code)]
+                detached_ok_atom()
+            },
+            materialize,
+            closed_dead,
+        )
+        .expect("traps under a slot");
+        let mut fut = match outcome {
+            NativeOutcome::Trap(f) => f,
+            other => panic!("expected Trap, got {other:?}"),
+        };
+
+        // Let the task panic (its JoinHandle finishes without filling the slot).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(t)) => {
+                // `{error, closed}`.
+                let dreamvm_term::ReprView::Tuple(elems) = t.view() else {
+                    panic!("expected a tuple, got {t:?}");
+                };
+                assert_eq!(elems.len(), 2);
+                assert!(
+                    matches!(elems[1].view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "closed")
+                );
+            }
+            other => panic!("expected Ready({{error, closed}}), got {other:?}"),
+        }
+        async_bif::clear_current_pid();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_trap_with_surfaces_resume_error() {
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_blocking_with(
+            |_cancel| 42_u32,
+            |_value| {
+                Err(Exception::error(Term::atom(
+                    erly_symbols::Atom::from_utf8(b"resume_error").expect("atom"),
+                )))
+            },
+            custom_dead,
+        )
+        .expect("blocking work is admitted");
+        let NativeOutcome::Trap(trap) = outcome else {
+            panic!("expected blocking trap, got {outcome:?}");
+        };
+
+        let error = await_trap(trap)
+            .await
+            .expect_err("resume builder error must surface");
+        assert_eq!(
+            error.value.as_atom().map(|atom| atom.atom().as_str()),
+            Some("resume_error")
+        );
+        async_bif::clear_current_pid();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_trap_with_uses_operation_specific_dead_error() {
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_blocking_with(
+            |_cancel| -> u32 { panic!("simulated blocking-worker panic") },
+            |_value| Ok(ok_atom()),
+            custom_dead,
+        )
+        .expect("blocking work is admitted");
+        let NativeOutcome::Trap(trap) = outcome else {
+            panic!("expected blocking trap, got {outcome:?}");
+        };
+
+        let error = await_trap(trap)
+            .await
+            .expect_err("dead worker must use the caller's failure shape");
+        assert_eq!(
+            error.value.as_atom().map(|atom| atom.atom().as_str()),
+            Some("worker_dead")
+        );
+        async_bif::clear_current_pid();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saturated_tokio_admission_raises_system_limit_without_running_work() {
+        let accounting = Arc::new(crate::blocking_pool::BlockingPoolAccounting::default());
+        let mut reservations = Vec::new();
+        while let Ok(reservation) = accounting.try_admit_tokio() {
+            reservations.push(reservation);
+        }
+        crate::blocking_pool::set_current(Arc::clone(&accounting));
+        async_bif::set_current_pid(test_pid());
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let worker_ran = Arc::clone(&ran);
+        let error = trap_blocking_with(
+            move |_cancel| {
+                worker_ran.store(true, Ordering::SeqCst);
+                42_u32
+            },
+            |_value| Ok(ok_atom()),
+            custom_dead,
+        )
+        .expect_err("saturated admission must be a typed error");
+
+        assert_eq!(
+            error.value.as_atom().map(|atom| atom.atom().as_str()),
+            Some("system_limit")
+        );
+        assert!(!ran.load(Ordering::SeqCst));
+        async_bif::clear_current_pid();
+        crate::blocking_pool::clear_current();
+        drop(reservations);
+    }
+}

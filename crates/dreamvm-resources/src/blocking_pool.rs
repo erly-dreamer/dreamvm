@@ -13,6 +13,11 @@
 //! with the submitting VM even though scheduler thread-local state is absent on
 //! the pool worker.
 //!
+//! Tokio bounds its worker population but not its submission queue. DREAM adds
+//! a per-VM admission bound before `spawn_blocking`: one reservation per known
+//! worker plus a short queue. A host-lent runtime with an unknown ceiling gets
+//! only the queue allowance.
+//!
 //! When no Tokio runtime is entered, the same VM handle lazily owns four
 //! reusable standard workers and a bounded waiting queue. Saturation is an
 //! admission error; it never creates another thread. Dropping the VM handle
@@ -41,6 +46,12 @@ const FALLBACK_WORKER_COUNT: usize = 4;
 // closures and abandoned work strictly bounded. Admission beyond this point is
 // explicit overload rather than hidden thread growth.
 const FALLBACK_QUEUE_CAPACITY: usize = 64;
+
+// Tokio bounds its blocking worker population but not the submission queue.
+// DREAM admits at most one job per configured worker plus this short burst.
+// Host-lent runtimes do not expose their ceiling, so they receive the burst
+// allowance alone rather than an invented worker count.
+const TOKIO_QUEUE_CAPACITY: usize = 64;
 
 type FallbackJob = Box<dyn FnOnce() + Send + 'static>;
 
@@ -268,6 +279,7 @@ impl<T> Future for FallbackTask<T> {
 pub struct BlockingPoolAccounting {
     pool_size: RwLock<Option<usize>>,
     in_flight: Arc<AtomicUsize>,
+    admitted: AtomicUsize,
     fallback: Mutex<Option<Arc<FallbackBlockingPool>>>,
 }
 
@@ -277,6 +289,7 @@ impl BlockingPoolAccounting {
         Self {
             pool_size: RwLock::new(Some(pool_size)),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            admitted: AtomicUsize::new(0),
             fallback: Mutex::new(None),
         }
     }
@@ -286,6 +299,7 @@ impl BlockingPoolAccounting {
         Self {
             pool_size: RwLock::new(None),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            admitted: AtomicUsize::new(0),
             fallback: Mutex::new(None),
         }
     }
@@ -312,6 +326,26 @@ impl BlockingPoolAccounting {
     /// Number of this VM's DREAM offload closures currently executing.
     pub fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::Relaxed)
+    }
+
+    /// Reserve one bounded Tokio blocking-pool submission for this VM.
+    #[doc(hidden)]
+    pub fn try_admit_tokio(self: &Arc<Self>) -> Result<BlockingAdmission, BlockingAdmissionError> {
+        let limit = self
+            .pool_size()
+            .unwrap_or(0)
+            .saturating_add(TOKIO_QUEUE_CAPACITY);
+        let admitted = self
+            .admitted
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < limit).then_some(current + 1)
+            });
+        match admitted {
+            Ok(_) => Ok(BlockingAdmission {
+                accounting: Arc::clone(self),
+            }),
+            Err(_) => Err(BlockingAdmissionError::Saturated),
+        }
     }
 
     /// Run one closure while charging it to this VM's in-flight gauge.
@@ -349,6 +383,27 @@ impl BlockingPoolAccounting {
         };
         let in_flight = Arc::clone(&self.in_flight);
         pool.submit(cancel, move || run_tracked_counter(&in_flight, work))
+    }
+}
+
+/// Failure to admit a Tokio blocking job without exceeding the per-VM bound.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockingAdmissionError {
+    /// The configured worker allowance and bounded queue are both occupied.
+    Saturated,
+}
+
+/// Reservation released when a submitted blocking closure runs or is dropped.
+#[doc(hidden)]
+pub struct BlockingAdmission {
+    accounting: Arc<BlockingPoolAccounting>,
+}
+
+impl Drop for BlockingAdmission {
+    fn drop(&mut self) {
+        let previous = self.accounting.admitted.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0, "blocking admission counter underflow");
     }
 }
 
@@ -392,6 +447,26 @@ pub fn clear_current() {
 /// Call this before constructing an async future or `spawn_blocking` closure.
 pub fn current() -> Option<Arc<BlockingPoolAccounting>> {
     CURRENT.with(|slot| slot.borrow().clone())
+}
+
+/// Reserve a bounded Tokio submission against the installed VM.
+///
+/// Focused attributed tests which do not install a VM accounting handle share
+/// a process-wide bounded owner; production scheduler paths install their VM's
+/// handle before dispatch.
+#[doc(hidden)]
+pub fn admit_tokio(
+    accounting: Option<Arc<BlockingPoolAccounting>>,
+) -> Result<BlockingAdmission, BlockingAdmissionError> {
+    static UNATTRIBUTED: OnceLock<Arc<BlockingPoolAccounting>> = OnceLock::new();
+    accounting
+        .unwrap_or_else(|| {
+            Arc::clone(
+                UNATTRIBUTED
+                    .get_or_init(|| Arc::new(BlockingPoolAccounting::with_unknown_pool_size())),
+            )
+        })
+        .try_admit_tokio()
 }
 
 /// Run work against a previously captured VM handle, or untracked when no VM
@@ -471,6 +546,26 @@ mod tests {
             BlockingPoolAccounting::with_unknown_pool_size().pool_size(),
             None
         );
+    }
+
+    #[test]
+    fn tokio_submission_admission_is_bounded_and_reusable() {
+        let accounting = Arc::new(BlockingPoolAccounting::with_known_pool_size(1));
+        let mut reservations = Vec::new();
+        for _ in 0..=TOKIO_QUEUE_CAPACITY {
+            reservations.push(
+                accounting
+                    .try_admit_tokio()
+                    .expect("worker and queue allowance admit"),
+            );
+        }
+        assert!(matches!(
+            accounting.try_admit_tokio(),
+            Err(BlockingAdmissionError::Saturated)
+        ));
+
+        reservations.pop();
+        assert!(accounting.try_admit_tokio().is_ok());
     }
 
     #[test]

@@ -14,12 +14,9 @@ dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
-# dreamvm-resources (layer 5) provides `async_bif::owning_pid_attribution()`
-# for the in-scheduler detection in `pg_trap_async`. Downward edge (8 -> 5).
+# dreamvm-resources (layer 5) provides the shared trap completion seam.
+# Downward edge (8 -> 5).
 dreamvm-resources = { path = "../dreamvm-resources" }
-# dreamvm-bif-inet (layer 6) provides the shared K1 blocking-I/O trap helper
-# (`trap_io`). Downward edge from bif-pg (layer 8) -> bif-inet (layer 6).
-dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
 # v0.5 C7: the host-side pg scope server. The local pg BIFs (join/leave/
 # monitor*/demonitor + the merged get_members overlay) drive the C6 PgHostHandle.
 # Same layer (8); the same-layer DAG is allowed per ADR 0001.

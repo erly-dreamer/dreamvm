@@ -37,8 +37,9 @@
 //! 0030 and excluded from the differential suites.
 
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(test)]
 use dreamvm_resources::async_bif;
-use dreamvm_resources::cancel::{CancelOnDrop, CancelToken};
+use dreamvm_resources::cancel::CancelToken;
 use dreamvm_term::{OffHeapTerm, Term};
 
 /// Offload a blocking prim_file op to a worker behind a cancellable trap.
@@ -74,7 +75,7 @@ where
 ///
 /// `op` runs the blocking I/O on the pool and yields plain data `T`; `build`
 /// maps it into the `{ok, _}` / `{error, _}` term at resume, in-slot (via
-/// [`dreamvm_bif_inet::trap_blocking_slot`] -> `finish_slot_trap`, which polls
+/// [`dreamvm_resources::native_trap::trap_blocking_with`], which polls
 /// with the resuming process's young `Region` installed). So a list spine --
 /// `prim_file:pread/2`'s `{ok, [Bin]}` -- conses on the resuming process's
 /// GC-reclaimable heap instead of the off-slot immortal `Box`-RAII form a
@@ -89,30 +90,18 @@ where
     F: FnOnce(CancelToken) -> T + Send + 'static,
     B: FnOnce(T) -> Term + Send + 'static,
 {
-    // Genuine blocking work never runs inline under a scheduler attribution.
-    // The shared slot helper selects Tokio's blocking pool for either runtime
-    // flavor or the bounded standard-worker fallback when no runtime handle is
-    // present. The attribution check keeps an off-slot caller synchronous
-    // because no scheduler exists to retain and resume a trap.
-    if async_bif::owning_pid_attribution().is_some() {
-        // Construct the `CancelOnDrop` guard OUTSIDE any async block so it is
-        // captured into the trap future's state at creation, not on first poll.
-        // The scheduler can drop `pending_trap` before it ever polls the future
-        // (a kill that races ahead of the first resume poll); the guard must
-        // already exist in that window so cancellation still fires (a
-        // checkpointing closure bails instead of occupying a worker until
-        // natural completion -- the
-        // cancellation lifecycle). The shared `trap_blocking_slot` holds the
-        // guard in the `poll_fn` and threads the store-before-wake + slot-resolve.
-        let token = CancelToken::new();
-        let closure_token = token.clone();
-        let worker_token = token.clone();
-        let guard = CancelOnDrop::new(token);
-        dreamvm_bif_inet::trap_blocking_slot(move || op(closure_token), worker_token, guard, build)
-    } else {
-        // No offload: run inline with a never-cancelled token, build inline.
-        Ok(NativeOutcome::Return(build(op(CancelToken::never()))))
-    }
+    dreamvm_resources::native_trap::trap_blocking_with(
+        op,
+        move |data| Ok(build(data)),
+        file_closed_dead,
+    )
+}
+
+fn file_closed_dead() -> Result<Term, Exception> {
+    let atom = |name: &[u8]| {
+        Term::atom(erly_symbols::Atom::from_utf8(name).expect("static atom is valid UTF-8"))
+    };
+    Ok(Term::tuple(vec![atom(b"error"), atom(b"closed")]))
 }
 
 /// Whether we are running under a multi-thread Tokio runtime.

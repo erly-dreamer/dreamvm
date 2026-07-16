@@ -942,6 +942,10 @@ fn extract_module_name(source: &str) -> Option<String> {
             && let Some(name_end) = rest.find(')')
         {
             let name = rest[..name_end].trim();
+            let name = name
+                .strip_prefix('\'')
+                .and_then(|name| name.strip_suffix('\''))
+                .unwrap_or(name);
             if !name.is_empty() {
                 return Some(name.to_string());
             }

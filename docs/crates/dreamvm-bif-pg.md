@@ -256,8 +256,7 @@ acceptance harness (Phoenix.PubSub + Presence) builds on this closed loop.
 - `dreamvm-term` (workspace, layer 4). `Term`, `Repr`, `AtomIndex`.
 - `dreamvm-error` (workspace, layer 5). `Exception`.
 - `dreamvm-atom-table` (workspace, layer 5). `AtomTable` for atom interning.
-- `dreamvm-resources` (workspace, layer 5). `async_bif` trap helpers.
-- `dreamvm-bif-inet` (workspace, layer 6). Shared blocking-I/O trap helper.
+- `dreamvm-resources` (workspace, layer 5). Shared native trap completion.
 - `dreamvm-distribution` (workspace, layer 8). Term conversion helpers.
 - `dreamvm-host-runtime` (workspace, layer 8). `PgHostHandle` -- the supervised
   host-side pg scope server backing the v0.5 C7 host BIFs.

@@ -28,13 +28,13 @@
 //!
 //! # Sans-IO
 //!
-//! No async runtime and no direct I/O. Producers and consumers above this layer
-//! use its typed stores and queues; Tokio tasks, drivers, wake policy, and
-//! process heaps remain in their owning crates. `blocking_pool` owns the small
-//! bounded standard-worker fallback used when no Tokio runtime exists, but the
-//! higher BIF adapter still supplies the actual closure. Cross-thread term
-//! payloads must use a detached representation until they reach the owning
-//! scheduler.
+//! No direct I/O. Producers and consumers above this layer use its typed stores
+//! and queues. The workspace-internal native-trap seam may launch
+//! caller-supplied work on an entered Tokio runtime, while drivers,
+//! operation-specific results, and process heaps remain in their owning crates.
+//! `blocking_pool` bounds Tokio admission per VM and owns the bounded standard
+//! fallback used when no Tokio runtime exists. Cross-thread term payloads must
+//! stay detached until they reach the owning scheduler.
 //!
 //! # Scope doc
 //!
@@ -59,6 +59,8 @@ pub mod http_delivery;
 pub mod inet_async_inbox;
 pub mod io_accounting;
 pub mod native_panic;
+#[doc(hidden)]
+pub mod native_trap;
 mod nif_resource;
 pub mod os_monitor;
 pub mod os_signal_inbox;
