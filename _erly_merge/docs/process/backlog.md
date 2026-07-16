@@ -97,8 +97,8 @@ removed entirely; git log carries the history.
     affordable).
   - `erly-erpc-host-blocking/tokio`: reply-mode flags / `erpc:cast`,
     `noconnection` handling, `throw`/`exit` exit shapes.
-  - `erly-supervisor-host-core`: `restart_child/2`, `delete_child/2`
-    (internal machinery exists; needs public methods + bridge).
+  - `erly-supervisor-host-core`: ~~`restart_child/2`, `delete_child/2`~~
+    (resolved: implemented in upstream commit 28910c60).
   - `erly-genserver-{blocking,tokio}`: continue path not wired
     through bridge (implemented in core, missing from bridges).
     `trap_exit` not wired from async trait (tokio).

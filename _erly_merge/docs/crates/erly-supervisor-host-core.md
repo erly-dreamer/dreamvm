@@ -357,20 +357,7 @@ enforcement (`docs/stewardship/resilience.md`).
   not message-driven; the equivalent observability is available via direct
   methods (`which_children`, `count_children`, `take_events`,
   `pending_await`). Sys-message dispatch belongs in the genserver host or
-  the bridge mailbox loop, not the core state machine.
-
-### Known gaps
-
-- **`restart_child` and `delete_child` are not exposed.** OTP's supervisor
-  provides `restart_child/2` (manually restart a stopped child whose spec
-  was retained) and `delete_child/2` (permanently remove a child spec,
-  including non-temporary). The core retains specs for non-temporary
-  children after `request_terminate_child` (mirroring OTP's `del_child`
-  retain path) but does not expose the matching manual restart or spec
-  removal. Both are standard supervisor operations a tool builder
-  managing dynamic trees would expect. The internal `queue_single_restart`
-  and `remove_child_at` helpers already carry the machinery; what is
-  missing is public API surface plus bridge pass-through.
+   the bridge mailbox loop, not the core state machine.
 
 ---
 
