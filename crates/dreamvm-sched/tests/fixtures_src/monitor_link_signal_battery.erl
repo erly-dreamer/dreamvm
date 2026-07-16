@@ -11,7 +11,13 @@
 %% receive). The legs are written so the monitor/link is established before the
 %% child is told to proceed.
 -module(monitor_link_signal_battery).
--export([run/0]).
+-export([run/0, link_kill_order/0]).
+
+%% Focused entry for the same-sender signal-order regression. OTP queues the
+%% link operation before the later direct kill, so the trapping linker sees
+%% only the established link's `killed` exit -- never a late `noproc`.
+link_kill_order() ->
+    link_bidirectional_kill().
 
 run() ->
     ok = down_reason_pid_target(),

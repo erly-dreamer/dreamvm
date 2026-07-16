@@ -2430,8 +2430,9 @@ fn bif_is_process_alive(
 ///
 /// Self-link: no-op, returns `true`.
 ///
-/// Live target: pushes `Signal::Link` into the target's signal queue so the
-/// drain loop records the link on the target's side during its next LoopRec.
+/// Live table-local target: records both link halves atomically while the BIF
+/// owns mutable access to both process records. A sibling-owned target instead
+/// receives the ordered `Signal::Link` through its scheduler boundary.
 ///
 /// OTP source: `erts/emulator/beam/bif.c:424` `link_1`.
 /// `erl_proc_sig_queue.h:181` -- `ERTS_SIG_Q_OP_LINK (5)`.
@@ -2657,33 +2658,14 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
         Term::pid(Pid::new(caller_erl.clone())),
     );
 
-    // Push Signal::Link into the target's signal queue so the drain loop
-    // records the link on the target's side during its next LoopRec.
-    // OTP: `erts_proc_sig_send_link` -- `erl_proc_sig_queue.c`.
-    // ADR 0022 point 4 (single visibility point): fold any cross-scheduler entries
-    // the caller already staged for this target BEFORE the resident Link push, so
-    // the Link signal keeps per-sender arrival order behind an earlier still-staged
-    // message/signal across a co-residency-flip migration. N>1-gated (+S1 stages
-    // nothing -> byte-identical).
-    if table.inbox_directory_installed() {
-        table.ingest(&target_erl);
-    }
-    let needs_wake = if let Some(target_proc) = table.get_mut(&target_erl) {
-        target_proc.push_signal(Signal::Link {
-            from: caller.clone(),
-        });
-        target_proc.status == ProcessStatus::Waiting
-    } else {
-        false
-    };
-    // Wake the target if it was parked. Push to `pending_wakeups` so the
-    // dispatch wrapper drains it into `ctx.signal_wakeups`; the scheduler
-    // then performs the Waiting -> Runnable flip + `pool.wake` atomically.
-    // Flipping status here without enqueueing would leave the target
-    // Runnable but unenqueued (the wake drain gates on `== Waiting`).
-    if needs_wake {
-        table.pending_wakeups.push(target_erl);
-    }
+    // Do not also enqueue `Signal::Link` on the table-local target. OTP queues
+    // the remote link half because its processes are independently locked;
+    // DREAM already owns both resident records here and `table.link` installed
+    // both halves. A duplicate queued Link can survive behind a later fatal
+    // signal. Exit cleanup must treat a genuinely unprocessed Link as `noproc`,
+    // so that duplicate would incorrectly send `{'EXIT', Target, noproc}` even
+    // though this link was established and the target's real exit also follows.
+    // Sibling-owned targets take the ordered queued path above instead.
 
     Ok(cached_atom!("true"))
 }

@@ -197,6 +197,11 @@ correlated ack, and teardown records are released. This keeps a fatal signal
 ahead of those operations from losing their terminal result or reordering an
 unlink handshake.
 
+A table-local link is different: while both process records are resident under
+one mutable owner, the table installs both halves atomically and does not also
+queue a duplicate receiver-side link operation. Routed links use the ordered
+signal path because the target record belongs to another scheduler.
+
 ## Lifecycle and wakeups
 
 `ProcessStatus` describes whether a process is new, runnable, running, waiting,

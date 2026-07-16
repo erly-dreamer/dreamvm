@@ -78,13 +78,12 @@ impl AtomLowerer for TableLowerer<'_> {
 
 const BATTERY_SRC: &str = include_str!("fixtures_src/monitor_link_signal_battery.erl");
 
-#[test]
-fn monitor_link_signal_battery_matches_otp() {
+fn run_fixture_entry(function: &str, expected: &str) {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
     };
-    let dir = unique_tmpdir("battery");
+    let dir = unique_tmpdir(function);
     let erl = dir.join("monitor_link_signal_battery.erl");
     std::fs::write(&erl, BATTERY_SRC).expect("write .erl");
     let status = Command::new(&erlc)
@@ -105,7 +104,7 @@ fn monitor_link_signal_battery_matches_otp() {
         lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower fixture");
     sched.register_module(Arc::new(module.clone()));
 
-    let run_fn = sched.atom_table().intern("run").expect("intern run");
+    let run_fn = sched.atom_table().intern(function).expect("intern entry");
     let entry = sched.spawn(
         module,
         EntryPoint {
@@ -127,12 +126,12 @@ fn monitor_link_signal_battery_matches_otp() {
                 break;
             }
             RunResult::Exception(pid, err) if pid == entry => {
-                panic!("battery fixture raised (DREAM diverged from OTP): {err:?}")
+                panic!("fixture entry {function} raised (DREAM diverged from OTP): {err:?}")
             }
             RunResult::Drained => {
                 consecutive_drains += 1;
                 if consecutive_drains >= 200 {
-                    panic!("battery fixture: scheduler drained without forward progress")
+                    panic!("fixture entry {function}: scheduler drained without forward progress")
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
@@ -140,13 +139,23 @@ fn monitor_link_signal_battery_matches_otp() {
         }
     }
 
-    let value = value.expect("battery fixture did not exit within the slot budget");
+    let value = value.expect("fixture entry did not exit within the slot budget");
     match value.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
+        ReprView::Atom(a) if a.atom().as_str() == expected => {}
         other => panic!(
-            "battery fixture must return `pass` (every leg matched OTP 29.0.1); got {other:?}"
+            "fixture entry {function} must return `{expected}` (matching OTP 29.0.1); got {other:?}"
         ),
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn monitor_link_signal_battery_matches_otp() {
+    run_fixture_entry("run", "pass");
+}
+
+#[test]
+fn link_establishment_precedes_a_later_direct_kill_from_the_same_sender() {
+    run_fixture_entry("link_kill_order", "ok");
 }
