@@ -364,7 +364,7 @@ pub struct DreamNode {
     /// hidden node only in `nodes(connected)`. Either way `listen` registers
     /// with EPMD, so the node is discoverable by `port_please`.
     published: bool,
-    /// The unified multi-peer cluster pool (v0.5 C3).
+    /// The unified pool of inbound and outbound peers.
     ///
     /// Keyed by the peer's node-name string. Holds BOTH inbound-accepted and
     /// outbound-dialed peers; each [`PooledPeer`] records its [`PeerDirection`].
@@ -406,30 +406,29 @@ pub struct DreamNode {
     /// This *owns* the live EPMD registration (an `EpmdRegistration` held inside
     /// `DistListener`). Keeping it in the coordinator for the node's lifetime is
     /// exactly what keeps DREAM registered with EPMD; dropping `DreamNode` (or
-    /// calling `stop_listening`) deregisters the node. The coordinator is the L9
-    /// lifecycle owner of this handle -- `dreamvm-distribution` only produces it.
+    /// calling `stop_listening`) deregisters the node. The coordinator owns the
+    /// lifecycle of this handle; `dreamvm-distribution` only produces it.
     ///
-    /// A [`DistListenerHandle`] so the node can listen over plaintext TCP or TLS
-    /// (v0.5 C5) behind one type; the arm is chosen by [`DreamNode::tls`].
+    /// A [`DistListenerHandle`] lets the node own a plaintext or TLS listener
+    /// behind one type; the arm is chosen by [`DreamNode::tls`].
     listener: Option<DistListenerHandle>,
     /// The registered local-node identity, cached at [`listen`](Self::listen).
     ///
     /// `local_identity` reads this rather than the listener directly so the
-    /// identity survives an [`detach_acceptor`](Self::detach_acceptor) /
-    /// reattach cycle: the off-tick accept (C8) moves the listener out of the
-    /// node while a handshake runs on its own task, and during that window
-    /// `poll_all`'s send paths still need the node + creation to resolve a local
-    /// pid's wire identity (C4c). Set at `listen`, cleared at `stop_listening`.
+    /// identity survives a [`detach_acceptor`](Self::detach_acceptor) / reattach
+    /// cycle. A detached accept moves the listener out of the node while a
+    /// handshake runs on its own task, but send paths still need the node name
+    /// and creation to resolve local wire identities. Set at `listen`, cleared
+    /// at `stop_listening`.
     /// `None` before the node has registered with EPMD.
     registered_identity: Option<LocalNodeIdentity>,
-    /// TLS material for node-to-node dist (v0.5 C5).
+    /// TLS material for node-to-node distribution.
     ///
-    /// `None` = plaintext dist (the C1-C4 default). `Some` = the node both
-    /// listens (`listen` binds a TLS acceptor) and dials (`connect` runs the TLS
-    /// initiator handshake) over TLS with mutual-TLS node auth -- the
+    /// `None` selects plaintext distribution. `Some` makes the node
+    /// listen (`listen` binds a TLS acceptor) and dial (`connect` runs the TLS
+    /// initiator handshake) over TLS with mutual-TLS node authentication -- the
     /// `-proto_dist inet_tls` equivalent. Set via [`DreamNode::with_tls`], which
-    /// also flips the dialer onto the TLS path. This is the seam B2 wires from
-    /// `dream.toml`'s `[dist]` TLS section.
+    /// also moves the dialer onto the TLS path.
     tls: Option<DistTlsConfig>,
     /// Pending `{nodeup, Node}` deliveries: peer node names that joined the
     /// pool since the last drain.
@@ -453,10 +452,9 @@ pub struct DreamNode {
     /// fans `{nodeup, Node, Info}` to each subscriber after a successful
     /// dist link establishment.
     pending_nodeups: std::collections::VecDeque<String>,
-    /// The supervised pg host handle, if this node hosts a pg scope (v0.5 C7).
+    /// The supervised pg host handle, if this node hosts a pg scope.
     ///
-    /// When set (via [`DreamNode::attach_pg_host`]), the coordinator drives the
-    /// L9 -> L8 peer-lifecycle wiring: a peer joining the pool fires
+    /// When set (via [`DreamNode::attach_pg_host`]), a peer joining the pool fires
     /// `peer_connected` (the host probes it with `discover`), and a peer's
     /// nodedown (in [`DreamNode::poll_all`]) fires `peer_disconnected` (the host
     /// removes that peer's overlay contribution). `None` for a node with no pg
@@ -465,11 +463,11 @@ pub struct DreamNode {
     /// The pg host's outbound-protocol receiver, paired with `pg_host`.
     ///
     /// The host's self-initiated `discover` / `local_data` / `update` sends are
-    /// captured off its Mode-A erly node and surface here as `PgOutbound`s. The
+    /// captured from its internal erly node and surface here as `PgOutbound`s. The
     /// coordinator drains this in its drive paths (`connect` / `accept*` /
     /// `poll_all`) and re-emits each as a REG_SEND to the scope name on the peer
-    /// over DREAM's distribution -- the leg that closes cross-node convergence
-    /// (ERLY-4 / G1). `None` whenever `pg_host` is `None`.
+    /// over DREAM's distribution, completing cross-node convergence. `None`
+    /// whenever `pg_host` is `None`.
     pg_outbound: Option<PgOutboundEvents>,
     /// Nodes that left the pool since boot, keyed to their reconnect backoff.
     ///
@@ -494,7 +492,7 @@ pub struct DreamNode {
     /// longer re-dialed every 2s forever (EPMD lookup spam, connection storms).
     dropped_peers: HashMap<String, ReconnectBackoff>,
 
-    /// The `ERL_DIST_PORT` value (task #108): when `Some`, the node binds on
+    /// The `ERL_DIST_PORT` value. When `Some`, the node binds on
     /// this exact port without registering with EPMD, and dials peers by
     /// connecting directly to `peer_host:erl_dist_port` instead of doing an
     /// EPMD `port_please` lookup.
@@ -1028,8 +1026,8 @@ impl DreamNode {
     /// `PgHostHandle::spawn`). The coordinator drains it in its drive paths
     /// (`connect` / `accept*` / `poll_all`) and re-emits each captured
     /// `discover` / `local_data` / `update` send as a REG_SEND to the scope name
-    /// on the peer -- the OUTBOUND leg that closes cross-node convergence. The
-    /// host's own Mode-A erly node cannot carry these (DREAM owns the wire), so
+    /// on the peer -- the outbound leg that closes cross-node convergence. The
+    /// host's own erly node cannot carry these because DREAM owns the wire, so
     /// without draining this receiver a peer never learns this node's pg members
     /// and `get_members` stays local-only.
     ///
@@ -1100,7 +1098,7 @@ impl DreamNode {
     }
 
     // -----------------------------------------------------------------------
-    // Visible-node mode: EPMD registration + accept loop (v0.5 C2 / C3)
+    // Visible-node mode: EPMD registration and accepting connections
     // -----------------------------------------------------------------------
 
     /// Bind a distribution listener on `listen_addr` and register with EPMD.
@@ -1158,7 +1156,7 @@ impl DreamNode {
         .with_net_ticktime(self.net_ticktime);
         // TLS-distribution node: the acceptor binds a TLS listener so inbound
         // peers must complete the TLS handshake (mutual-TLS node auth) before
-        // the dist acceptor handshake. Plaintext otherwise (the C1-C4 path).
+        // the distribution handshake. Plaintext otherwise.
         if let Some(tls) = &self.tls {
             server = server.with_tls(tls.clone());
         }
@@ -1177,13 +1175,13 @@ impl DreamNode {
         let port = listener.epmd_registered_port();
         let creation = listener.creation();
         // Cache the registered identity (node name + creation) so it survives a
-        // detach/reattach of the listener during the off-tick accept (C8).
+        // detach/reattach of the listener while a handshake runs off-thread.
         // `local_identity` reads this, not the listener directly.
         // For EPMD-registered nodes: the EPMD-assigned creation.
         // For ERL_DIST_PORT nodes: creation=1 (fixed; no EPMD to assign one).
         self.registered_identity = LocalNodeIdentity::new(self.local_name.as_str(), creation);
         // Propagate the creation to the dialer so outbound `PeerConnection`s
-        // carry the correct `local_creation` for stale-pid detection (task #92).
+        // carry the correct `local_creation` for stale-pid detection.
         self.dialer.set_creation(creation);
         self.acceptor = Some(server);
         self.listener = Some(listener);
@@ -1532,7 +1530,7 @@ impl DreamNode {
     /// set by `net_kernel:set_node(Node, Creation)` -> `erlang:setnode/2` after
     /// EPMD registration (`lib/kernel/src/net_kernel.erl`).
     fn local_identity(&self) -> Option<LocalNodeIdentity> {
-        // Read the cache, not the listener: the off-tick accept (C8) detaches
+        // Read the cache, not the listener: an off-thread accept detaches
         // the listener while a handshake runs, and the send paths still need the
         // identity during that window. The cache is set at `listen` and cleared
         // at `stop_listening`, so it tracks "registered with EPMD" exactly.
@@ -2117,9 +2115,9 @@ impl DreamNode {
     }
 
     /// Tell the attached pg host (if any) that `peer_node` joined the pool, so
-    /// it probes the peer with `discover` (the cross-node overlay sync, C7).
-    /// No-op when no pg host is attached. Fire-and-forget: a closed host channel
-    /// (the host shut down) is ignored, exactly like the C4 nodedown seam.
+    /// it probes the peer with `discover` to synchronize the cross-node overlay.
+    /// No-op when no pg host is attached. A closed host channel means the host
+    /// has already shut down and is ignored.
     fn notify_pg_peer_connected(&self, peer_node: &str) {
         if let Some(host) = &self.pg_host {
             let _ = host.peer_connected(peer_node);
@@ -2129,9 +2127,9 @@ impl DreamNode {
     /// Drain the attached pg host's captured outbound sends and re-emit each as
     /// a REG_SEND to the scope name on the target peer.
     ///
-    /// This is the OUTBOUND half of the cross-node convergence loop (ERLY-4):
+    /// This is the outbound half of the cross-node convergence loop:
     /// the host's self-initiated `discover` / `local_data` / `update` sends ride
-    /// DREAM's distribution here, because the host's own Mode-A erly node has no
+    /// DREAM's distribution here, because the host's own erly node has no
     /// peer transport. Called in the coordinator's drive paths (`connect` /
     /// `accept*` / `poll_all`).
     ///
@@ -2157,7 +2155,7 @@ impl DreamNode {
         };
         for send in sends {
             // The host emits ETF; convert to a DREAM term against the shared
-            // atom table (the same table C7's inbound path converts against).
+            // atom table used by the inbound path as well.
             let term = match etf_to_dream(&send.term, &self.atom_table) {
                 Ok(t) => OffHeapTerm::detach(&t),
                 // A term we cannot represent is not a protocol message we can
@@ -2787,7 +2785,7 @@ impl DreamNode {
     }
 
     // -----------------------------------------------------------------------
-    // Pool enumeration: nodes/0, nodes(connected) (v0.5 C3)
+    // Pool enumeration: nodes/0 and nodes(connected)
     // -----------------------------------------------------------------------
 
     /// All connected peer node names (`nodes/0` semantics): visible peers only.
@@ -2966,7 +2964,7 @@ impl DreamNode {
     }
 
     // -----------------------------------------------------------------------
-    // Broadcast fan-out over the pool (v0.5 C3 -- D2 consumes this)
+    // Broadcast fan-out over the peer pool
     // -----------------------------------------------------------------------
 
     /// Fan a detached DREAM term out to a registered name on *every* peer in the pool.
@@ -3108,7 +3106,7 @@ impl DreamNode {
     }
 
     // -----------------------------------------------------------------------
-    // net_kernel:monitor_nodes subscriptions (v0.5 C4)
+    // net_kernel:monitor_nodes subscriptions
     // -----------------------------------------------------------------------
 
     /// Subscribe a local process to node up/down events
@@ -3255,16 +3253,15 @@ impl DreamNode {
         // Distribution half: notify each pool peer that linked to / monitored
         // the dying process, then drop the per-connection entries. The reverse
         // DOP_EXIT / DOP_MONITOR_P_EXIT carry the dying process's local `from`
-        // pid, resolved to the registered node + creation (C4c).
+        // pid, resolved to the registered node name and creation.
         //
         // Also walk the WATCHER direction: if the dying pid had outstanding
         // origin monitors on remote pids, drain those entries and send
         // DOP_DEMONITOR_P so the remote target's `monitors_in` is cleaned up.
         // OTP: `erts_proc_exit_handle_monitor` -> `erts_dsig_send_demonitor`.
         //
-        // RESILIENCE (audit S3): if one peer's socket fails mid-iteration,
-        // we MUST continue notifying the other peers. A short-circuit (the
-        // old `?` behaviour) on the first transport error would leak
+        // If one peer's socket fails mid-iteration, continue notifying the
+        // other peers. Returning on the first transport error would leak
         // `dist_links` + `dist_monitors` entries pointing at the dead local
         // pid on every other peer, because their `notify_local_exit` and
         // `drain_by_watcher` never run. Collect errors per-peer and
@@ -3444,7 +3441,7 @@ impl DreamNode {
     /// noconnection }` to every local process linked across the dead peer, a
     /// `Signal::Down { reason: noconnection }` to every local monitor of a remote
     /// pid on it, and `{nodedown, Node}` to `monitor_nodes` subscribers
-    /// (`erts_do_net_exits`). Auto-reconnect is a separate later concern.
+    /// (`erts_do_net_exits`). Reconnect policy is driven separately.
     pub async fn poll_all(&mut self, inbox: &DistInboxSender) -> Result<usize, NodeCoordError> {
         let atom_table = Arc::clone(&self.atom_table);
 
@@ -3452,8 +3449,7 @@ impl DreamNode {
         // `fold_peer` queues a peer name on first pool entry; drain it here
         // by pushing `DistEvent::NodeUp` onto the inbox so the scheduler
         // delivers `{nodeup, Node}` to monitor_nodes subscribers at slot
-        // entry. Replaces the old `drain_pending_nodeups(&mut ProcessTable)`
-        // call in the daemon loop (task #5 chunk 3b).
+        // entry.
         while let Some(node_name) = self.pending_nodeups.pop_front() {
             // Thread the per-peer distribution `connection_id` so the
             // scheduler's nodeup drain can populate the `connection_id` key
@@ -3510,7 +3506,7 @@ impl DreamNode {
 
         // --- Phase 2: route the gathered events SEQUENTIALLY per peer. ---
         // Uses `route_events_to_inbox` so events go onto the scheduler inbox
-        // instead of directly mutating ProcessTable (task #5 chunk 3b).
+        // instead of directly mutating the process table.
         let mut total = 0usize;
         // (node, cause) for peers that closed this cycle; drained after routing.
         let mut closed: Vec<(String, NodeDownCause)> = Vec::new();
@@ -3542,7 +3538,7 @@ impl DreamNode {
         // --- Phase 3: nodedown fan-out, then remove the dead peers. ---
         for (node, cause) in closed {
             self.nodedown_fanout(&node, cause, inbox);
-            // C7: tell the pg host the peer is gone so it drops that peer's
+            // Tell the pg host the peer is gone so it drops that peer's
             // overlay contribution (the symmetric twin of the peer_connected
             // discover probe). Fire-and-forget; a shut-down host is ignored.
             if let Some(host) = &self.pg_host {
@@ -3555,8 +3551,8 @@ impl DreamNode {
         // The host produces discover / local_data / update asynchronously in
         // response to peer connects and inbound protocol; draining here each
         // cycle re-emits them over the wire, closing the convergence loop
-        // (ERLY-4). Done after pool removals so a send never targets a peer we
-        // just dropped.
+        // across nodes. Do this after pool removals so a send never targets a
+        // peer we just dropped.
         self.flush_pg_outbound().await?;
 
         Ok(total)
@@ -4314,7 +4310,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Unified pool enumeration / accept loop (v0.5 C3) -- no live peers needed
+    // Pool enumeration and accepting connections without live peers
     // -----------------------------------------------------------------------
 
     /// An empty pool enumerates as no nodes for both `nodes/0` (visible) and
@@ -4389,8 +4385,7 @@ mod tests {
         assert!(matches!(res, Err(NodeCoordError::NotListening)));
     }
 
-    /// `broadcast` over an empty pool sends to zero peers and is not an error
-    /// (the fan-out leg D2 consumes degrades to a no-op with no peers).
+    /// `broadcast` over an empty pool sends to zero peers and is not an error.
     #[tokio::test]
     async fn broadcast_over_empty_pool_sends_to_zero_peers() {
         let at = atom_table();
@@ -4404,8 +4399,7 @@ mod tests {
         assert_eq!(sent, 0);
     }
 
-    /// `send_reg` to a peer that is not in the pool surfaces `NoConnection`
-    /// (the directed reg-send the D2 participant uses for its `prepared` reply).
+    /// `send_reg` to a peer that is not in the pool surfaces `NoConnection`.
     #[tokio::test]
     async fn send_reg_to_unconnected_peer_errors_no_connection() {
         let at = atom_table();
@@ -4424,7 +4418,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // monitor_nodes subscriptions + nodedown fan-out (v0.5 C4)
+    // monitor_nodes subscriptions and nodedown fan-out
     // -----------------------------------------------------------------------
 
     /// `monitor_nodes` records one `MonitorNodesOpts` entry per call (OTP's
@@ -4667,8 +4661,8 @@ mod tests {
     fn assert_atom(term: &dreamvm_term::Term, _at: &Arc<AtomTable>, expected: &str) {
         match term.view() {
             // Read the canonical name off the AtomIndex (ADR 0004). A by_index
-            // table lookup would return the WRONG atom post the immediate-atom
-            // flip (task #40): a Term-atom's index is a process-global registry
+            // table lookup would return the wrong atom: a term atom's index is
+            // a process-global registry
             // index, so by_index resolves whatever table atom sits at that slot.
             ReprView::Atom(idx) => {
                 assert_eq!(idx.atom().as_str(), expected, "atom name mismatch");

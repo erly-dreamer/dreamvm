@@ -1067,7 +1067,7 @@ mod tests {
 
         deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
 
-        // Exactly one message landed: `{T, SpawnRef, error, noconnection}`.
+        // Exactly one message is delivered: `{T, SpawnRef, error, noconnection}`.
         let proc = scheduler
             .process_table()
             .get(&requester)
@@ -1086,18 +1086,14 @@ mod tests {
         assert_eq!(elems.len(), 4, "spawn reply is a 4-tuple");
 
         // Element 0 must be the custom reply tag `T` (a reference), not the
-        // literal `spawn_reply` atom. This is the load-bearing assertion: it
-        // fails on the pre-fix hard-coded `spawn_reply`.
+        // default `spawn_reply` atom.
         match elems[0].view() {
             ReprView::Ref(r) => assert_eq!(
                 r.inner(),
                 &custom_tag_ref,
                 "reply tag must be the recorded custom reply_tag T"
             ),
-            other => panic!(
-                "reply tag must be the custom reference T, got {other:?} \
-                 (a literal `spawn_reply` atom is the pre-fix bug)"
-            ),
+            other => panic!("reply tag must be the custom reference T, got {other:?}"),
         }
         // Element 1: the spawn ref.
         match elems[1].view() {
