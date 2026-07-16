@@ -259,7 +259,7 @@ impl<A: Adapter> EprofClient<A> {
     /// `{error, {already_started, Pid}}` when already running. Both
     /// indicate the server is available.
     ///
-    /// Reference: `eprof.erl` `start/0` (line 93).
+    /// Reference: `eprof.erl` `start/0` (line 92).
     pub fn start(&mut self) -> Result<(), EprofClientError> {
         let reply = self.0.run_rpc(encode_eprof_start_call())?;
         extract_start_reply(reply)
@@ -506,7 +506,7 @@ impl<A: Adapter> EprofClient<A> {
     /// running; subsequent `start_profiling` calls require `start`
     /// to be called again.
     ///
-    /// Reference: `eprof.erl` `stop/0` (line 98).
+    /// Reference: `eprof.erl` `stop/0` (line 97).
     pub fn stop(&mut self) -> Result<(), EprofClientError> {
         let reply = self.0.run_rpc(encode_eprof_stop_call())?;
         extract_stopped_reply(reply)

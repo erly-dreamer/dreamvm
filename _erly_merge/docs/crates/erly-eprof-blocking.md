@@ -66,8 +66,8 @@ conventions (entry points, BadRpc lifting, group-leader handling, test strategy)
 References:
 
 - `~/github/erlang/otp/lib/tools/src/eprof.erl`:
-  - `start/0` (line 93): starts the eprof gen_server.
-  - `stop/0` (line 98): stops the gen_server; returns `stopped`.
+  - `start/0` (line 92): starts the eprof gen_server.
+  - `stop/0` (line 97): stops the gen_server; returns `stopped`.
   - `log/1` (line 323): redirect output to file.
   - `start_profiling/1` (line 335): rootset-only variant; not
     wrapped (crate always passes a pattern).
@@ -352,7 +352,11 @@ pub enum EprofClientError {
 
 - **Configurable temp file path.** Fixed path simplifies the API;
   a configurable path requires coordination between the caller
-  and the remote node. Lands if a caller needs concurrent sessions.
+  and the remote node. Speculative ergonomics: eprof is a
+  singleton gen_server, so concurrent sessions on the same peer
+  are not possible; a configurable path only matters for the
+  multi-host-to-same-peer scenario, which is not in the current
+  domain.
 - **Criterion benchmarks.** Per ADR 0015. Trigger: a caller with
   a sustained high-frequency profiling workload.
 - **Tokio runtime -- handled by the sibling crate `erly-eprof-tokio` per
