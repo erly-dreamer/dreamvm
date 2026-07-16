@@ -312,11 +312,15 @@ mod multi_scheduler_tests {
     use dreamvm_host_runtime::{
         SchedulerRuntimeService, SchedulerTopology, ShutdownOutcome, Vm, VmConfig, runtime_assembly,
     };
+    use dreamvm_process::{
+        MonitorObject, PendingDistDemonitor, PendingDistMonitor, ProcessStatus, SpawnOpts,
+        signal_queue::Signal,
+    };
     use dreamvm_sched::Scheduler;
     use dreamvm_term::{Pid as DreamPid, Term};
-    use erly_erldist_tokio::{ConnectOptions, DistEvent, DistMessage, connect};
+    use erly_erldist_tokio::{AsyncAdapter, ConnectOptions, DistEvent, DistMessage, connect};
     use erly_etf::Term as EtfTerm;
-    use erly_symbols::{NodeName, Pid};
+    use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
 
     use super::{NamedNodeConfig, build_named_node};
     use crate::EpmdStrategy;
@@ -331,6 +335,20 @@ mod multi_scheduler_tests {
         source: mpsc::Sender<u32>,
         worker: bool,
         sent: bool,
+    }
+
+    struct RelationshipProducer {
+        trigger: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
+        target: Pid,
+        completion_ref: Ref,
+        cancel_ref: Ref,
+        setup: mpsc::Sender<(u32, Pid)>,
+        down: mpsc::Sender<u32>,
+        worker: bool,
+        watcher: Option<Pid>,
+        cancelled: bool,
+        reported_down: bool,
     }
 
     impl SchedulerRuntimeService for SendProducer {
@@ -370,6 +388,132 @@ mod multi_scheduler_tests {
             self.source
                 .send(scheduler.scheduler_id().get())
                 .expect("test still awaits the producing scheduler id");
+        }
+
+        fn begin_shutdown(
+            &mut self,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+
+        fn finish_shutdown(
+            self: Box<Self>,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+    }
+
+    impl SchedulerRuntimeService for RelationshipProducer {
+        fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+            Some(Box::new(Self {
+                trigger: Arc::clone(&self.trigger),
+                cancel: Arc::clone(&self.cancel),
+                target: self.target.clone(),
+                completion_ref: self.completion_ref.clone(),
+                cancel_ref: self.cancel_ref.clone(),
+                setup: self.setup.clone(),
+                down: self.down.clone(),
+                worker: true,
+                watcher: None,
+                cancelled: false,
+                reported_down: false,
+            }))
+        }
+
+        fn drive(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+            if !self.worker || !self.trigger.load(Ordering::Acquire) {
+                return;
+            }
+
+            if self.watcher.is_none() {
+                let watcher = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                let process = scheduler
+                    .process_table_mut()
+                    .get_mut(&watcher)
+                    .expect("new watcher remains resident on its worker");
+                process.status = ProcessStatus::Suspended;
+                process
+                    .rare_mut()
+                    .monitors_out
+                    .insert(self.completion_ref.clone(), self.target.clone());
+                process
+                    .rare_mut()
+                    .monitors_out
+                    .insert(self.cancel_ref.clone(), self.target.clone());
+
+                for ref_ in [&self.completion_ref, &self.cancel_ref] {
+                    scheduler
+                        .process_table_mut()
+                        .pending_dist_monitors
+                        .push(PendingDistMonitor {
+                            target_node: self.target.node().as_str().to_owned(),
+                            watcher: watcher.clone(),
+                            target: self.target.clone(),
+                            ref_: ref_.clone(),
+                            watched_name: None,
+                        });
+                }
+                self.setup
+                    .send((scheduler.scheduler_id().get(), watcher.clone()))
+                    .expect("test still awaits relationship setup");
+                self.watcher = Some(watcher);
+            }
+
+            let watcher = self.watcher.as_ref().expect("watcher was initialized");
+            if self.cancel.load(Ordering::Acquire) && !self.cancelled {
+                self.cancelled = true;
+                scheduler
+                    .process_table_mut()
+                    .get_mut(watcher)
+                    .expect("suspended watcher remains resident")
+                    .rare_mut()
+                    .monitors_out
+                    .remove(&self.cancel_ref);
+                scheduler
+                    .process_table_mut()
+                    .pending_dist_demonitors
+                    .push(PendingDistDemonitor {
+                        target_node: self.target.node().as_str().to_owned(),
+                        watcher: watcher.clone(),
+                        target: self.target.clone(),
+                        ref_: self.cancel_ref.clone(),
+                        watched_name: None,
+                    });
+            }
+
+            if self.reported_down {
+                return;
+            }
+            let saw_expected_down = scheduler
+                .process_table()
+                .get(watcher)
+                .is_some_and(|process| {
+                    let queued = process.inbox.signal_iter().any(|signal| {
+                        matches!(
+                            signal,
+                            Signal::Down {
+                                ref_id,
+                                object: MonitorObject::Pid(target),
+                                reason,
+                            } if ref_id == &self.completion_ref
+                                && target.inner() == &self.target
+                                && reason.as_atom().is_some_and(|atom| atom.atom().as_str() == "finished")
+                        )
+                    });
+                    let materialized = process
+                        .rare_opt()
+                        .is_some_and(|rare| !rare.monitors_out.contains_key(&self.completion_ref))
+                        && process.inbox.message_iter().next().is_some();
+                    queued || materialized
+                });
+            if saw_expected_down {
+                self.reported_down = true;
+                self.down
+                    .send(scheduler.scheduler_id().get())
+                    .expect("test still awaits monitor completion");
+            }
         }
 
         fn begin_shutdown(
@@ -490,6 +634,190 @@ mod multi_scheduler_tests {
             None
         });
         assert_eq!(payload, Some(EtfTerm::Integer(4242)));
+
+        runtime.block_on(peer.close()).ok();
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    /// Exercise the worker/coordinator routing seam with scheduler-owned queue
+    /// entries and a real erly distribution peer. The `.beam` monitor BIF and
+    /// exact DOWN/alias semantics remain covered by
+    /// `driver::tests::failed_remote_name_monitor_uses_the_canonical_down_signal_path`;
+    /// this test isolates ownership, wire identity, FIFO teardown, and the
+    /// migration-aware return route at `+S 2`.
+    #[test]
+    fn named_runtime_routes_worker_monitors_demonitors_and_down_completions() {
+        let epmd_address = unused_address();
+        let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
+        let target = Pid::new(PEER.parse().unwrap(), 99, 0, 1);
+        let public_node: Atom = NODE.parse().unwrap();
+        let completion_ref = Ref::new(public_node.clone(), 0, &[41]).expect("valid ref");
+        let cancel_ref = Ref::new(public_node, 0, &[42]).expect("valid ref");
+        let trigger = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (setup_tx, setup_rx) = mpsc::channel();
+        let (down_tx, down_rx) = mpsc::channel();
+        let producer_trigger = Arc::clone(&trigger);
+        let producer_cancel = Arc::clone(&cancel);
+        let producer_target = target.clone();
+        let producer_completion_ref = completion_ref.clone();
+        let producer_cancel_ref = cancel_ref.clone();
+        let config = runtime_assembly::attach_runtime_service(
+            VmConfig::new().scheduler_topology(topology),
+            move |_, _| {
+                Ok::<_, Infallible>(RelationshipProducer {
+                    trigger: Arc::clone(&producer_trigger),
+                    cancel: Arc::clone(&producer_cancel),
+                    target: producer_target.clone(),
+                    completion_ref: producer_completion_ref.clone(),
+                    cancel_ref: producer_cancel_ref.clone(),
+                    setup: setup_tx.clone(),
+                    down: down_tx.clone(),
+                    worker: false,
+                    watcher: None,
+                    cancelled: false,
+                    reported_down: false,
+                })
+            },
+        );
+
+        let (control_tx, control_rx) = mpsc::sync_channel(1);
+        let named = NamedNodeConfig::new(NODE, COOKIE)
+            .epmd(EpmdStrategy::Embedded, epmd_address)
+            .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .publish_control(control_tx);
+        let config = runtime_assembly::attach_runtime_service(config, move |scheduler, runtime| {
+            build_named_node(named.clone(), scheduler, runtime)
+        });
+        let vm = Vm::start_blocking(config).expect("internal two-worker named VM boots");
+        let control = control_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("named runtime publishes its control handle");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("peer runtime");
+        let mut peer = runtime.block_on(async {
+            connect(
+                &dreamvm_test_epmd::initiator_identity(PEER),
+                &NodeName::parse(NODE).unwrap(),
+                COOKIE,
+                &ConnectOptions {
+                    epmd_address,
+                    ..ConnectOptions::default()
+                },
+            )
+            .await
+            .expect("real distribution peer connects")
+        });
+
+        let mut registered = false;
+        for _ in 0..50 {
+            if control
+                .connected_nodes(Duration::from_millis(100))
+                .is_ok_and(|nodes| nodes.iter().any(|node| node == PEER))
+            {
+                registered = true;
+                break;
+            }
+        }
+        assert!(registered, "coordinator registers the real inbound peer");
+
+        trigger.store(true, Ordering::Release);
+        let (worker, watcher) = setup_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker publishes its monitor owner");
+        assert_eq!(
+            worker, 2,
+            "the watcher belongs to the non-primary scheduler"
+        );
+
+        let (wire_watcher, wire_completion_ref, wire_cancel_ref) = runtime.block_on(async {
+            let mut wire_watcher = None;
+            let mut wire_completion_ref = None;
+            let mut wire_cancel_ref = None;
+            for _ in 0..100 {
+                for event in peer
+                    .poll_with_timeout(Duration::from_millis(50))
+                    .await
+                    .expect("real peer poll succeeds")
+                {
+                    if let DistEvent::Message(message) = event
+                        && let DistMessage::MonitorP {
+                            from,
+                            to: MonitorTarget::Pid(watched),
+                            ref_,
+                        } = *message
+                    {
+                        assert_eq!(watched, target);
+                        wire_watcher.get_or_insert(from.clone());
+                        assert_eq!(wire_watcher.as_ref(), Some(&from));
+                        if ref_.ids() == completion_ref.ids() {
+                            wire_completion_ref = Some(ref_);
+                        } else if ref_.ids() == cancel_ref.ids() {
+                            wire_cancel_ref = Some(ref_);
+                        }
+                    }
+                }
+                if wire_completion_ref.is_some() && wire_cancel_ref.is_some() {
+                    break;
+                }
+            }
+            (wire_watcher, wire_completion_ref, wire_cancel_ref)
+        });
+        let wire_completion_ref =
+            wire_completion_ref.expect("peer receives the completion monitor");
+        let wire_cancel_ref = wire_cancel_ref.expect("peer receives the cancellable monitor");
+        assert_eq!(wire_completion_ref.node().as_str(), NODE);
+        assert_eq!(wire_cancel_ref.node().as_str(), NODE);
+        assert_ne!(
+            wire_completion_ref.creation(),
+            0,
+            "the named coordinator stamps the live EPMD creation"
+        );
+        assert_eq!(wire_completion_ref.ids(), completion_ref.ids());
+        assert_eq!(wire_cancel_ref.ids(), cancel_ref.ids());
+        let wire_watcher = wire_watcher.expect("monitor carries the worker watcher");
+        assert_eq!(wire_watcher.id(), watcher.id());
+
+        runtime
+            .block_on(peer.send(DistMessage::MonitorPExit {
+                from: MonitorTarget::Pid(target.clone()),
+                to: wire_watcher.clone(),
+                ref_: wire_completion_ref,
+                reason: EtfTerm::Atom("finished".parse().unwrap()),
+            }))
+            .expect("real peer returns monitor completion");
+        cancel.store(true, Ordering::Release);
+
+        let saw_demonitor = runtime.block_on(async {
+            for _ in 0..100 {
+                for event in peer
+                    .poll_with_timeout(Duration::from_millis(50))
+                    .await
+                    .expect("real peer poll succeeds")
+                {
+                    if let DistEvent::Message(message) = event
+                        && let DistMessage::DemonitorP { from, to, ref_ } = *message
+                        && from == wire_watcher
+                        && to == MonitorTarget::Pid(target.clone())
+                        && ref_ == wire_cancel_ref
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+        assert!(saw_demonitor, "peer receives the worker's demonitor");
+        assert_eq!(
+            down_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("returned DOWN reaches the owning worker"),
+            2
+        );
 
         runtime.block_on(peer.close()).ok();
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);

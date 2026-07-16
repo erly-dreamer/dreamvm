@@ -96,6 +96,13 @@ peers, notify its monitors, and cancel or invalidate pending timer state.
 Keeping a pid in one of those shared registries after its lifecycle record is
 gone is a correctness bug, not harmless stale metadata.
 
+Remote monitor cleanup also distinguishes queued from published setup. If the
+watcher exits while its monitor is still in the scheduler-local setup queue,
+the table cancels that setup. Once a worker has handed setup to the node
+coordinator, exit queues a demonitor behind it; the coordinator then establishes
+and removes the connection half in FIFO order rather than leaving a phantom
+remote watcher.
+
 Introspection requests follow the same lifecycle rule. Once the table accepts
 a request, either the target serves it or exit cleanup supplies the dead-target
 answer (`undefined`, or `false` for an old-code frame scan). A record in

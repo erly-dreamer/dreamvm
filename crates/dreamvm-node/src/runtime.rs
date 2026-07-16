@@ -6,10 +6,10 @@ use std::time::Duration;
 use dreamvm_host_runtime::SchedulerRuntimeService;
 use dreamvm_sched::Scheduler;
 
-use crate::driver::DetachedDistSend;
+use crate::driver::WorkerDistOp;
 use crate::{DreamNode, EpmdLease, EpmdOwnership, InboundListenerEvent, InboundListenerTask};
 
-const WORKER_SEND_BATCHES_PER_DRIVE: usize = 64;
+const WORKER_DIST_OPS_PER_DRIVE: usize = 64;
 
 /// Owns the network-side lifecycle of one distributed DREAM node.
 ///
@@ -31,14 +31,14 @@ pub struct DistributionRuntime {
     epmd: Option<EpmdLease>,
     accepting: bool,
     control: Option<tokio::sync::mpsc::UnboundedReceiver<DistributionControlRequest>>,
-    worker_sends_tx: mpsc::Sender<Vec<DetachedDistSend>>,
-    worker_sends_rx: mpsc::Receiver<Vec<DetachedDistSend>>,
+    worker_ops_tx: mpsc::Sender<WorkerDistOp>,
+    worker_ops_rx: mpsc::Receiver<WorkerDistOp>,
     coordinator_notify: Option<Arc<tokio::sync::Notify>>,
     worker_node_alias: Option<erly_symbols::Atom>,
 }
 
 struct DistributionWorkerRuntime {
-    sends: mpsc::Sender<Vec<DetachedDistSend>>,
+    ops: mpsc::Sender<WorkerDistOp>,
     coordinator_notify: Option<Arc<tokio::sync::Notify>>,
     node_alias: Option<erly_symbols::Atom>,
     identity_installed: bool,
@@ -113,15 +113,15 @@ impl DistributionRuntime {
     /// lease's [`EpmdLease::address`]. The node may already be listening; this
     /// constructor performs no I/O and starts no task.
     pub fn new(node: DreamNode, epmd: Option<EpmdLease>) -> Self {
-        let (worker_sends_tx, worker_sends_rx) = mpsc::channel();
+        let (worker_ops_tx, worker_ops_rx) = mpsc::channel();
         Self {
             node,
             listener: InboundListenerTask::new(),
             epmd,
             accepting: true,
             control: None,
-            worker_sends_tx,
-            worker_sends_rx,
+            worker_ops_tx,
+            worker_ops_rx,
             coordinator_notify: None,
             worker_node_alias: None,
         }
@@ -237,7 +237,7 @@ impl DistributionRuntime {
 impl SchedulerRuntimeService for DistributionRuntime {
     fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
         Some(Box::new(DistributionWorkerRuntime {
-            sends: self.worker_sends_tx.clone(),
+            ops: self.worker_ops_tx.clone(),
             coordinator_notify: self.coordinator_notify.clone(),
             node_alias: self.worker_node_alias.clone(),
             identity_installed: false,
@@ -248,7 +248,7 @@ impl SchedulerRuntimeService for DistributionRuntime {
         runtime.block_on(async {
             trace_listener_event(self.service_listener().await);
             let peer_queries = self.drive_control().await;
-            self.flush_worker_sends(scheduler, WORKER_SEND_BATCHES_PER_DRIVE)
+            self.flush_worker_ops(scheduler, WORKER_DIST_OPS_PER_DRIVE)
                 .await;
             if let Err(error) = self.node.drive_scheduler_once(scheduler).await {
                 tracing::debug!(%error, "embedded distribution drive failed");
@@ -274,7 +274,7 @@ impl SchedulerRuntimeService for DistributionRuntime {
             // Worker services have finished before the primary service reaches
             // this point. Flush their final detached batches while the peer
             // pool and registered node identity are still alive.
-            distribution.flush_worker_sends(scheduler, usize::MAX).await;
+            distribution.flush_worker_ops(scheduler, usize::MAX).await;
             distribution.finish_shutdown().await;
         });
     }
@@ -287,13 +287,23 @@ impl SchedulerRuntimeService for DistributionRuntime {
 }
 
 impl DistributionRuntime {
-    async fn flush_worker_sends(&mut self, scheduler: &Scheduler, limit: usize) {
-        let atom_table = scheduler.arc_atom_table();
+    async fn flush_worker_ops(&mut self, scheduler: &mut Scheduler, limit: usize) {
         for _ in 0..limit {
-            let Ok(batch) = self.worker_sends_rx.try_recv() else {
+            let Ok(op) = self.worker_ops_rx.try_recv() else {
                 break;
             };
-            crate::driver::flush_dist_sends(&mut self.node, batch, &atom_table).await;
+            match op {
+                WorkerDistOp::Monitors(batch) => {
+                    crate::driver::flush_dist_monitors(&mut self.node, batch, scheduler).await;
+                }
+                WorkerDistOp::Sends(batch) => {
+                    let atom_table = scheduler.arc_atom_table();
+                    crate::driver::flush_dist_sends(&mut self.node, batch, &atom_table).await;
+                }
+                WorkerDistOp::Demonitors(batch) => {
+                    crate::driver::flush_dist_demonitors(&mut self.node, batch).await;
+                }
+            }
         }
     }
 
@@ -325,7 +335,7 @@ impl DistributionRuntime {
 }
 
 impl DistributionWorkerRuntime {
-    fn publish_sends(&mut self, scheduler: &mut Scheduler) {
+    fn publish_ops(&mut self, scheduler: &mut Scheduler) {
         if !self.identity_installed {
             if let Some(node) = &self.node_alias {
                 scheduler.assign_live_node(node.clone());
@@ -335,14 +345,31 @@ impl DistributionWorkerRuntime {
             }
             self.identity_installed = true;
         }
-        let pending = scheduler.process_table_mut().take_pending_dist_sends();
-        if pending.is_empty() {
-            return;
+        let mut published = false;
+        let monitors = scheduler
+            .process_table_mut()
+            .take_pending_dist_monitors()
+            .into_iter()
+            .filter(|entry| scheduler.process_table().is_alive(&entry.watcher))
+            .collect::<Vec<_>>();
+        if !monitors.is_empty() {
+            published |= self.ops.send(WorkerDistOp::Monitors(monitors)).is_ok();
         }
-        let pending = crate::driver::detach_dist_sends(pending);
-        if self.sends.send(pending).is_ok()
-            && let Some(notify) = &self.coordinator_notify
-        {
+
+        let sends = scheduler.process_table_mut().take_pending_dist_sends();
+        if !sends.is_empty() {
+            published |= self
+                .ops
+                .send(WorkerDistOp::Sends(crate::driver::detach_dist_sends(sends)))
+                .is_ok();
+        }
+
+        let demonitors = scheduler.process_table_mut().take_pending_dist_demonitors();
+        if !demonitors.is_empty() {
+            published |= self.ops.send(WorkerDistOp::Demonitors(demonitors)).is_ok();
+        }
+
+        if published && let Some(notify) = &self.coordinator_notify {
             notify.notify_one();
         }
     }
@@ -350,11 +377,11 @@ impl DistributionWorkerRuntime {
 
 impl SchedulerRuntimeService for DistributionWorkerRuntime {
     fn drive(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
-        self.publish_sends(scheduler);
+        self.publish_ops(scheduler);
     }
 
     fn begin_shutdown(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
-        self.publish_sends(scheduler);
+        self.publish_ops(scheduler);
     }
 
     fn finish_shutdown(
@@ -362,7 +389,7 @@ impl SchedulerRuntimeService for DistributionWorkerRuntime {
         scheduler: &mut Scheduler,
         _runtime: &tokio::runtime::Handle,
     ) {
-        self.publish_sends(scheduler);
+        self.publish_ops(scheduler);
     }
 }
 
@@ -378,5 +405,78 @@ fn trace_listener_event(event: Option<InboundListenerEvent>) {
             tracing::warn!(%error, "embedded inbound listener task failed");
         }
         Some(InboundListenerEvent::Stopped) | None => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_process::{ExitReason, PendingDistMonitor, SpawnOpts};
+    use dreamvm_sched::Scheduler;
+    use erly_symbols::{Atom, Pid, Ref};
+
+    use super::DistributionWorkerRuntime;
+    use crate::driver::WorkerDistOp;
+
+    #[test]
+    fn watcher_exit_after_publication_queues_ordered_demonitor() {
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new());
+        let target = Pid::new("peer@host".parse().unwrap(), 9, 0, 1);
+        let ref_ = Ref::new("dream@host".parse().unwrap(), 0, &[71]).unwrap();
+        let watcher = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        scheduler
+            .process_table_mut()
+            .set_wire_node_alias(Atom::known("dream@host"));
+        scheduler
+            .process_table_mut()
+            .get_mut(&watcher)
+            .unwrap()
+            .rare_mut()
+            .monitors_out
+            .insert(ref_.clone(), target.clone());
+        scheduler
+            .process_table_mut()
+            .pending_dist_monitors
+            .push(PendingDistMonitor {
+                target_node: target.node().as_str().to_owned(),
+                watcher: watcher.clone(),
+                target: target.clone(),
+                ref_: ref_.clone(),
+                watched_name: None,
+            });
+
+        let (ops, queued) = mpsc::channel();
+        let mut worker = DistributionWorkerRuntime {
+            ops,
+            coordinator_notify: None,
+            node_alias: Some(Atom::known("dream@host")),
+            identity_installed: true,
+        };
+        worker.publish_ops(&mut scheduler);
+
+        scheduler
+            .process_table_mut()
+            .exit_process(&watcher, ExitReason::Normal);
+        worker.publish_ops(&mut scheduler);
+
+        let WorkerDistOp::Monitors(monitors) = queued.recv_timeout(Duration::from_secs(1)).unwrap()
+        else {
+            panic!("monitor setup must stay first in the worker FIFO");
+        };
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].ref_, ref_);
+        let WorkerDistOp::Demonitors(demonitors) =
+            queued.recv_timeout(Duration::from_secs(1)).unwrap()
+        else {
+            panic!("watcher cleanup must follow monitor setup in the worker FIFO");
+        };
+        assert_eq!(demonitors.len(), 1);
+        assert_eq!(demonitors[0].ref_, ref_);
+        assert_eq!(demonitors[0].target, target);
+        assert!(queued.try_recv().is_err());
     }
 }

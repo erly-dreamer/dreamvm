@@ -4474,11 +4474,14 @@ impl Scheduler {
                     from,
                     reason,
                 } => {
-                    let ref_ = self
-                        .kernel
-                        .table
-                        .localize_ref_for_lookup(ref_.inner())
-                        .into_owned();
+                    // The distribution collector already maps a peer-echoed
+                    // wire ref back to the connection table's canonical key.
+                    // Keep that key verbatim: a statically named node mints
+                    // monitor refs under its public node atom, while a dynamic
+                    // node keeps `nonode@nohost` internally. Re-localizing here
+                    // collapsed both forms to the process table's bootstrap
+                    // atom and made static-node DOWN signals miss monitors_out.
+                    let ref_ = ref_.into_inner();
                     let reason = reason.into_term();
                     let DistMonitorRecipient::Process(to) = recipient else {
                         self.kernel

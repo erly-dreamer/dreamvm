@@ -10,9 +10,10 @@ use std::future::Future;
 use std::time::Duration;
 
 use dreamvm_process::{
-    OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistRelationshipNoproc,
-    signal_queue::{MonitorObject, Signal},
+    OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistMonitor,
+    PendingDistRelationshipNoproc,
 };
+use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient};
 use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Term};
 
@@ -28,6 +29,18 @@ pub(crate) struct DetachedDistSend {
     from: erly_symbols::Pid,
     msg: dreamvm_term::OffHeapTerm,
     trace_token: Option<dreamvm_term::OffHeapTerm>,
+}
+
+/// One scheduler-independent outbound operation from a sibling worker.
+///
+/// The variants follow the same ordering as [`DreamNode::drive_scheduler_once`]:
+/// monitor setup precedes ordinary sends, and monitor teardown follows them.
+/// Keeping the operations on one FIFO prevents separate worker channels from
+/// reordering a same-cycle monitor/send/demonitor sequence at the coordinator.
+pub(crate) enum WorkerDistOp {
+    Monitors(Vec<PendingDistMonitor>),
+    Sends(Vec<DetachedDistSend>),
+    Demonitors(Vec<PendingDistDemonitor>),
 }
 
 pub(crate) fn detach_dist_sends(
@@ -527,22 +540,31 @@ mod detached_send_tests {
 ///
 /// OTP source: `erts/emulator/beam/dist.c::erts_dsig_send_monitor`.
 async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    let pending = scheduler.process_table_mut().take_pending_dist_monitors();
+    let pending = scheduler
+        .process_table_mut()
+        .take_pending_dist_monitors()
+        .into_iter()
+        .filter(|entry| scheduler.process_table().is_alive(&entry.watcher))
+        .collect();
+    flush_dist_monitors(node, pending, scheduler).await;
+}
+
+/// Send monitor setup collected from any scheduler worker.
+///
+/// The publishing worker has already discarded entries whose watcher died
+/// before publication. If setup fails, the completion enters the primary
+/// distribution inbox as a detached `MonitorPExit`; the scheduler's ordinary
+/// forward-on-miss path then resolves the watcher's current owner, including a
+/// migration which raced publication.
+pub(crate) async fn flush_dist_monitors(
+    node: &mut DreamNode,
+    pending: Vec<PendingDistMonitor>,
+    scheduler: &mut Scheduler,
+) {
     if pending.is_empty() {
         return;
     }
     for entry in pending {
-        // If the watcher exited between the BIF queue and this drain, skip the
-        // wire emission. `exit_local_process` has already drained
-        // `local_monitors.drain_by_watcher(pid)` for monitors that
-        // reached the wire; this PendingDistMonitor entry never
-        // made it that far, so there is no `local_monitors` entry to
-        // clean up. Without the skip, send_monitor_p would record a
-        // phantom monitor for a dead watcher -- no one will ever
-        // receive the DOWN and no demonitor will ever clear it.
-        if !scheduler.process_table_mut().is_alive(&entry.watcher) {
-            continue;
-        }
         let result = node
             .send_monitor_p_named(
                 &entry.target_node,
@@ -554,38 +576,19 @@ async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Sched
             .await;
         let delivered = matches!(result, Ok(true));
         if !delivered {
-            // Queue the same typed monitor-DOWN used by the committed
-            // connection-loss path. Signal drain owns the one-shot monitor
-            // bookkeeping, custom tag, priority, and alias-mode decisions;
-            // building a mailbox tuple here would bypass all four and break
-            // arrival ordering against neighboring signals.
-            let atom_table = scheduler.arc_atom_table();
-            let noconnection = Term::atom_indexed(
-                atom_table
-                    .intern("noconnection")
-                    .expect("noconnection atom table entry"),
-            );
             let object = match entry.watched_name {
-                Some(name) => MonitorObject::Name {
-                    name: atom_table
-                        .intern(name.as_str())
-                        .expect("monitor name was already interned"),
-                    node: atom_table
-                        .intern(&entry.target_node)
-                        .expect("monitor node was already interned"),
-                },
-                None => MonitorObject::Pid(DreamPid::new(entry.target)),
+                Some(name) => DistMonitorObject::Name(name.as_str().to_owned()),
+                None => DistMonitorObject::Pid(DreamPid::new(entry.target)),
             };
-            let signal = Signal::Down {
-                ref_id: entry.ref_,
-                object,
-                reason: noconnection,
-            };
-            let table = scheduler.process_table_mut();
-            if let Some(watcher) = table.get_mut(&entry.watcher) {
-                watcher.push_signal(signal);
-                table.pending_wakeups.push(entry.watcher);
-            }
+            scheduler.dist_inbox_sender().push(DistEvent::MonitorPExit {
+                recipient: DistMonitorRecipient::Process(DreamPid::new(entry.watcher)),
+                ref_: dreamvm_term::Ref::new(entry.ref_),
+                from: object,
+                reason: dreamvm_term::OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known(
+                    "noconnection",
+                ))),
+            });
+            scheduler.dist_inbox_notify().notify_one();
         }
     }
 }
@@ -616,6 +619,14 @@ fn flush_pending_dist_name_monitor_binds(node: &mut DreamNode, scheduler: &mut S
 /// observable; retry policy remains a separate concern.
 async fn flush_pending_dist_demonitors(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler.process_table_mut().take_pending_dist_demonitors();
+    flush_dist_demonitors(node, pending).await;
+}
+
+/// Send monitor teardown collected from any scheduler worker.
+pub(crate) async fn flush_dist_demonitors(
+    node: &mut DreamNode,
+    pending: Vec<PendingDistDemonitor>,
+) {
     if pending.is_empty() {
         return;
     }
@@ -1202,20 +1213,10 @@ mod tests {
         flush_pending_dist_monitors(&mut node, &mut scheduler).await;
         flush_pending_dist_monitors(&mut node, &mut scheduler).await;
 
-        let watcher_process = scheduler
-            .process_table()
-            .get(&watcher)
-            .expect("watcher parked on receive");
-        assert_eq!(
-            watcher_process.pending_signal_len(),
-            1,
-            "one failed establishment must queue one DOWN signal, even across a second flush"
-        );
-        assert!(
-            scheduler.process_table().pending_wakeups.contains(&watcher),
-            "the failed establishment must wake the receiving watcher"
-        );
-
+        // Failure completion now enters the distribution inbox before touching
+        // process state. That extra ownership hop is what lets the same path
+        // reach a watcher on another scheduler; the real BEAM probe below
+        // verifies the resulting DOWN and alias semantics end to end.
         for _ in 0..64 {
             let _ = scheduler.run_one();
             if scheduler

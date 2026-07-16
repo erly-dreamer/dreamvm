@@ -2528,6 +2528,24 @@ impl ProcessTable {
         std::mem::take(&mut self.pending_dist_monitors)
     }
 
+    /// Cancel one monitor setup which has not left this scheduler yet.
+    ///
+    /// Once a worker has handed the entry to its distribution coordinator the
+    /// queue no longer contains it; watcher cleanup must then enqueue the
+    /// matching demonitor behind the published setup instead.
+    fn cancel_pending_dist_monitor(
+        &mut self,
+        watcher: &ErlPid,
+        target: &ErlPid,
+        ref_: &ErlRef,
+    ) -> bool {
+        let before = self.pending_dist_monitors.len();
+        self.pending_dist_monitors.retain(|monitor| {
+            !(monitor.watcher == *watcher && monitor.target == *target && monitor.ref_ == *ref_)
+        });
+        self.pending_dist_monitors.len() != before
+    }
+
     /// Queue one off-VM channel monitor for distribution establishment.
     pub fn queue_off_vm_remote_channel_monitor(
         &mut self,
@@ -6864,8 +6882,10 @@ impl ProcessTable {
                 _ => Vec::new(),
             })
             .unwrap_or_default();
+        let mut handled_remote_monitor_cleanup = HashSet::new();
         for (reply_ref, server) in abandoned_remote_calls {
             if self.cancel_pending_dist_gen_call(pid, &server, &reply_ref) {
+                handled_remote_monitor_cleanup.insert(reply_ref);
                 continue;
             }
             // The setup already reached the daemon. Use the canonical
@@ -6875,9 +6895,10 @@ impl ProcessTable {
                 target_node: server.node().as_str().to_owned(),
                 watcher: pid.clone(),
                 target: server.monitor_pid(),
-                ref_: reply_ref,
+                ref_: reply_ref.clone(),
                 watched_name: server.watched_name().cloned(),
             });
+            handled_remote_monitor_cleanup.insert(reply_ref);
         }
 
         // Cancel spawn requests that never left this scheduler. Sent requests
@@ -7065,6 +7086,34 @@ impl ProcessTable {
         // the reverse MONITOR_P_EXIT and retires its corresponding entries.
         self.dist_name_monitor_targets
             .retain(|_, target| target != pid);
+
+        // A remote monitor's connection half must not outlive its watcher.
+        // If setup is still scheduler-local, cancel it. If a worker already
+        // published setup to the coordinator (or the coordinator sent it), the
+        // queue is absent, so append DEMONITOR_P to the same worker FIFO. This
+        // closes the publication/exit race without sharing the peer pool.
+        for (ref_id, target_pid) in &monitors_out {
+            if self.is_local_node(target_pid.node())
+                || handled_remote_monitor_cleanup.contains(ref_id)
+            {
+                continue;
+            }
+            let watched_name = self
+                .processes
+                .get(pid)
+                .and_then(Process::rare_opt)
+                .and_then(|rare| rare.name_monitors_out.get(ref_id))
+                .map(|(name, _)| name.atom().clone());
+            if !self.cancel_pending_dist_monitor(pid, target_pid, ref_id) {
+                self.pending_dist_demonitors.push(PendingDistDemonitor {
+                    target_node: target_pid.node().as_str().to_owned(),
+                    watcher: pid.clone(),
+                    target: target_pid.clone(),
+                    ref_: ref_id.clone(),
+                    watched_name,
+                });
+            }
+        }
 
         // Symmetric cleanup of monitors_out: the dying process was the
         // watcher; each target's monitors_in still references this
