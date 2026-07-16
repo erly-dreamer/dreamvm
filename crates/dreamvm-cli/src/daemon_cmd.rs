@@ -1053,8 +1053,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-heart" | "-env" | "-emu_type" | "-emu_flavor" | "-start_epmd"
         // Recognised erlexec flags that are no-ops on a modern always-SMP VM:
         // `-smp`/`-smpenable`/`-smpauto` (erlexec.c:498-519 -- accepted, no
-        // emulator effect), `-nohup`/`-no_epmd` (erlexec.c:788-793 -- forwarded
-        // to init; DREAM owns the dist/epmd lifecycle and honours the intent).
+        // emulator effect) and `-nohup` (erlexec.c:788 -- forwarded to init).
         // Classifying them keeps the discovery surface complete -- a recognised
         // flag must land in a class, not silently fall through as "unknown".
         //
@@ -1066,8 +1065,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         // `-detached -peer_detached`; the origin manages the spawn_executable
         // port and the child connects back over Erlang distribution, so faithful
         // behaviour is to accept the flag and run without a shell or input.
-        | "-smp" | "-smpenable" | "-smpauto" | "-nohup" | "-no_epmd"
-        | "-detached" => Passthrough,
+        | "-smp" | "-smpenable" | "-smpauto" | "-nohup" | "-detached" => Passthrough,
 
         // POSIX inherited descriptors are consumed and closed before boot.
         // Other targets keep the flag loud until they have an equivalent
@@ -1078,6 +1076,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         // not yet reproduce. Failing loud is the CB-4f discovery discipline.
         "-configfd"
         | "-epmd"
+        | "-no_epmd"
         | "-make"
         | "-compile"
         | "-S"
@@ -13905,13 +13904,20 @@ mod tests {
         );
     }
 
-    /// `-nohup`/`-no_epmd` are recognised erlexec flags forwarded to init;
-    /// DREAM owns the dist/epmd lifecycle and accepts them as passthrough rather
-    /// than letting them fall through as silently-unrecognised.
+    /// `-nohup` is an erlexec no-op DREAM can accept. `-no_epmd` requires an
+    /// alternative distribution protocol that owns discovery and registration;
+    /// accepting it without that mechanism would silently start or contact EPMD.
     #[test]
-    fn compat_support_accepts_nohup_and_no_epmd() {
-        check_compat_flag_support("erl", &flags(&["-nohup", "-no_epmd", "-noshell"]))
-            .expect("-nohup/-no_epmd are recognised passthrough flags");
+    fn compat_support_accepts_nohup_and_rejects_unimplemented_no_epmd() {
+        check_compat_flag_support("erl", &flags(&["-nohup", "-noshell"]))
+            .expect("-nohup is a recognised passthrough flag");
+        let error =
+            check_compat_flag_support("erl", &flags(&["-no_epmd", "-proto_dist", "custom_dist"]))
+                .expect_err("DREAM has no EPMD-less distribution transport yet");
+        assert_eq!(
+            error.message,
+            "dream: erl: flag '-no_epmd' not yet supported"
+        );
     }
 
     /// `-detached` is a recognised passthrough flag: erlexec runs the VM in the

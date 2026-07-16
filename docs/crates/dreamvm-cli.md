@@ -297,6 +297,9 @@ fail clearly and name the available pair instead of being silently ignored.
 `-start_epmd true` uses the normal first-node-starts policy, while
 `-start_epmd false` requires an external EPMD. This erlexec-only flag is also
 consumed before init; an explicit daemon `--epmd-mode` takes precedence.
+The distinct `-no_epmd` mode stays a loud unsupported option until DREAM has an
+alternative distribution transport that owns discovery and registration; it
+is not treated as an alias for “use an existing EPMD.”
 
 On Unix, `-configfd FD [FD ...]` consumes inherited configuration descriptors.
 The launcher accepts the optional `.config` suffix, reads each descriptor to
