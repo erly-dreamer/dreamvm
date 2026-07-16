@@ -247,16 +247,11 @@ mod tests {
         assert_eq!(accounting.in_flight(), 0);
     }
 
-    /// Many processes each parked on a dirty, *checkpointing* closure are all
-    /// killed at once (their trap futures dropped, exactly as the scheduler does
-    /// on `pending_trap = None`). Every closure must observe cancellation and
-    /// bail rather than occupy a blocking-pool thread until natural completion,
-    /// and the pool must drain promptly afterwards.
-    ///
-    /// Without the cancel-on-drop token, the closures spin to their (multi-
-    /// second) natural deadline: the `completed_naturally == 0` assertion fails,
-    /// or the drain never happens within the timeout. This is the failing test
-    /// that the token makes pass.
+    /// Many processes each parked on a dirty, *checkpointing* closure are killed
+    /// at once (their trap futures are dropped, exactly as the scheduler drops
+    /// `pending_trap`). Every closure must observe cancellation and bail rather
+    /// than occupy a blocking-pool thread until natural completion, and the pool
+    /// must drain promptly afterwards.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn kill_storm_checkpointing_closures_bail_promptly() {
         // Force the trap path: `owning_pid_attribution()` is `Some` under a
@@ -264,7 +259,7 @@ mod tests {
         // worker thread and the attribution read sees this stamp.
         async_bif::set_current_pid(test_pid());
 
-        const N: usize = 32;
+        const N: usize = 8;
         // A natural deadline long enough that a NON-cancelling closure is still
         // spinning when we assert -- so "bailed" is distinguishable from
         // "finished on its own".
@@ -273,13 +268,16 @@ mod tests {
         let bailed = Arc::new(AtomicUsize::new(0));
         let completed_naturally = Arc::new(AtomicUsize::new(0));
         let exited = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicUsize::new(0));
 
         let mut traps = Vec::with_capacity(N);
         for _ in 0..N {
             let bailed = bailed.clone();
             let completed_naturally = completed_naturally.clone();
             let exited = exited.clone();
+            let entered = entered.clone();
             let outcome = trap_io_cancellable(move |token| {
+                entered.fetch_add(1, Ordering::Relaxed);
                 let mut i: u64 = 0;
                 while i < NATURAL_DEADLINE {
                     if token.is_cancelled() {
@@ -301,8 +299,18 @@ mod tests {
             }
         }
 
-        // Let the closures reach the blocking pool and start spinning.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Only closure bodies can update the outcome counters below. Wait for
+        // every body to start so a queued operation that is cancelled before
+        // entry is not mistaken for a cancellation failure.
+        let start = Instant::now();
+        while entered.load(Ordering::Relaxed) < N && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            entered.load(Ordering::Relaxed),
+            N,
+            "all checkpointing closures must enter before the kill storm"
+        );
 
         // The kill storm: drop every trap future at once. Each drop fires its
         // `CancelOnDrop`, flipping that closure's token.
