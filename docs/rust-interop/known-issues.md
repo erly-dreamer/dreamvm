@@ -13,16 +13,23 @@ not keep resolved items.
 ### Named embedded distribution is limited to one scheduler
 
 Local BEAM-capable `Vm` instances can own and drive a checked multi-scheduler
-topology. Named distribution cannot yet join that topology because its inbound
-coordinator drives one distribution inbox rather than routing accepted work to
-every scheduler shard. `Vm::start` rejects the combination with
+topology. Named distribution cannot yet join that topology because its node
+coordinator drains outbound queues and inbound events through the primary
+scheduler only. `Vm::start` rejects the combination with
 `NamedNodeBootError::MultiSchedulerUnsupported` before it constructs a runtime
 or acquires EPMD and listener resources.
 
-Close this issue by giving distribution one scheduler-set router with N-shard
-inbox fanout, then cover inbound messages, links, monitors, spawn replies,
-disconnect cleanup, and shutdown on processes owned by non-primary schedulers.
-The public `SchedulerTopology` shape does not need to change.
+The runtime service can now create and drive one service instance on every
+scheduler worker, with ordered coordinator/worker teardown. Use that seam to
+drain every scheduler's outbound distribution queues while serializing the one
+peer pool. Route pid-targeted inbound work through the migration-stable process
+producer, not pid modulo or a one-time home lookup; registered-name events must
+resolve through the VM-wide registry before taking the same path. Fan node-wide
+disconnect cleanup across scheduler-owned state while applying off-VM channel
+completion once. Then cover inbound messages, links, monitors, spawn replies,
+outbound work from a non-primary owner, disconnect cleanup, and shutdown in a
+real two-worker named-node integration before removing the typed rejection. The
+public `SchedulerTopology` shape does not need to change.
 
 Native-only `Vm` deliberately has no scheduler-topology builder. Its
 `ProcessKernel` has no sibling ownership or work-distribution mechanism, while

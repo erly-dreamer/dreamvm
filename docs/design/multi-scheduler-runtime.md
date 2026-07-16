@@ -155,12 +155,30 @@ queries follow the same residency rule. A producer reports work to the owning
 scheduler; it does not mutate the destination table itself.
 
 Distribution uses a separate event inbox. The reusable router can fan node-wide
-events to all shards and pid-scoped events to one shard. In the CLI runtime the
+events to all shards, but targeted events still enter its first shard. The
 primary scheduler owns the distribution coordinator while sibling schedulers
-continue to execute BEAM work; process-targeted delivery follows current
-residency. The named embedded distribution service is not yet connected to the
-full shard set, so `Vm` configuration rejects named distribution with more than
-one scheduler before acquiring network resources.
+continue to execute BEAM work. The named embedded distribution service is not
+yet connected to the full scheduler set, so `Vm` configuration rejects named
+distribution with more than one scheduler before acquiring network resources.
+
+The runtime-service lifecycle now supplies the ownership seam needed to remove
+that restriction: a primary coordinator service can create one lightweight
+service per sibling. Each worker service is driven between slots on its own
+scheduler thread, so it can drain that scheduler's outbound distribution queues
+without lending or moving the process table. Shutdown stops admission in the
+primary coordinator, lets every worker drain and finish, then releases the
+coordinator's peers, listener, and EPMD resources.
+
+The distribution integration still has two correctness jobs before this seam
+is used. Outbound worker cycles must serialize access to the one peer pool while
+keeping transport waits bounded. Inbound work must use the migration-stable
+process producer for pid-targeted messages and signals; selecting a shard from
+`pid.id()` or from a one-time home lookup is insufficient because the target
+can migrate after routing and before that shard drains. Registered-name events
+must resolve through the VM-wide registry before taking the same producer path.
+Node-up and node-down work remains node-wide: process-owned cleanup reaches
+every relevant scheduler, while off-VM channel completion is applied once by
+the coordinator owner.
 
 ## Reductions and fairness
 
@@ -248,10 +266,11 @@ suite deliberately uses a small scheduler default.
 
 ## Current limits and follow-ups
 
-- The CLI's distribution serve loop does not yet route inbound distribution
-  events across the complete scheduler set. The transport has a sharded router;
-  the lifecycle and error behavior of the N-shard integration still need a
-  focused design and conformance tests.
+- The CLI and embedded distribution serve loops do not yet route inbound and
+  outbound distribution work across the complete scheduler set. Per-worker
+  runtime-service lifecycle is available, but the node service still needs the
+  migration-stable inbound path and serialized peer-pool drive described above,
+  followed by two-worker live-node conformance coverage.
 - Port-owning processes stay pinned until ports have an ownership-transfer
   protocol. This is a performance limitation, not a message-correctness gap.
 - Fibers and active trap continuations stay pinned by design.

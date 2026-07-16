@@ -62,6 +62,10 @@ Embedded distribution can reuse `EpmdLease` and the scheduler-facing
 `DreamNode::drive_scheduler_once` cycle. `DistributionRuntime` owns the inbound
 handshake task and orders listener close, scheduler drain, peer teardown, and
 EPMD shutdown through the VM-local `SchedulerRuntimeService` lifecycle.
+That lifecycle can create a service on every scheduler worker and finishes
+workers before releasing coordinator resources; named distribution still
+rejects a multi-worker topology until its node driver uses those worker cycles
+and routes inbound process work through migration-stable producers.
 `NamedNodeConfig` and `VmConfigNodeExt` provide the SDK-facing composition
 for owned and borrowed `Vm` runtimes. Node identity, cookie, creation,
 listener, and `net_kernel` are established before requested applications start;

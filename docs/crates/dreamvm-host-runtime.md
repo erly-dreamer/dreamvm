@@ -595,8 +595,11 @@ at the callback boundary that declares `erly_etf::Term`.
   slots; work which depends on a VM callback must pump the scheduler while it
   waits.
 - A `SchedulerRuntimeService` callback stays bounded and never retains a
-  scheduler borrow. Its graceful admission close precedes the application
-  drain, while its resource release follows that drain.
+  scheduler borrow. A primary service may create one worker service for each
+  sibling scheduler when it needs to drain scheduler-owned work across the
+  topology. Each instance runs only on its scheduler's owning thread. On
+  graceful shutdown the primary closes admission first, worker services drain
+  and finish, and the primary releases shared resources last.
 - Terms crossing a task, thread, or channel boundary are detached or converted
   to an owned representation. Heap words do not outlive their process heap.
 - Public destination and call/send error contracts do not change when Cargo
