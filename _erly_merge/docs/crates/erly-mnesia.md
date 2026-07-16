@@ -691,21 +691,34 @@ missing file is interpreted as "no pending replay ops".
   `fallback_bup_present` so a caller can warn-or-refuse
   rather than silently presenting a `schema.DAT` view that a
   running node would override. *Engineering reason:* the
-  backup grammar is a separate parsing surface and the
-  caller profile is distinct (restore tools, not directory
-  inspectors). A `parse_backup(bytes) -> Vec<BackupItem>`
-  entry point lands when the caller profile surfaces.
+  backup grammar is a separate parsing surface from the
+  DCD/DCL/DAT grammar this crate's per-file parsers handle.
+  The caller profile is the same (any directory inspector
+  reading a mnesia directory where FALLBACK.BUP exists must
+  read it, because a running mnesia restores from FALLBACK.BUP
+  instead of schema.DAT -- presenting the schema.DAT view
+  while ignoring FALLBACK.BUP gives wrong data). The gap is
+  real; the blocker is the additional grammar plus its own
+  oracle pins against `mnesia_bup`'s term shapes. A
+  `parse_backup(bytes) -> Vec<BackupItem>` entry point closes
+  the gap when the grammar work is done.
 - **Read secondary indexes (`<tab>_<Pos>.DAT`,
   `<tab>_-<Attr>-.DAT`).** mnesia maintains DETS index files
   for `disc_only_copies` tables with declared indexes
   (`mnesia_index.erl:254-258`). v0.1 surfaces the index
   declaration on `Cstruct.index` but does not parse the index
-  files. *Engineering reason:* the index files are functional
-  duplicates of the primary table's content (indexed by an
-  alternate field), and the caller use case ("show me the
-  table's data") is served by reading the primary file.
-  Reading the index file is a verification / forensic concern
-  that lands when a caller needs it.
+  files. *Engineering reason:* the index files are internal
+  optimization structures that duplicate the primary table's
+  records under an alternate key. The primary `.DAT` reader
+  already serves the data-access workload ("show me the
+  table's data") completely; the index files add no new data,
+  only an alternate access path. The distinct workload that
+  needs the index files directly is forensic index-consistency
+  verification (are the indexes consistent with the primary
+  data?), which is in-domain but narrow and would need its
+  own oracle pins against OTP's `mnesia_index` module. The
+  index declarations on `Cstruct.index` are surfaced so a
+  caller knows the indexes exist.
 - **`external_copies` backend support.** v0.1 surfaces
   `Storage::External { backend, nodes }` in the cstruct and
   `TableView::External { backend, nodes }` for the table
@@ -713,22 +726,27 @@ missing file is interpreted as "no pending replay ops".
   needed to interpret the on-disk shape. *Engineering reason:*
   the backend is plug-in code (Erlang modules implementing
   `mnesia_backend_type` callbacks); supporting one means
-  picking one to commit fixtures against. Lands when a
-  caller specifies which backend they need (typical
-  candidates: `mnesia_rocksdb`, `mnesia_eleveldb`).
+  picking a specific backend to commit fixtures against and
+  generating oracle pins from its on-disk format. Without a
+  committed backend module, there is no oracle to test a
+  reader against. Candidates: `mnesia_rocksdb`,
+  `mnesia_eleveldb`.
 - **Eager DCL replay over DCD.** v0.1 surfaces records and ops
-  separately on `TableView::DiscCopies`. *Engineering reason:*
-  faithfully folding the DCL over the DCD requires
-  understanding mnesia's `set` / `bag` / `ordered_set`
-  semantics for each op (e.g. a `delete_object` on a bag
-  removes a specific tuple, while on a set it is equivalent
-  to `delete`). The fold is straightforward but encodes a
-  policy decision (which view does the caller want -- the
-  current-committed snapshot, or the audit trail?). Both
-  shapes are useful; v0.1 leaves the fold to the caller,
-  who knows which they want. A `TableView::current_state(&self)
-  -> Vec<Term>` helper lands when a second caller
-  surfaces.
+  separately on `TableView::DiscCopies`. This is a known
+  in-domain gap: the fold is straightforward (admitted here),
+  has no engineering blocker, and the OTP-faithful default
+  shape is obvious -- `mnesia:dirty_match_object` returns the
+  current committed state (DCL replayed over DCD). The
+  raw-records-plus-ops view this crate ships is the specialist
+  (audit-trail) shape; the current-committed-snapshot view is
+  what a directory-inspecting tool builder expects first.
+  Shipping only the specialist shape inverts the priority.
+  **Status:** a `TableView::current_state(&self) -> Vec<Term>`
+  helper (fold the DCL ops over the DCD records per mnesia's
+  `set` / `bag` / `ordered_set` semantics) should ship; the
+  raw fields stay available for audit-trail callers. The
+  deferral is acknowledged as incompleteness, not a principled
+  cut.
 - **Parse the schema row's `frag_properties` and
   `user_properties` deeply.** v0.1 surfaces these (with `snmp`
   and `storage_properties`) as typed fields holding the raw
@@ -736,9 +754,11 @@ missing file is interpreted as "no pending replay ops".
   structurally decomposed. *Engineering reason:* both fields
   are open shape -- mnesia does not constrain their contents
   (`user_properties` is `[Record]`, arbitrary tuples; `snmp`
-  is a ustruct, not a general proplist). Callers that need
-  the deep structure parse the raw `Term` themselves; surfacing
-  typed views earns its place when a second caller surfaces.
+  is a ustruct, not a general proplist). The raw `Term` is
+  the honest surface for an unconstrained proplist; a typed
+  decomposition would impose structure mnesia itself does not
+  guarantee. Callers that need deep structure parse the raw
+  `Term` themselves.
 - **Differential-oracle coverage for a populated `snmp`
   ustruct and external-backend per-node classification.** The
   `cstruct-fields` fixture directory now differentially covers
@@ -921,12 +941,15 @@ Layer 3 composition crate. Per-file parsers are sans-io
 ## Open questions
 
 1. **Apply DCL over DCD as a built-in.** v0.1 surfaces records
-   and ops separately on `TableView::DiscCopies` so the
-   caller chooses the view (current snapshot vs audit
-   trail). The fold is well-defined per mnesia's table-type
-   semantics; if a second caller surfaces with the
-   "current state" workload, a `current_state()` helper lands
-   alongside the raw fields. This is reversible.
+   and ops separately on `TableView::DiscCopies`. The fold
+   is well-defined per mnesia's table-type semantics and
+   has no engineering blocker; the OTP-faithful default
+   (`mnesia:dirty_match_object` returns the current committed
+   state) is the shape a tool builder expects first. A
+   `current_state()` helper that folds the DCL over the DCD
+   is the obvious addition; the raw fields stay for
+   audit-trail callers. See the *Eager DCL replay over DCD*
+   deferred entry for the full reasoning.
 2. **Streaming per-table reads.** v0.1 returns
    `Vec<erly_etf::Term>` and `Vec<DclOp>` for `DiscCopies` --
    eagerly materialised. A streaming variant (`Iterator` over
