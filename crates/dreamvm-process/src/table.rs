@@ -1483,7 +1483,9 @@ impl LocalPidMap {
     /// Iterate `(ErlPid, &Process)`, reconstructing each full pid from the
     /// stored `Process` (the `u64` key does not carry the node/creation).
     fn iter(&self) -> impl Iterator<Item = (ErlPid, &Process)> + '_ {
-        self.inner.values().map(|p| (p.pid.inner().clone(), p))
+        self.inner
+            .values()
+            .map(|process| (process.pid.inner().clone(), process))
     }
 }
 
@@ -4994,6 +4996,9 @@ impl ProcessTable {
     /// the scheduler sequences the full handoff (pack task, pack process, publish
     /// override, route the `Migrate` signal) in one drain pass under its `&mut`.
     pub fn pack_for_migration(&mut self, pid: &ErlPid) -> Option<MigratingProcess> {
+        if !self.is_local_node(pid.node()) {
+            return None;
+        }
         match self.processes.get(pid) {
             Some(proc) if proc.is_migratable() => {}
             _ => return None,
@@ -5137,7 +5142,7 @@ impl ProcessTable {
     /// re-routed one hop to the pid's new home rather than dropped. `contains`
     /// already exists; this is its migration-readable alias at the routing seam.
     pub fn owns(&self, pid: &ErlPid) -> bool {
-        self.processes.contains_key(pid)
+        self.is_local_node(pid.node()) && self.processes.contains_key(pid)
     }
 
     // -----------------------------------------------------------------------
@@ -10415,6 +10420,7 @@ mod tests {
         // sibling thief that shares the node-global alias registry (as
         // `Scheduler::new_sibling` wires it), so resolution follows the process.
         let mut thief = table();
+        thief.share_process_admission_with(&victim);
         thief.set_alias_registry(victim.alias_registry_handle());
         let packed = victim
             .pack_for_migration(&owner)
@@ -12847,6 +12853,7 @@ mod tests {
             spawn_defaults,
             pending_work_defaults,
         );
+        sibling.share_process_admission_with(&owner);
         let pid = owner
             .try_spawn(SpawnOpts {
                 pending_work_limits: PendingWorkLimits::new()
@@ -14177,6 +14184,21 @@ mod tests {
         assert!(table.pack_for_migration(&ghost).is_none());
     }
 
+    #[test]
+    fn migration_seams_reject_a_foreign_pid_with_a_colliding_local_key() {
+        let mut table = table();
+        let local = table.spawn(SpawnOpts::default());
+        let foreign_node = "foreign@host".parse::<Atom>().expect("valid node atom");
+        let collision = ErlPid::new(foreign_node, local.id(), local.serial(), 0);
+
+        assert!(!table.owns(&collision));
+        assert!(table.pack_for_migration(&collision).is_none());
+        assert!(
+            table.contains(&local),
+            "foreign identity must not remove the local process sharing its packed key"
+        );
+    }
+
     /// M1 + ADR 0014 invariant #5 ("trap futures never cross schedulers"): a
     /// trap-parked process is refused by `pack_for_migration`, so its in-flight
     /// async-BIF future -- `handle.spawn`ed and polled only by its current
@@ -14389,6 +14411,7 @@ mod tests {
         let atoms = Arc::new(AtomTable::default());
         let mut victim = ProcessTable::new(Arc::clone(&atoms));
         let mut thief = ProcessTable::new(atoms);
+        thief.share_process_admission_with(&victim);
 
         let p = victim.spawn(SpawnOpts::default());
         // Give the process some observable lifecycle state before the move.
@@ -14423,6 +14446,7 @@ mod tests {
         let atoms = Arc::new(AtomTable::default());
         let mut victim = ProcessTable::new(Arc::clone(&atoms));
         let mut thief = ProcessTable::new(atoms);
+        thief.share_process_admission_with(&victim);
 
         let p = victim.spawn(SpawnOpts::default());
         victim.get_mut(&p).unwrap().status = ProcessStatus::Waiting;
