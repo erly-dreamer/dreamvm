@@ -7,3 +7,6 @@ publish = false
 [dependencies]
 dreamvm-cli = { path = "../../../crates/dreamvm-cli" }
 dreamvm-native = { path = "../../../crates/dreamvm-native" }
+
+[dev-dependencies]
+tempfile = "3"

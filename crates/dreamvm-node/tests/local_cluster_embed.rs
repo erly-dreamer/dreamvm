@@ -2,8 +2,7 @@
 
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::time::Duration;
 
 use dreamvm_host_runtime::{BeamBootStage, BootError, ShutdownOutcome, VmConfig};
@@ -250,18 +249,13 @@ fn membership_validation_fails_before_runtime_acquisition() {
 }
 
 struct FixtureLibrary {
-    root: PathBuf,
+    root: tempfile::TempDir,
 }
 
 impl FixtureLibrary {
     fn named_boot_probe() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "dreamvm-local-cluster-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let ebin = root.join("named_boot_probe-1.0.0").join("ebin");
+        let root = tempfile::tempdir().expect("create fixture library");
+        let ebin = root.path().join("named_boot_probe-1.0.0").join("ebin");
         std::fs::create_dir_all(&ebin).expect("create fixture library");
         std::fs::write(
             ebin.join("named_boot_probe.beam"),
@@ -272,12 +266,6 @@ impl FixtureLibrary {
     }
 
     fn root(&self) -> &Path {
-        &self.root
-    }
-}
-
-impl Drop for FixtureLibrary {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        self.root.path()
     }
 }

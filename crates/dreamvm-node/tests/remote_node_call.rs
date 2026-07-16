@@ -2,8 +2,8 @@
 
 use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
@@ -21,18 +21,16 @@ const OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
 static HELD_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 struct FixtureLibrary {
-    root: PathBuf,
+    root: tempfile::TempDir,
 }
 
 impl FixtureLibrary {
     fn remote_call_probe() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "dreamvm-remote-call-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let ebin = root.join("remote_call_probe_helper-1.0.0").join("ebin");
+        let root = tempfile::tempdir().expect("create fixture library");
+        let ebin = root
+            .path()
+            .join("remote_call_probe_helper-1.0.0")
+            .join("ebin");
         std::fs::create_dir_all(&ebin).expect("create fixture library");
         std::fs::write(
             ebin.join("remote_call_probe_helper.beam"),
@@ -43,13 +41,7 @@ impl FixtureLibrary {
     }
 
     fn root(&self) -> &Path {
-        &self.root
-    }
-}
-
-impl Drop for FixtureLibrary {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        self.root.path()
     }
 }
 

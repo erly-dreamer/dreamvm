@@ -2063,6 +2063,7 @@ version = "0.0.0"
 dependencies = [
  "dreamvm-cli",
  "dreamvm-native",
+ "tempfile",
 ]
 
 [[package]]

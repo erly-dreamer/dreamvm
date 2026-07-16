@@ -69,6 +69,7 @@ erly-etf = { workspace = true }
 erly-genserver-core = { workspace = true }
 erly-node-substrate = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true
