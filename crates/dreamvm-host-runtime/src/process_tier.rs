@@ -347,6 +347,7 @@ mod async_effect_cancellation_tests {
                 ack: AckLatch::new(init_tx),
                 host_op_tx: HostOpSender::without_wake(host_op_tx),
                 kernel_mask: KernelMask::EMPTY,
+                trap_exit: false,
                 resource_owner,
             },
             inbound: inbound_tx,
@@ -691,6 +692,38 @@ mod async_effect_cancellation_tests {
     }
 
     #[test]
+    fn dropped_exit_future_keeps_the_queued_signal() {
+        let TestContext {
+            mut ctx, host_ops, ..
+        } = test_context("exit-drop@localhost");
+        let from = ctx.pid.clone();
+        let target = dead_target(&ctx);
+        let mut exit = Box::pin(ctx.exit(target.clone(), 42_i64));
+        let mut task_context = Context::from_waker(Waker::noop());
+
+        assert!(matches!(
+            exit.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        drop(exit);
+
+        match host_ops.recv().expect("queued exit signal") {
+            HostOp::Exit {
+                from: queued_from,
+                to: queued_to,
+                reason,
+                ack: Some(ack),
+            } => {
+                assert_eq!(queued_from, from);
+                assert_eq!(queued_to, target);
+                assert_eq!(reason.into_term(), Term::int(42));
+                ack.complete(Ok(ProcessEffectOutcome::Done));
+            }
+            other => panic!("expected exit signal, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn dropped_cancel_timer_future_keeps_the_queued_cancellation() {
         let TestContext {
             mut ctx, host_ops, ..
@@ -921,6 +954,7 @@ pub struct AsyncCtx {
     ack: AckLatch,
     host_op_tx: HostOpSender,
     kernel_mask: KernelMask,
+    trap_exit: bool,
     resource_owner: ResourceOwner,
 }
 
@@ -1145,6 +1179,45 @@ impl AsyncCtx {
         match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
             ProcessEffectOutcome::Done => Ok(()),
             other => unreachable!("unlink returned {other:?}"),
+        }
+    }
+
+    /// Send an `exit/2`-style signal to `target` with an arbitrary BEAM reason.
+    ///
+    /// A missing local pid is a successful no-op, matching BEAM. `normal` is
+    /// ignored by a different non-trapping process, `kill` is untrappable, and
+    /// a process trapping exits receives [`Delivery::Exit`]. A remote pid uses
+    /// Erlang distribution when available; a native-only runtime returns
+    /// [`ProcessEffectError::RemoteUnsupported`].
+    ///
+    /// The first poll queues the signal. Dropping the future after that point
+    /// abandons only this acknowledgement; an accepted exit signal cannot be
+    /// recalled.
+    pub async fn exit(
+        &mut self,
+        target: ErlPid,
+        reason: impl Encode,
+    ) -> Result<(), ProcessEffectError> {
+        let reason = OffHeapTerm::detach(&encode_owned_to_term(reason));
+        let fatal_self_exit = target == self.pid
+            && (ExitReason::from_exit_term(reason.clone().into_term()).is_kill()
+                || !self.trap_exit);
+        let self_exit_term = fatal_self_exit.then(|| reason.clone());
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send(HostOp::Exit {
+                from: self.pid.clone(),
+                to: target,
+                reason,
+                ack: Some(ack),
+            })
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
+            ProcessEffectOutcome::Done if fatal_self_exit => raise_process_home_self_exit(
+                self_exit_term.expect("fatal self exit retains its reason"),
+            ),
+            ProcessEffectOutcome::Done => Ok(()),
+            other => unreachable!("exit returned {other:?}"),
         }
     }
 
@@ -1387,6 +1460,7 @@ pub struct ThreadCtx {
     ack: AckLatch,
     host_op_tx: HostOpSender,
     kernel_mask: KernelMask,
+    trap_exit: bool,
     resource_owner: ResourceOwner,
 }
 
@@ -1576,6 +1650,40 @@ impl ThreadCtx {
         }
     }
 
+    /// Send an `exit/2`-style signal to `target` with an arbitrary BEAM reason.
+    ///
+    /// A missing local pid is a successful no-op, matching BEAM. `normal` is
+    /// ignored by a different non-trapping process, `kill` is untrappable, and
+    /// a process trapping exits receives [`Delivery::Exit`]. A remote pid uses
+    /// Erlang distribution when available; a native-only runtime returns
+    /// [`ProcessEffectError::RemoteUnsupported`].
+    pub fn exit(&mut self, target: ErlPid, reason: impl Encode) -> Result<(), ProcessEffectError> {
+        let reason = OffHeapTerm::detach(&encode_owned_to_term(reason));
+        let fatal_self_exit = target == self.pid
+            && (ExitReason::from_exit_term(reason.clone().into_term()).is_kill()
+                || !self.trap_exit);
+        let self_exit_term = fatal_self_exit.then(|| reason.clone());
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send(HostOp::Exit {
+                from: self.pid.clone(),
+                to: target,
+                reason,
+                ack: Some(ack),
+            })
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        match rx
+            .blocking_recv()
+            .map_err(|_| ProcessEffectError::VmStopped)??
+        {
+            ProcessEffectOutcome::Done if fatal_self_exit => raise_process_home_self_exit(
+                self_exit_term.expect("fatal self exit retains its reason"),
+            ),
+            ProcessEffectOutcome::Done => Ok(()),
+            other => unreachable!("exit returned {other:?}"),
+        }
+    }
+
     /// Monitor a process.
     pub fn monitor(&mut self, target: ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
         let reference = fresh_process_ref(self.pid.node());
@@ -1741,6 +1849,25 @@ enum TaskFault {
     Panic(String),
 }
 
+/// Private unwind payload that makes a fatal async or thread self-exit a
+/// terminal body boundary. The supported catch points translate it to an
+/// ordinary process exit instead of `{rust_panic, _}`.
+#[derive(Debug)]
+struct ProcessHomeSelfExit(OffHeapTerm);
+
+fn raise_process_home_self_exit(reason: OffHeapTerm) -> ! {
+    std::panic::resume_unwind(Box::new(ProcessHomeSelfExit(reason)))
+}
+
+fn task_fault_from_panic(payload: Box<dyn std::any::Any + Send>) -> TaskFault {
+    match payload.downcast::<ProcessHomeSelfExit>() {
+        Ok(exit) => TaskFault::Exit(ExitReason::from_exit_term(exit.0.into_term())),
+        Err(payload) => TaskFault::Panic(
+            dreamvm_resources::truncate_panic_message(&payload_string(payload)).to_owned(),
+        ),
+    }
+}
+
 /// Apply a body's outcome: fire the init ack (completion or pre-ack failure) and
 /// push the terminating [`HostOp`] so the pid exits with the BEAM-faithful
 /// reason (`Ok` -> `normal`; a fault -> abnormal, propagated to links/monitors).
@@ -1803,17 +1930,13 @@ async fn drive_async(
             &pid,
             &service,
         ),
-        Err(payload) => {
-            let msg =
-                dreamvm_resources::truncate_panic_message(&payload_string(payload)).to_owned();
-            finalize(
-                Err(TaskFault::Panic(msg)),
-                &latch,
-                &host_op_tx,
-                &pid,
-                &service,
-            );
-        }
+        Err(payload) => finalize(
+            Err(task_fault_from_panic(payload)),
+            &latch,
+            &host_op_tx,
+            &pid,
+            &service,
+        ),
     }
 }
 
@@ -2187,6 +2310,7 @@ pub(crate) fn async_spawn_factory(
                 ack: latch.clone(),
                 host_op_tx: host_op_tx.clone(),
                 kernel_mask: KernelMask::EMPTY,
+                trap_exit,
                 resource_owner,
             };
             let fut = match std::panic::catch_unwind(AssertUnwindSafe(|| body(ctx))) {
@@ -2297,6 +2421,7 @@ pub(crate) fn thread_spawn_factory(
                 ack: latch.clone(),
                 host_op_tx: host_op_tx.clone(),
                 kernel_mask: KernelMask::EMPTY,
+                trap_exit,
                 resource_owner,
             };
             let service = registration.as_ref().map_or_else(
@@ -2344,9 +2469,7 @@ fn finalize_thread(
     let mapped = match outcome {
         Ok(Ok(())) => Ok(()),
         Ok(Err(reason)) => Err(TaskFault::Exit(reason)),
-        Err(payload) => Err(TaskFault::Panic(
-            dreamvm_resources::truncate_panic_message(&payload_string(payload)).to_owned(),
-        )),
+        Err(payload) => Err(task_fault_from_panic(payload)),
     };
     finalize(mapped, latch, host_op_tx, pid, service);
 }

@@ -696,6 +696,13 @@ pub enum HostOp {
         to: Pid,
         /// The exit reason term (already DREAM-converted).
         reason: OffHeapTerm,
+        /// Optional result channel for a public process-home call.
+        ///
+        /// Internal hosts retain fire-and-forget `exit/2` semantics with
+        /// `None`. Process homes use an acknowledgement so they can distinguish
+        /// accepted local or distributed delivery from VM shutdown and a
+        /// runtime without distribution support.
+        ack: Option<ProcessEffectAck>,
     },
 
     /// Reply to an inbound `SPAWN_REQUEST` (erpc), routed onto the scheduler's

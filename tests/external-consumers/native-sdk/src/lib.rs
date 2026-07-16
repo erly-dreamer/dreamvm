@@ -106,6 +106,22 @@ pub fn trap_winch_fiber(fiber: &mut Fiber<'_>) -> Result<(), ProcessEffectError>
     fiber.trap_signal(Sig::Winch)
 }
 
+/// Send the same typed direct-exit effect from every public process home.
+pub async fn exit_async(
+    ctx: &mut AsyncCtx,
+    target: Pid,
+) -> Result<(), ProcessEffectError> {
+    ctx.exit(target, (atom("shutdown"), 42_i64)).await
+}
+
+pub fn exit_thread(ctx: &mut ThreadCtx, target: Pid) -> Result<(), ProcessEffectError> {
+    ctx.exit(target, (atom("shutdown"), 42_i64))
+}
+
+pub fn exit_fiber(fiber: &mut Fiber<'_>, target: Pid) -> Result<(), ProcessEffectError> {
+    fiber.exit(target, (atom("shutdown"), 42_i64))
+}
+
 /// Build the checked VM and per-service pending-work API through the renamed
 /// public facade.
 pub fn pending_work_facade_contract() -> (VmConfig, ServiceSpec, ServiceStart, Child) {

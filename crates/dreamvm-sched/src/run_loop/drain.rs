@@ -19,8 +19,9 @@ use dreamvm_process::signal_queue::{MonitorObject, Signal, SystemTaskKind};
 use dreamvm_process::{
     DistSpawnReplyAction, DistSpawnReplyInput, ExitReason, FiberCallTarget, FiberDeliver, FiberPark,
     MailboxAwaitResolution, MailboxAwaitState, MonitorRef, MsgToken, OffVmRemoteAction,
-    OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistLink, PendingDistMonitor,
-    PendingDistRelationshipNoproc, PendingDistSpawnReply, PendingDistUnlink,
+    DistExitTarget, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit,
+    PendingDistLink, PendingDistMonitor, PendingDistRelationshipNoproc, PendingDistSpawnReply,
+    PendingDistUnlink,
     PendingOffVmRemoteChannelMonitor, ProcessStatus, RegName, SeqTraceToken, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
@@ -2952,21 +2953,17 @@ impl Scheduler {
             // unconditionally reclaims the slot. Mirrors `do_exit_2` in
             // `dreamvm-bif-erlang`, including the self-exit `normal_kills`
             // quirk when a native host exits its own backing process.
-            HostOp::Exit { from, to, reason } => {
-                let exit_reason = term_to_exit_reason_sched(reason.into_term());
-                if self.kernel.table.is_alive(&to)
-                    && let Some(proc) = self.kernel.table.get_mut(&to)
-                {
-                    let normal_kills = from == to;
-                    proc.push_signal(Signal::Exit {
-                        from: DreamPid::new(from),
-                        reason: exit_reason,
-                        link_exit: false,
-                        normal_kills,
-                        trace_token: None,
-                        priority: false,
-                    });
-                    self.kernel.table.pending_wakeups.push(to);
+            HostOp::Exit {
+                from,
+                to,
+                reason,
+                ack,
+            } => {
+                let require_live_source = ack.is_some();
+                let outcome =
+                    self.apply_process_exit(&from, &to, reason, require_live_source);
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
                 }
             }
 
@@ -4062,6 +4059,84 @@ impl Scheduler {
             watched_name: None,
         });
         dreamvm_bif_erlang::lifecycle::enqueue_auto_connect(target.node().as_str());
+        Ok(ProcessEffectOutcome::Done)
+    }
+
+    /// Deliver a direct `exit/2` signal from one native process.
+    ///
+    /// A missing local target is a successful no-op. A sibling target uses the
+    /// migration-stable signal route, and a remote target is queued as
+    /// `DOP_EXIT2` when this VM has distribution identity. This is the same
+    /// distinction OTP makes in `send_exit_signal_bif`: target liveness is not
+    /// an acknowledgement, but a runtime with no distribution carrier cannot
+    /// honestly accept a remote effect from the Rust API.
+    fn apply_process_exit(
+        &mut self,
+        from: &ErlPid,
+        to: &ErlPid,
+        reason: dreamvm_term::OffHeapTerm,
+        require_live_source: bool,
+    ) -> Result<ProcessEffectOutcome, ProcessEffectError> {
+        if require_live_source && !self.kernel.table.is_alive(from) {
+            return Err(ProcessEffectError::ProcessGone);
+        }
+
+        if !self.kernel.table.is_local_node(to.node()) {
+            if !self.kernel.table.has_distribution_identity() {
+                return Err(ProcessEffectError::RemoteUnsupported);
+            }
+            let target_node = NodeName::parse(to.node().as_str())
+                .map_err(|_| ProcessEffectError::RemoteUnsupported)?;
+            self.kernel.table.pending_dist_exits.push(PendingDistExit {
+                target_node,
+                from: from.clone(),
+                to: DistExitTarget::Pid(to.clone()),
+                reason,
+                priority: false,
+            });
+            return Ok(ProcessEffectOutcome::Done);
+        }
+
+        let to = self
+            .kernel
+            .table
+            .canonical_local_pid(to)
+            .expect("local node has a canonical pid")
+            .into_owned();
+        let normal_kills = from == &to;
+        let reason_term = reason.into_term();
+
+        if !normal_kills
+            && self
+                .kernel
+                .table
+                .try_route_cross_sched(CrossSchedSignal::Exit {
+                    target: DreamPid::new(to.clone()),
+                    from: DreamPid::new(from.clone()),
+                    reason: dreamvm_term::OffHeapTerm::detach(&reason_term),
+                    link_exit: false,
+                    priority: false,
+                })
+        {
+            return Ok(ProcessEffectOutcome::Done);
+        }
+
+        if self.kernel.table.inbox_directory_installed() {
+            self.kernel.table.ingest(&to);
+        }
+        if self.kernel.table.is_alive(&to)
+            && let Some(process) = self.kernel.table.get_mut(&to)
+        {
+            process.push_signal(Signal::Exit {
+                from: DreamPid::new(from.clone()),
+                reason: term_to_exit_reason_sched(reason_term),
+                link_exit: false,
+                normal_kills,
+                trace_token: None,
+                priority: false,
+            });
+            self.kernel.table.pending_wakeups.push(to);
+        }
         Ok(ProcessEffectOutcome::Done)
     }
 
@@ -6373,6 +6448,24 @@ impl Scheduler {
                         FiberDeliver::EffectRemoteUnsupported
                     }
                     other => unreachable!("fiber unlink returned {other:?}"),
+                };
+                if let Some(proc) = self.kernel.table.get_mut(pid) {
+                    proc.set_fiber_park(FiberPark::Deliver(outcome));
+                }
+            }
+            Desire::Exit { target, reason } => {
+                let outcome = match self.apply_process_exit(
+                    pid,
+                    &target,
+                    dreamvm_term::OffHeapTerm::detach(&reason),
+                    true,
+                ) {
+                    Ok(ProcessEffectOutcome::Done) => FiberDeliver::EffectDone,
+                    Err(ProcessEffectError::RemoteUnsupported) => {
+                        FiberDeliver::EffectRemoteUnsupported
+                    }
+                    Err(ProcessEffectError::ProcessGone) => return,
+                    other => unreachable!("fiber exit returned {other:?}"),
                 };
                 if let Some(proc) = self.kernel.table.get_mut(pid) {
                     proc.set_fiber_park(FiberPark::Deliver(outcome));

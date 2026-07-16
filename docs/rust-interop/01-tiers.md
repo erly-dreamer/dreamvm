@@ -208,10 +208,10 @@ identity and lifecycle:
 - call deadlines cancel the caller's wait, not the target process.
 
 Async, thread, and fiber contexts expose home-appropriate forms of typed send,
-reply, link, monitor, and timer operations. Their delivery types retain BEAM
-behavior such as an immediate `DOWN ... noproc` for a dead local monitor
-target. The same contexts expose `monitor_nodes` and `trap_signal` for typed
-kernel events. Remote pids require a named BEAM-capable runtime with
+reply, direct exit, link, monitor, and timer operations. Their delivery types
+retain BEAM behavior such as an immediate `DOWN ... noproc` for a dead local
+monitor target. The same contexts expose `monitor_nodes` and `trap_signal` for
+typed kernel events. Remote pids require a named BEAM-capable runtime with
 distribution; the Rust-only runtime reports `RemoteUnsupported` for those
 lifecycle effects and `SignalUnsupported` for OS-signal subscriptions.
 

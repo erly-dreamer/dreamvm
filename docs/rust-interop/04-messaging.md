@@ -410,6 +410,37 @@ native-only runtime has no distribution driver and returns
 up their private call monitor. If the VM stops before a queued process effect
 is applied, every native process home reports `ProcessEffectError::VmStopped`.
 
+## Send an exit signal
+
+Every process home can send the pid form of BEAM's `exit/2`:
+
+```rust,ignore
+ctx.exit(worker_pid, (atom("shutdown"), "maintenance")).await?;
+```
+
+Thread and fiber bodies call the same method without `.await`. The reason is
+encoded as an ordinary BEAM term. A missing local pid is a successful no-op;
+the operation reports that the signal was accepted, not that the target died.
+A different non-trapping process ignores `normal`, a trapping process receives
+`Delivery::Exit`, and `kill` is untrappable and becomes the observed exit reason
+`killed`.
+
+Self-exit keeps BEAM's unusual control-flow rule. A non-trapping process does
+not continue past `exit(self_pid, reason)`, including when the reason is
+`normal`. `kill` is terminal even when the process traps exits. A trapping
+process that sends itself another reason returns from `exit` and receives the
+corresponding `Delivery::Exit`. Async and thread homes implement the terminal
+case through their contained process boundary, so it is an ordinary exit with
+the exact reason, not a Rust panic. Fibers terminate at the scheduling boundary
+where the effect is applied.
+
+An async exit queues its signal on the first poll. Dropping the future after
+that point abandons only the acknowledgement; the signal cannot be recalled.
+Remote pids use `DOP_EXIT2` on a named BEAM runtime and remain best-effort, as
+on OTP. A native-only runtime returns
+`ProcessEffectError::RemoteUnsupported` instead of accepting an effect it
+cannot route.
+
 ## Monitor node topology
 
 `AsyncCtx`, `ThreadCtx`, and `Fiber` provide `monitor_nodes`. The operation

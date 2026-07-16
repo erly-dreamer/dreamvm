@@ -218,6 +218,68 @@ fn host_pid_send_reaches_a_sibling_owned_process() {
 }
 
 #[test]
+fn host_exit_reaches_a_sibling_owned_process() {
+    let (mut schedulers, sender, receiver) = pinned_pair();
+    let (ack, rx) = ProcessEffectAck::channel();
+
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Exit {
+            from: sender,
+            to: receiver.clone(),
+            reason: owned(&Term::atom(Atom::known("boom"))),
+            ack: Some(ack),
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().expect("exit acknowledgement"),
+        Ok(dreamvm_node_substrate::ProcessEffectOutcome::Done)
+    );
+
+    drain(&mut schedulers[RECEIVER_SCHED]);
+    assert!(
+        !schedulers[RECEIVER_SCHED]
+            .process_table()
+            .is_alive(&receiver),
+        "the sibling owner must apply the fatal direct exit"
+    );
+}
+
+#[test]
+fn host_exit_to_remote_pid_queues_exit2() {
+    let mut scheduler = Scheduler::with_node(
+        AtomTable::default(),
+        BifTable::new(),
+        Some("sender@127.0.0.1"),
+    );
+    let sender = spawn_parked(&mut scheduler, "remote_exit_sender");
+    let remote_node = Atom::from_utf8(b"peer@127.0.0.1").expect("valid node atom");
+    let remote = ErlPid::new(remote_node, 17, 0, 1);
+    let reason = Term::tuple2(Term::atom(Atom::known("shutdown")), Term::int(7));
+    let (ack, rx) = ProcessEffectAck::channel();
+
+    queue_and_drain(
+        &mut scheduler,
+        HostOp::Exit {
+            from: sender.clone(),
+            to: remote.clone(),
+            reason: owned(&reason),
+            ack: Some(ack),
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().expect("exit acknowledgement"),
+        Ok(dreamvm_node_substrate::ProcessEffectOutcome::Done)
+    );
+
+    let pending = scheduler.process_table_mut().take_pending_dist_exits();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].from, sender);
+    assert_eq!(pending[0].to, dreamvm_process::DistExitTarget::Pid(remote));
+    assert_eq!(pending[0].reason, owned(&reason));
+}
+
+#[test]
 fn host_name_send_reaches_a_sibling_owned_process() {
     let (mut schedulers, sender, receiver) = pinned_pair();
     let name = Atom::known("host_op_named_receiver");
@@ -458,6 +520,7 @@ fn deferred_local_link_commit_does_not_overtake_an_older_fatal_exit() {
             from: source.clone(),
             to: target.clone(),
             reason: owned(&Term::atom(Atom::known("boom"))),
+            ack: None,
         })
         .expect("scheduler holds the host-operation receiver");
     ingress

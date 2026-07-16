@@ -5,6 +5,7 @@
 //! keeps the scheduler active while the coroutine parks and resumes.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
@@ -429,6 +430,127 @@ fn fiber_send_and_self_pid_effect_verbs() {
 }
 
 #[test]
+fn fiber_exit_queues_exact_reason_and_ignores_absent_pid() {
+    let (mut sched, sibling_mod) = build_fiber_sched();
+    let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
+    let target = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched
+        .process_table_mut()
+        .get_mut(&target)
+        .expect("target exists")
+        .flags
+        .trap_exit = true;
+    let absent = erly_symbols::Pid::new(
+        sched.process_table().local_node().clone(),
+        u32::MAX - 23,
+        0,
+        0,
+    );
+    let target_for_fiber = target.clone();
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("exit-effect"), move |fiber| -> FiberOutcome {
+            fiber
+                .exit(absent, erly_symbols::Atom::known("normal"))
+                .expect("an absent local pid is a successful no-op");
+            fiber
+                .exit(target_for_fiber, 42_i64)
+                .expect("queue direct exit");
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    let (reason, _) =
+        drive_until_exit(&mut sched, &fiber_pid, 200_000).expect("the exit sender completes");
+    assert_eq!(reason, ExitReason::Normal);
+    let message = sched
+        .process_table()
+        .get(&target)
+        .expect("trapping target remains alive")
+        .inbox
+        .peek_all()
+        .first()
+        .cloned()
+        .expect("trapping target receives EXIT");
+    match classify::<i64>(OwnedTerm::from_raw(&message)) {
+        Delivery::Exit { pid, reason } => {
+            assert_eq!(pid, fiber_pid);
+            assert_eq!(reason.decode::<i64>().expect("decode exit reason"), 42);
+        }
+        other => panic!("expected exact direct EXIT, got {other:?}"),
+    }
+}
+
+#[test]
+fn fatal_fiber_self_exit_does_not_resume_the_body() {
+    let (mut sched, _sibling) = build_fiber_sched();
+    let resumed = Arc::new(AtomicBool::new(false));
+    let resumed_in_body = Arc::clone(&resumed);
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("self-exit"), move |fiber| -> FiberOutcome {
+            let own = fiber.self_pid();
+            fiber
+                .exit(own, erly_symbols::Atom::known("normal"))
+                .expect("self exit is accepted");
+            resumed_in_body.store(true, Ordering::SeqCst);
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+
+    for _ in 0..256 {
+        let _ = sched.run_one();
+        if !sched.process_table().is_alive(&fiber_pid) {
+            break;
+        }
+    }
+    assert!(
+        !sched.process_table().is_alive(&fiber_pid),
+        "self exit terminates the fiber"
+    );
+    assert!(
+        !resumed.load(Ordering::SeqCst),
+        "a non-trapping self exit must terminate at the effect boundary"
+    );
+}
+
+#[test]
+fn trapping_fiber_self_exit_returns_and_delivers_exit() {
+    let (mut sched, _sibling) = build_fiber_sched();
+    let fiber_pid = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("self-exit-trapped"), move |fiber| -> FiberOutcome {
+            let own = fiber.self_pid();
+            fiber
+                .exit(own.clone(), erly_symbols::Atom::known("normal"))
+                .expect("trapped self exit is accepted");
+            match fiber.recv::<i64>() {
+                Delivery::Exit { pid, reason } => {
+                    assert_eq!(pid, own);
+                    let reason: erly_symbols::Atom = reason.decode().expect("decode normal reason");
+                    assert_eq!(reason.as_str(), "normal");
+                }
+                other => panic!("expected trapped self EXIT, got {other:?}"),
+            }
+            Ok(normal_result_term())
+        })
+        .expect("stack alloc"),
+    );
+    sched
+        .process_table_mut()
+        .get_mut(&fiber_pid)
+        .expect("fiber process exists")
+        .flags
+        .trap_exit = true;
+
+    let (reason, _) =
+        drive_until_exit(&mut sched, &fiber_pid, 200_000).expect("trapping fiber completes");
+    assert_eq!(reason, ExitReason::Normal);
+}
+
+#[test]
 fn fiber_links_monitors_and_demonitors_processes() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
@@ -725,7 +847,11 @@ fn fiber_remote_lifecycle_effects_require_distribution() {
                 Err(ProcessEffectError::RemoteUnsupported)
             ));
             assert!(matches!(
-                fiber.monitor(remote),
+                fiber.monitor(remote.clone()),
+                Err(ProcessEffectError::RemoteUnsupported)
+            ));
+            assert!(matches!(
+                fiber.exit(remote, 42_i64),
                 Err(ProcessEffectError::RemoteUnsupported)
             ));
             Ok(normal_result_term())

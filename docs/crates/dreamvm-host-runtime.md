@@ -528,10 +528,10 @@ revokes the new owner capability, closes its bridge, removes the pid and any
 registered name, then returns the spawn error.
 
 `AsyncCtx`, `ThreadCtx`, and `Fiber` expose the same typed `send` operation for
-pids and registered names, plus the same pid lifecycle operations: `link`,
-`unlink`, `monitor`, and `demonitor`. Sends are fire-and-forget. Async lifecycle
-operations are awaited; thread and fiber operations follow their homes'
-blocking-looking style. A link to a missing local pid returns
+pids and registered names, plus the same pid lifecycle operations: `exit`,
+`link`, `unlink`, `monitor`, and `demonitor`. Sends are fire-and-forget. Async
+lifecycle operations are awaited; thread and fiber operations follow their
+homes' blocking-looking style. A link to a missing local pid returns
 `ProcessEffectError::NoProcess`.
 An async link validates without publishing state, then queues its commit in the
 same poll that returns success. Dropping the pending future therefore creates
@@ -548,6 +548,16 @@ Remote pids use Erlang distribution when the VM runs as a named node, including
 an embedded VM whose processes were created before its wire name was installed.
 An unreachable peer produces the ordinary `noconnection` exit or `DOWN`. A
 runtime without distribution returns `ProcessEffectError::RemoteUnsupported`.
+
+`exit(pid, reason)` preserves the direct BEAM signal rules. An absent local pid
+is a successful no-op, remote delivery queues `DOP_EXIT2`, `normal` is inert
+against a different non-trapping process, and `kill` is untrappable. A fatal
+self-exit is a terminal body boundary. Async and thread homes use a private
+contained unwind recognized by their finalizer as `TaskFault::Exit`, retaining
+the exact reason without producing `{rust_panic, _}`; a fiber terminates at its
+scheduler suspension. A trapping self-exit with any reason other than `kill`
+returns and later classifies as `Delivery::Exit`. Once an async exit future has
+queued its effect, dropping it abandons only the acknowledgement.
 
 All three contexts also expose scheduler-owned one-shot timers.
 `start_timer` delivers `{timeout, Ref, Message}`; `send_after` delivers the bare

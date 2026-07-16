@@ -1428,17 +1428,40 @@ impl ProcessKernel {
             HostOp::TrapSignal { ack, .. } => {
                 ack.complete(Err(ProcessEffectError::SignalUnsupported));
             }
-            HostOp::Exit { from, to, reason } => {
-                if let Some(process) = self.table.get_mut(&to) {
-                    let normal_kills = from == to;
-                    process.push_signal(Signal::Exit {
-                        from: DreamPid::new(from),
-                        reason: ExitReason::from_exit_term(reason.into_term()),
-                        link_exit: false,
-                        normal_kills,
-                        trace_token: None,
-                        priority: false,
-                    });
+            HostOp::Exit {
+                from,
+                to,
+                reason,
+                ack,
+            } => {
+                let outcome = if ack.is_some() && !self.table.is_alive(&from) {
+                    Err(ProcessEffectError::ProcessGone)
+                } else if !self.table.is_local_node(to.node()) {
+                    Err(ProcessEffectError::RemoteUnsupported)
+                } else {
+                    let to = self
+                        .table
+                        .canonical_local_pid(&to)
+                        .expect("local node has a canonical pid")
+                        .into_owned();
+                    if self.table.is_alive(&to)
+                        && let Some(process) = self.table.get_mut(&to)
+                    {
+                        let normal_kills = from == to;
+                        process.push_signal(Signal::Exit {
+                            from: DreamPid::new(from),
+                            reason: ExitReason::from_exit_term(reason.into_term()),
+                            link_exit: false,
+                            normal_kills,
+                            trace_token: None,
+                            priority: false,
+                        });
+                        self.table.pending_wakeups.push(to);
+                    }
+                    Ok(ProcessEffectOutcome::Done)
+                };
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
                 }
             }
             HostOp::ArmNativeTimer {
@@ -2235,6 +2258,36 @@ impl ProcessKernel {
                                 Resume::EffectRemoteUnsupported
                             } else {
                                 let _ = self.table.unlink(&pid, &target);
+                                Resume::EffectDone
+                            };
+                            self.fibers
+                                .get_mut(&pid)
+                                .expect("pending fiber exists")
+                                .resume = resume;
+                            NativeFiberPark::Ready
+                        }
+                        Desire::Exit { target, reason } => {
+                            let resume = if !self.table.is_local_node(target.node()) {
+                                Resume::EffectRemoteUnsupported
+                            } else {
+                                let target = self
+                                    .table
+                                    .canonical_local_pid(&target)
+                                    .expect("local node has a canonical pid")
+                                    .into_owned();
+                                if self.table.is_alive(&target)
+                                    && let Some(process) = self.table.get_mut(&target)
+                                {
+                                    process.push_signal(Signal::Exit {
+                                        from: DreamPid::new(pid.clone()),
+                                        reason: ExitReason::from_exit_term(reason),
+                                        link_exit: false,
+                                        normal_kills: pid == target,
+                                        trace_token: None,
+                                        priority: false,
+                                    });
+                                    self.table.pending_wakeups.push(target);
+                                }
                                 Resume::EffectDone
                             };
                             self.fibers
@@ -3049,6 +3102,7 @@ mod tests {
             from: source.clone(),
             to: target.clone(),
             reason: OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known("boom"))),
+            ack: None,
         });
         assert!(
             kernel.table.get(&target).is_some(),
@@ -3110,6 +3164,7 @@ mod tests {
             from: source.clone(),
             to: target.clone(),
             reason: OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known("boom"))),
+            ack: None,
         });
         assert!(
             kernel.table.get(&target).is_some(),
@@ -3127,6 +3182,30 @@ mod tests {
         assert_eq!(
             rx.blocking_recv().expect("link prepare acknowledgement"),
             Err(ProcessEffectError::NoProcess)
+        );
+    }
+
+    #[test]
+    fn fire_and_forget_exit_remains_available_during_source_termination() {
+        let mut kernel = ProcessKernel::new();
+        let source = kernel.table.spawn(SpawnOpts::default());
+        let target = kernel.table.spawn(SpawnOpts::default());
+        kernel.table.exit_process(
+            &source,
+            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("shutdown"))),
+        );
+        assert!(!kernel.table.is_alive(&source));
+
+        kernel.apply_host_op(HostOp::Exit {
+            from: source,
+            to: target.clone(),
+            reason: OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known("cleanup"))),
+            ack: None,
+        });
+
+        assert!(
+            !kernel.table.is_alive_observed(&target),
+            "terminate callbacks retain their existing fire-and-forget exit capability"
         );
     }
 

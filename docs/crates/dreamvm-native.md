@@ -190,6 +190,13 @@ It returns an ordered `Vec<FiberMultiCallOutcome<_>>`, including one slot for
 each repeated pid, and keeps the same exact `FiberCallError` information as an
 individual fiber call.
 
+`AsyncCtx`, `ThreadCtx`, and `Fiber` share `exit(pid, reason)`. It accepts any
+encodable reason, silently succeeds for an absent local pid, and uses
+distribution for remote pids in a named BEAM runtime. Native-only builds return
+`ProcessEffectError::RemoteUnsupported` for a remote target. Fatal self-exit is
+terminal for the process body and preserves the BEAM reason; a trapping
+self-exit other than `kill` returns and arrives as `Delivery::Exit`.
+
 Finite fiber waits and sleeps use `std::time::Duration`. Timeout-bearing
 methods accept it directly; `Timeout::infinity()` is the explicit unbounded
 form. Scheduler-owned timer delays in every process home use the same

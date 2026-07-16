@@ -5,6 +5,8 @@
 //! saturation backpressure (P6). Real seams throughout: a `SchedulerRuntime`, the C1
 //! spawn seam, a real OS thread per process, and the alias-form gen_call reply.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "beam")]
@@ -15,7 +17,7 @@ use dreamvm_host_runtime::{
     ExitReason, ExitReasonExt, ProcessSpec, RecvTimeout, SchedulerRuntime, SpawnError, TryRecvError,
 };
 use dreamvm_messaging::{Delivery, Request, Sig};
-use dreamvm_nif::{Bytes, Decode, Encode};
+use dreamvm_nif::{Bytes, Decode, Encode, OwnedTerm};
 use dreamvm_sched::Scheduler;
 use erly_symbols::{Atom, NodeName};
 
@@ -116,6 +118,195 @@ fn thread_context_reports_the_runtime_signal_capability() {
     assert_eq!(
         result,
         Err(dreamvm_messaging::ProcessEffectError::SignalUnsupported)
+    );
+    drop(vm);
+}
+
+#[test]
+fn thread_context_exit_delivers_exact_reason_and_ignores_absent_pid() {
+    let vm = vm_with_ceiling(2);
+    let node = vm.node().clone();
+    let (reason_tx, reason_rx) = std::sync::mpsc::channel();
+    let target = node
+        .spawn_process_blocking(
+            ProcessSpec::thread(move |mut ctx| {
+                match ctx.recv::<i64>() {
+                    Some(Delivery::Exit { reason, .. }) => {
+                        reason_tx
+                            .send(reason.decode::<i64>().expect("decode exact exit reason"))
+                            .expect("report exit reason");
+                    }
+                    other => panic!("expected direct EXIT delivery, got {other:?}"),
+                }
+                Ok(())
+            })
+            .trap_exit(true),
+        )
+        .expect("spawn trapping target");
+    let target_pid = target.pid().clone();
+    let absent = erly_symbols::Pid::new(atom(NODE), u32::MAX - 20, 0, 0);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+    node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+        ctx.exit(absent, atom("normal"))
+            .expect("an absent local pid is a successful no-op");
+        done_tx
+            .send(ctx.exit(target_pid, 84_i64))
+            .expect("report exit result");
+        Ok(())
+    }))
+    .expect("spawn exit sender");
+
+    assert_eq!(
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("exit operation completes"),
+        Ok(())
+    );
+    assert_eq!(
+        reason_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("trapping target receives EXIT"),
+        84
+    );
+    drop(vm);
+}
+
+#[test]
+fn thread_context_reports_remote_exit_capability() {
+    let vm = vm_with_ceiling(1);
+    let node = vm.node().clone();
+    let remote = erly_symbols::Pid::new(atom("peer@127.0.0.1"), 42, 0, 1);
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+
+    node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+        seen_tx
+            .send(ctx.exit(remote, atom("shutdown")))
+            .expect("report remote capability");
+        Ok(())
+    }))
+    .expect("spawn exit sender");
+
+    let result = seen_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("remote exit operation completes");
+    #[cfg(feature = "beam")]
+    assert_eq!(result, Ok(()));
+    #[cfg(not(feature = "beam"))]
+    assert_eq!(
+        result,
+        Err(dreamvm_messaging::ProcessEffectError::RemoteUnsupported)
+    );
+    drop(vm);
+}
+
+#[test]
+fn thread_self_exit_is_terminal_and_monitors_receive_exact_reasons() {
+    let cases = [
+        (
+            "normal",
+            OwnedTerm::encode(&atom("normal")),
+            OwnedTerm::encode(&atom("normal")),
+        ),
+        (
+            "arbitrary",
+            OwnedTerm::encode(&77_i64),
+            OwnedTerm::encode(&77_i64),
+        ),
+        (
+            "kill",
+            OwnedTerm::encode(&atom("kill")),
+            OwnedTerm::encode(&atom("killed")),
+        ),
+    ];
+
+    for (label, reason, expected) in cases {
+        let vm = vm_with_ceiling(2);
+        let node = vm.node().clone();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let resumed = Arc::new(AtomicBool::new(false));
+        let resumed_in_body = Arc::clone(&resumed);
+        let sender = node
+            .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+                ctx.ready();
+                release_rx.recv().expect("release self exit");
+                let own = ctx.self_pid();
+                ctx.exit(own, reason).expect("self exit is accepted");
+                resumed_in_body.store(true, Ordering::SeqCst);
+                Ok(())
+            }))
+            .expect("spawn self-exiting thread process");
+
+        let sender_pid = sender.pid().clone();
+        let (armed_tx, armed_rx) = std::sync::mpsc::channel();
+        let (down_tx, down_rx) = std::sync::mpsc::channel();
+        node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+            let monitor = ctx.monitor(sender_pid).expect("monitor sender");
+            ctx.ready();
+            armed_tx.send(()).expect("report monitor armed");
+            match ctx.recv::<i64>() {
+                Some(Delivery::Down { mref, reason, .. }) => {
+                    assert_eq!(mref, *monitor.as_ref());
+                    down_tx.send(reason).expect("report exact DOWN reason");
+                }
+                other => panic!("expected sender DOWN, got {other:?}"),
+            }
+            Ok(())
+        }))
+        .expect("spawn thread observer");
+
+        armed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("monitor is armed before self exit");
+        release_tx.send(()).expect("release self exit");
+        let observed = down_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("monitor receives self exit");
+        assert_eq!(
+            observed.borrow().raw(),
+            expected.borrow().raw(),
+            "wrong monitor reason for {label} self exit"
+        );
+        assert!(
+            !resumed.load(Ordering::SeqCst),
+            "thread body resumed after {label} self exit"
+        );
+        drop(vm);
+    }
+}
+
+#[test]
+fn trapping_thread_self_exit_returns_and_delivers_exit() {
+    let vm = vm_with_ceiling(1);
+    let node = vm.node().clone();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+
+    node.spawn_process_blocking(
+        ProcessSpec::thread(move |mut ctx| {
+            let own = ctx.self_pid();
+            ctx.exit(own.clone(), atom("normal"))
+                .expect("trapped self exit is accepted");
+            match ctx.recv::<i64>() {
+                Some(Delivery::Exit { pid, reason }) => {
+                    assert_eq!(pid, own);
+                    let reason: Atom = reason.decode().expect("decode normal reason");
+                    seen_tx
+                        .send(reason.as_str().to_owned())
+                        .expect("report trapped self exit");
+                }
+                other => panic!("expected trapped self EXIT, got {other:?}"),
+            }
+            Ok(())
+        })
+        .trap_exit(true),
+    )
+    .expect("spawn trapping thread process");
+
+    assert_eq!(
+        seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("trapping process receives its own EXIT"),
+        "normal"
     );
     drop(vm);
 }

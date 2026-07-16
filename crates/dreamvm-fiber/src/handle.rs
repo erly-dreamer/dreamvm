@@ -15,7 +15,7 @@
 //! The current surface provides [`self_pid`](Fiber::self_pid),
 //! [`resource_owner`](Fiber::resource_owner),
 //! [`send`](Fiber::send), [`reply`](Fiber::reply), [`link`](Fiber::link),
-//! [`unlink`](Fiber::unlink),
+//! [`unlink`](Fiber::unlink), [`exit`](Fiber::exit),
 //! [`monitor`](Fiber::monitor), [`demonitor`](Fiber::demonitor),
 //! [`start_timer`](Fiber::start_timer), [`send_after`](Fiber::send_after),
 //! [`read_timer`](Fiber::read_timer), [`cancel_timer`](Fiber::cancel_timer),
@@ -641,6 +641,29 @@ impl<'y> Fiber<'y> {
             Resume::EffectDone => Ok(()),
             Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
             other => unreachable!("unlink resumed with {other:?}"),
+        }
+    }
+
+    /// Send an `exit/2`-style signal to `target` with an arbitrary BEAM reason.
+    ///
+    /// A missing local pid is a successful no-op, matching BEAM. `normal` is
+    /// ignored by a different non-trapping process, `kill` is untrappable, and
+    /// a process trapping exits receives [`Delivery::Exit`]. A remote pid uses
+    /// Erlang distribution when available; a native-only runtime returns
+    /// [`ProcessEffectError::RemoteUnsupported`].
+    ///
+    /// This method is a scheduling point. A fatal self-exit tears the fiber
+    /// down at that boundary, so the call does not return to the body.
+    pub fn exit(&mut self, target: Pid, reason: impl Encode) -> Result<(), ProcessEffectError> {
+        channel::record_desire(Desire::Exit {
+            target,
+            reason: encode_owned_to_term(reason),
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::EffectDone => Ok(()),
+            Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
+            other => unreachable!("exit resumed with {other:?}"),
         }
     }
 

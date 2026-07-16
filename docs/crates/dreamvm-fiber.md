@@ -64,6 +64,7 @@ Fiber processes also use off-heap message queues for the same ownership reason.
   local or remote `{Name, Node}`, `global`, and `via` destinations;
 - local and distributed pid `link`, `unlink`, `monitor`, and `demonitor`
   lifecycle effects;
+- direct pid `exit` with an arbitrary BEAM reason;
 - `start_timer`, `send_after`, `read_timer`, and `cancel_timer` for local
   one-shot timers;
 - typed `call` to local or remote pids, local names, and local or remote
@@ -134,6 +135,11 @@ arms one typed OS-signal source; native-only runtimes return
 that cannot deliver. A fiber answers a received call with `Fiber::reply`,
 preserving the fiber pid as the sender for tracing and sequential-trace
 propagation.
+`exit` is a successful no-op for a missing local pid and queues `DOP_EXIT2` for
+a remote pid on a named BEAM runtime. Native-only runtimes report
+`RemoteUnsupported`. A fatal self-exit does not resume the coroutine after its
+scheduling boundary; a trapping self-exit other than `kill` returns and
+delivers the ordinary typed `Exit` message.
 `Node::reply` handles a reply capability that moves into detached work, waits
 for VM ingress capacity, and rejects one received by another VM. An ordinary
 OS thread uses `Node::reply_blocking`.

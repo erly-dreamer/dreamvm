@@ -196,6 +196,13 @@ pub enum Desire {
         /// The peer pid.
         target: ErlPid,
     },
+    /// Send a direct `exit/2` signal to a pid.
+    Exit {
+        /// The process receiving the signal.
+        target: ErlPid,
+        /// The already-encoded exit reason.
+        reason: Term,
+    },
     /// Establish a process monitor under an already-minted ref.
     Monitor {
         /// The target pid.

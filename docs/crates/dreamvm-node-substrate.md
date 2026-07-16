@@ -84,7 +84,12 @@ target lost after validation to the normal linked `noproc` exit path.
 
 `HostOp::TerminateLocal` reclaims a process slot and publishes its exit to links
 and monitors. It is different from `HostOp::Exit`, which sends an exit signal
-that a trapping process may handle. Composite native processes can register a
+that a trapping process may handle. Public process homes attach an optional
+acknowledgement to `Exit`; the scheduler reports acceptance after routing a
+resident or sibling-owned local pid, silently accepts an absent local pid, and
+queues a remote pid as `DOP_EXIT2` only when distribution is available. This
+keeps native-only remote failure typed without changing internal hosts' ordered
+fire-and-forget use. Composite native processes can register a
 `HostExitControl` route so they dispose of owned children before their own
 `DOWN` becomes visible.
 
