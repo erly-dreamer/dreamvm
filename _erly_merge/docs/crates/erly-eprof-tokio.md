@@ -232,10 +232,10 @@ async-specific notes:
 
 ### Out of domain
 
-- **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6).
-  The layer rule prevents `EprofTokioClient` (layer 5) from depending on
-  `erly-node-tokio` (layer 7). Per ADR 0025, Node-bound construction
-  lands as `Node::start_eprof_tokio` on `erly-node-tokio`.
+- **Node-bound construction.** The layer rule prevents
+  `EprofTokioClient` (layer 5) from depending on `erly-node-tokio`
+  (layer 7). Per ADR 0025, Node-bound construction lives as
+  `Node::start_eprof_tokio` on `erly-node-tokio`.
 - **Differential oracle** -- not applicable; this is an adapter
   crate per ADR 0016. The wire-format oracle lives in `erly-eprof`
   and `erly-etf`.
@@ -253,12 +253,11 @@ async-specific notes:
 - **Real-OTP integration tests for the async path.** The blocking
   sibling's `tests/realotp.rs` exercises the same OTP BIFs end-to-end;
   the async path exercises the same wire protocol via the shared
-  `_internals`. Engineering reason: a parallel async integration test
-  requires a tokio runtime around the same OTP test node fixture, which
-  adds infra complexity. The blocking sibling's realotp tests already
-  exercise the gleader bootstrap logic end-to-end (the fprof-tokio
-  crate is the same deferral). Lands when a caller surfaces an
-  async-specific integration scenario.
+  `_internals`. *Engineering reason:* a parallel async integration test
+  requires a tokio runtime around the same OTP test node fixture,
+  which adds infra complexity. The blocking sibling's realotp tests
+  already exercise the gleader bootstrap logic end-to-end (the
+  fprof-tokio crate carries the same deferral).
 - **Configurable temp file path** -- same deferral as the blocking sibling.
 - **Criterion benchmarks.** Per ADR 0015. Trigger: a caller with a
   sustained high-frequency profiling workload.
