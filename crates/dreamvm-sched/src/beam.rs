@@ -247,7 +247,7 @@ pub enum RunResult {
 /// arrives targeting a local pid that is absent.  OTP replies immediately with
 /// `DOP_MONITOR_P_EXIT reason=noproc` (`dist.c:2379-2412`).  The scheduler
 /// cannot reach the wire directly (no socket handle at layer 7); instead it
-/// parks the reply here and the daemon drains it via
+/// parks the reply here and the distribution runtime drains it via
 /// [`Scheduler::take_pending_dist_replies`] once per loop iteration.
 ///
 /// # OTP citation
@@ -2051,13 +2051,13 @@ impl Scheduler {
 
     /// Drain pending `DOP_MONITOR_P_EXIT(noproc)` replies.
     ///
-    /// The daemon calls this once per loop iteration after the BEAM batch and
-    /// before the inbound poll, then routes each [`NoprocReply`] through
+    /// The scheduler's distribution service calls this after each BEAM batch,
+    /// then routes each [`NoprocReply`] through
     /// `DreamNode::send_monitor_p_exit_noproc` to send the wire-level reply
     /// back to the peer.
     ///
-    /// Returns an empty `Vec` between iterations (the scheduler accumulates
-    /// replies during [`Self::apply_dist_events`]; the daemon drains them all).
+    /// Returns an empty `Vec` between iterations. A worker publishes the batch
+    /// to the primary connection owner through its ordered distribution FIFO.
     pub fn take_pending_dist_replies(&mut self) -> Vec<NoprocReply> {
         std::mem::take(&mut self.io.pending_dist_replies)
     }
@@ -4985,11 +4985,12 @@ mod tests {
     }
 
     /// `apply_dist_events` with `DistEvent::MonitorP` to a dead pid pushes a
-    /// `NoprocReply` onto `pending_dist_replies` (Q1, chunk 4a).
+    /// `NoprocReply` onto `pending_dist_replies`.
     ///
     /// OTP replies immediately with `DOP_MONITOR_P_EXIT reason=noproc` when the
     /// target pid is absent (`dist.c:2379-2412`).  The scheduler cannot reach
-    /// the wire directly; it parks the reply for the daemon to flush.
+    /// the wire directly; it parks the reply for the distribution runtime to
+    /// flush.
     #[test]
     fn apply_monitor_p_dead_target_pushes_noproc_reply() {
         use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
@@ -5016,7 +5017,7 @@ mod tests {
             "MonitorP to dead pid must not produce a wakeup"
         );
 
-        // A NoprocReply must be parked for the daemon to flush.
+        // A NoprocReply must be parked for the distribution runtime to flush.
         let replies = sched.take_pending_dist_replies();
         assert_eq!(
             replies.len(),

@@ -139,7 +139,7 @@ pub struct SchedulerIo {
     /// sans-IO per ADR 0002; the registry holds only a type-erased `Fn()`.
     pub socket_delivery_notify: Arc<tokio::sync::Notify>,
 
-    /// Pending `DOP_MONITOR_P_EXIT(noproc)` replies (Q1, chunk 4a).
+    /// Pending `DOP_MONITOR_P_EXIT(noproc)` replies.
     ///
     /// Accumulated by `Scheduler::apply_dist_events` when a
     /// `DistEvent::MonitorP` arrives for a non-existent local pid. OTP
@@ -147,9 +147,10 @@ pub struct SchedulerIo {
     /// resolves to `{'DOWN', Ref, process, Pid, noproc}` instead of hanging.
     ///
     /// The scheduler cannot write to the wire (no socket handle at layer 7);
-    /// the daemon drains this queue once per loop iteration via
+    /// its distribution service drains this queue once per loop iteration via
     /// `Scheduler::take_pending_dist_replies` and routes each entry through
-    /// `DreamNode::send_monitor_p_exit_noproc`.
+    /// `DreamNode::send_monitor_p_exit_noproc`. Worker services publish the
+    /// same batch to the primary connection owner.
     pub pending_dist_replies: Vec<NoprocReply>,
 
     /// Pending halt code from `init:stop/{0,1}` or `init:reboot/0`.

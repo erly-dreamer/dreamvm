@@ -15,7 +15,7 @@ use dreamvm_process::{
     PendingDistSpawnLink, PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
 };
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient};
-use dreamvm_sched::{RunResult, Scheduler};
+use dreamvm_sched::{NoprocReply, RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Term};
 use erly_symbols::NodeName;
 
@@ -58,7 +58,9 @@ pub(crate) enum DetachedDistSpawnLinkOutcome {
 /// link and monitor setup precede ordinary sends, relationship teardown follows
 /// them, and link-death fanout precedes unlink. Keeping the operations on one
 /// FIFO prevents separate worker channels from reordering a same-cycle
-/// link/send/exit/unlink sequence at the coordinator.
+/// link/send/exit/unlink sequence at the coordinator. Scheduler-local monitor
+/// setup failures use the same FIFO so their wire replies are not stranded on
+/// a sibling worker.
 pub(crate) enum WorkerDistOp {
     Links(Vec<PendingDistLink>),
     Monitors(Vec<PendingDistMonitor>),
@@ -71,6 +73,7 @@ pub(crate) enum WorkerDistOp {
     RelationshipNoprocs(Vec<PendingDistRelationshipNoproc>),
     LinkExits(Vec<PendingDistLinkExit>),
     Unlinks(Vec<PendingDistUnlink>),
+    NoprocReplies(Vec<NoprocReply>),
 }
 
 pub(crate) fn detach_dist_spawn_links(
@@ -977,6 +980,11 @@ pub(crate) async fn flush_dist_unlinks(node: &mut DreamNode, pending: Vec<Pendin
 /// am_noproc)` -- the watched-dead branch of the inbound `DOP_MONITOR_P` handler.
 async fn flush_pending_dist_noproc_replies(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let pending = scheduler.take_pending_dist_replies();
+    flush_dist_noproc_replies(node, pending).await;
+}
+
+/// Send immediate inbound-monitor failures collected from any scheduler.
+pub(crate) async fn flush_dist_noproc_replies(node: &mut DreamNode, pending: Vec<NoprocReply>) {
     if pending.is_empty() {
         return;
     }

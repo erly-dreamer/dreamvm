@@ -98,9 +98,12 @@ link, process-monitor, and distributed-spawn operations pin their process owner
 until the worker publishes them, preserving lifecycle order across migration.
 Spawn requests, replies, link reconciliation, abandonment, failure, and
 disconnect resolution use the same coordinator FIFO. Inbound registered-name
-binding and queued relationship failures are worker-aware as well. The
-remaining node lifecycle fanout and the full two-worker compatibility battery
-still precede removal of the public guard.
+binding, queued relationship failures, and immediate monitor `noproc` replies
+are worker-aware as well. On node-down, connection-owned links and monitors
+return through migration-aware targeted events, while every scheduler cleans
+up its pending state and notifies its own node observers. Node-up observer
+fanout and the full two-worker compatibility battery still precede removal of
+the public guard.
 
 `NamedNodeConfig` is deliberately an infallible value builder. Validation and
 resource acquisition happen together at `Vm::start`, so embedders have one
@@ -288,6 +291,11 @@ When a peer disappears, node-down handling queues:
 - removal of inbound monitor relationships owned by the dead connection; and
 - node-down messages for `monitor_nodes` subscribers.
 
+Connection-owned process relationships are routed by pid and re-check the
+current scheduler owner before delivery. A separate shard event retires each
+scheduler's unpublished state and visits its local node observers. Off-VM
+channel completions remain primary-owned and run once.
+
 Inbound registered-name monitors are resolved once by the scheduler against
 the VM-wide name registry. Their ref-to-selected-pid binding is shared across
 scheduler tables while the connection remains coordinator-owned. A later
@@ -376,6 +384,8 @@ Integration tests cover:
 - remote spawn reply monitor wiring;
 - worker-owned distributed-spawn success, failure, link/monitor teardown,
   abandonment, and disconnect cleanup;
+- worker-owned node-down link exits, monitor downs, node-observer messages,
+  and immediate monitor `noproc` replies;
 - distribution queue backpressure;
 - `pg` cross-node convergence; and
 - listener drain behavior.

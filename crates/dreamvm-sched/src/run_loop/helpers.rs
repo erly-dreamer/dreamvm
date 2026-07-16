@@ -154,15 +154,13 @@ pub(super) fn max_heap_size_do_kill(
     true
 }
 
-// ---------------------------------------------------------------------------
-// apply_dist_events helpers (task #5 chunk 2)
-// ---------------------------------------------------------------------------
+// Distribution-event helpers.
 
 /// Convert a DREAM `Term` carrying an exit reason to `ExitReason`.
 ///
 /// Mirrors `dreamvm_distribution::router::etf_term_to_exit_reason` but
-/// operates on an already-decoded DREAM `Term` (the Q5 resolution: raw
-/// `Term` in `DistEvent` avoids pulling `dreamvm-process` into layer 5).
+/// operates on an already-decoded DREAM `Term`. Keeping a raw `Term` in
+/// `DistEvent` avoids pulling `dreamvm-process` into the resources layer.
 /// Used by `Scheduler::apply_dist_events` when processing `DistEvent::Exit`.
 ///
 /// Delegates to [`ExitReason::from_exit_term`] so the kill/normal-sentinel
@@ -438,13 +436,13 @@ pub(super) fn check_long_msgq(
 /// Build `{monitor, SusPid, busy_port|busy_dist_port, Port}` for the busy-port
 /// back-pressure signals.
 ///
-/// The `busy_port` arm is wired live (chunk 3): `run_one` drains
+/// The `busy_port` arm is live: `run_one` drains
 /// `PortTable::take_busy_suspends()` each slot and, when `system_monitor` has
 /// the `busy_port` flag, calls this helper to build the message for every
 /// sender that suspended on a busy port and delivers it to the monitor process
 /// -- matching OTP's `erts_suspend` -> `monitor_busy_port` trigger
 /// (`erl_process.c:9396`). The `busy_dist_port` arm (`dist = true`) is not yet
-/// wired: DREAM has no distribution-port output-queue back-pressure (chunks 4-5),
+/// wired: DREAM has no distribution-port output-queue back-pressure,
 /// so nothing fires it. The option (`busy_port` / `busy_dist_port`) is parsed
 /// and round-tripped by `system_monitor/2` so a `.beam` that sets it does not
 /// badarg; the snapshot flags (`busy_port` / `busy_dist_port`) gate this helper.
@@ -491,14 +489,6 @@ pub(super) fn deliver_monitor_msg(table: &mut ProcessTable, mon_pid: &ErlPid, ms
     table.send(mon_pid, msg);
 }
 
-// ---------------------------------------------------------------------------
-// apply_dist_events helpers (task #5 chunk 3b) -- NodeUp / NodeDown delivery
-// ---------------------------------------------------------------------------
-
-/// Deliver `{nodeup, Node}` / `{nodeup, Node, [{node_type, visible}]}` to every
-/// `monitor_nodes` subscriber in `table`.
-///
-/// Mirrors the deleted `DreamNode::drain_pending_nodeups` (chunk 3b): the
 /// Collect the elements of a proper list `Term` into a `Vec<Term>`.
 ///
 /// Used by `apply_dist_events` SpawnRequest arm to extract the arg list
@@ -519,8 +509,11 @@ pub(super) fn collect_list_terms(term: &Term) -> Vec<Term> {
     out
 }
 
-/// node coordinator now pushes `DistEvent::NodeUp` when a peer joins, and
-/// the scheduler delivers subscriber messages at slot entry.
+/// Deliver node-up messages to every `monitor_nodes` subscriber in `table`.
+///
+/// The node coordinator pushes `DistEvent::NodeUp` when a peer joins, and the
+/// scheduler delivers either `{nodeup, Node}` or `{nodeup, Node, Info}` at slot
+/// entry according to each subscription's options.
 ///
 /// Subscriber shapes are honoured per OTP's emitter
 /// (`dist.c::send_nodes_mon_msgs`):
@@ -685,10 +678,10 @@ pub(super) fn apply_nodeup_to_subscribers(
 /// `{nodedown, Node}` messages (monitor_nodes subscribers) to the local
 /// `ProcessTable` when a remote node goes down.
 ///
-/// Mirrors the deleted `DreamNode::nodedown_fanout` +
-/// `DreamNode::deliver_nodedown_to_subscribers` (chunk 3b): the node
-/// coordinator now pushes `DistEvent::NodeDown` when a peer drops, and the
-/// scheduler applies all three deliveries at slot entry.
+/// The node coordinator pushes `DistEvent::NodeDown` when a peer drops. The
+/// primary scheduler routes connection-owned relationships by pid, while this
+/// helper handles each scheduler's table-local backstops, pending state, and
+/// subscribers at slot entry.
 ///
 /// OTP citation: `erts/emulator/beam/dist.c::erts_do_net_exits`;
 /// `lib/kernel/src/net_kernel.erl` nodedown subscriber fan-out.
@@ -701,7 +694,7 @@ pub(super) fn apply_nodedown_to_table(
     cause: dreamvm_resources::DistInboxNodeDownCause,
     is_hidden: bool,
     notify_node_observers: bool,
-    link_pairs: Vec<(dreamvm_term::Pid, dreamvm_term::Pid)>,
+    connection_link_pairs: &[(dreamvm_term::Pid, dreamvm_term::Pid)],
     local_monitors: Vec<(DistMonitorRecipient, dreamvm_term::Ref, DistMonitorObject)>,
     table: &mut ProcessTable,
     atom_table: &AtomTable,
@@ -720,16 +713,22 @@ pub(super) fn apply_nodedown_to_table(
     };
     let reason_atom = Term::atom_indexed(reason_idx);
 
-    // 1. Links -> Signal::Exit { reason: noconnection, link_exit: true }.
-    // Include process-owned links that were confirmed by a spawn reply in this
-    // same inbox batch but had not yet reached connection bookkeeping when the
-    // nodedown snapshot was taken.
-    let mut links: std::collections::HashSet<_> = link_pairs
-        .into_iter()
-        .map(|(local, remote)| (local.into_inner(), remote.into_inner()))
+    // 1. Process-owned link backstops not present in the connection snapshot.
+    //
+    // The primary scheduler routes every snapshot entry as a pid-targeted Exit
+    // before invoking this helper. Keep only links confirmed process-side (for
+    // example by a spawn reply) before coordinator bookkeeping observed them.
+    // Passing the shared snapshot to every shard prevents a duplicate linked
+    // exit while preserving that narrow race backstop.
+    let connection_links: std::collections::HashSet<_> = connection_link_pairs
+        .iter()
+        .map(|(local, remote)| (local.inner().clone(), remote.inner().clone()))
         .collect();
-    links.extend(table.remote_link_pairs(node.as_str()));
-    for (key, remote_pid) in links {
+    for (key, remote_pid) in table
+        .remote_link_pairs(node.as_str())
+        .into_iter()
+        .filter(|pair| !connection_links.contains(pair))
+    {
         // `local_pid` / `remote_pid` are `dreamvm_term::Pid` wrappers; `.into_inner()`
         // unwraps to `erly_symbols::Pid` which is the ProcessTable key type.
         let signal = Signal::Exit {
@@ -777,11 +776,11 @@ pub(super) fn apply_nodedown_to_table(
         }
     }
 
-    // 2.5. Stale PendingDistMonitor entries for the dead node (Option B).
+    // 2.5. Stale PendingDistMonitor entries for the dead node.
     //
     // `bif_monitor_2` pushes a `PendingDistMonitor` when the target pid lives
-    // on a remote node; the daemon's `flush_pending_dist_monitors` drains it
-    // one loop iteration later and calls `send_monitor_p` on the current
+    // on a remote node; the distribution runtime drains it one loop iteration
+    // later and calls `send_monitor_p` on the current
     // connection. If the target node dropped AND reconnected between queue-time
     // and drain-time, `flush_pending_dist_monitors` would call `send_monitor_p`
     // on the NEW (fresh) connection. The new connection has no `monitors_in`

@@ -335,6 +335,9 @@ impl DistributionRuntime {
                 WorkerDistOp::Unlinks(batch) => {
                     crate::driver::flush_dist_unlinks(&mut self.node, batch).await;
                 }
+                WorkerDistOp::NoprocReplies(batch) => {
+                    crate::driver::flush_dist_noproc_replies(&mut self.node, batch).await;
+                }
             }
         }
     }
@@ -470,6 +473,14 @@ impl DistributionWorkerRuntime {
             published |= self.ops.send(WorkerDistOp::Unlinks(unlinks)).is_ok();
         }
 
+        let noproc_replies = scheduler.take_pending_dist_replies();
+        if !noproc_replies.is_empty() {
+            published |= self
+                .ops
+                .send(WorkerDistOp::NoprocReplies(noproc_replies))
+                .is_ok();
+        }
+
         if published && let Some(notify) = &self.coordinator_notify {
             notify.notify_one();
         }
@@ -519,6 +530,7 @@ mod tests {
         DistSpawnLinkOutcome, ExitReason, PendingDistMonitor, PendingDistRelationshipNoproc,
         PendingDistSpawnLink, PendingDistSpawnReply, PendingDistSpawnRequest, SpawnOpts,
     };
+    use dreamvm_resources::DistEvent;
     use dreamvm_sched::Scheduler;
     use dreamvm_term::{OffHeapTerm, Term};
     use erly_symbols::{Atom, NodeName, Pid, Ref};
@@ -633,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_publishes_spawn_lifecycle_in_coordinator_order() {
+    fn worker_publishes_spawn_and_noproc_lifecycle_in_coordinator_order() {
         let mut scheduler =
             Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new());
         let peer = NodeName::parse("peer@host").unwrap();
@@ -676,6 +688,11 @@ mod tests {
                 child,
                 outcome: DistSpawnLinkOutcome::Exit(Term::atom(Atom::known("abandoned"))),
             });
+        scheduler.apply_dist_events(vec![DistEvent::MonitorP {
+            to: dreamvm_term::Pid::new(Pid::new("dream@host".parse().unwrap(), 88, 0, 0)),
+            ref_: dreamvm_term::Ref::new(Ref::new("peer@host".parse().unwrap(), 1, &[91]).unwrap()),
+            by: dreamvm_term::Pid::new(Pid::new("peer@host".parse().unwrap(), 9, 0, 1)),
+        }]);
 
         let (ops, queued) = mpsc::channel();
         let mut worker = DistributionWorkerRuntime {
@@ -700,6 +717,10 @@ mod tests {
             panic!("spawn link reconciliation must follow its reply");
         };
         assert_eq!(entries.len(), 1);
+        assert!(matches!(
+            queued.recv_timeout(Duration::from_secs(1)).unwrap(),
+            WorkerDistOp::NoprocReplies(_)
+        ));
         assert!(queued.try_recv().is_err());
     }
 }

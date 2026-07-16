@@ -62,9 +62,11 @@ ADR 0029 owns the architecture. Task guides live in
   distribution runtime before adding policy. Worker-owned inbound registered-
   name monitor setup, ref-keyed teardown, exit, and disconnect cleanup are now
   covered. Distributed-spawn requests, replies, relationships, abandonment,
-  failure, and disconnect resolution are also worker-aware; scheduler-local
-  node-down relationship and observer fanout remains. The policy layer should
-  own seeds, reconnect backoff, membership
+  failure, and disconnect resolution are also worker-aware. Node-down links,
+  local-origin monitors, pending scheduler state, and node observers now fan
+  out across the scheduler set without duplicating off-VM completion. Node-up
+  observer fanout and the final two-worker compatibility battery remain. The
+  policy layer should own seeds, reconnect backoff, membership
   changes, rolling replacement, and application-aware migration; do not bake
   one deployment topology into the VM-local runtime. Fixed local clusters
   remain the narrow in-process composition.

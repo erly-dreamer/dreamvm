@@ -48,13 +48,14 @@ accept the monitor signal. Distributed-spawn requests and replies now follow
 the same FIFO. Reply application returns to the requester's current owner;
 successful link reconciliation detaches cross-thread exit reasons, and
 failure, abandonment, child teardown, and peer disconnect have real
-scheduler-2 coverage. Route the remaining pid-targeted
-inbound work through the migration-stable process producer, not pid modulo or a
-one-time home lookup. Fan node-wide disconnect cleanup across
-scheduler-owned state while applying off-VM channel completion once. Keep the
-typed rejection until the full send/name/link/monitor/demonitor/spawn-reply/
-node-down/shutdown battery passes in a real two-worker named node. The public
-`SchedulerTopology` shape does not need to change.
+scheduler-2 coverage. Node-down connection relationships now return as
+migration-aware pid-targeted events; every shard retires its pending state and
+notifies its own node observers, while off-VM completion runs once. The sole
+scheduler-owned monitor `noproc` reply queue also publishes through the worker
+FIFO. Keep the typed rejection until node-up observer routing and the full
+send/name/link/monitor/demonitor/spawn-reply/node-down/shutdown battery pass in
+a real two-worker named node. The public `SchedulerTopology` shape does not
+need to change.
 
 Native-only `Vm` deliberately has no scheduler-topology builder. Its
 `ProcessKernel` has no sibling ownership or work-distribution mechanism, while

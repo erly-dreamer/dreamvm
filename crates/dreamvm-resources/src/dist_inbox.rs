@@ -33,8 +33,8 @@
 //!   OTP `nodedown_reason` atom); they are reproduced here by value.
 //!
 //! [`DistInboxRouter`] routes targeted events to a scheduler shard. `NodeDown`
-//! always fans out to every shard because each scheduler must process the
-//! resulting node-down signals.
+//! keeps its connection snapshot on the primary shard and sends a lightweight
+//! [`DistEvent::NodeDownShard`] to every sibling for scheduler-local cleanup.
 //!
 //! # Sans-IO
 //!
@@ -604,16 +604,26 @@ pub enum DistEvent {
         monitor: bool,
     },
 
-    /// A peer disconnected while scheduler-local distributed-spawn requests
-    /// may still be waiting for replies on this shard.
+    /// Scheduler-local half of a node-down cleanup.
     ///
-    /// The primary scheduler derives this from [`Self::NodeDown`] and fans it
-    /// out to sibling shards. It is intentionally limited to spawn state; the
-    /// remaining link, monitor, and node-observer fan-out retains its own
-    /// connection snapshot and broader node-down protocol.
-    SpawnNodeDown {
-        /// The peer whose outstanding spawn requests can no longer reply.
+    /// The primary scheduler derives this from [`Self::NodeDown`] after routing
+    /// the connection's link and monitor snapshot as pid-targeted events. Every
+    /// shard uses it to retire unpublished work, resolve distributed-spawn
+    /// requests, clean up process-owned link backstops, and notify its own
+    /// `monitor_nodes` subscribers. The shared link snapshot prevents that
+    /// backstop from duplicating relationships already routed by the primary.
+    NodeDownShard {
+        /// The peer whose scheduler-owned state can no longer complete.
         node: NodeName,
+        /// The disconnect cause used for process exits and observer messages.
+        cause: DistInboxNodeDownCause,
+        /// Whether the disconnected peer was hidden.
+        is_hidden: bool,
+        /// Whether this was an observable node departure rather than a
+        /// physical-connection replacement.
+        notify_node_observers: bool,
+        /// Connection-owned links already routed as targeted exit events.
+        connection_links: Arc<[(ErlPid, ErlPid)]>,
     },
 
     /// A local process crossed a peer's `+zdbbl` distribution output-queue busy
@@ -752,7 +762,7 @@ impl DistEvent {
             | Self::DemonitorPName { .. }
             | Self::AliasSend { .. }
             | Self::SpawnRequest { .. }
-            | Self::SpawnNodeDown { .. }
+            | Self::NodeDownShard { .. }
             | Self::ResumeDistSenders { .. }
             | Self::NodeDown { .. } => None,
         }
@@ -897,9 +907,10 @@ impl DistInboxReceiver {
 /// Routes dist events to per-scheduler [`DistInboxSender`] shards.
 ///
 /// Targeted events currently enter the first shard. [`DistEvent::NodeDown`]
-/// fans out to every shard so each scheduler can clean up its affected state.
-/// Channel-alias monitor completions are node-wide rather than process-owned,
-/// so only the first shard receives those entries.
+/// retains its connection snapshot on that shard and sends
+/// [`DistEvent::NodeDownShard`] to every sibling. The primary scheduler turns
+/// connection-owned relationships into migration-aware targeted events;
+/// channel-alias completion remains primary-owned.
 pub struct DistInboxRouter {
     shards: Vec<DistInboxSender>,
 }
@@ -920,10 +931,8 @@ impl DistInboxRouter {
     /// Route one event to the appropriate shard.
     ///
     /// Targeted events currently go to `shards[0]`.
-    /// [`DistEvent::NodeDown`] is an exception: it is cloned and pushed
-    /// to every shard so all schedulers process the process-owned fan-out.
-    /// Off-VM channel recipients stay on shard 0, where host operations and
-    /// other channel-alias events are applied.
+    /// [`DistEvent::NodeDown`] is an exception: the complete event stays on
+    /// shard 0 and every sibling receives a [`DistEvent::NodeDownShard`].
     pub fn route(&self, event: DistEvent) {
         if let DistEvent::NodeDown {
             node,
@@ -931,26 +940,19 @@ impl DistInboxRouter {
             is_hidden,
             notify_node_observers,
             link_pairs,
-            local_monitors,
+            ..
         } = &event
         {
-            let process_only = DistEvent::NodeDown {
+            let shard_event = DistEvent::NodeDownShard {
                 node: node.clone(),
                 cause: *cause,
                 is_hidden: *is_hidden,
                 notify_node_observers: *notify_node_observers,
-                link_pairs: link_pairs.clone(),
-                local_monitors: local_monitors
-                    .iter()
-                    .filter(|(recipient, _, _)| {
-                        matches!(recipient, DistMonitorRecipient::Process(_))
-                    })
-                    .cloned()
-                    .collect(),
+                connection_links: Arc::from(link_pairs.clone()),
             };
             self.shards[0].push(event);
             for shard in self.shards.iter().skip(1) {
-                shard.push(process_only.clone());
+                shard.push(shard_event.clone());
             }
         } else {
             self.shards[0].push(event);
@@ -1078,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn router_keeps_channel_nodedown_completion_on_shard_zero() {
+    fn router_keeps_the_connection_snapshot_on_shard_zero() {
         let (tx1, rx1) = DistInbox::new();
         let (tx2, rx2) = DistInbox::new();
         let router = DistInboxRouter::new(vec![tx1, tx2]);
@@ -1110,14 +1112,15 @@ mod tests {
         };
         assert_eq!(local_monitors.len(), 2);
         let sibling = rx2.drain();
-        let [DistEvent::NodeDown { local_monitors, .. }] = sibling.as_slice() else {
-            panic!("shard 1 must receive one NodeDown")
+        let [
+            DistEvent::NodeDownShard {
+                connection_links, ..
+            },
+        ] = sibling.as_slice()
+        else {
+            panic!("shard 1 must receive one NodeDownShard")
         };
-        assert_eq!(local_monitors.len(), 1);
-        assert!(matches!(
-            local_monitors[0].0,
-            DistMonitorRecipient::Process(_)
-        ));
+        assert!(connection_links.is_empty());
     }
 
     /// Flooding past the soft cap keeps the depth metric honest: the high-water

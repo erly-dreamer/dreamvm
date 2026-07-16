@@ -4939,16 +4939,65 @@ impl Scheduler {
                     link_pairs,
                     local_monitors,
                 } => {
-                    // Spawn reply state follows its requester across scheduler
-                    // shards, while the connection's NodeDown snapshot enters
-                    // through the primary scheduler. Resolve that process-owned
-                    // state on every sibling without duplicating the broader
-                    // link/monitor/observer fan-out below.
+                    // OTP schedules each connection-owned link and monitor
+                    // completion to the process that owns it. Preserve the same
+                    // shape across DREAM's scheduler shards: targeted events
+                    // re-resolve residency at every receiver, while one shard
+                    // event handles table-local pending state and node observers.
+                    let connection_links: Arc<[(DreamPid, DreamPid)]> = Arc::from(link_pairs);
+                    let reason = self
+                        .env
+                        .atom_table
+                        .intern(cause.exit_reason_atom())
+                        .ok()
+                        .map(Term::atom_indexed)
+                        .map(|reason| dreamvm_term::OffHeapTerm::detach(&reason));
+                    let mut relationship_events = Vec::with_capacity(
+                        connection_links.len().saturating_add(local_monitors.len()),
+                    );
+                    if let Some(reason) = reason.as_ref() {
+                        relationship_events.extend(connection_links.iter().map(
+                            |(local, remote)| DistEvent::Exit {
+                                to: local.clone(),
+                                from: remote.clone(),
+                                reason: reason.clone(),
+                                link_exit: true,
+                                trace_token: None,
+                            },
+                        ));
+                    }
+                    let mut channel_monitors = Vec::new();
+                    for (recipient, ref_, object) in local_monitors {
+                        match (recipient, reason.as_ref()) {
+                            (recipient @ DistMonitorRecipient::Process(_), Some(reason)) => {
+                                relationship_events.push(DistEvent::MonitorPExit {
+                                    recipient,
+                                    ref_,
+                                    from: object,
+                                    reason: reason.clone(),
+                                });
+                            }
+                            (DistMonitorRecipient::Process(_), None) => {}
+                            (recipient @ DistMonitorRecipient::ChannelAlias, _) => {
+                                channel_monitors.push((recipient, ref_, object));
+                            }
+                        }
+                    }
+                    if !relationship_events.is_empty() {
+                        self.apply_dist_events(relationship_events);
+                    }
+
                     if self.kernel.table.scheduler_home() == Some(0)
                         && let Some(routes) = self.io.dist_inbox_routes.as_ref()
                     {
                         for (destination, notify) in routes.iter().skip(1) {
-                            destination.push(DistEvent::SpawnNodeDown { node: node.clone() });
+                            destination.push(DistEvent::NodeDownShard {
+                                node: node.clone(),
+                                cause,
+                                is_hidden,
+                                notify_node_observers,
+                                connection_links: Arc::clone(&connection_links),
+                            });
                             notify.notify_one();
                         }
                     }
@@ -4969,8 +5018,8 @@ impl Scheduler {
                         cause,
                         is_hidden,
                         notify_node_observers,
-                        link_pairs,
-                        local_monitors,
+                        &connection_links,
+                        channel_monitors,
                         &mut self.kernel.table,
                         &self.env.atom_table,
                     );
@@ -5130,9 +5179,23 @@ impl Scheduler {
                     }
                 }
 
-                DistEvent::SpawnNodeDown { node } => {
-                    self.kernel.table.drop_dist_spawn_cleanup_for_node(&node);
-                    self.kernel.table.resolve_dist_spawn_nodedown(&node);
+                DistEvent::NodeDownShard {
+                    node,
+                    cause,
+                    is_hidden,
+                    notify_node_observers,
+                    connection_links,
+                } => {
+                    apply_nodedown_to_table(
+                        &node,
+                        cause,
+                        is_hidden,
+                        notify_node_observers,
+                        &connection_links,
+                        Vec::new(),
+                        &mut self.kernel.table,
+                        &self.env.atom_table,
+                    );
                 }
 
                 DistEvent::BusyDistPort { sus_pid, dist_port } => {
