@@ -268,12 +268,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linking_tokenboard_publishes_only_its_declared_native_surface() {
+    fn linking_tokenboard_adds_only_its_declared_native_surface() {
         let mut child_types: Vec<_> = inventory::iter::<dreamvm_host_runtime::NativeChildType>()
             .map(|registration| registration.name)
             .collect();
         child_types.sort_unstable();
-        assert_eq!(child_types, ["doc_watcher", "pool_manager"]);
+        assert_eq!(
+            child_types,
+            [
+                "doc_watcher",
+                "dreamvm_os_mon_cpu_sup",
+                "dreamvm_os_mon_disksup",
+                "dreamvm_os_mon_memsup",
+                "pool_manager",
+            ],
+            "Tokenboard may add its declared child types to DREAM's platform services"
+        );
 
         let mut bifs: Vec<_> = inventory::iter::<dreamvm_error::BifRegistration>()
             .filter(|registration| registration.module == "Elixir.ExTokenize")
