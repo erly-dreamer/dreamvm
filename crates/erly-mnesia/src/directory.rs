@@ -196,13 +196,10 @@ impl TableView {
     ///
     /// Ordering: `set` / `bag` return records in a deterministic
     /// first-seen order (mnesia's hash storage leaves intra-table
-    /// order unspecified). `ordered_set` records are *not* yet sorted
-    /// by key term order -- that awaits an oracle-backed
-    /// `erly_etf::compare_terms` (Erlang standard term order is a
-    /// substantial feature in its own right, and a hand-rolled
-    /// comparator here would be a subtly-wrong-comparator risk). Until
-    /// then `ordered_set` shares the `set` first-seen order; the
-    /// key-sort becomes a small follow-on once the comparator lands.
+    /// order unspecified). `ordered_set` records are sorted by key in
+    /// Erlang standard term order, via the canonical
+    /// `erly_etf::compare_terms` comparator (oracle-backed against OTP
+    /// 29), matching mnesia's ordered-set traversal order.
     pub fn current_state(&self) -> Vec<Term> {
         match self {
             TableView::DiscCopies {
@@ -235,7 +232,8 @@ fn record_key(record: &Term) -> Term {
 fn fold_disc_copies(table_type: TableType, records: &[Term], ops: &[DclOp]) -> Vec<Term> {
     // A working list seeded from the DCD snapshot, mutated by each op
     // in on-disk order. A Vec (rather than a keyed map) preserves the
-    // deterministic first-seen order the current-state view promises.
+    // deterministic first-seen order the current-state view promises
+    // for `set` / `bag`; `ordered_set` is re-sorted by key below.
     let mut working: Vec<Term> = records.to_vec();
     for op in ops {
         match op {
@@ -274,6 +272,14 @@ fn fold_disc_copies(table_type: TableType, records: &[Term], ops: &[DclOp]) -> V
                 ..
             } => apply_update_counter(&mut working, key, record_name, *increment),
         }
+    }
+    // `ordered_set` traverses records in Erlang standard term order of
+    // the key (keypos 2, 0-based index 1), via the canonical
+    // `erly_etf::compare_terms`. `set` / `bag` carry no order guarantee
+    // and keep the first-seen fold order. A well-formed ordered_set
+    // holds one record per key, so the key sort needs no tie-break.
+    if matches!(table_type, TableType::OrderedSet) {
+        working.sort_by(|a, b| erly_etf::compare_terms(&record_key(a), &record_key(b)));
     }
     working
 }

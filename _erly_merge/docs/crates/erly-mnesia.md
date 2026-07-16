@@ -745,23 +745,6 @@ missing file is interpreted as "no pending replay ops".
   committed backend module, there is no oracle to test a
   reader against. Candidates: `mnesia_rocksdb`,
   `mnesia_eleveldb`.
-- **Ordered-set key ordering in `current_state`.** The
-  committed-snapshot fold ([`TableView::current_state`], in
-  Scope) returns `set` and `bag` records in deterministic
-  first-seen order, which mnesia's hash storage leaves
-  unspecified. `ordered_set` records *should* be sorted by key
-  in Erlang standard term order, but v0.1 returns them in the
-  same first-seen order. *Engineering reason:* a correct Erlang
-  term-order comparator (`number < atom < reference < fun <
-  port < pid < tuple < map < nil < list < bitstring`, numbers
-  by value) is a substantial oracle-backed feature in its own
-  right, slated to land as `erly_etf::compare_terms`. Hand-
-  rolling a comparator here would be a subtly-wrong-comparator
-  risk (the resilience discipline). Once the canonical
-  comparator ships, the `ordered_set` branch gains a one-line
-  key sort. Membership and per-record content are already
-  correct and differentially covered; only the intra-table
-  ordering is deferred.
 - **Parse the schema row's `frag_properties` and
   `user_properties` deeply.** v0.1 surfaces these (with `snmp`
   and `storage_properties`) as typed fields holding the raw
@@ -843,9 +826,12 @@ missing file is interpreted as "no pending replay ops".
   semantics. `disc_only_copies` returns its stored objects
   directly; `ram_copies` / `external_copies` return empty. The
   raw `records` / `ops` stay available for audit-trail callers.
+  `ordered_set` records are returned sorted by key in Erlang
+  standard term order via the canonical `erly_etf::compare_terms`
+  comparator; `set` / `bag` keep deterministic first-seen order
+  (mnesia leaves their intra-table order unspecified).
   Differentially covered against OTP via
-  `oracle_matches_every_fixture`. (Ordered-set key ordering is
-  deferred -- see Deferred.)
+  `oracle_matches_every_fixture`.
 - Real-fixture corpus: at minimum five committed mnesia
   directories under `crates/erly-mnesia/tests/fixtures/`:
   - **schema-only/**: a directory with `schema.DAT` only,
@@ -973,10 +959,9 @@ Layer 3 composition crate. Per-file parsers are sans-io
    semantics (the OTP-faithful `mnesia:dirty_match_object`
    shape), and is differentially covered against OTP 29. The
    raw `records` / `ops` fields stay for audit-trail callers.
-   The one remaining piece -- sorting `ordered_set` output by
-   key in Erlang term order -- awaits the oracle-backed
-   `erly_etf::compare_terms`; see the *Ordered-set key ordering
-   in `current_state`* deferred entry.
+   `ordered_set` output is sorted by key in Erlang term order
+   via the canonical `erly_etf::compare_terms`; `set` / `bag`
+   keep first-seen order.
 2. **Streaming per-table reads.** v0.1 returns
    `Vec<erly_etf::Term>` and `Vec<DclOp>` for `DiscCopies` --
    eagerly materialised. A streaming variant (`Iterator` over

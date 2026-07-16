@@ -313,11 +313,12 @@ fn fold_bag_delete_object_keeps_other_same_key_object() {
     assert!(!result.contains(&obj_a), "the delete_object target is gone");
 }
 
-// ordered_set: out-of-order writes fold to the full membership. Key
-// ordering is deferred pending an oracle-backed
-// `erly_etf::compare_terms`, so this asserts content, not key order.
+// ordered_set: out-of-order writes fold to the full membership,
+// re-sorted by key in Erlang standard term order via the canonical
+// `erly_etf::compare_terms`. Keys are written 3, 1, 2; the current-
+// state view returns them 1, 2, 3.
 #[test]
-fn fold_ordered_set_folds_all_writes() {
+fn fold_ordered_set_sorts_by_key() {
     let records: Vec<Term> = vec![];
     let ops = vec![
         DclOp::Write {
@@ -337,17 +338,14 @@ fn fold_ordered_set_folds_all_writes() {
         },
     ];
     let result = fold_disc_copies(TableType::OrderedSet, &records, &ops);
-    assert_eq!(result.len(), 3, "all three keys present");
-    for (k, v) in [(1, "a"), (2, "b"), (3, "c")] {
-        assert!(
-            result.contains(&Term::Tuple(vec![
-                small_atom("t"),
-                integer(k),
-                small_atom(v),
-            ])),
-            "key {k} record present"
-        );
-    }
+    let expected: Vec<Term> = [(1, "a"), (2, "b"), (3, "c")]
+        .into_iter()
+        .map(|(k, v)| Term::Tuple(vec![small_atom("t"), integer(k), small_atom(v)]))
+        .collect();
+    assert_eq!(
+        result, expected,
+        "ordered_set records are sorted ascending by key term order"
+    );
 }
 
 #[test]
