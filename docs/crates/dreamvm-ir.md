@@ -68,6 +68,13 @@ Binary matching and construction use typed secondary structures:
 Unknown opcodes fail with `IrError::UnsupportedOpcode`. A partially understood
 opcode must not be lowered as a no-op merely to let a module load.
 
+Heap reservations remain explicit in the IR. `allocate_heap` becomes
+`AllocateHeap`, preserving its stack, heap-word, and live-register operands;
+`test_heap` becomes `TestHeap` with the requested words and live extent. Runtime
+consumers check the requested capacity before executing the construction that
+follows. Keeping the word count here avoids making the interpreter or JIT
+reconstruct allocation intent from later instructions.
+
 ## Module representation
 
 `DreamModule` owns one module generation. Its public data includes:
@@ -166,13 +173,6 @@ a user-supplied operand mismatch into a framework panic.
 Opcode coverage grows with real BEAM inputs. Unsupported operations remain a
 typed load error until their complete lowering and execution semantics are
 implemented.
-
-`allocate_heap` currently lowers to `Allocate` and discards its heap-need
-operand. `TestHeap` retains `heap_need`, but the interpreter currently records
-only the live X-register extent and does not use the requested words to trigger
-or size a collection. The cross-crate collector work is tracked in
-`docs/process/backlog.md`; comments must not describe this as equivalent to
-OTP's allocation-pressure check.
 
 Receive-marker instructions preserve correct selective-receive behavior but
 do not yet implement OTP's scan-position optimization. Reserve returns the

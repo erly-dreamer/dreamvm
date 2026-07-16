@@ -292,7 +292,10 @@ fn drive_fixture(
         "--".into(),
         "erl".into(),
         "-noshell".into(),
-        "-pa".into(),
+        // Keep the general fixture directory after OTP's own code paths. It
+        // contains compatibility fixtures with names such as `global`; putting
+        // it first can replace a kernel module while `erl` is still booting.
+        "-pz".into(),
         fixtures_dir.display().to_string(),
         "-pa".into(),
         fmt_dir.display().to_string(),

@@ -71,6 +71,16 @@ the current test corpus. The compiler's admission scan is the authority for
 the exact set; a copied opcode list in this document would quickly become
 wrong.
 
+Heap checks remain instruction boundaries in native code. A small shim tests
+the requested words against the running process heap. On a shortfall, a leaf
+spills one unwind frame at the exact `TestHeap` or `AllocateHeap` offset;
+recursive regions use their existing per-activation unwind; process-aware
+regions return their precise process exit. Native prefixes are never replayed,
+and `AllocateHeap` does not open its Y frame until the reservation succeeds.
+The specialized list-filter shim fuses several reservation points, so it
+preflights the complete output and deopts without mutation when it does not
+fit.
+
 Calls use several native shapes:
 
 - small, pure same-module call trees may be inlined;
@@ -126,6 +136,10 @@ shapes:
   arguments and replays from the interpreter entry point. A process-aware
   region exits with a precise continuation so an already-observable mailbox or
   send effect is not repeated.
+- An ordinary heap-reservation shortfall exits at the check itself. Leaf,
+  recursive, and process-aware regions preserve their live X/Y state and let
+  the scheduler collect before the following allocation. Fused specializations
+  must instead preflight their complete allocation before mutating VM state.
 
 Whole-region replay is allowed only while the admitted region has no externally
 visible effect before its deopt points. Adding an instruction is therefore not
@@ -141,7 +155,8 @@ the native path.
 
 Native execution uses the same process register banks and thread-local term
 arena as the interpreter. Garbage collection remains a slot-boundary activity;
-live values needed at a native yield or unwind boundary must be stored in
+heap checks return to that boundary rather than collecting through the native
+ABI. Live values needed at a native yield or unwind boundary must be stored in
 process-owned roots or an explicit continuation record before returning.
 
 Recursive native execution is bounded in bursts and guarded by a native-stack

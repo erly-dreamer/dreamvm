@@ -173,6 +173,10 @@ static LATTICE_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/lattice_loop.beam"
 // so the oracle can assert a GC fired during the build, not only
 // after the whole list was consed.
 static ALLOC_PRESSURE_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/alloc_pressure_probe.beam");
+// A compiler-emitted allocate_heap request larger than the default young heap.
+// Returns the live list length together with OTP-observable heap sizing and GC
+// cadence so the instruction-boundary reservation can be differentially tested.
+static HEAP_NEED_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/heap_need_probe.beam");
 // statistics(garbage_collection | io) and system_profile/2 shapes for the
 // differential oracle in statistics_profile_oracle.rs.
 static STATISTICS_PROFILE_PROBE_BEAM: &[u8] =
@@ -1804,6 +1808,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "gc_stress" => GC_STRESS_BEAM,
         "lattice_loop" => LATTICE_LOOP_BEAM,
         "alloc_pressure_probe" => ALLOC_PRESSURE_PROBE_BEAM,
+        "heap_need_probe" => HEAP_NEED_PROBE_BEAM,
         "guards" => GUARDS_BEAM,
         "ring" => RING_BEAM,
         "nested_receive_saveptr" => NESTED_RECEIVE_SAVEPTR_BEAM,
@@ -2468,6 +2473,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "global",
         "groups_SUITE",
         "guards",
+        "heap_need_probe",
         "hibernate_reclaim",
         "ho_bif_oracle",
         "ho_bif_oracle_ext",

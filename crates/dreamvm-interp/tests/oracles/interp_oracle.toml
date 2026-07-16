@@ -35,6 +35,32 @@ generated_at = "2026-05-26T00:00:00Z"
 xtask_command = "cargo xtask gen-interp-oracle"
 
 # ---------------------------------------------------------------------------
+# heap_need_probe fixture: run/0
+#
+# The compiler emits `allocate_heap 3, 240, 0` before constructing a dynamic
+# 120-cell list. The 240-word request is larger than OTP's 233-word initial
+# young heap, so OTP collects and grows before construction. Keeping the list
+# live makes the resulting young/total heap sizes distinguish that reservation
+# from collecting only after the allocation has already crossed the limit.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "heap_need_large_allocate"
+fixture = "heap_need_probe"
+function = "run"
+args = []
+scheduled = true
+expected_value = "{120,376,376,0}"
+
+[[entries]]
+name = "heap_need_respects_max_heap_size"
+fixture = "heap_need_probe"
+function = "max_heap_kill"
+args = []
+scheduled = true
+expected_value = "killed"
+
+# ---------------------------------------------------------------------------
 # factorial fixture: fact/1
 #
 # Verified against OTP 28.3:

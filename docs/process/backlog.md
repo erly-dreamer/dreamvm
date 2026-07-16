@@ -273,11 +273,6 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **Heap-need checks.** Preserve the `allocate_heap` requested words through
-  IR and make GC ensure that capacity at the instruction boundary.
-  `TestHeap` currently retains the request but records only live X-register
-  extent. Add allocation-pressure fixtures and OTP differential coverage. See
-  the `dreamvm-ir` and `dreamvm-gc` scope documents.
 - **Crypto `notsup` audit.** Check every intentional absence against the
   pinned OTP build. The optional OpenSSL backend covers SRP, X448, RSA X9.31,
   DSS, Ed448, and brainpool/binary curves. SRP remains out of the default build
