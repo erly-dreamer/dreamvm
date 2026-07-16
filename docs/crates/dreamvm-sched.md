@@ -332,6 +332,10 @@ scheduler adds task and resource checks: port owners stay with their
 routes; and a module-tracer tracee stays local while an `enabled/3` callback may
 return `remove` through that scheduler's process table. A task with a non-`Send`
 CPU BIF continuation likewise stays put until that continuation completes.
+Process-owned deferred mailbox construction has the same pin: the scheduler
+advances one bounded owner-resident slice, charges its reductions, exposes its
+roots to GC, and only then makes the completed message observable at the
+placeholder's original inbox position.
 Fibers are pinned both by state and by an explicit flag because migration would
 violate their thread-safety contract. Socket delivery uses the per-VM registry
 and follows actual process residency; do not reintroduce a blanket socket-owner

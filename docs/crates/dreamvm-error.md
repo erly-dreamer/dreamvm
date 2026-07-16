@@ -80,6 +80,14 @@ returns a term or exception. It also enumerates every retained term through
 state between turns. These continuations remain runnable; they are not async
 trap futures and do not enter `TrapWaiting`.
 
+`DeferredMessageBuilder` is the corresponding internal protocol for a message
+whose payload must be constructed directly in the receiving mailbox's
+residency. Each bounded slice reports its reductions and roots; completion
+replaces an arrival-ordered signal placeholder with one or more messages. The
+builder is deliberately not `Send`, so the process stays on its owner scheduler
+until construction finishes. The socket parser or other producer owns the
+algorithm; this crate owns only the cross-layer continuation vocabulary.
+
 `MailboxAwait` matches refs only at the fixed positions used by OTP reply,
 monitor, and timer messages. It never runs a user predicate while scanning a
 mailbox. One- and two-ref protocols stay allocation-free; larger ref sets are

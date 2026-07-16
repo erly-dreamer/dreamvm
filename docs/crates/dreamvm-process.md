@@ -30,7 +30,8 @@ A `Process` owns:
 - its canonical pid and lifecycle status;
 - its process heap and unified inbox;
 - process flags, priority, group leader, and reduction total;
-- native mailbox-await, trap, fiber, and higher-order-call continuation state;
+- native mailbox-await, trap, fiber, higher-order-call, and deferred mailbox
+  construction state;
 - receive-timer metadata;
 - lazily allocated state for links, monitors, suspension, tracing, process
   dictionary operations, and other uncommon features.
@@ -135,6 +136,13 @@ Signals such as link, unlink, monitor, monitor-down, and exit remain typed until
 the receiver drains them. A signal that becomes a visible BEAM message is
 converted in its original queue slot, preserving its order relative to messages
 that arrived before and after it.
+
+An owner-resident deferred message uses the same rule. The inbox holds a small
+placeholder while the process record owns the non-`Send` builder. Each
+scheduler turn advances a bounded slice; completion replaces that exact slot,
+including adjacent data and passive notifications. On-heap partial terms are GC
+roots, while off-heap fragments remain outside the process root set. Exit drops
+the builder with the process, and migration is refused while one is live.
 
 Direct untrappable `kill` uses a small high-priority lane because it may preempt
 the ordinary arrival stream. Other signals do not bypass older messages simply
