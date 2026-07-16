@@ -464,6 +464,22 @@ pub mod process {
     //! # let _ = child;
     //! ```
     //!
+    //! A helper that accepts more than one spec type can use the sealed
+    //! [`ProcessHome`] bound. Ordinary construction and spawning infer it.
+    //!
+    //! ```
+    //! use dreamvm_native::process::{
+    //!     Node, ProcessHandle, ProcessHome, ProcessSpec, SpawnError,
+    //! };
+    //!
+    //! fn spawn<H: ProcessHome>(
+    //!     node: &Node,
+    //!     spec: ProcessSpec<H>,
+    //! ) -> Result<ProcessHandle, SpawnError> {
+    //!     node.spawn_process_blocking(spec)
+    //! }
+    //! ```
+    //!
     //! Async and thread bodies receive [`Delivery`](crate::messaging::Delivery)
     //! values through [`AsyncCtx`] or [`ThreadCtx`]. Both provide `try_recv`
     //! for draining queued work without waiting; the thread context also
@@ -604,10 +620,10 @@ pub mod process {
         AsyncCtx, AtomInternError, AutoShutdown, CallError, Child, ChildType, DetachedReplyError,
         EvalError, ExitReason, ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome,
         NoMessage, Node, NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError,
-        PendingWorkLimits, ProcessEffectError, ProcessHandle, ProcessMonitor, ProcessSpec,
-        RecvTimeout, RegisteredNameOwner, ResolveError, RestartType, SendError, ServiceSpec,
-        ServiceStart, Shutdown, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
-        SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
+        PendingWorkLimits, ProcessEffectError, ProcessHandle, ProcessHome, ProcessMonitor,
+        ProcessSpec, RecvTimeout, RegisteredNameOwner, ResolveError, RestartType, SendError,
+        ServiceSpec, ServiceStart, Shutdown, SpawnError, SpecError, SupervisorChild,
+        SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
         SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
         ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer,
         TypedHibernate, WaitError, calls,

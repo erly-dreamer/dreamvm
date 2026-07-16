@@ -1838,135 +1838,103 @@ impl<H> ProcessSpec<H> {
     }
 }
 
-mod sealed_supervised_home {
-    use std::sync::Arc;
-
-    use super::{ChildFactory, ProcessSpec, ThreadTierPool, VmScopeId};
-
-    pub trait Sealed: Sized {
-        fn supervised_factory(
-            make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
-            thread_pool: Arc<ThreadTierPool>,
-            scope: VmScopeId,
-        ) -> ChildFactory;
-    }
+pub(crate) fn async_supervised_factory(
+    make_spec: Arc<dyn Fn() -> ProcessSpec<crate::home::AsyncTask> + Send + Sync>,
+    _thread_pool: Arc<ThreadTierPool>,
+    scope: VmScopeId,
+) -> ChildFactory {
+    Arc::new(move |sched| {
+        let ProcessSpec {
+            registration,
+            home,
+            link_to_parent,
+            trap_exit,
+            init_timeout,
+            pending_work_limits,
+        } = make_spec();
+        let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        let factory = async_spawn_factory(
+            home.body,
+            registration,
+            link_to_parent,
+            trap_exit,
+            AckLatch::new_async(ack_tx),
+            pending_work_limits,
+        );
+        let pid = factory(sched)?;
+        Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
+    })
 }
 
-/// A process home that can create a fresh supervised child from a
-/// restart-safe [`ProcessSpec`] factory.
-///
-/// This trait is sealed. Applications select it by returning one of the three
-/// `ProcessSpec` home types from [`Child::process`](crate::Child::process).
-#[doc(hidden)]
-pub trait SupervisedProcessHome: sealed_supervised_home::Sealed + Sized + 'static {}
-
-impl sealed_supervised_home::Sealed for crate::home::AsyncTask {
-    fn supervised_factory(
-        make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
-        _thread_pool: Arc<ThreadTierPool>,
-        scope: VmScopeId,
-    ) -> ChildFactory {
-        Arc::new(move |sched| {
-            let ProcessSpec {
-                registration,
-                home,
-                link_to_parent,
-                trap_exit,
-                init_timeout,
-                pending_work_limits,
-            } = make_spec();
-            let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            let factory = async_spawn_factory(
-                home.body,
-                registration,
-                link_to_parent,
-                trap_exit,
-                AckLatch::new_async(ack_tx),
-                pending_work_limits,
-            );
-            let pid = factory(sched)?;
-            Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
-        })
-    }
+pub(crate) fn thread_supervised_factory(
+    make_spec: Arc<dyn Fn() -> ProcessSpec<crate::home::Thread> + Send + Sync>,
+    thread_pool: Arc<ThreadTierPool>,
+    scope: VmScopeId,
+) -> ChildFactory {
+    Arc::new(move |sched| {
+        let ProcessSpec {
+            registration,
+            home,
+            link_to_parent,
+            trap_exit,
+            init_timeout,
+            pending_work_limits,
+        } = make_spec();
+        let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
+        let permit = thread_pool
+            .try_acquire()
+            .ok_or_else(|| -> ChildSpawnError {
+                Box::new(SpawnError::ThreadPoolSaturated {
+                    ceiling: thread_pool.ceiling(),
+                })
+            })?;
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        let factory = thread_spawn_factory(
+            home.body,
+            registration,
+            link_to_parent,
+            trap_exit,
+            AckLatch::new_async(ack_tx),
+            permit,
+            pending_work_limits,
+        );
+        let pid = factory(sched)?;
+        Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
+    })
 }
 
-impl sealed_supervised_home::Sealed for crate::home::Thread {
-    fn supervised_factory(
-        make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
-        thread_pool: Arc<ThreadTierPool>,
-        scope: VmScopeId,
-    ) -> ChildFactory {
-        Arc::new(move |sched| {
-            let ProcessSpec {
-                registration,
-                home,
-                link_to_parent,
-                trap_exit,
-                init_timeout,
-                pending_work_limits,
-            } = make_spec();
-            let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
-            let permit = thread_pool
-                .try_acquire()
-                .ok_or_else(|| -> ChildSpawnError {
-                    Box::new(SpawnError::ThreadPoolSaturated {
-                        ceiling: thread_pool.ceiling(),
-                    })
-                })?;
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            let factory = thread_spawn_factory(
-                home.body,
-                registration,
-                link_to_parent,
-                trap_exit,
-                AckLatch::new_async(ack_tx),
-                permit,
-                pending_work_limits,
-            );
-            let pid = factory(sched)?;
-            Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
-        })
-    }
+pub(crate) fn fiber_supervised_factory(
+    make_spec: Arc<dyn Fn() -> ProcessSpec<crate::home::Fiber> + Send + Sync>,
+    _thread_pool: Arc<ThreadTierPool>,
+    scope: VmScopeId,
+) -> ChildFactory {
+    Arc::new(move |sched| {
+        let ProcessSpec {
+            registration,
+            home,
+            link_to_parent,
+            trap_exit,
+            init_timeout,
+            pending_work_limits,
+        } = make_spec();
+        let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        let factory = sync_spawn_factory(
+            home.body,
+            registration,
+            link_to_parent,
+            trap_exit,
+            home.stack_bytes
+                .unwrap_or(dreamvm_fiber::DEFAULT_STACK_BYTES),
+            AckLatch::new_async(ack_tx),
+            pending_work_limits,
+        )
+        .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
+        let pid = factory(sched)?;
+        Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
+    })
 }
-
-impl sealed_supervised_home::Sealed for crate::home::Fiber {
-    fn supervised_factory(
-        make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
-        _thread_pool: Arc<ThreadTierPool>,
-        scope: VmScopeId,
-    ) -> ChildFactory {
-        Arc::new(move |sched| {
-            let ProcessSpec {
-                registration,
-                home,
-                link_to_parent,
-                trap_exit,
-                init_timeout,
-                pending_work_limits,
-            } = make_spec();
-            let link_to_parent = resolve_link_parent(scope, link_to_parent)?;
-            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            let factory = sync_spawn_factory(
-                home.body,
-                registration,
-                link_to_parent,
-                trap_exit,
-                home.stack_bytes
-                    .unwrap_or(dreamvm_fiber::DEFAULT_STACK_BYTES),
-                AckLatch::new_async(ack_tx),
-                pending_work_limits,
-            )
-            .map_err(|error| -> ChildSpawnError { Box::new(error) })?;
-            let pid = factory(sched)?;
-            Ok(StartedChild::initializing(pid, ack_rx, init_timeout))
-        })
-    }
-}
-
-impl SupervisedProcessHome for crate::home::AsyncTask {}
-impl SupervisedProcessHome for crate::home::Thread {}
-impl SupervisedProcessHome for crate::home::Fiber {}
 
 pub(crate) fn resolve_link_parent(
     scope: VmScopeId,

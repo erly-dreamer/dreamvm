@@ -397,6 +397,11 @@ handshake. A BEAM supervisor can still own a registered Rust service through
 | `ProcessSpec::thread` | Admission-controlled OS thread | Blocking libraries, FFI, and thread-affine work |
 | `ProcessSpec::fiber` | VM-owned coroutine stack | Short, latency-coupled receive loops with straight-line control flow |
 
+Construction and ordinary spawn calls infer the home. `ProcessHome` is the
+sealed public bound for library helpers that accept any home; the same bound
+works with direct `Node::spawn_process` calls and restart-safe
+`Child::process` factories.
+
 Every home has a pid, mailbox, links, monitors, exit reason, optional
 registration through `.registered(name)`, and the shared `link_to_parent`,
 `trap_exit`, `init_timeout`, and `pending_work_limits` options. Async and

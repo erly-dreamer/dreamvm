@@ -4,7 +4,7 @@ use sdk::embed::BootError;
 use sdk::prelude::*;
 use sdk::process::{
     AsyncProcessSpec, AtomInternError, CallError, Child, EvalError, FiberProcessSpec, NodeDest,
-    ResolveError, SendError, ServiceStart, ThreadProcessSpec,
+    ProcessHome, ResolveError, SendError, ServiceStart, ThreadProcessSpec,
 };
 
 /// Classify atom interning failures without depending on implementation crates.
@@ -135,6 +135,31 @@ pub fn reusable_process_child() -> Child {
     Child::process(atom("reusable_async"), async_process_spec)
 }
 
+/// Spawn any process-home spec from an async helper using only facade types.
+pub async fn spawn_process<H: ProcessHome>(
+    node: &Node,
+    spec: ProcessSpec<H>,
+) -> Result<ProcessHandle, sdk::process::SpawnError> {
+    node.spawn_process(spec).await
+}
+
+/// Blocking twin of [`spawn_process`] using the same facade-only bound.
+pub fn spawn_process_blocking<H: ProcessHome>(
+    node: &Node,
+    spec: ProcessSpec<H>,
+) -> Result<ProcessHandle, sdk::process::SpawnError> {
+    node.spawn_process_blocking(spec)
+}
+
+/// Build a restart-safe child from any process-home factory.
+pub fn process_child<H, F>(id: Atom, make_spec: F) -> Child
+where
+    H: ProcessHome,
+    F: Fn() -> ProcessSpec<H> + Send + Sync + 'static,
+{
+    Child::process(id, make_spec)
+}
+
 /// Construct every native receive-loop home through the facade.
 pub fn process_specs() {
     let _async = ProcessSpec::async_task(|ctx| async move {
@@ -192,6 +217,24 @@ mod tests {
     use sdk::process::raw::{Call, CallReply, CastReply, EtfTerm, GenServer, Hibernate, InfoReply};
 
     use super::*;
+
+    #[test]
+    fn one_public_bound_composes_every_process_home() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start native VM");
+        let node = vm.node();
+
+        spawn_process_blocking(node, ProcessSpec::async_task(|_ctx| async { Ok(()) }))
+            .expect("spawn async process through generic helper");
+        spawn_process_blocking(node, ProcessSpec::thread(|_ctx| Ok(())))
+            .expect("spawn thread process through generic helper");
+        spawn_process_blocking(node, ProcessSpec::fiber(|_fiber| Ok(())).stack_size(64 * 1024))
+            .expect("spawn fiber process through generic helper");
+
+        let _child = process_child(atom("generic_child"), || {
+            ProcessSpec::async_task(|_ctx| async { Ok(()) })
+        });
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
 
     #[derive(Clone, Debug, Decode, Encode, Request)]
     #[term(tuple)]

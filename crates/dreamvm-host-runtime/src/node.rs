@@ -73,7 +73,9 @@ use erly_genserver_core::GenServerError;
 use erly_supervisor_host_core::{ChildStatus, ChildType, Modules};
 use erly_symbols::{Atom, AtomError, Mfa, Pid, Ref};
 
-use crate::gen_supervisor_host::{StartedChild, StartedSupervisor, SupervisorControl};
+use crate::gen_supervisor_host::{
+    ChildFactory, StartedChild, StartedSupervisor, SupervisorControl,
+};
 use crate::home;
 use crate::process_tier::{
     AckLatch, InitAck, ProcessSpec, ThreadTierPool, async_spawn_factory, resolve_link_parent,
@@ -1130,20 +1132,58 @@ impl IntoNodeDest for (&Atom, &Atom) {
 }
 
 mod sealed_process_home {
-    pub trait Sealed {}
+    use std::sync::Arc;
 
-    impl Sealed for crate::home::AsyncTask {}
-    impl Sealed for crate::home::Thread {}
-    impl Sealed for crate::home::Fiber {}
+    use crate::gen_supervisor_host::ChildFactory;
+    use crate::node::VmScopeId;
+    use crate::process_tier::{ProcessSpec, ThreadTierPool};
+
+    pub trait Sealed: Sized {
+        fn supervised_factory(
+            make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
+            thread_pool: Arc<ThreadTierPool>,
+            scope: VmScopeId,
+        ) -> ChildFactory;
+    }
+
+    impl Sealed for crate::home::AsyncTask {
+        fn supervised_factory(
+            make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
+            thread_pool: Arc<ThreadTierPool>,
+            scope: VmScopeId,
+        ) -> ChildFactory {
+            crate::process_tier::async_supervised_factory(make_spec, thread_pool, scope)
+        }
+    }
+
+    impl Sealed for crate::home::Thread {
+        fn supervised_factory(
+            make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
+            thread_pool: Arc<ThreadTierPool>,
+            scope: VmScopeId,
+        ) -> ChildFactory {
+            crate::process_tier::thread_supervised_factory(make_spec, thread_pool, scope)
+        }
+    }
+
+    impl Sealed for crate::home::Fiber {
+        fn supervised_factory(
+            make_spec: Arc<dyn Fn() -> ProcessSpec<Self> + Send + Sync>,
+            thread_pool: Arc<ThreadTierPool>,
+            scope: VmScopeId,
+        ) -> ChildFactory {
+            crate::process_tier::fiber_supervised_factory(make_spec, thread_pool, scope)
+        }
+    }
 }
 
-/// Dispatches a typed [`ProcessSpec`] to its process home.
+/// A supported execution home for a [`ProcessSpec`].
 ///
-/// This trait is sealed and implemented by DREAM's three home types. Authors
-/// select an implementation through a `ProcessSpec` constructor and normally
-/// never name the trait directly.
-#[doc(hidden)]
-pub trait ProcessHome: sealed_process_home::Sealed + Sized {
+/// This trait is sealed and implemented by the async-task, bounded-thread, and
+/// scheduler-fiber homes. Constructors infer the home for ordinary code. Name
+/// this bound only when a generic helper accepts more than one kind of process
+/// spec; applications cannot add execution homes by implementing it.
+pub trait ProcessHome: sealed_process_home::Sealed + Sized + 'static {
     #[doc(hidden)]
     fn spawn_leased<'a>(
         node: &'a Node,
@@ -1155,6 +1195,14 @@ pub trait ProcessHome: sealed_process_home::Sealed + Sized {
         node: &Node,
         spec: ProcessSpec<Self>,
     ) -> Result<SpawnChildLease, SpawnError>;
+}
+
+pub(crate) fn supervised_process_factory<H: ProcessHome>(
+    make_spec: Arc<dyn Fn() -> ProcessSpec<H> + Send + Sync>,
+    thread_pool: Arc<ThreadTierPool>,
+    scope: VmScopeId,
+) -> ChildFactory {
+    <H as sealed_process_home::Sealed>::supervised_factory(make_spec, thread_pool, scope)
 }
 
 impl Node {

@@ -260,8 +260,15 @@ Registration is an explicit `.registered(name)` builder on `ProcessSpec`,
 `ServiceSpec`, or `ServiceStart`.
 When a helper or supervisor factory needs to name its return type, use
 `process::AsyncProcessSpec`, `ThreadProcessSpec`, or `FiberProcessSpec`. The
-home marker remains an implementation detail; these aliases are intentionally
-kept in the named `process` module rather than the common prelude.
+concrete home marker remains an implementation detail; these aliases are
+intentionally kept in the named `process` module rather than the common
+prelude.
+When a library helper accepts any of the three spec types, use the sealed
+`process::ProcessHome` bound. The same bound composes with direct
+`Node::spawn_process` calls and restart-safe `Child::process` factories;
+applications select a home through a constructor and cannot implement new
+homes. Keeping the inferred generic preserves fiber-only options such as
+`stack_size` without making ordinary call sites name a marker type.
 When BEAM code must start that raw service through `dreamvm:spawn_native/2,3`,
 `process::raw::register_native_gen_server!` adds its type to the executable's link-time
 registry. This is the raw counterpart to

@@ -15,7 +15,7 @@ note: if you're trying to build a new `dreamvm_host_runtime::Child` consider usi
 ...
   | /     pub fn process<H, F>(id: Atom, make_spec: F) -> Self
   | |     where
-  | |         H: SupervisedProcessHome,
+  | |         H: ProcessHome,
   | |         F: Fn() -> ProcessSpec<H> + Send + Sync + 'static,
   | |__________________________________________________________^
 ...

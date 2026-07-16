@@ -42,8 +42,10 @@ use crate::gen_supervisor_host::{
     ChildFactory, DynamicChildLowerer, StartedSupervisor, SupervisedChildSpec,
     spawn_supervisor_initializing,
 };
-use crate::node::{SpawnError, VmScopeId, map_spawn_error};
-use crate::process_tier::{ProcessSpec, SupervisedProcessHome, ThreadTierPool};
+use crate::node::{
+    ProcessHome, SpawnError, VmScopeId, map_spawn_error, supervised_process_factory,
+};
+use crate::process_tier::{ProcessSpec, ThreadTierPool};
 use crate::service_spec::ServiceSpec;
 
 type RuntimeChildFactory =
@@ -362,12 +364,12 @@ impl Child {
     /// child id is independent of the process's registered name.
     pub fn process<H, F>(id: Atom, make_spec: F) -> Self
     where
-        H: SupervisedProcessHome,
+        H: ProcessHome,
         F: Fn() -> ProcessSpec<H> + Send + Sync + 'static,
     {
         let make_spec: Arc<dyn Fn() -> ProcessSpec<H> + Send + Sync> = Arc::new(make_spec);
         let start: RuntimeChildFactory = Arc::new(move |_runtime, thread_pool, scope| {
-            H::supervised_factory(Arc::clone(&make_spec), thread_pool, scope)
+            supervised_process_factory(Arc::clone(&make_spec), thread_pool, scope)
         });
         Self {
             spec: default_child_spec(id, ChildType::Worker),
