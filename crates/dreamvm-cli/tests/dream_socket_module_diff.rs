@@ -91,6 +91,95 @@ main(_) ->
     halt(0).
 "#;
 
+/// A connected stream shutdown matrix. Each direction uses a fresh pair so
+/// host half-close state cannot leak between cases. The probe also covers the
+/// public wrapper's invalid-`How` exception and unconnected descriptor errors.
+const SHUTDOWN_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Pair = fun() ->
+        {ok, L} = socket:open(inet, stream, tcp),
+        ok = socket:bind(L, #{family => inet, addr => loopback, port => 0}),
+        ok = socket:listen(L),
+        {ok, #{port := Port}} = socket:sockname(L),
+        {ok, Client} = socket:open(inet, stream, tcp),
+        ok = socket:connect(
+               Client,
+               #{family => inet, addr => loopback, port => Port}),
+        {ok, Accepted} = socket:accept(L),
+        ok = socket:close(L),
+        {Accepted, Client}
+    end,
+    Catch = fun(F) ->
+        try F()
+        catch Class:Reason -> {caught, Class, Reason}
+        end
+    end,
+
+    {InvalidSocket, InvalidPeer} = Pair(),
+    {'$socket', InvalidRef} = InvalidSocket,
+    Invalid =
+        {Catch(fun() -> socket:shutdown(InvalidSocket, bogus) end),
+         Catch(fun() -> prim_socket:shutdown(InvalidRef, bogus) end)},
+    ok = socket:close(InvalidSocket),
+    Closed = socket:shutdown(InvalidSocket, read),
+    ok = socket:close(InvalidPeer),
+
+    {Read, ReadPeer} = Pair(),
+    ReadBefore = socket:info(Read),
+    ReadResult =
+        {socket:shutdown(Read, read),
+         socket:shutdown(Read, read),
+         socket:recv(Read, 0, [], 0),
+         socket:send(Read, <<"out">>),
+         socket:recv(ReadPeer, 0, [], 0),
+         socket:send(ReadPeer, <<"in">>),
+         socket:recv(Read, 0, [], 0),
+         {maps:get(rstates, ReadBefore), maps:get(wstates, ReadBefore)} =:=
+           begin
+             ReadAfter = socket:info(Read),
+             {maps:get(rstates, ReadAfter), maps:get(wstates, ReadAfter)}
+           end},
+    ok = socket:close(Read),
+    ok = socket:close(ReadPeer),
+
+    {Write, WritePeer} = Pair(),
+    WriteResult =
+        {socket:shutdown(Write, write),
+         socket:shutdown(Write, write),
+         socket:send(Write, <<"out">>),
+         socket:recv(WritePeer, 0, [], 0),
+         socket:send(WritePeer, <<"in">>),
+         socket:recv(Write, 0, [], 0)},
+    ok = socket:close(Write),
+    ok = socket:close(WritePeer),
+
+    {Both, BothPeer} = Pair(),
+    BothResult =
+        {socket:shutdown(Both, read_write),
+         socket:shutdown(Both, read_write),
+         socket:recv(Both, 0, [], 0),
+         socket:send(Both, <<"out">>),
+         socket:recv(BothPeer, 0, [], 0)},
+    ok = socket:close(Both),
+    ok = socket:close(BothPeer),
+
+    {ok, Unconnected} = socket:open(inet, stream, tcp),
+    UnconnectedResult =
+        [socket:shutdown(Unconnected, How)
+         || How <- [read, write, read_write]],
+    ok = socket:close(Unconnected),
+    {ok, UnconnectedUdp} = socket:open(inet, dgram, udp),
+    UnconnectedUdpResult =
+        [socket:shutdown(UnconnectedUdp, How)
+         || How <- [read, write, read_write]],
+    ok = socket:close(UnconnectedUdp),
+    io:format("socket_shutdown=~0p~n",
+              [{Invalid, Closed, ReadResult, WriteResult,
+                BothResult, UnconnectedResult, UnconnectedUdpResult}]),
+    halt(0).
+"#;
+
 /// The `gen_tcp {inet_backend, socket}` round-trip: a loopback
 /// connect/accept/send/recv that must return the sent bytes identically on
 /// DREAM and OTP.
@@ -393,6 +482,33 @@ fn dream_socket_module_udp_roundtrip_matches_otp() {
     );
 }
 
+/// `socket:shutdown/2` must apply the same directional half-close as OTP,
+/// including repeat calls, post-shutdown I/O, invalid arguments, and
+/// unconnected-socket errors. It is a synchronous descriptor operation; no
+/// select message or scheduler-blocking wait is involved.
+#[test]
+fn dream_socket_shutdown_directions_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-shutdown", SHUTDOWN_PROBE);
+    let otp = otp_line(&otp_root, &script, "socket_shutdown=");
+    let dream = dream_line(&script, "socket_shutdown=");
+
+    let expected = "socket_shutdown={{{caught,error,{invalid,{how,bogus}}},{caught,error,{invalid,{how,bogus}}}},{error,closed},{ok,ok,{error,closed},ok,{ok,<<\"out\">>},ok,{ok,<<\"in\">>},true},{ok,ok,{error,epipe},{error,closed},ok,{ok,<<\"in\">>}},{ok,ok,{error,closed},{error,epipe},{error,closed}},[{error,enotconn},{error,enotconn},{error,enotconn}],[{error,enotconn},{error,enotconn},{error,enotconn}]}";
+    assert_eq!(
+        otp.as_deref(),
+        Some(expected),
+        "sanity: OTP 29.0.1 socket shutdown contract changed"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM socket:shutdown/2 diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
 /// The `gen_tcp {inet_backend, socket}` connect/accept/send/recv round-trip
 /// must work and be byte-identical on DREAM and OTP 29.0.1. DREAM's `gen_tcp`
 /// BIFs shadow the whole module, so the backend option is a no-op and the
@@ -532,7 +648,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     assert_eq!(
         dream_contract.as_deref(),
         Some(
-            "dream_contract={{true,false,false,false},[ip,tcp,udp],[{socket,protocol},{socket,reuseaddr},{socket,type}],[protocol,reuseaddr,type],[],[],[],false,false,false,false}"
+            "dream_contract={{true,false,false,false},[ip,tcp,udp],[{socket,broadcast},{socket,keepalive},{socket,protocol},{socket,reuseaddr},{socket,type},{tcp,nodelay}],[broadcast,keepalive,protocol,reuseaddr,type],[],[],[],false,true,false,false}"
         ),
         "DREAM must advertise only capabilities backed by its modern socket host"
     );

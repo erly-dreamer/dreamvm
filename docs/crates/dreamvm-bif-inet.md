@@ -139,8 +139,10 @@ actual smaller host surface: IPv6, IP/TCP/UDP, socket metadata, and the hosted
 boolean options `reuseaddr`, `keepalive`, `broadcast`, and `tcp:nodelay`.
 Setters and getters operate on the live descriptor; unsupported or read-only
 setters return OTP's structured `invalid` error instead of reporting a
-no-effect success. `accept`, `connect`, and `recv` implement the select-handle
-protocol needed by blocking, deadline, and `nowait` calls in `socket.erl`.
+no-effect success. `shutdown` applies `read`, `write`, and `read_write`
+half-closes synchronously to the live descriptor. `accept`, `connect`, and
+`recv` implement the select-handle protocol needed by blocking, deadline, and
+`nowait` calls in `socket.erl`.
 
 ## Compatibility gaps
 
@@ -216,10 +218,9 @@ claims that the behavior is permanently out of scope.
   subset. This includes commonly used options such as buffer sizing, linger,
   timeouts, multicast controls, and ancillary-data controls.
 - Only `accept`, `connect`, and `recv` implement the select protocol.
-  `send`, `sendto`, `recvfrom`, and `shutdown` trap to completion and do not
-  honor all select/completion handle modes. Cancellation does not cancel
-  readiness registration and can leave a later select notification behind.
-- `shutdown(read)` on a connected socket is currently a no-op.
+  `send`, `sendto`, and `recvfrom` trap to completion and do not honor all
+  select/completion handle modes. Cancellation does not cancel readiness
+  registration and can leave a later select notification behind.
 - Receive failures can be collapsed to `closed`, losing a more precise error
   reason or partial-data result.
 - `recvmsg`, `recvmmsg`, `sendmsg`, `sendmmsg`, `sendv`, socket sendfile,

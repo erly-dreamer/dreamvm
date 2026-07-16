@@ -30,7 +30,7 @@
 //!   an indistinguishable `reference()` handle for both the nowait and the
 //!   blocking paths, the blocking (`*_deadline`) path is driven by `socket.erl`'s
 //!   own `receive`-loop off those same messages.
-//! - `send`, `sendto`, `recvfrom`, and `shutdown` return
+//! - `send`, `sendto`, and `recvfrom` return
 //!   `NativeOutcome::Trap(future)` via [`crate::trap::trap_io`]: the I/O future
 //!   is driven on a tokio worker thread while the scheduler parks the caller and
 //!   resumes it with the final result. `socket.erl`'s driver clauses accept a
@@ -38,8 +38,9 @@
 //!   composes without a select message. They do not yet implement the complete
 //!   `nowait` select/completion contract.
 //!
-//! Non-waiting ops (`open`, `bind`, `listen`, `close`, `setopt`, `getopt`,
-//! `sockname`, `peername`, `info`, and capability queries) stay synchronous.
+//! Non-waiting ops (`open`, `bind`, `listen`, `shutdown`, `close`, `setopt`,
+//! `getopt`, `sockname`, `peername`, `info`, and capability queries) stay
+//! synchronous.
 //!
 //! This is a partial host. Registry-backed monitor and enumeration behavior,
 //! closed-handle metadata, most socket options,
@@ -723,6 +724,35 @@ fn make_stream_state(stream: TcpStream) -> SockState {
         local,
         peer,
     })
+}
+
+/// Borrow the descriptor represented by any stable socket state.
+///
+/// Connected streams normally use their duplicated control descriptor so an
+/// outstanding receive cannot block a synchronous control operation.
+/// Descriptor duplication can fail under host resource pressure; only that
+/// fallback may surface `eagain` when the read half is busy.
+fn with_host_socket<T>(
+    state: &SockState,
+    operation: impl FnOnce(&socket2::SockRef<'_>) -> io::Result<T>,
+) -> io::Result<T> {
+    match state {
+        SockState::Raw(socket) => operation(&socket2::SockRef::from(socket)),
+        SockState::Listener(listener) => operation(&socket2::SockRef::from(listener.as_ref())),
+        SockState::Stream(stream) => {
+            if let Some(control) = &stream.control {
+                return operation(&socket2::SockRef::from(control));
+            }
+            let read = stream
+                .rd
+                .try_lock()
+                .map_err(|_| io::ErrorKind::WouldBlock)?;
+            operation(&socket2::SockRef::from(read.as_ref()))
+        }
+        SockState::Udp(socket) => operation(&socket2::SockRef::from(socket.as_ref())),
+        SockState::Connecting => Err(io::ErrorKind::WouldBlock.into()),
+        SockState::Closed => Err(io::ErrorKind::NotConnected.into()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1634,50 +1664,38 @@ pub fn bif_ps_finalize_close_1(_sref: Term) -> Result<Term, Exception> {
 
 /// `prim_socket:shutdown(SockRef, How) -> ok | {error, _}`
 ///
-/// `write` / `read_write` half-close the write direction via the tokio write
-/// half (`AsyncWriteExt::shutdown`, a safe `shutdown(SHUT_WR)`); `read` is a
-/// best-effort no-op (tokio does not expose a read half-close without owning
-/// the fd -- a bounded gap). Traps because the write half may be locked by a
-/// concurrent send.
+/// Applies the requested half-close directly to the live descriptor. This is
+/// a non-waiting host syscall, so it returns synchronously without parking the
+/// process or contending with an in-flight send or receive.
 ///
 /// OTP: `prim_socket.erl` `shutdown/2` -> `nif_shutdown/2`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "shutdown", arity = 2, cost = 5)]
-pub fn bif_ps_shutdown_2(sref: Term, how: Term) -> Result<NativeOutcome, Exception> {
+pub fn bif_ps_shutdown_2(sref: Term, how: Term) -> Result<Term, Exception> {
     let slot = match get_slot(&sref) {
         Some(s) => s,
-        None => return Ok(NativeOutcome::Return(err_atom("closed"))),
+        None => return Ok(err_atom("closed")),
     };
-    let how = match atom_name(&how) {
-        Some("read") => Shutdown::Read,
-        Some("write") => Shutdown::Write,
-        Some("read_write") => Shutdown::ReadWrite,
-        _ => return Ok(NativeOutcome::Return(err_atom("einval"))),
-    };
-    let wr = {
-        let st = slot.state.lock().expect("slot lock");
-        match &*st {
-            SockState::Stream(s) => s.wr.clone(),
-            SockState::Closed => return Ok(NativeOutcome::Return(err_atom("closed"))),
-            _ => return Ok(NativeOutcome::Return(err_atom("enotconn"))),
+    let host_how = match atom_name(&how) {
+        Some("read") => std::net::Shutdown::Read,
+        Some("write") => std::net::Shutdown::Write,
+        Some("read_write") => std::net::Shutdown::Both,
+        _ => {
+            return Err(Exception::error(Term::tuple(vec![
+                atom("invalid"),
+                Term::tuple(vec![atom("how"), how]),
+            ])));
         }
     };
-    if matches!(how, Shutdown::Read) {
-        // No owned read half-close path; report ok (best-effort, documented gap).
-        return Ok(NativeOutcome::Return(ok()));
+    let state = slot.state.lock().expect("slot lock");
+    if matches!(&*state, SockState::Closed) {
+        return Ok(err_atom("closed"));
     }
-    trap_io(async move {
-        let mut g = wr.lock().await;
-        match g.shutdown().await {
+    Ok(
+        match with_host_socket(&state, |socket| socket.shutdown(host_how)) {
             Ok(()) => ok(),
             Err(e) => io_err(&e),
-        }
-    })
-}
-
-enum Shutdown {
-    Read,
-    Write,
-    ReadWrite,
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2047,35 +2065,6 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 // prim_socket:setopt/3, getopt/2
 // ---------------------------------------------------------------------------
-
-/// Borrow the descriptor represented by any stable socket state.
-///
-/// Connected streams normally use their duplicated control descriptor so an
-/// outstanding receive cannot block this synchronous BIF. Descriptor
-/// duplication can fail under host resource pressure; only that fallback may
-/// surface `eagain` when the read half is busy.
-fn with_host_socket<T>(
-    state: &SockState,
-    operation: impl FnOnce(&socket2::SockRef<'_>) -> io::Result<T>,
-) -> io::Result<T> {
-    match state {
-        SockState::Raw(socket) => operation(&socket2::SockRef::from(socket)),
-        SockState::Listener(listener) => operation(&socket2::SockRef::from(listener.as_ref())),
-        SockState::Stream(stream) => {
-            if let Some(control) = &stream.control {
-                return operation(&socket2::SockRef::from(control));
-            }
-            let read = stream
-                .rd
-                .try_lock()
-                .map_err(|_| io::ErrorKind::WouldBlock)?;
-            operation(&socket2::SockRef::from(read.as_ref()))
-        }
-        SockState::Udp(socket) => operation(&socket2::SockRef::from(socket.as_ref())),
-        SockState::Connecting => Err(io::ErrorKind::WouldBlock.into()),
-        SockState::Closed => Err(io::ErrorKind::NotConnected.into()),
-    }
-}
 
 /// `prim_socket:setopt(SockRef, Option, Value) -> ok | {error, _}`
 ///
