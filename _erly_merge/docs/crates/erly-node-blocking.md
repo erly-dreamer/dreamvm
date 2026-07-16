@@ -1764,17 +1764,21 @@ or not):
   `DOP_SPAWN_REQUEST` family. erly-node-blocking advertises this
   because we handle inbound SPAWN_REQUEST.
 - `DFLAG_EXIT_PAYLOAD` (16#400000) -- payload variants of
-  exit signals. erly-node-blocking advertises and accepts both
-  inbound variants; outbound exit paths always emit the
-  legacy (non-payload) DOP_EXIT / DOP_EXIT2 variants
-  regardless of negotiated flags. OTP accepts the legacy
-  variants unconditionally so this is not a wire-protocol
-  violation. Switching outbound to the payload variants is a
-  known gap (no engineering blocker); the inbound side is
-  complete, the outbound side emits legacy variants that
-  peers accept unconditionally. Listed for completeness, not
-  classified as a deferral because there is no engineering
-  reason to omit it -- just not yet implemented.
+  exit signals. erly-node-blocking advertises and accepts all
+  four inbound forms (`DOP_EXIT` / `DOP_EXIT2` /
+  `DOP_PAYLOAD_EXIT` / `DOP_PAYLOAD_EXIT2`). Outbound emission
+  is mixed: the link-death propagation path
+  (`propagate_exit_from_kill`) emits `DOP_PAYLOAD_EXIT` (op 24)
+  when the peer negotiated the flag, falling back to legacy
+  `DOP_EXIT` (op 3); the direct `Node::exit`-to-remote path
+  emits legacy `DOP_EXIT2` (op 4) unconditionally, and the
+  `noproc`-back path (inbound `DOP_LINK` to a dead local pid)
+  emits legacy `DOP_EXIT` (op 3). `DOP_PAYLOAD_EXIT2` (op 25)
+  is never emitted. OTP accepts the legacy variants
+  unconditionally so this is not a wire-protocol violation.
+  Making the direct-exit path honour the flag is a known gap
+  with no engineering blocker -- filed as the
+  *Payload-vs-control exit framing* deferral below.
 - `DFLAG_SEND_SENDER` (16#80000) -- `DOP_SEND_SENDER`
   variant for sends that carry an explicit sender pid.
   erly-node-blocking advertises and accepts both inbound variants;
@@ -1998,16 +2002,6 @@ crate does not pick these up.
 - **Logging.** Foundation rule. The node emits typed
   `NodeEvent`s and typed errors; callers decide whether to
   log them.
-- **Real global name registration.** `GlobalStrategy::HonestStub`
-  claims zero names and never serves any; full participation
-  in the global consensus protocol (lock acquisition, name
-  resolution, conflict resolution per `global.erl`'s 1.2k-line
-  state machine) is a substantially different abstraction from
-  the stub-participation substrate this crate provides. A
-  `erly-node-global-full` sibling crate is the right home; the
-  scope cut is permanent, not a deferral. The HonestStub /
-  Refuse / Custom strategies cover the stub-participation
-  surface this crate owns.
 - **Cluster orchestration.** Fanning queries across peers is
   `erly-cluster-fanout`'s job; rolling out releases is
   `erly-rollout`'s. The node is the substrate, not the
@@ -2120,14 +2114,21 @@ deferred for concrete engineering reasons.
   sub-cases share this deferral reason; Pid-targeted and
   Name-targeted sub-cases of op 37 are now handled (they
   do not require an alias registry).
-- **Payload-vs-control exit framing.** v0.1 emits the
-  payload exit variants (`DOP_PAYLOAD_EXIT` /
-  `DOP_PAYLOAD_EXIT2`) when `DFLAG_EXIT_PAYLOAD` was
-  negotiated and accepts both payload and legacy forms
-  inbound. Toggling between the two for legacy-OTP
-  compatibility is not exercised at v0.1 because the
-  peer-OTP floor is 26.0; the negotiation is on by default
-  for the supported range.
+- **Payload-vs-control exit framing on the direct-exit
+  path.** v0.1 emits `DOP_PAYLOAD_EXIT` (op 24) on the
+  link-death propagation path (`propagate_exit_from_kill`)
+  when `DFLAG_EXIT_PAYLOAD` was negotiated, and accepts all
+  four exit forms inbound. The direct `Node::exit`-to-remote
+  path, however, always emits the legacy `DOP_EXIT2` (op 4)
+  and never the payload `DOP_PAYLOAD_EXIT2` (op 25).
+  *Engineering reason:* no technical blocker -- there is no
+  articulated workload at v0.1, and the OTP 26+ peer floor
+  accepts the legacy op 4 unconditionally, so no peer is
+  broken. Threading the negotiated-flag check into the
+  direct-exit encoder closes it. Trigger: a caller surfaces a
+  workload where the payload variant on the direct-exit path
+  matters (e.g. an exit reason large enough that the
+  control-message copy is worth avoiding).
 - **Per-pid fairness in `Backpressure` mode.** v0.1 pauses
   reads at the connection level, which affects every pid
   whose messages share that TCP socket with the high-water
@@ -2411,12 +2412,17 @@ trigger for revisiting.
    (`global.erl:1940`) adds substantial machinery -- a
    distributed name table, a distributed lock manager,
    conflict-resolver dispatch, and outbound connect to
-   nodes the caller never named. The sibling crate
-   `erly-node-global-full` would implement these behind a
-   new `GlobalStrategy::FullParticipant` variant; erly-node-blocking
-   core stays unchanged. Trigger: a caller surfaces who
-   needs `global:register_name` resolution across a
-   partition that includes our node.
+   nodes the caller never named. A future sibling crate
+   (hypothetically `erly-node-global-full` -- it does not
+   exist today) would implement these behind a new
+   `GlobalStrategy::FullParticipant` variant; erly-node-blocking
+   core stays unchanged, and the `HonestStub` / `Refuse` /
+   `Custom` strategies keep covering the stub-participation
+   surface this crate owns. Full participation is a
+   substantially different abstraction, so it lands in a
+   sibling, not in erly-node-blocking core. Trigger: a caller
+   surfaces who needs `global:register_name` resolution across
+   a partition that includes our node.
 
 2. **Push subscription for `NodeEvent` stream.** Today
    `NodeEvent`s drain through `poll`; a caller that wants
