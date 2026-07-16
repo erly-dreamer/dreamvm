@@ -1,86 +1,62 @@
 # Goals and non-goals
 
-Testable shipping criteria DREAM optimizes for, and the explicit
-non-objectives it declines work against.
+This page names the outcomes DREAM optimizes for and the boundaries it does not
+cross. The [roadmap](../design/02-roadmap.md) owns milestone outcomes; this page
+owns the durable criteria beneath them.
 
 ## Goals
 
-- **BEAM-compatible execution.** A `.beam` file compiled by the
-  canonical toolchain produces behaviourally-equivalent results on
-  DREAM and C BEAM, modulo additive extensions.
-- **Per-milestone completeness.** Each milestone is complete and
-  fit for purpose within its declared scope before the next
-  starts. v0.1 = factorial end-to-end; v0.5 = Phoenix LiveView
-  clustered (shipped); v0.6 = full OTP parity, production-grade
-  perf (see `docs/design/02-roadmap.md`).
-- **Sub-millisecond startup.** v0.1 target: `dreamvm run
-  factorial.beam factorial:fact/1 20` completes in <50ms cold, <5ms warm.
-  Distinguishes DREAM from the C BEAM operationally.
-- **Honest performance.** Per-crate performance budget, declared
-  in the scope doc with workload + bound + benchmark
-  methodology. "Don't be embarrassing" acceptable on cold paths
-  when named. See `performance-bar.md`.
-- **Layered architecture.** Crates depend strictly upward in layer
-  number (or same-layer DAGs); enforced by `cargo xtask
-  check-layers`. See ADR 0001.
-- **Identity types defined once.** Atoms, pids, refs, ports, node
-  names are canonical in `erly-symbols`. See ADR 0004.
-- **Differential testing.** Every crate whose behaviour must match
-  C BEAM carries a differential oracle. See ADR 0008.
-- **Ecosystem citizenship.** OTP source is the authority for
-  semantic questions; DREAM-flavoured variants of canonical
-  formats are out of scope. Bug reports flow upstream when DREAM
-  surfaces ambiguities. See `ecosystem-citizenship.md`.
-- **Real-fixture discipline.** Tests of bytecode execution use
-  real `.beam` files generated against the pinned OTP. See
-  `test-discipline.md`.
-- **Pre-1.0 design freedom.** No backcompat shims, no
-  `#[non_exhaustive]` ceremony, no deprecated APIs. Dead variants
-  get deleted. A single 1.0 sweep hardens the surface before
-  the 1.0 commitment lands (ADR 0007).
+- **BEAM-compatible execution.** A `.beam` file produced by the supported
+  Erlang, Elixir, or Gleam toolchain observes the same behavior on DREAM and
+  the pinned OTP release unless it opts into an additive DREAM extension.
+- **A first-class Rust application API.** Rust services use the same pids,
+  mailboxes, links, monitors, exit reasons, and supervision protocols as BEAM
+  code through a small public SDK.
+- **Complete milestone outcomes.** Advertised workflows run end to end, their
+  prerequisites fail clearly when absent, and known limitations are narrow and
+  stated plainly.
+- **Measured performance.** A performance claim names the workload, baseline,
+  measurement method, and acceptable bound. Optimizations must preserve
+  correctness and show a relevant improvement.
+- **Layered ownership.** Dependencies follow the checked layer graph, and each
+  crate has a current scope document before higher layers depend on it.
+- **Canonical identities.** Atoms, pids, references, ports, and node names are
+  defined once in `erly-symbols`; DREAM may wrap them for VM storage but does
+  not fork their identity.
+- **Differential compatibility.** Behavior that must match OTP has an oracle or
+  other direct comparison against the pinned release.
+- **Real fixtures.** Bytecode execution tests use real `.beam` files compiled
+  with the pinned toolchain.
+- **Pre-1.0 design freedom.** Public APIs may be corrected without deprecation
+  cycles or compatibility shims. ADR 0007 owns the later stability sweep.
 
-## Non-goals (declined, not deprioritized)
+## Non-goals
 
-These are explicit cuts. Work toward them gets closed with a
-pointer to this list.
-
-- **C BEAM source compatibility.** DREAM does not port C BEAM. It
-  re-implements BEAM semantics in Rust on a different substrate.
-  C BEAM internals (HiPE, JIT layout, scheduler internals) are
-  not the reference.
-- **Wire-protocol incompatibilities.** DREAM speaks the Erlang
-  distribution protocol exactly as OTP defines it. Custom
-  DREAM-only dist extensions are not happening pre-1.0.
-- **Mock-friendly APIs.** DREAM is tested against real `.beam`
-  bytes. APIs designed for ease of mocking the VM are out of
-  scope; the discipline is real fixtures from the canonical
-  toolchain.
-- **JIT before v0.4.** v0.1-v0.3 shipped an interpreter only;
-  Cranelift JIT first landed at v0.4. Interpreter performance
-  bounded by "don't be embarrassing"; JIT brought the competitive
-  numbers.
-- **Backcompat before 1.0.** ADR 0007. Rename, restructure, and
-  delete freely pre-1.0; a single 1.0 sweep handles the
-  commitment.
-- **API stability hardening pre-1.0.** Single 1.0 sweep. No
-  `#[non_exhaustive]`, no deprecation cycles, no compatibility
-  shims pre-1.0.
-- **Reimplementing every BEAM NIF from scratch.** DREAM consumes
-  OTP `.beam` files where possible; curated Rust reimplementation
-  only where DREAM ships a native fast path (crypto, asn1, jiffy,
-  json, cowboy-clock, ssl).
-- **Reimplementing every OTP module from scratch.** DREAM consumes
-  the OTP `.beam` files where possible; curated Rust
-  reimplementation only where DREAM ships a native fast path.
-- **Shelling out to Erlang at runtime.** A DREAM process running
-  `erl -noshell` to "borrow" a BIF is anti-pattern; if a BIF is
-  needed, it is reimplemented in DREAM.
-- **Coverage targets as a metric.** Coverage is measured but not
-  a goal in itself. The goal is differential-test correctness
-  against C BEAM.
-- **Refactoring without a forcing function.** A refactor needs a
-  bug, a missing feature, or a clarity problem driving it.
-  Aesthetic-only refactors are deferred-with-trigger.
-- **Speculative pre-authoring of extension points.** Extension
-  points land when the consumer that drives the shape is
-  shipping, not before.
+- **Porting the C BEAM implementation.** OTP behavior is the reference; its C
+  data structures, scheduler internals, and JIT layout are not.
+- **Changing canonical BEAM formats.** DREAM does not add private ETF tags,
+  `.beam` chunks, or extensions to the OTP distribution wire protocol. A
+  separate additive transport may exist only with its own explicit contract;
+  it must not masquerade as standard Erlang distribution.
+- **Treating in-process VMs as security sandboxes.** VM-owned state provides
+  isolation and admission control, not memory, OOM, abort, or native-code
+  isolation. Hostile workloads need a process and OS security boundary.
+- **Mocking the VM in bytecode tests.** Test helpers may isolate unit-level
+  logic, but execution behavior is proved with real bytecode and OTP-backed
+  comparisons.
+- **Compatibility ceremony before 1.0.** Do not add deprecation layers,
+  `#[non_exhaustive]` hardening, or dead variants solely to preserve an earlier
+  pre-release API.
+- **Reimplementing OTP modules when their bytecode can run.** Native
+  replacements are selected for compatibility, integration, or measured
+  performance reasons, not because every OTP module needs a Rust twin.
+- **Outsourcing VM semantics to a host `erl`.** DREAM may launch ordinary child
+  programs and its packaged language tools, but it does not borrow missing BIF
+  or VM behavior from an external Erlang runtime.
+- **Coverage percentage as an outcome.** Coverage is useful evidence; the goal
+  is correct behavior at meaningful boundaries.
+- **Refactors without a concrete benefit.** A refactor should fix a defect,
+  remove reader cost, improve an API, enable a needed feature, or unlock a
+  measured performance change.
+- **Speculative extension points.** Generalize an interface when a real
+  consumer establishes its requirements.

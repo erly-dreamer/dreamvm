@@ -15,7 +15,7 @@ and `docs/process/backlog.md` for durable unfinished work. Release history
 belongs in `CHANGELOG.md` and the annotated tags.
 
 This workspace is the implementation home and the authoritative
-source for all design + scope decisions. Workspace docs are self-
+source for all design and scope decisions. Workspace docs are self-
 contained; no external doc-repo cross-references.
 
 ## To make progress on DREAM right now
@@ -105,14 +105,13 @@ whose behaviour must match C BEAM. Tests as documentation; slow tests
 
 ### Simplicity
 
-Clarity = constraint, not aspiration. Reader-cost compounds.
-Readability wins ties. Abstraction earns its place: 3 similar lines >
-premature abstraction; single-user abstraction = costume; "we might
-need this someday" = reason not to extract. Identity types live once
-in `erly-symbols`; DREAM wraps but never forks. Functional flavor:
-pure where possible, immutable preferred, sum types over flag-state
-machines, errors-as-values, `panic!` only for invariant violations.
-Dead variants and unused fields deleted pre-1.0. See
+Readability wins when correctness and measured performance are comparable.
+Abstractions need a current consumer or a boundary they make clearer; a few
+similar lines are often easier to maintain than a helper with one caller.
+Identity types live once in `erly-symbols`; DREAM wraps but never forks them.
+Prefer pure computation, immutable values, enums over flag combinations, typed
+errors, and `panic!` only for implementation invariants. Delete dead variants
+and unused fields before 1.0. See
 `docs/stewardship/simplicity.md`.
 
 ### Ecosystem citizenship
@@ -125,7 +124,7 @@ No silent OTP-version drift -- the supported OTP is named in
 `mise.toml` and bumped deliberately with regenerated fixtures. See
 `docs/stewardship/ecosystem-citizenship.md`.
 
-### Common shapes -> outcomes
+### Common decisions
 
 - "Fork an identity type (atom / pid / ref)" -> decline; identity
   lives in `erly-symbols`. DREAM wraps in `dreamvm-term` (ADR 0004).
@@ -177,8 +176,8 @@ For execution (most sessions):
 For deeper orientation:
 
 5. `docs/stewardship/README.md` -- index, then the relevant axis.
-6. `docs/decisions/` -- ADRs (0001-0033 are the current set; 0011 is
-   superseded by 0012; the README index carries per-ADR status).
+6. `docs/decisions/` -- ADRs; the README index carries current status and
+   supersession information.
 7. `docs/design/00-overview.md` -- what DREAM is.
 8. `docs/design/01-architecture.md` -- crate map, layer tiers.
 9. `docs/design/02-roadmap.md` -- milestone arc.
@@ -213,9 +212,9 @@ expensive mistakes.
   exists to catch this; do not work around a failing oracle by
   changing the oracle. See ADR 0008.
 - **Treating "out of scope" as code for "we'll get to it later."**
-  Out-of-domain entries are permanent and principled; deferred
-  entries need a real engineering reason. "No internal consumer
-  yet" and "we will get to it later" are not valid for either. See
+  Out-of-domain entries are durable ownership boundaries; deferred entries
+  need a concrete engineering reason. "No internal consumer yet" and "we will
+  get to it later" are not valid for either. See
   `docs/stewardship/scope-and-completeness.md`.
 - **Naming commit SHAs in durable docs.** Pre-public rebase, commit
   signing, and rebase merges all rewrite history; SHAs in scope
@@ -227,7 +226,7 @@ expensive mistakes.
   init-worktree script adds `target-dir` locally and marks the file
   `--assume-unchanged`. If it shows up in `git status`, something
   undid the assume-unchanged flag. Do not commit a `target-dir`
-  entry to main. See `## Per-worktree build isolation` above.
+  entry to main. See `## Per-worktree build isolation` below.
 
 ## Build and test
 

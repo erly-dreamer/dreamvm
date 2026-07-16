@@ -1,99 +1,57 @@
-# Posture
-
-What DREAM is, who it is for, and the disciplines that hold it
-together.
+# Project posture
 
 ## What DREAM is
 
-DREAM is a **Rust BEAM-compatible VM**. It loads `.beam` files
-compiled by the canonical Erlang / Elixir / Gleam toolchains, speaks
-Erlang distribution (EPMD + dist + RPC), and participates as a real
-BEAM node in clusters. It is not a port of the C BEAM; it is a
-ground-up Rust implementation built on top of erly's foundation
-crates.
+DREAM is a BEAM-compatible virtual machine implemented in Rust on erly
+primitives. It loads `.beam` files, participates in Erlang distribution, and
+lets native Rust processes use BEAM process semantics. It is a new
+implementation, not a port of the C BEAM.
 
-DREAM is BEAM-compatible by design: `.beam` files DREAM loads
-produce behaviourally-equivalent results to C BEAM on the same
-inputs. Extensions DREAM adds (typed mailboxes, native Rust
-processes, pluggable scheduling policies, JIT) are *additive* --
-pure-BEAM code observes BEAM semantics unchanged.
+Compatibility is the default. Pure BEAM code should observe OTP behavior.
+DREAM-specific features such as native Rust processes, typed Rust protocols,
+and alternative execution homes are additive.
 
-## Who DREAM is for
+## Who it serves
 
-Two notional consumer profiles:
+- Rust applications that want pids, mailboxes, links, monitors, supervision,
+  and optional BEAM execution without replacing their Rust async ecosystem.
+- Erlang, Elixir, and Gleam applications that want Rust services to participate
+  directly in their process protocols.
+- Embedded and redistributed applications that need explicit runtime contents,
+  startup, shutdown, and host-resource ownership.
+- Maintainers and researchers comparing VM behavior or performance against OTP
+  through reproducible fixtures and measurements.
 
-1. **Rust-first low-latency services.** Trading engines, embedded
-   systems, hardware adjacency. Want Rust as the primary language
-   with BEAM semantics on top for supervision, hot reload, and
-   distribution.
-2. **Single-binary CLIs.** Elixir-flavoured utilities that want to
-   ship without bundling the C BEAM. Want startup latency, static
-   linking, cross-compilation.
+## Current stage
 
-The v0.5 acceptance test (Phoenix LiveView clustered with PubSub +
-Presence, TLS, hot code reload) shipped and covers the OTP-application
-shape both profiles depend on.
+DREAM is pre-1.0. `v0.7.0` is the latest tagged internal milestone, and v0.8 is
+finishing the Rust and BEAM interoperability program. The
+[roadmap](../design/02-roadmap.md) describes shipped milestones and the current
+release outcome. ADR 0007 defines the later 1.0 stability commitment.
 
-## Project stage
+Before 1.0, the better API design wins and obsolete variants are removed.
+BEAM-observable behavior does not receive the same freedom: compatibility is a
+standing requirement throughout development.
 
-Pre-1.0. Design exploration complete; implementation in progress.
-Right design wins; no backcompat shims; dead variants get deleted; a
-single 1.0 sweep eventually hardens the surface (ADR 0007).
+## Working disciplines
 
-The roadmap is milestone-shaped, not crate-shaped. v0.1 shipped
-factorial end-to-end; v0.2 added spawn / scheduler / GC; v0.3 added
-OTP behaviours + distribution; v0.4 added JIT + Rust processes; v0.5
-shipped the Phoenix LiveView clustered acceptance test. v0.6 is now
-in progress: production-grade BEAM replacement -- full OTP parity,
-comparable-or-better performance vs C BEAM, empty BEAM-shaped backlog.
-1.0 follows v0.6 after the API soak per ADR 0007. Each milestone is
-**complete and fit for purpose within its declared scope** before
-the next one starts; partial milestones are not a thing DREAM does.
-
-## Recurring disciplines
-
-The disciplines below show up across every crate, every PR, every
-review:
-
-- **BEAM compatibility is non-negotiable.** Differential testing
-  against the pinned OTP version (ADR 0008). Deviations are flagged
-  loud, never silent. See `beam-compatibility.md`.
-- **Layered architecture, enforced.** `cargo xtask check-layers`
-  catches upward dependencies. Same-layer DAGs allowed; no upward
-  edges. See ADR 0001.
-- **Identity types live once.** Atoms, pids, refs, ports, node
-  names are canonical in `erly-symbols`. DREAM wraps them in
-  `dreamvm-term` for in-VM packing but does not fork them. See
-  ADR 0004.
-- **Per-crate scope doc.** Before a crate has dependents, it has a
-  scope doc. See ADR 0005.
-- **Real fixtures over mocks.** Bytecode execution tests use real
-  `.beam` files compiled from `.erl` sources against the pinned
-  OTP. Mocks that pass while reality is broken are an explicit
-  anti-pattern. See `test-discipline.md`.
-- **No fabrication.** When OTP behaviour informs a design decision,
-  cite OTP source (`~/github/erlang/otp/`) or the published OTP
-  docs. Inferring behaviour from memory or training data is a
-  documented failure mode. See `ecosystem-citizenship.md`.
-- **Cost annotation.** BIFs declare reduction cost. Long-running
-  operations yield. The reduction system is the canonical fairness
-  mechanism (Principle 9). See `performance-bar.md`.
-- **Honest performance.** Performance claims come with workload +
-  budget + measurement, not vibes. "Faster than BEAM" is not a
-  promise we make casually. See `performance-bar.md`.
+- Compare BEAM-observable behavior with the pinned OTP release and keep
+  deviations visible.
+- Enforce the crate layer graph with `cargo xtask check-layers`.
+- Keep canonical identity types in `erly-symbols`.
+- Give each crate a maintained scope document before higher layers depend on it.
+- Use real `.beam` fixtures for bytecode execution tests.
+- Verify OTP behavior in source or published documentation rather than relying
+  on memory.
+- Charge and yield long-running VM work through the reduction or continuation
+  mechanisms owned by the runtime.
+- Attach performance claims to reproducible workloads and measurements.
 
 ## What DREAM is not
 
-- A port of C BEAM. The semantics match; the implementation
-  doesn't.
-- A toolbox of independent crates (that's erly). DREAM is a single
-  coherent VM that happens to be implemented as a multi-crate
-  workspace for layering and testability.
-- A research project. The exploration phase is closed. The work
-  now is implementation against a settled design.
-- An ecosystem competitor. DREAM is BEAM-compatible by design;
-  Erlang / Elixir / Gleam are first-class. If DREAM diverges from
-  BEAM, that is a DREAM bug, not a BEAM bug.
-- A multi-language VM. DREAM runs BEAM bytecode and (post-v0.4)
-  native Rust processes that observe BEAM semantics. It is not a
-  CLR-style polyglot runtime.
+- It is not a collection of unrelated runtime primitives; that is erly's role.
+- It is not a general polyglot VM. It runs BEAM bytecode and native Rust
+  processes with an explicit interop contract.
+- It is not an in-process hostile-code sandbox.
+- It is not an alternative language ecosystem. Erlang, Elixir, Gleam, OTP
+  formats, and BEAM tooling remain first-class compatibility targets.

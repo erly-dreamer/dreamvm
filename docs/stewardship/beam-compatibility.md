@@ -1,152 +1,81 @@
 # BEAM compatibility
 
-The load-bearing axis. DREAM exists to run BEAM bytecode with BEAM
-semantics on a Rust substrate; anything that breaks that contract
-breaks DREAM.
+DREAM runs BEAM bytecode on a Rust implementation. A `.beam` file loaded by
+DREAM should produce the same observable result as it does on the pinned OTP
+release unless it explicitly uses an additive DREAM feature.
 
-## The contract
+## Observable contract
 
-`.beam` files DREAM loads produce **behaviourally equivalent**
-results to C BEAM on the same inputs. "Behaviourally equivalent"
-means:
+Compatibility includes:
 
-- Bytecode execution: same arithmetic, same comparisons, same
-  pattern matching, same exception semantics, same module / function
-  / arity dispatch.
-- Process semantics: same mailbox ordering, same selective receive,
-  same link / monitor propagation, same exit reason shapes.
-- Error model: same three-class taxonomy (error / exit / throw),
-  same stack trace format, same try / catch unwinding rules.
-- BIF semantics: each BIF DREAM ships behaves identically to its
-  OTP counterpart on the same inputs. Where OTP source documents
-  the behaviour, DREAM matches the source. Where OTP behaviour is
-  empirically observable but not documented, DREAM's differential
-  oracle pins it.
-- Distribution: same EPMD handshake, same dist protocol wire
-  format, same atom cache semantics, same net-tick mechanics, same
-  nodedown reasons.
-- Module loading: same purge semantics (curr / old), same on_load
-  hook ordering, same code:load_file behaviour.
-- Hot reload: same multi-version coexistence, same atomic batch
-  loading.
+- bytecode execution, pattern matching, arithmetic, comparisons, calls, and
+  exception handling;
+- mailbox and selective-receive ordering, links, monitors, aliases, exits, and
+  process lifecycle;
+- BIF results, exceptions, side effects, and scheduler-visible behavior;
+- ETF and Erlang distribution framing, handshakes, atom caching, ticks, and
+  connection-loss behavior;
+- module loading, `on_load`, code versions, purge behavior, and hot-code
+  replacement; and
+- behavior used by standard OTP libraries and tools, including details that
+  are observable even when the public documentation is incomplete.
 
-Where DREAM extends BEAM (typed mailboxes, native Rust processes,
-pluggable scheduling policies, JIT), the extensions are **additive**:
-pure-BEAM code observes BEAM semantics unchanged. A `.beam` file that
-does not opt into a DREAM extension sees no difference between DREAM
-and C BEAM beyond performance.
+DREAM extensions must be additive. Native Rust processes, typed Rust APIs,
+alternative execution homes, tracing, and JIT compilation may add capability;
+pure BEAM code must continue to observe BEAM semantics.
 
-## What this rules out
+This rules out plausible-but-wrong return values, private variants of canonical
+formats, and optimizations that change results or ordering. Performance does
+not justify a compatibility regression.
 
-- **Silent semantic divergence.** If DREAM and C BEAM produce
-  different results on the same input, that is a DREAM bug unless
-  the difference is a documented additive extension.
-- **"Close enough" matching.** Integer overflow that wraps to a
-  different value, atom ordering that differs by one comparison
-  rule, list operations with subtly different reduction costs --
-  all unacceptable.
-- **Implementation-defined fudge.** "OTP doesn't promise this
-  particular behaviour, so DREAM can do whatever" -- decline. If
-  real programs in the wild depend on the behaviour (and Hyrum's
-  Law says they do), DREAM matches it.
-- **"Faster wrong answer."** Performance never trumps correctness.
-  A JIT optimization that breaks BEAM semantics is a bug, not a
-  trade-off.
-- **DREAM-flavoured variants of canonical shapes.** Custom dist
-  protocol extensions, custom `.beam` chunks, custom OTP behaviour
-  message formats -- all out of scope. DREAM speaks the protocols
-  OTP defines.
+## Verify behavior against OTP
 
-## What this allows
+OTP source in `~/github/erlang/otp/` and the published OTP documentation are
+the authorities. When a design or fix depends on OTP behavior, cite the module
+or source function that establishes it. A precise source reference in the
+commit message lets a future maintainer repeat the investigation.
 
-- **Additive extensions.** Typed mailboxes, native Rust processes,
-  pluggable schedulers, JIT-specialized dispatch -- additive
-  features that pure-BEAM code does not observe.
-- **Better error messages.** DREAM's error messages can be more
-  informative than C BEAM's (richer stack traces, type-aware
-  diagnostics) as long as the underlying exception shape matches.
-- **Better performance.** DREAM can be faster than C BEAM on any
-  workload as long as the answers match.
-- **Better observability.** Tracing, profiling, structured logging
-  -- all additive instrumentation that does not change behaviour
-  observed by user code.
+If source and documentation leave an ambiguity, use a small reproducible probe
+against the pinned OTP toolchain. Do not infer protocol or error behavior from
+memory.
 
-## The differential discipline
+## Differential tests
 
-Every crate whose behaviour must match C BEAM carries a differential
-oracle per ADR 0008. The oracle is generated by an xtask subcommand
-that drives the canonical implementation (`erl`, `elixirc`) against
-a curated input set; the oracle is committed; tests assert DREAM's
-behaviour matches the oracle entry-by-entry.
+Every crate whose behavior must match OTP needs a differential oracle or an
+equivalent direct comparison, as required by ADR 0008. Curated cases should
+cover meaningful boundaries and error shapes. Property tests complement those
+cases by exploring broader input spaces; they do not replace the reference
+implementation.
 
-The fixture set is curated, not arbitrary. Each entry exists because
-it answers a specific behavioural question: a boundary value, a
-known-tricky encoding, an error shape that exception machinery must
-reproduce. Property tests check invariants over large input spaces;
-oracle tests pin specific known truths.
+When an oracle fails:
 
-When the differential oracle goes red:
+- Determine whether DREAM changed, the pinned OTP release changed, or the
+  oracle generator is wrong.
+- If DREAM diverged, fix DREAM and keep the reference output unchanged.
+- If a deliberate OTP bump changed behavior, review the generated diff and
+  update DREAM or document the supported-version distinction before accepting
+  the new oracle.
+- If OTP appears to have regressed or is ambiguous, reduce the case and follow
+  the upstream process in [ecosystem citizenship](ecosystem-citizenship.md).
 
-1. Read the diff. Is the divergence in DREAM's output or the
-   oracle's?
-2. If the oracle changed (because OTP changed), the oracle diff is
-   audited explicitly. A reviewer sees the diff and decides whether
-   to accept (OTP changed, DREAM follows) or reject (DREAM is
-   right; OTP regressed -- file upstream).
-3. If DREAM's output changed, that is a bug. Fix the bug, do not
-   regenerate the oracle.
+Never regenerate an oracle merely to make a failing test green.
 
-Regenerating an oracle to make a failing test pass is the explicit
-anti-pattern. The oracle exists to catch silent drift; circumventing
-it defeats its purpose.
+## BIF outcomes
 
-## Citing OTP source
+For a call supported by the pinned OTP build, DREAM either implements the same
+behavior or reports a visible compatibility failure while the implementation
+is being completed. It must not return a fabricated value that happens to have
+a plausible shape.
 
-When designing a feature or resolving an ambiguity, the authority
-is OTP source (`~/github/erlang/otp/`) and the published OTP docs.
-**Fabrication from memory or training data is a documented failure
-mode.** If a design decision rests on "I think OTP does X," that
-needs a citation before it lands: a file path + line range, or a
-link to the OTP docs page.
+An explicit `notsup` is appropriate only when the reference build also lacks
+the capability, the platform cannot provide it and OTP exposes the same
+platform distinction, or a maintained limitation names the temporary gap.
+The standard-OTP-success/DREAM-failure sweep must remain empty for the release
+surface.
 
-The cost of being wrong about OTP behaviour is silent BEAM
-divergence; the cost of citing is opening a file. Always cite.
+## Implementation freedom
 
-## Citing OTP source in commit messages
-
-When a fix or feature is informed by OTP source, the commit message
-references the source (file + range) so future readers can re-walk
-the reasoning. Bodies of commit messages are exempt from the no-SHAs
-rule because they rebase with the work; durable docs (ADRs, scope
-docs, stewardship) reference work descriptively, not by SHA.
-
-## A BIF never lies silently
-
-When adding or auditing a BIF, there are exactly three acceptable
-outcomes -- and "silently returns a plausible wrong value" is not one
-of them:
-
-1. **Real semantics.** Implement the behaviour and shape faithfully
-   (byte-exact where the value is portable; documented VM-internal
-   differences where it is not).
-2. **Honest error.** Raise the error OTP would raise, or a clearly
-   labelled `notsup`/`not_implemented` with the correct error shape,
-   where the capability is genuinely absent.
-3. **Documented stub + sweep entry.** A deliberate placeholder that
-   is recorded as such (crate *Deferred* section + the coverage
-   sweep) so it is visible, not forgotten.
-
-A stub that returns a made-up value that merely *looks* right is the
-worst outcome: it passes casual inspection, defeats the differential
-oracle's usefulness, and turns into a silent BEAM divergence in
-production. Under the no-surprises bar this is the failure mode to
-hunt: anywhere DREAM `notsup`/`badarg`s but a standard OTP 29 build
-succeeds, and anywhere DREAM answers where OTP would have errored.
-
-## Where DREAM gets to be opinionated
-
-Where OTP behaviour is implementation-defined and Hyrum's-Law-safe
-(no real program depends on the specific choice), DREAM picks the
-more obvious / faster / simpler option. The bar is high: "no real
-program depends" needs to be defensible against actual production
-code, not just toy examples. When in doubt, match OTP.
+DREAM may choose different data structures, scheduling internals, allocation
+strategies, diagnostics, and instrumentation. When a choice is not observable
+to BEAM code or standard tools, clarity and performance decide it. When the
+choice is observable or uncertain, match OTP and add a test.

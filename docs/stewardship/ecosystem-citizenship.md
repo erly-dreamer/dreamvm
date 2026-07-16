@@ -1,109 +1,66 @@
 # Ecosystem citizenship
 
-DREAM is BEAM-compatible by design. That makes DREAM a participant
-in the BEAM ecosystem, not a competitor to it. The disciplines
-below keep DREAM in good standing.
+DREAM participates in the BEAM ecosystem. It follows OTP behavior and formats,
+works with existing language toolchains, and sends useful ambiguities or bugs
+back upstream.
 
-## Cite OTP source as authority
+## Use OTP as the authority
 
-When DREAM's behaviour rests on "OTP does X," that needs a citation
-before it lands. Not a paraphrase; an actual reference:
+When DREAM behavior depends on what OTP does, verify it in
+`~/github/erlang/otp/` or the published OTP documentation. Cite the source
+module or function in the change. A small pinned-OTP probe is appropriate when
+the behavior is observable but not documented clearly.
 
-- File path + line range in `~/github/erlang/otp/`. (`lib/kernel/src/rpc.erl:550-563`.)
-- Or a published OTP doc page URL.
+Memory and training data are useful starting points, not evidence for a
+compatibility decision.
 
-Memory and training data are not authoritative. "I think OTP does
-this" is a starting point; "OTP source at file:line does this" is
-a finishing point. The cost of being wrong about OTP behaviour is
-silent BEAM divergence; the cost of opening a file is small.
+## Report useful upstream findings
 
-Commit messages reference OTP source when a fix or design is OTP-
-informed, so future readers can re-walk the reasoning. Durable
-docs (ADRs, scope docs, stewardship) reference work descriptively
-("the OTP rpcify_exception envelope", not by SHA) because SHAs rot
-when history rebases.
+When differential work exposes an OTP ambiguity, documentation gap, or likely
+bug:
 
-## File OTP issues upstream
+- reduce it to a small reproducer;
+- check another relevant OTP release when practical;
+- open a focused `erlang/otp` issue when clarification would help users or
+  other implementers; and
+- record the issue beside DREAM's owning limitation or compatibility test.
 
-When differential testing surfaces something ambiguous, undocumented,
-or buggy in OTP, the discipline is:
+DREAM still needs a defined behavior while an issue is open. Match the
+documented or established behavior unless the maintained limitation explains a
+different temporary result.
 
-1. Verify the behaviour against multiple OTP versions if practical.
-2. Open an issue at `erlang/otp` with a minimal reproducer.
-3. Note the issue in `docs/upstream-issues.md` (or the equivalent;
-   add the doc when the first issue lands).
-4. Decide DREAM's stance: match the documented behaviour, match the
-   observed behaviour, or defer the BIF with the upstream
-   ambiguity as the engineering reason.
+## Preserve canonical formats
 
-The bar for an upstream filing: "this surprised us during real
-work, and clarification would help every implementer." Not every
-quirk gets filed; signal-rich filings are what get attention.
+- ETF uses the tags and encoding rules defined by OTP.
+- Erlang distribution uses the standard handshake and wire protocol.
+- `.beam` input follows the IFF chunks and semantics expected by OTP tooling.
+- When DREAM ships a standard diagnostic artifact such as a crash dump, it
+  should be consumable by the corresponding BEAM tools.
 
-## Stay compatible with what tools expect
+Additive DREAM protocols or transports must have separate names and capability
+contracts. They do not alter standard files or wire formats silently.
 
-DREAM does not ship DREAM-flavoured variants of canonical formats.
+## Bump OTP deliberately
 
-- `.beam` files DREAM emits (if any -- v0.x does not emit; it only
-  consumes) match the IFF chunk layout OTP defines.
-- Dist protocol wire format matches OTP exactly. No custom DREAM
-  extensions to the handshake or the message format.
-- ETF wire format is OTP's ETF. No DREAM-only tag variants.
-- Crashdump format: when DREAM ships crashdumps, the format is
-  OTP's crashdump format, parseable by the standard tools.
+The reference toolchain is pinned in `mise.toml`. An OTP bump includes:
 
-Where DREAM extends BEAM (typed mailboxes, native Rust processes,
-JIT-specialized dispatch), the extensions are additive: pure-BEAM
-tools observe BEAM semantics; DREAM-aware tools get the extensions.
+- updating the pin;
+- regenerating committed fixtures and oracles;
+- reviewing behavioral diffs instead of accepting them mechanically; and
+- updating supported-peer claims or code when the release changes an
+  interoperable protocol surface.
 
-## No silent OTP-version drift
+A crate may support peers across a wider OTP range than the single pinned
+reference. Name that range in the owning scope document and test the relevant
+wire behavior. Do not infer a supported range from a successful compile.
 
-The supported OTP version is pinned in `mise.toml` and bumped
-deliberately:
+## Work with the ecosystem
 
-1. Update the `mise.toml` pin.
-2. Regenerate every fixture and oracle against the new toolchain.
-3. Review the diffs. Real BEAM-behaviour changes surface as oracle
-   diffs and get explicit attention.
-4. Land the bump as one commit with the rationale in the message.
+Run ordinary applications without DREAM-specific patches where the compatible
+surface should suffice. Match long-standing OTP quirks when real code depends
+on them, and pursue cleanup upstream separately. Describe comparisons with OTP
+in technical terms rather than presenting DREAM as a replacement ecosystem.
 
-Bumping the pin without regenerating fixtures means "we're testing
-against OTP version N but claiming compatibility with N+1"; that is
-the explicit anti-pattern.
-
-Per-crate scope docs may declare a **supported peer-OTP range**
-distinct from the pinned reference. Where applicable (distribution
-crates, RPC, behaviours), the range covers the OTP versions DREAM
-inter-operates with as a cluster peer. Default lower bound: most
-recent maintained LTS at the time the crate ships.
-
-## DREAM as a good neighbour
-
-- **Phoenix LiveView shipped at v0.5.** DREAM positions itself as
-  ready to run Phoenix applications, so DREAM does the work of
-  making Phoenix applications run. Application-level workarounds for
-  DREAM's limitations are the explicit anti-pattern; DREAM fixes the
-  limitations.
-- **Bug-compatible where users depend on it.** If an OTP quirk
-  has shipped behaviour for years, real applications depend on
-  the quirk (Hyrum's Law). DREAM matches the quirk and files an
-  upstream issue separately if the quirk is genuinely a bug.
-- **No marketing against OTP.** DREAM is not "BEAM done right" or
-  "the BEAM you wanted." DREAM is a Rust BEAM-compatible VM with
-  a different substrate; the comparison is technical and
-  axis-specific, not editorial.
-
-## Citing in this workspace
-
-When a scope doc, ADR, or design doc rests on an OTP-source
-finding, the citation goes inline:
-
-> The `{badrpc, Reason}` envelope is generated by OTP's
-> `rpc:call/4` at
-> `~/github/erlang/otp/lib/kernel/src/rpc.erl::execute_call/3`
-> lines 306-323. DREAM's `dreamvm-distribution` decoder matches
-> this shape exactly.
-
-The path uses the canonical erlang/otp checkout path; the line
-range is approximate (OTP source moves between versions, but the
-function name + range gives the reader enough to re-find it).
+Durable docs reference OTP functions or published pages rather than local line
+numbers alone, because source moves between releases. Commit messages may add
+the exact file and range used during the investigation.

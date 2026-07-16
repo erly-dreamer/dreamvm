@@ -1,146 +1,87 @@
 # Scope and completeness
 
-What "ready" means for a DREAM milestone, and how scope decisions
-within a milestone get made.
+This page distinguishes a deliberate ownership boundary from unfinished work.
+That distinction keeps important compatibility gaps from disappearing behind
+an “out of scope” label.
 
-## The shape of DREAM's scope
+## Release completeness
 
-DREAM is a VM, not a toolbox. Its scope is milestone-shaped, not
-crate-shaped: each milestone (v0.1, v0.2, ... v0.5+) has a
-deliverable that ships **complete and fit for purpose within its
-declared scope** before the next milestone begins.
+A milestone is ready when its advertised workflows run end to end, required
+prerequisites fail clearly when absent, and the known limitations are narrow
+and accurate. Landed behavior must also satisfy the standing project rules:
 
-The milestone deliverables are non-negotiable once committed; per-
-crate scope within a milestone is where the in-vs-out decisions
-get made. See `docs/design/02-roadmap.md` for the milestone arc.
+- BEAM-observable behavior matches the pinned OTP release;
+- bytecode tests use real fixtures and compatibility-sensitive crates have a
+  differential oracle;
+- user input and resource failures follow the resilience contract;
+- the layer graph and identity ownership rules remain clean; and
+- performance claims meet the measured bar in
+  [performance-bar.md](performance-bar.md).
 
-## What "ready" means
+The [roadmap](../design/02-roadmap.md) owns milestone outcomes. The
+[plan](../process/plan.md) owns current direction, and the
+[backlog](../process/backlog.md) owns durable unfinished work.
 
-A DREAM milestone is ready when:
+## Out of domain
 
-- **The milestone's success criterion runs end-to-end.** v0.6:
-  DREAM passes the BEAM-parity gate on the named workloads with
-  no known incompatibilities.
-- **Every crate involved has a scope doc with `Status: ready`.**
-  Per ADR 0005's release-readiness checklist; the walk is not
-  skippable.
-- **All disciplines satisfied for landed work.** Real `.beam`
-  fixtures, differential oracle against C BEAM for any
-  behaviour-matching crate (ADR 0008), no panics on user input,
-  no fabrication, layer rule clean.
-- **Performance bounded by declared budget.** Per-crate budget +
-  measurement, not vibes. See `performance-bar.md`.
-- **No silent BEAM divergence.** The differential oracle is
-  green on the curated fixture set; any documented divergences
-  are additive extensions that pure-BEAM code does not observe.
+An item is out of domain when the current crate or subsystem is deliberately
+not its owner. The classification is durable for that owner and names where the
+responsibility belongs, if anywhere.
 
-The version number on a milestone is bookkeeping, not a stage. We
-do **not** ship "partial v0.1" followed by "more complete v0.2."
-Each milestone is complete within its declared scope; the next
-milestone adds capability.
+Examples include:
 
-## In-scope vs out-of-scope
+- JIT compilation is not an interpreter responsibility; it belongs in the JIT
+  crate and must preserve the interpreter contract.
+- Hostile-workload isolation is not an in-process `Vm` guarantee; it requires a
+  process and OS sandbox design.
+- Application dependency graphs and include resolution do not belong in the
+  small `Node::compile_and_load` helper; they need an application compiler
+  boundary.
 
-Every scope-doc *Out of scope* entry is classified as one of:
+“Not in this crate” does not mean “never in DREAM.” Point to the real owner or
+state the project-level non-goal.
 
-### Out of domain (permanent)
+## Deferred work
 
-A principled scope cut. The crate (or milestone) is deliberately
-not the place for this. These are scope-defining decisions, not
-deferrals.
+Deferred work belongs to the current owner but cannot be completed in the
+present slice for a concrete engineering reason. Useful reasons include:
 
-Examples:
+- a named upstream capability is unavailable;
+- the required reference oracle or real fixture does not exist yet;
+- a performance-sensitive design needs a representative benchmark; or
+- an OTP ambiguity has a reduced reproducer and awaits an upstream answer.
 
-- "Hot code reload" is out of domain for v0.1 -- it lands v0.3
-  per the roadmap.
-- "Cranelift JIT" is out of domain for `dreamvm-interp` -- the
-  interpreter is the interpreter; JIT lives in
-  `dreamvm-jit-cranelift` at v0.4.
-- "C NIF ABI compatibility" is out of domain for DREAM v0.x --
-  the strategy is curated Rust reimplementation.
+These are not sufficient reasons:
 
-Out-of-domain entries do not carry an engineering reason because
-they are not engineering-deferred; they are scope-defining. The
-right home is named explicitly (a different crate, a later
-milestone, or "no crate / never").
+- no DREAM crate consumes it yet;
+- it can be done later;
+- the API has not been designed; or
+- the implementation has not been written.
 
-### Deferred (engineering-bounded)
+BEAM compatibility is driven by what real `.beam` code observes, not by
+whether DREAM itself currently calls the function. Pre-1.0 API uncertainty is
+a reason to research and choose a design while changes are still inexpensive.
 
-In-domain functionality the milestone or crate would naturally
-ship, but does not, for a concrete engineering reason. The bar:
+## Classify findings once
 
-- "Blocked on `erly-erldist-tokio` Wave 2 landing." Concrete
-  upstream dep.
-- "Needs a benchmark we have not built; the perf-budget number
-  would be guessed." Measurement gap.
-- "Requires the differential oracle infrastructure that ships
-  with v0.2." Tooling not yet there.
-- "OTP source is ambiguous; we have an open issue filed and
-  await clarification." Ecosystem dependency.
+- Put crate-local deferred work in the crate scope document.
+- Put cross-cutting decided work in the repository backlog.
+- Put an unresolved, consequential design question in the current plan until
+  it is decided.
+- Put a durable architectural decision in an ADR.
+- Remove completed entries; Git history records the implementation.
 
-The bar a deferred reason does **not** clear:
+An old “out of scope,” “declined,” or “unrepresentable” label is not authority
+by itself. Recheck it against the current owner, stewardship rules, and
+technical evidence.
 
-- "No internal DREAM crate consumes this yet." Polls the wrong
-  audience -- the audience is `.beam` files compiled by real
-  Erlang / Elixir / Gleam code, not DREAM's own roadmap.
-- "We will get to it in a later milestone." Without a concrete
-  engineering blocker, that is incompleteness, not a deferral.
-- "The API shape is uncertain; we want a consumer to anchor
-  it." Pre-1.0, shape is the cheapest thing to change. Pick
-  the most OTP-faithful shape and ship; refine on contact.
-- "I have not written it yet." Incompleteness wearing a
-  deferral costume.
+## Compatibility check
 
-A deferred entry is honest backlog. It tells future contributors
-that this is a known gap with a real reason, not a deliberate cut
-and not a soft "maybe later."
+For BEAM behavior, ask whether a reasonable Erlang, Elixir, or Gleam program
+could rely on it. If so, it belongs somewhere in the compatibility surface and
+must match OTP.
 
-## The compatibility test
-
-For any candidate in-scope item, the test is:
-
-> Would a `.beam` file produced by a reasonable Erlang / Elixir /
-> Gleam program in production rely on this behaviour?
-
-If yes, the behaviour is in scope and must match C BEAM. The
-internal DREAM roadmap does not get a vote.
-
-For extension features (typed mailboxes, native Rust processes,
-JIT), the test is different:
-
-> Does this feature make DREAM more useful than C BEAM for the
-> three consumer profiles in `posture.md`, without breaking
-> BEAM compatibility for code that does not opt in?
-
-If yes, the extension is in scope but lands per the milestone
-roadmap, not opportunistically.
-
-## What this means for the release-readiness walk
-
-ADR 0005's release-readiness checklist gets a mandatory bullet:
-every *Out of scope* entry is classified. Out-of-domain entries
-have a one-line reasoning. Deferred entries have a specific
-engineering reason that is **not** "no internal consumer yet" and
-**not** "we will get to it later." A scope doc that fails this
-walk does not clear the ready bar.
-
-When in doubt, the question to ask is: "if a Phoenix application
-running on real OTP today were ported to DREAM tomorrow, would
-this scope cut surprise its author?" If yes, the cut is wrong; if
-no, the reasoning is sound.
-
-## What this does not change
-
-- **No skipped tests / fixtures / oracles.** A deferred entry
-  with an honest engineering reason is still subject to the rest
-  of the project's disciplines when it lands. We do not ship
-  in-scope features with weaker tests to make the in-scope set
-  bigger.
-- **No mission creep across crate boundaries.** If a candidate
-  feature really belongs in a different crate (a different
-  layer, a different milestone), classify as out of domain and
-  point at where it lives instead.
-- **No silent compat divergence.** "We don't ship this BIF yet"
-  is honest; "this BIF behaves slightly differently" is not.
-  Differential testing surfaces divergences; we close them or
-  document them as additive extensions.
+For a DREAM extension, ask whether it provides a concrete benefit without
+changing the behavior of code that does not opt in. Then give the extension an
+explicit owner, contract, and test rather than folding it into an unrelated
+runtime path.
