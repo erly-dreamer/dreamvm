@@ -10,8 +10,8 @@
 //! by `cluster::system` and `cluster::app`.
 
 use erly_code::{
-    CodeError, encode_all_loaded_call, encode_module_status_all_call, parse_all_loaded_reply,
-    parse_module_status_all_reply,
+    CodeError, encode_all_loaded_call, encode_module_status_all_call, encode_which_call,
+    parse_all_loaded_reply, parse_module_status_all_reply, parse_which_reply,
 };
 use erly_erldist::DistMessage;
 use erly_rpc::{PendingId, Rpc};
@@ -74,6 +74,31 @@ pub fn module_status_all(
     let parser = ReplyParser::new(move |t| {
         parse_module_status_all_reply(t).map_err(reply_parse_error_from_code)
     });
+    Ok((id, msg, parser))
+}
+
+/// Build a request for `code:which(Module)`.
+///
+/// Returns the module's source location: `Some(ModuleSource)` when the module
+/// is on the peer's code path (an absolute file path, `Preloaded`, or
+/// `CoverCompiled`), or `None` when the code server replies `non_existing`.
+///
+/// Delegates its wire shape to `erly-code`'s `encode_which_call` /
+/// `parse_which_reply` (the same layer-4 codec as `all_loaded` and
+/// `module_status_all`). The internal companion-presence probe
+/// (`Session::ets_first_keys`) issues the same `code:which/1` call; this is the
+/// public per-module verb a cluster-survey tool reaches for alongside
+/// `all_loaded` and `module_status_all`.
+///
+/// Reference: `lib/kernel/src/code.erl::which/1`.
+pub fn which(
+    rpc: &mut Rpc,
+    module: Atom,
+) -> Result<(PendingId, DistMessage, ReplyParser<Option<ModuleSource>>), ClusterError> {
+    let env = encode_which_call(&module);
+    let (id, msg) = rpc.call(env.module, env.function, env.args);
+    let parser =
+        ReplyParser::new(move |t| parse_which_reply(t).map_err(reply_parse_error_from_code));
     Ok((id, msg, parser))
 }
 

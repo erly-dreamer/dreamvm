@@ -62,7 +62,8 @@
 //!   `ets_first_keys`.
 //! - **System verbs**: `system_info`, `memory`, `statistics`, `nodes`,
 //!   `system_flag`.
-//! - **Code verbs**: `code_all_loaded`, `code_module_status_all`.
+//! - **Code verbs**: `code_all_loaded`, `code_module_status_all`,
+//!   `code_which`.
 //! - **Distribution verbs**: `net_kernel_state`, `peer_node_name`,
 //!   `net_ticktime`.
 //! - **Global verbs**: `globally_registered_names`, `whereis_globally`.

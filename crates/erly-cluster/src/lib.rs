@@ -617,6 +617,20 @@ impl<'a, A: Adapter> Session<'a, A> {
         self.drive(id, msg, parser, timeout)
     }
 
+    /// Call `code:which(module)`.
+    ///
+    /// Returns the module's source location (`Some(ModuleSource)` for a file
+    /// path, `Preloaded`, or `CoverCompiled`), or `None` when the peer's code
+    /// server replies `non_existing` (the module is not on its code path).
+    pub fn code_which(
+        &mut self,
+        module: erly_symbols::Atom,
+        timeout: Duration,
+    ) -> Result<Option<code::ModuleSource>, SessionError<A::Error>> {
+        let (id, msg, parser) = code::which(self.rpc, module).map_err(SessionError::Cluster)?;
+        self.drive(id, msg, parser, timeout)
+    }
+
     // -------------------------------------------------------------------
     // ets companion verbs
     // -------------------------------------------------------------------

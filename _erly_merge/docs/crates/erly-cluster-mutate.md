@@ -9,10 +9,13 @@ ready ADR-0017 codec siblings `erly-code`, `erly-supervisor`)
 ## What this crate is
 
 The mutating sibling of `erly-cluster`. Where `erly-cluster` is
-the read-only typed BIF-wrapper toolkit for cluster introspection,
-`erly-cluster-mutate` covers the verbs that change remote-peer
-state: exit signals, process suspension, code purge, application
-lifecycle, name registration, and per-process flag writes.
+the typed BIF-wrapper toolkit for cluster introspection -- read-only
+apart from the single node-wide `erlang:system_flag/2` setter it
+inherits from the `erly-system-info` codec (see that crate's
+Out-of-scope note) -- `erly-cluster-mutate` covers the verbs that
+change remote-peer state: exit signals, process suspension, code
+purge, application lifecycle, name registration, and per-process
+flag writes.
 
 The split from `erly-cluster` is a separation-of-concerns scope
 cut, not a deferral. Tools reaching for a read-only introspection

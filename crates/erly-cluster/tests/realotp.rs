@@ -400,6 +400,30 @@ fn remaining_session_wrappers_against_real_otp() {
             .any(|(module, _status)| module.as_str() == "erlang"),
         "code:module_status/0 should include erlang module"
     );
+
+    // `erlang` is a preloaded module, so `code:which(erlang)` returns the
+    // `preloaded` atom, which decodes to `Some(ModuleSource::Preloaded)`.
+    let which_erlang = session
+        .code_which(erly_symbols::Atom::known("erlang"), timeout)
+        .expect("code_which(erlang)");
+    assert_eq!(
+        which_erlang,
+        Some(erly_cluster::code::ModuleSource::Preloaded),
+        "code:which(erlang) should report the preloaded source"
+    );
+
+    // A module that is not on the peer's code path returns `non_existing`,
+    // which decodes to `None`.
+    let which_missing = session
+        .code_which(
+            erly_symbols::Atom::known("erly_no_such_module_xyz"),
+            timeout,
+        )
+        .expect("code_which(missing)");
+    assert!(
+        which_missing.is_none(),
+        "code:which of an absent module should be None"
+    );
 }
 
 /// Walk the codec-delegated Session methods against a real OTP node.

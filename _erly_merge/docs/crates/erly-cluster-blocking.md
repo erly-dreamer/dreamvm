@@ -37,7 +37,7 @@ per ADR 0017); this crate owns the connection-driving wrapper:
   `process_list`, `process_info`, `registered`, `whereis`, `is_alive`,
   `which_applications`, `loaded_applications`, `supervision_tree`,
   `application_master`, `application_master_child`, `count_children`,
-  `code_all_loaded`, `code_module_status_all`,
+  `code_all_loaded`, `code_module_status_all`, `code_which`,
   `ets_all`, `ets_info`, `ets_fixed`, `ets_fixation`, `ets_first_keys`,
   `system_info_one`, `system_info`, `memory`, `statistics`,
   `schedulers_online`, `system_flag`,
@@ -137,6 +137,10 @@ impl<A: Adapter> ClusterClient<A> {
     pub fn code_module_status_all(
         &mut self,
     ) -> Result<Vec<(Atom, code::ModuleStatus)>, ClusterClientError>;
+    pub fn code_which(
+        &mut self,
+        module: Atom,
+    ) -> Result<Option<code::ModuleSource>, ClusterClientError>;
     pub fn ets_first_keys(
         &mut self,
         table: ets::EtsTableId,

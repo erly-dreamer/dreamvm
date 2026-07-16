@@ -460,6 +460,8 @@ pub fn all_loaded(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<
 
 pub fn module_status_all(rpc: &mut Rpc) -> Result<(PendingId, DistMessage, ReplyParser<Vec<(Atom, ModuleStatus)>>), ClusterError>;
 
+pub fn which(rpc: &mut Rpc, module: Atom) -> Result<(PendingId, DistMessage, ReplyParser<Option<ModuleSource>>), ClusterError>;
+
 pub use erly_code::ModuleEntry;
 pub use erly_code::ModuleSource;
 pub use erly_code::ModuleStatus;
@@ -479,28 +481,27 @@ preloaded modules, or `Path(String)` for file-system modules).
 (object code matches what is on disk), `Modified` (disk has a newer
 version), or `Removed` (the module's beam file no longer exists).
 
+`which` wraps `code:which/1`: returns `Some(ModuleSource)` when the module
+is on the peer's code path (an absolute file path, `Preloaded`, or
+`CoverCompiled`), or `None` when the code server replies `non_existing`.
+Per-module source-path lookup complements `all_loaded` and
+`module_status_all` for the cluster-survey use case. The same `code:which/1`
+wire shape backs the internal companion-presence probe used by
+`Session::ets_first_keys`; `which` exposes it as a first-class per-module
+verb delegating to `erly-code`'s `encode_which_call` / `parse_which_reply`.
+
 `ModuleEntry`, `ModuleSource`, and `ModuleStatus` are re-exported from
 `erly-code` so callers of `erly-cluster` do not need to add `erly-code`
 as a direct dependency for the common introspection case.
 
-**Rationale for inline placement.** Two thin wrappers that delegate their
+**Rationale for inline placement.** Three thin wrappers that delegate their
 wire shape to `erly-code` do not justify a separate `erly-cluster-code`
 sibling crate. Cluster-survey use cases (finding which modules are loaded,
 checking for modified or removed modules relative to disk) want these
 alongside the process- and system-level introspection verbs, not in a
 separate crate. The no-shapeless-new-crates non-goal applies: splitting
-two helpers into their own crate produces a crate with no articulable
+these helpers into their own crate produces a crate with no articulable
 differentiation from the existing module that delegates them.
-
-**Known gap: `code:which/1`.** Per-module source-path lookup
-(`code:which/1`) is an in-domain query a cluster-survey tool would
-expect alongside `all_loaded` and `module_status_all`. The codec shape
-is already proven: `Session::probe_companion` issues `code:which(module)`
-internally and decodes the reply (`non_existing` atom, charlist path,
-`cover_compiled` / `preloaded` atoms). Exposing it as a public verb is
-a thin wrapper over code already in the crate; no engineering blocker
-prevents it. The public surface should grow a `code::which` verb in a
-follow-on.
 
 ### `Session` ergonomics layer
 
@@ -552,6 +553,7 @@ impl<'a, A: Adapter> Session<'a, A> {
     // code submodule delegation
     pub fn code_all_loaded(&mut self, timeout: Duration) -> Result<Vec<code::ModuleEntry>, SessionError<A::Error>>;
     pub fn code_module_status_all(&mut self, timeout: Duration) -> Result<Vec<(Atom, code::ModuleStatus)>, SessionError<A::Error>>;
+    pub fn code_which(&mut self, module: Atom, timeout: Duration) -> Result<Option<code::ModuleSource>, SessionError<A::Error>>;
 }
 ```
 
@@ -693,9 +695,10 @@ decoded terms.
 - **Bytecode-level introspection.** `code:get_object_code/1`
   and `beam_lib`-equivalent on the remote node is a separate
   concern that uses `erly-beam-format` + a different RPC
-  shape; not this crate. The two thin wrappers that are in
-  scope (`code:all_loaded/0` and `code:module_status/0`) are
-  documented in the `code` submodule section above.
+  shape; not this crate. The three thin wrappers that are in
+  scope (`code:all_loaded/0`, `code:module_status/0`, and
+  `code:which/1`) are documented in the `code` submodule section
+  above.
 - **Mutation operations.** `erlang:exit/2`,
   `erlang:suspend_process/1`, `code:purge/1`,
   `application:stop/1`, `process_flag/2`, `register/2` belong

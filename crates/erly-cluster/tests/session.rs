@@ -17,7 +17,7 @@ use erly_cluster::{Session, SessionError};
 use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term};
 use erly_rpc::{LocalCaller, Rpc};
-use erly_symbols::NodeName;
+use erly_symbols::{Atom, NodeName};
 use std::time::Duration;
 
 fn test_rpc() -> Rpc {
@@ -49,6 +49,46 @@ fn process_list_happy_path_records_one_envelope() {
         1,
         "exactly one RPC envelope should have been sent"
     );
+}
+
+// ---------------------------------------------------------------------------
+// code_which: happy paths through the erly-code `which` delegation
+// ---------------------------------------------------------------------------
+
+/// `code:which/1` replying `non_existing` maps to `None` (module not on the
+/// peer's code path). Confirms the delegation to `erly-code`'s
+/// `parse_which_reply` and that exactly one envelope is sent.
+#[test]
+fn code_which_non_existing_returns_none() {
+    let mut rpc = test_rpc();
+    let reply = atom_term("non_existing");
+    let (mut adapter, sent) = MockAdapter::new(vec![reply]);
+    let mut session = Session::new(&mut rpc, &mut adapter);
+
+    let loc = session
+        .code_which(Atom::known("no_such_module"), Duration::from_secs(1))
+        .expect("code_which");
+    assert!(loc.is_none(), "non_existing maps to None");
+    assert_eq!(
+        sent.lock().unwrap().len(),
+        1,
+        "exactly one RPC envelope should have been sent"
+    );
+}
+
+/// `code:which/1` replying `preloaded` maps to
+/// `Some(ModuleSource::Preloaded)`.
+#[test]
+fn code_which_preloaded_returns_some() {
+    let mut rpc = test_rpc();
+    let reply = atom_term("preloaded");
+    let (mut adapter, _sent) = MockAdapter::new(vec![reply]);
+    let mut session = Session::new(&mut rpc, &mut adapter);
+
+    let loc = session
+        .code_which(Atom::known("erlang"), Duration::from_secs(1))
+        .expect("code_which");
+    assert_eq!(loc, Some(erly_cluster::code::ModuleSource::Preloaded));
 }
 
 // ---------------------------------------------------------------------------

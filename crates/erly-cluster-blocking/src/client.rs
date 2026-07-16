@@ -269,6 +269,21 @@ where
             .map_err(|e| map_session_error(e, "code_module_status_all"))
     }
 
+    /// Call `code:which(module)`.
+    ///
+    /// Returns the module's source location (`Some(ModuleSource)` for a file
+    /// path, `Preloaded`, or `CoverCompiled`), or `None` when the peer's code
+    /// server replies `non_existing`.
+    pub fn code_which(
+        &mut self,
+        module: Atom,
+    ) -> Result<Option<code::ModuleSource>, ClusterClientError> {
+        let mut session = Session::new(&mut self.rpc, &mut self.adapter);
+        session
+            .code_which(module, self.timeout)
+            .map_err(|e| map_session_error(e, "code_which"))
+    }
+
     // ------------------------------------------------------------------
     // ets verbs
     // ------------------------------------------------------------------

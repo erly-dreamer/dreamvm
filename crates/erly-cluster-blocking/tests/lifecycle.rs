@@ -88,6 +88,31 @@ fn extract_call_target(msg: &DistMessage) -> (String, String) {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// `code_which` maps a `non_existing` reply to `None` and targets `code:which`.
+#[test]
+fn code_which_non_existing_returns_none() {
+    use erly_symbols::Atom;
+    let (mut live, sent) = build_live_with_replies(vec![atom_term("non_existing")]);
+    let loc = live
+        .code_which(Atom::known("no_such_module"))
+        .expect("code_which");
+    assert!(loc.is_none(), "non_existing maps to None");
+    let msgs = sent.lock().unwrap();
+    assert_eq!(msgs.len(), 1, "exactly one RPC envelope sent");
+    let (m, f) = extract_call_target(&msgs[0]);
+    assert_eq!((m.as_str(), f.as_str()), ("code", "which"));
+}
+
+/// `code_which` maps a `preloaded` reply to `Some(ModuleSource::Preloaded)`.
+#[test]
+fn code_which_preloaded_returns_some() {
+    use erly_cluster_blocking::ModuleSource;
+    use erly_symbols::Atom;
+    let (mut live, _sent) = build_live_with_replies(vec![atom_term("preloaded")]);
+    let loc = live.code_which(Atom::known("erlang")).expect("code_which");
+    assert_eq!(loc, Some(ModuleSource::Preloaded));
+}
+
 /// `peer()` returns the peer info that was passed at construction.
 #[test]
 fn peer_returns_constructed_peer_info() {

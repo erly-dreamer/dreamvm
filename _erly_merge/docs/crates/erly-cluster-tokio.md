@@ -250,8 +250,8 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
 
 ### Known gaps (in-domain, no engineering blocker)
 
-The tokio surface is missing two verbs the blocking sibling ships.
-Both delegate to sans-io codec functions already exercised by the
+The tokio surface is missing three verbs the blocking sibling ships.
+Each delegates to sans-io codec functions already exercised by the
 blocking client; the async drive loop handles the same shape. No
 engineering blocker prevents them; they are library work to close.
 
@@ -265,6 +265,11 @@ engineering blocker prevents them; they are library work to close.
   tokio client already exposes. `nodes_connected` is
   `nodes_filtered(Connected)` by construction in the `erly-system-info`
   codec.
+- **`code_which`.** The blocking sibling's `Session::code_which` wraps
+  `code:which/1` via `erly-code`'s `encode_which_call` /
+  `parse_which_reply`, returning `Option<ModuleSource>`. The async
+  equivalent is one codec call through the existing `drive_inner` loop,
+  identical in shape to `code_all_loaded`.
 
 ## Definition of done for v0.1
 
