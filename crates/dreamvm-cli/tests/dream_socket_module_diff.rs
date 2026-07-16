@@ -14,13 +14,13 @@
 //! (`call_ext`), which the merged BIF table dispatches; those functions locally
 //! call `nif_*` (a local call bypasses BIF dispatch). So DREAM intercepts the
 //! public API and the raw Erlang `socket.beam`/`prim_socket.beam` bytecode drives
-//! the rest. Wait-bearing ops (accept/connect/send/recv/sendto/recvfrom) trap so
-//! they never block the scheduler thread.
+//! the rest. Send operations trap; receive/connect/accept operations use
+//! nonblocking readiness notifications. Neither path blocks a scheduler thread.
 //!
-//! These tests byte-compare a real `socket:*` round-trip on DREAM against OTP
-//! 29.0.1 -- both must agree on the bytes delivered. A third test byte-compares
-//! the `gen_tcp {inet_backend, socket}` round-trip (DREAM's `gen_tcp` BIFs shadow
-//! the module wholesale, so the backend option is a no-op).
+//! These tests compare real `socket:*` calls on DREAM with OTP 29.0.1. The
+//! suite also covers a `gen_tcp {inet_backend, socket}` round-trip; DREAM's
+//! `gen_tcp` BIFs shadow that module, so the backend option is currently a
+//! no-op there.
 
 mod support;
 
@@ -88,6 +88,67 @@ main(_) ->
         {Addr, Data}
     catch Cl:E -> {caught, Cl, E} end,
     io:format("udp_roundtrip=~p~n", [R]),
+    halt(0).
+"#;
+
+/// The Unix select-mode state machine for `socket:recvfrom/4`. References and
+/// socket handles are normalized to booleans so the output remains directly
+/// comparable across VMs.
+const RECVFROM_MODES_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok, R} = socket:open(inet, dgram, udp),
+    ok = socket:bind(R, #{family => inet, addr => loopback, port => 0}),
+    {ok, W} = socket:open(inet, dgram, udp),
+    ok = socket:bind(W, #{family => inet, addr => loopback, port => 0}),
+    {ok, #{port := Port}} = socket:sockname(R),
+    Dest = #{family => inet, addr => loopback, port => Port},
+
+    Zero = socket:recvfrom(R, 4, [], 0),
+    {select, {select_info, recvfrom, CancelHandle} = CancelInfo} =
+        socket:recvfrom(R, 4, [], nowait),
+    Cancel = socket:cancel(R, CancelInfo),
+    CancelMailbox = receive _ -> message after 0 -> empty end,
+    ok = socket:sendto(W, <<1,2,3,4,5,6>>, Dest),
+    {ok, {_CancelSource, Truncated}} = socket:recvfrom(R, 4, [], 0),
+
+    Deadline = socket:recvfrom(R, 4, [], 10),
+    DeadlineMailbox = receive _ -> message after 0 -> empty end,
+
+    Handle = make_ref(),
+    {select, {select_info, recvfrom, Handle}} =
+        socket:recvfrom(R, 4, [], Handle),
+    ok = socket:sendto(W, <<"live">>, Dest),
+    SelectReceived =
+        receive
+            {'$socket', R, select, Handle} -> true
+        after 1000 -> false
+        end,
+    {ok, {_SelectSource, SelectedData}} =
+        socket:recvfrom(R, 4, [], Handle),
+
+    spawn(fun() ->
+        timer:sleep(10),
+        ok = socket:sendto(W, <<"wait">>, Dest)
+    end),
+    {ok, {_BlockingSource, BlockingData}} =
+        socket:recvfrom(R, 4, [], infinity),
+
+    {select, QueuedInfo} = socket:recvfrom(R, 4, [], nowait),
+    ok = socket:sendto(W, <<"race">>, Dest),
+    timer:sleep(20),
+    QueuedCancel = socket:cancel(R, QueuedInfo),
+    QueuedMailbox = receive _ -> message after 0 -> empty end,
+    {ok, {_QueuedSource, QueuedData}} = socket:recvfrom(R, 4, [], 0),
+
+    ok = socket:close(R),
+    ok = socket:close(W),
+    io:format("recvfrom_modes=~0p~n",
+              [{Zero,
+                is_reference(CancelHandle), Cancel, CancelMailbox, Truncated,
+                Deadline, DeadlineMailbox,
+                SelectReceived, SelectedData, BlockingData,
+                QueuedCancel, QueuedMailbox, QueuedData}]),
     halt(0).
 "#;
 
@@ -633,6 +694,31 @@ fn dream_socket_module_udp_roundtrip_matches_otp() {
     assert_eq!(
         dream, otp,
         "DREAM socket:* UDP round-trip diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
+/// `recvfrom` must use OTP's Unix select protocol for every timeout/handle
+/// mode, including cancellation after readiness has raced into the mailbox.
+#[test]
+fn dream_socket_recvfrom_modes_and_cancellation_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-recvfrom-modes", RECVFROM_MODES_PROBE);
+    let otp = otp_line(&otp_root, &script, "recvfrom_modes=");
+    let dream = dream_line(&script, "recvfrom_modes=");
+
+    let expected = "recvfrom_modes={{error,timeout},true,ok,empty,<<1,2,3,4>>,{error,timeout},empty,true,<<\"live\">>,<<\"wait\">>,ok,empty,<<\"race\">>}";
+    assert_eq!(
+        otp.as_deref(),
+        Some(expected),
+        "sanity: OTP 29.0.1 recvfrom select contract changed"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM socket:recvfrom/4 modes diverged from OTP 29.0.1:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }

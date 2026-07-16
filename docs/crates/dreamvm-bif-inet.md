@@ -50,8 +50,8 @@ VM's `PrimSocketRegistry`.
 
 - A wait-bearing operation must never call `block_on` from a scheduler slot.
   Classic operations trap and park the calling process. `prim_socket`
-  `accept`, `connect`, and `recv` use nonblocking attempts plus OTP-compatible
-  select notifications.
+  `accept`, `connect`, `recv`, and `recvfrom` use nonblocking attempts plus
+  OTP-compatible select notifications.
 - Trap producers store their result before waking the scheduler. Term
   construction that depends on a process region happens after resume, not on a
   worker. The shared blocking-trap producer uses Tokio's blocking pool when a
@@ -144,9 +144,11 @@ boolean options `reuseaddr`, `keepalive`, `broadcast`, and `tcp:nodelay`.
 Setters and getters operate on the live descriptor; unsupported or read-only
 setters return OTP's structured `invalid` error instead of reporting a
 no-effect success. `shutdown` applies `read`, `write`, and `read_write`
-half-closes synchronously to the live descriptor. `accept`, `connect`, and
-`recv` implement the select-handle protocol needed by blocking, deadline, and
-`nowait` calls in `socket.erl`.
+half-closes synchronously to the live descriptor. `accept`, `connect`, `recv`,
+and `recvfrom` implement the select-handle protocol needed by blocking,
+deadline, and `nowait` calls in `socket.erl`. `recvfrom` registrations can be
+canceled without consuming the next datagram or leaving a select notification;
+closing the socket instead sends the standard `{Handle, closed}` abort.
 
 ## Compatibility gaps
 
@@ -219,10 +221,15 @@ claims that the behavior is permanently out of scope.
   `invalid` socket-option error; capability queries advertise only the hosted
   subset. This includes commonly used options such as buffer sizing, linger,
   timeouts, multicast controls, and ancillary-data controls.
-- Only `accept`, `connect`, and `recv` implement the select protocol.
-  `send`, `sendto`, and `recvfrom` trap to completion and do not honor all
-  select/completion handle modes. Cancellation does not cancel readiness
-  registration and can leave a later select notification behind.
+- `send` and `sendto` trap to completion and do not honor all
+  select/completion handle modes. `accept`, `connect`, and stream `recv`
+  readiness registrations are still fire-and-forget: cancellation can leave a
+  later select notification behind. `recvfrom` has tracked cancellation and
+  does not share that gap.
+- OTP serializes concurrent operations of the same class and queues other
+  calling processes behind the current reader, writer, or acceptor. DREAM does
+  not yet model those per-socket operation queues; concurrent readers can all
+  receive readiness notifications and race when they retry.
 - Receive failures can be collapsed to `closed`, losing a more precise error
   reason or partial-data result.
 - `recvmsg`, `recvmmsg`, `sendmsg`, `sendmmsg`, `sendv`, socket sendfile,

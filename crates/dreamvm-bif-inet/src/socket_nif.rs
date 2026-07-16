@@ -19,7 +19,7 @@
 //!
 //! Two styles of wait-bearing op coexist:
 //!
-//! - `recv`, `accept`, `connect` implement OTP's `select` async protocol
+//! - `recv`, `recvfrom`, `accept`, and `connect` implement OTP's `select` async protocol
 //!   directly (see "Async select-protocol delivery" below). They never block:
 //!   a non-blocking attempt runs on the scheduler thread and, on would-block,
 //!   returns the bare `select` atom and arms an off-scheduler readiness future
@@ -30,7 +30,7 @@
 //!   an indistinguishable `reference()` handle for both the nowait and the
 //!   blocking paths, the blocking (`*_deadline`) path is driven by `socket.erl`'s
 //!   own `receive`-loop off those same messages.
-//! - `send`, `sendto`, and `recvfrom` return
+//! - `send` and `sendto` return
 //!   `NativeOutcome::Trap(future)` via [`crate::trap::trap_io`]: the I/O future
 //!   is driven on a tokio worker thread while the scheduler parks the caller and
 //!   resumes it with the final result. `socket.erl`'s driver clauses accept a
@@ -80,6 +80,7 @@ use erly_symbols::Atom;
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::task::AbortHandle;
 
 use crate::trap::trap_io;
 
@@ -335,6 +336,26 @@ struct SocketRegistryEntry {
     use_registry: AtomicBool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecvfromSelectState {
+    Armed,
+    SelectQueued,
+    Cancelled,
+}
+
+/// One outstanding Unix-select-style `recvfrom` readiness registration.
+///
+/// The readiness task never consumes a datagram. It only queues the select
+/// notification; the caller's retry performs the receive. Keeping the task and
+/// its ingress state here lets `socket:cancel/2` stop both sides of the race.
+struct RecvfromSelect {
+    handle: OffHeapTerm,
+    owner: Pid,
+    inbox: Arc<NativeMessageInbox>,
+    state: Mutex<RecvfromSelectState>,
+    abort: Mutex<Option<AbortHandle>>,
+}
+
 impl SocketRegistryEntry {
     fn new(socket_ref: &Term, inbox: Arc<NativeMessageInbox>, enabled: bool) -> Self {
         Self {
@@ -364,6 +385,9 @@ struct Slot {
     /// the real `accept(2)` and stashes the accepted socket here; the retry pops
     /// it. Empty for non-listeners.
     pending_accepts: Mutex<std::collections::VecDeque<OffHeapTerm>>,
+    /// UDP `recvfrom` readiness registrations keyed by their select handle.
+    /// The table is per socket, inside the per-VM socket registry.
+    pending_recvfrom: Mutex<HashMap<RefKey, Arc<RecvfromSelect>>>,
 }
 
 impl Slot {
@@ -385,6 +409,7 @@ impl Slot {
             bound: AtomicBool::new(false),
             counters: Mutex::new(SocketCounters::default()),
             pending_accepts: Mutex::new(std::collections::VecDeque::new()),
+            pending_recvfrom: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -516,6 +541,7 @@ impl PrimSocketRegistry {
         let mut closed = 0;
         for key in &victims {
             if let Some(slot) = self.remove(key) {
+                stop_all_recvfrom(&slot, slot.registry.socket_ref.as_term(), false);
                 *slot.state.lock().expect("prim_socket slot poisoned") = SockState::Closed;
                 if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
                     notify_socket_registry(
@@ -564,6 +590,163 @@ fn current_or_standalone_registry() -> Arc<PrimSocketRegistry> {
 fn get_slot(t: &Term) -> Option<Arc<Slot>> {
     let key = ref_key(t)?;
     current_or_standalone_registry().get(&key)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelRecvfromResult {
+    Ok,
+    SelectSent,
+    NotFound,
+}
+
+fn remove_queued_recvfrom_select(registration: &RecvfromSelect, socket_ref: &Term) -> usize {
+    let expected = socket_async_msg(socket_ref, "select", registration.handle.as_term().clone());
+    registration.inbox.remove_where(|message| {
+        message.to == registration.owner && message.msg.as_term() == &expected
+    })
+}
+
+/// Stop one readiness task and remove a select notification that has reached
+/// native ingress but not yet the BEAM mailbox.
+fn cancel_recvfrom_registration(
+    registration: &RecvfromSelect,
+    socket_ref: &Term,
+) -> CancelRecvfromResult {
+    let result = {
+        let mut state = registration
+            .state
+            .lock()
+            .expect("recvfrom registration poisoned");
+        match *state {
+            RecvfromSelectState::Armed => {
+                *state = RecvfromSelectState::Cancelled;
+                CancelRecvfromResult::Ok
+            }
+            RecvfromSelectState::SelectQueued => {
+                remove_queued_recvfrom_select(registration, socket_ref);
+                *state = RecvfromSelectState::Cancelled;
+                CancelRecvfromResult::SelectSent
+            }
+            RecvfromSelectState::Cancelled => CancelRecvfromResult::NotFound,
+        }
+    };
+    if let Some(abort) = registration
+        .abort
+        .lock()
+        .expect("recvfrom abort handle poisoned")
+        .take()
+    {
+        abort.abort();
+    }
+    result
+}
+
+/// Repeating a receive from the same process replaces its previous select
+/// registration, matching the Unix socket implementation's current-reader
+/// rule. The public wrapper has already consumed a select message on an
+/// ordinary retry; removing native-ingress copies also closes the early-retry
+/// race.
+fn retire_owner_recvfrom(slot: &Slot, socket_ref: &Term, owner: Option<&Pid>) {
+    let Some(owner) = owner else { return };
+    let registrations: Vec<Arc<RecvfromSelect>> = {
+        let mut pending = slot
+            .pending_recvfrom
+            .lock()
+            .expect("pending recvfrom poisoned");
+        let keys: Vec<RefKey> = pending
+            .iter()
+            .filter_map(|(key, registration)| (&registration.owner == owner).then_some(*key))
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| pending.remove(&key))
+            .collect()
+    };
+    for registration in registrations {
+        cancel_recvfrom_registration(&registration, socket_ref);
+    }
+}
+
+fn stop_all_recvfrom(slot: &Slot, socket_ref: &Term, notify_abort: bool) {
+    let registrations: Vec<Arc<RecvfromSelect>> = slot
+        .pending_recvfrom
+        .lock()
+        .expect("pending recvfrom poisoned")
+        .drain()
+        .map(|(_, registration)| registration)
+        .collect();
+    for registration in registrations {
+        let result = cancel_recvfrom_registration(&registration, socket_ref);
+        if notify_abort && result != CancelRecvfromResult::NotFound {
+            let message = socket_async_msg(
+                socket_ref,
+                "abort",
+                Term::tuple(vec![registration.handle.as_term().clone(), atom("closed")]),
+            );
+            registration
+                .inbox
+                .push(registration.owner.clone(), OffHeapTerm::detach(&message));
+            socket_delivery::waker().wake();
+        }
+    }
+}
+
+fn arm_recvfrom_ready(
+    slot: &Arc<Slot>,
+    socket_ref: &Term,
+    handle: &Term,
+    owner: Pid,
+    udp: Arc<UdpSocket>,
+) {
+    let Some(key) = ref_key(handle) else { return };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let inbox = native_message_inbox::current_or_fallback();
+    let registration = Arc::new(RecvfromSelect {
+        handle: OffHeapTerm::detach(handle),
+        owner: owner.clone(),
+        inbox: Arc::clone(&inbox),
+        state: Mutex::new(RecvfromSelectState::Armed),
+        abort: Mutex::new(None),
+    });
+    if let Some(previous) = slot
+        .pending_recvfrom
+        .lock()
+        .expect("pending recvfrom poisoned")
+        .insert(key, Arc::clone(&registration))
+    {
+        cancel_recvfrom_registration(&previous, socket_ref);
+    }
+
+    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let registration_task = Arc::clone(&registration);
+    let waker = socket_delivery::waker();
+    let task = runtime.spawn(async move {
+        if udp.readable().await.is_err() {
+            return;
+        }
+        let mut state = registration_task
+            .state
+            .lock()
+            .expect("recvfrom registration poisoned");
+        if *state == RecvfromSelectState::Armed {
+            let message = socket_async_msg(
+                socket_ref.as_term(),
+                "select",
+                registration_task.handle.as_term().clone(),
+            );
+            registration_task.inbox.push(
+                registration_task.owner.clone(),
+                OffHeapTerm::detach(&message),
+            );
+            *state = RecvfromSelectState::SelectQueued;
+            waker.wake();
+        }
+    });
+    *registration
+        .abort
+        .lock()
+        .expect("recvfrom abort handle poisoned") = Some(task.abort_handle());
 }
 
 // ---------------------------------------------------------------------------
@@ -1685,11 +1868,17 @@ pub fn bif_ps_sendto_5(
 }
 
 // ---------------------------------------------------------------------------
-// prim_socket:recvfrom/4  (UDP, traps)
+// prim_socket:recvfrom/4  (UDP, select protocol)
 // ---------------------------------------------------------------------------
 
 /// `prim_socket:recvfrom(SockRef, Length, Flags, RecvRef) ->
-///      {ok, {Source, Bin}} | {error, _}`
+///      {ok, {Source, Bin}} | timeout | select | {error, _}`
+///
+/// This follows the Unix `esock` protocol: perform one non-blocking receive;
+/// a `zero` handle reports `timeout`, while a reference handle arms a
+/// non-consuming readability watcher and reports `select`. `socket.erl` owns
+/// the deadline receive loop and converts those primitive results into the
+/// public blocking, timeout, and nowait contracts.
 ///
 /// OTP: `prim_socket.erl` `recvfrom/4` -> `nif_recvfrom/4`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "recvfrom", arity = 4, cost = 20)]
@@ -1697,7 +1886,7 @@ pub fn bif_ps_recvfrom_4(
     sref: Term,
     length: Term,
     _flags: Term,
-    _recvref: Term,
+    recvref: Term,
 ) -> Result<NativeOutcome, Exception> {
     let slot = match get_slot(&sref) {
         Some(s) => s,
@@ -1715,33 +1904,47 @@ pub fn bif_ps_recvfrom_4(
         ReprView::Int(n) if n > 0 => n as usize,
         _ => 65536,
     };
+    let owner = async_bif::owning_pid_attribution();
+    retire_owner_recvfrom(&slot, &sref, owner.as_ref());
     slot.counters
         .lock()
         .expect("socket counters poisoned")
         .read_tries += 1;
-    let counters_slot = Arc::clone(&slot);
-    trap_io(async move {
-        let mut buf = vec![0u8; want.max(1)];
-        match udp.recv_from(&mut buf).await {
-            Ok((n, src)) => {
-                counters_slot
-                    .counters
+    let mut buf = vec![0u8; want.max(1)];
+    match udp.try_recv_from(&mut buf) {
+        Ok((n, src)) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_success(n);
+            buf.truncate(n);
+            Ok(NativeOutcome::Return(ok_tuple(Term::tuple(vec![
+                sockaddr_term(&src),
+                Term::binary(buf),
+            ]))))
+        }
+        Err(ref error) if error.kind() == io::ErrorKind::WouldBlock => {
+            if let Some(handle) = select_handle(&recvref) {
+                slot.counters
                     .lock()
                     .expect("socket counters poisoned")
-                    .read_success(n);
-                buf.truncate(n);
-                ok_tuple(Term::tuple(vec![sockaddr_term(&src), Term::binary(buf)]))
-            }
-            Err(e) => {
-                counters_slot
-                    .counters
-                    .lock()
-                    .expect("socket counters poisoned")
-                    .read_fails += 1;
-                io_err(&e)
+                    .read_waits += 1;
+                if let Some(owner) = owner {
+                    arm_recvfrom_ready(&slot, &sref, &handle, owner, udp);
+                }
+                Ok(NativeOutcome::Return(atom("select")))
+            } else {
+                Ok(NativeOutcome::Return(atom("timeout")))
             }
         }
-    })
+        Err(error) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_fails += 1;
+            Ok(NativeOutcome::Return(io_err(&error)))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1761,6 +1964,7 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
     if let Some(key) = ref_key(&sref)
         && let Some(slot) = current_or_standalone_registry().remove(&key)
     {
+        stop_all_recvfrom(&slot, &sref, true);
         *slot.state.lock().expect("slot") = SockState::Closed;
         if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
             notify_socket_registry(&slot.registry.registry_inbox, "del", &sref);
@@ -2379,26 +2583,53 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
 // prim_socket:cancel/3
 // ---------------------------------------------------------------------------
 
-/// `prim_socket:cancel(SockRef, Op, Ref) -> ok | {error, _}`
+/// `prim_socket:cancel(SockRef, Op, Ref) ->
+///      ok | select_sent | not_found | {error, closed}`
 ///
-/// Called by `socket.erl` when a blocking op's deadline fires while an async
-/// (`select`) operation is outstanding. DREAM's armed readiness futures are
-/// fire-and-forget, so cancel currently cannot abort an in-flight one. A
-/// socket owned by the current VM reports `ok`; an unknown or foreign-VM
-/// reference reports `{error, closed}`. The readiness future may still deliver
-/// a now-stray `{'$socket', _, select, Ref}` to the caller's mailbox. This only matters on the exact
-/// deadline-fires-as-fd-becomes-ready race; the common `nowait` and
-/// `infinity`-timeout paths never call cancel. Tracking readiness handles for
-/// real cancellation is enumerated follow-on work.
+/// `recvfrom` registrations are cancellable through both the Tokio readiness
+/// task and the per-VM native-message ingress. `socket.erl` flushes an already
+/// delivered mailbox message after `select_sent`, completing OTP's guarantee
+/// that no select/completion/abort notification remains when `socket:cancel/2`
+/// returns. Other operation classes retain their existing compatibility shim
+/// until their select registrations move onto the same tracked substrate.
 ///
 /// OTP: `prim_socket.erl` `cancel/3` -> `nif_cancel/3`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "cancel", arity = 3, cost = 3)]
-pub fn bif_ps_cancel_3(sref: Term, _op: Term, _ref: Term) -> Result<Term, Exception> {
-    if get_slot(&sref).is_some() {
-        Ok(ok())
-    } else {
-        Ok(err_atom("closed"))
+pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Exception> {
+    let Some(slot) = get_slot(&sref) else {
+        return Ok(err_atom("closed"));
+    };
+    if atom_name(&op) != Some("recvfrom") {
+        return Ok(ok());
     }
+    let Some(key) = ref_key(&op_ref) else {
+        return Err(Exception::badarg());
+    };
+    let owner = async_bif::owning_pid_attribution();
+    let registration = {
+        let mut pending = slot
+            .pending_recvfrom
+            .lock()
+            .expect("pending recvfrom poisoned");
+        match pending.get(&key) {
+            Some(registration)
+                if owner
+                    .as_ref()
+                    .is_some_and(|owner| owner == &registration.owner) =>
+            {
+                pending.remove(&key)
+            }
+            _ => None,
+        }
+    };
+    let Some(registration) = registration else {
+        return Ok(atom("not_found"));
+    };
+    Ok(match cancel_recvfrom_registration(&registration, &sref) {
+        CancelRecvfromResult::Ok => ok(),
+        CancelRecvfromResult::SelectSent => atom("select_sent"),
+        CancelRecvfromResult::NotFound => atom("not_found"),
+    })
 }
 
 #[cfg(test)]
@@ -2427,6 +2658,42 @@ mod tests {
         opts: Term,
     ) -> Result<Term, Exception> {
         ps_open_4(domain, typ, protocol, opts).map(|(result, _registered)| result)
+    }
+
+    fn bound_udp_for_select_test() -> Term {
+        let opts = Term::map_from_pairs(vec![(atom("use_registry"), atom("false"))]);
+        let socket = opened_ref(
+            &open_for_test(atom("inet"), atom("dgram"), atom("udp"), opts)
+                .expect("open UDP socket"),
+        );
+        let bind = Term::map_from_pairs(vec![
+            (atom("family"), atom("inet")),
+            (atom("addr"), atom("loopback")),
+            (atom("port"), Term::from(0i64)),
+        ]);
+        assert_eq!(
+            bif_ps_bind_2_inner(socket.clone(), bind).expect("bind UDP socket"),
+            ok()
+        );
+        socket
+    }
+
+    fn recvfrom_return(socket: Term, handle: Term) -> Term {
+        returned_term(bif_ps_recvfrom_4_inner(
+            socket,
+            Term::from(4i64),
+            Term::nil(),
+            handle,
+        ))
+    }
+
+    fn udp_local_addr(socket: &Term) -> SocketAddr {
+        let slot = get_slot(socket).expect("live UDP slot");
+        let state = slot.state.lock().expect("slot");
+        match &*state {
+            SockState::Udp(udp) => udp.local_addr().expect("UDP local address"),
+            _ => panic!("expected bound UDP socket"),
+        }
     }
 
     #[test]
@@ -2502,6 +2769,154 @@ mod tests {
     fn ref_key_roundtrips_through_mint() {
         let (t, key) = mint_ref();
         assert_eq!(ref_key(&t), Some(key));
+    }
+
+    #[test]
+    fn recvfrom_cancel_stops_armed_readiness_without_consuming_datagram() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 41, 0, 0));
+        set_current_prim_socket_registry(registry);
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner);
+
+        let socket = bound_udp_for_select_test();
+        let (handle, _) = mint_ref();
+        assert_eq!(
+            recvfrom_return(socket.clone(), handle.clone()),
+            atom("select")
+        );
+        assert_eq!(
+            bif_ps_cancel_3_inner(socket.clone(), atom("recvfrom"), handle.clone())
+                .expect("cancel recvfrom"),
+            ok()
+        );
+        assert_eq!(
+            bif_ps_cancel_3_inner(socket.clone(), atom("recvfrom"), handle).expect("repeat cancel"),
+            atom("not_found")
+        );
+
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("sender");
+        sender
+            .send_to(b"data", udp_local_addr(&socket))
+            .expect("send datagram");
+        runtime.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(20)).await });
+        assert!(
+            inbox.drain().is_empty(),
+            "cancel left a select notification"
+        );
+
+        let received = recvfrom_return(socket.clone(), atom("zero"));
+        assert!(
+            matches!(received.view(), ReprView::Tuple(elements)
+                if atom_name(&elements[0]) == Some("ok")
+                    && matches!(elements[1].view(), ReprView::Tuple(source_data)
+                        if matches!(source_data[1].view(), ReprView::Binary(data) if data == b"data"))),
+            "canceled readiness consumed the next datagram: {received:?}"
+        );
+
+        let _ = bif_ps_close_1_inner(socket);
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn recvfrom_cancel_removes_select_already_queued_in_native_ingress() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 42, 0, 0));
+        set_current_prim_socket_registry(registry);
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner);
+
+        let socket = bound_udp_for_select_test();
+        let (handle, key) = mint_ref();
+        assert_eq!(
+            recvfrom_return(socket.clone(), handle.clone()),
+            atom("select")
+        );
+        let registration = get_slot(&socket)
+            .expect("slot")
+            .pending_recvfrom
+            .lock()
+            .expect("pending")
+            .get(&key)
+            .cloned()
+            .expect("registration");
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("sender");
+        sender
+            .send_to(b"ping", udp_local_addr(&socket))
+            .expect("send datagram");
+        runtime.block_on(async {
+            for _ in 0..100 {
+                if *registration.state.lock().expect("state") == RecvfromSelectState::SelectQueued {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            panic!("readiness task did not queue select");
+        });
+
+        assert_eq!(
+            bif_ps_cancel_3_inner(socket.clone(), atom("recvfrom"), handle)
+                .expect("cancel queued recvfrom"),
+            atom("select_sent")
+        );
+        assert!(
+            inbox.drain().is_empty(),
+            "queued select survived cancellation"
+        );
+        let received = recvfrom_return(socket.clone(), atom("zero"));
+        assert!(
+            matches!(received.view(), ReprView::Tuple(elements)
+                if atom_name(&elements[0]) == Some("ok")),
+            "readiness notification consumed the datagram: {received:?}"
+        );
+
+        let _ = bif_ps_close_1_inner(socket);
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn closing_socket_aborts_pending_recvfrom_and_stops_readiness() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 43, 0, 0));
+        set_current_prim_socket_registry(registry);
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner.clone());
+
+        let socket = bound_udp_for_select_test();
+        let (handle, _) = mint_ref();
+        assert_eq!(
+            recvfrom_return(socket.clone(), handle.clone()),
+            atom("select")
+        );
+        assert_eq!(returned_term(bif_ps_close_1_inner(socket.clone())), ok());
+
+        let messages = inbox.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].to, owner);
+        assert_eq!(
+            messages[0].msg.as_term(),
+            &socket_async_msg(&socket, "abort", Term::tuple(vec![handle, atom("closed")]))
+        );
+
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
     }
 
     #[test]

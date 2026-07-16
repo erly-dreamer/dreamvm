@@ -165,7 +165,9 @@ lower layer:
   the process inbox design;
 - `socket_delivery`, `native_message_inbox`, and `http_delivery` carry native
   messages into scheduler-owned delivery. `native_message_inbox` supports
-  direct pid delivery and scheduler-resolved local registered names;
+  direct pid delivery, scheduler-resolved local registered names, and
+  selective removal for protocols that must cancel a notification before the
+  scheduler drains it;
 - `os_signal_inbox` owns one VM's subscriptions and pending OS-signal events;
   and
 - `alias_trace` and `fault_inject` provide explicitly gated diagnostics for

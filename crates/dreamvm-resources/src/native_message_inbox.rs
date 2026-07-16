@@ -219,6 +219,27 @@ impl NativeMessageInbox {
         taken
     }
 
+    /// Remove queued pid messages that match `remove`, preserving the order of
+    /// every remaining message.
+    ///
+    /// This is the native-ingress half of cancellation for protocols whose
+    /// public contract promises that a canceled notification is absent when
+    /// cancellation returns. A producer can race the scheduler drain, so the
+    /// caller must still remove an already-delivered mailbox message through
+    /// that protocol's ordinary receive path.
+    pub fn remove_where(&self, remove: impl Fn(&PidMessage) -> bool) -> usize {
+        if self.queued.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+
+        let mut buf = self.buf.lock().expect("native_message_inbox poisoned");
+        let before = buf.len();
+        buf.retain(|message| !remove(message));
+        let removed = before - buf.len();
+        self.queued.store(buf.len(), Ordering::Relaxed);
+        removed
+    }
+
     /// Drain only registered-name messages whose destination satisfies
     /// `keep`, leaving messages for names owned by sibling schedulers queued.
     pub fn drain_registered_where(&self, keep: impl Fn(&Atom) -> bool) -> Vec<RegisteredMessage> {
@@ -383,6 +404,26 @@ mod tests {
         let theirs = inbox.drain_where(|to| to == &test_pid(2));
         assert_eq!(theirs.len(), 1, "pid-2's completion was left behind");
         assert_eq!(theirs[0].to, test_pid(2));
+    }
+
+    #[test]
+    fn remove_where_preserves_unmatched_order_and_depth() {
+        let inbox = NativeMessageInbox::new();
+        inbox.push(test_pid(1), dummy_msg("keep-a"));
+        inbox.push(test_pid(2), dummy_msg("remove"));
+        inbox.push(test_pid(1), dummy_msg("keep-b"));
+
+        let removed = inbox.remove_where(|message| message.to == test_pid(2));
+        assert_eq!(removed, 1);
+        assert_eq!(inbox.len(), 2);
+
+        let remaining = inbox.drain();
+        assert!(
+            matches!(remaining[0].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "keep-a")
+        );
+        assert!(
+            matches!(remaining[1].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "keep-b")
+        );
     }
 
     #[test]
