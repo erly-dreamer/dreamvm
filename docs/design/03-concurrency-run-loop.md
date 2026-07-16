@@ -89,10 +89,11 @@ movable processes, settle VM-wide barriers, come online again, and shut down.
 The embedded BEAM runtime uses the same `SchedulerSet` ownership through
 `VmConfig::scheduler_topology`. It joins every worker on startup rollback,
 graceful shutdown, and `Drop`, whether DREAM owns the Tokio runtime or borrows a
-host handle. Named embedded distribution currently accepts only one scheduler;
-configuration preflight rejects a larger topology before opening EPMD or
-listener resources because its inbound distribution service is not yet wired
-to all scheduler shards.
+host handle. Named embedded distribution uses the same topology: its primary
+worker owns the peer pool while sibling runtime services publish
+outbound work and receive migration-routed completions. Node lifecycle events
+fan out to scheduler-local observers, and the distribution foundation service
+outlives application services during shutdown.
 
 The Rust-only `native-processes` runtime does not expose `SchedulerTopology`.
 Its process homes have their own execution contracts, and the native

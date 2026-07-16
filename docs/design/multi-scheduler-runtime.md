@@ -154,31 +154,21 @@ Links, monitors, demonitoring, exits, group-leader changes, aliases, and host
 queries follow the same residency rule. A producer reports work to the owning
 scheduler; it does not mutate the destination table itself.
 
-Distribution uses a separate event inbox. The reusable router can fan node-wide
-events to all shards, but targeted events still enter its first shard. The
-primary scheduler owns the distribution coordinator while sibling schedulers
-continue to execute BEAM work. The named embedded distribution service is not
-yet connected to the full scheduler set, so `Vm` configuration rejects named
-distribution with more than one scheduler before acquiring network resources.
+Distribution uses a separate event inbox. The primary scheduler owns the peer
+pool and inbound coordinator; each sibling has a lightweight runtime service
+that publishes ordered sends, relationship operations, distributed-spawn work,
+and auto-connect requests to it between scheduler slots. Pid-targeted
+completions use the migration-stable producer and re-check the current owner.
+Registered-name work resolves through the VM-wide registry before taking that
+same route.
 
-The runtime-service lifecycle now supplies the ownership seam needed to remove
-that restriction: a primary coordinator service can create one lightweight
-service per sibling. Each worker service is driven between slots on its own
-scheduler thread, so it can drain that scheduler's outbound distribution queues
-without lending or moving the process table. Shutdown stops admission in the
-primary coordinator, lets every worker drain and finish, then releases the
-coordinator's peers, listener, and EPMD resources.
-
-The distribution integration still has two correctness jobs before this seam
-is used. Outbound worker cycles must serialize access to the one peer pool while
-keeping transport waits bounded. Inbound work must use the migration-stable
-process producer for pid-targeted messages and signals; selecting a shard from
-`pid.id()` or from a one-time home lookup is insufficient because the target
-can migrate after routing and before that shard drains. Registered-name events
-must resolve through the VM-wide registry before taking the same producer path.
-Node-up and node-down work remains node-wide: process-owned cleanup reaches
-every relevant scheduler, while off-VM channel completion is applied once by
-the coordinator owner.
+Node-up and node-down work fans out to scheduler-local observers and cleanup
+state, while `net_kernel` and off-VM completion remain primary-owned and run
+once. Distribution is a foundation service: it starts before application
+services and shuts down after them, so worker operations queued during a
+graceful stop can still drain before peers, the listener, and EPMD are released.
+Real two-worker named-node tests cover connection, relationship, migration,
+lifecycle, and shutdown behavior.
 
 ## Reductions and fairness
 

@@ -414,10 +414,8 @@ impl VmConfig {
     /// back. This setting controls BEAM reduction scheduling; native async,
     /// thread, and fiber process homes retain their own execution contracts.
     ///
-    /// Named distribution currently accepts only the single-scheduler
-    /// topology because inbound distribution routing has not yet been sharded.
-    /// That combination fails startup with a typed named-node error before
-    /// acquiring EPMD or listener resources.
+    /// Named distribution supports this topology: one coordinator owns peer
+    /// connections while sibling workers publish ordered distribution work.
     #[must_use]
     pub fn scheduler_topology(mut self, topology: crate::SchedulerTopology) -> Self {
         self.scheduler_topology = topology;
@@ -678,6 +676,29 @@ impl VmConfig {
                     .map_err(|error| Box::new(error) as RuntimeServiceError)
             }),
         });
+        self
+    }
+
+    pub(crate) fn prepend_runtime_service<F, S, E>(mut self, factory: F) -> Self
+    where
+        F: Fn(&mut dreamvm_sched::Scheduler, &tokio::runtime::Handle) -> Result<S, E>
+            + Send
+            + Sync
+            + 'static,
+        S: SchedulerRuntimeService,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        self.runtime_service_factories.insert(
+            0,
+            RuntimeServiceFactory {
+                preflight: Arc::new(|_| Ok(())),
+                build: Arc::new(move |scheduler, runtime| {
+                    factory(scheduler, runtime)
+                        .map(|service| Box::new(service) as RuntimeService)
+                        .map_err(|error| Box::new(error) as RuntimeServiceError)
+                }),
+            },
+        );
         self
     }
 

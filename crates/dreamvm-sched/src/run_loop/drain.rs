@@ -4920,6 +4920,18 @@ impl Scheduler {
                     connection_id,
                     is_hidden,
                 } => {
+                    if self.kernel.table.scheduler_home() == Some(0)
+                        && let Some(routes) = self.io.dist_inbox_routes.as_ref()
+                    {
+                        for (destination, notify) in routes.iter().skip(1) {
+                            destination.push(DistEvent::NodeUpShard {
+                                node: node.clone(),
+                                connection_id,
+                                is_hidden,
+                            });
+                            notify.notify_one();
+                        }
+                    }
                     apply_nodeup_to_subscribers(
                         &node,
                         connection_id,
@@ -4934,6 +4946,20 @@ impl Scheduler {
                         &node,
                         true,
                         "",
+                        &mut self.kernel.table,
+                        &self.env.atom_table,
+                    );
+                }
+
+                DistEvent::NodeUpShard {
+                    node,
+                    connection_id,
+                    is_hidden,
+                } => {
+                    apply_nodeup_to_subscribers(
+                        &node,
+                        connection_id,
+                        is_hidden,
                         &mut self.kernel.table,
                         &self.env.atom_table,
                     );

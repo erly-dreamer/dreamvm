@@ -30,6 +30,27 @@ where
     config.attach_runtime_service(factory)
 }
 
+/// Attach a VM-foundation service before every ordinary runtime service.
+///
+/// Foundation services start and drive first, then finish and abort last under
+/// the runtime's reverse teardown order. Higher layers use this for ownership
+/// services, such as named distribution, which must remain available while
+/// sibling services publish their final shutdown work. Multiple foundation
+/// services are inserted at the front, so callers composing more than one
+/// foundation owner must choose that nesting order deliberately.
+#[cfg(feature = "beam")]
+pub fn prepend_runtime_service<F, S, E>(config: VmConfig, factory: F) -> VmConfig
+where
+    F: Fn(&mut dreamvm_sched::Scheduler, &tokio::runtime::Handle) -> Result<S, E>
+        + Send
+        + Sync
+        + 'static,
+    S: SchedulerRuntimeService,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    config.prepend_runtime_service(factory)
+}
+
 /// Attach a VM-local runtime service with a topology preflight.
 ///
 /// `preflight` runs before DREAM constructs a scheduler, Tokio runtime, or

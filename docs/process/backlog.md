@@ -58,15 +58,10 @@ ADR 0029 owns the architecture. Task guides live in
   size and reductions do not account for Tokio tasks or OS threads, and an
   in-process VM is not a hostile-tenant sandbox. Additive limits belong at the
   Rust spawn boundary, not under invented OTP `process_flag` names.
-- **Distribution topology.** Finish the migration-stable multi-worker named
-  distribution runtime before adding policy. Worker-owned inbound registered-
-  name monitor setup, ref-keyed teardown, exit, and disconnect cleanup are now
-  covered. Distributed-spawn requests, replies, relationships, abandonment,
-  failure, and disconnect resolution are also worker-aware. Node-down links,
-  local-origin monitors, pending scheduler state, and node observers now fan
-  out across the scheduler set without duplicating off-VM completion. Node-up
-  observer fanout and the final two-worker compatibility battery remain. The
-  policy layer should own seeds, reconnect backoff, membership
+- **Distribution policy.** Multi-worker named distribution is migration-stable
+  and covered by real two-worker connection, relationship, lifecycle,
+  migration, and shutdown tests. The policy layer should own seeds, reconnect
+  backoff, membership
   changes, rolling replacement, and application-aware migration; do not bake
   one deployment topology into the VM-local runtime. Fixed local clusters
   remain the narrow in-process composition.

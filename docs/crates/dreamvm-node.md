@@ -74,36 +74,23 @@ this coordinator crate to inspect those results.
 Application embedders use `VmConfig::named_node` after importing
 `VmConfigNodeExt`. `NamedNodeConfig::new` takes a validated `NodeName` and a
 cookie. Constructing the identity is the only fallible name boundary; startup
-rejects an empty cookie with a typed `NamedNodeBootError`. Its defaults are visible distribution, an ephemeral
-listener, a 60-second tick time, and `EpmdStrategy::Auto` at `127.0.0.1:4369`.
+rejects an empty cookie with a typed `NamedNodeBootError`. Its defaults are
+visible distribution, an ephemeral listener, a 60-second tick time, and
+`EpmdStrategy::Auto` at `127.0.0.1:4369`.
 Builders select a different EPMD strategy/address, listener address,
 visibility, long-name mode, or tick time. The tick time controls both inbound
 and outbound distribution deadlines and the value reported by
 `net_kernel:get_net_ticktime/0`.
 
-Named distribution currently accepts only a single-worker
-`SchedulerTopology`. A larger topology returns the typed
-`NamedNodeBootError::MultiSchedulerUnsupported` before DREAM constructs the
-runtime or acquires EPMD and listener resources. Local unnamed VMs can use
-multiple scheduler workers. The internal service already moves ordinary remote
-sends, link and process-monitor setup and teardown, reverse link exits, and
-best-effort `exit/2` signals from sibling schedulers to the primary distribution
-coordinator without sharing the peer pool. Shared auto-connect requests drain
-before those worker operations. Remote process monitors preserve either their
-pid target or registered-name target through setup, teardown, connection
-failure, and completion. Name-targeted wire operations carry the name atom,
-while the observer's `DOWN` object remains `{Name, Node}`. Link and monitor
-completions return through the migration-aware distribution inbox; unpublished
-link, process-monitor, and distributed-spawn operations pin their process owner
-until the worker publishes them, preserving lifecycle order across migration.
-Spawn requests, replies, link reconciliation, abandonment, failure, and
-disconnect resolution use the same coordinator FIFO. Inbound registered-name
-binding, queued relationship failures, and immediate monitor `noproc` replies
-are worker-aware as well. On node-down, connection-owned links and monitors
-return through migration-aware targeted events, while every scheduler cleans
-up its pending state and notifies its own node observers. Node-up observer
-fanout and the full two-worker compatibility battery still precede removal of
-the public guard.
+Named distribution supports multi-worker `SchedulerTopology` values. The
+primary scheduler owns the peer pool; sibling schedulers publish ordered sends,
+relationship operations, distributed-spawn work, and auto-connect requests to
+that coordinator. Process-targeted completions re-resolve the owner's current
+scheduler, including after migration. Node lifecycle events visit subscribers
+on every scheduler while `net_kernel` and off-VM completion remain
+primary-owned. The distribution foundation service starts before application
+services and finishes after them, so worker operations queued during graceful
+shutdown still reach the peer.
 
 `NamedNodeConfig` is deliberately an infallible value builder. Validation and
 resource acquisition happen together at `Vm::start`, so embedders have one
@@ -341,9 +328,6 @@ There is no static oracle for nonces, sockets, and assigned ports.
 
 ## Current limitations
 
-- Named embedded distribution is limited to one scheduler worker. Its inbound
-  coordinator currently drives one distribution inbox; combining it with a
-  larger scheduler set is rejected during configuration preflight.
 - Named `Vm` configuration composes one node service. It does not expose
   seed topology, periodic convergence, TLS, fixed-port bypass, or custom
   `epmd_module` through the application facade; those remain lower-level
@@ -386,6 +370,8 @@ Integration tests cover:
   abandonment, and disconnect cleanup;
 - worker-owned node-down link exits, monitor downs, node-observer messages,
   and immediate monitor `noproc` replies;
+- repeated node-up and node-down fanout, owner migration, queued shutdown work,
+  and public named-node boot on a real two-worker scheduler topology;
 - distribution queue backpressure;
 - `pg` cross-node convergence; and
 - listener drain behavior.

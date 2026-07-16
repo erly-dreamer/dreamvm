@@ -10,52 +10,7 @@ not keep resolved items.
 
 ## Missing runtime mechanisms
 
-### Named embedded distribution is limited to one scheduler
-
-Local BEAM-capable `Vm` instances can own and drive a checked multi-scheduler
-topology. Named distribution cannot yet join that topology because most
-outbound queues and inbound events still pass through the primary scheduler.
-`Vm::start` rejects the combination with
-`NamedNodeBootError::MultiSchedulerUnsupported` before it constructs a runtime
-or acquires EPMD and listener resources.
-
-The runtime service drives a lightweight instance on every worker and keeps one
-primary coordinator alive until those workers finish. Ordinary remote sends,
-link and monitor setup, unlink and demonitor teardown, reverse link-exit fanout,
-and best-effort `exit/2` now use that seam:
-each worker stages ordered work and wakes the primary service, which alone
-mutates the peer pool. Shared auto-connect requests drain before the worker
-FIFO. Real two-worker named-node tests prove that scheduler 2 can connect an
-initially disconnected peer before installing a monitor, send ordinary
-messages, receive `DOWN`, tear a monitor down, emit pid- and alias-targeted exit
-signals, complete an unlink handshake, and receive a linked peer exit through a
-real peer. Failed link setup returns a targeted `noconnection` exit through the
-migration-aware inbox rather than mutating the coordinator's process table.
-Failed process-monitor setup likewise produces the exact
-`{'DOWN', Ref, process, Target, noconnection}` on scheduler 2. Unpublished link,
-unlink, monitor, and demonitor operations pin their process owner until the
-worker publishes them, so setup cannot migrate behind its teardown.
-
-Inbound registered-name monitors now resolve through the VM-wide name registry,
-retain the selected pid in a small VM-wide relationship index, and route setup,
-ref-keyed cancellation, target exit, and connection-loss teardown through the
-selected process's migration-stable producer. This includes the window before
-the coordinator has bound the monitor into its connection table.
-
-Worker schedulers also publish queued relationship `noproc` replies through the
-coordinator, including the race where a selected name target dies before it can
-accept the monitor signal. Distributed-spawn requests and replies now follow
-the same FIFO. Reply application returns to the requester's current owner;
-successful link reconciliation detaches cross-thread exit reasons, and
-failure, abandonment, child teardown, and peer disconnect have real
-scheduler-2 coverage. Node-down connection relationships now return as
-migration-aware pid-targeted events; every shard retires its pending state and
-notifies its own node observers, while off-VM completion runs once. The sole
-scheduler-owned monitor `noproc` reply queue also publishes through the worker
-FIFO. Keep the typed rejection until node-up observer routing and the full
-send/name/link/monitor/demonitor/spawn-reply/node-down/shutdown battery pass in
-a real two-worker named node. The public `SchedulerTopology` shape does not
-need to change.
+### Native-only VMs do not have a scheduler topology
 
 Native-only `Vm` deliberately has no scheduler-topology builder. Its
 `ProcessKernel` has no sibling ownership or work-distribution mechanism, while
@@ -64,7 +19,7 @@ contracts. Add a native-only topology only if a concrete workload can define
 what another kernel worker should distribute without making those process-home
 contracts misleading.
 
-Owner: embedded distribution composition and `dreamvm-sched` routing.
+Owner: native process-home design and `dreamvm-host-runtime` composition.
 
 ### Assembly is not hermetic; development coverage is incomplete
 

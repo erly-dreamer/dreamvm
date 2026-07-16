@@ -279,22 +279,18 @@ fn listener_conflict_preserves_typed_source() {
 }
 
 #[test]
-fn named_distribution_rejects_multi_scheduler_topology_before_service_boot() {
+fn named_distribution_boots_with_multiple_scheduler_workers() {
     let _serial = serial_test();
     let topology = SchedulerTopology::new(2).expect("valid scheduler topology");
-    let error = boot_error(
+    let vm = Vm::start_blocking(
         VmConfig::new()
             .scheduler_topology(topology)
-            // The unused EPMD address would fail during resource acquisition.
-            // Seeing the topology error proves the checked service stopped
-            // before its resource-building callback ran.
-            .named_node(private_node("missing_host@127.0.0.1", unused_address())),
-    );
+            .named_node(private_node("multi_embed@127.0.0.1", unused_address())),
+    )
+    .expect("named distribution supports the configured scheduler set");
 
-    assert!(matches!(
-        named_source(&error),
-        NamedNodeBootError::MultiSchedulerUnsupported { scheduler_count: 2 }
-    ));
+    assert_eq!(vm.node().name().as_str(), "multi_embed@127.0.0.1");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]

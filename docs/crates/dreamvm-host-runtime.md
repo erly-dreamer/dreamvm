@@ -633,6 +633,9 @@ at the callback boundary that declares `erly_etf::Term`.
   topology. Each instance runs only on its scheduler's owning thread. On
   graceful shutdown the primary closes admission first, worker services drain
   and finish, and the primary releases shared resources last.
+- Foundation ownership services are prepended to ordinary application
+  services. They build and drive first, then finish or abort last, so dependent
+  services can publish their final work during shutdown.
 - Terms crossing a task, thread, or channel boundary are detached or converted
   to an owned representation. Heap words do not outlive their process heap.
 - Public destination and call/send error contracts do not change when Cargo

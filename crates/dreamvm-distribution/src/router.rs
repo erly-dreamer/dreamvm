@@ -2278,12 +2278,13 @@ pub fn apply_events_to_table(
 
             // These are scheduler-internal events, not decoded inbound wire
             // operations. The busy events originate on the outbound send path;
-            // NodeDownShard is derived from a coordinator-owned NodeDown so
-            // sibling shards can retire scheduler-local state. None can reach
-            // this legacy direct-apply path.
+            // Node lifecycle shard events are derived from coordinator-owned
+            // events so sibling schedulers can visit local state. None can
+            // reach this legacy direct-apply path.
             DistEvent::BusyDistPort { .. }
             | DistEvent::SuspendDistSender { .. }
             | DistEvent::ResumeDistSenders { .. }
+            | DistEvent::NodeUpShard { .. }
             | DistEvent::NodeDownShard { .. } => {}
         }
     }

@@ -11,6 +11,10 @@ documentation, test-suite improvements, and the attributed performance
 residuals carried by the v0.7 tag. See `docs/process/plan.md`,
 `docs/process/backlog.md`, and `docs/design/02-roadmap.md`.
 
+Named embedded nodes now support multiple scheduler workers. Distribution keeps
+peer ownership on one coordinator while routing worker operations, lifecycle
+events, and migration-aware completions across the scheduler set.
+
 ## [0.7.0] -- 2026-07-11
 
 The performance and native-code internal milestone. The type-specializing

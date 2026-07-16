@@ -391,6 +391,20 @@ pub enum DistEvent {
         /// `am_visible` / `am_hidden` per the peer's dist entry).
         is_hidden: bool,
     },
+
+    /// Scheduler-local half of node-up observer delivery.
+    ///
+    /// The primary scheduler derives this from [`Self::NodeUp`] and sends it
+    /// to every sibling. Each shard visits its own `monitor_nodes`
+    /// subscribers, while `net_kernel` notification remains primary-owned.
+    NodeUpShard {
+        /// The node name that came up.
+        node: NodeName,
+        /// The per-peer distribution connection id, when known.
+        connection_id: Option<u64>,
+        /// Whether the peer connected as a hidden node.
+        is_hidden: bool,
+    },
     /// A `DOP_GROUP_LEADER` control message: set a local process's group leader.
     ///
     /// Delivered by a remote peer via `DOP_GROUP_LEADER` (opcode 7).  When the
@@ -756,6 +770,7 @@ impl DistEvent {
             }
             | Self::RegSend { .. }
             | Self::NodeUp { .. }
+            | Self::NodeUpShard { .. }
             | Self::MonitorPName { .. }
             | Self::RegExit { .. }
             | Self::AliasExit { .. }
@@ -906,11 +921,11 @@ impl DistInboxReceiver {
 
 /// Routes dist events to per-scheduler [`DistInboxSender`] shards.
 ///
-/// Targeted events currently enter the first shard. [`DistEvent::NodeDown`]
-/// retains its connection snapshot on that shard and sends
-/// [`DistEvent::NodeDownShard`] to every sibling. The primary scheduler turns
-/// connection-owned relationships into migration-aware targeted events;
-/// channel-alias completion remains primary-owned.
+/// Targeted events currently enter the first shard. Node lifecycle events keep
+/// their coordinator-owned work there and send lightweight shard events to
+/// every sibling. The primary scheduler turns connection-owned relationships
+/// into migration-aware targeted events; channel-alias and `net_kernel`
+/// completion remain primary-owned.
 pub struct DistInboxRouter {
     shards: Vec<DistInboxSender>,
 }
@@ -931,10 +946,25 @@ impl DistInboxRouter {
     /// Route one event to the appropriate shard.
     ///
     /// Targeted events currently go to `shards[0]`.
-    /// [`DistEvent::NodeDown`] is an exception: the complete event stays on
-    /// shard 0 and every sibling receives a [`DistEvent::NodeDownShard`].
+    /// Node lifecycle events are exceptions: the complete event stays on
+    /// shard 0 and every sibling receives its scheduler-local shard event.
     pub fn route(&self, event: DistEvent) {
-        if let DistEvent::NodeDown {
+        if let DistEvent::NodeUp {
+            node,
+            connection_id,
+            is_hidden,
+        } = &event
+        {
+            let shard_event = DistEvent::NodeUpShard {
+                node: node.clone(),
+                connection_id: *connection_id,
+                is_hidden: *is_hidden,
+            };
+            self.shards[0].push(event);
+            for shard in self.shards.iter().skip(1) {
+                shard.push(shard_event.clone());
+            }
+        } else if let DistEvent::NodeDown {
             node,
             cause,
             is_hidden,
@@ -1051,7 +1081,7 @@ mod tests {
         assert_eq!(drained.len(), n as usize);
     }
 
-    /// Router with one shard routes all non-NodeDown events to shard 0.
+    /// Router with one shard routes ordinary events to shard 0.
     #[test]
     fn router_single_shard_routes_to_shard0() {
         let (tx, rx) = DistInbox::new();
@@ -1077,6 +1107,27 @@ mod tests {
         });
         assert_eq!(rx1.drain().len(), 1, "shard 0 must receive NodeDown");
         assert_eq!(rx2.drain().len(), 1, "shard 1 must receive NodeDown");
+    }
+
+    #[test]
+    fn router_node_up_keeps_primary_event_and_fans_out_observer_work() {
+        let (tx1, rx1) = DistInbox::new();
+        let (tx2, rx2) = DistInbox::new();
+        let router = DistInboxRouter::new(vec![tx1, tx2]);
+        router.route(DistEvent::NodeUp {
+            node: erly_symbols::NodeName::parse("other@host").unwrap(),
+            connection_id: Some(17),
+            is_hidden: false,
+        });
+
+        assert!(matches!(rx1.drain().as_slice(), [DistEvent::NodeUp { .. }]));
+        assert!(matches!(
+            rx2.drain().as_slice(),
+            [DistEvent::NodeUpShard {
+                connection_id: Some(17),
+                ..
+            }]
+        ));
     }
 
     #[test]

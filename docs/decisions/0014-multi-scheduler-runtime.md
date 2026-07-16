@@ -1,11 +1,9 @@
 # 0014: Multi-scheduler runtime -- N dedicated scheduler threads over a shared `Arc<Environment>`
 
-Status: Accepted and implemented. The migration amendment is implemented as
-well. Named embedded distribution remains limited to one scheduler until its
-inbound coordinator and relationship/lifecycle queues are connected to the
-scheduler shard set. Ordinary outbound sends already cross through worker
-services to its single peer-pool owner.
-Date: 2026-06-12 (amended 2026-06-13: migration ownership decision)
+Status: Accepted and implemented. The migration amendment and multi-worker
+named-distribution integration are implemented.
+Date: 2026-06-12 (amended 2026-06-13 for migration ownership and 2026-07-16
+for named distribution)
 
 ## Context
 
