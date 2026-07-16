@@ -27,6 +27,7 @@ use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 use crate::NoprocReply;
 use crate::autoload::AutoloadPrepared;
+use crate::code_service::CodeOperationPrepared;
 
 /// BEAM-engine I/O state owned by one scheduler.
 ///
@@ -104,6 +105,10 @@ pub struct SchedulerIo {
 
     /// Single-consumer half of [`Self::autoload_tx`].
     pub(crate) autoload_rx: CrossSchedReceiver<AutoloadPrepared>,
+
+    /// Completion lane for off-thread explicit code-operation preparation.
+    pub(crate) code_operation_tx: CrossSchedSender<CodeOperationPrepared>,
+    pub(crate) code_operation_rx: CrossSchedReceiver<CodeOperationPrepared>,
 
     /// Wake signal for an idle scheduler when a socket reader task pushes an
     /// active-mode [`dreamvm_resources::socket_delivery::SocketMessage`].
@@ -336,6 +341,7 @@ impl SchedulerIo {
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new();
         let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
         let (autoload_tx, autoload_rx) = Channel::<AutoloadPrepared>::new();
+        let (code_operation_tx, code_operation_rx) = Channel::<CodeOperationPrepared>::new();
         Self {
             port_table: PortTable::with_vm_resources_and_id_generator(
                 io_accounting,
@@ -350,6 +356,8 @@ impl SchedulerIo {
             sched_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             autoload_tx,
             autoload_rx,
+            code_operation_tx,
+            code_operation_rx,
             socket_delivery_notify: Arc::new(tokio::sync::Notify::new()),
             pending_dist_replies: Vec::new(),
             pending_halt: None,
@@ -390,6 +398,7 @@ impl SchedulerIo {
             (*addr_of!((*this).sched_inbox_rx)).is_empty()
                 && (*addr_of!((*this).dist_inbox_rx)).is_empty()
                 && (*addr_of!((*this).autoload_rx)).is_empty()
+                && (*addr_of!((*this).code_operation_rx)).is_empty()
                 && (*addr_of!((*this).apply_result_routes)).is_empty()
                 && (*addr_of!((*this).halt_drain)).is_none()
         }

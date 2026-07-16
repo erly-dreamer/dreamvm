@@ -137,6 +137,11 @@ impl Scheduler {
     /// resource, so it is cheap on every exit branch.
     pub(super) fn cleanup_owned_resources(&mut self, pid: &ErlPid) {
         self.env.autoload.lock().unwrap().discard_waiter(pid);
+        self.env
+            .code_operations
+            .lock()
+            .unwrap()
+            .cancel_caller(pid);
         let owner = dreamvm_term::Pid::new(pid.clone());
         self.env.resource_owner_registry.fire_owner_down(&owner);
     }

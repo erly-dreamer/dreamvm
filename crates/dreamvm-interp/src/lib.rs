@@ -56,9 +56,15 @@ use dreamvm_term::{
 };
 use thiserror::Error;
 
+mod code_service;
 pub mod cpu_topology;
 mod dispatch;
 mod dispatch_trace;
+
+#[doc(hidden)]
+pub use code_service::{
+    AtomicLoadInput, CodeService, CodeServiceHandle, CodeServiceOperation, ModuleStatusRequest,
+};
 
 use dispatch_trace::{
     DispatchOutcome, TracePidGuard, trace as trace_dispatch, trace_call_ext_intercept, trace_send,
@@ -931,6 +937,12 @@ pub struct ProcessBifCtx<'a> {
     /// to the shared `Environment`. `&Arc<RwLock<_>>` derefs to `&RwLock<_>` so
     /// `.read()` / `.write()` resolve transparently.
     pub code_path: Option<Arc<RwLock<dreamvm_code_server::CodePath>>>,
+    /// Scheduler-owned execution service for code-path I/O, BEAM decoding,
+    /// lowering, and generation publication. Scheduled slots install it;
+    /// constructed interpreter contexts may leave it absent and use the
+    /// synchronous compatibility path.
+    #[doc(hidden)]
+    pub code_service: Option<CodeServiceHandle>,
     /// The parsed command-line flag table read back by
     /// `init:get_argument/1` and `init:get_arguments/0`.
     ///
@@ -1453,6 +1465,7 @@ impl<'a> ProcessBifCtx<'a> {
             module_table: None,
             code_server: None,
             code_path: None,
+            code_service: None,
             loaded_modules: Vec::new(),
             deleted_modules: Vec::new(),
             init_args: None,
@@ -16126,6 +16139,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "code" {
             return None;
         }
+        if let Some(operation) = self.normalized_code_service_operation(func_name, arity) {
+            let submission = self.proc_ctx.as_ref().and_then(|ctx| {
+                Some((
+                    ctx.code_service.as_ref()?.clone(),
+                    ctx.current_process.as_ref()?.pid.clone(),
+                ))
+            });
+            if let Some((service, caller)) = submission {
+                trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+                return Some(self.bif_trap_step(service.submit(caller, operation), is_tail));
+            }
+        }
         let code_result = self.proc_ctx.as_mut().and_then(|ctx| {
             dispatch_code_bif(self.process, ctx, func_name, arity, self.bif_table)
         })?;
@@ -16134,6 +16159,133 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Ok(v) => self.finish_intercept_value(v, is_tail),
             Err(exc) => Err(InterpError::Exception(exc)),
         })
+    }
+
+    /// Validate and normalize explicit code operations whose implementation may
+    /// touch the filesystem or lower BEAM code. Invalid calls return `None` so
+    /// the synchronous compatibility dispatcher can produce its exact OTP error
+    /// class and term without duplicating those edge cases here.
+    fn normalized_code_service_operation(
+        &self,
+        function: &str,
+        arity: u32,
+    ) -> Option<CodeServiceOperation> {
+        let args = &self.process.x_regs;
+        let module = |term: &Term| match term.view() {
+            ReprView::Atom(atom) => Some(atom.atom().clone()),
+            _ => None,
+        };
+        let module_list = |term: &Term| {
+            let mut modules = Vec::new();
+            let mut cursor = term.clone();
+            loop {
+                match cursor.into_repr_owned() {
+                    ReprOwned::Nil => return Some(modules),
+                    ReprOwned::Cons(head, tail) => {
+                        modules.push(module(&head)?);
+                        cursor = tail;
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        let filename = |term: &Term| match term.view() {
+            ReprView::Atom(atom) => Some(dreamvm_code_server::LoadedFilename::Atom(
+                atom.atom().as_str().to_owned(),
+            )),
+            _ => term_to_path_string(term).map(|path| {
+                dreamvm_code_server::LoadedFilename::Path(std::path::PathBuf::from(path))
+            }),
+        };
+
+        match (function, arity) {
+            ("ensure_loaded", 1) => Some(CodeServiceOperation::EnsureLoaded(module(&args[0])?)),
+            ("ensure_modules_loaded", 1) => Some(CodeServiceOperation::EnsureModulesLoaded(
+                module_list(&args[0])?,
+            )),
+            ("load_file", 1) => Some(CodeServiceOperation::LoadFile(module(&args[0])?)),
+            ("load_abs", 1) => {
+                let base = std::path::PathBuf::from(term_to_path_string(&args[0])?);
+                let path = if base.extension().and_then(|value| value.to_str()) == Some("beam") {
+                    base
+                } else {
+                    let name = format!("{}.beam", base.file_name()?.to_string_lossy());
+                    base.with_file_name(name)
+                };
+                let module =
+                    erly_symbols::Atom::from_utf8(path.file_stem()?.to_string_lossy().as_bytes())
+                        .ok()?;
+                Some(CodeServiceOperation::LoadAbs { module, path })
+            }
+            ("load_binary", 3) => Some(CodeServiceOperation::LoadBinary {
+                module: module(&args[0])?,
+                filename: filename(&args[1])?,
+                bytes: match args[2].view() {
+                    ReprView::Binary(bytes) => bytes.to_vec(),
+                    _ => return None,
+                },
+            }),
+            ("atomic_load", 1) => {
+                let mut binaries = Vec::new();
+                let mut modules = Vec::new();
+                let mut cursor = args[0].clone();
+                loop {
+                    match cursor.into_repr_owned() {
+                        ReprOwned::Nil => break,
+                        ReprOwned::Cons(head, tail) => {
+                            match head.view() {
+                                ReprView::Atom(atom) => {
+                                    modules.push(AtomicLoadInput::Module(atom.atom().clone()));
+                                }
+                                ReprView::Tuple(fields) if fields.len() == 3 => {
+                                    let module = module(&fields[0])?;
+                                    // OTP's atomic form requires a list filename,
+                                    // unlike load_binary/3's accepted atom extension.
+                                    let (ReprView::Cons(_, _) | ReprView::Nil) = fields[1].view()
+                                    else {
+                                        return None;
+                                    };
+                                    let path = term_to_path_string(&fields[1])?;
+                                    let ReprView::Binary(bytes) = fields[2].view() else {
+                                        return None;
+                                    };
+                                    binaries.push(AtomicLoadInput::Binary {
+                                        module,
+                                        filename: dreamvm_code_server::LoadedFilename::Path(
+                                            std::path::PathBuf::from(path),
+                                        ),
+                                        bytes: bytes.to_vec(),
+                                    });
+                                }
+                                _ => return None,
+                            }
+                            cursor = tail;
+                        }
+                        _ => return None,
+                    }
+                }
+                binaries.extend(modules);
+                Some(CodeServiceOperation::AtomicLoad(binaries))
+            }
+            ("all_available", 0) => Some(CodeServiceOperation::AllAvailable),
+            ("module_status", 0) => {
+                Some(CodeServiceOperation::ModuleStatus(ModuleStatusRequest::All))
+            }
+            ("module_status", 1) => match args[0].view() {
+                ReprView::Atom(atom) => Some(CodeServiceOperation::ModuleStatus(
+                    ModuleStatusRequest::One(atom.atom().clone()),
+                )),
+                _ => Some(CodeServiceOperation::ModuleStatus(
+                    ModuleStatusRequest::Many(module_list(&args[0])?),
+                )),
+            },
+            ("modified_modules", 0) => Some(CodeServiceOperation::ModifiedModules),
+            ("stick_dir", 1) | ("unstick_dir", 1) => Some(CodeServiceOperation::StickDir {
+                path: std::path::PathBuf::from(term_to_path_string(&args[0])?),
+                stick: function == "stick_dir",
+            }),
+            _ => None,
+        }
     }
 
     /// Orchestrate a `soft_purge/1` / `purge/1` over a real per-process

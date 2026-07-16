@@ -6,6 +6,7 @@
 pub mod affinity;
 mod autoload;
 mod break_info;
+mod code_service;
 pub mod controllers;
 pub mod drive_ledger;
 mod environment;
@@ -426,6 +427,10 @@ pub struct Scheduler {
     /// Per-scheduler BEAM I/O state: ports, distribution ingress, wake signals,
     /// pending wire replies, and halt state.
     io: SchedulerIo,
+    /// Submission handle and scheduler-owned state for explicit `code:*`
+    /// operations that may perform filesystem work.
+    code_service: dreamvm_interp::CodeServiceHandle,
+    code_operations: crate::code_service::CodeOperationState,
     /// Per-scheduler identity (`1..=N`); `SchedulerId::FIRST` (1) for the single
     /// scheduler the VM constructs today.
     ///
@@ -947,6 +952,13 @@ impl Scheduler {
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
 
+        let io = SchedulerIo::new(io_accounting, environment, port_id_generator);
+        let code_service = Arc::new(crate::code_service::SchedulerCodeService::new(
+            SchedulerId::FIRST,
+            Arc::clone(&env.code_operations),
+            Arc::clone(&env.code_operation_pending),
+            Arc::clone(&io.sched_inbox_notify),
+        ));
         let mut sched = Self {
             pool: Pool::new(),
             kernel,
@@ -954,7 +966,9 @@ impl Scheduler {
             slot_context_cache,
             runtime_helper_pid,
             boot_parent_pid: None,
-            io: SchedulerIo::new(io_accounting, environment, port_id_generator),
+            io,
+            code_service,
+            code_operations: crate::code_service::CodeOperationState::new(),
             // Single scheduler today (N=1). SchedulerId::FIRST == 1, matching
             // OTP's 1-based scheduler numbering. The multi-scheduler runtime
             // (ADR 0014) mints SchedulerId(2..=N) for the additional threads.
@@ -1076,6 +1090,13 @@ impl Scheduler {
         );
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
+        let io = SchedulerIo::new(io_accounting, environment, port_id_generator);
+        let code_service = Arc::new(crate::code_service::SchedulerCodeService::new(
+            id,
+            Arc::clone(&env.code_operations),
+            Arc::clone(&env.code_operation_pending),
+            Arc::clone(&io.sched_inbox_notify),
+        ));
         let sched = Self {
             pool: Pool::new(),
             kernel,
@@ -1083,7 +1104,9 @@ impl Scheduler {
             slot_context_cache,
             runtime_helper_pid,
             boot_parent_pid: None,
-            io: SchedulerIo::new(io_accounting, environment, port_id_generator),
+            io,
+            code_service,
+            code_operations: crate::code_service::CodeOperationState::new(),
             id,
             slot_clock: 0,
             // Each sibling owns its own scratch (never shared with the primary

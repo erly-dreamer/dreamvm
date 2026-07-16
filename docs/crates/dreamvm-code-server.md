@@ -214,6 +214,14 @@ the verified range warns but does not reject the module.
 This registry is metadata and diagnostics. The interpreter owns the actual
 `load_nif/2` interception and native dispatch.
 
+Scheduled explicit `code:*` operations reach the registry through
+`dreamvm-sched`'s per-VM code service. The service serializes generation-changing
+requests, prepares filesystem candidates off-thread, and takes the documented
+`code_server -> modules` locks only for scheduler-owned finalization. A dropped
+or killed caller cancels its queued interest; a staged candidate and its
+`on_load` runner are aborted before the lane advances. The registry remains a
+transactional store, not an executor or worker pool.
+
 ## Failure contracts
 
 - Staging with a pending candidate or two occupied callable slots is rejected

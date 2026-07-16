@@ -104,6 +104,12 @@ fn fast_resume_env_quiet(env: &crate::Environment) -> bool {
     if env.halt_cell.get().is_some() {
         return false;
     }
+    if env
+        .code_operation_pending
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return false;
+    }
     if env.socket_delivery_registry.has_registrations() || !env.inet_async_inbox.is_empty() {
         return false;
     }
@@ -679,11 +685,19 @@ impl Scheduler {
         if !self.io.dist_inbox_rx.is_empty()
             || !self.io.sched_inbox_rx.is_empty()
             || !self.io.autoload_rx.is_empty()
+            || !self.io.code_operation_rx.is_empty()
         {
             return false;
         }
         if self.env.vm_registries.os_signal_inbox.has_pending()
             || dreamvm_bif_erlang::trace::has_pending_module_traces()
+        {
+            return false;
+        }
+        if self
+            .env
+            .code_operation_pending
+            .load(std::sync::atomic::Ordering::Acquire)
         {
             return false;
         }
@@ -930,8 +944,16 @@ impl Scheduler {
                 self.enforce_fiber_pending_work_limits();
                 self.resume_completed_traps();
 
+                if self
+                    .env
+                    .code_operation_pending
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    self.drive_code_operations();
+                }
+
                 // Drain the persistent DistInbox and apply every queued event to the
-                // ProcessTable (task #5 chunk 3). Non-blocking: the inbox uses
+                // ProcessTable. Non-blocking: the inbox uses
                 // Arc<Mutex<Vec>> and drain() returns immediately with an empty Vec if
                 // nothing is queued. Runs before pool.dequeue so events pushed by the
                 // dist coordinator in the previous cycle are visible to processes woken
@@ -1022,7 +1044,7 @@ impl Scheduler {
                     self.try_push_rebalance();
                 }
 
-                // Wedge sentinel (debug builds only, task #54).
+                // Wedge sentinel (debug builds only).
                 //
                 // Invariant: every process with status `Runnable` MUST be in the run
                 // queue (`pool.in_queue`). A "Runnable but unenqueued" process is the
@@ -1470,6 +1492,7 @@ impl Scheduler {
                     module_table: Some(module_table),
                     code_server: Some(Arc::clone(&self.env.code_server)),
                     code_path: Some(Arc::clone(&self.env.code_path)),
+                    code_service: Some(Arc::clone(&self.code_service)),
                     loaded_modules: std::mem::take(&mut self.loaded_modules_scratch),
                     deleted_modules: std::mem::take(&mut self.deleted_modules_scratch),
                     init_args: Some(init_args_arc),
@@ -3774,6 +3797,7 @@ impl Scheduler {
                 }
             };
             self.finish_autoload_hook(&slot_result);
+            self.finish_code_operation_hook(&slot_result);
             if same_process_continue && let RunResult::Yielded(pid) = &slot_result {
                 continuation_pid = Some(pid.clone());
                 continuation_slots = continuation_slots.saturating_add(1);

@@ -236,13 +236,14 @@ Current quality-of-life candidates:
   `code:*` scan is accounted too: `code:all_loaded/0` charges every Rust
   code-server and preloaded record it inspects. OTP performs the equivalent
   proportional `ets:select` work in the code_server process; DREAM has no such
-  process, so the caller owns the charge. The remaining code residual is an
-  execution-boundary design, not a constants audit: whole-path queries and
-  load/reload adapters synchronously read directories or BEAM files, parse,
-  and lower on the scheduler thread. Move those operations to a
-  scheduler-friendly code-service task or continuation before refining their
-  costs; post-return debt alone would still allow them to monopolize or block a
-  scheduler.
+  process, so the caller owns the charge. Filesystem-backed explicit loads and
+  whole-path queries now trap through the scheduler-owned code service. Reads,
+  directory scans, parsing, and lowering run on blocking workers; one serialized
+  per-VM lane applies staging, atomic publication, sequential `on_load`, and
+  cancellation at scheduler boundaries. The completed work is charged to the
+  caller when its trap resumes. Real-BEAM FIFO coverage proves a cold load does
+  not stop another process, and cancellation coverage proves a killed caller
+  cannot publish its candidate or strand the lane.
 - **Bulk-BIF continuation residuals.** The process-owned CPU continuation seam
   and `jiffy:encode/{1,2}` and `jiffy:decode/{1,2}` are complete: slices charge
   completed work, retained terms are GC roots, and real-BEAM interleaving tests
@@ -792,6 +793,12 @@ means isolation is incomplete).
   explicit continuation trampoline. The current path consumes the native Rust
   stack and caps nesting at 256 with a catchable `system_limit`; OTP-scale
   recursive closure chains should yield and resume like ordinary BEAM calls.
+  This is also the remaining escape hatch around scheduler-friendly runtime
+  intercepts: an external fun used by a legacy synchronous higher-order BIF
+  falls back through `apply_fun_inner`, whose `Result<Term, Exception>` shape
+  cannot carry a code-service trap. Direct calls, `CallFun`, and the migrated
+  higher-order continuations use the scheduler-owned code service; finish the
+  trampoline before claiming the legacy callback fallback is non-blocking.
 - **[Interp/design-debt]** Reassess the scheduling-policy generic surface before
   extending it. `LatencyPolicy` is the only production specialization and
   `GcStrategy` remains a marker, so either a second real scheduler policy must

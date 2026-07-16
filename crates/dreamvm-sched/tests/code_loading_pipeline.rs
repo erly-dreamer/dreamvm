@@ -15,6 +15,7 @@
 //!
 //! A separate test validates `finish_after_on_load/2` as a no-op stub.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -23,7 +24,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
 use dreamvm_term::{ReprView, Term};
 
 dreamvm_nif::inventory::submit! {
@@ -112,7 +113,7 @@ fn drive_caller_with(dir: &Path, caller: &str, configure: impl FnOnce(&mut Sched
             RunResult::Exception(pid, err) if pid == entry => {
                 panic!("entry raised: {err:?}")
             }
-            RunResult::Drained => panic!("scheduler drained with no exit"),
+            RunResult::Drained => std::thread::sleep(std::time::Duration::from_millis(1)),
             _ => {}
         }
     }
@@ -1244,5 +1245,421 @@ fn code_atomic_load_non_list_raises_function_clause() {
         _ => panic!("expected fc_ok, got {value:?}"),
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cold filesystem load parks only its caller. The ticker is ordinary BEAM
+/// code, so this proves the scheduler keeps running another process while the
+/// code-service worker waits for bytes from the filesystem.
+#[cfg(unix)]
+#[test]
+fn cold_load_abs_does_not_block_other_beam_processes() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("cold-load-progress");
+    compile(
+        &erlc,
+        &dir,
+        "cold_load_target",
+        "-module(cold_load_target).\n-export([value/0]).\nvalue() -> ok.\n",
+    );
+    let target_path = dir.join("cold_load_target.beam");
+    let target_bytes = std::fs::read(&target_path).expect("read target beam");
+    std::fs::remove_file(&target_path).expect("remove target beam");
+    let status = Command::new("mkfifo")
+        .arg(&target_path)
+        .status()
+        .expect("spawn mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let base = dir.join("cold_load_target");
+    compile(
+        &erlc,
+        &dir,
+        "cold_load_caller",
+        &format!(
+            "-module(cold_load_caller).\n\
+             -export([run/0]).\n\
+             run() ->\n\
+                 Parent = self(),\n\
+                 Ticker = spawn(fun() -> ticker(Parent, 0) end),\n\
+                 Ticker ! go,\n\
+                 Result = code:load_abs(\"{}\"),\n\
+                 Ticker ! stop,\n\
+                 receive {{ticks, Count}} -> {{Result, Count}} end.\n\
+             ticker(Parent, Count) ->\n\
+                 receive\n\
+                     go -> ticker(Parent, Count);\n\
+                     stop -> Parent ! {{ticks, Count}}\n\
+                 after 0 ->\n\
+                     ticker(Parent, Count + 1)\n\
+                 end.\n",
+            base.display()
+        ),
+    );
+
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        use std::io::Write;
+        let mut fifo = std::fs::OpenOptions::new()
+            .write(true)
+            .open(target_path)
+            .expect("open target fifo");
+        fifo.write_all(&target_bytes).expect("write target beam");
+    });
+    let value = drive_caller(&dir, "cold_load_caller");
+    writer.join().expect("writer thread");
+
+    let ReprView::Tuple(result) = value.view() else {
+        panic!("expected load result and ticker count, got {value:?}");
+    };
+    assert_eq!(result.len(), 2);
+    assert!(
+        matches!(result[0].view(), ReprView::Tuple(load) if load.len() == 2
+            && matches!(load[0].view(), ReprView::Atom(a) if a.atom().as_str() == "module")
+            && matches!(load[1].view(), ReprView::Atom(a) if a.atom().as_str() == "cold_load_target")),
+        "cold load failed: {value:?}"
+    );
+    assert!(
+        matches!(result[1].view(), ReprView::Int(count) if count > 0),
+        "ticker made no progress while filesystem load waited: {value:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Killing a caller while its cold load is in flight cancels publication,
+/// releases the serialized lane, and leaves a later load able to succeed.
+#[cfg(unix)]
+#[test]
+fn cancelling_cold_load_rolls_back_and_releases_code_lane() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("cold-load-cancel");
+    compile(
+        &erlc,
+        &dir,
+        "cancel_load_target",
+        "-module(cancel_load_target).\n-export([value/0]).\nvalue() -> ok.\n",
+    );
+    let target_path = dir.join("cancel_load_target.beam");
+    let target_bytes = std::fs::read(&target_path).expect("read target beam");
+    std::fs::remove_file(&target_path).expect("remove target beam");
+    let status = Command::new("mkfifo")
+        .arg(&target_path)
+        .status()
+        .expect("spawn mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let base = dir.join("cancel_load_target");
+    compile(
+        &erlc,
+        &dir,
+        "cancel_load_caller",
+        &format!(
+            "-module(cancel_load_caller).\n\
+             -export([run/0]).\n\
+             run() ->\n\
+                 Parent = self(),\n\
+                 Loader = spawn(fun() ->\n\
+                     Parent ! started,\n\
+                     Result = code:load_abs(\"{}\"),\n\
+                     Parent ! {{unexpected_result, Result}}\n\
+                 end),\n\
+                 receive started -> exit(Loader, kill) end,\n\
+                 receive {{unexpected_result, Result}} -> {{unexpected, Result}}\n\
+                 after 250 ->\n\
+                     {{code:is_loaded(cancel_load_target),\n\
+                       code:load_abs(\"{}\")}}\n\
+                 end.\n",
+            base.display(),
+            base.display()
+        ),
+    );
+
+    let replacement_path = target_path.clone();
+    let replacement_bytes = target_bytes.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        {
+            use std::io::Write;
+            let mut fifo = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&replacement_path)
+                .expect("open target fifo");
+            fifo.write_all(&replacement_bytes)
+                .expect("write target beam");
+        }
+        std::fs::remove_file(&replacement_path).expect("remove target fifo");
+        std::fs::write(&replacement_path, replacement_bytes).expect("restore target beam");
+    });
+
+    let value = drive_caller(&dir, "cancel_load_caller");
+    writer.join().expect("writer thread");
+    let ReprView::Tuple(result) = value.view() else {
+        panic!("expected cancellation observation and later load, got {value:?}");
+    };
+    assert_eq!(result.len(), 2);
+    assert!(
+        matches!(result[0].view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
+        "cancelled generation became visible: {value:?}"
+    );
+    assert!(
+        matches!(result[1].view(), ReprView::Tuple(load) if load.len() == 2
+            && matches!(load[0].view(), ReprView::Atom(a) if a.atom().as_str() == "module")
+            && matches!(load[1].view(), ReprView::Atom(a) if a.atom().as_str() == "cancel_load_target")),
+        "code lane did not accept the later load: {value:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explicit_load_file_runs_on_load_before_publication() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("explicit-on-load-ok");
+    compile(
+        &erlc,
+        &dir,
+        "explicit_on_load_ok",
+        "-module(explicit_on_load_ok).\n\
+         -on_load(init/0).\n\
+         -export([value/0]).\n\
+         init() -> persistent_term:put({explicit_on_load_ok, hook}, ran), ok.\n\
+         value() -> ok.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "explicit_on_load_ok_caller",
+        "-module(explicit_on_load_ok_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Load = code:load_file(explicit_on_load_ok),\n\
+             {Load, persistent_term:get({explicit_on_load_ok, hook}, missing)}.\n",
+    );
+    let value = drive_caller(&dir, "explicit_on_load_ok_caller");
+    assert!(
+        matches!(value.view(), ReprView::Tuple(result) if result.len() == 2
+            && matches!(result[0].view(), ReprView::Tuple(load) if load.len() == 2
+                && matches!(load[0].view(), ReprView::Atom(a) if a.atom().as_str() == "module"))
+            && matches!(result[1].view(), ReprView::Atom(a) if a.atom().as_str() == "ran")),
+        "load returned before its on_load hook completed: {value:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explicit_on_load_runner_stays_with_its_owning_scheduler() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("explicit-on-load-pinned");
+    compile(
+        &erlc,
+        &dir,
+        "explicit_on_load_spin",
+        "-module(explicit_on_load_spin).\n\
+         -on_load(init/0).\n\
+         -export([value/0]).\n\
+         init() -> spin().\n\
+         spin() -> spin().\n\
+         value() -> ok.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "explicit_on_load_spin_caller",
+        "-module(explicit_on_load_spin_caller).\n\
+         -export([run/0]).\n\
+         run() -> code:load_file(explicit_on_load_spin).\n",
+    );
+
+    let mut primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    primary.code_path_mut().add_pathz(dir.clone());
+    let bytes =
+        std::fs::read(dir.join("explicit_on_load_spin_caller.beam")).expect("read caller beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller beam");
+    let caller_module: DreamModule =
+        lower(&repr, &TableLowerer(primary.atom_table()), &BifTable::new())
+            .expect("lower caller beam");
+    primary.register_module(Arc::new(caller_module.clone()));
+
+    let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));
+    let mut schedulers = set.into_schedulers();
+    let run = schedulers[0]
+        .atom_table()
+        .intern("run")
+        .expect("intern run");
+    let caller = schedulers[0].spawn(
+        caller_module,
+        EntryPoint {
+            function: run,
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    let initial: HashSet<_> = schedulers[0].process_table().iter_pids().collect();
+
+    for _ in 0..100 {
+        if matches!(schedulers[0].run_one(), RunResult::Waiting(pid) if pid == caller) {
+            break;
+        }
+    }
+
+    let mut runner = None;
+    for _ in 0..4_000 {
+        // Let the idle sibling probe first. It must neither claim the caller's
+        // queued code operation nor steal the scheduler-local hook runner.
+        let _ = schedulers[1].run_one();
+        let _ = schedulers[0].run_one();
+        runner = schedulers[0]
+            .process_table()
+            .iter_pids()
+            .find(|pid| !initial.contains(pid));
+        if runner.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let runner = runner.expect("explicit code operation did not start its on_load runner");
+    let process = schedulers[0]
+        .process_table()
+        .get(&runner)
+        .expect("runner belongs to the operation-owning scheduler");
+    assert!(
+        process.flags.migration_pinned && !process.is_migratable(),
+        "on_load runner must be scheduler-bound while transaction state is local"
+    );
+
+    for _ in 0..256 {
+        let _ = schedulers[1].run_one();
+        let _ = schedulers[0].run_one();
+    }
+    assert!(
+        schedulers[0].process_table().get(&runner).is_some()
+            && schedulers[1].process_table().get(&runner).is_none(),
+        "idle-sibling stealing separated the hook runner from its transaction"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explicit_load_file_rolls_back_failed_on_load() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("explicit-on-load-fail");
+    compile(
+        &erlc,
+        &dir,
+        "explicit_on_load_fail",
+        "-module(explicit_on_load_fail).\n\
+         -on_load(init/0).\n\
+         -export([value/0]).\n\
+         init() -> not_ok.\n\
+         value() -> ok.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "explicit_on_load_fail_caller",
+        "-module(explicit_on_load_fail_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             {code:load_file(explicit_on_load_fail),\n\
+              code:is_loaded(explicit_on_load_fail)}.\n",
+    );
+    let value = drive_caller(&dir, "explicit_on_load_fail_caller");
+    assert!(
+        matches!(value.view(), ReprView::Tuple(result) if result.len() == 2
+            && matches!(result[0].view(), ReprView::Tuple(load) if load.len() == 2
+                && matches!(load[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error")
+                && matches!(load[1].view(), ReprView::Atom(a) if a.atom().as_str() == "on_load_failure"))
+            && matches!(result[1].view(), ReprView::Atom(a) if a.atom().as_str() == "false")),
+        "failed on_load candidate was not rolled back: {value:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn code_query_work_is_charged_to_the_calling_process() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("query-reductions");
+    compile(
+        &erlc,
+        &dir,
+        "query_reductions_caller",
+        "-module(query_reductions_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             {reductions, Before} = process_info(self(), reductions),\n\
+             _ = code:all_available(),\n\
+             {reductions, After} = process_info(self(), reductions),\n\
+             After - Before.\n",
+    );
+    for index in 0..64 {
+        std::fs::write(dir.join(format!("query_entry_{index}.beam")), b"not parsed")
+            .expect("write directory entry");
+    }
+    let value = drive_caller(&dir, "query_reductions_caller");
+    assert!(
+        matches!(value.view(), ReprView::Int(reductions) if reductions >= 64),
+        "whole-path query work was not charged to its caller: {value:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ensure_modules_loaded_runs_each_on_load_candidate_in_sequence() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.1 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("ensure-many-on-load");
+    for (name, marker) in [("ensure_hook_a", "a"), ("ensure_hook_b", "b")] {
+        compile(
+            &erlc,
+            &dir,
+            name,
+            &format!(
+                "-module({name}).\n\
+                 -on_load(init/0).\n\
+                 -export([value/0]).\n\
+                 init() -> persistent_term:put({{{name}, hook}}, {marker}), ok.\n\
+                 value() -> ok.\n"
+            ),
+        );
+    }
+    compile(
+        &erlc,
+        &dir,
+        "ensure_many_hooks_caller",
+        "-module(ensure_many_hooks_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             Result = code:ensure_modules_loaded([ensure_hook_a, ensure_hook_b]),\n\
+             {Result,\n\
+              persistent_term:get({ensure_hook_a, hook}, missing),\n\
+              persistent_term:get({ensure_hook_b, hook}, missing)}.\n",
+    );
+    let value = drive_caller(&dir, "ensure_many_hooks_caller");
+    assert!(
+        matches!(value.view(), ReprView::Tuple(result) if result.len() == 3
+            && matches!(result[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")
+            && matches!(result[1].view(), ReprView::Atom(a) if a.atom().as_str() == "a")
+            && matches!(result[2].view(), ReprView::Atom(a) if a.atom().as_str() == "b")),
+        "ensure_modules_loaded did not finish every on_load candidate: {value:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

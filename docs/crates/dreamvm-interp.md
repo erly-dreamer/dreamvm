@@ -177,14 +177,21 @@ external-fun intercept. A pinned OTP probe over 1,000 calls added 438,990
 code-server reductions after 500 more loaded modules, confirming that the
 server-side work is proportional even though the caller's wrapper is not.
 
-Filesystem-backed loading and whole-path queries are a separate async-boundary
-problem. `ensure_modules_loaded`, `all_available`, `module_status/0`,
-`modified_modules/0`, and the load/reload arms can read directories or BEAM
-files, parse code, and lower modules synchronously in DREAM. A post-return
-reduction charge would account for work but would not keep a scheduler thread
-from blocking. Move that work behind a scheduler-friendly code-service task or
-an explicit continuation before assigning detailed costs; do not disguise the
-boundary problem with guessed constants.
+Filesystem-backed explicit loads and whole-path queries use the code-service
+request seam. The interpreter validates BEAM arguments and submits normalized
+requests; it does not read directories, parse BEAM files, lower modules, or
+publish generations in a scheduled direct call. The scheduler service performs
+blocking preparation off-thread, then owns staging, atomic publication,
+sequential `on_load`, cancellation, and the caller's proportional reduction
+charge. Invalid arguments remain on the synchronous compatibility dispatcher so
+their exact OTP exception class is decided in one place.
+
+The remaining exception is the legacy synchronous `apply_fun_inner` callback
+fallback. Its return type cannot carry a trap. Direct external-fun `CallFun` and
+migrated higher-order continuations reach the code service normally; an external
+fun invoked by a still-synchronous higher-order implementation does not. That
+case belongs to the existing explicit-continuation trampoline work, rather than
+adding a blocking wait or a second code loader here.
 
 Runtime-state intercepts follow the implementation they replace, not the
 apparent size of their result. OTP 29's C-backed atom-conversion bodies,

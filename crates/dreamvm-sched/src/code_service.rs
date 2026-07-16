@@ -1,0 +1,1443 @@
+//! Scheduler-owned execution for explicit `code:*` operations.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use dreamvm_code_server::{
+    CodePath, CodeServer, LoadedFilename, StageModuleError, StagedModuleToken,
+};
+use dreamvm_error::{Exception, OffHeapException};
+use dreamvm_interp::{
+    AtomicLoadInput, CodeService, CodeServiceOperation, ModuleStatusRequest,
+};
+use dreamvm_ir::DreamModule;
+use dreamvm_loader::ModuleRepr;
+use dreamvm_process::TrapFuture;
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use erly_symbols::{Atom, Pid as ErlPid};
+
+use crate::run_loop::helpers::SchedAtomLowerer;
+use dreamvm_process::{ExitReason, SpawnOpts};
+
+use crate::{EntryPoint, RunResult, Scheduler, SchedulerId};
+
+pub(crate) type OperationId = u64;
+
+pub(crate) struct CodeServiceReply {
+    pub(crate) outcome: Result<OffHeapTerm, OffHeapException>,
+    pub(crate) reductions: u32,
+}
+
+fn code_reply(outcome: Result<Term, Exception>, reductions: u32) -> CodeServiceReply {
+    CodeServiceReply {
+        outcome: outcome
+            .map(|term| OffHeapTerm::detach(&term))
+            .map_err(OffHeapException::detach),
+        reductions,
+    }
+}
+
+struct QueuedOperation {
+    id: OperationId,
+    caller: ErlPid,
+    origin: SchedulerId,
+    operation: CodeServiceOperation,
+    reply: tokio::sync::oneshot::Sender<CodeServiceReply>,
+    origin_notify: Arc<tokio::sync::Notify>,
+}
+
+struct ActiveClaim {
+    id: OperationId,
+    caller: ErlPid,
+    owner: SchedulerId,
+    owner_notify: Arc<tokio::sync::Notify>,
+    cancelled: bool,
+}
+
+/// One serialized explicit-code-operation lane per VM.
+pub(crate) struct CodeOperationQueue {
+    next_id: OperationId,
+    waiting: VecDeque<QueuedOperation>,
+    active: Option<ActiveClaim>,
+}
+
+impl CodeOperationQueue {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_id: 1,
+            waiting: VecDeque::new(),
+            active: None,
+        }
+    }
+
+    fn push(
+        &mut self,
+        caller: ErlPid,
+        origin: SchedulerId,
+        operation: CodeServiceOperation,
+        reply: tokio::sync::oneshot::Sender<CodeServiceReply>,
+        origin_notify: Arc<tokio::sync::Notify>,
+    ) {
+        let id = self.next_id;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .expect("code-operation identity space exhausted");
+        self.waiting.push_back(QueuedOperation {
+            id,
+            caller,
+            origin,
+            operation,
+            reply,
+            origin_notify,
+        });
+    }
+
+    fn claim(
+        &mut self,
+        owner: SchedulerId,
+        owner_notify: Arc<tokio::sync::Notify>,
+    ) -> Option<QueuedOperation> {
+        if self.active.is_some() {
+            return None;
+        }
+        while self.waiting.front().is_some_and(|operation| operation.reply.is_closed()) {
+            self.waiting.pop_front();
+        }
+        let operation = self.waiting.front()?;
+        if operation.origin != owner {
+            return None;
+        }
+        let operation = self
+            .waiting
+            .pop_front()
+            .expect("front operation disappeared while queue was locked");
+        self.active = Some(ActiveClaim {
+            id: operation.id,
+            caller: operation.caller.clone(),
+            owner,
+            owner_notify: Arc::clone(&owner_notify),
+            cancelled: false,
+        });
+        Some(operation)
+    }
+
+    fn is_idle(&self) -> bool {
+        self.active.is_none() && self.waiting.is_empty()
+    }
+
+    fn is_cancelled(&self, owner: SchedulerId, id: OperationId) -> bool {
+        self.active.as_ref().is_none_or(|active| {
+            active.owner != owner || active.id != id || active.cancelled
+        })
+    }
+
+    fn complete(&mut self, owner: SchedulerId, id: OperationId) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.owner == owner && active.id == id)
+        {
+            self.active = None;
+        }
+    }
+
+    pub(crate) fn cancel_caller(&mut self, caller: &ErlPid) {
+        self.waiting.retain(|queued| &queued.caller != caller);
+        if let Some(active) = self.active.as_mut()
+            && &active.caller == caller
+        {
+            active.cancelled = true;
+            active.owner_notify.notify_one();
+        }
+    }
+
+}
+
+impl Default for CodeOperationQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The per-scheduler submission end installed in `ProcessBifCtx`.
+pub(crate) struct SchedulerCodeService {
+    owner: SchedulerId,
+    queue: Arc<Mutex<CodeOperationQueue>>,
+    pending: Arc<std::sync::atomic::AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl SchedulerCodeService {
+    pub(crate) fn new(
+        owner: SchedulerId,
+        queue: Arc<Mutex<CodeOperationQueue>>,
+        pending: Arc<std::sync::atomic::AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            owner,
+            queue,
+            pending,
+            notify,
+        }
+    }
+}
+
+impl CodeService for SchedulerCodeService {
+    fn submit(&self, caller: ErlPid, operation: CodeServiceOperation) -> TrapFuture {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        {
+            let mut queue = self.queue.lock().unwrap();
+            queue.push(
+                caller,
+                self.owner,
+                operation,
+                reply,
+                Arc::clone(&self.notify),
+            );
+            self.pending
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.notify.notify_one();
+        Box::pin(async move {
+            match receive.await {
+                Ok(reply) => {
+                    dreamvm_error::extra_reductions::charge_extra_reductions(reply.reductions);
+                    reply
+                        .outcome
+                        .map(OffHeapTerm::into_term)
+                        .map_err(OffHeapException::into_exception)
+                }
+                Err(_) => Err(code_service_exception("cancelled")),
+            }
+        })
+    }
+}
+
+pub(crate) struct PreparedCandidate {
+    module: Atom,
+    candidate: Arc<DreamModule>,
+    repr: Arc<ModuleRepr>,
+    source: LoadedFilename,
+    on_load: Option<Atom>,
+}
+
+pub(crate) enum SingleLoadKind {
+    Ensure,
+    Load,
+}
+
+pub(crate) enum PreparedCodeOperation {
+    Reply(CodeServiceReply),
+    Single {
+        kind: SingleLoadKind,
+        candidate: PreparedCandidate,
+        reductions: u32,
+    },
+    EnsureMany {
+        candidates: Vec<PreparedCandidate>,
+        errors: Vec<(Atom, &'static str)>,
+        reductions: u32,
+    },
+    Atomic {
+        candidates: Vec<PreparedCandidate>,
+        reductions: u32,
+    },
+    StickDir {
+        modules: Vec<Atom>,
+        stick: bool,
+        reductions: u32,
+    },
+}
+
+pub(crate) struct CodeOperationPrepared {
+    pub(crate) id: OperationId,
+    pub(crate) result: Result<PreparedCodeOperation, String>,
+}
+
+struct ActiveOperation {
+    id: OperationId,
+    reply: tokio::sync::oneshot::Sender<CodeServiceReply>,
+    origin_notify: Arc<tokio::sync::Notify>,
+    phase: ActivePhase,
+}
+
+enum ActivePhase {
+    Preparing,
+    Hook {
+        runner: ErlPid,
+        token: StagedModuleToken,
+        candidate: Arc<DreamModule>,
+        continuation: HookContinuation,
+        reductions: u32,
+    },
+}
+
+enum HookContinuation {
+    Single { success: Term, failure: Term },
+    EnsureMany {
+        module: Atom,
+        remaining: VecDeque<PreparedCandidate>,
+        errors: Vec<(Atom, &'static str)>,
+    },
+}
+
+fn atom(name: &str) -> Term {
+    Term::atom(Atom::from_utf8(name.as_bytes()).expect("static atom"))
+}
+
+fn tuple(items: Vec<Term>) -> Term {
+    Term::tuple(items)
+}
+
+fn charlist(value: &str) -> Term {
+    value
+        .as_bytes()
+        .iter()
+        .rev()
+        .fold(Term::nil(), |tail, byte| Term::cons(Term::int(*byte as i64), tail))
+}
+
+fn code_error(reason: &str) -> Term {
+    tuple(vec![atom("error"), atom(reason)])
+}
+
+fn code_service_exception(reason: &str) -> Exception {
+    Exception::error(tuple(vec![atom("code_service"), atom(reason)]))
+}
+
+fn error_list(errors: Vec<(Atom, &'static str)>) -> Term {
+    let list = errors.into_iter().rev().fold(Term::nil(), |tail, (module, reason)| {
+        Term::cons(tuple(vec![Term::atom(module), atom(reason)]), tail)
+    });
+    tuple(vec![atom("error"), list])
+}
+
+fn prepare_candidate(
+    module: Atom,
+    source: LoadedFilename,
+    bytes: Vec<u8>,
+    atom_table: &dreamvm_atom_table::AtomTable,
+    bif_table: &dreamvm_bif_erlang::BifTable,
+) -> Result<PreparedCandidate, &'static str> {
+    let repr = dreamvm_loader::parse_beam(&bytes).map_err(|_| "badfile")?;
+    if repr.name != module {
+        return Err("badfile");
+    }
+    let on_load = CodeServer::on_load_function(&repr);
+    let candidate = dreamvm_ir::lower(&repr, &SchedAtomLowerer(atom_table), bif_table)
+        .map(Arc::new)
+        .map_err(|_| "badfile")?;
+    Ok(PreparedCandidate {
+        module,
+        candidate,
+        repr: Arc::new(repr),
+        source,
+        on_load,
+    })
+}
+
+fn resolved_candidate(
+    module: Atom,
+    path: &CodePath,
+    atom_table: &dreamvm_atom_table::AtomTable,
+    bif_table: &dreamvm_bif_erlang::BifTable,
+) -> Result<PreparedCandidate, &'static str> {
+    let resolved = path
+        .resolve_module(&module)
+        .map_err(|_| "nofile")?
+        .ok_or("nofile")?;
+    prepare_candidate(
+        module,
+        LoadedFilename::Path(resolved.filename),
+        resolved.bytes,
+        atom_table,
+        bif_table,
+    )
+}
+
+#[derive(Clone)]
+struct StatusRecord {
+    module: Atom,
+    source: Option<LoadedFilename>,
+    md5: Option<[u8; 16]>,
+}
+
+fn status_records(server: &CodeServer) -> HashMap<Atom, StatusRecord> {
+    server
+        .iter()
+        .filter(|(_, entry)| entry.curr.is_some())
+        .map(|(module, entry)| {
+            (
+                module.clone(),
+                StatusRecord {
+                    module: module.clone(),
+                    source: entry.source_path.clone(),
+                    md5: entry.repr.as_ref().map(|repr| repr.md5),
+                },
+            )
+        })
+        .collect()
+}
+
+fn module_status(record: Option<&StatusRecord>, path: &CodePath) -> &'static str {
+    let Some(record) = record else {
+        return "not_loaded";
+    };
+    match record.source.as_ref() {
+        None => "loaded",
+        Some(LoadedFilename::Atom(name)) if name == "cover_compiled" => {
+            if path.which(&record.module).is_some() {
+                "modified"
+            } else {
+                "removed"
+            }
+        }
+        Some(LoadedFilename::Atom(_)) => "loaded",
+        Some(LoadedFilename::Path(source)) if source.as_os_str().is_empty() => "loaded",
+        Some(LoadedFilename::Path(_)) => {
+            if path.which(&record.module).is_none() {
+                return "removed";
+            }
+            let disk_md5 = path
+                .resolve_module(&record.module)
+                .ok()
+                .flatten()
+                .and_then(|resolved| dreamvm_loader::parse_beam(&resolved.bytes).ok())
+                .map(|repr| repr.md5);
+            if disk_md5.is_some() && disk_md5 == record.md5 {
+                "loaded"
+            } else {
+                "modified"
+            }
+        }
+    }
+}
+
+fn prepare_query(
+    operation: CodeServiceOperation,
+    code_server: &Arc<Mutex<CodeServer>>,
+    path: &CodePath,
+) -> Option<PreparedCodeOperation> {
+    match operation {
+        CodeServiceOperation::AllAvailable => {
+            let server = code_server.lock().unwrap();
+            let mut entries = Vec::new();
+            let mut covered = HashSet::new();
+            let mut reductions = 0u32;
+            for (name, entry) in server.iter().filter(|(_, entry)| entry.curr.is_some()) {
+                reductions = reductions.saturating_add(1);
+                let filename = match &entry.source_path {
+                    Some(LoadedFilename::Path(path)) => charlist(&path.to_string_lossy()),
+                    Some(LoadedFilename::Atom(name)) => atom(name),
+                    None => atom("preloaded"),
+                };
+                covered.insert(name.as_str().to_owned());
+                entries.push((name.as_str().to_owned(), filename, true));
+            }
+            for name in server.preloaded_names() {
+                reductions = reductions.saturating_add(1);
+                if covered.insert(name.as_str().to_owned()) {
+                    entries.push((name.as_str().to_owned(), atom("preloaded"), true));
+                }
+            }
+            drop(server);
+            for directory in path.get_path() {
+                let Ok(read_dir) = std::fs::read_dir(directory) else {
+                    continue;
+                };
+                for entry in read_dir.filter_map(Result::ok) {
+                    reductions = reductions.saturating_add(1);
+                    let file = entry.path();
+                    if file.extension().and_then(|ext| ext.to_str()) != Some("beam") {
+                        continue;
+                    }
+                    let Some(name) = file.file_stem().and_then(|stem| stem.to_str()) else {
+                        continue;
+                    };
+                    if covered.insert(name.to_owned()) {
+                        entries.push((
+                            name.to_owned(),
+                            charlist(&file.to_string_lossy()),
+                            false,
+                        ));
+                    }
+                }
+            }
+            let result = entries.into_iter().rev().fold(Term::nil(), |tail, entry| {
+                Term::cons(
+                    tuple(vec![
+                        charlist(&entry.0),
+                        entry.1,
+                        atom(if entry.2 { "true" } else { "false" }),
+                    ]),
+                    tail,
+                )
+            });
+            Some(PreparedCodeOperation::Reply(code_reply(Ok(result), reductions)))
+        }
+        CodeServiceOperation::ModuleStatus(request) => {
+            let records = status_records(&code_server.lock().unwrap());
+            let mut reductions = 0u32;
+            let status = |module: &Atom, reductions: &mut u32| {
+                *reductions = reductions.saturating_add(1);
+                atom(module_status(records.get(module), path))
+            };
+            let result = match request {
+                ModuleStatusRequest::One(module) => status(&module, &mut reductions),
+                ModuleStatusRequest::Many(modules) => modules
+                    .into_iter()
+                    .rev()
+                    .fold(Term::nil(), |tail, module| {
+                        let value = status(&module, &mut reductions);
+                        Term::cons(tuple(vec![Term::atom(module), value]), tail)
+                    }),
+                ModuleStatusRequest::All => records
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .fold(Term::nil(), |tail, module| {
+                        let value = status(&module, &mut reductions);
+                        Term::cons(tuple(vec![Term::atom(module), value]), tail)
+                    }),
+            };
+            Some(PreparedCodeOperation::Reply(code_reply(Ok(result), reductions)))
+        }
+        CodeServiceOperation::ModifiedModules => {
+            let records = status_records(&code_server.lock().unwrap());
+            let mut reductions = 0u32;
+            let modified = records
+                .values()
+                .filter(|record| {
+                    reductions = reductions.saturating_add(1);
+                    module_status(Some(record), path) == "modified"
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let result = modified
+                .into_iter()
+                .rev()
+                .fold(Term::nil(), |tail, record| {
+                    Term::cons(Term::atom(record.module.clone()), tail)
+                });
+            Some(PreparedCodeOperation::Reply(code_reply(Ok(result), reductions)))
+        }
+        CodeServiceOperation::StickDir { path, stick } => {
+            let entries = match std::fs::read_dir(path) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    return Some(PreparedCodeOperation::Reply(code_reply(
+                        Ok(atom("error")),
+                        0,
+                    )));
+                }
+            };
+            let mut reductions = 0u32;
+            let modules = entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    reductions = reductions.saturating_add(1);
+                    let file = entry.path();
+                    (file.extension().and_then(|ext| ext.to_str()) == Some("beam"))
+                        .then(|| file.file_stem()?.to_str())
+                        .flatten()
+                        .and_then(|name| Atom::from_utf8(name.as_bytes()).ok())
+                })
+                .collect();
+            Some(PreparedCodeOperation::StickDir {
+                modules,
+                stick,
+                reductions,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn prepare_operation(
+    operation: CodeServiceOperation,
+    code_server: Arc<Mutex<CodeServer>>,
+    path: CodePath,
+    atom_table: Arc<dreamvm_atom_table::AtomTable>,
+    bif_table: Arc<dreamvm_bif_erlang::BifTable>,
+) -> Result<PreparedCodeOperation, String> {
+    if matches!(
+        operation,
+        CodeServiceOperation::AllAvailable
+            | CodeServiceOperation::ModuleStatus(_)
+            | CodeServiceOperation::ModifiedModules
+            | CodeServiceOperation::StickDir { .. }
+    ) {
+        return prepare_query(operation, &code_server, &path)
+            .ok_or_else(|| "unrecognized code query".to_string());
+    }
+
+    let mut reductions = 0u32;
+    match operation {
+        CodeServiceOperation::EnsureLoaded(module) => {
+            reductions = reductions.saturating_add(1);
+            if code_server.lock().unwrap().is_loaded(&module) {
+                return Ok(PreparedCodeOperation::Reply(code_reply(
+                    Ok(tuple(vec![atom("module"), Term::atom(module)])),
+                    reductions,
+                )));
+            }
+            match resolved_candidate(module.clone(), &path, &atom_table, &bif_table) {
+                Ok(candidate) => Ok(PreparedCodeOperation::Single {
+                    kind: SingleLoadKind::Ensure,
+                    candidate,
+                    reductions,
+                }),
+                Err(reason) => Ok(PreparedCodeOperation::Reply(code_reply(
+                    Ok(code_error(reason)),
+                    reductions,
+                ))),
+            }
+        }
+        CodeServiceOperation::LoadFile(module) => {
+            reductions = reductions.saturating_add(1);
+            match resolved_candidate(module, &path, &atom_table, &bif_table) {
+                Ok(candidate) => Ok(PreparedCodeOperation::Single {
+                    kind: SingleLoadKind::Load,
+                    candidate,
+                    reductions,
+                }),
+                Err(reason) => Ok(PreparedCodeOperation::Reply(code_reply(
+                    Ok(code_error(reason)),
+                    reductions,
+                ))),
+            }
+        }
+        CodeServiceOperation::LoadAbs { module, path } => {
+            reductions = reductions.saturating_add(1);
+            let prepared = std::fs::read(&path)
+                .map_err(|_| "nofile")
+                .and_then(|bytes| {
+                    prepare_candidate(
+                        module,
+                        LoadedFilename::Path(path),
+                        bytes,
+                        &atom_table,
+                        &bif_table,
+                    )
+                });
+            match prepared {
+                Ok(candidate) => Ok(PreparedCodeOperation::Single {
+                    kind: SingleLoadKind::Load,
+                    candidate,
+                    reductions,
+                }),
+                Err(reason) => Ok(PreparedCodeOperation::Reply(code_reply(
+                    Ok(code_error(reason)),
+                    reductions,
+                ))),
+            }
+        }
+        CodeServiceOperation::LoadBinary {
+            module,
+            filename,
+            bytes,
+        } => {
+            reductions = reductions.saturating_add(1);
+            match prepare_candidate(module, filename, bytes, &atom_table, &bif_table) {
+                Ok(candidate) => Ok(PreparedCodeOperation::Single {
+                    kind: SingleLoadKind::Load,
+                    candidate,
+                    reductions,
+                }),
+                Err(reason) => Ok(PreparedCodeOperation::Reply(code_reply(
+                    Ok(code_error(reason)),
+                    reductions,
+                ))),
+            }
+        }
+        CodeServiceOperation::EnsureModulesLoaded(modules) => {
+            let mut candidates = Vec::new();
+            let mut errors = Vec::new();
+            let mut modules = modules;
+            modules.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+            modules.dedup();
+            for module in modules {
+                reductions = reductions.saturating_add(1);
+                if code_server.lock().unwrap().is_loaded(&module) {
+                    continue;
+                }
+                match resolved_candidate(module.clone(), &path, &atom_table, &bif_table) {
+                    Ok(candidate) => candidates.push(candidate),
+                    Err(reason) => errors.push((module, reason)),
+                }
+            }
+            Ok(PreparedCodeOperation::EnsureMany {
+                candidates,
+                errors,
+                reductions,
+            })
+        }
+        CodeServiceOperation::AtomicLoad(inputs) => {
+            let mut names = inputs
+                .iter()
+                .map(|input| match input {
+                    AtomicLoadInput::Module(module) => module,
+                    AtomicLoadInput::Binary { module, .. } => module,
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            names.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+            let mut duplicates = Vec::new();
+            for pair in names.windows(2) {
+                if pair[0] == pair[1] {
+                    duplicates.insert(0, (pair[0].clone(), "duplicated"));
+                }
+            }
+            if !duplicates.is_empty() {
+                return Ok(PreparedCodeOperation::Reply(code_reply(
+                    Ok(error_list(duplicates)),
+                    reductions,
+                )));
+            }
+            let mut candidates = Vec::new();
+            let mut errors = Vec::new();
+            for input in inputs {
+                reductions = reductions.saturating_add(1);
+                let (module, prepared) = match input {
+                    AtomicLoadInput::Module(module) => {
+                        let prepared =
+                            resolved_candidate(module.clone(), &path, &atom_table, &bif_table);
+                        (module, prepared)
+                    }
+                    AtomicLoadInput::Binary {
+                        module,
+                        filename,
+                        bytes,
+                    } => {
+                        let prepared = prepare_candidate(
+                            module.clone(),
+                            filename,
+                            bytes,
+                            &atom_table,
+                            &bif_table,
+                        );
+                        (module, prepared)
+                    }
+                };
+                match prepared {
+                    Ok(candidate) => candidates.push(candidate),
+                    Err(reason) => errors.push((module, reason)),
+                }
+            }
+            if !errors.is_empty() {
+                return Ok(PreparedCodeOperation::Reply(code_reply(
+                    Ok(error_list(errors)),
+                    reductions,
+                )));
+            }
+            let on_load = candidates
+                .iter()
+                .filter(|candidate| candidate.on_load.is_some())
+                .map(|candidate| (candidate.module.clone(), "on_load_not_allowed"))
+                .collect::<Vec<_>>();
+            if !on_load.is_empty() {
+                return Ok(PreparedCodeOperation::Reply(code_reply(
+                    Ok(error_list(on_load)),
+                    reductions,
+                )));
+            }
+            Ok(PreparedCodeOperation::Atomic {
+                candidates,
+                reductions,
+            })
+        }
+        _ => Err("unrecognized code operation".to_string()),
+    }
+}
+
+pub(crate) struct CodeOperationState {
+    active: Option<ActiveOperation>,
+}
+
+impl CodeOperationState {
+    pub(crate) fn new() -> Self {
+        Self { active: None }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+}
+
+impl Default for CodeOperationState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Scheduler {
+    fn check_code_candidate(
+        &self,
+        module: &Arc<DreamModule>,
+    ) -> Result<
+        Vec<&'static dreamvm_nif::imports::BeamImportRegistration>,
+        dreamvm_nif::imports::StrictImportViolation,
+    > {
+        self.env
+            .native_imports
+            .check_module_reload(module.name.atom().as_str(), |_, function, arity| {
+                if module
+                    .metadata
+                    .exports
+                    .iter()
+                    .any(|(export, export_arity)| {
+                        export.atom().as_str() == function && *export_arity == arity
+                    })
+                {
+                    dreamvm_nif::imports::ImportTargetStatus::Ok
+                } else {
+                    dreamvm_nif::imports::ImportTargetStatus::MissingExport
+                }
+            })
+    }
+
+    pub(super) fn drive_code_operations(&mut self) {
+        self.cancel_code_operation_if_needed();
+        self.drain_code_operation_preparations();
+        if self.code_operations.is_active() {
+            return;
+        }
+        let queued = {
+            let mut queue = self.env.code_operations.lock().unwrap();
+            let queued = queue.claim(self.id, Arc::clone(&self.io.sched_inbox_notify));
+            // Another scheduler can own the active operation. Keep the VM-wide
+            // pending bit set in that case so the owner continues draining its
+            // preparation channel and can finish the operation.
+            if queued.is_none() && queue.is_idle() {
+                self.env
+                    .code_operation_pending
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+            queued
+        };
+        let Some(queued) = queued else {
+            return;
+        };
+        if !self.kernel.table.is_alive(&queued.caller) || queued.reply.is_closed() {
+            self.env
+                .code_operations
+                .lock()
+                .unwrap()
+                .complete(self.id, queued.id);
+            return;
+        }
+        let id = queued.id;
+        self.code_operations.active = Some(ActiveOperation {
+            id,
+            reply: queued.reply,
+            origin_notify: queued.origin_notify,
+            phase: ActivePhase::Preparing,
+        });
+        self.submit_code_operation(id, queued.operation);
+    }
+
+    fn submit_code_operation(&self, id: OperationId, operation: CodeServiceOperation) {
+        let code_server = Arc::clone(&self.env.code_server);
+        let path = self.env.code_path.read().unwrap().clone();
+        let atom_table = Arc::clone(&self.env.atom_table);
+        let bif_table = Arc::clone(&self.env.bifs.bif_table);
+        let tx = self.io.code_operation_tx.clone();
+        let notify = Arc::clone(&self.io.sched_inbox_notify);
+        let accounting = Arc::clone(&self.env.vm_registries.blocking_pool);
+        let work = move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                accounting.run_tracked(|| {
+                    prepare_operation(operation, code_server, path, atom_table, bif_table)
+                })
+            }))
+            .unwrap_or_else(|_| Err("code operation worker panicked".to_string()));
+            tx.send(CodeOperationPrepared { id, result });
+            notify.notify_one();
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(work);
+        } else if std::thread::Builder::new()
+            .name("dreamvm-code-service".to_string())
+            .spawn(work)
+            .is_err()
+        {
+            self.io.code_operation_tx.send(CodeOperationPrepared {
+                id,
+                result: Err("could not start code-operation worker".to_string()),
+            });
+            self.io.sched_inbox_notify.notify_one();
+        }
+    }
+
+    fn drain_code_operation_preparations(&mut self) {
+        for prepared in self.io.code_operation_rx.drain() {
+            let Some(active) = self.code_operations.active.as_ref() else {
+                continue;
+            };
+            if active.id != prepared.id {
+                continue;
+            }
+            if self
+                .env
+                .code_operations
+                .lock()
+                .unwrap()
+                .is_cancelled(self.id, prepared.id)
+            {
+                self.finish_code_operation_without_reply();
+                continue;
+            }
+            match prepared.result {
+                Ok(operation) => self.apply_prepared_code_operation(operation),
+                Err(error) => self.finish_code_operation(code_reply(
+                    Err(code_service_exception(&error)),
+                    0,
+                )),
+            }
+        }
+    }
+
+    fn apply_prepared_code_operation(&mut self, operation: PreparedCodeOperation) {
+        match operation {
+            PreparedCodeOperation::Reply(reply) => self.finish_code_operation(reply),
+            PreparedCodeOperation::StickDir {
+                modules,
+                stick,
+                reductions,
+            } => {
+                let mut server = self.env.code_server.lock().unwrap();
+                for module in modules {
+                    if stick {
+                        server.stick_module(module);
+                    } else {
+                        server.unstick_module(&module);
+                    }
+                }
+                drop(server);
+                self.finish_code_operation(code_reply(Ok(atom("ok")), reductions));
+            }
+            PreparedCodeOperation::Single {
+                kind,
+                candidate,
+                reductions,
+            } => self.install_single_code_operation(kind, candidate, reductions),
+            PreparedCodeOperation::EnsureMany {
+                candidates,
+                errors,
+                reductions,
+            } => self.install_ensure_many(candidates, errors, reductions),
+            PreparedCodeOperation::Atomic {
+                candidates,
+                reductions,
+            } => self.install_atomic(candidates, reductions),
+        }
+    }
+
+    fn install_single_code_operation(
+        &mut self,
+        kind: SingleLoadKind,
+        prepared: PreparedCandidate,
+        reductions: u32,
+    ) {
+        let module_term = Term::atom(prepared.module.clone());
+        if matches!(kind, SingleLoadKind::Ensure)
+            && self.env.code_server.lock().unwrap().is_loaded(&prepared.module)
+        {
+            self.finish_code_operation(code_reply(
+                Ok(tuple(vec![atom("module"), module_term])),
+                reductions,
+            ));
+            return;
+        }
+        if self
+            .env
+            .code_server
+            .lock()
+            .unwrap()
+            .is_sticky(&prepared.module)
+        {
+            self.finish_code_operation(code_reply(
+                Ok(code_error("sticky_directory")),
+                reductions,
+            ));
+            return;
+        }
+        if let Err(error) = self.check_code_candidate(&prepared.candidate) {
+            self.finish_code_operation(code_reply(
+                Ok(self.native_import_error_term(&error)),
+                reductions,
+            ));
+            return;
+        }
+        let mut server = self.env.code_server.lock().unwrap();
+        if matches!(kind, SingleLoadKind::Load) && !server.can_load(&prepared.module) {
+            server.remove_old(&prepared.module);
+        }
+        let staged = server.stage_module(
+            Arc::clone(&prepared.candidate),
+            Arc::clone(&prepared.repr),
+            Some(prepared.source),
+        );
+        drop(server);
+        let token = match staged {
+            Ok(token) => token,
+            Err(error) => {
+                let reason = match error {
+                    StageModuleError::NotPurged { .. } => "not_purged",
+                    StageModuleError::PendingCandidate { .. } => "pending_on_load",
+                };
+                self.finish_code_operation(code_reply(Ok(code_error(reason)), reductions));
+                return;
+            }
+        };
+        let success = tuple(vec![atom("module"), module_term]);
+        if let Some(on_load) = prepared.on_load {
+            self.start_code_operation_hook(
+                token,
+                prepared.candidate,
+                on_load,
+                HookContinuation::Single {
+                    success,
+                    failure: code_error("on_load_failure"),
+                },
+                reductions,
+            );
+            return;
+        }
+        let reply = match self.commit_autoload_candidate(token, prepared.candidate) {
+            Ok(()) => code_reply(Ok(success), reductions),
+            Err(error) => code_reply(Err(code_service_exception(&error)), reductions),
+        };
+        self.finish_code_operation(reply);
+    }
+
+    fn install_ensure_many(
+        &mut self,
+        candidates: Vec<PreparedCandidate>,
+        mut errors: Vec<(Atom, &'static str)>,
+        reductions: u32,
+    ) {
+        // Normal candidates are committed first, matching OTP's
+        // `finish_loading(Normal, true)`. Hook-bearing candidates then run one
+        // at a time; each generation becomes callable only after its own hook
+        // returns `ok`.
+        let mut on_load = VecDeque::new();
+        let mut normal = Vec::new();
+        for candidate in candidates {
+            if candidate.on_load.is_some() {
+                on_load.push_back(candidate);
+            } else {
+                normal.push(candidate);
+            }
+        }
+        normal.retain(|candidate| {
+            !self
+                .env
+                .code_server
+                .lock()
+                .unwrap()
+                .is_loaded(&candidate.module)
+        });
+        let mut normal_diagnostics = HashMap::new();
+        for candidate in &normal {
+            match self.check_code_candidate(&candidate.candidate) {
+                Ok(missing) => {
+                    normal_diagnostics.insert(candidate.module.clone(), missing);
+                }
+                Err(error) => {
+                    self.finish_code_operation(code_reply(
+                        Ok(self.native_import_error_term(&error)),
+                        reductions,
+                    ));
+                    return;
+                }
+            }
+        }
+
+        // OTP uses `finish_loading(Normal, true)`: preflight the full normal
+        // set, then publish it while holding the code-server and dispatch locks
+        // so observers see either the old set or the complete new set.
+        let mut server = self.env.code_server.lock().unwrap();
+        normal.retain(|candidate| !server.is_loaded(&candidate.module));
+        let finish_error_start = errors.len();
+        let mut loadable = Vec::new();
+        for candidate in normal {
+            if server.pending_module(&candidate.module).is_some() {
+                errors.push((candidate.module, "pending_on_load"));
+            } else if !server.can_load(&candidate.module) {
+                errors.push((candidate.module, "not_purged"));
+            } else {
+                loadable.push(candidate);
+            }
+        }
+        let mut staged = Vec::new();
+        for candidate in loadable {
+            let module = candidate.module.clone();
+            match server.stage_module(
+                Arc::clone(&candidate.candidate),
+                candidate.repr,
+                Some(candidate.source),
+            ) {
+                Ok(token) => staged.push((
+                    token,
+                    candidate.module,
+                    candidate.candidate,
+                )),
+                Err(StageModuleError::NotPurged { .. }) => {
+                    errors.push((module, "not_purged"));
+                }
+                Err(StageModuleError::PendingCandidate { .. }) => {
+                    errors.push((module, "pending_on_load"));
+                }
+            }
+        }
+        if errors.len() != finish_error_start && !staged.is_empty() {
+            for (token, _, _) in staged {
+                let _ = server.abort_staged_module(token);
+            }
+        } else if !staged.is_empty() {
+            let mut modules = self.env.modules.write().unwrap();
+            for (token, module, candidate) in staged {
+                server
+                    .commit_staged_module(token)
+                    .expect("a batch-owned staged candidate remains current");
+                modules.register(candidate);
+                self.env.native_imports.record_module_reload(
+                    module.as_str(),
+                    normal_diagnostics
+                        .get(&module)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                );
+            }
+            self.env
+                .module_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.env.code_load_epoch.bump();
+        }
+        drop(server);
+        self.continue_ensure_hooks(on_load, errors, reductions);
+    }
+
+    fn continue_ensure_hooks(
+        &mut self,
+        mut remaining: VecDeque<PreparedCandidate>,
+        mut errors: Vec<(Atom, &'static str)>,
+        reductions: u32,
+    ) {
+        while let Some(candidate) = remaining.pop_front() {
+            let module = candidate.module.clone();
+            if self.env.code_server.lock().unwrap().is_loaded(&module) {
+                continue;
+            }
+            if let Err(error) = self.check_code_candidate(&candidate.candidate) {
+                self.finish_code_operation(code_reply(
+                    Ok(self.native_import_error_term(&error)),
+                    reductions,
+                ));
+                return;
+            }
+            let staged = self.env.code_server.lock().unwrap().stage_module(
+                Arc::clone(&candidate.candidate),
+                candidate.repr,
+                Some(candidate.source),
+            );
+            match staged {
+                Ok(token) => {
+                    self.start_code_operation_hook(
+                        token,
+                        candidate.candidate,
+                        candidate.on_load.expect("partitioned on_load candidate"),
+                        HookContinuation::EnsureMany {
+                            module,
+                            remaining,
+                            errors,
+                        },
+                        reductions,
+                    );
+                    return;
+                }
+                Err(_) => errors.push((module, "not_purged")),
+            }
+        }
+        self.finish_code_operation(code_reply(
+            Ok(if errors.is_empty() {
+                atom("ok")
+            } else {
+                error_list(errors)
+            }),
+            reductions,
+        ));
+    }
+
+    fn install_atomic(&mut self, candidates: Vec<PreparedCandidate>, reductions: u32) {
+        let server = self.env.code_server.lock().unwrap();
+        let mut errors = Vec::new();
+        for candidate in &candidates {
+            if server.is_sticky(&candidate.module) {
+                errors.push((candidate.module.clone(), "sticky_directory"));
+            } else if !server.can_load(&candidate.module) {
+                errors.push((candidate.module.clone(), "not_purged"));
+            }
+        }
+        drop(server);
+        if !errors.is_empty() {
+            self.finish_code_operation(code_reply(Ok(error_list(errors)), reductions));
+            return;
+        }
+        let mut diagnostics = HashMap::new();
+        for candidate in &candidates {
+            match self.check_code_candidate(&candidate.candidate) {
+                Ok(missing) => {
+                    diagnostics.insert(candidate.module.clone(), missing);
+                }
+                Err(error) => {
+                    self.finish_code_operation(code_reply(
+                        Ok(self.native_import_error_term(&error)),
+                        reductions,
+                    ));
+                    return;
+                }
+            }
+        }
+        let mut server = self.env.code_server.lock().unwrap();
+        let mut modules = self.env.modules.write().unwrap();
+        for candidate in candidates {
+            let module = candidate.module.clone();
+            let result = server.load_module(
+                Arc::clone(&candidate.candidate),
+                candidate.repr,
+            );
+            debug_assert_ne!(result, dreamvm_code_server::LoadResult::NotPurged);
+            server.set_loaded_filename(&candidate.module, candidate.source);
+            modules.register(candidate.candidate);
+            self.env.native_imports.record_module_reload(
+                module.as_str(),
+                diagnostics
+                    .get(&module)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            );
+        }
+        self.env
+            .module_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.env.code_load_epoch.bump();
+        drop(modules);
+        drop(server);
+        self.finish_code_operation(code_reply(Ok(atom("ok")), reductions));
+    }
+
+    fn native_import_error_term(
+        &self,
+        error: &dreamvm_nif::imports::StrictImportViolation,
+    ) -> Term {
+        let targets = error.missing.iter().rev().fold(Term::nil(), |tail, registration| {
+            Term::cons(
+                tuple(vec![
+                    Term::atom(Atom::known(registration.module)),
+                    Term::atom(Atom::known(registration.function)),
+                    Term::int(registration.arity as i64),
+                ]),
+                tail,
+            )
+        });
+        tuple(vec![atom("error"), tuple(vec![atom("native_imports"), targets])])
+    }
+
+    fn start_code_operation_hook(
+        &mut self,
+        token: StagedModuleToken,
+        candidate: Arc<DreamModule>,
+        function: Atom,
+        continuation: HookContinuation,
+        reductions: u32,
+    ) {
+        let function = match self.env.atom_table.intern(function.as_str()) {
+            Ok(function) => function,
+            Err(_) => {
+                let _ = self.env.code_server.lock().unwrap().abort_staged_module(token);
+                self.fail_code_operation_hook(continuation, reductions);
+                return;
+            }
+        };
+        let runner = self.spawn_module_arc(
+            Arc::clone(&candidate),
+            EntryPoint {
+                function,
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        );
+        // The transaction that owns this internal runner is scheduler-local.
+        // Keep the runner resident until it exits so a sibling cannot observe
+        // its terminal RunResult without the matching ActiveOperation state.
+        if let Some(process) = self.kernel.table.get_mut(&runner) {
+            process.flags.migration_pinned = true;
+        }
+        if self.pool.get_task(&runner).is_none() {
+            let _ = self.env.code_server.lock().unwrap().abort_staged_module(token);
+            self.fail_code_operation_hook(continuation, reductions);
+            return;
+        }
+        let active = self
+            .code_operations
+            .active
+            .as_mut()
+            .expect("hook belongs to active code operation");
+        active.phase = ActivePhase::Hook {
+            runner,
+            token,
+            candidate,
+            continuation,
+            reductions,
+        };
+    }
+
+    fn fail_code_operation_hook(
+        &mut self,
+        continuation: HookContinuation,
+        reductions: u32,
+    ) {
+        match continuation {
+            HookContinuation::Single { failure, .. } => {
+                self.finish_code_operation(code_reply(Ok(failure), reductions));
+            }
+            HookContinuation::EnsureMany {
+                module,
+                remaining,
+                mut errors,
+            } => {
+                errors.push((module, "on_load_failure"));
+                self.continue_ensure_hooks(remaining, errors, reductions);
+            }
+        }
+    }
+
+    pub(super) fn finish_code_operation_hook(&mut self, result: &RunResult) {
+        let runner = match result {
+            RunResult::Exited(pid, _, _) | RunResult::Exception(pid, _) => pid,
+            _ => return,
+        };
+        let Some(active) = self.code_operations.active.as_ref() else {
+            return;
+        };
+        let ActivePhase::Hook {
+            runner: expected, ..
+        } = &active.phase
+        else {
+            return;
+        };
+        if expected != runner {
+            return;
+        }
+        let mut active = self.code_operations.active.take().expect("active hook");
+        let phase = std::mem::replace(&mut active.phase, ActivePhase::Preparing);
+        let ActivePhase::Hook {
+            token,
+            candidate,
+            continuation,
+            reductions,
+            ..
+        } = phase
+        else {
+            unreachable!()
+        };
+        let hook_ok = matches!(
+            result,
+            RunResult::Exited(_, ExitReason::Normal, value)
+                if matches!(value.view(), ReprView::Atom(value) if value.atom().as_str() == "ok")
+        );
+        match continuation {
+            HookContinuation::Single { success, failure } => {
+                let outcome = if hook_ok {
+                    match self.commit_autoload_candidate(token, candidate) {
+                        Ok(()) => Ok(success),
+                        Err(error) => Err(code_service_exception(&error)),
+                    }
+                } else {
+                    let _ = self.env.code_server.lock().unwrap().abort_staged_module(token);
+                    Ok(failure)
+                };
+                self.complete_taken_code_operation(active, code_reply(outcome, reductions));
+            }
+            HookContinuation::EnsureMany {
+                module,
+                remaining,
+                mut errors,
+            } => {
+                if hook_ok {
+                    if self.commit_autoload_candidate(token, candidate).is_err() {
+                        errors.push((module, "badfile"));
+                    }
+                } else {
+                    let _ = self.env.code_server.lock().unwrap().abort_staged_module(token);
+                    errors.push((module, "on_load_failure"));
+                }
+                self.code_operations.active = Some(active);
+                self.continue_ensure_hooks(remaining, errors, reductions);
+            }
+        }
+    }
+
+    fn cancel_code_operation_if_needed(&mut self) {
+        let Some(active) = self.code_operations.active.as_ref() else {
+            return;
+        };
+        let cancelled = active.reply.is_closed()
+            || self
+                .env
+                .code_operations
+                .lock()
+                .unwrap()
+                .is_cancelled(self.id, active.id);
+        if !cancelled {
+            return;
+        }
+        let active = self.code_operations.active.take().expect("active operation");
+        if let ActivePhase::Hook { runner, token, .. } = active.phase {
+            let _ = self.env.code_server.lock().unwrap().abort_staged_module(token);
+            self.terminate_process_immediately(
+                &runner,
+                ExitReason::Abnormal(atom("killed")),
+            );
+        }
+        self.env
+            .code_operations
+            .lock()
+            .unwrap()
+            .complete(self.id, active.id);
+    }
+
+    fn finish_code_operation(&mut self, reply: CodeServiceReply) {
+        let active = self.code_operations.active.take().expect("active code operation");
+        self.complete_taken_code_operation(active, reply);
+    }
+
+    fn complete_taken_code_operation(
+        &mut self,
+        active: ActiveOperation,
+        reply: CodeServiceReply,
+    ) {
+        self.env
+            .code_operations
+            .lock()
+            .unwrap()
+            .complete(self.id, active.id);
+        let _ = active.reply.send(reply);
+        active.origin_notify.notify_one();
+    }
+
+    fn finish_code_operation_without_reply(&mut self) {
+        let active = self.code_operations.active.take().expect("active code operation");
+        self.env
+            .code_operations
+            .lock()
+            .unwrap()
+            .complete(self.id, active.id);
+    }
+}

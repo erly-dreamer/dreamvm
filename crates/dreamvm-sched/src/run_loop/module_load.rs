@@ -428,7 +428,7 @@ impl Scheduler {
 
     /// Commit the code-server generation and scheduler dispatch while holding
     /// the documented `code_server -> modules` publication seam.
-    fn commit_autoload_candidate(
+    pub(crate) fn commit_autoload_candidate(
         &self,
         token: StagedModuleToken,
         candidate: Arc<dreamvm_ir::DreamModule>,

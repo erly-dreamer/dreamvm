@@ -11,7 +11,7 @@
 
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 
 use dreamvm_atom_table::AtomTable;
@@ -317,6 +317,12 @@ pub struct Environment {
     /// acquiring `code_server` / `modules`.
     pub(crate) autoload: Mutex<AutoloadCoordinator>,
 
+    /// Serialized explicit `code:*` requests. Blocking preparation happens on
+    /// workers; scheduler owners apply publication and `on_load` transitions.
+    pub(crate) code_operations: Arc<Mutex<crate::code_service::CodeOperationQueue>>,
+    /// Cheap slot-boundary gate for [`Self::code_operations`].
+    pub(crate) code_operation_pending: Arc<AtomicBool>,
+
     /// Per-VM persistent-term store.
     pub persistent_term_table: Arc<PtTable>,
 
@@ -553,6 +559,10 @@ impl Environment {
             code_server: Arc::new(Mutex::new(CodeServer::new())),
             code_path: Arc::new(RwLock::new(CodePath::new())),
             autoload: Mutex::new(AutoloadCoordinator::new()),
+            code_operations: Arc::new(Mutex::new(
+                crate::code_service::CodeOperationQueue::new(),
+            )),
+            code_operation_pending: Arc::new(AtomicBool::new(false)),
             persistent_term_table: Arc::new(PtTable::new()),
             native_imports: Arc::new(NativeImportState::new(false)),
             vm_registries,

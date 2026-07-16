@@ -6441,6 +6441,17 @@ impl Scheduler {
     /// outcome instead of clobbering it with `{error, closed}`).
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     fn resolve_ready_trap(&mut self, pid: &ErlPid, outcome: Result<Term, Exception>) {
+        let extra_reductions = dreamvm_error::extra_reductions::take_extra_reductions();
+        if extra_reductions != 0 {
+            let scaled = extra_reductions
+                .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+                .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
+                .unwrap_or(0) as u64;
+            self.env.vm_registries.runtime_metrics.add_reductions(scaled);
+            if let Some(process) = self.kernel.table.get_mut(pid) {
+                process.reductions = process.reductions.saturating_add(scaled);
+            }
+        }
         let Some(proc) = self.kernel.table.get_mut(pid) else {
             return;
         };

@@ -89,6 +89,17 @@ code-server lock through dispatch registration under `code_server -> modules`.
 See ADR 0034 for the loader entry points that still use the transitional
 immediate path and its explicit pending-authority conflict.
 
+Explicit filesystem-backed `code:*` calls use a second VM-wide coordination
+lane with the same ownership rule. The interpreter submits a normalized
+request and traps the caller. A blocking worker performs reads, directory
+scans, parsing, and lowering; the owning scheduler applies staging, batch
+publication, sequential `on_load`, and cancellation. Only one explicit
+operation finalizes at a time across siblings. The queued request stays with
+its submitting scheduler, and an internal `on_load` runner is migration-pinned
+while its transaction state is scheduler-local. Worker replies use detached
+terms, and their measured record/file work is charged to the caller when its
+trap resumes.
+
 Off-scheduler tasks never borrow a `ProcessTable`. They send typed effects or
 queries to its owner. The scheduler applies those effects under its own
 `&mut`, which keeps lifecycle state single-owned and makes cross-thread ordering
