@@ -1021,6 +1021,37 @@ fn cmd_check_sdk_consumer() -> Result<(), String> {
         }
     }
 
+    // The workspace clippy pass exercises the default BEAM-enabled facade.
+    // Check the native-only facade as a primary package too, so warnings in
+    // feature-gated code fail the same gate instead of merely appearing while
+    // the consumer fixtures compile.
+    let native_clippy_status = Command::new("cargo")
+        .current_dir(&root.workspace_root)
+        .env("CARGO_TARGET_DIR", root.target_directory.as_str())
+        .args([
+            "clippy",
+            "--frozen",
+            "-p",
+            "dreamvm-host-runtime",
+            "-p",
+            "dreamvm-native",
+            "--no-default-features",
+            "--features",
+            "native-processes",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .status()
+        .map_err(|error| format!("failed to lint the native-only SDK facade: {error}"))?;
+    if !native_clippy_status.success() {
+        return Err(format!(
+            "native-only SDK facade lint failed (exit {})",
+            native_clippy_status.code().unwrap_or(-1)
+        ));
+    }
+
     let host_runtime_status = Command::new("cargo")
         .current_dir(&root.workspace_root)
         .env("CARGO_TARGET_DIR", root.target_directory.as_str())
