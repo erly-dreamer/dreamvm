@@ -867,3 +867,100 @@ async fn drive_codec_badrpc_reply_surfaces_as_cluster_bad_rpc() {
         "expected Cluster(BadRpc(_)) from drive_codec is_badrpc check; got {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Blocking-parity verbs: code_which, ets_first_keys, nodes_connected
+// ---------------------------------------------------------------------------
+
+// -- code_which --------------------------------------------------------------
+
+/// `code_which` maps a `non_existing` reply to `None`.
+#[tokio::test]
+async fn code_which_non_existing_returns_none() {
+    let live = build_live(vec![atom_term("non_existing")]);
+    let loc = live
+        .code_which(Atom::known("no_such_module"))
+        .await
+        .expect("code_which");
+    assert!(loc.is_none(), "non_existing maps to None");
+}
+
+/// `code_which` maps a `preloaded` reply to `Some(ModuleSource::Preloaded)`.
+#[tokio::test]
+async fn code_which_preloaded_returns_some() {
+    use erly_cluster_tokio::ModuleSource;
+    let live = build_live(vec![atom_term("preloaded")]);
+    let loc = live
+        .code_which(Atom::known("erlang"))
+        .await
+        .expect("code_which");
+    assert_eq!(loc, Some(ModuleSource::Preloaded));
+}
+
+// -- nodes_connected ---------------------------------------------------------
+
+/// `nodes_connected` happy path: a single-element list of node-name atoms
+/// decodes as `Vec<NodeName>` with one entry.
+///
+/// `erlang:nodes(connected)` returns every connected peer (visible + hidden).
+/// Reference: `erts/preloaded/src/erlang.erl::nodes/1`.
+#[tokio::test]
+async fn nodes_connected_round_trip_returns_node_list() {
+    let node_atom = Term::Atom(Atom::from_utf8(b"hidden@127.0.0.1").expect("atom"));
+    let reply = Term::List {
+        elements: vec![node_atom],
+        tail: Box::new(Term::Nil),
+    };
+    let live = build_live(vec![reply]);
+    let result = live.nodes_connected().await.expect("nodes_connected");
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].as_str(), "hidden@127.0.0.1");
+}
+
+// -- ets_first_keys ----------------------------------------------------------
+
+/// `ets_first_keys` happy path: the companion probe (`code:which`) reports the
+/// module present, then the companion call returns `{ok, Keys}`.
+///
+/// Two round trips share one deadline; the mock feeds the probe reply first
+/// (`preloaded` -> present) and the companion reply second.
+#[tokio::test]
+async fn ets_first_keys_returns_keys_when_companion_present() {
+    use erly_cluster_tokio::EtsTableId;
+    let probe_reply = atom_term("preloaded");
+    let keys_reply = Term::Tuple(vec![
+        atom_term("ok"),
+        Term::List {
+            elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+            tail: Box::new(Term::Nil),
+        },
+    ]);
+    let live = build_live(vec![probe_reply, keys_reply]);
+    let keys = live
+        .ets_first_keys(EtsTableId::Name(Atom::known("my_table")), 5)
+        .await
+        .expect("ets_first_keys");
+    assert_eq!(keys, vec![Term::SmallInteger(1), Term::SmallInteger(2)]);
+}
+
+/// `ets_first_keys` surfaces `CompanionRequired` when the probe reports the
+/// `erly_companion` module absent (`non_existing`), without issuing the
+/// companion call.
+#[tokio::test]
+async fn ets_first_keys_companion_absent_surfaces_companion_required() {
+    use erly_cluster_tokio::{ClusterError, EtsTableId};
+    let live = build_live(vec![atom_term("non_existing")]);
+    let err = live
+        .ets_first_keys(EtsTableId::Name(Atom::known("my_table")), 5)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ClusterTokioClientError::Cluster(erly_cluster::SessionError::Cluster(
+                ClusterError::CompanionRequired { .. }
+            ))
+        ),
+        "expected Cluster(Cluster(CompanionRequired)), got {err:?}"
+    );
+}

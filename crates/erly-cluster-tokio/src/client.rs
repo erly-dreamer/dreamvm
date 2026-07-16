@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use erly_cluster::{ReplyParser, SessionError, app, code, ets, process, system};
+use erly_cluster::{ClusterError, ReplyParser, SessionError, app, code, ets, process, system};
 use erly_erldist::{
     AsyncAdapter, DistEvent, DistMessage, HandshakeIdentity, NodeDownReason, PeerInfo,
 };
@@ -619,6 +619,22 @@ where
         .await
     }
 
+    /// Call `code:which(module)`.
+    ///
+    /// Returns the module's source location (`Some(ModuleSource)` for a file
+    /// path, `Preloaded`, or `CoverCompiled`), or `None` when the peer's code
+    /// server replies `non_existing`.
+    pub async fn code_which(
+        &self,
+        module: Atom,
+    ) -> Result<Option<code::ModuleSource>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = code::which(&mut inner.rpc, module)
+            .map_err(|e| map_session_error(SessionError::<A::Error>::Cluster(e), "code_which"))?;
+        Self::drive_inner(&mut inner, pending_id, msg, parser, "code_which", deadline).await
+    }
+
     // ------------------------------------------------------------------
     // ets verbs
     // ------------------------------------------------------------------
@@ -676,6 +692,75 @@ where
             msg,
             parser,
             "ets_fixation",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `erly_companion:ets_first_keys/2` to retrieve up to `max` keys
+    /// from `table` in traversal order.
+    ///
+    /// Requires the `erly_companion` module to be loaded on the peer node
+    /// (e.g. via `erly-anchor`). Probes with `code:which(erly_companion)`
+    /// first; surfaces `Cluster(SessionError::Cluster(CompanionRequired))`
+    /// when the module is absent.
+    ///
+    /// The probe and the companion call share a single deadline so the total
+    /// wall-clock budget honours the caller's timeout, matching the blocking
+    /// sibling's `Session::ets_first_keys` and OTP's `rpc:block_call/4` (which
+    /// applies one timeout to the whole operation). Computing a fresh deadline
+    /// per inner call would let the budget approach 2x the caller's intent.
+    ///
+    /// Keys are returned as raw `Term` values because ETS keys are arbitrary
+    /// Erlang terms.
+    pub async fn ets_first_keys(
+        &self,
+        table: ets::EtsTableId,
+        max: usize,
+    ) -> Result<Vec<Term>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+
+        // Probe companion presence with `code:which(erly_companion)`. A `None`
+        // reply (OTP `non_existing`) means the module is absent; surface
+        // `CompanionRequired` rather than issuing the companion call, which
+        // would otherwise come back as `{badrpc, {'EXIT', {undef, ...}}}`.
+        // Reusing the `code::which` codec gives the same present/absent
+        // semantics the blocking `probe_companion` derives from the same
+        // `code:which/1` round trip.
+        let companion = Atom::known("erly_companion");
+        let (pending_id, msg, parser) =
+            code::which(&mut inner.rpc, companion.clone()).map_err(|e| {
+                map_session_error(SessionError::<A::Error>::Cluster(e), "ets_first_keys")
+            })?;
+        let present = Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "ets_first_keys",
+            deadline,
+        )
+        .await?;
+        if present.is_none() {
+            return Err(map_session_error(
+                SessionError::<A::Error>::Cluster(ClusterError::CompanionRequired {
+                    module: companion,
+                }),
+                "ets_first_keys",
+            ));
+        }
+
+        let (pending_id, msg, parser) =
+            ets::first_keys(&mut inner.rpc, table, max).map_err(|e| {
+                map_session_error(SessionError::<A::Error>::Cluster(e), "ets_first_keys")
+            })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "ets_first_keys",
             deadline,
         )
         .await
@@ -771,6 +856,31 @@ where
             msg,
             parser,
             "nodes_filtered",
+            deadline,
+        )
+        .await
+    }
+
+    /// Call `erlang:nodes(connected)` -- visible AND hidden peers.
+    ///
+    /// `nodes/0` returns only visible (published) peers. Hidden initiator-side
+    /// clients (no `DFLAG_PUBLISHED`) are invisible to `nodes/0`. Use this
+    /// method for partition detection and topology surveys that must account
+    /// for hidden peers.
+    pub async fn nodes_connected(
+        &self,
+    ) -> Result<Vec<erly_symbols::NodeName>, ClusterTokioClientError> {
+        let deadline = Instant::now() + self.timeout();
+        let mut inner = self.inner.lock().await;
+        let (pending_id, msg, parser) = system::nodes_connected(&mut inner.rpc).map_err(|e| {
+            map_session_error(SessionError::<A::Error>::Cluster(e), "nodes_connected")
+        })?;
+        Self::drive_inner(
+            &mut inner,
+            pending_id,
+            msg,
+            parser,
+            "nodes_connected",
             deadline,
         )
         .await

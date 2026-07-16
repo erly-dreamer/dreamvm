@@ -97,6 +97,8 @@ where A::Error: std::error::Error + Send + Sync + 'static
         -> Result<Vec<ModuleEntry>, ClusterTokioClientError>;
     pub async fn code_module_status_all(&self)
         -> Result<Vec<(Atom, ModuleStatus)>, ClusterTokioClientError>;
+    pub async fn code_which(&self, module: Atom)
+        -> Result<Option<ModuleSource>, ClusterTokioClientError>;
 
     // ets verbs
     pub async fn ets_all(&self)
@@ -107,6 +109,8 @@ where A::Error: std::error::Error + Send + Sync + 'static
         -> Result<Option<bool>, ClusterTokioClientError>;
     pub async fn ets_fixation(&self, table: EtsTableId)
         -> Result<Option<EtsFixation>, ClusterTokioClientError>;
+    pub async fn ets_first_keys(&self, table: EtsTableId, max: usize)
+        -> Result<Vec<Term>, ClusterTokioClientError>;  // erly_etf::Term keys
 
     // system verbs
     pub async fn system_info_one(&self, key: SystemInfoKey)
@@ -120,6 +124,8 @@ where A::Error: std::error::Error + Send + Sync + 'static
     pub async fn nodes(&self)
         -> Result<Vec<NodeName>, ClusterTokioClientError>;  // erly_symbols::NodeName
     pub async fn nodes_filtered(&self, filter: NodeFilter)
+        -> Result<Vec<NodeName>, ClusterTokioClientError>;  // erly_symbols::NodeName
+    pub async fn nodes_connected(&self)
         -> Result<Vec<NodeName>, ClusterTokioClientError>;  // erly_symbols::NodeName
     pub async fn system_flag(&self, flag: SystemFlag)
         -> Result<SystemFlagPrevious, ClusterTokioClientError>;
@@ -141,8 +147,8 @@ where A::Error: std::error::Error + Send + Sync + 'static
 ```
 
 Infrastructure methods: `connect`, `with_adapter`, `peer`, `close`,
-`close_graceful`, `set_timeout`, `probe` (7). Verb methods: 29, spanning
-process (5) / app (6) / code (2) / ets (4) / system (7) / net_kernel (3) /
+`close_graceful`, `set_timeout`, `probe` (7). Verb methods: 32, spanning
+process (5) / app (6) / code (3) / ets (5) / system (8) / net_kernel (3) /
 global (2) domains.
 
 The crate re-exports the canonical identity type `erly_symbols::NodeName`
@@ -250,36 +256,35 @@ All typed reply shapes from `erly-cluster`, `erly-net-kernel`, and
 
 ### Known gaps (in-domain, no engineering blocker)
 
-The tokio surface is missing three verbs the blocking sibling ships.
-Each delegates to sans-io codec functions already exercised by the
-blocking client; the async drive loop handles the same shape. No
-engineering blocker prevents them; they are library work to close.
+None. The tokio surface is at parity with the blocking sibling's verb
+set. `code_which`, `ets_first_keys`, and `nodes_connected` -- the three
+verbs the blocking client shipped ahead of the tokio client -- are now
+present:
 
-- **`ets_first_keys`.** The blocking sibling's `Session::ets_first_keys`
-  runs a `code:which(erly_companion)` probe then the companion call,
-  sharing one deadline across both round trips. The async equivalent
-  is the same two codec calls through the existing async drive loop;
-  the deadline-sharing pattern already works with `Instant` arithmetic.
-- **`nodes_connected`.** The blocking sibling ships this as a thin
-  wrapper around `nodes_filtered(NodeFilter::Connected)`, which the
-  tokio client already exposes. `nodes_connected` is
-  `nodes_filtered(Connected)` by construction in the `erly-system-info`
-  codec.
-- **`code_which`.** The blocking sibling's `Session::code_which` wraps
-  `code:which/1` via `erly-code`'s `encode_which_call` /
-  `parse_which_reply`, returning `Option<ModuleSource>`. The async
-  equivalent is one codec call through the existing `drive_inner` loop,
-  identical in shape to `code_all_loaded`.
+- **`code_which`** drives the `erly-code` `code:which/1` codec through
+  the existing `drive_inner` loop, identical in shape to
+  `code_all_loaded`, returning `Option<ModuleSource>`.
+- **`ets_first_keys`** runs a `code:which(erly_companion)` presence probe
+  (reusing the `code::which` codec: a `None`/`non_existing` reply maps to
+  `ClusterError::CompanionRequired`) then the companion call, sharing one
+  `Instant` deadline across both round trips so the caller's timeout
+  bounds the whole operation -- matching the blocking sibling's
+  `Session::ets_first_keys` and OTP's `rpc:block_call/4`.
+- **`nodes_connected`** drives the `erlang:nodes(connected)` codec
+  (`system::nodes_connected`), returning every connected peer (visible +
+  hidden), equivalent to `nodes_filtered(NodeFilter::Connected)`.
 
 ## Definition of done for v0.1
 
 - `ClusterTokioClient::connect`, `with_adapter`, `peer`, `close`,
   `close_graceful`, `probe`, `set_timeout` implemented per the Public surface
   above.
-- 29 verb methods across process (5) / app (6) / code (2) / ets (4) /
-  system (7) / net_kernel (3) / global (2) domains. Each drives via
+- 32 verb methods across process (5) / app (6) / code (3) / ets (5) /
+  system (8) / net_kernel (3) / global (2) domains. Each drives via
   `drive_inner` (cluster codec triple API) or `drive_codec` (codec-delegated
-  `RpcEnvelope` API for net_kernel and global delegates).
+  `RpcEnvelope` API for net_kernel and global delegates). `ets_first_keys`
+  chains two `drive_inner` round trips (companion probe + companion call)
+  under one lock acquisition, sharing a single deadline.
 - `ClusterTokioClientError` with the mapping described above; `map_session_error`
   public for integration-test coverage. `Send + Sync + 'static` verified via
   compile-time assert.
@@ -297,7 +302,7 @@ engineering blocker prevents them; they are library work to close.
 - Cancellation-state-safe: dropping a drive future releases the mutex;
   pending entries may leak from `Rpc` state but no panic and no UB.
 - No `unsafe`, no `panic!` on user input, no `unwrap` outside tests.
-- Mock-adapter unit tests (`tests/lifecycle.rs`, 37 tests) covering:
+- Mock-adapter unit tests (`tests/lifecycle.rs`) covering:
   lifecycle invariants (`peer`, `close`, `set_timeout`);
   round-trip probe and process_list;
   outbound auto-reply drain (MONITOR_P_EXIT);
@@ -309,7 +314,10 @@ engineering blocker prevents them; they are library work to close.
   cancellation safety;
   all five `drive_codec` methods (net_kernel_state, net_ticktime,
   peer_node_name, globally_registered_names, whereis_globally) --
-  happy-path + bad-reply error path.
+  happy-path + bad-reply error path;
+  blocking-parity verbs (`code_which` non_existing/preloaded,
+  `nodes_connected` round trip, `ets_first_keys` companion-present
+  happy path + companion-absent `CompanionRequired`).
 - No real-OTP integration test at v0.1 for the tokio path. The blocking
   sibling's real-OTP integration suite exercises the same codec paths; no
   async-specific OTP scenario has emerged that the mock suite cannot cover.
@@ -332,9 +340,10 @@ total call latency on a localhost peer.
 
 ## Test strategy
 
-- **Mock-async-adapter tests** (`tests/lifecycle.rs`, 37 tests): lifecycle
+- **Mock-async-adapter tests** (`tests/lifecycle.rs`): lifecycle
   invariants, round-trip calls, outbound-drain verification, all error paths,
-  all five `drive_codec` methods, deadline path, cancellation safety.
+  all five `drive_codec` methods, deadline path, cancellation safety, and the
+  blocking-parity verbs (`code_which`, `ets_first_keys`, `nodes_connected`).
   Uses `erly_otp_harness::mock_async::MockAsyncAdapter`.
 - **No oracle file.** Per ADR 0016 (adapter-crate carve-out); inherits
   oracle from `erly-cluster` and `erly-etf`.
@@ -375,9 +384,9 @@ practice the BEAM RPC model is request-reply and calls are sequential).
 
 3. ~~**`nodes_connected` vs `nodes_filtered(NodeFilter::Connected)`.**~~
    *Resolved: `nodes_connected` is `nodes_filtered(Connected)` by
-   construction in the `erly-system-info` codec. The tokio client
-   is missing the thin wrapper (see Known gaps); no differential
-   test is needed once it lands.*
+   construction in the `erly-system-info` codec. The tokio client now
+   ships the thin wrapper; no differential test is needed since both
+   spellings drive the same codec.*
 
 ## Cross-references
 
