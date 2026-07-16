@@ -68,6 +68,24 @@ removed entirely; git log carries the history.
     `start`/`stop` (self-defeating over dist / trivial-error-only
     oracle), `setopts` (see new item below). Replaces the row's prior
     "no engineering blocker" claim.
+  - `erly-sys` (`terminate/2`, `no_debug/1`, `change_code/4`,
+    `remove/2`) -- codec + `-blocking` only (see the `erly-sys-tokio`
+    item below). Added `SysError::ChangeCodeFailed { reason: Box<Term> }`
+    (open reason -- `system_code_change/4` can return any term).
+    Deferred (fun-blocked, same as global's Resolve fun):
+    `replace_state/2,3` and `install/2,3` (both require a `StateFun` /
+    `dbg_fun()` in every clause). Oracle stays deferred under the
+    existing erly-sys write-BIF fixture-framework gap (extended to cover
+    the new mutations). Corrects the row's "no consumer profile" claim.
+
+- **`erly-sys-tokio` does not exist.** Surfaced during the sys mutation
+  work: unlike the other capability codecs, `erly-sys` has no `-tokio`
+  async sibling -- only codec + `-blocking`. `erly-sys-blocking.md` marks
+  it deliberate future work ("Async surface lives in the future
+  `erly-sys-tokio` crate, ADR 0028"). Creating it (a new layer-6 crate +
+  workspace wiring + scope doc) is its own chunk, not part of the
+  mutation-gap arc. **Trigger:** an async consumer needs the `sys`
+  surface, or the tokio-tier completeness sweep reaches it.
 
 - **No typed `inet:socket_setopt()` surface in the workspace.** Surfaced
   while deferring `erly-net-kernel::setopts/2`: nothing in the workspace
@@ -87,7 +105,6 @@ removed entirely; git log carries the history.
   |---|---|---|
   | erly-app-runtime | load, start, stop, ensure_all_started, ensure_started, takeover, permit, set_env, unset_env | erly-app-control (exists as a planned Wave 8 *local host*, not a remote-RPC codec; does not cover this use case) |
   | erly-net-kernel | connect_node, disconnect, setopts, start, stop (deferred with real blockers -- see below) | erly-net-kernel-control (does not exist) |
-  | erly-sys | replace_state, install, remove, no_debug, change_code, terminate | claimed "no consumer profile" despite shipping suspend/resume in the same codec |
   | erly-code | add_path, set_path, del_path, load_file, load_binary, load_abs, ensure_loaded, ensure_modules_loaded | claimed "separate control crate" despite shipping purge/soft_purge in the same codec |
 
   Each missing BIF has the same codec shape as the shipped query
