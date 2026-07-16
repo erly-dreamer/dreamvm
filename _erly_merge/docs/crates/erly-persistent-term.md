@@ -9,8 +9,8 @@ supported peer range; `get/2` since OTP 21.3)
 
 ## What this crate is
 
-The sans-io codec for the read-only surface of the OTP `persistent_term`
-module:
+The sans-io codec for the OTP `persistent_term` module -- both the query
+surface and the two mutation BIFs:
 
 - `persistent_term:get/0` -- returns the entire persistent term dictionary
   as a list of `{Key, Value}` 2-tuples.
@@ -20,6 +20,9 @@ module:
 - `persistent_term:get/2` -- retrieves the value for a key or returns a
   caller-supplied default; never raises.
 - `persistent_term:info/0` -- returns `#{count, memory}` statistics.
+- `persistent_term:put/2` -- stores a value under a key; returns `ok`.
+- `persistent_term:erase/1` -- removes the term under a key; returns `true`
+  if a term was present, `false` otherwise. Never raises for an absent key.
 
 This crate owns the wire encoders, the reply decoders, the typed reply
 shapes, and the codec error type. Pure functions over `erly_etf::Term`;
@@ -30,7 +33,7 @@ owns a `erly-erldist-blocking` adapter, calls these encoders, drives the RPC
 round trip, and feeds the reply through these decoders. Tool builders that
 want a synchronous client use that crate.
 
-All four BIFs are implemented as NIFs in the BEAM runtime
+All six BIFs are implemented as NIFs in the BEAM runtime
 (`erts/preloaded/src/persistent_term.erl`); they are called via `rpc:call/4`
 like any other remote function call.
 
@@ -43,6 +46,8 @@ References:
   - `get/1` spec: lines 192-196 (raises `badarg` when key absent)
   - `get/2` spec: lines 211-216 (returns Default when key absent)
   - `info/0` spec: lines 229-234 (returns `#{count, memory}` map)
+  - `put/2` spec: lines 248-252 (returns `'ok'`)
+  - `erase/1` spec: lines 160-164 (returns `boolean()`)
   - `key() :: term()` type alias: line 145
   - `value() :: term()` type alias: line 147
 
@@ -56,6 +61,8 @@ pub fn encode_get_all_call() -> RpcEnvelope;
 pub fn encode_get_call(key: Term) -> RpcEnvelope;
 pub fn encode_get_default_call(key: Term, default: Term) -> RpcEnvelope;
 pub fn encode_info_call() -> RpcEnvelope;
+pub fn encode_put_call(key: Term, value: Term) -> RpcEnvelope;
+pub fn encode_erase_call(key: Term) -> RpcEnvelope;
 
 pub struct RpcEnvelope {
     pub module: Atom,
@@ -86,6 +93,14 @@ pub fn parse_get_default_reply(
 pub fn parse_info_reply(
     term: Term, call: &'static str,
 ) -> Result<PersistentTermInfo, PersistentTermError>;
+
+pub fn parse_put_reply(
+    term: Term, call: &'static str,
+) -> Result<(), PersistentTermError>;
+
+pub fn parse_erase_reply(
+    term: Term, call: &'static str,
+) -> Result<bool, PersistentTermError>;
 ```
 
 ### `get/0` reply shape
@@ -133,6 +148,26 @@ with both keys guaranteed by the OTP source (`persistent_term.erl` lines
 could add new fields; rejecting them would be brittle). Missing required keys
 surface as `MissingInfoKey`.
 
+### `put/2` reply shape
+
+`persistent_term:put/2` returns the atom `ok` unconditionally
+(`persistent_term.erl` lines 248-252). The decoder returns `Ok(())` on the
+`ok` atom. A `{badrpc, Reason}` envelope (a remote node-down mid-call, or a
+`system_limit` crash if too many persistent terms exist) surfaces as
+`Err(BadRpc)`; any other term surfaces as `UnexpectedReply`. Both Key and
+Value are arbitrary `term()`; the codec passes them through untouched.
+
+### `erase/1` reply shape
+
+`persistent_term:erase/1` returns `true` when a term was associated with the
+key (removing it), or `false` when no term was associated
+(`persistent_term.erl` lines 160-164). The decoder maps the `true`/`false`
+atoms to a `bool`. Unlike `get/1`, `erase/1` never raises `badarg` for an
+absent key, so there is no EXIT envelope to distinguish -- the absent case is
+a first-class `false` return. A `{badrpc, Reason}` envelope surfaces as
+`Err(BadRpc)`; any atom other than `true`/`false` (or any non-atom) surfaces
+as `UnexpectedReply`.
+
 ### Error type
 
 ```text
@@ -170,20 +205,11 @@ cannot fail.
 
 ## Out of scope
 
-### Known gaps (in-domain, not yet implemented)
-
-Tracked in `docs/process/backlog.md` under "BIF codec mutation
-gap." The `Status: ready` claim is in tension with these gaps.
-
-- **Mutation BIFs.** `put/2`, `erase/1`. Same module, same RPC
-  codec shape as the shipped query BIFs. The `erly-supervisor`
-  codec ships `start_child` / `terminate_child`; `erly-sys`
-  ships `suspend` / `resume`. No engineering blocker.
-
 ### Out of domain
 
 - **Blocking drive loop.** `PersistentTermClient`, `connect`, `peer`, `close`,
-  and the four blocking-only error variants live in
+  and the five blocking-only error variants (`Connect`, `Adapter`,
+  `RpcTimeout`, `NodeDown`, `ZeroCreation`) live in
   `erly-persistent-term-blocking`. ADR 0017 (broadened by ADR 0029) split
   that surface out so the sans-io property is preserved by construction.
 - **`put_new/2`.** OTP-28.4+ only; the peer-OTP floor is 26+.
@@ -201,19 +227,18 @@ gap." The `Status: ready` claim is in tension with these gaps.
   safe without knowing the caller's key space. *Engineering reason:* the
   key space is open; a typed enum would either be incomplete or require a
   catch-all `Other(Term)` variant that defeats the purpose.
-- **`get/1` present-value assertion in realotp tests.** Asserting a round-trip
-  of a known key-value pair would require calling the mutating `put/2` BIF,
-  which is not yet implemented in this codec (see Known gaps above).
-  *Engineering reason:* the test cannot set up the fixture without the
-  mutation BIF. The absent-key case is tested via `get/1` -> `None` and the
-  present-key case is covered by `get/2` -> value.
+
+(The `get/1` present-value round-trip, formerly deferred here for lack of a
+mutation BIF, is now exercised end-to-end in the realotp test via `put`
+then `get`.)
 
 ## Definition of done for v0.1
 
-- All four encoders return correctly-shaped `RpcEnvelope`s per the OTP
+- All six encoders return correctly-shaped `RpcEnvelope`s per the OTP
   source citations above.
-- All four decoders implemented: `get_all`, `get` (with badarg EXIT
-  mapping), `get_default`, `info`.
+- All six decoders implemented: `get_all`, `get` (with badarg EXIT
+  mapping), `get_default`, `info`, `put` (`ok` -> `()`), `erase`
+  (`true`/`false` -> `bool`).
 - Encoder unit tests pin the module / function / args shape
   (`tests/encoding.rs`).
 - Decoder unit tests cover: `get/0` (empty, single, multiple, non-list,
@@ -221,13 +246,16 @@ gap." The `Status: ready` claim is in tension with these gaps.
   badarg EXIT absent, badrpc nodedown surfaces as `BadRpc`, badrpc EXIT
   undef surfaces as `BadRpc`); `get/2` (unconditional return apart from
   the badrpc envelope); `info/0` (happy path, missing count, missing
-  memory, unknown key tolerated, non-map reply, nil reply).
+  memory, unknown key tolerated, non-map reply, nil reply); `put/2` (`ok`,
+  non-ok atom, non-atom, badrpc); `erase/1` (`true`, `false`, non-bool
+  atom, non-atom, badrpc).
 - Differential oracle (ADR 0008 + ADR 0017): committed at
   `tests/fixtures/persistent_term_oracle.toml`, regenerated by
-  `cargo xtask gen-persistent-term-oracle`. Pins 10 wire-shape
+  `cargo xtask gen-persistent-term-oracle`. Pins 14 wire-shape
   scenarios (get/0 empty/one/multi/tuple-value, get/1 present-atom/
-  present-int/absent, get/2 present/absent, info/0) against the
-  mise-pinned OTP 29. The `-blocking` crate inherits per ADR 0016.
+  present-int/absent, get/2 present/absent, info/0, put/2 new/overwrite,
+  erase/1 present/absent) against the mise-pinned OTP 29. The `-blocking`
+  crate inherits per ADR 0016.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`; same-layer DAG
   over `erly-rpc` per ADR 0009.
 - All five workspace gates green.
@@ -267,8 +295,10 @@ expectations.
   invariants and reply-shape envelopes for each BIF.
 - **Real-OTP integration** (in
   `erly-persistent-term-blocking::tests::realotp`): end-to-end against an
-  `OtpFixture` ephemeral node. The `-blocking` crate inherits oracle
-  discipline from this crate per ADR 0016 (adapter-crate carve-out).
+  `OtpFixture` ephemeral node, including a `put` -> `get` present-value
+  round-trip and `erase` returning `true` (present) then `false` (absent).
+  The `-blocking` crate inherits oracle discipline from this crate per
+  ADR 0016 (adapter-crate carve-out).
 - **Differential oracle (ADR 0008).** `tests/oracle.rs` decodes wire
   bytes from `tests/fixtures/persistent_term_oracle.toml` and asserts
   the typed result of each `parse_*_reply` matches the scenario's
@@ -281,7 +311,10 @@ expectations.
   The `info` case exercises `SmallInteger`/`Integer`/`BigInt` encoding of
   `count` and `memory` via a local `u64_to_term` helper -- particularly
   valuable for large `memory` values above i32::MAX that hit the BigInt
-  little-endian accumulation path.
+  little-endian accumulation path. `put` (constant `ok` -> `()`) and `erase`
+  (2-value `bool`) carry no data domain to sweep, so their reply shapes are
+  covered exhaustively by the `tests/decoding.rs` unit tests rather than a
+  proptest.
 
 ## Runtime stance
 

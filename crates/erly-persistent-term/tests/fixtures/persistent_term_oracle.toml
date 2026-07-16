@@ -1,5 +1,6 @@
 # persistent_term_oracle.toml -- committed differential oracle for
-# erly-persistent-term's BIF decoders (get/0, get/1, get/2, info/0).
+# erly-persistent-term's BIF decoders (get/0, get/1, get/2, info/0,
+# put/2, erase/1).
 #
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-persistent-term-oracle
@@ -12,7 +13,7 @@
 #   [[entry]]
 #   description          -- scenario label
 #   setup_ops            -- 'put:KEY:VALUE;...' ops applied before the call
-#   bif                  -- get_all | get | get_default | info
+#   bif                  -- get_all | get | get_default | info | put | erase
 #   call_args            -- KEY, KEY|DEFAULT, or '-' (unused)
 #   reply_hex            -- term_to_binary hex of the raw rpc:call reply
 #   baseline_count       -- get/0 result length BEFORE setup ops
@@ -47,7 +48,7 @@ description = "get/0 multiple entries"
 setup_ops = "put:k1:1;put:k2:2;put:k3:3"
 bif = "get_all"
 call_args = "-"
-reply_hex = "836c00000003680277026b326102680277026b336103680277026b3161016a"
+reply_hex = "836c00000003680277026b336103680277026b326102680277026b3161016a"
 baseline_count = 0
 baseline_info_count = 0
 baseline_info_memory = 160
@@ -118,6 +119,46 @@ setup_ops = "put:k1:1;put:k2:2"
 bif = "info"
 call_args = "-"
 reply_hex = "8374000000027705636f756e74610277066d656d6f727961f0"
+baseline_count = 0
+baseline_info_count = 0
+baseline_info_memory = 160
+
+[[entry]]
+description = "put/2 new key returns ok"
+setup_ops = ""
+bif = "put"
+call_args = "new_key|atom_value"
+reply_hex = "8377026f6b"
+baseline_count = 0
+baseline_info_count = 0
+baseline_info_memory = 160
+
+[[entry]]
+description = "put/2 overwrite existing key returns ok"
+setup_ops = "put:existing:old_value"
+bif = "put"
+call_args = "existing|new_value"
+reply_hex = "8377026f6b"
+baseline_count = 0
+baseline_info_count = 0
+baseline_info_memory = 160
+
+[[entry]]
+description = "erase/1 present key returns true"
+setup_ops = "put:doomed:42"
+bif = "erase"
+call_args = "doomed"
+reply_hex = "83770474727565"
+baseline_count = 0
+baseline_info_count = 0
+baseline_info_memory = 160
+
+[[entry]]
+description = "erase/1 absent key returns false"
+setup_ops = ""
+bif = "erase"
+call_args = "no_such_key"
+reply_hex = "83770566616c7365"
 baseline_count = 0
 baseline_info_count = 0
 baseline_info_memory = 160

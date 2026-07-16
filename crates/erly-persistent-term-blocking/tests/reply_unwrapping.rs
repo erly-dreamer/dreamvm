@@ -1,7 +1,7 @@
 //! Reply-unwrapping tests and live-only failure-path coverage.
 //!
 //! The live wrapper's encode -> send -> decode chain connects end-to-end for
-//! the four BIF reply shapes. Per-decoder edge cases live in
+//! the six BIF reply shapes. Per-decoder edge cases live in
 //! `erly-persistent-term`'s `tests/decoding.rs`; drive-loop reentrancy and
 //! decode-error-recovery guarantees live in `tests/lifecycle.rs`. What stays
 //! here:
@@ -109,6 +109,30 @@ fn get_with_default_returns_term() {
         .get_with_default(atom_term("k"), atom_term("fallback"))
         .expect("get_with_default");
     assert_eq!(result, value);
+}
+
+/// `put` decodes the `ok` reply to `Ok(())`.
+#[test]
+fn put_ok_reply_returns_unit() {
+    let mut live = build_live(vec![atom_term("ok")]);
+    live.put(atom_term("k"), Term::SmallInteger(1))
+        .expect("put");
+}
+
+/// `erase` of a present key decodes `true` to `Ok(true)`.
+#[test]
+fn erase_present_returns_true() {
+    let mut live = build_live(vec![atom_term("true")]);
+    let removed = live.erase(atom_term("k")).expect("erase");
+    assert!(removed);
+}
+
+/// `erase` of an absent key decodes `false` to `Ok(false)`.
+#[test]
+fn erase_absent_returns_false() {
+    let mut live = build_live(vec![atom_term("false")]);
+    let removed = live.erase(atom_term("no_such_key")).expect("erase");
+    assert!(!removed);
 }
 
 // ---------------------------------------------------------------------------

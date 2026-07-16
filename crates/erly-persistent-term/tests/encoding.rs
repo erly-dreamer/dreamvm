@@ -11,7 +11,8 @@
 use erly_etf::Term;
 use erly_otp_harness::mock::atom_term;
 use erly_persistent_term::{
-    RpcEnvelope, encode_get_all_call, encode_get_call, encode_get_default_call, encode_info_call,
+    RpcEnvelope, encode_erase_call, encode_get_all_call, encode_get_call, encode_get_default_call,
+    encode_info_call, encode_put_call,
 };
 
 fn extract_list_elements(t: &Term) -> &[Term] {
@@ -151,17 +152,85 @@ fn info_label() {
 }
 
 // ---------------------------------------------------------------------------
-// All four encoders produce distinct labels
+// put/2
 // ---------------------------------------------------------------------------
 
 #[test]
-fn four_encoders_produce_distinct_labels() {
-    let l0 = encode_get_all_call().label;
-    let l1 = encode_get_call(atom_term("k")).label;
-    let l2 = encode_get_default_call(atom_term("k"), atom_term("d")).label;
-    let l3 = encode_info_call().label;
-    let labels = [l0, l1, l2, l3];
-    // All four are unique.
+fn put_module_and_function() {
+    let env = encode_put_call(atom_term("key"), Term::SmallInteger(1));
+    assert_eq!(env.module.as_str(), "persistent_term");
+    assert_eq!(env.function.as_str(), "put");
+}
+
+#[test]
+fn put_args_has_two_elements() {
+    let env = encode_put_call(atom_term("key"), atom_term("value"));
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 2, "put/2 takes 2 args (key, value)");
+}
+
+#[test]
+fn put_passes_key_and_value_through() {
+    let key = Term::Tuple(vec![atom_term("my_app"), atom_term("cfg")]);
+    let value = Term::SmallInteger(7);
+    let env = encode_put_call(key.clone(), value.clone());
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems[0], key);
+    assert_eq!(elems[1], value);
+}
+
+#[test]
+fn put_label() {
+    let env = encode_put_call(atom_term("k"), atom_term("v"));
+    assert_eq!(env.label, "persistent_term:put/2");
+}
+
+// ---------------------------------------------------------------------------
+// erase/1
+// ---------------------------------------------------------------------------
+
+#[test]
+fn erase_module_and_function() {
+    let env = encode_erase_call(atom_term("key"));
+    assert_eq!(env.module.as_str(), "persistent_term");
+    assert_eq!(env.function.as_str(), "erase");
+}
+
+#[test]
+fn erase_args_has_one_element() {
+    let env = encode_erase_call(atom_term("key"));
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems.len(), 1, "erase/1 takes 1 arg (key)");
+}
+
+#[test]
+fn erase_passes_key_through() {
+    let key = atom_term("config_key");
+    let env = encode_erase_call(key.clone());
+    let elems = extract_list_elements(&env.args);
+    assert_eq!(elems[0], key);
+}
+
+#[test]
+fn erase_label() {
+    let env = encode_erase_call(atom_term("k"));
+    assert_eq!(env.label, "persistent_term:erase/1");
+}
+
+// ---------------------------------------------------------------------------
+// All six encoders produce distinct labels
+// ---------------------------------------------------------------------------
+
+#[test]
+fn six_encoders_produce_distinct_labels() {
+    let labels = [
+        encode_get_all_call().label,
+        encode_get_call(atom_term("k")).label,
+        encode_get_default_call(atom_term("k"), atom_term("d")).label,
+        encode_info_call().label,
+        encode_put_call(atom_term("k"), atom_term("v")).label,
+        encode_erase_call(atom_term("k")).label,
+    ];
     for i in 0..labels.len() {
         for j in (i + 1)..labels.len() {
             assert_ne!(labels[i], labels[j], "labels[{i}] == labels[{j}]");

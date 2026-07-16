@@ -8,6 +8,9 @@
 //!   unconditionally (cannot distinguish present-with-value-equal-to-default
 //!   from absent).
 //! - [`parse_info_reply`]: decodes `info/0` map reply into [`PersistentTermInfo`].
+//! - [`parse_put_reply`]: decodes `put/2` reply; expects the atom `ok`.
+//! - [`parse_erase_reply`]: decodes `erase/1` reply; maps `true`/`false` to a
+//!   `bool`.
 //!
 //! ## `get/1` and the badarg EXIT shape
 //!
@@ -271,6 +274,68 @@ pub fn parse_info_reply(
             key: "memory",
         })?,
     })
+}
+
+// ---------------------------------------------------------------------------
+// put/2
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `persistent_term:put/2`.
+///
+/// OTP returns the atom `ok` unconditionally (`persistent_term.erl` lines
+/// 248-252). A `{badrpc, Reason}` envelope (e.g. the remote node went down
+/// mid-call, or a `system_limit` crash if too many persistent terms exist)
+/// surfaces as `Err(BadRpc)`. Any other term surfaces as `UnexpectedReply`.
+///
+/// Reference: `erts/preloaded/src/persistent_term.erl::put/2` spec,
+/// lines 248-252.
+pub fn parse_put_reply(term: Term, call: &'static str) -> Result<(), PersistentTermError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(PersistentTermError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match term {
+        Term::Atom(ref a) if a.as_str() == "ok" => Ok(()),
+        other => Err(PersistentTermError::UnexpectedReply {
+            call,
+            term: Box::new(other),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// erase/1
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `persistent_term:erase/1`.
+///
+/// OTP returns `true` when a term was associated with the key (and removes
+/// it), or `false` when no term was associated (`persistent_term.erl` lines
+/// 160-164). The BIF never raises `badarg` for an absent key, so there is no
+/// EXIT envelope to distinguish here (unlike `get/1`).
+///
+/// A `{badrpc, Reason}` envelope surfaces as `Err(BadRpc)`. Any term other
+/// than the atoms `true` / `false` surfaces as `UnexpectedReply`.
+///
+/// Reference: `erts/preloaded/src/persistent_term.erl::erase/1` spec,
+/// lines 160-164.
+pub fn parse_erase_reply(term: Term, call: &'static str) -> Result<bool, PersistentTermError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(PersistentTermError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match term {
+        Term::Atom(ref a) if a.as_str() == "true" => Ok(true),
+        Term::Atom(ref a) if a.as_str() == "false" => Ok(false),
+        other => Err(PersistentTermError::UnexpectedReply {
+            call,
+            term: Box::new(other),
+        }),
+    }
 }
 
 /// Extract a `u64` from an integer `Term`.

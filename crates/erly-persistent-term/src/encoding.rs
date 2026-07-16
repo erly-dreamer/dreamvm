@@ -6,6 +6,8 @@
 //! - [`encode_get_call`] -- `persistent_term:get/1`
 //! - [`encode_get_default_call`] -- `persistent_term:get/2`
 //! - [`encode_info_call`] -- `persistent_term:info/0`
+//! - [`encode_put_call`] -- `persistent_term:put/2`
+//! - [`encode_erase_call`] -- `persistent_term:erase/1`
 //!
 //! All BIFs are implemented as NIFs in the BEAM runtime
 //! (`erts/preloaded/src/persistent_term.erl`); they are called via
@@ -16,6 +18,8 @@
 //! - `get/1` spec: lines 192-196 (raises `badarg` when key absent)
 //! - `get/2` spec: lines 211-216 (returns Default when key absent)
 //! - `info/0` spec: lines 229-234 (returns `#{count, memory}` map)
+//! - `put/2` spec: lines 248-252 (returns `'ok'`)
+//! - `erase/1` spec: lines 160-164 (returns `boolean()`)
 
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -94,6 +98,46 @@ pub fn encode_info_call() -> RpcEnvelope {
         function: Atom::known("info"),
         args: Term::Nil,
         label: "persistent_term:info",
+    }
+}
+
+/// Encode a `persistent_term:put/2` envelope.
+///
+/// Stores `value` under `key`. The BIF returns the atom `ok`. If the value
+/// equals the value previously stored for the key, `put/2` does nothing and
+/// returns quickly; otherwise a global GC is initiated before it returns.
+///
+/// Both Key and Value are arbitrary `term()` per `key() :: term()` (line 145)
+/// and `value() :: term()` (line 147).
+///
+/// Reference: `erts/preloaded/src/persistent_term.erl::put/2` spec,
+/// lines 248-252.
+pub fn encode_put_call(key: Term, value: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("persistent_term"),
+        function: Atom::known("put"),
+        args: list2(key, value),
+        label: "persistent_term:put/2",
+    }
+}
+
+/// Encode a `persistent_term:erase/1` envelope.
+///
+/// Removes the persistent term stored under `key`. The BIF returns `true` if
+/// a term was associated with the key (and removes it, initiating a global GC
+/// before it returns), or `false` if no term was associated with the key. It
+/// never raises `badarg` for an absent key.
+///
+/// Key is an arbitrary `term()` per `key() :: term()` (line 145).
+///
+/// Reference: `erts/preloaded/src/persistent_term.erl::erase/1` spec,
+/// lines 160-164.
+pub fn encode_erase_call(key: Term) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("persistent_term"),
+        function: Atom::known("erase"),
+        args: list1(key),
+        label: "persistent_term:erase/1",
     }
 }
 

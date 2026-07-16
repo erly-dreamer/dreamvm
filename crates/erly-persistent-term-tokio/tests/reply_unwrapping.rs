@@ -130,6 +130,31 @@ async fn get_with_default_returns_term() {
     assert_eq!(result, value);
 }
 
+/// `put` decodes the `ok` reply to `Ok(())`.
+#[tokio::test]
+async fn put_ok_reply_returns_unit() {
+    let live = build_live(vec![atom_term("ok")]);
+    live.put(atom_term("k"), Term::SmallInteger(1))
+        .await
+        .expect("put");
+}
+
+/// `erase` of a present key decodes `true` to `Ok(true)`.
+#[tokio::test]
+async fn erase_present_returns_true() {
+    let live = build_live(vec![atom_term("true")]);
+    let removed = live.erase(atom_term("k")).await.expect("erase");
+    assert!(removed);
+}
+
+/// `erase` of an absent key decodes `false` to `Ok(false)`.
+#[tokio::test]
+async fn erase_absent_returns_false() {
+    let live = build_live(vec![atom_term("false")]);
+    let removed = live.erase(atom_term("no_such_key")).await.expect("erase");
+    assert!(!removed);
+}
+
 // ---------------------------------------------------------------------------
 // Malformed reply paths
 // ---------------------------------------------------------------------------

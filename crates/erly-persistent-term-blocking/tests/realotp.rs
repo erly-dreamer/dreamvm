@@ -14,8 +14,11 @@
 //!   that is fine).
 //! - `get_with_default(absent_key, default_term)` returns the default term,
 //!   since the key does not exist on a freshly-started peer.
-//! - `get(absent_key)` returns `None` (the absent case; no mutating BIF is
-//!   available to populate a key for a round-trip present test).
+//! - `get(absent_key)` returns `None` (the absent case).
+//! - `put(key, value)` then `get(key)` returns `Some(value)` (the mutation
+//!   BIFs let the round-trip present case be exercised end-to-end), and
+//!   `erase(key)` returns `true` for the just-put key, `false` for an
+//!   already-absent key.
 
 use std::time::Duration;
 
@@ -53,7 +56,8 @@ fn default_value() -> Term {
     Term::Atom(Atom::from_utf8(b"erly_default").unwrap())
 }
 
-/// End-to-end test: all four read-only BIFs against a real OTP node.
+/// End-to-end test: all six BIFs (four queries + put/erase) against a real
+/// OTP node.
 ///
 /// Uses a freshly-started ephemeral `erl` node with no pre-populated
 /// persistent terms. Assertions:
@@ -113,6 +117,28 @@ fn persistent_term_live_against_real_otp() {
     assert!(
         absent.is_none(),
         "get for absent key should return None; got {absent:?}"
+    );
+
+    // -- mutation round-trip: put(k, v) -> get(k) == Some(v) --
+    let mutate_key = Term::Atom(Atom::from_utf8(b"erly_pt_roundtrip_key").unwrap());
+    let mutate_val = Term::SmallInteger(123);
+    live.put(mutate_key.clone(), mutate_val.clone())
+        .expect("put");
+    let present = live.get(mutate_key.clone()).expect("get (present)");
+    eprintln!("persistent_term:get/1 (present after put) -> {present:?}");
+    assert_eq!(
+        present,
+        Some(mutate_val),
+        "get after put should return the stored value"
+    );
+
+    // -- erase(k) -> true (the key we just put), then false (now absent) --
+    let removed = live.erase(mutate_key.clone()).expect("erase (present)");
+    assert!(removed, "erase of the just-put key should return true");
+    let removed_again = live.erase(mutate_key).expect("erase (absent)");
+    assert!(
+        !removed_again,
+        "erase of an already-absent key should return false"
     );
 
     live.close();

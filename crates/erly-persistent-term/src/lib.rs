@@ -1,5 +1,4 @@
-//! Encode and decode the OTP `persistent_term` query surface as
-//! Erlang terms.
+//! Encode and decode the OTP `persistent_term` surface as Erlang terms.
 //!
 //! Pure functions over [`erly_etf::Term`]; no I/O, no connection
 //! management, no `Adapter`. If you want to call a live
@@ -27,7 +26,7 @@
 //! OTP's `persistent_term` module is a process-local store for terms
 //! that change rarely and are read from many processes. A
 //! `put(Key, Value)` stores a term; `get(Key)` reads it back without
-//! copying. The four read-only BIFs this codec covers:
+//! copying. The six BIFs this codec covers:
 //!
 //! - `get/0` returns the entire dictionary as a list of `{Key, Value}`
 //!   2-tuples.
@@ -37,6 +36,9 @@
 //!   if the key is absent; never raises.
 //! - `info/0` returns `#{count, memory}` statistics as a typed
 //!   [`PersistentTermInfo`].
+//! - `put/2` stores a value under a key; returns `ok`.
+//! - `erase/1` removes the term under a key; returns `true` if a term
+//!   was present, `false` otherwise.
 //!
 //! If you are coming from Rust: think of `persistent_term` as a
 //! read-mostly concurrent map shared across the BEAM, where reads are
@@ -47,11 +49,13 @@
 //!
 //! **Encoding** (build call terms):
 //! - [`encode_get_all_call`], [`encode_get_call`],
-//!   [`encode_get_default_call`], [`encode_info_call`].
+//!   [`encode_get_default_call`], [`encode_info_call`],
+//!   [`encode_put_call`], [`encode_erase_call`].
 //!
 //! **Decoding** (parse reply terms):
 //! - [`parse_get_all_reply`], [`parse_get_reply`],
-//!   [`parse_get_default_reply`], [`parse_info_reply`].
+//!   [`parse_get_default_reply`], [`parse_info_reply`],
+//!   [`parse_put_reply`], [`parse_erase_reply`].
 //!
 //! **Types**: [`PersistentTermInfo`] (the `info/0` reply struct).
 //!
@@ -69,9 +73,10 @@
 //! ## Runtime stance
 //!
 //! Sans-io. Pure functions over [`erly_etf::Term`]. No I/O, no
-//! connection management, no threads, no logging. The codec covers
-//! only the read-only BIFs; the mutating `put/2` and `erase/1` are
-//! out of scope by design.
+//! connection management, no threads, no logging. The codec covers the
+//! query BIFs (`get/0`, `get/1`, `get/2`, `info/0`) and the mutation
+//! BIFs (`put/2`, `erase/1`). `put_new/2` is out of domain until the
+//! peer-OTP floor reaches 28.4+.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -82,10 +87,12 @@ mod error;
 mod types;
 
 pub use decoding::{
-    parse_get_all_reply, parse_get_default_reply, parse_get_reply, parse_info_reply,
+    parse_erase_reply, parse_get_all_reply, parse_get_default_reply, parse_get_reply,
+    parse_info_reply, parse_put_reply,
 };
 pub use encoding::{
-    RpcEnvelope, encode_get_all_call, encode_get_call, encode_get_default_call, encode_info_call,
+    RpcEnvelope, encode_erase_call, encode_get_all_call, encode_get_call, encode_get_default_call,
+    encode_info_call, encode_put_call,
 };
 pub use error::PersistentTermError;
 pub use types::PersistentTermInfo;

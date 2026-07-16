@@ -26,9 +26,10 @@
 %%
 %%   setup_ops: ';'-separated 'put:KEY:VALUE' ops; KEY = atom, VALUE = integer
 %%              or atom. Empty string = no setup.
-%%   bif: one of get_all | get | get_default | info
-%%   call_args: for get: KEY atom string
-%%              for get_default: KEY|DEFAULT (split on '|')
+%%   bif: one of get_all | get | get_default | info | put | erase
+%%   call_args: for get / erase: KEY atom string
+%%              for get_default / put: KEY|VALUE (split on '|'); VALUE is an
+%%                integer if parseable, otherwise an atom
 %%              for get_all / info: ignored (may be placeholder "-")
 %%
 %% Baseline fields (captured BEFORE setup ops):
@@ -136,7 +137,15 @@ invoke_bif(PeerNode, "get_default", CallArgs) ->
     Default = list_to_atom(DefaultStr),
     rpc:call(PeerNode, persistent_term, get, [Key, Default]);
 invoke_bif(PeerNode, "info", _CallArgs) ->
-    rpc:call(PeerNode, persistent_term, info, []).
+    rpc:call(PeerNode, persistent_term, info, []);
+invoke_bif(PeerNode, "put", CallArgs) ->
+    [KeyStr, ValStr] = string:split(CallArgs, "|", all),
+    Key = list_to_atom(KeyStr),
+    Val = parse_value(ValStr),
+    rpc:call(PeerNode, persistent_term, put, [Key, Val]);
+invoke_bif(PeerNode, "erase", KeyStr) ->
+    Key = list_to_atom(KeyStr),
+    rpc:call(PeerNode, persistent_term, erase, [Key]).
 
 bin2hex(B) ->
     binary_to_list(<< <<(hex_digit(N))>> || <<N:4>> <= B >>).

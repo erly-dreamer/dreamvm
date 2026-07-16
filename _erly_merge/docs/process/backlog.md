@@ -26,13 +26,19 @@ removed entirely; git log carries the history.
 
 ## Cross-cutting work
 
-- **BIF codec mutation gap.** Eight codec crates defer in-domain
+- **BIF codec mutation gap.** Several codec crates defer in-domain
   mutation BIFs to hypothetical `-control` sibling crates that do
   not exist, are not in the roadmap, and have no scope docs. The
   `erly-supervisor` codec ships `start_child` / `terminate_child`
   / `delete_child` / `restart_child`; `erly-sys` ships `suspend`
-  / `resume`; `erly-system-info` ships `system_flag`. These three
-  are the precedent.
+  / `resume`; `erly-system-info` ships `system_flag`;
+  `erly-persistent-term` ships `put` / `erase`. These are the
+  precedent.
+
+  Closed: `erly-persistent-term` (`put/2`, `erase/1`) -- codec +
+  `-blocking` + `-tokio` clients + oracle (14 scenarios) + scope-doc
+  sync. First crate closed in this arc; the shape is the template
+  for the siblings below.
 
   Note: `erly-sys` partially got it right (ships suspend/resume)
   but still defers six other mutation BIFs. `erly-code` partially
@@ -45,7 +51,6 @@ removed entirely; git log carries the history.
   | erly-global | register_name, unregister_name, re_register_name, register_name_external, unregister_name_external | erly-global-control (does not exist) |
   | erly-global | set_lock, del_lock | claimed "out of domain" (wrong; same codec shape) |
   | erly-pg | join, leave | erly-pg-control (does not exist) |
-  | erly-persistent-term | put, erase | erly-persistent-term-control (does not exist) |
   | erly-process-info | process_flag | erly-process-control (does not exist) |
   | erly-net-kernel | start, stop, connect_node, disconnect, setopts, set_net_ticktime, allow | erly-net-kernel-control (does not exist) |
   | erly-sys | replace_state, install, remove, no_debug, change_code, terminate | claimed "no consumer profile" despite shipping suspend/resume in the same codec |

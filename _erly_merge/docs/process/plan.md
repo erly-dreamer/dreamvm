@@ -42,8 +42,27 @@ See `loop.md` for how to update this file.
   questions* below is for genuinely-undecided items only -- decided
   -not-done is backlog.
 
-**No active *Now* item.** Pull the next item into *Now* from
-`backlog.md` when work begins on it.
+## Now
+
+**BIF codec mutation gap (arc).** Closing the documented
+completeness gap where codec crates ship the query half of an OTP
+module and route mutation BIFs to `-control` siblings that do not
+exist (`backlog.md` "BIF codec mutation gap";
+`scope-and-completeness.md` "BIF codec completeness"). No new
+crates -- mutations land in the existing codec + `-blocking` +
+`-tokio` triplet, per the `erly-supervisor` / `erly-sys`
+precedent. DoD per crate: encoders + decoders + client methods +
+encoding/decoding unit tests + mock-adapter reply tests (both
+runtimes) + realotp round-trip + differential oracle regen +
+scope-doc sync (mutation moved from Known-gaps/Out-of-scope into
+Scope).
+
+Ordered smallest-first so the template is proven before the
+heavier codecs: **persistent-term (done)** -> pg (join/leave) ->
+global (register/unregister/re_register + set_lock/del_lock) ->
+process-info (process_flag) -> net-kernel -> sys (6 more) ->
+code (11 BIFs) -> app-runtime -> cprof. See the `backlog.md`
+table for the full per-crate BIF lists.
 
 ## Up next
 
@@ -83,48 +102,33 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**`erly-ei-print` -- the `ei_print_term` port (the `erl_call`
-result-print direction).** New layer-2 sans-io crate, sibling to
-`erly-ei-term` (which `erly-ei-term`'s scope doc already named as the
-deferred print-direction sibling, leaning standalone). Faithful Rust
-port of OTP's `ei_print_term` (`lib/erl_interface/src/misc/
-ei_printterm.c`): formats one `erly_etf::Term` into the exact text
-`erl_call` prints for an RPC result. Public surface
-`print_term(&Term) -> String` and `write_term<W: fmt::Write>`.
+**`erly-persistent-term` `put/2` + `erase/1` -- first crate closed
+in the BIF-codec-mutation-gap arc.** The codec shipped only the
+query surface (`get/0`, `get/1`, `get/2`, `info/0`) and routed the
+two mutation BIFs to a non-existent `erly-persistent-term-control`
+sibling. Closed by landing them in the existing codec + `-blocking`
++ `-tokio` triplet per the `erly-supervisor` / `erly-sys` precedent.
 
-- **Every arm ported** against the C source: atom quoting
-  (`!islower` + `isalnum||_||@`, empty atom `''`); `%ld` integers;
-  `ei_big_to_str` (decimal `<=64-bit` band vs `16#HEX` band with
-  leading-zero suppression and the all-zero fallback); `%f`
-  six-fractional-digit floats; the string-vs-integer-list tag
-  dispatch (reconstructed from `erly-etf`'s own STRING_EXT encoder
-  predicate, so `print_term(t) == ei_print_term(encode_term(t))` by
-  construction); tuples; proper / nested / improper lists; `#{=>}`
-  maps; `#Bin<...>` binaries with BINPRINTSIZE=30 truncation;
-  `#Bits<...>` bitstrings with the trailing `value:bits` partial
-  byte; pids / ports / refs; export + closure funs.
-- **Two load-bearing OTP quirks reproduced** (both caught by the
-  oracle / fresh-eyes review, both verified against live `libei`):
-  `print_string` reads each byte into a SIGNED `int`, so bytes
-  `>= 0x80` sign-extend and render `\xffffffNN`; and pid/port/ref
-  identity words print with SIGNED `%d`, so bit-31-set words render
-  negative (and `port.id` is 64-bit truncated to its low 32 bits
-  first). Both matter for real distributed `erl_call` results
-  (random 32-bit creations / ref words). Recorded in
-  `docs/upstream-footguns.md`.
-- **Differential oracle (ADR 0008).** `gen-ei-print-oracle` compiles
-  `oracles/ei-print/probe.c` against the pinned OTP `libei`, drives
-  the real `ei_print_term` (via `ei_s_print_term`, same `print_term`
-  core) over a 66-case `Term` corpus fed as version-less ETF hex, and
-  captures the text. The oracle test decodes each term and asserts
-  `print_term` matches string-for-string. `NativeRecord` (no `ei`
-  arm) renders as an additive `#Record{...}` -- the one documented
-  non-`ei` output (`docs/by-design.md`).
-- Scope doc `docs/crates/erly-ei-print.md` (Status: ready, v0.1);
-  roadmap row; layer-2 map + workspace-member registration. 34 unit
-  tests + oracle; `just preflight` green. Fresh-eyes review found one
-  Critical (the signed-`%d` identity divergence) -- fixed in-scope
-  with corpus + unit-test coverage before landing.
+- **Codec:** `encode_put_call` / `encode_erase_call` encoders;
+  `parse_put_reply` (`ok` atom -> `()`) / `parse_erase_reply`
+  (`true`/`false` -> `bool`) decoders. Both check `is_badrpc` first
+  (a `put` `system_limit` crash or node-down surfaces as `BadRpc`,
+  not silent success); non-matching shapes surface as
+  `UnexpectedReply`. `erase/1` never raises `badarg` for an absent
+  key (unlike `get/1`) -- the absent case is a first-class `false`.
+- **Clients:** `PersistentTermClient::{put,erase}` (blocking) and
+  the async siblings on `PersistentTermTokioClient`.
+- **Tests:** encoder + decoder unit tests; mock-adapter reply tests
+  in both `-blocking` and `-tokio`; realotp now exercises a real
+  `put` -> `get` present-value round-trip and `erase` true-then-false
+  (resolving the scope doc's formerly-deferred present-value test).
+- **Oracle:** probe `invoke_bif` gained `put`/`erase` clauses; 4 new
+  scenarios (10 -> 14) regenerated against OTP 29.0.1. Wire shapes
+  confirm bare `ok` / `true` / `false` atoms.
+- **Docs:** scope doc rewritten (query-only -> six BIFs; put/erase
+  moved from Known-gaps into Scope; DoD + test-strategy synced);
+  `backlog.md` mutation-gap table row removed; this crate named as
+  the arc's template.
 
 ## Recent discoveries
 

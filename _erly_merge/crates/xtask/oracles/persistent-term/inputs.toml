@@ -10,9 +10,9 @@
 #   setup_ops    -- ';'-separated 'put:KEY:VALUE' ops applied before the call;
 #                   VALUE is an integer if parseable as one, otherwise an atom.
 #                   Empty string "" means no setup.
-#   bif          -- one of: get_all | get | get_default | info
-#   call_args    -- for get: KEY atom string
-#                   for get_default: KEY|DEFAULT (split on '|')
+#   bif          -- one of: get_all | get | get_default | info | put | erase
+#   call_args    -- for get / erase: KEY atom string
+#                   for get_default / put: KEY|VALUE (split on '|')
 #                   for get_all / info: ignored placeholder "-"
 
 # ---------------------------------------------------------------------------
@@ -90,3 +90,35 @@ description = "info/0 with entries"
 setup_ops   = "put:k1:1;put:k2:2"
 bif         = "info"
 call_args   = "-"
+
+# ---------------------------------------------------------------------------
+# put/2 scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "put/2 new key returns ok"
+setup_ops   = ""
+bif         = "put"
+call_args   = "new_key|atom_value"
+
+[[input]]
+description = "put/2 overwrite existing key returns ok"
+setup_ops   = "put:existing:old_value"
+bif         = "put"
+call_args   = "existing|new_value"
+
+# ---------------------------------------------------------------------------
+# erase/1 scenarios
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "erase/1 present key returns true"
+setup_ops   = "put:doomed:42"
+bif         = "erase"
+call_args   = "doomed"
+
+[[input]]
+description = "erase/1 absent key returns false"
+setup_ops   = ""
+bif         = "erase"
+call_args   = "no_such_key"

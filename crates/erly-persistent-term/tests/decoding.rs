@@ -17,8 +17,8 @@
 use erly_etf::Term;
 use erly_otp_harness::mock::{atom_term, proper_list};
 use erly_persistent_term::{
-    PersistentTermError, PersistentTermInfo, parse_get_all_reply, parse_get_default_reply,
-    parse_get_reply, parse_info_reply,
+    PersistentTermError, PersistentTermInfo, parse_erase_reply, parse_get_all_reply,
+    parse_get_default_reply, parse_get_reply, parse_info_reply, parse_put_reply,
 };
 
 const GET_ALL: &str = "persistent_term:get/0";
@@ -476,6 +476,96 @@ fn info_negative_memory_surfaces_unexpected_reply_not_missing_key() {
     assert!(
         matches!(err, PersistentTermError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+// ===========================================================================
+// put/2
+// ===========================================================================
+
+const PUT: &str = "persistent_term:put/2";
+
+#[test]
+fn put_ok_reply_returns_unit() {
+    let reply = atom_term("ok");
+    parse_put_reply(reply, PUT).expect("put/2 ok");
+}
+
+#[test]
+fn put_non_ok_atom_is_unexpected_reply() {
+    // Any atom other than `ok` is not a valid put/2 reply.
+    let reply = atom_term("error");
+    let err = parse_put_reply(reply, PUT).expect_err("should fail");
+    assert!(matches!(err, PersistentTermError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn put_non_atom_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(1);
+    let err = parse_put_reply(reply, PUT).expect_err("should fail");
+    assert!(matches!(err, PersistentTermError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn put_badrpc_system_limit_surfaces_bad_rpc() {
+    // A too-many-persistent-terms crash surfaces as {badrpc, {'EXIT', ...}}.
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let reply = Term::Tuple(vec![atom_term("badrpc"), reason.clone()]);
+    let err = parse_put_reply(reply, PUT).unwrap_err();
+    let PersistentTermError::BadRpc { call, reason: got } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(call, PUT);
+    assert_eq!(*got, reason);
+}
+
+// ===========================================================================
+// erase/1
+// ===========================================================================
+
+const ERASE: &str = "persistent_term:erase/1";
+
+#[test]
+fn erase_true_reply_returns_true() {
+    let reply = atom_term("true");
+    let removed = parse_erase_reply(reply, ERASE).expect("erase/1 true");
+    assert!(removed, "erase of a present key returns true");
+}
+
+#[test]
+fn erase_false_reply_returns_false() {
+    let reply = atom_term("false");
+    let removed = parse_erase_reply(reply, ERASE).expect("erase/1 false");
+    assert!(!removed, "erase of an absent key returns false");
+}
+
+#[test]
+fn erase_non_bool_atom_is_unexpected_reply() {
+    let reply = atom_term("ok");
+    let err = parse_erase_reply(reply, ERASE).expect_err("should fail");
+    assert!(matches!(err, PersistentTermError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn erase_non_atom_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(0);
+    let err = parse_erase_reply(reply, ERASE).expect_err("should fail");
+    assert!(matches!(err, PersistentTermError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn erase_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = Term::Tuple(vec![atom_term("badrpc"), atom_term("nodedown")]);
+    let err = parse_erase_reply(reply, ERASE).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PersistentTermError::BadRpc {
+                call: "persistent_term:erase/1",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
     );
 }
 

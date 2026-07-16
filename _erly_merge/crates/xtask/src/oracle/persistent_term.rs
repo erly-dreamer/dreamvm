@@ -39,10 +39,11 @@ struct PersistentTermInput {
     /// `;`-separated `put:KEY:VALUE` ops applied before the BIF call; VALUE
     /// is an integer if parseable, otherwise an atom. Empty string = no ops.
     setup_ops: String,
-    /// The BIF to call: `get_all` | `get` | `get_default` | `info`.
+    /// The BIF to call: `get_all` | `get` | `get_default` | `info` | `put` |
+    /// `erase`.
     bif: String,
-    /// BIF-specific: for `get`: KEY; for `get_default`: KEY|DEFAULT;
-    /// for `get_all` / `info`: unused placeholder `-`.
+    /// BIF-specific: for `get` / `erase`: KEY; for `get_default` / `put`:
+    /// KEY|VALUE; for `get_all` / `info`: unused placeholder `-`.
     call_args: String,
 }
 
@@ -148,7 +149,8 @@ pub fn gen_persistent_term_oracle() -> Result<(), String> {
 
     let header = format!(
         "# persistent_term_oracle.toml -- committed differential oracle for\n\
-         # erly-persistent-term's BIF decoders (get/0, get/1, get/2, info/0).\n\
+         # erly-persistent-term's BIF decoders (get/0, get/1, get/2, info/0,\n\
+         # put/2, erase/1).\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-persistent-term-oracle\n\
@@ -161,7 +163,7 @@ pub fn gen_persistent_term_oracle() -> Result<(), String> {
          #   [[entry]]\n\
          #   description          -- scenario label\n\
          #   setup_ops            -- 'put:KEY:VALUE;...' ops applied before the call\n\
-         #   bif                  -- get_all | get | get_default | info\n\
+         #   bif                  -- get_all | get | get_default | info | put | erase\n\
          #   call_args            -- KEY, KEY|DEFAULT, or '-' (unused)\n\
          #   reply_hex            -- term_to_binary hex of the raw rpc:call reply\n\
          #   baseline_count       -- get/0 result length BEFORE setup ops\n\

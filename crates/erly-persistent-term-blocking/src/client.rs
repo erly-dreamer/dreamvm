@@ -7,8 +7,9 @@ use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_etf::Term;
 use erly_persistent_term::{
-    encode_get_all_call, encode_get_call, encode_get_default_call, encode_info_call,
-    parse_get_all_reply, parse_get_default_reply, parse_get_reply, parse_info_reply,
+    encode_erase_call, encode_get_all_call, encode_get_call, encode_get_default_call,
+    encode_info_call, encode_put_call, parse_erase_reply, parse_get_all_reply,
+    parse_get_default_reply, parse_get_reply, parse_info_reply, parse_put_reply,
 };
 use erly_rpc::Rpc;
 use erly_rpc_blocking::BlockingClient;
@@ -18,10 +19,10 @@ use crate::error::PersistentTermClientError;
 
 pub(crate) use erly_persistent_term::PersistentTermInfo;
 
-/// A live connection to a remote BEAM node for querying `persistent_term` state.
+/// A live connection to a remote BEAM node for `persistent_term` state.
 ///
-/// Wraps `persistent_term:get/0`, `persistent_term:get/1`,
-/// `persistent_term:get/2`, and `persistent_term:info/0` via the BEAM
+/// Wraps the query BIFs (`persistent_term:get/0`, `get/1`, `get/2`,
+/// `info/0`) and the mutation BIFs (`put/2`, `erase/1`) via the BEAM
 /// distribution protocol.
 ///
 /// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
@@ -155,5 +156,36 @@ impl<A: Adapter> PersistentTermClient<A> {
     pub fn info(&mut self) -> Result<PersistentTermInfo, PersistentTermClientError> {
         let reply = self.0.run_rpc(encode_info_call())?;
         parse_info_reply(reply, "persistent_term:info").map_err(Into::into)
+    }
+
+    // ----- put/2 -----
+
+    /// Call `persistent_term:put/2`.
+    ///
+    /// Stores `value` under `key`. Returns `Ok(())` on the `ok` reply. Both
+    /// `key` and `value` are arbitrary `term()`. If a previous term existed
+    /// for the key, OTP initiates a global GC before the call returns.
+    ///
+    /// Reference: `erts/preloaded/src/persistent_term.erl::put/2` spec,
+    /// lines 248-252.
+    pub fn put(&mut self, key: Term, value: Term) -> Result<(), PersistentTermClientError> {
+        let reply = self.0.run_rpc(encode_put_call(key, value))?;
+        parse_put_reply(reply, "persistent_term:put/2").map_err(Into::into)
+    }
+
+    // ----- erase/1 -----
+
+    /// Call `persistent_term:erase/1`.
+    ///
+    /// Removes the term stored under `key`. Returns `Ok(true)` if a term was
+    /// present (and removed, initiating a global GC before the call returns),
+    /// `Ok(false)` if no term was associated with the key. Never raises for an
+    /// absent key.
+    ///
+    /// Reference: `erts/preloaded/src/persistent_term.erl::erase/1` spec,
+    /// lines 160-164.
+    pub fn erase(&mut self, key: Term) -> Result<bool, PersistentTermClientError> {
+        let reply = self.0.run_rpc(encode_erase_call(key))?;
+        parse_erase_reply(reply, "persistent_term:erase/1").map_err(Into::into)
     }
 }

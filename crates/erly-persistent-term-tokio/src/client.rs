@@ -5,9 +5,10 @@ use std::time::Duration;
 use erly_erldist::{AsyncAdapter, HandshakeIdentity, PeerInfo};
 use erly_etf::Term;
 use erly_persistent_term::{
-    PersistentTermInfo, encode_get_all_call, encode_get_call, encode_get_default_call,
-    encode_info_call, parse_get_all_reply, parse_get_default_reply, parse_get_reply,
-    parse_info_reply,
+    PersistentTermInfo, encode_erase_call, encode_get_all_call, encode_get_call,
+    encode_get_default_call, encode_info_call, encode_put_call, parse_erase_reply,
+    parse_get_all_reply, parse_get_default_reply, parse_get_reply, parse_info_reply,
+    parse_put_reply,
 };
 use erly_rpc::{LocalCaller, Rpc};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
@@ -15,10 +16,10 @@ use erly_symbols::NodeName;
 
 use crate::error::PersistentTermTokioClientError;
 
-/// An async connection to a remote BEAM node for querying `persistent_term` state.
+/// An async connection to a remote BEAM node for `persistent_term` state.
 ///
-/// Wraps `persistent_term:get/0`, `persistent_term:get/1`,
-/// `persistent_term:get/2`, and `persistent_term:info/0` via the BEAM
+/// Wraps the query BIFs (`persistent_term:get/0`, `get/1`, `get/2`,
+/// `info/0`) and the mutation BIFs (`put/2`, `erase/1`) via the BEAM
 /// distribution protocol.
 ///
 /// A thin newtype over [`AsyncClient`] (which owns the adapter task, the RPC
@@ -172,5 +173,36 @@ impl<A: AsyncAdapter + Send + 'static> PersistentTermTokioClient<A> {
     pub async fn info(&self) -> Result<PersistentTermInfo, PersistentTermTokioClientError> {
         let reply = self.0.run_rpc(encode_info_call()).await?;
         parse_info_reply(reply, "persistent_term:info").map_err(Into::into)
+    }
+
+    // ----- put/2 -----
+
+    /// Call `persistent_term:put/2`.
+    ///
+    /// Stores `value` under `key`. Returns `Ok(())` on the `ok` reply. Both
+    /// `key` and `value` are arbitrary `term()`. If a previous term existed
+    /// for the key, OTP initiates a global GC before the call returns.
+    ///
+    /// Reference: `erts/preloaded/src/persistent_term.erl::put/2` spec,
+    /// lines 248-252.
+    pub async fn put(&self, key: Term, value: Term) -> Result<(), PersistentTermTokioClientError> {
+        let reply = self.0.run_rpc(encode_put_call(key, value)).await?;
+        parse_put_reply(reply, "persistent_term:put/2").map_err(Into::into)
+    }
+
+    // ----- erase/1 -----
+
+    /// Call `persistent_term:erase/1`.
+    ///
+    /// Removes the term stored under `key`. Returns `Ok(true)` if a term was
+    /// present (and removed, initiating a global GC before the call returns),
+    /// `Ok(false)` if no term was associated with the key. Never raises for an
+    /// absent key.
+    ///
+    /// Reference: `erts/preloaded/src/persistent_term.erl::erase/1` spec,
+    /// lines 160-164.
+    pub async fn erase(&self, key: Term) -> Result<bool, PersistentTermTokioClientError> {
+        let reply = self.0.run_rpc(encode_erase_call(key)).await?;
+        parse_erase_reply(reply, "persistent_term:erase/1").map_err(Into::into)
     }
 }

@@ -29,7 +29,8 @@ use std::collections::HashMap;
 
 use erly_etf::{Term, decode_with_prefix};
 use erly_persistent_term::{
-    parse_get_all_reply, parse_get_default_reply, parse_get_reply, parse_info_reply,
+    parse_erase_reply, parse_get_all_reply, parse_get_default_reply, parse_get_reply,
+    parse_info_reply, parse_put_reply,
 };
 
 const ORACLE_TOML: &str = include_str!("fixtures/persistent_term_oracle.toml");
@@ -173,6 +174,8 @@ fn persistent_term_decoders_match_otp() {
                 default_str.expect("get_default must have KEY|DEFAULT call_args"),
             ),
             "info" => assert_info(entry, reply, &ops),
+            "put" => assert_put(entry, reply),
+            "erase" => assert_erase(entry, reply, key_str, &map),
             other => panic!("unknown bif in oracle entry: {other:?}"),
         }
     }
@@ -312,4 +315,24 @@ fn assert_info(entry: &Entry, reply: Term, ops: &[(Term, Term)]) {
             result.memory
         );
     }
+}
+
+/// `put/2` returns the atom `ok`; the decoder maps it to `Ok(())`.
+fn assert_put(entry: &Entry, reply: Term) {
+    parse_put_reply(reply, "persistent_term:put/2")
+        .unwrap_or_else(|e| panic!("{}: parse_put_reply failed: {e:?}", entry.description));
+}
+
+/// `erase/1` returns `true` when the key was present (put in setup_ops),
+/// `false` when it was absent.
+fn assert_erase(entry: &Entry, reply: Term, key_str: &str, map: &HashMap<String, Term>) {
+    let removed = parse_erase_reply(reply, "persistent_term:erase/1")
+        .unwrap_or_else(|e| panic!("{}: parse_erase_reply failed: {e:?}", entry.description));
+
+    let expected = map.contains_key(key_str);
+    assert_eq!(
+        removed, expected,
+        "{}: erase/1 for key {key_str:?} must return {expected} (present-in-setup_ops == {expected})",
+        entry.description
+    );
 }
