@@ -14,6 +14,7 @@ Choose an executable example first:
 - [Embed a BEAM application in a Rust binary](../examples/embedded-rules/)
 - [Boot and reload Elixir from Rust](../examples/embedded-elixir/)
 - [Write a BEAM-callable Rust extension](../examples/native-extension/)
+- [Port a Rustler NIF](../examples/ported-nif/)
 - [Add Rust to a rebar3 application](../examples/erlang-interop/)
 - [Supervise a Rust service from Elixir](../examples/supervised-counter/)
 - [Add Rust to a Gleam application](../examples/gleam-interop/)
