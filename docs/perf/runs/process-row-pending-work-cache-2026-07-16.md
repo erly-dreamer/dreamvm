@@ -45,8 +45,8 @@ from parent rows. Both binaries produced the expected OTP result.
 
 | Workload | Parent instructions | Candidate instructions | Change |
 | --- | ---: | ---: | ---: |
-| `fib:run(45)` | 3,529,636,410 | 3,529,551,002 | -0.002% |
-| `ring:run(1000, 150000)` | 9,360,282,033 | 9,272,213,834 | -0.941% |
+| `fib:fib(37)` | 3,529,636,410 | 3,529,551,002 | -0.002% |
+| `ring:run(1000, 750000)` | 9,360,282,033 | 9,272,213,834 | -0.941% |
 | `ping_pong_bench:run(300000)` | 36,626,146,031 | 36,550,896,035 | -0.205% |
 
 Several unrelated CPU-bound DREAM processes made the full-row cycle medians

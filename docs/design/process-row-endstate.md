@@ -24,6 +24,9 @@ The current measurements and rejected local experiments are kept under
   records the existing identity-only slot;
 - [`process-row-pending-work-cache-2026-07-16.md`](../perf/runs/process-row-pending-work-cache-2026-07-16.md)
   records the accepted scheduler-local cache for live pending-work defaults;
+- [`scheduler-slot-local-key-retention-2026-07-16.md`](../perf/runs/scheduler-slot-local-key-retention-2026-07-16.md)
+  records reuse of one packed local key across the scheduler's current-process
+  slot work;
 - [`process-row-negative-probes-2026-07-08.md`](../perf/runs/process-row-negative-probes-2026-07-08.md)
   records the local changes that did not help; and
 - [`jit-process-receive-loop-gated-2026-07-08.md`](../perf/runs/jit-process-receive-loop-gated-2026-07-08.md)
@@ -41,10 +44,12 @@ One running BEAM process is split across two records:
   aliases, flags, receive timer, and sequence-trace token. It remains stored by
   value in `ProcessTable`'s local-pid hash map.
 
-`CurrentProcessSlot` currently contains a borrowed pid and packed local table
-key. Each receive, wait, timer, link, monitor, and signal-drain operation uses
-that key to borrow the runtime record again. This is safe because a table
-rehash may move a by-value `Process`, but it repeats work throughout one slot.
+The scheduler derives a packed local table key once after dequeue. It uses that
+key for its current-process entry, arena, accounting, and common result work,
+then passes the same key into `CurrentProcessSlot` with a borrowed pid. Each
+receive, wait, timer, link, monitor, and signal-drain operation uses the key to
+borrow the runtime record again. This is safe because a table rehash may move a
+by-value `Process`; no record borrow survives across dispatch.
 
 The inbox itself is already the right general shape. A single
 `VecDeque<InboxEntry>` preserves message and signal arrival order, cross-worker

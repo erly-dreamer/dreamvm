@@ -188,6 +188,12 @@ shape:
   drain slot-produced wakeups and spawn intents, enforce configured resource
   caps, and perform exit cleanup.
 
+After dequeue, the scheduler derives the resident process's packed local key
+once. Scheduler entry, arena setup, reduction accounting, common result paths,
+and the interpreter's `CurrentProcessSlot` reuse that identity for short table
+borrows. No `Process` borrow crosses dispatch, so table growth and slot-boundary
+migration remain safe.
+
 The production loop may continue directly into another slot when the local
 worker has no competing runnable work, due timer, inbound event, or
 observability obligation. This is only a shortcut across a boundary that has

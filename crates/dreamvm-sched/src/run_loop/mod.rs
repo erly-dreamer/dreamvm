@@ -1185,6 +1185,16 @@ impl Scheduler {
                     self.drain_taskless_process_work(&candidate);
                 }
             };
+            // The process selected for this slot is resident in this scheduler's
+            // table. Derive its packed local identity once and retain it across the
+            // scheduler entry, arena, accounting, and common result paths. The
+            // interpreter receives the same key below; no process borrow or
+            // lifecycle state is retained across dispatch.
+            let current_pid_key = self
+                .kernel
+                .table
+                .local_pid_key(&erl_pid)
+                .expect("a scheduler slot always runs a local process");
 
             // Enforce DREAM's off-heap, in-transit signal-queue hard cap
             // (`[resilience] max_signal_queue_len`).
@@ -1230,7 +1240,7 @@ impl Scheduler {
             let mut sigq_over_cap = false;
             let mut running_slot = RunningSlotContext::default();
             if !continuation_slot || sig_cap > 0 {
-                if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+                if let Some(proc) = self.kernel.table.get_mut_by_local_key(current_pid_key) {
                     if !continuation_slot {
                         proc.status = ProcessStatus::Running;
                     }
@@ -1397,7 +1407,7 @@ impl Scheduler {
             #[cfg(feature = "unsafe-arena")]
             let mut arena_guard = None;
             #[cfg(feature = "unsafe-arena")]
-            if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+            if let Some(proc) = self.kernel.table.get_mut_by_local_key(current_pid_key) {
                 // SAFETY: this scheduler owns the process exclusively for the
                 // slot. `arena_guard` drops before any exit/migration arm can
                 // reclaim the heap, and every live term is in the process root
@@ -1415,13 +1425,17 @@ impl Scheduler {
                 }
             }
             #[cfg(not(feature = "unsafe-arena"))]
-            let _alloc_pressure_guard = self.kernel.table.get(&erl_pid).map(|proc| {
-                dreamvm_gc::arm_alloc_pressure_cap(
-                    proc.heap.young_limit(),
-                    proc.heap.young_len(),
-                );
-                SnapshotAllocPressureGuard
-            });
+            let _alloc_pressure_guard = self
+                .kernel
+                .table
+                .get_by_local_key(current_pid_key)
+                .map(|proc| {
+                    dreamvm_gc::arm_alloc_pressure_cap(
+                        proc.heap.young_limit(),
+                        proc.heap.young_len(),
+                    );
+                    SnapshotAllocPressureGuard
+                });
             dreamvm_gc::set_stack_words(task.interp.stack_words);
 
             let sched_wall_time_on = !continuation_slot
@@ -1450,7 +1464,6 @@ impl Scheduler {
                 // module/init-args read locks entirely.
                 let init_args_arc = self.slot_context_cache.init_args(&self.env);
                 let module_table = self.slot_context_cache.module_table(&self.env);
-                let current_pid_key = self.kernel.table.local_pid_key(&erl_pid);
                 // Snapshot the runtime scheduler count for this slot's
                 // `system_info` replies (Relaxed: set once at boot, never races a
                 // reader). Bound before `proc_ctx` so the `&mut self.io`/`&mut
@@ -1470,7 +1483,7 @@ impl Scheduler {
                     // always local, so its key is always present.
                     current_process: Some(CurrentProcessSlot {
                         pid: &erl_pid,
-                        key: current_pid_key.expect("a scheduler slot always runs a local process"),
+                        key: current_pid_key,
                     }),
                     process_bif_table: &self.env.bifs.process_bif_table,
                     atom_table: &self.env.atom_table,
@@ -1677,7 +1690,7 @@ impl Scheduler {
             // because `fcalls` only reaches < 0 after consuming the full budget.
             let spent = (LatencyPolicy::SLOT_BUDGET as i64 - post_slot_fcalls as i64).max(0) as u64;
             self.env.vm_registries.runtime_metrics.add_reductions(spent);
-            if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+            if let Some(proc) = self.kernel.table.get_mut_by_local_key(current_pid_key) {
                 proc.reductions = proc.reductions.saturating_add(spent);
             }
 
@@ -3289,7 +3302,7 @@ impl Scheduler {
                     // Process blocked on receive. Park it: leave it in the task map
                     // but do not re-enqueue it. The process will be woken when a
                     // message arrives (via a future send that generates a wakeup).
-                    if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+                    if let Some(proc) = self.kernel.table.get_mut_by_local_key(current_pid_key) {
                         proc.status = ProcessStatus::Waiting;
                     }
                     // Store the resume IP so the process resumes at the correct point.
@@ -3329,7 +3342,7 @@ impl Scheduler {
                     // OTP: `wait.execute` parks at the LoopRec label and the proc
                     // timer (set by `wait.src`/`wait.int`) overrides `c_p->i` to the
                     // post-`wait_timeout` instruction on expiry (`emu/msg_instrs.tab`).
-                    if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+                    if let Some(proc) = self.kernel.table.get_mut_by_local_key(current_pid_key) {
                         proc.status = ProcessStatus::Waiting;
                     }
                     if let Some(task) = self.pool.get_task_mut(&erl_pid) {
@@ -3376,7 +3389,7 @@ impl Scheduler {
                     let mut entry_cache_current = false;
                     if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                         task.interp.ip = resume_ip;
-                        if let Some(proc) = self.kernel.table.get(&erl_pid) {
+                        if let Some(proc) = self.kernel.table.get_by_local_key(current_pid_key) {
                             task.priority = Priority::from_process_priority(proc.flags.priority);
                             entry_cache_current = Self::entry_cache_matches_process(task, proc);
                         }
@@ -3387,7 +3400,7 @@ impl Scheduler {
                         same_process_continue = entry_cache_current;
                     }
                     if !same_process_continue {
-                        if let Some(proc) = self.kernel.table.get_mut(&erl_pid) {
+                        if let Some(proc) = self.kernel.table.get_mut_by_local_key(current_pid_key) {
                             proc.status = ProcessStatus::Runnable;
                         }
                         self.pool.reenqueue(erl_pid.clone());
