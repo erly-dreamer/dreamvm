@@ -74,8 +74,9 @@ pub struct TraceTokioSession<'a, A: AsyncAdapter + Send + 'static> { /* private 
 
 impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
     /// Pull the next typed event. Awaits on a spawn_blocking-driven
-    /// TcpStream. Returns `Ok(None)` on clean stop (remote tracer
-    /// closed or `stop()` called).
+    /// TcpStream. Returns `Ok(None)` on clean stop (`max_events` /
+    /// `max_duration` reached, remote tracer closed, or `stop()`
+    /// called).
     pub async fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceTokioClientError>;
 
     /// Stop early. Issues `dbg:stop()` RPC and closes the
@@ -92,6 +93,8 @@ pub struct TraceSummary {
 /// Reason a [`TraceTokioSession`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
+    MaxEvents,
+    MaxDuration,
     RemoteClosed,
     UserStop,
     Error,
@@ -99,9 +102,13 @@ pub enum StopReason {
 ```
 
 Note: `TraceSummary` and `StopReason` are defined independently in
-this crate (not re-exported from `erly-trace-blocking`) because the
-tokio session lifecycle does not yet enforce `Limits` client-side.
-See *Out of scope* (`Deferred` and *Known gaps*) for the unification
+this crate (not re-exported from `erly-trace-blocking`). The session
+now enforces `Limits` client-side via the shared `LimitTracker`
+(re-exported from `erly-trace-blocking::_recipe_internals`), so
+`StopReason` gained the `MaxEvents` / `MaxDuration` arms. The two
+`TraceSummary` shapes still differ (the blocking sibling also carries
+`events_seen` and `duration`), so independent definitions remain the
+honest shape; see *Out of scope* (`Deferred`) for the unification
 question.
 
 ### Error type
@@ -174,42 +181,33 @@ session yields). Re-exports from `erly-erldist`: `AsyncAdapter`,
   saturate the blocking pool, which has not been demonstrated
   on the realistic per-event workload (ETF decode dominates).
 - **`TraceSummary` / `StopReason` type unification with the
-  blocking sibling.** The two session types have different
-  lifecycles (the blocking sibling owns a `LimitTracker`; the
-  tokio session does not yet -- see Known gaps), so
-  independently-defined types are the honest shape today.
-  *Engineering reason:* pre-1.0 the shapes may merge once the
-  tokio side gains limit enforcement; until that lands, a
-  unifying alias would lie about structural equality.
-
-### Known gaps (status in tension with `ready`)
-
-- **`max_events` / `max_duration` / `read_timeout` are accepted
-  by the API surface (the `Limits` re-export is part of the
-  public `Recipe` shape) but not enforced client-side.** The
-  blocking sibling enforces them via `LimitTracker`; the tokio
-  session stores the `Limits` value (`#[allow(dead_code)]`) and
-  relies on the caller to drive `stop()`. The tool-builder test
-  fails: a service developer reading the public `Limits` fields
-  reasonably expects them to be honoured, matching the blocking
-  sibling's documented behaviour. Pre-1.0 the shape is
-  reversible (port `LimitTracker` to the tokio session, surface
-  `LimitDecision` through `next_event`); until that lands the
-  gap is documented here, not in *Out of scope*, because it is
-  in-domain without an honest engineering blocker.
+  blocking sibling.** Both sessions now own a `LimitTracker` and
+  enforce the same budget, and `StopReason` is now structurally
+  identical across the two crates. The `TraceSummary` shapes
+  still differ: the blocking sibling carries `events_seen` and
+  `duration` alongside `stop_reason`, while the tokio summary
+  carries only `stop_reason`. *Engineering reason:* pre-1.0 the
+  shapes may merge once the tokio summary surfaces the same
+  bookkeeping; until then, independently-defined types are the
+  honest shape and a unifying alias would lie about structural
+  equality.
 
 ## Definition of done for v0.1
 
 - `TraceTokioClient::connect`, `trace`, `peer`, `close`,
   `rpc_timeout`, `set_rpc_timeout` implemented as documented.
 - `TraceTokioSession::next_event` (spawn_blocking-driven TcpStream)
-  and `stop` implemented.
-- `TraceSummary`, `StopReason`, `TraceTokioClientError` defined.
+  and `stop` implemented. `next_event` enforces `Limits`
+  (`max_events` / `max_duration`) client-side via the shared
+  `LimitTracker`, matching the blocking sibling.
+- `TraceSummary`, `StopReason` (including `MaxEvents` /
+  `MaxDuration`), `TraceTokioClientError` defined.
 - `with_adapter` constructor (`#[doc(hidden)]`) for test injection.
 - Mock-adapter unit tests: control-plane reply shapes (tracer-setup
   RPCs), `BadRpc` detection, `RemoteRefused`, `UnexpectedReply`,
-  and `NodeDown` paths. Test count: 12 (8 inline in `session.rs`,
-  4 in `tests/reply_unwrapping.rs`).
+  and `NodeDown` paths, plus a `max_duration` limit-enforcement
+  test. Test count: 13 (9 inline in `session.rs`, 4 in
+  `tests/reply_unwrapping.rs`).
 - No oracle file per ADR 0016 (adapter-crate oracle carve-out; wire-format
   oracle is `erly-trace-events` / `erly-etf`).
 - All five workspace gates green.
@@ -226,6 +224,14 @@ framing; benchmarks deferred per ADR 0015.
 - **Mock-async-adapter tests** (`session.rs` inline, `tests/reply_unwrapping.rs`):
   drive control-plane RPCs through `MockAsyncAdapter`; exercise
   `BadRpc`, `RemoteRefused`, `UnexpectedReply`, `NodeDown` paths.
+- **Limit-enforcement test** (`session.rs` inline): the
+  `max_duration` short-circuit fires in `check_duration` before any
+  tracer read, so it is testable without a live peer. The
+  `max_events` path needs an event delivered over a real tracer TCP
+  stream, so it is deferred to the realotp gate (same strategy as
+  the blocking sibling, whose `max_events` enforcement is only
+  exercised in its integration suite). The shared `LimitTracker`
+  decision logic itself is unit-tested in `erly-trace-blocking`.
 - **No oracle file.** Per ADR 0016 (adapter-crate oracle carve-out);
   inherits oracle from `erly-trace-events` and `erly-etf`.
 - **No real-OTP integration test at v0.1** for the tokio path; the TCP

@@ -8,8 +8,12 @@ use std::time::{Duration, Instant};
 use crate::recipe::Limits;
 
 /// Drives the per-session limits. One instance per `TraceSession`.
+///
+/// Exposed (behind `#[doc(hidden)] _recipe_internals`) so the
+/// `erly-trace-tokio` sibling can enforce the same `max_events` /
+/// `max_duration` budget without duplicating the decision logic.
 #[derive(Debug)]
-pub(crate) struct LimitTracker {
+pub struct LimitTracker {
     limits: Limits,
     started_at: Instant,
     events_seen: u64,
@@ -17,7 +21,7 @@ pub(crate) struct LimitTracker {
 
 /// Outcome of a single `tick`/`record_event` decision.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum LimitDecision {
+pub enum LimitDecision {
     /// Continue running.
     Continue,
     /// Stop because `max_events` was reached.
@@ -27,7 +31,9 @@ pub(crate) enum LimitDecision {
 }
 
 impl LimitTracker {
-    pub(crate) fn new(limits: Limits) -> Self {
+    /// Start a fresh tracker for `limits`, anchoring the wall-clock
+    /// budget at the current instant.
+    pub fn new(limits: Limits) -> Self {
         Self {
             limits,
             started_at: Instant::now(),
@@ -45,7 +51,7 @@ impl LimitTracker {
 
     /// Account for one delivered trace event. Call after the event
     /// has been handed to the caller.
-    pub(crate) fn record_event(&mut self) -> LimitDecision {
+    pub fn record_event(&mut self) -> LimitDecision {
         self.events_seen += 1;
         if let Some(cap) = self.limits.max_events
             && self.events_seen >= cap
@@ -57,7 +63,7 @@ impl LimitTracker {
 
     /// Check the wall-clock cap without recording an event. Used in
     /// the read-loop between blocking reads on a quiet stream.
-    pub(crate) fn check_duration(&self) -> LimitDecision {
+    pub fn check_duration(&self) -> LimitDecision {
         if let Some(cap) = self.limits.max_duration
             && self.started_at.elapsed() >= cap
         {

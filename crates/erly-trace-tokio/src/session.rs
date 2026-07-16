@@ -8,7 +8,7 @@ use erly_etf::Term;
 use erly_rpc::{LocalCaller, Rpc, is_badrpc};
 use erly_rpc_tokio::{AsyncClient, ShutdownResult};
 use erly_symbols::{Atom, NodeName};
-use erly_trace_blocking::{_recipe_internals as recipe, Limits, Recipe, TraceClientError};
+use erly_trace_blocking::{_recipe_internals as recipe, Recipe, TraceClientError};
 use erly_tracer_client::{TraceEvent, TracerClient};
 
 use crate::error::TraceTokioClientError;
@@ -165,7 +165,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
             Ok(tracer_client) => Ok(TraceTokioSession {
                 client: &self.inner,
                 tracer: Some(tracer_client),
-                limits: recipe_cfg.limits,
+                limits: recipe::LimitTracker::new(recipe_cfg.limits),
                 stopped: false,
                 stop_reason: StopReason::UserStop,
                 cleanup_done: false,
@@ -232,10 +232,7 @@ impl<A: AsyncAdapter + Send + 'static> TraceTokioClient<A> {
 pub struct TraceTokioSession<'a, A: AsyncAdapter + Send + 'static> {
     client: &'a AsyncClient<A, TraceTokioClientError>,
     tracer: Option<TracerClient<TcpStream>>,
-    /// Stored for caller inspection; `max_events` and `max_duration` are
-    /// not enforced by this client.
-    #[allow(dead_code)]
-    limits: Limits,
+    limits: recipe::LimitTracker,
     stopped: bool,
     stop_reason: StopReason,
     cleanup_done: bool,
@@ -246,10 +243,20 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
     ///
     /// The tracer stream is driven via `tokio::task::spawn_blocking` so the
     /// async runtime is not blocked on the TCP read. Returns `Ok(None)` on
-    /// clean stop (remote closed or session stopped); `Err(_)` on framing,
-    /// transport, or RPC failure.
+    /// clean stop (limit reached, remote closed, or session stopped);
+    /// `Err(_)` on framing, transport, or RPC failure.
     pub async fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceTokioClientError> {
         if self.stopped {
+            return Ok(None);
+        }
+
+        // Enforce the wall-clock cap before each read. Mirrors the
+        // blocking sibling (`erly-trace-blocking` session.rs): a quiet
+        // stream that has already exceeded `max_duration` stops here
+        // rather than blocking on another read.
+        if let recipe::LimitDecision::StopMaxDuration = self.limits.check_duration() {
+            self.stopped = true;
+            self.stop_reason = StopReason::MaxDuration;
             return Ok(None);
         }
 
@@ -274,6 +281,21 @@ impl<'a, A: AsyncAdapter + Send + 'static> TraceTokioSession<'a, A> {
         match event_result {
             Ok(Some(event)) => {
                 self.tracer = Some(tracer_back);
+                // Account for the delivered event and honour the budget.
+                // The event is still returned to the caller; the session
+                // simply refuses to read again once the budget is
+                // exhausted -- identical semantics to the blocking sibling.
+                match self.limits.record_event() {
+                    recipe::LimitDecision::Continue => {}
+                    recipe::LimitDecision::StopMaxEvents => {
+                        self.stopped = true;
+                        self.stop_reason = StopReason::MaxEvents;
+                    }
+                    recipe::LimitDecision::StopMaxDuration => {
+                        self.stopped = true;
+                        self.stop_reason = StopReason::MaxDuration;
+                    }
+                }
                 Ok(Some(event))
             }
             Ok(None) => {
@@ -336,6 +358,10 @@ pub struct TraceSummary {
 /// Reason a [`TraceTokioSession`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
+    /// `Limits::max_events` reached.
+    MaxEvents,
+    /// `Limits::max_duration` elapsed.
+    MaxDuration,
     /// Remote tracer closed the TCP socket (orderly).
     RemoteClosed,
     /// Caller invoked [`TraceTokioSession::stop`].
@@ -470,6 +496,48 @@ fn is_pid(t: &Term) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Session-level limit enforcement.
+    //
+    // `max_events` needs an event delivered over a real tracer TCP
+    // stream, so that path is covered in the realotp gate (same test
+    // strategy as the blocking sibling). The `max_duration` short-
+    // circuit fires in `check_duration` before any read, so it is
+    // testable here without a live peer: once the wall-clock budget is
+    // spent, `next_event` returns `Ok(None)` with `StopReason::MaxDuration`.
+    #[tokio::test]
+    async fn next_event_stops_on_max_duration() {
+        use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_rpc};
+        use erly_trace_blocking::Limits;
+
+        let (adapter, _sent) = MockAsyncAdapter::new(vec![]);
+        let client = AsyncClient::spawn(adapter, mock_rpc());
+        let mut session: TraceTokioSession<'_, MockAsyncAdapter> = TraceTokioSession {
+            client: &client,
+            tracer: None,
+            limits: recipe::LimitTracker::new(Limits {
+                max_events: None,
+                max_duration: Some(Duration::from_millis(1)),
+                read_timeout: None,
+            }),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: true,
+        };
+
+        // Exhaust the wall-clock budget.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let ev = session
+            .next_event()
+            .await
+            .expect("next_event should stop cleanly, not error");
+        assert!(ev.is_none(), "expected None once max_duration elapsed");
+        assert_eq!(session.stop_reason, StopReason::MaxDuration);
+
+        // A stopped session stays stopped and keeps returning Ok(None).
+        assert!(session.next_event().await.expect("still ok").is_none());
+    }
 
     #[test]
     fn check_trace_pattern_reply_detects_badrpc() {

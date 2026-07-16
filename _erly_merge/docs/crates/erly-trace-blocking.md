@@ -182,6 +182,17 @@ pub fn encode_stop_call() -> RpcEnvelope;
 pub fn encode_receive_match_spec_call() -> RpcEnvelope;
 ```
 
+The same module also re-exports the session limit tracker:
+
+```text
+pub struct LimitTracker { /* private */ }  // LimitTracker::new, record_event, check_duration
+pub enum LimitDecision { Continue, StopMaxEvents, StopMaxDuration }
+```
+
+`erly-trace-tokio` uses these to enforce the same `max_events` /
+`max_duration` budget its public `Recipe`/`Limits` surface promises,
+without duplicating the decision logic.
+
 These are implementation-sharing utilities: `erly-trace-tokio` imports
 them via `erly_trace_blocking::_recipe_internals as recipe` so the two
 clients stay in sync without duplicating encoding logic. They are not

@@ -129,13 +129,18 @@ pub use recipe::{
 };
 pub use session::{StopReason, TraceClient, TraceSession, TraceSummary};
 
-/// Internal recipe-encoding helpers, exposed for tests only.
+/// Internal recipe-encoding helpers and the session limit tracker,
+/// exposed for tests and the `erly-trace-tokio` sibling only.
 ///
 /// Production callers should not depend on this module: shape and
 /// signatures may change without notice. The integration tests under
-/// `tests/recipe_encoding.rs` exercise the encoders here.
+/// `tests/recipe_encoding.rs` exercise the encoders here; the
+/// `LimitTracker` / `LimitDecision` re-exports let the tokio client
+/// enforce the same `max_events` / `max_duration` budget without
+/// duplicating the decision logic.
 #[doc(hidden)]
 pub mod _recipe_internals {
+    pub use crate::limits::{LimitDecision, LimitTracker};
     pub use crate::recipe::{
         RpcEnvelope, encode_receive_match_spec_call, encode_recipe_envelopes, encode_stop_call,
         encode_trace_port_control_call, encode_trace_port_spec_call, encode_tracer_call,
