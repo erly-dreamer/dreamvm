@@ -8,11 +8,14 @@ Layer: 8
 
 Local `erpc` participant hosted by `erly-node-blocking`. An `ErpcHost`
 intercepts inbound `SPAWN_REQUEST` dist messages whose MFA is
-`erpc:execute_call/4`, dispatches the call to a caller-supplied handler on
-a crossbeam-channel-backed thread pool, allocates a local pid for the spawned
-process, replies with `SPAWN_REPLY` carrying that pid, and delivers the result
-via `Node::exit(pid, {Ref, return | error, ...})` -- the monitor-down envelope
-that OTP's `erpc:call/4` unwraps as the call's return value.
+`erpc:execute_call/4` (a call) or `erpc:execute_cast/3` (a cast), and
+dispatches the work to a caller-supplied handler on a crossbeam-channel-backed
+thread pool. For a call it allocates a local pid for the spawned process,
+replies with `SPAWN_REPLY` carrying that pid, and delivers the result via
+`Node::exit(pid, {Ref, return | throw | exit | error, ...})` -- the
+monitor-down envelope that OTP's `erpc:call/4` unwraps and re-raises by class.
+For a cast it runs the handler fire-and-forget: no `SPAWN_REPLY`, no exit
+delivery (`erpc.erl::cast/4` lines 1243-1251).
 
 The host is generic over `NodeSubstrate` (ADR 0034): it never binds to a
 concrete `erly-node-blocking` `Node`. The same host logic serves
@@ -36,13 +39,18 @@ stable across the supported range.
   `SpawnHandler` to install: the host is driven entirely by
   `SubstrateEvent::SpawnRequest` events (ADR 0035 event model). Returns just
   the host.
-- `handler_fn: Fn(ErpcCall) -> Term + Send + Sync + 'static` -- the
-  caller's call handler. Receives a decoded `ErpcCall { ref_, module,
-  function, args, from }`; returns the result `Term` on success. Panics
-  inside the handler are caught (`catch_unwind` with `AssertUnwindSafe`) and
-  translated to the OTP `{Ref, error, erpc_panic, [{M, F, A, []}]}` exit
-  shape (the single synthetic stack frame OTP's `trim_stack/4` guarantees;
-  never an empty stack).
+- `handler_fn: Fn(ErpcCall) -> R + Send + Sync + 'static` where
+  `R: Into<ErpcOutcome>` -- the caller's handler. Receives a decoded
+  `ErpcCall { ref_: Option<Ref>, module, function, args, from }` (`ref_` is
+  `Some` for a call, `None` for a cast); returns anything convertible into an
+  `ErpcOutcome`. A bare `Term` is taken as `ErpcOutcome::Return` (the common
+  success-only handler needs no change), or an explicit `ErpcOutcome` selects
+  the exit-reason class the caller observes: `Return` / `Throw` / `Exit` /
+  `Error` (`erpc.erl::execute_call/4` lines 1260-1277). Panics inside the
+  handler are caught (`catch_unwind` with `AssertUnwindSafe`) and translated
+  to the OTP `{Ref, error, erpc_panic, [{M, F, A, []}]}` exit shape (the
+  single synthetic stack frame OTP's `trim_stack/4` guarantees; never an
+  empty stack).
 - Thread pool: `worker_threads` worker threads (clamped to `>= 1`) share a
   `crossbeam-channel` work queue (`Mutex<Receiver<WorkItem>>` for racing-
   free pulls). Pool sizes are immutable post-build; the pool tears down when
@@ -50,17 +58,24 @@ stable across the supported range.
 - `ErpcHost::handle_event<S: NodeSubstrate>(&mut S, SubstrateEvent) -> Result<Vec<ErpcEvent>, ErpcHostError<S::Error>>`
   -- the substrate-neutral entry point (a foreign driver / a BYO-substrate runtime calls this).
   On a `SubstrateEvent::SpawnRequest`:
-  - Accepts only `erpc:execute_call/4` (decoding `[Ref, M, F, ArgList]` from
-    the request args); a non-erpc MFA or malformed args is refused via
+  - A **call** (`erpc:execute_call/4`, decoding `[Ref, M, F, ArgList]`)
+    allocates `substrate.local_pid()`, enqueues the work to the pool FIRST,
+    and only then replies `SpawnResponse::accepted(pid)`. If the pool is shut
+    down the enqueue fails, so it replies `Refused` instead (the erpc caller
+    fails fast via `{spawn_reply, ReqId, error, Reason}` rather than
+    monitoring a process that never emits a DOWN) and surfaces
+    `ErpcEvent::PoolShutdown`.
+  - A **cast** (`erpc:execute_cast/3`, decoding `[M, F, ArgList]`) is
+    dispatched fire-and-forget: the handler runs but **no** `SPAWN_REPLY` is
+    sent and **no** result exit signal is delivered, matching OTP's
+    `erpc:cast/4` (spawns with `[{reply, no}]` and no monitor, `erpc.erl`
+    lines 1243-1251). A cast that cannot be enqueued is dropped (fire-and-
+    forget has no channel to fail the caller on) with `ErpcEvent::PoolShutdown`
+    still surfaced.
+  - A non-erpc MFA or malformed args is refused via
     `reply_spawn_request(&request.ref_, &request.from,
     SpawnResponse::refused_system_limit())`
     (the `&request.from` requester is OTP's `DOP_SPAWN_REPLY` `To`).
-  - Else allocates `substrate.local_pid()`, enqueues the work to the pool
-    FIRST, and only then replies `SpawnResponse::accepted(pid)`. If the pool
-    is shut down the enqueue fails, so it replies `Refused` instead (the erpc
-    caller fails fast via `{spawn_reply, ReqId, error, Reason}` rather than
-    monitoring a process that never emits a DOWN) and surfaces
-    `ErpcEvent::PoolShutdown`.
   - There is no shared pending map: the decode + decide + reply all happen in
     one place (the event model removed the `Arc<Mutex<SharedState>>` the old
     synchronous handler shared with the drive loop).
@@ -70,18 +85,29 @@ stable across the supported range.
 - `ErpcHost::drain_results<S: NodeSubstrate>(&mut S) -> Result<usize, ErpcHostError<S::Error>>` --
   drains completed `(pid, result_term)` pairs from the results channel and
   delivers each via `substrate.exit(pid, result_term)`. Returns the count.
-- Result envelope construction:
-  - Success: `{Ref, return, ReturnValue}` via `build_return_term`.
-  - Panic: `{Ref, error, erpc_panic, [{M, F, A, []}]}` via
-    `build_error_term`, where `[{M, F, A, []}]` is the single synthetic stack
-    frame OTP's `trim_stack/4` collapses the `erpc:execute_call` cut frame to
-    (`erpc.erl` lines 1322-1331; the minimum is one frame, never `[]`).
-    Producing a real Rust backtrace inside that frame is deferred (see Out of
-    scope).
-- `ErpcCall` (public struct): the decoded erpc payload. Fields documented
-  inline; `ref_` is the erpc correlation reference embedded in the exit-
-  reason tuple, distinct from the spawn-request `Ref` (which is the monitor
-  ref OTP's `erpc:call` waits on).
+- Result envelope construction (`build_outcome_term`, by outcome class,
+  `erpc.erl::execute_call/4` lines 1260-1277):
+  - `Return(v)`: `{Ref, return, v}` (line 1262).
+  - `Throw(r)`: `{Ref, throw, r}` (line 1265). The caller re-throws `r`.
+  - `Exit(r)`: `{Ref, exit, r}` (line 1267). The caller re-raises
+    `exit({exception, r})`.
+  - `Error(r)`: `{Ref, error, r, [{M, F, A, []}]}` (line 1274). The caller
+    re-raises `error({exception, r, Stack})`.
+  - Panic: `{Ref, error, erpc_panic, [{M, F, A, []}]}` -- a Rust panic has no
+    Erlang reason, so the sentinel atom `erpc_panic` fills the `error` shape.
+  - `[{M, F, A, []}]` is the single synthetic stack frame OTP's `trim_stack/4`
+    collapses the `erpc:execute_call` cut frame to (`erpc.erl` lines
+    1322-1331; the minimum is one frame, never `[]`). Producing a real Rust
+    backtrace inside that frame is deferred (see Out of scope).
+- `ErpcOutcome` (public enum): `Return(Term)` / `Throw(Term)` / `Exit(Term)`
+  / `Error(Term)`, with `impl From<Term> for ErpcOutcome` (a bare `Term` is a
+  `Return`). Selects the exit-reason class the caller observes.
+- `ErpcCall` (public struct): the decoded erpc payload
+  `{ ref_: Option<Ref>, module, function, args, from }`. `ref_` is the erpc
+  correlation reference embedded in the exit-reason tuple -- `Some` for a
+  call, `None` for a cast (which carries no correlation reference) -- and is
+  distinct from the spawn-request `Ref` (the monitor ref OTP's `erpc:call`
+  waits on).
 - `ErpcEvent::PoolShutdown` -- surfaced when the work-send channel is
   closed (worker threads gone).
 - `ErpcHostError<E>`: `Substrate(#[source] E)`. Generic over the substrate
@@ -136,28 +162,28 @@ stable across the supported range.
 
 ### Known gaps
 
-- **Reply-mode flags (`no_reply`, `error_only`) and `erpc:cast`**: the
-  host accepts only `erpc:execute_call/4`. `erpc:cast` uses
-  `execute_cast/3`, and the `error_only` / `no_reply` spawn-opt reply
-  modes change when the spawn_reply is sent. Supporting these requires
-  accepting the cast MFA and decoding the reply-mode spawn-opt to
-  branch the reply path. No engineering blocker; the decode and branch
-  work is straightforward.
-- **`noconnection` handling**: when the requesting peer disconnects
-  before the work completes, the `substrate.exit(pid, result)` call
-  fails. The current behaviour returns the error from `drain_results`;
-  OTP's `erpc` catches `noconnection` and cleans up silently. The
-  OTP-faithful fix is to silently drop the result when the substrate
-  reports the peer gone. No engineering blocker.
-- **`throw` and `exit` exit shapes**: OTP's `execute_call/4` produces
-  `{Ref, throw, Reason}` and `{Ref, exit, Reason}` when the called
-  function throws or exits (`erpc.erl` lines 1264-1267). The host only
-  produces `return` (success) and `error`/`erpc_panic` (Rust panic).
-  Supporting throw/exit requires widening the handler signature from
-  `Fn(ErpcCall) -> Term` to return an outcome enum encoding the
-  return / throw / exit trichotomy. The OTP-faithful shape is
-  determinable from `execute_call/4`'s catch clauses; pre-1.0 the API
-  change is cheap.
+- **`noconnection` mid-call handling**: when the requesting peer
+  disconnects before the work completes, the `substrate.exit(pid, result)`
+  call in `drain_results` fails and the error is returned to the caller's
+  drive loop. OTP's `erpc` surfaces `noconnection` to the *calling* process
+  (the caller's `erpc:call` sees `error({erpc, noconnection})` via the
+  monitor `'DOWN'`, `erpc.erl::result/4` line 1383-1384) and the server side
+  simply cannot deliver -- there is nothing for the host to *encode*. The
+  OTP-faithful server behaviour is to silently drop the undeliverable result
+  rather than propagate an error. The blocker is that the generic
+  `NodeSubstrate::Error` (type `E`) carries no "peer gone / noconnection"
+  discriminant the host could branch on: dropping *all* exit-delivery errors
+  would also swallow genuine substrate faults. Closing this needs a typed
+  `noconnection` signal on the substrate seam (an `erly-node-substrate`
+  extension), not host-local logic. Blocked on the substrate error-model
+  extension.
+
+Note: the `success_only` / `error_only` spawn-request reply modes are **not**
+an erpc concern -- `erpc:call` always spawns with the default `{reply, yes}`
+and `erpc:cast` with `{reply, no}`, both of which the host now honours (call
+replies + delivers; cast does neither). General reply-mode handling for
+arbitrary `spawn_request` traffic is out of this crate's domain.
+
 ---
 
 ## Runtime stance
@@ -176,12 +202,15 @@ v0.1 ships:
 
 - `ErpcHost::build`, `handle_event`, `handle_node_events`, `drain_results`
   as declared in Scope above, all generic over `NodeSubstrate` (ADR 0034).
-- `ErpcCall`, `ErpcEvent::PoolShutdown`, `ErpcHostError<E>` public types.
-- Result-envelope construction for `return` and `error`/`erpc_panic` shapes
-  verified against `erpc.erl` lines 1260-1278 (the four exit-reason shapes)
-  and `erpc.erl` lines 1322-1331 (single synthetic frame).
-- 9 unit tests in `tests/dispatch.rs` over `StubSubstrate` (no concrete-Node
-  dependency).
+- `ErpcCall`, `ErpcOutcome`, `ErpcEvent::PoolShutdown`, `ErpcHostError<E>`
+  public types.
+- Result-envelope construction for `return` / `throw` / `exit` / `error` (and
+  the `erpc_panic` sentinel) shapes, plus cast fire-and-forget dispatch,
+  verified against `erpc.erl` lines 1260-1277 (call exit shapes), lines
+  1243-1251 / 1284-1298 (cast), and lines 1322-1331 (single synthetic frame).
+- Unit tests in `tests/dispatch.rs` over `StubSubstrate` (no concrete-Node
+  dependency), including cast (no reply, no exit) and non-`return` outcome
+  dispatch.
 - `tests/realotp.rs`: live differential -- a real OTP-issued `erpc:call/4`
   round-trips through the substrate-generic host and the OTP caller observes
   the handler return value. This test IS the ADR-0036 "Owns" oracle for this
@@ -203,8 +232,9 @@ v0.1 ships:
 
 ## Test strategy
 
-ADR-0036 oracle posture: **Owns**. The `{Ref, return | error | erpc_panic, ...}`
-exit-reason envelope is built by this host, not by a codec sibling. The live
+ADR-0036 oracle posture: **Owns**. The
+`{Ref, return | throw | exit | error | erpc_panic, ...}` exit-reason envelope
+is built by this host, not by a codec sibling. The live
 differential in `tests/realotp.rs` -- a real OTP-issued `erpc:call/4` calling
 through the substrate-generic `ErpcHost` and the OTP caller observing the
 handler return value via the spawned pid's `'DOWN'` reason -- IS the oracle.
@@ -215,8 +245,9 @@ host-crate oracle-carve-out framing and the exemplar table.
 Interim pinning (cross-substrate state-machine tests per ADR 0036 criterion
 3a/3c):
 
-- `tests/dispatch.rs` -- 9 unit tests over the foreign `StubSubstrate`
-  (no concrete-Node dependency in tests).
+- `tests/dispatch.rs` -- unit tests over the foreign `StubSubstrate`
+  (no concrete-Node dependency in tests), covering accept/refuse, cast
+  (no reply, no exit), and non-`return` outcome dispatch.
 - `tests/realotp.rs` -- live OTP differential; self-skips without a BEAM
   toolchain (OtpFixture discipline, never `#[ignore]`).
 
@@ -265,8 +296,8 @@ whether to tear down the host.
 
 ### `is_loaded` / `get_object_code` are not erpc
 
-This crate handles `erpc:execute_call/4` only. The `code_server` query
-paths live in `erly-code-host-blocking`.
+This crate handles `erpc:execute_call/4` and `erpc:execute_cast/3` only. The
+`code_server` query paths live in `erly-code-host-blocking`.
 
 ---
 
@@ -277,7 +308,7 @@ paths live in `erly-code-host-blocking`.
 | `erly-node-substrate` | 6 | The seam: `NodeSubstrate`, `SubstrateEvent::SpawnRequest`, spawn value types |
 | `erly-node-blocking` | 7 | Concrete blocking driver: `NodeEvent::SpawnRequest` bridge for `handle_node_events` |
 | `erly-symbols` | 1 | `Atom`, `NodeName`, `Ref`, `Pid` |
-| `erly-etf` | 2 | `Term` (args decoding, exit-reason construction) |
+| `erly-etf` | 2 | `Term` (args decoding, exit-reason construction, `ErpcOutcome`) |
 | `thiserror` | -- | error derive |
 | `crossbeam-channel` | -- | bounded work / results channels |
 
@@ -289,7 +320,7 @@ tests), `erly-otp-harness` (realotp differential).
 
 ## Test coverage
 
-`tests/dispatch.rs` -- 9 unit tests, driving the generic `handle_event` over the
+`tests/dispatch.rs` -- unit tests driving the generic `handle_event` over the
 foreign `StubSubstrate` (which records each `reply_spawn_request`):
 
 - `non_erpc_mfa_is_refused`, `wrong_arity_is_refused`, `wrong_module_is_refused`,
@@ -299,6 +330,10 @@ foreign `StubSubstrate` (which records each `reply_spawn_request`):
   `Accepted` reply.
 - `erpc_request_dispatches_and_drains` -- end-to-end over the stub: accept ->
   pool dispatch -> `drain_results` delivers one result.
+- `cast_request_produces_no_reply_and_no_exit` -- an `erpc:execute_cast/3`
+  request runs the handler but records no `SPAWN_REPLY` and drains no exit.
+- `throw_outcome_dispatches_and_drains` -- a handler returning
+  `ErpcOutcome::Throw` still dispatches and drains one result.
 - `panicking_handler_still_drains_error_result` -- a panicking handler still
   drains an error result rather than hanging.
 - `handle_node_events_bridges_node_event` -- the concrete `Node` bridge
@@ -311,21 +346,23 @@ the substrate-generic host, and the OTP caller observes the handler's return
 value via the spawned pid's `'DOWN'` reason. Self-skips without a BEAM
 toolchain (OtpFixture discipline, never `#[ignore]`).
 
-**Inline decoder tests** (`src/host.rs`, 5 tests): exercise
-`decode_erpc_call` -- the private decoder that validates the
-`[Ref, M, F, ArgList]` argument structure of an incoming
-`SPAWN_REQUEST` -- directly, distinct from the dispatch-level coverage
-in `tests/dispatch.rs`:
+**Inline tests** (`src/host.rs`): exercise `decode_erpc_request` -- the private
+decoder classifying an inbound `SPAWN_REQUEST` into `Call` / `Cast` / `Refuse`
+-- and `build_outcome_term` -- the exit-reason encoder -- directly, distinct
+from the dispatch-level coverage in `tests/dispatch.rs`:
 
-- `non_erpc_mfa_refuses_with_system_limit`: a non-erpc MFA returns
-  `RefusedReason::WrongMfa`.
-- `valid_erpc_request_decodes_ok`: a well-formed request round-trips.
-- `arg_list_wrong_length_refuses_with_argument_list_decode_failure`:
-  wrong arg-list length is rejected.
-- `non_list_args_refuses_with_argument_list_decode_failure`: non-list
-  args are rejected.
-- `non_ref_first_element_refuses_with_argument_list_decode_failure`:
-  first element not a ref is rejected.
+- Decode classification: `non_erpc_module_refuses_with_system_limit`,
+  `valid_call_request_decodes_to_call`, `valid_cast_request_decodes_to_cast`
+  (cast has `ref_ == None`), `cast_wrong_arity_refuses_with_system_limit`,
+  `cast_wrong_arg_length_refuses_with_argument_list_decode_failure`,
+  `call_wrong_arg_length_refuses_with_argument_list_decode_failure`,
+  `non_list_args_refuses_with_argument_list_decode_failure`,
+  `non_ref_first_element_refuses_with_argument_list_decode_failure`.
+- Exit-shape encoding: `return_outcome_encodes_return_tuple`,
+  `throw_outcome_encodes_throw_tuple`, `exit_outcome_encodes_exit_tuple`,
+  `error_outcome_encodes_error_tuple_with_one_frame_stack`,
+  `panic_term_reason_is_erpc_panic` -- each pins the OTP-faithful tuple shape
+  against `erpc.erl::execute_call/4` lines 1260-1277.
 
 ### End-to-end round-trip against real OTP
 

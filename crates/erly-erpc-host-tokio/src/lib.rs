@@ -87,9 +87,17 @@
 //! `drain_results`) are synchronous because they execute inside the substrate
 //! guard your drive loop already holds.
 //!
+//! A handler returns an [`ErpcOutcome`] (or a bare [`Term`](erly_etf::Term), taken as
+//! `ErpcOutcome::Return`) so it can select the exit-reason class the caller
+//! observes: `return`, `throw`, `exit`, or `error`
+//! (`erpc.erl::execute_call/4` lines 1260-1277). A panicking handler is
+//! reported as `{Ref, error, erpc_panic, [...]}`.
+//!
+//! Inbound `erpc:cast` requests (`erpc:execute_cast/3`) are dispatched
+//! fire-and-forget: the handler runs but no `SPAWN_REPLY` is sent and no result
+//! exit signal is delivered (`erpc.erl::cast/4` lines 1243-1251).
+//!
 //! Requires OTP 23+ on the peer (`erpc` and the `DFLAG_SPAWN` capability).
-//! The host emits only the `return` and `error` exit-reason shapes; a
-//! panicking handler is reported as `{Ref, error, erpc_panic, [...]}`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -97,7 +105,9 @@
 mod call;
 mod error;
 mod host;
+mod outcome;
 
 pub use call::ErpcCall;
 pub use error::ErpcHostError;
 pub use host::{DEFAULT_REPLY_CHANNEL_CAPACITY, ErpcHost};
+pub use outcome::ErpcOutcome;

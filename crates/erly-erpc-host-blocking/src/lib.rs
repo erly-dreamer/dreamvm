@@ -78,8 +78,16 @@
 //! `{Ref, error, erpc_panic, [{M, F, A, []}]}`. The host-facing methods
 //! (`handle_event`, `handle_node_events`, `drain_results`) are synchronous.
 //!
+//! A handler returns an [`ErpcOutcome`] (or a bare [`Term`](erly_etf::Term), taken as
+//! `ErpcOutcome::Return`) so it can select the exit-reason class the caller
+//! observes: `return`, `throw`, `exit`, or `error`
+//! (`erpc.erl::execute_call/4` lines 1260-1277).
+//!
+//! Inbound `erpc:cast` requests (`erpc:execute_cast/3`) are dispatched
+//! fire-and-forget: the handler runs but no `SPAWN_REPLY` is sent and no result
+//! exit signal is delivered (`erpc.erl::cast/4` lines 1243-1251).
+//!
 //! Requires OTP 23+ on the peer (`erpc` and the `DFLAG_SPAWN` capability).
-//! The host emits only the `return` and `error` exit-reason shapes.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -87,7 +95,9 @@
 mod call;
 mod error;
 mod host;
+mod outcome;
 
 pub use call::ErpcCall;
 pub use error::ErpcHostError;
 pub use host::{ErpcEvent, ErpcHost};
+pub use outcome::ErpcOutcome;

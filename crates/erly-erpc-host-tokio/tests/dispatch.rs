@@ -22,7 +22,7 @@ use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
 use erly_node_tokio::NodeEvent;
 use erly_symbols::{Atom, Pid, Ref};
 
-use erly_erpc_host_tokio::{ErpcCall, ErpcHost};
+use erly_erpc_host_tokio::{ErpcCall, ErpcHost, ErpcOutcome};
 
 type PanicHook = Box<dyn Fn(&panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
 
@@ -94,6 +94,37 @@ fn erpc_spawn_request() -> SpawnRequest {
         opts: SpawnOpts {
             link: false,
             monitor: true,
+            ..SpawnOpts::default()
+        },
+        trace_token: None,
+    }
+}
+
+fn cast_spawn_request() -> SpawnRequest {
+    // Cast args: [Module, Function, ArgList] -- no correlation Ref.
+    let args = Term::List {
+        elements: vec![
+            Term::Atom(Atom::known("castmod")),
+            Term::Atom(Atom::known("cast_func")),
+            Term::Nil,
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    SpawnRequest {
+        from: test_pid(),
+        ref_: test_ref(),
+        group_leader: test_pid(),
+        mfa: SpawnMfa {
+            module: Atom::known("erpc"),
+            function: Atom::known("execute_cast"),
+            arity: 3,
+        },
+        args,
+        // erpc:cast/4 spawns with `[{reply, no}]` and no monitor.
+        opts: SpawnOpts {
+            link: false,
+            monitor: false,
+            reply: Some(Atom::known("no")),
             ..SpawnOpts::default()
         },
         trace_token: None,
@@ -252,7 +283,8 @@ async fn erpc_request_dispatches_and_drains() {
 async fn panicking_handler_still_drains_error_result() {
     let _hook = SilentPanicHook::install();
     let mut stub = StubSubstrate::new("erpchost@stub");
-    let mut host = ErpcHost::build(|_call: ErpcCall| async move { panic!("handler panic") });
+    let mut host =
+        ErpcHost::build::<_, _, Term>(|_call: ErpcCall| async move { panic!("handler panic") });
 
     host.handle_event(
         &mut stub,
@@ -295,6 +327,74 @@ async fn handle_node_events_bridges_node_event() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("erpc result was never drained via the NodeEvent bridge");
+}
+
+/// A `cast` request sends no `SPAWN_REPLY` and delivers no exit result: the
+/// handler runs fire-and-forget (`erpc.erl::cast/4` lines 1243-1251).
+#[tokio::test]
+async fn cast_request_produces_no_reply_and_no_exit() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_handler = Arc::clone(&ran);
+    let mut stub = StubSubstrate::new("erpchost@stub");
+    let mut host = ErpcHost::build(move |_call: ErpcCall| {
+        let ran = Arc::clone(&ran_handler);
+        async move {
+            ran.store(true, Ordering::SeqCst);
+            Term::Atom(Atom::known("discarded"))
+        }
+    });
+
+    host.handle_event(
+        &mut stub,
+        SubstrateEvent::SpawnRequest {
+            request: Box::new(cast_spawn_request()),
+        },
+    )
+    .expect("handle_event");
+    assert_eq!(find_reply(&stub), None, "a cast must not produce a reply");
+
+    for _ in 0..25 {
+        if ran.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ran.load(Ordering::SeqCst), "handler ran");
+    assert_eq!(
+        host.drain_results(&mut stub).expect("drain"),
+        0,
+        "a cast delivers no exit result"
+    );
+}
+
+/// A handler that returns an explicit non-`return` [`ErpcOutcome`] still
+/// dispatches and drains exactly one result (the `throw` exit shape).
+#[tokio::test]
+async fn throw_outcome_dispatches_and_drains() {
+    let mut stub = StubSubstrate::new("erpchost@stub");
+    let mut host = ErpcHost::build(|_call: ErpcCall| async {
+        ErpcOutcome::Throw(Term::Atom(Atom::known("boom")))
+    });
+
+    host.handle_event(
+        &mut stub,
+        SubstrateEvent::SpawnRequest {
+            request: Box::new(erpc_spawn_request()),
+        },
+    )
+    .expect("handle_event");
+    assert_eq!(find_reply(&stub), Some(true), "the call was accepted");
+
+    for _ in 0..50 {
+        if host.drain_results(&mut stub).expect("drain") == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("throw-outcome result was never drained");
 }
 
 /// `drain_results` is a no-op when nothing has completed.

@@ -26,7 +26,7 @@ use erly_node_substrate::{SpawnMfa, SpawnOpts, SpawnRequest, SubstrateEvent};
 use erly_node_substrate_conformance::{StubSubstrate, StubSubstrateOp};
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
-use erly_erpc_host_blocking::{ErpcCall, ErpcHost};
+use erly_erpc_host_blocking::{ErpcCall, ErpcHost, ErpcOutcome};
 
 type PanicHook = Box<dyn Fn(&panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
 
@@ -98,6 +98,37 @@ fn erpc_spawn_request() -> SpawnRequest {
         opts: SpawnOpts {
             link: false,
             monitor: true,
+            ..SpawnOpts::default()
+        },
+        trace_token: None,
+    }
+}
+
+fn cast_spawn_request() -> SpawnRequest {
+    // Cast args: [Module, Function, ArgList] -- no correlation Ref.
+    let args = Term::List {
+        elements: vec![
+            Term::Atom(Atom::known("castmod")),
+            Term::Atom(Atom::known("cast_func")),
+            Term::Nil,
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    SpawnRequest {
+        from: test_pid(),
+        ref_: test_ref(),
+        group_leader: test_pid(),
+        mfa: SpawnMfa {
+            module: Atom::known("erpc"),
+            function: Atom::known("execute_cast"),
+            arity: 3,
+        },
+        args,
+        // erpc:cast/4 spawns with `[{reply, no}]` and no monitor.
+        opts: SpawnOpts {
+            link: false,
+            monitor: false,
+            reply: Some(Atom::known("no")),
             ..SpawnOpts::default()
         },
         trace_token: None,
@@ -308,6 +339,80 @@ fn handle_node_events_bridges_node_event() {
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("erpc result was never drained via the Node bridge");
+}
+
+/// A `cast` request sends no `SPAWN_REPLY` and delivers no exit result: the
+/// handler runs fire-and-forget (`erpc.erl::cast/4` lines 1243-1251).
+#[test]
+fn cast_request_produces_no_reply_and_no_exit() {
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_handler = std::sync::Arc::clone(&ran);
+    let mut stub = StubSubstrate::new("erpchost@stub");
+    let mut host = ErpcHost::build(
+        move |_call: ErpcCall| {
+            ran_handler.store(true, std::sync::atomic::Ordering::SeqCst);
+            Term::Atom(Atom::known("discarded"))
+        },
+        1,
+    );
+
+    let events = host
+        .handle_event(
+            &mut stub,
+            SubstrateEvent::SpawnRequest {
+                request: Box::new(cast_spawn_request()),
+            },
+        )
+        .expect("handle_event");
+    assert!(events.is_empty(), "no PoolShutdown on a live pool");
+    assert_eq!(
+        reply_for_in(&stub),
+        None,
+        "a cast must not produce a SPAWN_REPLY"
+    );
+
+    // Give the worker time to run the handler, then confirm nothing was ever
+    // enqueued for exit delivery.
+    for _ in 0..25 {
+        if ran.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "handler ran");
+    assert_eq!(
+        host.drain_results(&mut stub).expect("drain"),
+        0,
+        "a cast delivers no exit result"
+    );
+}
+
+/// A handler that returns an explicit non-`return` [`ErpcOutcome`] still
+/// dispatches and drains exactly one result (the `throw` exit shape).
+#[test]
+fn throw_outcome_dispatches_and_drains() {
+    let mut stub = StubSubstrate::new("erpchost@stub");
+    let mut host = ErpcHost::build(
+        |_call: ErpcCall| ErpcOutcome::Throw(Term::Atom(Atom::known("boom"))),
+        1,
+    );
+
+    host.handle_event(
+        &mut stub,
+        SubstrateEvent::SpawnRequest {
+            request: Box::new(erpc_spawn_request()),
+        },
+    )
+    .expect("handle_event");
+    assert_eq!(reply_for_in(&stub), Some(true), "the call was accepted");
+
+    for _ in 0..50 {
+        if host.drain_results(&mut stub).expect("drain") == 1 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("throw-outcome result was never drained");
 }
 
 /// `drain_results` is a no-op when nothing has completed.
