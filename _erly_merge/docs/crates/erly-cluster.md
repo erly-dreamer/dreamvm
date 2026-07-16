@@ -11,7 +11,7 @@ crate (per ADR 0017).
 
 ## What this crate is
 
-A read-only BEAM-cluster introspection toolkit. Builds typed
+A BEAM-cluster introspection toolkit. Builds typed
 `rpc:call`/`rpc:cast` requests for the canonical OTP
 introspection APIs (`erlang:process_info/2`, `application:
 which_applications/0`, `ets:all/0` + `ets:info/2`, `erlang:
@@ -492,6 +492,16 @@ separate crate. The no-shapeless-new-crates non-goal applies: splitting
 two helpers into their own crate produces a crate with no articulable
 differentiation from the existing module that delegates them.
 
+**Known gap: `code:which/1`.** Per-module source-path lookup
+(`code:which/1`) is an in-domain query a cluster-survey tool would
+expect alongside `all_loaded` and `module_status_all`. The codec shape
+is already proven: `Session::probe_companion` issues `code:which(module)`
+internally and decodes the reply (`non_existing` atom, charlist path,
+`cover_compiled` / `preloaded` atoms). Exposing it as a public verb is
+a thin wrapper over code already in the crate; no engineering blocker
+prevents it. The public surface should grow a `code::which` verb in a
+follow-on.
+
 ### `Session` ergonomics layer
 
 ```text
@@ -671,14 +681,13 @@ decoded terms.
 
 ### Out of domain
 
-- **Anything requiring code load on the remote node.** The
-  roadmap is explicit: cluster work is read-only at this
-  stage. Loading helper modules to enable richer queries is
-  HCR-safety territory and waits for that phase. The one
-  exception is `erly_companion`, an operator-deployed
-  library this crate (and `erly-anchor`) calls into via
-  RPC for the few verbs that cannot be expressed against
-  stock OTP BIFs (`ets::first_keys`). The companion is
+- **Anything requiring code load on the remote node.** Loading
+  helper modules to enable richer queries is HCR-safety
+  territory and belongs to the rollout / companion-deployment
+  layer, not this crate. The one exception is `erly_companion`,
+  an operator-deployed library this crate (and `erly-anchor`)
+  calls into via RPC for the few verbs that cannot be expressed
+  against stock OTP BIFs (`ets::first_keys`). The companion is
   pre-installed by the operator on peer nodes; this crate
   does not load it.
 - **Bytecode-level introspection.** `code:get_object_code/1`
@@ -687,25 +696,22 @@ decoded terms.
   shape; not this crate. The two thin wrappers that are in
   scope (`code:all_loaded/0` and `code:module_status/0`) are
   documented in the `code` submodule section above.
-  `code:which/1` (per-module source-path lookup) is a
-  tool-builder-facing in-domain query that would follow the
-  same delegation pattern to `erly-code`; deferred until a
-  caller surfaces it (the current `code` submodule is
-  complete and production-ready without it).
 - **Mutation operations.** `erlang:exit/2`,
   `erlang:suspend_process/1`, `code:purge/1`,
-  `application:stop/1`, `process_flag/2`, `register/2`. v0.1
-  is read-only by design; mutation primitives are deferred to
-  a focused sibling crate `erly-cluster-mutate`. This is a
-  v0.1 scope-cut for separation-of-concerns: tools that want
-  a read-only introspection toolkit shouldn't have mutation
-  primitives in the same surface as a side-channel of trust.
-  A long-running Rust-side service that needs to mutate
-  cluster state (e.g., a deployment controller, a partition-
-  aware cache eviction service) reaches for
-  `erly-cluster-mutate` when it lands -- promoted from "if
-  surfaced" to "next-wave foundation buildout" given the
-  broader audience.
+  `application:stop/1`, `process_flag/2`, `register/2` belong
+  in the ready sibling `erly-cluster-mutate`, which owns the
+  broader mutation surface (process control, code purge,
+  application lifecycle, name registration, process flags).
+  Separation-of-concerns: a tool reaching for an introspection
+  toolkit should not carry mutation primitives on the same
+  surface. The one mutation verb that stays here is
+  `system_flag`, because it delegates to the `erly-system-info`
+  codec sibling (same ADR-0017 delegation pattern as the rest
+  of the `system` submodule); a tool already calling
+  `system_info` against that codec expects the flag setter on
+  the same surface. The `erly-cluster-mutate` scope doc
+  classifies `system_flag` as out of its domain for the same
+  reason (blast radius is node-wide, not process-level).
 - **Distributed Erlang-cluster operations** beyond what the
   codec siblings already cover. `global` registry queries
   and `net_kernel` state are now in scope via the
@@ -781,12 +787,6 @@ decoded terms.
   filter (which is what OTP's `process_info(_, [{messages,
   count}])` gives). The typed-shape work for richer queries
   lands later.
-- **Async-adapter bridge (`erly-cluster-tokio` / similar).**
-  The `Adapter` trait makes async adapters straightforward;
-  v0.1 ships against `erly-erldist-blocking`'s
-  `DistConnection` impl (the canonical impl lives in that
-  crate, next to the type). Async lands when its adapter does
-  (per `erly-erldist-tokio`'s pace).
 - **Companion-side batched `supervision_tree`.** A single
   `erly_companion:supervision_tree(Root)` RPC running the
   recursive walk peer-side would collapse N round trips into
@@ -967,15 +967,12 @@ to introspect specific keys do so on the typed `Term`.
    batched variant (single RPC running the full walk via a
    companion-side helper) is a candidate follow-on once the
    walk surfaces as a real bottleneck.
-4. **`Adapter` trait shape for async adapters.** The trait
-   (now living in `erly-erldist`) takes `&mut self`,
-   mirroring the canonical
-   `erly-erldist-blocking::DistConnection` impl. An
-   async-adapter-friendly variant might want
-   `Pin<&mut Self>` or a different shape entirely. The trait
-   may need to grow when the second adapter
-   (`erly-erldist-tokio`) lands; affects every crate that
-   re-exports it (cluster, the 8 live-node live wrappers).
+4. ~~**`Adapter` trait shape for async adapters.**~~ *Resolved:
+   `erly-erldist-tokio` (Status: ready) introduced a separate
+   `AsyncAdapter` trait via `trait_variant`, leaving the blocking
+   `Adapter` (`&mut self`) shape unchanged. `erly-cluster-tokio`
+   (Status: ready) drives the cluster codec over `AsyncAdapter`.
+   The blocking `Adapter` did not need to grow.*
 5. **Per-call timeout vs per-session timeout.**
    `Session::<verb>` takes `timeout: Duration` per call. A
    per-session default (with per-call override) is more
