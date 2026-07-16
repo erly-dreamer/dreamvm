@@ -1,98 +1,35 @@
-//! The `net_kernel` host drive task + supervisor (ADR 0015 C11).
+//! VM-local host for the registered `net_kernel` process.
 //!
-//! This is the C11 leg of the `NodeSubstrate`-over-`ProcessTable` seam: it moves
-//! the OTP `net_kernel` gen_server onto DREAM's
-//! [`dreamvm_node_substrate::DreamSubstrateTx`], registering `net_kernel` and
-//! serving the connection-state query surface (`nodename` / `get_state` /
-//! `ticktime` / `longnames`) plus a host-level `monitor_nodes` subscription.
+//! DREAM owns distribution transport, EPMD, and handshakes outside this host.
+//! This module provides the gen-server process that OTP code expects to find at
+//! the name `net_kernel`. It answers node identity and tick-time queries,
+//! manages substrate-side node monitors, and forwards connection requests to
+//! the VM's distribution driver.
 //!
-//! # The one new seam capability: nodeup/nodedown forwarding
+//! # Node events
 //!
-//! `net_kernel` is the convergence step that turns DREAM's bespoke dist control
-//! into a substrate host. DREAM already runs distribution outside this seam (the
-//! dist daemon, epmd, the handshake), and when a peer connects/disconnects the
-//! node coordinator pushes a `DistEvent::NodeUp` / `DistEvent::NodeDown` onto the
-//! dist inbox. The scheduler's slot-boundary drain already fans
-//! `{nodeup, Node}` / `{nodedown, Node}` out to every BEAM process whose
-//! `monitor_nodes` *emulator* flag is set (OTP moved `monitor_nodes` into the
-//! emulator -- `net_kernel.erl:468`), which is the authoritative path for plain
-//! BEAM subscribers and is untouched here.
+//! The scheduler delivers ordinary `monitor_nodes` notifications directly to
+//! BEAM subscribers, matching OTP's emulator path. It also forwards each node
+//! event to this process as an internal sentinel. The drive task converts that
+//! sentinel to [`SubstrateEvent::NodeUp`] or [`SubstrateEvent::NodeDown`],
+//! updates its live-node view, and notifies subscribers registered through the
+//! substrate host.
 //!
-//! C11's seam delta is the OTHER direction: the scheduler ALSO forwards each
-//! node-up/down event INTO this host's mailbox as a sentinel term
-//! (`{'$nodeup', Node}` / `{'$nodedown', Node, Reason}`, see
-//! [`dreamvm_sched`]'s `forward_node_event_to_net_kernel`), so the host loop
-//! lifts it to a [`SubstrateEvent::NodeUp`] / [`SubstrateEvent::NodeDown`]. This
-//! is the `NodeSubstrate` contract's inbound node-up/down surface -- the
-//! capability the design doc names for C11 -- letting a host serve its own
-//! node-list view and `monitor_nodes` subscribers off the substrate event
-//! stream rather than off the emulator flag. The host fans the
-//! `{nodeup, Node}` / `{nodedown, Node}` message to each subscriber it holds via
-//! `HostOp::Send`.
+//! # Requests and lifecycle
 //!
-//! Forwarding reuses the existing mailbox-delivery primitive (the scheduler
-//! delivers the sentinel into `net_kernel`'s registered mailbox under its
-//! `&mut ProcessTable`, exactly where it already delivers everything else), so
-//! C11 adds no new scheduler channel and stays ADR-0014-safe.
+//! [`SupervisedNetKernelHost`] owns the BEAM-visible pid and forwards mailbox
+//! messages to a Tokio drive task. The task decodes `'$gen_call'` requests,
+//! replies through [`DreamSubstrateTx`], and exits when the process-side channel
+//! closes.
 //!
-//! # The shape (mirrors `SupervisedGlobalHost`, C10)
-//!
-//! There is NO `erly-net-kernel-host-core` crate: erly's `erly-net-kernel` is a
-//! sans-io *codec* over the query surface, not a substrate host loop. So -- as
-//! the global host owns its registry-protocol decode -- THIS drive task owns the
-//! net_kernel gen_server protocol: it lifts each inbound `'$gen_call'` envelope
-//! to a [`NetKernelRequest`], answers from its own state, and replies via
-//! `reply_gen_call`; and it lifts each forwarded node-event sentinel to a
-//! [`SubstrateEvent`] and fans the subscriber messages.
-//!
-//! - [`SupervisedNetKernelHost`] -- a `RustProcess` whose `ProcessTable` pid is
-//!   the one `net_kernel` resolves to. A caller's `gen_server:call(net_kernel,
-//!   Req)` (and the forwarded node-event sentinels) land in this process's
-//!   mailbox; the scheduler drives them through [`Self::handle_message`], which
-//!   forwards each to the tokio drive task. On exit, `Drop` closes the inbound
-//!   channel so the task ends.
-//!
-//! - The tokio drive task ([`drive`], private) -- owns the net_kernel state +
-//!   a [`DreamSubstrateTx`]. It `recv().await`s each inbound term and routes:
-//!   a node-event sentinel updates the live-node set + fans subscriber sends; a
-//!   `'$gen_call'` envelope answers a state query or a `monitor_nodes`
-//!   register/unregister.
-//!
-//! # What lands vs what is deferred
-//!
-//! LANDED: the host skeleton + registration; the nodeup/nodedown forwarding
-//! (the C11 seam delta) end to end; the host-level `monitor_nodes` subscribe /
-//! unsubscribe + `{nodeup, Node}` / `{nodedown, Node}` fan-out; and the
-//! read-only state queries `nodename` / `get_state` / `ticktime` /
-//! `get_net_ticktime` / `longnames`.
-//!
-//! LANDED (connection control): `{connect, _Type, Node}` -- the
-//! `net_kernel:connect_node/1` front door. The host parks an outbound dial on
-//! its VM's connect state (`dreamvm_resources::connect_queue`) and replies
-//! `true`/`false` ASYNC once the daemon serve loop resolves it, exactly as the
-//! `dreamvm_dist:connect_node/1` BIF trap does. This is what lets an interactive
-//! `dreamvm erl -sname` / scripted-boot (Elixir/iex/release) node -- where THIS
-//! host owns the registered `net_kernel`, not the `dreamvm_net_kernel` BEAM shim
-//! -- dial out from BEAM. See [`spawn_connect_reply`].
-//!
-//! LANDED (tick-time synchronization): `{new_ticktime, T, _}` returns
-//! `unchanged` when `T` already matches the configured interval. OTP's remote
-//! shell performs this idempotent synchronization before starting its group
-//! leader, even when both nodes use the default. A request that would actually
-//! change DREAM's distribution timers remains unsupported; acknowledging it
-//! without changing the transport would be a lie.
-//!
-//! DEFERRED (replied `{error, not_supported}`, never faked or hung): the
-//! REMAINING connection-control surface (`{disconnect, Node}` / tick-time
-//! mutation / `setopts` / `getopts` / `{allow, Nodes}` /
-//! the kernel-spawn calls). DREAM's existing dist control owns connection
-//! lifecycle + tick management today; moving those onto the host is a follow-on
-//! once a consumer needs net_kernel-as-controller (the same "no consumer yet"
-//! trigger the design doc's lowest-urgency note records). The
-//! `{nodeup, Node, Info}` / `{nodedown, Node, Info}` info-list form (the
-//! `monitor_nodes/2` options) is served by the EMULATOR path (the scheduler's
-//! `apply_nodeup_to_subscribers` info fan-out) and is not re-implemented at the
-//! host layer.
+//! The host supports the read-only `nodename`, `get_state`, `ticktime`,
+//! `get_net_ticktime`, and `longnames` requests. A `connect` request completes
+//! asynchronously after the distribution driver attempts the connection. An
+//! idempotent `new_ticktime` request returns `unchanged`; changing live
+//! distribution timers is not supported. Other connection-control requests
+//! receive `{error, not_supported}` instead of hanging or reporting success for
+//! work DREAM did not perform. The `monitor_nodes/2` info-list form remains on
+//! the scheduler's emulator-compatible path.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -121,16 +58,13 @@ const NET_KERNEL: &[u8] = b"net_kernel";
 /// The `RustProcess` that supervises the `net_kernel` host drive task.
 ///
 /// Its `ProcessTable` pid is the identity `net_kernel` resolves to, so inbound
-/// `'$gen_call'` envelopes AND the scheduler-forwarded node-event sentinels land
+/// `'$gen_call'` envelopes and scheduler-forwarded node-event sentinels land
 /// in this process's mailbox; its `RustProcess` implementation forwards each
-/// message to the Tokio task. Its
-/// lifecycle owns the task's: on exit, `Drop` closes the inbound channel and the
-/// drive loop ends.
+/// message to the Tokio task. On exit, dropping the process-side sender closes
+/// the inbound channel and ends the drive loop.
 ///
-/// Built in two steps -- [`Self::new`] (before `spawn_rust_process`, to obtain
-/// the supervisor pid) then [`Self::start`] (after, to register the name and
-/// launch the drive task), the mint-then-Register window of the code / io /
-/// global hosts.
+/// Construction has two steps: [`Self::new`] creates the bridge before the pid
+/// exists, then [`Self::start`] registers that pid and launches the drive task.
 pub struct SupervisedNetKernelHost {
     /// The inbound bridge to the drive task: each mailbox message (a
     /// `'$gen_call'` envelope or a node-event sentinel) is forwarded here.
@@ -152,7 +86,7 @@ impl SupervisedNetKernelHost {
     ///
     /// No tokio task runs yet: the supervisor pid is not known until
     /// `spawn_rust_process` registers the returned `RustProcess`. Call
-    /// [`Self::start`] with that pid + the returned [`NetKernelHostInbound`] to
+    /// [`Self::start`] with that pid and the returned [`NetKernelHostInbound`] to
     /// launch the drive task. `connect_state` must come from the scheduler that
     /// will own the host; the inbound half carries it into the async task.
     #[must_use]
@@ -171,18 +105,18 @@ impl SupervisedNetKernelHost {
     ///
     /// `supervisor_pid` is the pid `spawn_rust_process` registered the
     /// `RustProcess` under -- the one with the driven mailbox, so the name binds
-    /// where inbound envelopes + forwarded node-event sentinels actually land.
+    /// where inbound envelopes and forwarded node-event sentinels actually land.
     /// `inbound` is the receiver half from [`Self::new`].
     ///
     /// `wiring` bundles the scheduler-side inputs; the net_kernel host is
-    /// push-only (it answers state queries from its own snapshot + the node-event
+    /// push-only (it answers state queries from its own snapshot and node-event
     /// stream, never gating on an authoritative arbitrary-pid liveness read), so
     /// `wiring.query_tx` is unused.
     ///
     /// `node_name` is this node's name -- the reply to `nodename` / the `name`
     /// field of `get_state`. `net_ticktime` is the configured net tick time in
-    /// SECONDS (OTP's default is 60); the `ticktime` gen_server reply scales it to
-    /// MILLISECONDS, since `net_kernel:get_net_ticktime/0` divides the reply by
+    /// seconds (OTP's default is 60); the `ticktime` gen-server reply scales it to
+    /// milliseconds, since `net_kernel:get_net_ticktime/0` divides the reply by
     /// 1000 (see `serve`). `longnames` records whether this node uses long names
     /// (the `get_state` `name_domain` + the `longnames` reply). The per-VM
     /// connect state supplied to [`Self::new`] is captured by the async task.
@@ -257,11 +191,10 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
     /// Forward an inbound term (a `'$gen_call'` envelope or a node-event
     /// sentinel) to the drive task.
     ///
-    /// We do NOT decode here: the decode + the etf conversion + the protocol op
-    /// belong on the tokio task, next to the host, so the scheduler thread does
-    /// the least work. A send failure means the drive task already ended (the
-    /// host is shutting down), so the message is dropped. Returns no inline
-    /// replies: the reply path is the `HostOp` channel.
+    /// Decoding, ETF conversion, and protocol handling stay on the Tokio task so
+    /// the scheduler thread does minimal work. A send failure means the drive
+    /// task has already ended, so the message is dropped. Replies return through
+    /// the host-operation channel rather than inline.
     fn handle_message(&mut self, msg: DreamTerm) -> Vec<DreamTerm> {
         let _ = self
             .inbound_tx
@@ -270,7 +203,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
     }
 }
 
-/// Install the `net_kernel` host (K-C C-4) and return the supervisor pid.
+/// Install the VM-local `net_kernel` host and return its supervisor pid.
 ///
 /// `node_name` is this node's Erlang node name atom (e.g. `dream@host`),
 /// `net_ticktime` is the configured tick time in seconds (OTP default: 60),
@@ -278,17 +211,17 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
 ///
 /// The host is additive: it registers `net_kernel` and answers the read-only
 /// state-query protocol (`nodename` / `get_state` / `ticktime` / `longnames`).
-/// It serves ONE connection-control call -- `{connect, _, Node}` (outbound dial,
-/// parked on this VM's connect queue and answered async); the remaining control
-/// calls (`{disconnect, Node}` / tick-time mutation) stay on the existing Rust
-/// dist path and are replied `{error, not_supported}` via the host -- explicit,
-/// never silent. An idempotent `{new_ticktime, Current, _}` is answered
+/// It serves the `{connect, _, Node}` control call by parking an outbound dial
+/// on this VM's connect queue. The remaining control calls, including
+/// `{disconnect, Node}` and tick-time mutation, stay on the Rust distribution
+/// path and receive `{error, not_supported}` here. An idempotent
+/// `{new_ticktime, Current, _}` is answered
 /// `unchanged`, matching OTP and allowing remote-shell startup to synchronize
 /// equal intervals.
 ///
-/// No-collide contract: if `net_kernel` is already registered (e.g. the
-/// `dreamvm_net_kernel` BEAM shim started it), the caller must NOT call this
-/// function. The daemon's `install_native_net_kernel_host` performs that guard.
+/// The caller must check that `net_kernel` is not already registered. The
+/// daemon does this before installation because its BEAM shim may already own
+/// the name.
 ///
 /// Follows the same 4-step pattern as the other host installers.
 ///
@@ -343,7 +276,7 @@ struct NetKernelConfig {
 struct NetKernelState {
     /// The set of currently-connected peer node names, updated on each
     /// forwarded `NodeUp` / `NodeDown`. Sorted (a `BTreeSet`) so the host can
-    /// answer a deterministic node list. Does NOT include this node itself
+    /// answer a deterministic node list. The set excludes this node itself
     /// (OTP's `nodes/0` excludes `node()`).
     live_nodes: BTreeSet<Atom>,
     /// The processes subscribed via the host's `{monitor_nodes, true}` call.
@@ -393,22 +326,21 @@ async fn drive(
             continue;
         };
 
-        // A forwarded node-event sentinel? Apply it (the C11 seam delta).
+        // Apply scheduler-forwarded node events before decoding gen-server calls.
         if let Some(event) = node_event_of(&etf_term) {
             handle_node_event(&mut state, &mut tx, event);
             continue;
         }
 
-        // A '$gen_call'? Serve + reply. reply_gen_call -> HostOp::Reply,
-        // delivered into the caller's mailbox + unpark by C2's drain. An Err is
-        // a closed HostOp channel (scheduler gone); the next recv() then also
-        // ends the loop, so continue.
+        // Serve gen-server calls through the ordinary host reply path. A send
+        // error means the scheduler-side channel has closed; the inbound side
+        // will close as the process is torn down.
         if let Some(envelope) = GenCallEnvelope::try_from_term(&etf_term) {
             // Connection control: `{connect, _Type, Node}` -- the
             // `net_kernel:connect_node/1` front door. DREAM owns the dist
             // transport outside this gen_server, so this cannot be answered from
             // our snapshot: park an outbound dial on this VM's connect queue and
-            // reply `true`/`false` ASYNC once the daemon serve loop resolves it
+            // reply `true`/`false` once the daemon serve loop resolves it
             // (mirrors the `dreamvm_dist:connect_node/1` BIF trap). The read-only
             // state queries below still answer synchronously.
             if let Some(node) = connect_request_node(&envelope.request) {
@@ -544,11 +476,9 @@ fn node_name_of(term: &EtfTerm) -> Option<NodeName> {
 /// Apply a forwarded node-up/down event: update the live-node set and fan the
 /// `{nodeup, Node}` / `{nodedown, Node}` message to each host subscriber.
 ///
-/// This is the C11 convergence: a `SubstrateEvent::NodeUp` / `NodeDown` (the
-/// inbound `NodeSubstrate` contract surface) drives the host's own node-list
-/// view + subscriber fan-out, off the substrate event stream. The bare 2-tuple
-/// form is delivered (the `monitor_nodes/2` info-list form is the emulator
-/// path, served by the scheduler's `apply_nodeup_to_subscribers`).
+/// The host consumes the substrate event stream for its own node-list view and
+/// subscriber fan-out. It delivers the bare two-tuple notification; the
+/// `monitor_nodes/2` info-list form stays on the scheduler's emulator path.
 fn handle_node_event(state: &mut NetKernelState, tx: &mut DreamSubstrateTx, event: SubstrateEvent) {
     let (node, msg_tag) = match event {
         SubstrateEvent::NodeUp(node) => {
@@ -569,10 +499,9 @@ fn handle_node_event(state: &mut NetKernelState, tx: &mut DreamSubstrateTx, even
     // set half-walked (the Tx send only fails on scheduler shutdown anyway).
     let subscribers: Vec<ErlPid> = state.subscribers.iter().cloned().collect();
     for pid in subscribers {
-        // erly's NodeSubstrate::send is the typed send: it crosses the etf
-        // boundary and routes a SendTarget::LocalPid onto HostOp::Send {
-        // LocalPid }, which C2 delivers into the subscriber's mailbox + unparks
-        // it. An Err is a closed HostOp channel (scheduler gone), so stop fanning.
+        // The typed substrate send crosses the ETF boundary and queues an
+        // ordinary local-pid host operation. Stop when scheduler shutdown closes
+        // that channel.
         let message = EtfTerm::Tuple(vec![atom(msg_tag), EtfTerm::Atom(node.clone())]);
         if tx.send(SendTarget::LocalPid(pid), message).is_err() {
             return;
@@ -582,9 +511,7 @@ fn handle_node_event(state: &mut NetKernelState, tx: &mut DreamSubstrateTx, even
 
 /// A decoded `net_kernel` `'$gen_call'` request (the subset the host serves).
 ///
-/// OTP source: `lib/kernel/src/net_kernel.erl` `handle_call` clauses. The
-/// connection-control clauses are not decoded here (see the module doc's
-/// "deferred" note).
+/// OTP source: `lib/kernel/src/net_kernel.erl` `handle_call` clauses.
 enum NetKernelRequest {
     /// `nodename` -> this node's name (`net_kernel.erl:1242`).
     Nodename,
@@ -601,9 +528,9 @@ enum NetKernelRequest {
     /// `longnames` -> the long/short-names boolean (`net_kernel.erl:1239`).
     Longnames,
     /// `{monitor_nodes, Flag}` -> subscribe (`true`) / unsubscribe (`false`)
-    /// the caller for `{nodeup, Node}` / `{nodedown, Node}` host fan-out. (OTP
-    /// routes `monitor_nodes` through the emulator process flag; the host form
-    /// is DREAM's substrate-side subscription -- the C11 capability.)
+    /// the caller for `{nodeup, Node}` / `{nodedown, Node}` host fan-out. OTP
+    /// routes ordinary `monitor_nodes` calls through the emulator process flag;
+    /// this form serves substrate-side subscribers.
     MonitorNodes { flag: bool },
     /// `{is_auth, _Node}` -> `yes` (`net_kernel.erl:1229`). This is the call
     /// `net_adm:ping/1` makes: `gen:call({net_kernel, Node}, '$gen_call',
@@ -695,9 +622,9 @@ fn serve(
         // net_kernel.erl:1242 -- handle_call(nodename, ...) -> State#state.node.
         NetKernelRequest::Nodename => EtfTerm::Atom(config.node_name.clone()),
         // net_kernel.erl:1256 -- handle_call(ticktime, ...) -> T, where T is the
-        // tick time in MILLISECONDS (`State#state.tick#tick.time`). The public
+        // tick time in milliseconds (`State#state.tick#tick.time`). The public
         // `get_net_ticktime/0` wrapper does `ticktime_res(request(ticktime))`,
-        // and `ticktime_res/1` divides by 1000 to yield SECONDS
+        // and `ticktime_res/1` divides by 1000 to yield seconds
         // (`net_kernel.erl:681`). So the gen_server reply must be milliseconds:
         // returning the config value (seconds) unscaled makes `get_net_ticktime`
         // report 0, which crashes `erl -remsh`'s `user_drv:init_remote_shell/3`

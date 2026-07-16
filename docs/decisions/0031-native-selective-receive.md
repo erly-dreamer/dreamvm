@@ -28,10 +28,10 @@ literal: a `Trap` future is `Send + 'static` (`NativeOutcome::Trap`'s
 bound) and cannot borrow the process's `Inbox`, which the table owns and
 `resume_completed_traps` polls under a `&mut proc` borrow.
 
-The consumers that exist are gen_call (reply-ref + monitor-ref), monitors,
-and timers -- all three watch a REF at a fixed tuple position. None needs a
-general predicate, and running a user closure in the scheduler's inbox path
-would be a soundness and fairness hazard.
+The consumers are gen-call (one shared reply and monitor ref), standalone
+monitors, and timers. Each watches a reference at a fixed tuple position. None
+needs a general predicate, and running a user closure in the scheduler's inbox
+path would be a soundness and fairness hazard.
 
 ## Decision
 
