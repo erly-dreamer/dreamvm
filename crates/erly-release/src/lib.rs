@@ -189,3 +189,9 @@ pub use erly_relup::Relup;
 
 /// Re-exported from `erly_app_resource`. Returned by [`ApplicationDir::app`].
 pub use erly_app_resource::App;
+
+/// Re-exported from `erly_config`. Returned by [`Release::sys_config`].
+pub use erly_config::SysConfig;
+
+/// Re-exported from `erly_config`. Returned by [`Release::vm_args`].
+pub use erly_config::VmArgs;

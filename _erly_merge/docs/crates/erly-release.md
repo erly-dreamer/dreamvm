@@ -135,7 +135,9 @@ Source-position errors from the term parser surface as
 Typed accessors compose the ready sibling parsers: `Release::boot`
 (`.boot` ETF via `erly-boot-script`), `Release::script` (`.script`
 source text via `erly-erl-term` + `erly-boot-script::from_term`),
-`Release::relup` (`relup` source text via `erly-relup`), and
+`Release::relup` (`relup` source text via `erly-relup`),
+`Release::sys_config` (`sys.config` term via `erly-config`),
+`Release::vm_args` (`vm.args` flag file via `erly-config`), and
 `ApplicationDir::app` (`<App>.app` source text via
 `erly-app-resource`). Each returns `Option<Result<T, ReleaseError>>`
 -- `None` when the entry is absent, `Some(Ok(_))` on a successful
@@ -143,11 +145,16 @@ parse, `Some(Err(_))` carrying the typed sibling error. The raw
 byte slices remain public for callers that want to parse
 differently or feed the bytes elsewhere.
 
-`sys.config` and `vm.args` parsing is surfaced as raw byte
-slices (`sys.config` is an Erlang proplist file, `vm.args` is
-line-based shell-style args). The typed parser for both,
-`erly-config`, exists as a sibling; wiring typed accessors
-here is a small follow-up (see Known gaps).
+`Release::sys_config` composes `erly_config::parse_sys_config` over
+`sys_config_bytes` (the single-term `[{App, Env}, ...]` proplist file
+read by `application_controller:scan_file/1`); `Release::vm_args`
+composes `erly_config::parse_vm_args` over `vm_args_bytes` (the
+line-based flag file tokenised the way `erlexec.c` reads an
+`-args_file`). Because the walker maps both `sys.config` and
+`sys.config.src` to `sys_config_bytes`, a `.src` file with
+unexpanded `${VAR}` placeholders is not a valid `file:consult/1`
+term and surfaces as `ReleaseError::SysConfig` rather than a
+fabricated value.
 
 ### The `RELEASES` registry surface
 
@@ -237,6 +244,10 @@ impl Release<'_> {
     /// Parse `script_bytes` (source text) via `erly-erl-term` +
     /// `erly-boot-script::from_term`.
     pub fn script(&self) -> Option<Result<BootScript, ReleaseError>>;
+    /// Parse `sys_config_bytes` (single Erlang term) via `erly-config`.
+    pub fn sys_config(&self) -> Option<Result<SysConfig, ReleaseError>>;
+    /// Parse `vm_args_bytes` (line-based flag file) via `erly-config`.
+    pub fn vm_args(&self) -> Option<Result<VmArgs, ReleaseError>>;
 }
 
 pub struct ApplicationDir<'a> {
@@ -309,6 +320,8 @@ pub use erly_beam_format::BeamError;
 pub use erly_boot_script::BootScript;
 pub use erly_relup::Relup;
 pub use erly_app_resource::App;
+pub use erly_config::SysConfig;
+pub use erly_config::VmArgs;
 ```
 
 `ParsedBeam` and `BeamError` are re-exported so callers that want
@@ -316,9 +329,10 @@ to parse the BEAM bytes in `ApplicationDir::beams` do not need a
 direct `erly-beam-format` dependency. `ParsedBeam` is the primary
 entry point for BEAM-chunk analysis; `BeamError` is its error type.
 
-`BootScript`, `Relup`, and `App` are re-exported so callers
-pattern-matching the values returned by the typed accessors
-(`Release::boot` / `Release::script`, `Release::relup`,
+`BootScript`, `Relup`, `App`, `SysConfig`, and `VmArgs` are
+re-exported so callers pattern-matching the values returned by the
+typed accessors (`Release::boot` / `Release::script`,
+`Release::relup`, `Release::sys_config`, `Release::vm_args`,
 `ApplicationDir::app`) can name the types without adding the sibling
 parser crates as direct dependencies.
 
@@ -387,6 +401,12 @@ pub enum ReleaseError {
     /// `ApplicationDir::app` failed; the typed erly-app-resource error
     /// is preserved.
     AppResource { source: erly_app_resource::AppResourceError },
+    /// `Release::sys_config` failed; the typed erly-config error is
+    /// preserved. A `sys.config.src` with unexpanded `${VAR}`
+    /// placeholders is not a valid file:consult/1 term and lands here.
+    SysConfig { source: erly_config::SysConfigError },
+    /// `Release::vm_args` failed; the typed erly-config error is preserved.
+    VmArgs { source: erly_config::VmArgsError },
     /// A filesystem operation in the RELEASES registry reader/writer
     /// failed (read_releases, write_releases, write_releases_atomic,
     /// ensure_releases). The typed io::Error source is preserved so
@@ -459,15 +479,17 @@ but semantically invalid per OTP.
 
 ### Implemented typed accessors
 
-The typed `.boot` / `.script`, `relup`, and `<App>.app` accessors
-are **implemented**, not deferred: `Release::boot`,
-`Release::script`, `Release::relup`, and `ApplicationDir::app`
-compose the ready sibling parsers (`erly-boot-script`,
-`erly-relup`, `erly-app-resource`). Each returns
-`Option<Result<T, ReleaseError>>`. The earlier "mechanical
-follow-up wiring" framing was a weak deferral (no engineering
-blocker); per the scope-and-completeness discipline the wiring is
-done in-release. See the Output shape and Re-exports sections.
+The typed `.boot` / `.script`, `relup`, `<App>.app`,
+`sys.config`, and `vm.args` accessors are **implemented**, not
+deferred: `Release::boot`, `Release::script`, `Release::relup`,
+`ApplicationDir::app`, `Release::sys_config`, and
+`Release::vm_args` compose the ready sibling parsers
+(`erly-boot-script`, `erly-relup`, `erly-app-resource`,
+`erly-config`). Each returns `Option<Result<T, ReleaseError>>`.
+The earlier "mechanical follow-up wiring" framing was a weak
+deferral (no engineering blocker); per the scope-and-completeness
+discipline the wiring is done in-release. See the Output shape and
+Re-exports sections.
 
 ### Deferred (with engineering reason)
 
@@ -481,20 +503,6 @@ done in-release. See the Output shape and Re-exports sections.
 - **Multi-OTP-version real-fixture corpus.** Same constraint
   as `erly-appup`, `erly-relup`, `erly-beam-diff`. v0.1
   ships single-toolchain fixtures.
-
-### Known gaps
-
-- **Typed `sys_config` and `vm_args` accessors.** `erly-config`
-  exists and is ready, parsing both `sys.config` and `vm.args`
-  into typed values. This crate exposes the raw bytes
-  (`sys_config_bytes`, `vm_args_bytes`) and composes sibling
-  parsers for the other release entries (`.boot` via
-  `erly-boot-script`, `relup` via `erly-relup`, `.app` via
-  `erly-app-resource`). Adding `Release::sys_config()` and
-  `Release::vm_args()` accessors that compose `erly-config`
-  would match that pattern; the cost is small (each is a
-  one-line delegation plus a re-export). The gap is
-  inconsistent with the implemented typed-accessors pattern.
 
 ## Definition of done for v0.1
 
@@ -603,10 +611,11 @@ Same-access caveat: a user walking their own release.
   `Term` values for per-`RelApplication`-arity shapes; asserts
   the produced `RelSpec`. Includes `Term::BigInt` charlist
   codepoint coverage (positive in-range and negative rejection).
-- **`tests/accessors.rs`** (7 tests). Round-trips the committed
+- **`tests/accessors.rs`** (11 tests). Round-trips the committed
   fixtures' `.boot` (ETF), `.script` (source text), `relup`, and
-  `<App>.app` slices through the typed accessors; covers the
-  `None` (absent-entry) arms and a typed-parse-error surface.
+  `<App>.app` slices through the typed accessors, plus hand-built
+  tarballs for the `sys.config` and `vm.args` accessors; covers the
+  `None` (absent-entry) arms and typed-parse-error surfaces.
 - **`tests/unit_walk_errors.rs`** (22 tests). Per-`ReleaseError`-
   variant paths from hand-constructed malformed tarballs.
 - **`tests/unit_path_traversal.rs`** (7 tests). Path traversal
@@ -701,15 +710,18 @@ Four load-bearing decisions:
   must keep the input bytes around) but matches the
   `erly-beam-format::ParsedBeam` precedent. An owned
   wrapper lands later if needed.
-- **Raw bytes for `sys.config`, `vm.args`.** The typed
+- **Typed accessors for `sys.config`, `vm.args`.** The typed
   accessors for `.boot`, `.script`, `relup`, and `.app`
-  compose ready sibling parsers. `sys.config` and
-  `vm.args` are exposed as raw byte slices because their
-  typed parser (`erly-config`) landed after this crate's
-  v0.1 scope was set; wiring `Release::sys_config()` and
-  `Release::vm_args()` accessors is a small follow-up
-  (see Known gaps). Callers can compose `erly-config`
-  directly on the raw bytes today.
+  compose ready sibling parsers; `Release::sys_config()` and
+  `Release::vm_args()` complete the set by composing
+  `erly-config` over `sys_config_bytes` / `vm_args_bytes`. The
+  raw byte slices remain public so callers can still parse
+  differently or feed the bytes elsewhere. The walker folds
+  both `sys.config` and `sys.config.src` into
+  `sys_config_bytes`; a `.src` file with unexpanded `${VAR}`
+  placeholders is not a valid `file:consult/1` term and
+  surfaces as `ReleaseError::SysConfig` rather than a
+  fabricated value.
 - **Path-traversal rejection at the parser.** Even though
   this crate never writes to disk, downstream callers
   reasonably treat our exposed paths as filesystem-safe.

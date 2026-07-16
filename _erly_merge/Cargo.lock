@@ -2272,6 +2272,7 @@ dependencies = [
  "erly-appup",
  "erly-beam-format",
  "erly-boot-script",
+ "erly-config",
  "erly-erl-term",
  "erly-etf",
  "erly-relup",

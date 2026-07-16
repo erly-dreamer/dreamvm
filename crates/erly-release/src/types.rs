@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use erly_app_resource::App;
 use erly_appup::ApplicationStartType;
 use erly_boot_script::BootScript;
+use erly_config::{SysConfig, VmArgs};
 use erly_relup::Relup;
 use erly_symbols::Atom;
 
@@ -126,6 +127,48 @@ impl Release<'_> {
             let term = erly_erl_term::parse_term(bytes)
                 .map_err(|source| ReleaseError::SourceParse { source })?;
             erly_boot_script::from_term(term).map_err(|source| ReleaseError::BootScript { source })
+        })
+    }
+
+    /// Parse the runtime configuration (`sys.config`) into a typed
+    /// [`SysConfig`], if present.
+    ///
+    /// Returns `None` when the release has no `sys.config` (or `sys.config.src`)
+    /// entry.  When present, the raw [`Self::sys_config_bytes`] are parsed via
+    /// [`erly_config::parse_sys_config`] -- `sys.config` is a single
+    /// period-terminated Erlang term (`[{App, [{Key, Val}, ...]}, ...]`) read by
+    /// OTP's `application_controller:scan_file/1`.  Parse failures surface as
+    /// [`ReleaseError::SysConfig`] carrying the typed `erly-config` error.
+    ///
+    /// The walker maps both `sys.config` and `sys.config.src` to
+    /// [`Self::sys_config_bytes`]; a `.src` file whose `${VAR}` placeholders are
+    /// not yet expanded is not a valid `file:consult/1` term and surfaces as a
+    /// parse error rather than a fabricated value.
+    ///
+    /// The parse runs on each call; callers that need the value repeatedly
+    /// should cache the result themselves.
+    pub fn sys_config(&self) -> Option<Result<SysConfig, ReleaseError>> {
+        self.sys_config_bytes.map(|bytes| {
+            erly_config::parse_sys_config(bytes)
+                .map_err(|source| ReleaseError::SysConfig { source })
+        })
+    }
+
+    /// Parse the VM startup flags (`vm.args`) into a typed [`VmArgs`], if
+    /// present.
+    ///
+    /// Returns `None` when the release has no `vm.args` entry.  When present,
+    /// the raw [`Self::vm_args_bytes`] are parsed via
+    /// [`erly_config::parse_vm_args`] -- `vm.args` is a line-oriented flag file
+    /// tokenised the way `erts/etc/common/erlexec.c` reads an `-args_file`.
+    /// Parse failures surface as [`ReleaseError::VmArgs`] carrying the typed
+    /// `erly-config` error.
+    ///
+    /// The parse runs on each call; callers that need the value repeatedly
+    /// should cache the result themselves.
+    pub fn vm_args(&self) -> Option<Result<VmArgs, ReleaseError>> {
+        self.vm_args_bytes.map(|bytes| {
+            erly_config::parse_vm_args(bytes).map_err(|source| ReleaseError::VmArgs { source })
         })
     }
 }

@@ -234,6 +234,37 @@ pub enum ReleaseError {
         source: erly_app_resource::AppResourceError,
     },
 
+    /// The typed [`crate::Release::sys_config`] accessor failed to parse the
+    /// `sys.config` bytes via `erly-config`.
+    ///
+    /// The typed [`erly_config::SysConfigError`] is preserved so callers can
+    /// inspect the structured failure (term parse, empty file, trailing term,
+    /// bad shape) without string-parsing the message.
+    ///
+    /// A `sys.config.src` entry occupies the same `sys_config_bytes` slot; if
+    /// it still contains unexpanded `${VAR}` placeholders (OTP expands these at
+    /// boot via `RELEASE_*` env substitution) it is not a valid `file:consult/1`
+    /// term and surfaces here as a parse error rather than a fabricated value.
+    #[error("sys.config parse failed: {source}")]
+    SysConfig {
+        /// The structured `sys.config` error.
+        #[source]
+        source: erly_config::SysConfigError,
+    },
+
+    /// The typed [`crate::Release::vm_args`] accessor failed to parse the
+    /// `vm.args` bytes via `erly-config`.
+    ///
+    /// The typed [`erly_config::VmArgsError`] is preserved so callers can
+    /// inspect the structured failure (invalid UTF-8, malformed flag) without
+    /// string-parsing the message.
+    #[error("vm.args parse failed: {source}")]
+    VmArgs {
+        /// The structured `vm.args` error.
+        #[source]
+        source: erly_config::VmArgsError,
+    },
+
     /// A filesystem operation in the `RELEASES` registry reader / writer
     /// failed (`read_releases`, `write_releases`, `write_releases_atomic`,
     /// `ensure_releases`).

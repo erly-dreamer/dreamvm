@@ -8,8 +8,10 @@ description = "Walker over OTP release artefacts plus RELEASES-registry reader/w
 
 # Layer 3: release walker (see crates/xtask/src/main.rs::layer_map).
 # Depends on erly-symbols (identity types), erly-etf (Term), erly-beam-format
-# (re-exported ParsedBeam), and erly-appup (re-exported ApplicationStartType).
-# Same-layer DAGs per ADR 0009; all four upstream crates are layer 1-3.
+# (re-exported ParsedBeam), erly-appup (re-exported ApplicationStartType), and
+# erly-config (typed sys.config / vm.args parsers behind the sys_config() /
+# vm_args() accessors). Same-layer DAGs per ADR 0009; erly-config is layer 3,
+# the rest are layer 1-3.
 # Sans-io core per ADR 0002: flate2 and tar are pure-data crates (no I/O of
 # their own); ADR 0002 bans async runtimes at this tier, not synchronous
 # std::fs, so the RELEASES registry carries a thin std::fs edge over its
@@ -26,6 +28,7 @@ erly-erl-term = { path = "../erly-erl-term" }
 erly-boot-script = { path = "../erly-boot-script" }
 erly-relup = { path = "../erly-relup" }
 erly-app-resource = { path = "../erly-app-resource" }
+erly-config = { path = "../erly-config" }
 # Default features: miniz_oxide pure-Rust backend, no system libz.
 flate2 = { workspace = true }
 tar = { workspace = true }
