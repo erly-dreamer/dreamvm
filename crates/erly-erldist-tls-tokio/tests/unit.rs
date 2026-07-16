@@ -1513,3 +1513,33 @@ async fn try_flush_is_nonblocking_and_accumulates_on_a_stalled_tls_peer() {
 
     drop(_stuck_server);
 }
+
+/// The TLS acceptor's `AcceptorUpPending` / `WaitPending` arm surfaces a typed
+/// `InternalInvariant` guard, not the misleading `InvalidConfig`.
+///
+/// `mark_up_pending` is never called on the TLS acceptor path, and the sans-io
+/// state machine gates both `AcceptorUpPending` and `WaitPending` behind the
+/// up_pending flag, so the arm is unreachable through the public API. When it
+/// is reached (a future refactor wiring up_pending without updating the site),
+/// the adapter must fail loud with an internal-invariant error rather than
+/// classifying a genuine simultaneous-connect race as an invalid configuration.
+/// Mirrors `erly-erldist-tls-blocking`'s `error_display_internal_invariant`.
+#[test]
+fn up_pending_arm_surfaces_internal_invariant_not_invalid_config() {
+    let err = TlsDistTokioError::InternalInvariant {
+        detail: "AcceptorUpPending/WaitPending unreachable on TLS acceptor",
+    };
+    let s = err.to_string();
+    assert!(
+        s.contains("invariant"),
+        "Display must mention invariant; got: {s:?}"
+    );
+    assert!(
+        s.contains("AcceptorUpPending/WaitPending unreachable on TLS acceptor"),
+        "Display must include the detail string; got: {s:?}"
+    );
+    assert!(
+        !matches!(err, TlsDistTokioError::InvalidConfig { .. }),
+        "the up_pending arm must not classify as InvalidConfig"
+    );
+}

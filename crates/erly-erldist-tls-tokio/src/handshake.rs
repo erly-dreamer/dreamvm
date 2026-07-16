@@ -447,12 +447,14 @@ pub(crate) async fn run_acceptor_dist_handshake(
             HandshakeEvent::CookieEncodingError { .. } => {
                 unreachable!("CookieEncodingError cannot fire from AwaitingName")
             }
-            HandshakeEvent::AcceptorUpPending { .. } => {
-                unreachable!("AcceptorUpPending cannot fire on this acceptor path")
-            }
-            HandshakeEvent::WaitPending { .. } => {
-                unreachable!("WaitPending cannot fire from AwaitingName")
-            }
+            HandshakeEvent::AcceptorUpPending { .. } => unreachable!(
+                "AcceptorUpPending cannot fire on this acceptor path; \
+                 mark_up_pending is not called in run_acceptor_dist_handshake"
+            ),
+            HandshakeEvent::WaitPending { .. } => unreachable!(
+                "WaitPending cannot fire from AwaitingName; \
+                 only emitted after challenge_reply on the up_pending path"
+            ),
             // F-0001: DynamicPeerName fires from AwaitingName when the
             // initiator sets DFLAG_NAME_ME. The SM pauses in
             // AwaitingDynamicNameAssignment until assign_dynamic_peer is
@@ -526,12 +528,22 @@ pub(crate) async fn run_acceptor_dist_handshake(
                 | HandshakeEvent::ChallengeReplyMismatch { .. }
                 | HandshakeEvent::CookieEncodingError { .. }
                 | HandshakeEvent::FlagNegotiationFailed { .. } => {}
+                // AcceptorUpPending / WaitPending: unreachable on the TLS
+                // acceptor path because run_acceptor_dist_handshake never
+                // calls mark_up_pending, and the sans-io machine gates both
+                // events behind the up_pending flag (erly-erldist
+                // handshake.rs continue_acceptor_after_name / challenge_reply).
+                // A silent drop here would cause an indistinguishable hang if a
+                // future refactor wired up_pending without updating this site.
+                // Surface a typed error so the failure is loud and diagnosable
+                // rather than misclassified as an InvalidConfig. Mirrors the
+                // blocking sibling erly-erldist-tls-blocking.
                 HandshakeEvent::AcceptorUpPending { .. } | HandshakeEvent::WaitPending { .. } => {
-                    return Err(TlsDistTokioError::InvalidConfig {
-                        reason: "AcceptorUpPending / WaitPending (simultaneous-connect \
-                                 coordination) is not yet implemented on the TLS acceptor; \
-                                 matches the documented limitation in the scope doc (Deferred). \
-                                 See docs/crates/erly-erldist-tls-tokio.md.",
+                    return Err(TlsDistTokioError::InternalInvariant {
+                        detail: "AcceptorUpPending/WaitPending unreachable on TLS acceptor; \
+                                 up_pending is not wired into run_acceptor_dist_handshake. \
+                                 If this fires, the acceptor's pending-resolution path \
+                                 needs to be implemented (see erly-erldist-tokio for the pattern).",
                     });
                 }
                 // F-0001: same as above -- assign_dynamic_peer must be called

@@ -254,6 +254,8 @@ pub enum TlsDistTokioError {
     PeerAbortedAlive,
     BadAliveReply { got: Vec<u8> },
     DynamicPeerNameNotAllowed,
+    // Handshake wiring invariant violated; signals a bug in the adapter.
+    InternalInvariant { detail: &'static str },
 }
 ```
 
@@ -313,20 +315,31 @@ from a dedicated task.
 - **Acceptor `up_pending` (simultaneous-connect coordination).** (ADR 0015)
   OTP's acceptor enters a coordination phase when a simultaneous
   connection arrives: `mark_pending`'s `up_pending` arm
-  (`dist_util.erl:344-359`) calls `do_alive` (`dist_util.erl:383-388`),
+  (`dist_util.erl:344-359`) calls `do_alive` (`dist_util.erl:383`),
   which sends `"alive"` and waits for the initiator's `true`/`false`
   reply before resolving which connection wins, then `wait_pending`
-  (`dist_util.erl:373-381`) waits for the old connection to die. The TLS
-  acceptor in `run_acceptor_dist_handshake` does not call `mark_pending`,
-  so `AcceptorUpPending` and `WaitPending` events can fire if the
-  sans-io state machine enters that path; the adapter currently returns
-  `InvalidConfig` for those events rather than completing the
-  coordination. Impact: in a genuine simultaneous-connect race over TLS
-  the acceptor skips the OTP coordination phase; the existing "ok" +
-  challenge path runs instead, potentially admitting a duplicate
-  connection where OTP would have entered `up_pending`. The same
-  limitation exists in the blocking sibling
-  (`erly-erldist-tls-blocking`).
+  (`dist_util.erl:373`, invoked from `handshake_other_started` at
+  `dist_util.erl:238`) waits for the old connection to die. The TLS acceptor in
+  `run_acceptor_dist_handshake` never calls `mark_up_pending`, and the
+  sans-io state machine gates both `AcceptorUpPending` and `WaitPending`
+  behind that flag (`erly-erldist` `continue_acceptor_after_name` /
+  `challenge_reply`), so neither event can fire on the TLS acceptor path.
+  The handshake driver treats the arm as an unreachable internal-invariant
+  guard: if it ever fires (a future refactor wiring up_pending without
+  updating the site) the adapter surfaces a typed
+  `InternalInvariant` error rather than misclassifying it as
+  `InvalidConfig` or completing a fabricated coordination. Impact: the TLS
+  acceptor does not offer the OTP simultaneous-connect coordination phase;
+  a genuine race runs the standard "ok" + challenge path instead,
+  potentially admitting a duplicate connection where OTP would have entered
+  `up_pending`. Full coordination remains deferred consistently with the
+  blocking sibling (`erly-erldist-tls-blocking`), which surfaces the same
+  `InternalInvariant` guard; the plaintext siblings
+  (`erly-erldist-tokio` / `erly-erldist-blocking`) wire it fully via an
+  accept predicate + `wait_pending_resolver`. Wiring it into the TLS
+  acceptors is a paired change across both TLS siblings (the crate's
+  sibling-equivalence DoD), tracked as a dedicated task rather than a
+  one-sided tokio addition.
 
 ## Definition of done
 
