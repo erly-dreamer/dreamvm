@@ -601,7 +601,7 @@ impl Scheduler {
     }
 
     fn taskless_queue_limit_reached(
-        &mut self,
+        &self,
         pid: &ErlPid,
         kind: dreamvm_process::PendingWorkKind,
     ) -> Option<dreamvm_process::PendingWorkLimit> {

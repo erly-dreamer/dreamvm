@@ -46,6 +46,7 @@
 //! reverse lookup `id_to_name`). See `register.c::erts_register_name` for
 //! the `am_registered_name` guard.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1584,7 +1585,7 @@ pub struct ProcessTable {
     /// Pending-work defaults shared by every table shard in this VM.
     pending_work_defaults: Arc<PendingWorkDefaultsStore>,
     /// Scheduler-local read cache for the rarely changed pending-work defaults.
-    pending_work_defaults_cache: PendingWorkDefaultsCache,
+    pending_work_defaults_cache: Cell<PendingWorkDefaultsCache>,
     /// Pending wakeups accumulated by process BIF shims and monitor notifications.
     ///
     /// Signal-triggered and message-arrival wakeups share this buffer.
@@ -2107,7 +2108,7 @@ impl ProcessTable {
             atom_table,
             spawn_defaults,
             pending_work_defaults,
-            pending_work_defaults_cache: PendingWorkDefaultsCache::default(),
+            pending_work_defaults_cache: Cell::new(PendingWorkDefaultsCache::default()),
             pending_wakeups: Vec::new(),
             pending_fiber_apply_cancels: Vec::new(),
             os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new()),
@@ -2222,7 +2223,7 @@ impl ProcessTable {
             atom_table,
             spawn_defaults,
             pending_work_defaults,
-            pending_work_defaults_cache: PendingWorkDefaultsCache::default(),
+            pending_work_defaults_cache: Cell::new(PendingWorkDefaultsCache::default()),
             pending_wakeups: Vec::new(),
             pending_fiber_apply_cancels: Vec::new(),
             os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new()),
@@ -3176,13 +3177,13 @@ impl ProcessTable {
     /// lookup is needed only when this pid actually carries local constraints.
     #[must_use]
     pub fn effective_pending_work_limit(
-        &mut self,
+        &self,
         pid: &ErlPid,
         kind: PendingWorkKind,
     ) -> Option<PendingWorkLimit> {
         let defaults = self
             .pending_work_defaults
-            .get_cached(&mut self.pending_work_defaults_cache);
+            .get_cached(&self.pending_work_defaults_cache);
         let inherited = match kind {
             PendingWorkKind::PendingMessages => defaults.pending_messages(),
             PendingWorkKind::PendingSignals => defaults.pending_signals(),

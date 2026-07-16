@@ -1,5 +1,6 @@
 //! Checked pending-work limits for one VM and its processes.
 
+use std::cell::Cell;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Mutex;
@@ -213,9 +214,9 @@ pub struct PendingWorkDefaultsStore {
 
 /// One process-table shard's cached view of the VM-wide defaults.
 ///
-/// A table is scheduler-owned, so this cache needs no synchronization of its
-/// own. The shared store's generation tells the table when it must refresh the
-/// `ArcSwap` snapshot.
+/// A table is scheduler-owned, so a [`Cell`] can update this cache without
+/// making read-only table queries require exclusive access. The shared store's
+/// generation tells the table when it must refresh the `ArcSwap` snapshot.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PendingWorkDefaultsCache {
     generation: u64,
@@ -254,10 +255,11 @@ impl PendingWorkDefaultsStore {
     /// but change only through rare configuration writes. The generation load
     /// keeps that common read to one atomic and a copied 16-byte value; an
     /// `ArcSwap` guard is acquired only after a write invalidates the cache.
-    pub(crate) fn get_cached(&self, cache: &mut PendingWorkDefaultsCache) -> PendingWorkLimits {
+    pub(crate) fn get_cached(&self, cache: &Cell<PendingWorkDefaultsCache>) -> PendingWorkLimits {
         let generation = self.generation.load(Ordering::Acquire);
-        if cache.generation == generation {
-            return cache.limits;
+        let cached = cache.get();
+        if cached.generation == generation {
+            return cached.limits;
         }
 
         loop {
@@ -265,8 +267,10 @@ impl PendingWorkDefaultsStore {
             let limits = **self.current.load();
             let after = self.generation.load(Ordering::Acquire);
             if before == after {
-                cache.generation = after;
-                cache.limits = limits;
+                cache.set(PendingWorkDefaultsCache {
+                    generation: after,
+                    limits,
+                });
                 return limits;
             }
         }
@@ -365,9 +369,9 @@ mod tests {
     #[test]
     fn table_cache_refreshes_after_each_defaults_write() {
         let store = PendingWorkDefaultsStore::new();
-        let mut cache = PendingWorkDefaultsCache::default();
+        let cache = Cell::new(PendingWorkDefaultsCache::default());
 
-        assert!(store.get_cached(&mut cache).is_empty());
+        assert!(store.get_cached(&cache).is_empty());
 
         let message_limit = limit(10);
         let signal_limit = limit(20);
@@ -376,12 +380,12 @@ mod tests {
                 .with_pending_messages(message_limit)
                 .with_pending_signals(signal_limit),
         );
-        let after_set = store.get_cached(&mut cache);
+        let after_set = store.get_cached(&cache);
         assert_eq!(after_set.pending_messages(), Some(message_limit));
         assert_eq!(after_set.pending_signals(), Some(signal_limit));
 
         store.set_limit(PendingWorkKind::PendingMessages, None);
-        let after_update = store.get_cached(&mut cache);
+        let after_update = store.get_cached(&cache);
         assert_eq!(after_update.pending_messages(), None);
         assert_eq!(after_update.pending_signals(), Some(signal_limit));
     }
