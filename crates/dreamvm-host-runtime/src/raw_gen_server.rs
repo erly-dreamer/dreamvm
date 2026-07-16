@@ -185,20 +185,20 @@ impl<'a> Context<'a> {
         })
     }
 
-    /// Queue a scan for the local scheduler process using the most memory.
+    /// Queue a node-wide scan for the live process using the most memory.
     ///
     /// The result arrives in this service's mailbox as `{Tag, {Pid, Bytes}}`.
-    /// If this scheduler's process table is empty, the second element is
-    /// `undefined`. The scan never blocks the callback waiting for the
-    /// scheduler. This narrow effect is private to DREAM's monitoring service.
+    /// If the VM's process snapshot is empty, the second element is
+    /// `undefined`. The scan never blocks the callback waiting for scheduler
+    /// owners. This narrow effect is private to DREAM's monitoring service.
     #[cfg(feature = "beam")]
-    pub(crate) fn request_largest_local_process_memory(
+    pub(crate) fn request_largest_process_memory(
         &mut self,
         tag: EtfTerm,
     ) -> Result<(), EffectError> {
         let tag = dreamvm_etf::etf_to_dream(&tag, self.atom_table)
             .map_err(|error| EffectError::TermConversion(error.into()))?;
-        self.queue(HostOp::LargestLocalProcessMemory {
+        self.queue(HostOp::LargestProcessMemory {
             requester: self.service_pid.clone(),
             tag: OffHeapTerm::detach(&tag),
         })

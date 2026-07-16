@@ -562,7 +562,7 @@ impl MemState {
             self.finish_collection(atom_term("undefined"), context)
         } else {
             if context
-                .request_largest_local_process_memory(atom_term("$dreamvm_os_mon_largest_process"))
+                .request_largest_process_memory(atom_term("$dreamvm_os_mon_largest_process"))
                 .is_err()
             {
                 return self.finish_collection(atom_term("undefined"), context);

@@ -7665,6 +7665,14 @@ impl ProcessTable {
         Arc::clone(&self.live_set)
     }
 
+    /// Snapshot every live local pid in node process-table order.
+    ///
+    /// The returned pids remain addresses, not lifecycle leases. Callers must
+    /// tolerate a process exiting before its later owner-routed query runs.
+    pub fn live_pids(&self) -> Vec<ErlPid> {
+        self.live_set.snapshot()
+    }
+
     /// Replace this table's live-set handle with a shared one.
     ///
     /// Called once at sibling construction, before any BEAM code runs, so the

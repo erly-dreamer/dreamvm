@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 
 use erly_symbols::{Atom, NodeName, Pid};
 
+use crate::{HostOp, HostOpSender, SendDest};
+
 /// Completion channel for a scheduler-owned query.
 ///
 /// Public only because it travels in [`SubstrateQuery`]. Application code uses
@@ -62,6 +64,131 @@ impl<T> From<tokio::sync::oneshot::Sender<T>> for QueryReply<T> {
 #[derive(Debug)]
 pub struct MemoryQueryAggregation {
     state: Mutex<MemoryQueryAggregationState>,
+}
+
+/// Shared completion state for `memsup`'s node-wide largest-process sample.
+///
+/// Public only because scheduler owners exchange it through
+/// [`SubstrateQuery::LargestProcessMemoryPart`]. The final contribution queues
+/// an ordinary message to the native `memsup` service; no scheduler waits for
+/// another scheduler or for the hosted callback.
+#[doc(hidden)]
+pub struct LargestProcessMemoryAggregation {
+    state: Mutex<LargestProcessMemoryAggregationState>,
+}
+
+struct LargestProcessMemoryAggregationState {
+    remaining: usize,
+    largest: Option<(Pid, usize)>,
+    requester: Pid,
+    tag: dreamvm_term::OffHeapTerm,
+    completion: Option<HostOpSender>,
+}
+
+impl std::fmt::Debug for LargestProcessMemoryAggregation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LargestProcessMemoryAggregation")
+            .finish_non_exhaustive()
+    }
+}
+
+impl LargestProcessMemoryAggregation {
+    /// Start an aggregation with one owner-routed lookup per snapshotted pid.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new(
+        process_count: usize,
+        requester: Pid,
+        tag: dreamvm_term::OffHeapTerm,
+        completion: HostOpSender,
+    ) -> Self {
+        Self {
+            state: Mutex::new(LargestProcessMemoryAggregationState {
+                remaining: process_count,
+                largest: None,
+                requester,
+                tag,
+                completion: Some(completion),
+            }),
+        }
+    }
+
+    /// Complete an empty snapshot, or leave a non-empty one pending.
+    #[doc(hidden)]
+    pub fn finish_if_empty(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("largest-process query aggregation poisoned");
+        if state.remaining == 0 {
+            Self::finish(&mut state);
+        }
+    }
+
+    /// Add one process's owner-read memory value.
+    ///
+    /// `None` means the snapshotted process exited before its query reached the
+    /// owner. Equal sizes use the lower pid, matching OTP's first-winner scan
+    /// over process-table order.
+    #[doc(hidden)]
+    pub fn contribute(&self, pid: Pid, bytes: Option<usize>) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("largest-process query aggregation poisoned");
+        if state.completion.is_none() || state.remaining == 0 {
+            return;
+        }
+        if let Some(bytes) = bytes {
+            let replace = state
+                .largest
+                .as_ref()
+                .is_none_or(|(current_pid, current_bytes)| {
+                    bytes > *current_bytes
+                        || (bytes == *current_bytes
+                            && (pid.id(), pid.serial()) < (current_pid.id(), current_pid.serial()))
+                });
+            if replace {
+                state.largest = Some((pid, bytes));
+            }
+        }
+        state.remaining -= 1;
+        if state.remaining == 0 {
+            Self::finish(&mut state);
+        }
+    }
+
+    /// Abort when an owning scheduler can no longer accept its lookup.
+    #[doc(hidden)]
+    pub fn fail(&self) {
+        self.state
+            .lock()
+            .expect("largest-process query aggregation poisoned")
+            .completion
+            .take();
+    }
+
+    fn finish(state: &mut LargestProcessMemoryAggregationState) {
+        let Some(completion) = state.completion.take() else {
+            return;
+        };
+        let largest = state.largest.take().map_or_else(
+            || dreamvm_term::Term::atom(Atom::known("undefined")),
+            |(pid, bytes)| {
+                dreamvm_term::Term::tuple2(
+                    dreamvm_term::Term::pid(dreamvm_term::Pid::new(pid)),
+                    dreamvm_term::Term::int(i64::try_from(bytes).unwrap_or(i64::MAX)),
+                )
+            },
+        );
+        let message = dreamvm_term::Term::tuple2(state.tag.clone().into_term(), largest);
+        let requester = state.requester.clone();
+        let _ = completion.send(HostOp::Send {
+            from: requester.clone(),
+            dest: SendDest::LocalPid(requester),
+            msg: dreamvm_term::OffHeapTerm::detach(&message),
+        });
+    }
 }
 
 /// Shared completion state for a node-wide process-list query.
@@ -754,6 +881,20 @@ pub enum SubstrateQuery {
         /// Shared aggregate completed by the last scheduler to contribute.
         aggregation: Arc<MemoryQueryAggregation>,
     },
+
+    /// Read one snapshotted process's memory from its current owner for a
+    /// node-wide `memsup` reduction.
+    ///
+    /// This is pid-targeted so the ordinary query router follows migration and
+    /// buffers the request while a handoff is in flight. Host code should never
+    /// construct it directly.
+    #[doc(hidden)]
+    LargestProcessMemoryPart {
+        /// The snapshotted process to read.
+        pid: Pid,
+        /// Shared aggregate completed by the final pid lookup.
+        aggregation: Arc<LargestProcessMemoryAggregation>,
+    },
 }
 
 impl SubstrateQuery {
@@ -768,7 +909,8 @@ impl SubstrateQuery {
         match self {
             Self::IsProcessAlive { pid, .. }
             | Self::ProcessSummary { pid, .. }
-            | Self::KillProcess { pid, .. } => Some(pid),
+            | Self::KillProcess { pid, .. }
+            | Self::LargestProcessMemoryPart { pid, .. } => Some(pid),
             Self::Whereis { .. }
             | Self::BreakInfo { .. }
             | Self::ProcessKillerList { .. }
@@ -945,4 +1087,64 @@ pub(crate) fn query_memory(tx: &Sender<SubstrateQuery>) -> dreamvm_bif_traits::M
         total_heap_words: 0,
         total_message_queue_len: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pid(id: u32) -> Pid {
+        Pid::new(Atom::known("nonode@nohost"), id, 0, 0)
+    }
+
+    #[test]
+    fn largest_process_reduction_waits_for_every_lookup_and_uses_node_order_on_ties() {
+        let requester = pid(1);
+        let tag = dreamvm_term::Term::atom(Atom::known("sample"));
+        let (tx, rx) = channel();
+        let aggregation = LargestProcessMemoryAggregation::new(
+            3,
+            requester.clone(),
+            dreamvm_term::OffHeapTerm::detach(&tag),
+            HostOpSender::without_wake(tx),
+        );
+
+        aggregation.contribute(pid(9), Some(4096));
+        aggregation.contribute(pid(7), None);
+        assert!(rx.try_recv().is_err(), "partial reductions must not reply");
+        aggregation.contribute(pid(3), Some(4096));
+
+        let HostOp::Send { from, dest, msg } =
+            rx.recv().expect("final contribution queues the result")
+        else {
+            panic!("largest-process reduction queued the wrong host operation");
+        };
+        assert_eq!(from, requester);
+        assert_eq!(dest, SendDest::LocalPid(requester));
+        assert_eq!(
+            msg.into_term(),
+            dreamvm_term::Term::tuple2(
+                tag,
+                dreamvm_term::Term::tuple2(
+                    dreamvm_term::Term::pid(dreamvm_term::Pid::new(pid(3))),
+                    dreamvm_term::Term::int(4096),
+                ),
+            )
+        );
+    }
+
+    #[test]
+    fn failed_largest_process_reduction_never_publishes_a_partial_answer() {
+        let (tx, rx) = channel();
+        let aggregation = LargestProcessMemoryAggregation::new(
+            2,
+            pid(1),
+            dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::atom(Atom::known("sample"))),
+            HostOpSender::without_wake(tx),
+        );
+        aggregation.contribute(pid(2), Some(1024));
+        aggregation.fail();
+        aggregation.contribute(pid(3), Some(2048));
+        assert!(rx.try_recv().is_err());
+    }
 }

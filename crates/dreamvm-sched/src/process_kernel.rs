@@ -13,8 +13,9 @@ use dreamvm_error::MailboxAwait;
 use dreamvm_fiber::{Desire, FiberFuture, Resume};
 #[cfg(feature = "beam")]
 use dreamvm_node_substrate::{
-    BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, MemoryQueryAggregation,
-    ProcessListQueryAggregation, SystemInfoQueryAggregation, SystemInfoShared,
+    BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, LargestProcessMemoryAggregation,
+    MemoryQueryAggregation, ProcessListQueryAggregation, SystemInfoQueryAggregation,
+    SystemInfoShared,
 };
 use dreamvm_node_substrate::{
     EvalHandle, EvalPending, HostMonitorTarget, HostOp, LiveNodeIdentity, ProcessEffectError,
@@ -549,6 +550,60 @@ impl ProcessKernel {
                 notify.notify_one();
             }
         }
+    }
+
+    /// Snapshot the VM's live pids and route one memory lookup to each current
+    /// owner for `memsup`'s largest-process reduction.
+    ///
+    /// Pid-targeted queries reuse the ordinary migration route. A lookup sent
+    /// during a handoff is forwarded by the old owner or buffered by the new
+    /// owner until installation, so a process cannot disappear merely because
+    /// it moved between scheduler tables. Exits after the snapshot contribute
+    /// `None`, matching OTP's `processes()` followed by `process_info/2` scan.
+    #[cfg(feature = "beam")]
+    pub(crate) fn fanout_largest_process_memory(
+        &self,
+        requester: ErlPid,
+        tag: OffHeapTerm,
+    ) -> bool {
+        let Some(router) = &self.query_router else {
+            return false;
+        };
+        let pids = self.table.live_pids();
+        let aggregation = Arc::new(LargestProcessMemoryAggregation::new(
+            pids.len(),
+            requester,
+            tag,
+            self.host_op_sender(),
+        ));
+        if pids.is_empty() {
+            aggregation.finish_if_empty();
+            return true;
+        }
+        for pid in pids {
+            let Some(home) = self.table.resolve_home(&pid) else {
+                aggregation.fail();
+                return true;
+            };
+            let Some(sender) = router.senders.get(home) else {
+                aggregation.fail();
+                return true;
+            };
+            if sender
+                .send(SubstrateQuery::LargestProcessMemoryPart {
+                    pid,
+                    aggregation: Arc::clone(&aggregation),
+                })
+                .is_err()
+            {
+                aggregation.fail();
+                return true;
+            }
+            if let Some(notify) = router.notifies.get(home) {
+                notify.notify_one();
+            }
+        }
+        true
     }
 
     /// Fan a node-wide process break-info or killer-list read out to every
@@ -1167,7 +1222,7 @@ impl ProcessKernel {
                 self.send(from, SendDest::LocalPid(to), msg.into_term())
             }
             HostOp::Send { from, dest, msg } => self.send(from, dest, msg.into_term()),
-            HostOp::LargestLocalProcessMemory { requester, tag } => {
+            HostOp::LargestProcessMemory { requester, tag } => {
                 let message = self.largest_local_process_memory_message(tag.into_term());
                 self.send(requester.clone(), SendDest::LocalPid(requester), message);
             }
@@ -1544,25 +1599,31 @@ impl ProcessKernel {
     }
 
     pub(crate) fn largest_local_process_memory_message(&self, tag: Term) -> Term {
-        let largest = self
-            .table
+        let largest = self.largest_local_process_memory().map_or_else(
+            || Term::atom(erly_symbols::Atom::known("undefined")),
+            |(pid, bytes)| {
+                Term::tuple2(
+                    Term::pid(DreamPid::new(pid)),
+                    Term::int(i64::try_from(bytes).unwrap_or(i64::MAX)),
+                )
+            },
+        );
+        Term::tuple2(tag, largest)
+    }
+
+    pub(crate) fn largest_local_process_memory(&self) -> Option<(ErlPid, usize)> {
+        self.table
             .iter_pids()
             .filter_map(|pid| {
                 self.table
                     .get(&pid)
                     .map(|process| (pid, process.memory_bytes()))
             })
-            .max_by_key(|(_, bytes)| *bytes)
-            .map_or_else(
-                || Term::atom(erly_symbols::Atom::known("undefined")),
-                |(pid, bytes)| {
-                    Term::tuple2(
-                        Term::pid(DreamPid::new(pid)),
-                        Term::int(i64::try_from(bytes).unwrap_or(i64::MAX)),
-                    )
-                },
-            );
-        Term::tuple2(tag, largest)
+            .max_by(|(left_pid, left_bytes), (right_pid, right_bytes)| {
+                left_bytes.cmp(right_bytes).then_with(|| {
+                    (right_pid.id(), right_pid.serial()).cmp(&(left_pid.id(), left_pid.serial()))
+                })
+            })
     }
 
     fn send(&mut self, from: ErlPid, dest: SendDest, msg: Term) {
@@ -1612,6 +1673,10 @@ impl ProcessKernel {
                 }
                 SubstrateQuery::MemoryPart { aggregation } => {
                     aggregation.contribute(self.table.memory_stats());
+                }
+                SubstrateQuery::LargestProcessMemoryPart { pid, aggregation } => {
+                    let bytes = self.table.get(&pid).map(|process| process.memory_bytes());
+                    aggregation.contribute(pid, bytes);
                 }
                 SubstrateQuery::KillProcess { pid, reply } => {
                     let alive = self.table.is_alive(&pid);

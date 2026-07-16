@@ -35,7 +35,7 @@
 %%   disksup.erl   get_disk_data/0 ({Id, KiBTotal, Capacity})
 -module(os_mon_callback_probe).
 
--export([run/0]).
+-export([run/0, largest_process_across_schedulers/0]).
 
 run() ->
     %% Configuration is application-owned even though collection is native.
@@ -270,6 +270,101 @@ run() ->
         system_mem => SystemMem
     },
     ok.
+
+%% A real two-scheduler regression for memsup's node-wide worst-process scan.
+%%
+%% The native memsup worker is installed on scheduler 1. These workers first
+%% spread through ordinary scheduler balancing. We prefer workers observed on
+%% scheduler 2, then grow candidates one at a time until one finishes there and
+%% immediately parks with a receive timer. Failed candidates exit before the
+%% next attempt, keeping the fixture's memory use bounded. The remaining
+%% scheduler-2 candidate is deliberately large enough to dominate the sample.
+largest_process_across_schedulers() ->
+    2 = erlang:system_info(schedulers),
+    2 = erlang:system_info(schedulers_online),
+    %% Finish the startup collection before creating the dominant process.
+    {_, _, _} = memsup:get_memory_data(),
+    Parent = self(),
+    Workers = [spawn(fun() -> placement_worker(Parent) end)
+               || _ <- lists:seq(1, 24)],
+    Ready = collect_ready(length(Workers), []),
+    Scheduler2 = [Entry || Entry = {_, 2} <- Ready],
+    Other = [Entry || Entry = {_, SchedulerId} <- Ready, SchedulerId =/= 2],
+    {WorstPid, WorstBytes} = grow_remote_candidate(Scheduler2 ++ Other, 200000),
+    memsup ! time_to_collect,
+    ok = wait_for_worst_process(WorstPid, WorstBytes, 400),
+    lists:foreach(fun(Pid) -> Pid ! stop end, Workers),
+    ok.
+
+placement_worker(Parent) ->
+    spin(50000),
+    Parent ! {placement_ready, self(), erlang:system_info(scheduler_id)},
+    receive
+        {grow, Words} ->
+            Payload = make_payload(Words, []),
+            {memory, Bytes} = process_info(self(), memory),
+            Parent ! {placement_grown, self(), erlang:system_info(scheduler_id), Bytes},
+            %% A finite receive owns a scheduler-local timer, so the completed
+            %% candidate cannot migrate between reporting and memsup's scan.
+            receive
+                stop -> length(Payload)
+            after 60000 ->
+                length(Payload)
+            end;
+        stop ->
+            ok
+    end.
+
+collect_ready(0, Acc) ->
+    Acc;
+collect_ready(Remaining, Acc) ->
+    receive
+        {placement_ready, Pid, SchedulerId} ->
+            collect_ready(Remaining - 1, [{Pid, SchedulerId} | Acc])
+    after 10000 ->
+        exit({placement_ready_timeout, Remaining})
+    end.
+
+grow_remote_candidate([], _Words) ->
+    exit(no_scheduler_2_candidate);
+grow_remote_candidate([{Pid, _ReadyScheduler} | Rest], Words) ->
+    Pid ! {grow, Words},
+    receive
+        {placement_grown, Pid, 2, Bytes} ->
+            {Pid, Bytes};
+        {placement_grown, Pid, _OtherScheduler, _Bytes} ->
+            Ref = monitor(process, Pid),
+            Pid ! stop,
+            receive
+                {'DOWN', Ref, process, Pid, normal} ->
+                    grow_remote_candidate(Rest, Words)
+            after 10000 ->
+                exit({placement_cleanup_timeout, Pid})
+            end
+    after 30000 ->
+        exit({placement_growth_timeout, Pid})
+    end.
+
+make_payload(0, Acc) ->
+    Acc;
+make_payload(Count, Acc) ->
+    make_payload(Count - 1, [Count | Acc]).
+
+spin(0) ->
+    ok;
+spin(Count) ->
+    spin(Count - 1).
+
+wait_for_worst_process(_Pid, _MinimumBytes, 0) ->
+    exit(memsup_largest_process_timeout);
+wait_for_worst_process(Pid, MinimumBytes, Attempts) ->
+    case memsup:get_memory_data() of
+        {_, _, {Pid, Bytes}} when Bytes >= MinimumBytes ->
+            ok;
+        _Other ->
+            receive after 5 -> ok end,
+            wait_for_worst_process(Pid, MinimumBytes, Attempts - 1)
+    end.
 
 check_child(Children, Id) ->
     case lists:keyfind(Id, 1, Children) of

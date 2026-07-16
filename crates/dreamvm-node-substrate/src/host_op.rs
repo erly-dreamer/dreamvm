@@ -482,13 +482,15 @@ pub enum HostOp {
         msg: OffHeapTerm,
     },
 
-    /// Ask the receiving scheduler for its live process using the most memory.
+    /// Ask the VM for its live process using the most memory.
     ///
     /// The result is delivered to `requester` as `{Tag, {Pid, Bytes}}`, or
-    /// `{Tag, undefined}` when that scheduler's process table is empty. This
-    /// keeps the scheduler-owned scan asynchronous: a hosted callback queues
-    /// the request and handles the result as an ordinary mailbox message.
-    LargestLocalProcessMemory {
+    /// `{Tag, undefined}` when the process snapshot is empty. At more than one
+    /// scheduler, the receiver snapshots node-wide live pids and routes one
+    /// asynchronous owner query per pid before reducing the results. A hosted
+    /// callback queues the request and handles the result as an ordinary
+    /// mailbox message; no scheduler thread waits for another.
+    LargestProcessMemory {
         /// The hosted process that receives the result.
         requester: Pid,
         /// Caller-chosen correlation tag copied into the result tuple.

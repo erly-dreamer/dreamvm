@@ -96,24 +96,26 @@ impl LiveSet {
             .contains(pid)
     }
 
-    /// Snapshot the pids that are live across every scheduler in this VM.
+    /// Take a consistent node-wide snapshot of the live pids.
     ///
-    /// The shards are read one at a time, so this is a liveness snapshot rather
-    /// than a stop-the-world barrier: a concurrent spawn or exit may appear on
-    /// either side of the walk. It is intended for node-wide fan-out protocols
-    /// whose per-pid admission handles those lifecycle races, such as old-code
-    /// frame scans.
+    /// The read guards are acquired in shard order and held together while the
+    /// set is copied. Spawn and exit update one shard at a time, so the result
+    /// describes the set at the instant the final guard is acquired, matching
+    /// OTP `processes/0`'s consistent-snapshot contract. A process may still
+    /// spawn or exit after the copy; node-wide fan-out users such as old-code
+    /// scans and `memsup` must tolerate that later lifecycle race. Migration
+    /// does not affect membership.
     pub fn snapshot(&self) -> Vec<ErlPid> {
-        let mut pids = Vec::new();
-        for shard in &self.shards {
-            pids.extend(
-                shard
-                    .read()
-                    .expect("live set shard poisoned")
-                    .iter()
-                    .cloned(),
-            );
+        let guards: Vec<_> = self
+            .shards
+            .iter()
+            .map(|shard| shard.read().expect("live set shard poisoned"))
+            .collect();
+        let mut pids = Vec::with_capacity(guards.iter().map(|shard| shard.len()).sum());
+        for shard in guards {
+            pids.extend(shard.iter().cloned());
         }
+        pids.sort_by_key(|pid| (pid.id(), pid.serial()));
         pids
     }
 
@@ -163,6 +165,17 @@ mod tests {
         assert!(set.contains(&p));
         assert!(set.remove(&p));
         assert!(!set.contains(&p));
+    }
+
+    #[test]
+    fn snapshot_is_node_ordered_and_tracks_lifecycle() {
+        let set = LiveSet::new();
+        set.insert(pid(9));
+        set.insert(pid(2));
+        set.insert(pid(5));
+        assert_eq!(set.snapshot(), vec![pid(2), pid(5), pid(9)]);
+        assert!(set.remove(&pid(5)));
+        assert_eq!(set.snapshot(), vec![pid(2), pid(9)]);
     }
 
     #[test]

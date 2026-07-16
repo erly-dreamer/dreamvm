@@ -43,6 +43,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
+use dreamvm_host_runtime::{SchedulerTopology, ShutdownOutcome, Vm, VmConfig};
 use dreamvm_ir::{AtomLowerer, DreamModule};
 use dreamvm_sched::{
     BEAM_INTERP_STACK_SIZE, BootExecutor, Scheduler, kernel_app_keys_from_code_path,
@@ -199,4 +200,47 @@ fn os_mon_app_starts_and_livedashboard_callback_returns_real_data() {
              Hint: run with DREAMVM_TRACE_DISPATCH=1 for a full dispatch trace."
         );
     }
+}
+
+/// `memsup:get_memory_data/0` must select the largest process from the whole
+/// VM, even when that process is resident on a scheduler other than memsup's.
+#[test]
+fn memsup_largest_process_spans_every_scheduler() {
+    let Ok(otp) = OtpInstallation::discover() else {
+        eprintln!(
+            "skipping memsup multi-scheduler probe: no OTP installation available. \
+             Set DREAM_OTP_ROOT or run `mise install`."
+        );
+        return;
+    };
+
+    let fixture_root = tempfile::tempdir().expect("temporary fixture library");
+    let ebin = fixture_root.path().join("os_mon_probe-1.0").join("ebin");
+    std::fs::create_dir_all(&ebin).expect("create fixture ebin");
+    std::fs::write(
+        ebin.join("os_mon_callback_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("os_mon_callback_probe"),
+    )
+    .expect("stage os_mon callback probe");
+
+    let topology = SchedulerTopology::new(2).expect("two-scheduler topology");
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .scheduler_topology(topology)
+            .library_dirs([otp.root().join("lib"), fixture_root.path().to_path_buf()])
+            .start_application("os_mon"),
+    )
+    .expect("boot two-scheduler VM with os_mon");
+
+    let result: Atom = vm
+        .node()
+        .eval_blocking(
+            "os_mon_callback_probe",
+            "largest_process_across_schedulers",
+            &[] as &[i64],
+            std::time::Duration::from_secs(30),
+        )
+        .expect("run multi-scheduler memsup probe");
+    assert_eq!(result.as_str(), "ok");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
