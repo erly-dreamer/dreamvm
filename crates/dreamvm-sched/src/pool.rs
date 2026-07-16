@@ -537,8 +537,7 @@ mod tests {
         let pid = make_term_pid(id);
         let interp = make_interp(id);
         let module = Arc::new(empty_module(atom_table));
-        let entry_fn = make_atom_idx(atom_table, "run");
-        Task::new(pid, interp, module, entry_fn, priority)
+        Task::new(pid, interp, module, priority)
     }
 
     #[test]

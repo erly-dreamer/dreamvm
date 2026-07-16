@@ -4718,7 +4718,6 @@ mod tests {
         // Build a minimal task and enqueue it at Normal priority.
         let term_pid = Pid::new(erl_pid.clone());
         let interp = ProcessImpl::<LatencyPolicy>::new(term_pid.clone());
-        let entry_fn = atom_table.intern("run").unwrap();
         let module = Arc::new({
             let name = atom_table.intern("smoke").unwrap();
             DreamModule::with_defaults(
@@ -4728,7 +4727,7 @@ mod tests {
                 dreamvm_ir::LabelOffsets::from_iter([(Label(1), 0)]),
             )
         });
-        let task = Task::new(term_pid, interp, module, entry_fn, Priority::Normal);
+        let task = Task::new(term_pid, interp, module, Priority::Normal);
         pool.enqueue(erl_pid.clone(), task, Priority::Normal);
 
         // Dequeue to simulate the scheduler picking the process.

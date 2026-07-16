@@ -441,7 +441,6 @@ impl Scheduler {
                 .clone(),
             interp,
             module,
-            entry.function,
             priority,
         );
 

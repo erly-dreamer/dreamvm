@@ -7524,7 +7524,6 @@ impl Scheduler {
                         pid_term,
                         interp,
                         Arc::clone(&module),
-                        intent_function,
                         proc_priority,
                     );
 
