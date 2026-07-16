@@ -1,18 +1,15 @@
-//! `logger_std_h` size-rotation proof.
-//!
-//! ## What this pins
+//! Verifies `logger_std_h` size rotation through DREAM's file implementation.
 //!
 //! The logger boot runs `logger_sup`, `logger_olp`, and `logger_std_h` as real
-//! supervised kernel processes. `keystone_kb_logger_olp_lazy_timer.rs` covers
-//! the default handler; this probe exercises OTP's `logger_std_h` in its
-//! `max_no_bytes` / `max_no_files` size-rotation mode end-to-end on DREAM.
+//! supervised kernel processes. This probe configures the OTP handler's
+//! `max_no_bytes` and `max_no_files` options and exercises rotation end to end.
 //!
 //! The rotation path exercises the raw `prim_file` surface OTP's handler needs
 //! via the `delayed_write` raw-IO layer (`raw_file_io_delayed`):
 //! `file:open(F,[raw,append,delayed_write])`, `file:write`, `prim_file:datasync`
 //! (the delayed_write flush), `file:read_file_info(F,[raw])`, `file:rename`,
-//! `file:delete` -- all driven by the supervised `logger_olp` handler process,
-//! not a DREAM shim. On rotation, OTP renames `FileName` -> `FileName.0`,
+//! `file:delete` -- all driven by the supervised `logger_olp` handler process.
+//! On rotation, OTP renames `FileName` -> `FileName.0`,
 //! `FileName.0` -> `FileName.1`, ... keeping at most `max_no_files` archives
 //! (`logger_std_h.erl` `rotate_files/3`).
 //!
@@ -23,7 +20,7 @@
 //! makes `datasync` raise `badarg` -- it is the async trap path, not the
 //! rotation logic, that needs the runtime.
 //!
-//! The probe (spawned as its own process, driven to exit):
+//! The probe runs in its own process:
 //!
 //! 1. Adds a `logger_std_h` handler in file/rotation mode pointed at a temp
 //!    file with a tiny `max_no_bytes` so a handful of events forces rotation.
@@ -31,11 +28,8 @@
 //! 3. `logger_std_h:filesync/1` flushes the delayed_write buffer.
 //! 4. Returns `ok`.
 //!
-//! The Rust side then asserts the rotated archive `FileName.0` exists and the
-//! live file is capped at/under `max_no_bytes` -- proving OTP's real rotation
-//! fired.
-//!
-//! ## Skipped (not failed) when the pinned toolchain is absent
+//! The Rust side then checks that `FileName.0` exists and the live file is no
+//! larger than `max_no_bytes`.
 //!
 //! The test uses the OTP selected by `DREAM_OTP_ROOT` or the `erl` on `PATH`.
 //! When neither source provides `erlc`, it prints a skip notice and exits.
@@ -63,18 +57,11 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
 }
 
-fn unique_tmpdir(tag: &str) -> PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push(format!(
-        "dreamvm-kb-rot-{tag}-{}-{:?}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&p).expect("mkdir tmp");
-    p
+fn tempdir(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("dreamvm-logger-rotation-{tag}-"))
+        .tempdir()
+        .expect("create temporary rotation directory")
 }
 
 fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
@@ -99,7 +86,7 @@ impl AtomLowerer for TableLowerer<'_> {
 
 fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
     BootScript {
-        name: "keystone_kb_logger_std_h_rotation_kernel_boot".into(),
+        name: "logger_std_h_rotation_kernel_boot".into(),
         version: "1.0".into(),
         instructions: vec![
             BootInstruction::KernelProcess(KernelProcessEntry {
@@ -159,9 +146,9 @@ run() ->
     )
 }
 
-/// K-B logger_std_h size-rotation proof. See module docs for the contract.
+/// `logger_std_h` rotates a bounded log file through DREAM's file BIFs.
 #[test]
-fn keystone_kb_logger_std_h_rotation_smoke() {
+fn logger_std_h_rotates_a_bounded_log_file() {
     // Multi-thread runtime: logger_std_h's delayed_write flush traps on the
     // async `prim_file:datasync` BIF, which spawns a blocking task that must
     // complete on a worker thread while the test drives run_one on this thread.
@@ -185,9 +172,9 @@ fn rotation_smoke_inner() {
     };
     let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let work_dir = unique_tmpdir("work");
-    let log_file = work_dir.join("rot.log");
-    let probe_dir = work_dir.join("probe");
+    let work_dir = tempdir("work");
+    let log_file = work_dir.path().join("rot.log");
+    let probe_dir = work_dir.path().join("probe");
     std::fs::create_dir_all(&probe_dir).expect("mkdir probe");
     compile(&erlc, &probe_dir, "kb_rot_probe", &probe_src(&log_file));
 
@@ -237,9 +224,7 @@ fn rotation_smoke_inner() {
     let rotated = with_archive_suffix(&log_file, 0);
     let rotated_exists = rotated.exists();
     let live_size = std::fs::metadata(&log_file).map(|m| m.len()).ok();
-    let work_listing = list_dir(&work_dir);
-    let _ = std::fs::remove_dir_all(&work_dir);
-
+    let work_listing = list_dir(work_dir.path());
     let value = result.unwrap_or_else(|e| {
         panic!(
             "rotation probe did not complete: {e}\n  rotated_exists={rotated_exists} \
@@ -267,7 +252,7 @@ fn rotation_smoke_inner() {
     }
 }
 
-/// `FileName.N` archive path (OTP's `logger_std_h` rotation naming).
+/// `FileName.N` archive path used by `logger_std_h`.
 fn with_archive_suffix(log_file: &Path, n: u32) -> PathBuf {
     let mut name = log_file.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{n}"));
@@ -289,13 +274,13 @@ fn list_dir(dir: &Path) -> Vec<String> {
 /// Drive the scheduler until `entry` exits. Returns the exit value on normal
 /// exit or a description on failure.
 ///
-/// `Drained` means no process is currently runnable -- which is the EXPECTED
+/// `Drained` means no process is currently runnable, which is the expected
 /// transient state while the probe is parked on the async `prim_file:datasync`
 /// trap (the delayed_write flush): the blocking `fdatasync` runs on a tokio
 /// worker thread, and only when it completes does `run_one`'s
 /// `resume_completed_traps` re-queue the parked process. A spin-without-sleep
 /// drain counter would falsely declare deadlock before the worker thread
-/// finishes, so this drives on a WALL-CLOCK deadline and naps briefly on each
+/// finishes, so this drives against a wall-clock deadline and pauses briefly on each
 /// drain (the scheduler's own `park_for_io(10)` idle-poll idiom).
 fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
     use std::time::{Duration, Instant};

@@ -1,10 +1,7 @@
-//! Keystone K-B / KA-0 boot-readiness anchor.
+//! Verifies the supervised kernel processes available after boot.
 //!
-//! Verifies the "kernel boots through the real supervisor" claim BEFORE
-//! KA-1 builds the lazy-`timer` / `logger_olp` path on top of it. The probe
-//! drives the OTP-faithful synthetic boot (the same shape
-//! `daemon_cmd::run_start_apps` synthesizes) through [`BootExecutor`] and
-//! asserts the post-boot supervised front doors resolve to LIVE pids:
+//! The probe drives the same synthetic boot used by the daemon through
+//! [`BootExecutor`] and checks these registered processes:
 //!
 //! - `file_server_2` -- a `kernel_sup` child (`file_server:start_link/0` ->
 //!   `gen_server:start_link({local, file_server_2}, ...)`,
@@ -15,13 +12,8 @@
 //!   (`supervisor:start_link({local, logger_sup}, ...)`,
 //!   `kernel.erl:163`), the supervision the default `logger_std_h` needs.
 //!
-//! This is the anchor the KA-1 work stands on: it pins that the supervised
-//! processes are real, registered pids on the AC-driven boot path. It does
-//! NOT assert `timer` is up -- per KA-1, `timer` must stay LAZY (a normal
-//! boot that never hits the logger_olp overload path never starts it, which
-//! keeps the profiling call-count diffs green).
-//!
-//! ## Skipped when OTP is unavailable
+//! `timer_server` must remain absent. OTP starts it lazily when a caller first
+//! uses a server-backed timer operation; ordinary kernel boot does not need it.
 //!
 //! Set `DREAM_OTP_ROOT` or put `erl` on `PATH`. Without either, the probe
 //! prints a skip notice and returns cleanly.
@@ -42,7 +34,7 @@ fn atom(s: &str) -> Atom {
 
 fn make_script(instructions: Vec<BootInstruction>) -> BootScript {
     BootScript {
-        name: "keystone_kb_boot_readiness".into(),
+        name: "kernel_supervision_boot_readiness".into(),
         version: "1.0".into(),
         instructions,
     }
@@ -54,7 +46,7 @@ fn assert_live_registered(sched: &Scheduler, atoms: &AtomTable, name: &str) {
     let pid = match sched.process_table().whereis_name(&interned) {
         Some(RegName::Pid(p)) => p,
         other => panic!(
-            "{name} must be registered as a Pid after the AC-driven kernel boot; \
+            "{name} must be registered as a pid after kernel boot; \
              got {other:?}"
         ),
     };
@@ -64,9 +56,9 @@ fn assert_live_registered(sched: &Scheduler, atoms: &AtomTable, name: &str) {
     );
 }
 
-/// KA-0 boot-readiness anchor. See module docs for the green-state contract.
+/// The kernel boot registers its supervised logger and file-server processes.
 #[test]
-fn keystone_kb_boot_readiness_supervised_front_doors() {
+fn kernel_boot_registers_supervised_front_doors() {
     let Ok(otp) = OtpInstallation::discover() else {
         eprintln!("skipping boot-readiness probe: no OTP installation available");
         return;
@@ -81,12 +73,11 @@ fn keystone_kb_boot_readiness_supervised_front_doors() {
 
     let atoms = sched.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
-        .expect("kernel.app must be on the code path for the KA-0 anchor");
+        .expect("kernel.app must be on the code path for the boot probe");
     let packed_kernel = pack_app_descriptor_etf("kernel", &kernel_keys, &atoms);
 
-    // OTP-faithful synthetic boot: AC start, logger_server kernelProcess, then
-    // ensure_all_started(kernel) (which brings up kernel_sup and its children,
-    // including logger_sup and file_server_2).
+    // Start the application controller and logger, then let the kernel
+    // application bring up kernel_sup and its children.
     let script = make_script(vec![
         BootInstruction::KernelProcess(KernelProcessEntry {
             name: atom("application_controller"),
@@ -107,24 +98,18 @@ fn keystone_kb_boot_readiness_supervised_front_doors() {
         }),
     ]);
 
-    if let Err(e) = BootExecutor::new(&mut sched).run(&script) {
-        panic!("KA-0 boot-readiness anchor: boot driver failed:\n  {e}");
+    if let Err(error) = BootExecutor::new(&mut sched).run(&script) {
+        panic!("kernel boot probe failed:\n  {error}");
     }
 
-    // The supervised front doors KA-1 builds on must all be live pids.
     assert_live_registered(&sched, &atoms, "logger");
     assert_live_registered(&sched, &atoms, "logger_sup");
     assert_live_registered(&sched, &atoms, "file_server_2");
 
-    // KA-1 invariant: `timer` MUST NOT be up after a normal boot. Eager-starting
-    // it pollutes the profiling call-count diffs (the first K-B attempt's
-    // regression). A boot that never exercises the logger_olp overload path
-    // must leave `timer` unregistered.
+    // Timer startup is demand-driven, not part of ordinary kernel boot.
     let timer_name = atoms.intern("timer_server").expect("atom");
     assert!(
         sched.process_table().whereis_name(&timer_name).is_none(),
-        "timer_server must stay LAZY: a normal kernel boot that does not hit the \
-         logger_olp overload path must not start the timer server (eager-start \
-         pollutes the profiling call-count diffs -- the K-B first-attempt regression)"
+        "timer_server must remain unregistered until a timer operation needs it"
     );
 }
