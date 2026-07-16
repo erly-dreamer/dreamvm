@@ -16,3 +16,4 @@ erly-erl-ast = { path = "../erly-erl-ast" }
 
 [dev-dependencies]
 erly-beam-format = { path = "../erly-beam-format" }
+erly-etf = { path = "../erly-etf" }

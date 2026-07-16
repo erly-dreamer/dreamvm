@@ -30,11 +30,15 @@
 //!   matches" is decidable from the pattern alone.
 //! - A pattern is decidable only when it is the wildcard `_`, a variable
 //!   that binds nothing observable at this decision (rejected -- see
-//!   below), or a literal of the same decidable kind. A literal pattern
-//!   equal to the subject *definitely matches*; a decidable literal
-//!   pattern that differs (including a different literal *kind*)
-//!   *definitely does not match* and is skipped, exactly mirroring
-//!   Erlang's first-match clause selection.
+//!   below), or a decidable literal. A literal pattern that is `=:=` the
+//!   subject *definitely matches*; a decidable literal pattern that
+//!   differs under `=:=` *definitely does not match* and is skipped,
+//!   exactly mirroring Erlang's first-match clause selection. Matching
+//!   is by Erlang `=:=` semantics, not by Rust variant identity: a
+//!   character literal *is* an integer (`$a =:= 97` is true), so a
+//!   `Char` pattern and an `Integer` subject of equal code point match.
+//!   Floats are deliberately *not* classified as decidable literals, so
+//!   the `1 =:= 1.0` exactness question never arises here.
 //! - The first clause that *definitely matches* wins. If any earlier
 //!   clause is undecidable (a guard, a binding variable pattern, a
 //!   compound pattern, a non-decidable literal), the pass gives up on
@@ -157,6 +161,27 @@ enum Literal {
     Nil,
 }
 
+impl Literal {
+    /// Erlang `=:=` (exact equality) between two decidable literals.
+    ///
+    /// A character literal *is* an integer in Erlang -- `$a =:= 97` is
+    /// `true` -- so a `Char(c)` and an `Integer(i)` compare equal exactly
+    /// when `c == i`. All other kind pairs (atom/integer, nil/atom, ...)
+    /// are distinct, and same-kind values use the derived structural
+    /// equality. Floats never reach this comparison: they are not
+    /// classified as decidable literals ([`as_literal`] returns `None`),
+    /// so the `=:=` exactness question across the integer/float boundary
+    /// (`1 =:= 1.0` is `false`) never arises here.
+    fn erl_exact_eq(&self, other: &Literal) -> bool {
+        match (self, other) {
+            (Literal::Char(c), Literal::Integer(i)) | (Literal::Integer(i), Literal::Char(c)) => {
+                i64::from(*c) == *i
+            }
+            _ => self == other,
+        }
+    }
+}
+
 /// Classify an expression as a decidable literal, or `None` if its match
 /// behaviour is not statically decidable (float, bignum, string,
 /// compound, variable, ...).
@@ -199,9 +224,11 @@ fn match_result(subject: &Literal, pattern: &Expr) -> MatchResult {
     };
 
     // Both sides are decidable literals. Erlang patterns match with
-    // exact (`=:=`) semantics; a differing value *or kind* is a
-    // definite non-match.
-    if pat_lit == *subject {
+    // exact (`=:=`) semantics -- with the crucial caveat that a
+    // character literal *is* an integer (`$a =:= 97`), so `Char` and
+    // `Integer` of equal value match; a differing value is a definite
+    // non-match.
+    if pat_lit.erl_exact_eq(subject) {
         MatchResult::Definitely
     } else {
         MatchResult::Never

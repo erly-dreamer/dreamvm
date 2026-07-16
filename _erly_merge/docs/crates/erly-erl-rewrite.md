@@ -405,9 +405,19 @@ substitution) and is out of scope. Hygiene:
   guarantees the unqualified calls it renames are the local function
   (a local definition shadows the auto-imported BIF and cannot coexist
   with an `-import` of the same name/arity).
-- **No capture.** If the module already defines `to`/`from.arity`, the
-  rename would produce two definitions of the same function; the pass
+- **No capture (local).** If the module already defines `to`/`from.arity`,
+  the rename would produce two definitions of the same function; the pass
   refuses with `RewriteError::RenameConflict` rather than merging them.
+- **No capture (non-local).** If `to`/`from.arity` is *not* locally
+  defined but resolves to a non-local binding the module actually calls
+  unqualified -- an auto-imported `erlang` BIF, or a function brought in
+  by `-import(M, [to/from.arity])` -- then introducing a local
+  `to`/`from.arity` via the rename would silently redirect those call
+  sites (e.g. `length(L)`) from the BIF / import to the renamed local
+  function. The pass refuses with `RewriteError::RenameConflict`. The
+  auto-import set is transcribed from OTP's `erl_internal:bif/2`
+  (`lib/stdlib/src/erl_internal.erl`), the same predicate the compiler
+  consults; it is exact as of the pinned OTP.
 - **Unqualified calls are unambiguously function calls.** `f(...)`
   with an atom callee is always a function-name call; a variable in
   call position is `F(...)` (an `Expr::Var` callee), never touched --
@@ -439,9 +449,13 @@ integer, character, or `[]`) and:
 - a clause is considered only when it has no guard (so "this clause
   matches" is decidable from the pattern alone);
 - a pattern is decidable only when it is the wildcard `_` (matches,
-  binds nothing) or a literal of the same decidable kind (equal =>
-  definite match; differing value *or kind* => definite non-match,
-  skipped, mirroring Erlang first-match selection);
+  binds nothing) or a decidable literal, compared by Erlang `=:=`
+  semantics (`=:=` => definite match; differing under `=:=` => definite
+  non-match, skipped, mirroring Erlang first-match selection). `=:=` is
+  *not* Rust variant identity: a character literal is an integer
+  (`$a =:= 97` is true), so a `Char` and an `Integer` of equal code
+  point match; floats are deliberately not classified as decidable
+  literals, so the exact `1 =:= 1.0` (false) boundary never arises;
 - the first *definite match* wins; any earlier undecidable clause (a
   guard, a binding variable pattern, a compound pattern, a
   non-decidable literal) makes the pass give up on that `case` and
@@ -841,11 +855,17 @@ deferred for a concrete engineering reason.
   each round-trip (rename `a->b` then `b->a` is identity) and
   rewrite every reference site while leaving data-position atoms and
   different-arity calls untouched; `RenameFunction` errors with
-  `RenameConflict` on a target-name capture and is a no-op on an
-  undefined target; `ConstantFold` is idempotent, folds a
-  literal-subject `case` to the matching arm, leaves non-literal
-  subjects and binding-variable clauses untouched, and composed
-  after `DesugarBooleanOps` collapses `true andalso X` to `X`.
+  `RenameConflict` on a local target-name capture, on a rename to a
+  called auto-imported BIF (`length/1`), and on a rename to a called
+  `-import`ed function, while permitting a rename to a BIF-shaped name
+  the module never calls; it is a no-op on an undefined target;
+  `ConstantFold` is idempotent, folds a literal-subject `case` to the
+  matching arm, matches a `Char` subject against an equal-valued
+  `Integer` pattern (and vice versa, `$a =:= 97`) while keeping a
+  `Float` pattern distinct from an `Integer` subject (`1 =:= 1.0` is
+  false), leaves non-literal subjects and binding-variable clauses
+  untouched, and composed after `DesugarBooleanOps` collapses
+  `true andalso X` to `X`.
 - **Real-OTP differential tests.** Self-skip by default via
   `escript_available()` guard (runs automatically when the OTP
   toolchain is present; skips cleanly when absent -- no

@@ -23,10 +23,19 @@
 //!   unqualified call of the matching name/arity is the function we are
 //!   renaming (a local definition shadows the auto-imported BIF and
 //!   cannot coexist with an `-import` of the same name/arity).
-//! - **No capture.** If the module already defines `to`/`from.arity`,
-//!   the rename would produce two definitions of the same function --
-//!   a name capture. The pass refuses with
+//! - **No capture (local).** If the module already defines
+//!   `to`/`from.arity`, the rename would produce two definitions of the
+//!   same function -- a name capture. The pass refuses with
 //!   [`RewriteError::RenameConflict`] rather than merging them.
+//! - **No capture (non-local).** If `to`/`from.arity` is *not* locally
+//!   defined but resolves to a non-local binding the module actually
+//!   calls unqualified -- an auto-imported `erlang` BIF, or a function
+//!   brought in by `-import(M, [to/from.arity])` -- then introducing a
+//!   local `to`/`from.arity` via the rename would silently redirect
+//!   those call sites from the BIF / import to the renamed function. The
+//!   pass refuses with [`RewriteError::RenameConflict`] rather than
+//!   silently recapturing them. The auto-import set is transcribed from
+//!   OTP's `erl_internal:bif/2` (see [`crate::bif`]).
 //! - **Unqualified calls are unambiguously function calls.** `f(...)`
 //!   with an atom callee is always a function-name call; a variable in
 //!   call position is `F(...)` (an `Expr::Var` callee), which this pass
@@ -86,6 +95,65 @@ impl Pass for RenameFunction {
             });
         }
 
+        // Refuse a rename whose target `To/A` would recapture unqualified
+        // call sites that currently resolve to a *non-local* binding: an
+        // auto-imported `erlang` BIF, or a function brought in by
+        // `-import(M, [To/A])`. Introducing a local `To/A` via the rename
+        // would silently redirect `To(...)` calls from that binding to the
+        // renamed function -- a silent miscompile. (If `To/A` were locally
+        // defined the collision check above would already have fired, so
+        // here `To/A` is necessarily non-local.)
+        let to_resolves_nonlocal =
+            module.forms.iter().any(|f| {
+                matches!(
+                    f,
+                    Form::Import { entries, .. }
+                        if entries.iter().any(|e| e.name == self.to && e.arity == self.from.arity)
+                )
+            }) || crate::bif::is_auto_imported_bif(&self.to, self.from.arity);
+
+        if to_resolves_nonlocal {
+            let mut captures = false;
+            let module = walk_module_bodies_no_guards(module, &mut |expr| {
+                if let Expr::Call { callee, args, .. } = &expr
+                    && args.len() as u32 == self.from.arity
+                    && let Expr::Atom { value, .. } = callee.as_ref()
+                    && *value == self.to
+                {
+                    captures = true;
+                }
+                Ok(expr)
+            })?;
+            if captures {
+                return Err(RewriteError::RenameConflict {
+                    pass: "RenameFunction",
+                    reason: format!(
+                        "renaming {}/{} to {}/{} would recapture unqualified call(s) to \
+                         {}/{} that currently resolve to a non-local binding (an \
+                         auto-imported BIF or an `-import`ed function); the rename would \
+                         silently redirect them to the renamed local function",
+                        self.from.name,
+                        self.from.arity,
+                        self.to,
+                        self.from.arity,
+                        self.to,
+                        self.from.arity
+                    ),
+                });
+            }
+            // No capture: fall through with the module the walk returned
+            // (unchanged -- the detection closure is a no-op rewrite).
+            return self.apply_rename(module);
+        }
+
+        self.apply_rename(module)
+    }
+}
+
+impl RenameFunction {
+    /// Perform the definition-, attribute-, and expression-level rename
+    /// once all capture checks have passed.
+    fn apply_rename(&self, module: Module) -> Result<Module, RewriteError> {
         let self_name = module.name.clone();
 
         // Attribute / definition-level rename.
@@ -102,9 +170,7 @@ impl Pass for RenameFunction {
         // Expression-level rename of call and fun-reference sites.
         walk_module_bodies_no_guards(module, &mut |expr| Ok(self.rename_expr(expr, &self_name)))
     }
-}
 
-impl RenameFunction {
     fn is_from_definition(&self, form: &Form) -> bool {
         matches!(
             form,

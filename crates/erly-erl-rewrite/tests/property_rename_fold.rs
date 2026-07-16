@@ -61,6 +61,20 @@ fn var_expr(s: &str) -> Expr {
     }
 }
 
+fn char_expr(v: u32) -> Expr {
+    Expr::Char {
+        value: v,
+        anno: Anno::new(1),
+    }
+}
+
+fn float_expr(v: f64) -> Expr {
+    Expr::Float {
+        value: erly_etf::EtfFloat::try_from(v).expect("finite float"),
+        anno: Anno::new(1),
+    }
+}
+
 /// `Module:Function(Args)`.
 fn remote_call(module: &str, function: &str, args: Vec<Expr>) -> Expr {
     Expr::Call {
@@ -445,6 +459,121 @@ fn rename_function_undefined_target_is_noop() {
     assert_eq!(m, out, "renaming an undefined function is a no-op");
 }
 
+#[test]
+fn rename_to_auto_imported_bif_with_unqualified_call_is_refused() {
+    // Renaming foo/1 -> length/1 in a module that calls `length(L)`
+    // unqualified would silently recapture that call site: before the
+    // rename it resolves to the auto-imported BIF `erlang:length/1`;
+    // after, it would resolve to the renamed local function. Refuse.
+    let m = Module {
+        name: atom("m"),
+        forms: vec![
+            Form::Module {
+                name: atom("m"),
+                anno: Anno::new(1),
+            },
+            function_form("foo", 1, vec![local_call("length", vec![var_expr("L")])]),
+        ],
+    };
+    let err = RenameFunction {
+        from: FunRef {
+            name: atom("foo"),
+            arity: 1,
+        },
+        to: atom("length"),
+    }
+    .run(m)
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RewriteError::RenameConflict {
+                pass: "RenameFunction",
+                ..
+            }
+        ),
+        "renaming to a called auto-imported BIF must surface RenameConflict, got {err:?}"
+    );
+}
+
+#[test]
+fn rename_to_imported_function_with_unqualified_call_is_refused() {
+    // Renaming foo/1 -> flatten/1 in a module that `-import`s
+    // lists:flatten/1 and calls `flatten(X)` unqualified would recapture
+    // that call site from the import to the renamed local function.
+    let m = Module {
+        name: atom("m"),
+        forms: vec![
+            Form::Module {
+                name: atom("m"),
+                anno: Anno::new(1),
+            },
+            Form::Import {
+                module: atom("lists"),
+                entries: vec![FunRef {
+                    name: atom("flatten"),
+                    arity: 1,
+                }],
+                anno: Anno::new(1),
+            },
+            function_form("foo", 1, vec![local_call("flatten", vec![var_expr("X")])]),
+        ],
+    };
+    let err = RenameFunction {
+        from: FunRef {
+            name: atom("foo"),
+            arity: 1,
+        },
+        to: atom("flatten"),
+    }
+    .run(m)
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RewriteError::RenameConflict {
+                pass: "RenameFunction",
+                ..
+            }
+        ),
+        "renaming to a called imported function must surface RenameConflict, got {err:?}"
+    );
+}
+
+#[test]
+fn rename_to_bif_name_without_call_is_allowed() {
+    // A BIF-shaped target name that the module never calls unqualified is
+    // not a capture: the rename proceeds. (Here `length` is a BIF but the
+    // module has no `length(...)` call site.)
+    let m = Module {
+        name: atom("m"),
+        forms: vec![
+            Form::Module {
+                name: atom("m"),
+                anno: Anno::new(1),
+            },
+            function_form("foo", 1, vec![atom_expr("ok")]),
+        ],
+    };
+    let out = RenameFunction {
+        from: FunRef {
+            name: atom("foo"),
+            arity: 1,
+        },
+        to: atom("length"),
+    }
+    .run(m)
+    .unwrap();
+    let Form::Function { name, arity, .. } = &out.forms[1] else {
+        panic!("expected function");
+    };
+    assert_eq!(
+        (name.clone(), *arity),
+        (atom("length"), 1),
+        "renaming to an un-called BIF-shaped name proceeds"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ConstantFold
 // ---------------------------------------------------------------------------
@@ -573,6 +702,64 @@ fn desugar_then_fold_collapses_short_circuit() {
         first_body_expr(&out),
         &atom_expr("ok"),
         "`true andalso ok` desugars-then-folds to `ok`"
+    );
+}
+
+#[test]
+fn fold_matches_char_pattern_against_integer_subject() {
+    // case $a of 97 -> a; _ -> b end  =>  a
+    // In Erlang `$a` IS the integer 97, so `$a =:= 97` is true; the
+    // integer clause must be selected, not skipped.
+    let c = case_expr(
+        char_expr(97),
+        vec![
+            (int_expr(97), vec![atom_expr("a")]),
+            (var_expr("_"), vec![atom_expr("b")]),
+        ],
+    );
+    let out = fold(single_body_module(vec![c]));
+    assert_eq!(
+        first_body_expr(&out),
+        &atom_expr("a"),
+        "a Char subject folds against an equal-valued Integer pattern (`$a =:= 97`)"
+    );
+}
+
+#[test]
+fn fold_matches_integer_subject_against_char_pattern() {
+    // Symmetric direction: case 97 of $a -> a; _ -> b end  =>  a
+    let c = case_expr(
+        int_expr(97),
+        vec![
+            (char_expr(97), vec![atom_expr("a")]),
+            (var_expr("_"), vec![atom_expr("b")]),
+        ],
+    );
+    let out = fold(single_body_module(vec![c]));
+    assert_eq!(
+        first_body_expr(&out),
+        &atom_expr("a"),
+        "an Integer subject folds against an equal-valued Char pattern"
+    );
+}
+
+#[test]
+fn fold_keeps_float_pattern_distinct_from_integer() {
+    // case 1 of 1.0 -> a; _ -> b end must NOT fold to `a`: in Erlang
+    // `=:=` is exact, so `1 =:= 1.0` is false. A Float is not a decidable
+    // literal, so the case is left untouched rather than mis-selected.
+    let c = case_expr(
+        int_expr(1),
+        vec![
+            (float_expr(1.0), vec![atom_expr("a")]),
+            (var_expr("_"), vec![atom_expr("b")]),
+        ],
+    );
+    let out = fold(single_body_module(vec![c.clone()]));
+    assert_eq!(
+        first_body_expr(&out),
+        &c,
+        "a Float pattern is not `=:=` an Integer subject; the case must not fold to `a`"
     );
 }
 

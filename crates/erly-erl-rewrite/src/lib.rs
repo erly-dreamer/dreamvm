@@ -100,6 +100,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod bif;
 mod branch;
 mod constant_fold;
 mod desugar;
