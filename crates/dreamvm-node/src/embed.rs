@@ -13,8 +13,6 @@ use crate::{
     DistributionRuntime, DreamNode, EpmdLease, EpmdStartError, EpmdStrategy, NodeCoordError,
 };
 
-const MAX_NET_TICKTIME_SECONDS: u32 = i32::MAX as u32 / 1_000;
-
 /// Configuration for one named, VM-local distribution service.
 ///
 /// The default uses visible distribution, an ephemeral distribution listener,
@@ -117,7 +115,8 @@ impl NamedNodeConfig {
     /// Set the network tick time, in seconds.
     ///
     /// The value controls the actual inbound and outbound distribution
-    /// connection deadlines as well as `net_kernel:get_net_ticktime/0`.
+    /// connection deadlines as well as `net_kernel:get_net_ticktime/0`. VM
+    /// startup rejects zero with [`NamedNodeBootError::InvalidNetTicktime`].
     #[must_use]
     pub fn net_ticktime(mut self, seconds: u32) -> Self {
         self.net_ticktime = seconds;
@@ -164,13 +163,11 @@ pub enum NamedNodeBootError {
     /// Distribution must not use an empty authentication cookie.
     #[error("named-node cookie must not be empty")]
     EmptyCookie,
-    /// The configured network tick time is outside the host's supported range.
-    #[error("named-node net tick time must be between 1 and {max} seconds, got {seconds}")]
+    /// The configured network tick time was zero.
+    #[error("named-node net tick time must be at least 1 second, got {seconds}")]
     InvalidNetTicktime {
         /// The rejected duration.
         seconds: u32,
-        /// The largest supported duration.
-        max: u32,
     },
     /// Another process already owns the VM-local `net_kernel` name.
     #[error("cannot install named-node service because net_kernel is already registered")]
@@ -198,12 +195,10 @@ fn build_named_node(
     if config.cookie.is_empty() {
         return Err(NamedNodeBootError::EmptyCookie);
     }
-    let net_ticktime = i32::try_from(config.net_ticktime)
-        .ok()
-        .filter(|seconds| *seconds > 0 && config.net_ticktime <= MAX_NET_TICKTIME_SECONDS)
+    let net_ticktime = (config.net_ticktime > 0)
+        .then_some(config.net_ticktime)
         .ok_or(NamedNodeBootError::InvalidNetTicktime {
             seconds: config.net_ticktime,
-            max: MAX_NET_TICKTIME_SECONDS,
         })?;
 
     let net_kernel = Atom::from_utf8(b"net_kernel").expect("net_kernel is a valid atom");

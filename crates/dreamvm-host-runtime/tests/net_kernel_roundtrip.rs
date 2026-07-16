@@ -44,7 +44,7 @@ use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
 const PEER: &str = "peer@127.0.0.1";
-const NET_TICKTIME: i32 = 60;
+const NET_TICKTIME: u32 = 60;
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")

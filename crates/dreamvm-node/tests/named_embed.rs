@@ -251,20 +251,14 @@ fn invalid_identity_and_listener_conflict_preserve_typed_sources() {
 #[test]
 fn invalid_net_ticktime_is_a_typed_boot_error() {
     let _serial = serial_test();
-    let maximum = i32::MAX as u32 / 1_000;
-
-    for seconds in [0, maximum + 1] {
-        let error = boot_error(VmConfig::new().named_node(
-            private_node("invalid_ticktime@127.0.0.1", unused_address()).net_ticktime(seconds),
+    let error =
+        boot_error(VmConfig::new().named_node(
+            private_node("invalid_ticktime@127.0.0.1", unused_address()).net_ticktime(0),
         ));
-        assert!(matches!(
-            named_source(&error),
-            NamedNodeBootError::InvalidNetTicktime {
-                seconds: rejected,
-                max,
-            } if *rejected == seconds && *max == maximum
-        ));
-    }
+    assert!(matches!(
+        named_source(&error),
+        NamedNodeBootError::InvalidNetTicktime { seconds: 0 }
+    ));
 }
 
 #[test]
@@ -275,26 +269,29 @@ fn configured_net_ticktime_is_visible_to_beam() -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
     let fixture = FixtureLibrary::named_boot_probe();
-    let vm = Vm::start_blocking(
-        VmConfig::new()
-            .library_dirs([otp_lib, fixture.root().to_path_buf()])
-            .named_node(
-                private_node("custom_ticktime@127.0.0.1", unused_address()).net_ticktime(7),
-            ),
-    )
-    .expect("named VM with a custom tick time boots");
-
-    let observed: i64 = vm
-        .node()
-        .eval_blocking(
-            "named_boot_probe",
-            "net_ticktime",
-            &[] as &[i64],
-            Duration::from_secs(2),
+    for (name, configured) in [
+        ("custom_ticktime@127.0.0.1", 7),
+        ("maximum_ticktime@127.0.0.1", u32::MAX),
+    ] {
+        let vm = Vm::start_blocking(
+            VmConfig::new()
+                .library_dirs([otp_lib.clone(), fixture.root().to_path_buf()])
+                .named_node(private_node(name, unused_address()).net_ticktime(configured)),
         )
-        .expect("net_kernel reports the configured transport tick time");
-    assert_eq!(observed, 7);
-    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+        .expect("named VM with a custom tick time boots");
+
+        let observed: i64 = vm
+            .node()
+            .eval_blocking(
+                "named_boot_probe",
+                "net_ticktime",
+                &[] as &[i64],
+                Duration::from_secs(2),
+            )
+            .expect("net_kernel reports the configured transport tick time");
+        assert_eq!(observed, i64::from(configured));
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
     Ok(())
 }
 

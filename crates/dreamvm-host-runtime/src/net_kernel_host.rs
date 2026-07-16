@@ -191,7 +191,7 @@ impl SupervisedNetKernelHost {
         inbound: NetKernelHostInbound,
         wiring: SubstrateWiring,
         node_name: Atom,
-        net_ticktime: i32,
+        net_ticktime: u32,
         longnames: bool,
         runtime: &Handle,
     ) {
@@ -298,7 +298,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedNetKernelHost {
 pub fn install_net_kernel_host(
     sched: &mut Scheduler,
     node_name: Atom,
-    net_ticktime: i32,
+    net_ticktime: u32,
     longnames: bool,
     runtime: &Handle,
 ) -> Result<ErlPid, dreamvm_process::SpawnLimitError> {
@@ -333,7 +333,7 @@ struct NetKernelConfig {
     node_name: Atom,
     /// The configured net tick time in seconds; the `ticktime` reply scales it
     /// to milliseconds (see `serve`).
-    net_ticktime: i32,
+    net_ticktime: u32,
     /// Whether this node uses long names (the `get_state` `name_domain`).
     longnames: bool,
 }
@@ -597,7 +597,7 @@ enum NetKernelRequest {
     /// `{new_ticktime, Milliseconds, TransitionMilliseconds}`. DREAM can answer
     /// the idempotent same-value case exactly; a real mutation remains
     /// unsupported until the distribution transport exposes live timer updates.
-    NewTicktime { milliseconds: i32 },
+    NewTicktime { milliseconds: u64 },
     /// `longnames` -> the long/short-names boolean (`net_kernel.erl:1239`).
     Longnames,
     /// `{monitor_nodes, Flag}` -> subscribe (`true`) / unsubscribe (`false`)
@@ -636,8 +636,8 @@ impl NetKernelRequest {
                 };
                 match (tag.as_str(), elems.len()) {
                     ("new_ticktime", 3) => {
-                        let milliseconds = positive_i32_of(&elems[1])?;
-                        let _transition_milliseconds = non_negative_i32_of(&elems[2])?;
+                        let milliseconds = positive_u64_of(&elems[1])?;
+                        let _transition_milliseconds = non_negative_u64_of(&elems[2])?;
                         Some(NetKernelRequest::NewTicktime { milliseconds })
                     }
                     ("monitor_nodes", 2) => {
@@ -660,16 +660,12 @@ impl NetKernelRequest {
 /// value. The public `net_kernel` wrapper has already checked these guards, but
 /// the host also rejects malformed direct gen-calls instead of accepting a
 /// shape OTP could not produce.
-fn non_negative_i32_of(term: &EtfTerm) -> Option<i32> {
-    match term {
-        EtfTerm::SmallInteger(value) => Some(i32::from(*value)),
-        EtfTerm::Integer(value) if *value >= 0 => Some(*value),
-        _ => None,
-    }
+fn non_negative_u64_of(term: &EtfTerm) -> Option<u64> {
+    erly_etf::term_to_u64(term)
 }
 
-fn positive_i32_of(term: &EtfTerm) -> Option<i32> {
-    non_negative_i32_of(term).filter(|value| *value > 0)
+fn positive_u64_of(term: &EtfTerm) -> Option<u64> {
+    non_negative_u64_of(term).filter(|value| *value > 0)
 }
 
 /// Decode an Erlang boolean atom (`true` / `false`) to a Rust `bool`.
@@ -708,9 +704,9 @@ fn serve(
         // (it feeds the result to `net_kernel:set_net_ticktime/1`, whose
         // `T > 0` guard then fails). Scale to ms here, matching the
         // `dreamvm_net_kernel` shim's `ticktime` reply.
-        NetKernelRequest::Ticktime => EtfTerm::Integer(config.net_ticktime * 1000),
+        NetKernelRequest::Ticktime => non_negative_integer(net_ticktime_milliseconds(config)),
         NetKernelRequest::NewTicktime { milliseconds }
-            if milliseconds == config.net_ticktime * 1000 =>
+            if milliseconds == net_ticktime_milliseconds(config) =>
         {
             atom("unchanged")
         }
@@ -760,7 +756,48 @@ fn atom(name: &str) -> EtfTerm {
     EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("static reply atom is valid"))
 }
 
+fn net_ticktime_milliseconds(config: &NetKernelConfig) -> u64 {
+    u64::from(config.net_ticktime) * 1_000
+}
+
+/// Encode a host-sized non-negative integer without narrowing it to ETF's
+/// 32-bit `INTEGER_EXT` representation.
+fn non_negative_integer(value: u64) -> EtfTerm {
+    if let Ok(value) = u8::try_from(value) {
+        return EtfTerm::SmallInteger(value);
+    }
+    if let Ok(value) = i32::try_from(value) {
+        return EtfTerm::Integer(value);
+    }
+
+    let bytes = value.to_le_bytes();
+    let used = bytes
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |index| index + 1);
+    EtfTerm::BigInt(erly_etf::BigInt {
+        sign: erly_etf::Sign::Positive,
+        digits: bytes[..used].to_vec(),
+    })
+}
+
 /// Re-stamp a `NodeName` as the canonical node `Atom`.
 fn node_atom(node: &NodeName) -> Atom {
     Atom::from_utf8(node.as_str().as_bytes()).expect("node name is always a valid atom")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::non_negative_integer;
+
+    #[test]
+    fn ticktime_reply_preserves_values_beyond_integer_ext() {
+        let ordinary = non_negative_integer(60_000);
+        assert_eq!(erly_etf::term_to_u64(&ordinary), Some(60_000));
+
+        let maximum_milliseconds = u64::from(u32::MAX) * 1_000;
+        let maximum = non_negative_integer(maximum_milliseconds);
+        assert!(matches!(maximum, erly_etf::Term::BigInt(_)));
+        assert_eq!(erly_etf::term_to_u64(&maximum), Some(maximum_milliseconds));
+    }
 }

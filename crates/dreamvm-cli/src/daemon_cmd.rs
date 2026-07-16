@@ -8355,7 +8355,7 @@ fn install_native_net_kernel_host(scheduler: &mut Scheduler, node_name_str: &str
     // OTP default net_ticktime is 60 seconds (net_kernel.erl TICK_TIME constant).
     // DREAM does not (yet) parse the `[kernel, {net_ticktime, T}]` sys.config
     // tuple here; 60 is the correct default for the vast majority of deployments.
-    let net_ticktime: i32 = 60;
+    let net_ticktime: u32 = 60;
 
     let runtime = tokio::runtime::Handle::current();
     let Ok(supervisor_pid) =
