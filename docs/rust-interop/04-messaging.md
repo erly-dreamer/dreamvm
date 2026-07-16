@@ -401,7 +401,9 @@ up their private call monitor.
 arms typed `Delivery::NodeUp` and `Delivery::NodeDown` messages, then returns
 the currently connected nodes. This subscribe-then-snapshot order avoids a
 missed connection. A node that connects during the operation may appear in
-both places, so update topology state idempotently.
+both places, so update topology state idempotently. `AsyncCtx` commits the
+subscription once it is queued; dropping the pending future abandons the
+snapshot, not the subscription, and later topology events remain typed.
 
 ## Schedule process messages
 

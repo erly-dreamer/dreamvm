@@ -554,6 +554,7 @@ impl NodeSubstrate for DreamSubstrateTx {
             from,
             target: host_target,
             ref_: ref_.clone(),
+            deferred: false,
             ack: None,
         })?;
         Ok(ref_)

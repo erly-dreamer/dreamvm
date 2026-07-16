@@ -316,29 +316,51 @@ mod timer_duration_tests {
 }
 
 #[cfg(test)]
-mod async_timer_cancellation_tests {
+mod async_effect_cancellation_tests {
     use super::*;
     use dreamvm_resources::ResourceOwnerRegistry;
     use std::task::{Context, Poll, Waker};
 
-    #[test]
-    fn dropping_acknowledged_timer_arm_cancels_before_commit() {
-        let node = Atom::from_utf8(b"cancel@localhost").expect("valid node atom");
+    struct TestContext {
+        ctx: AsyncCtx,
+        inbound: UnboundedSender<PendingMessage<OffHeapTerm>>,
+        host_ops: StdReceiver<HostOp>,
+        _registry: Arc<ResourceOwnerRegistry>,
+    }
+
+    fn test_context(node: &str) -> TestContext {
+        let node = Atom::from_utf8(node.as_bytes()).expect("valid node atom");
         let pid = ErlPid::new(node, 1, 0, 0);
-        let (_inbound_tx, inbound) = unbounded_channel();
+        let (inbound_tx, inbound) = unbounded_channel();
         let (init_tx, _init_rx) = std::sync::mpsc::channel();
-        let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
-        let host_op_tx = HostOpSender::without_wake(host_op_tx);
+        let (host_op_tx, host_ops) = std::sync::mpsc::channel();
         let registry = Arc::new(ResourceOwnerRegistry::new());
         let resource_owner = registry.capture_live_process(DreamPid::new(pid.clone()));
-        let mut ctx = AsyncCtx {
-            pid: pid.clone(),
-            inbound,
-            ack: AckLatch::new(init_tx),
-            host_op_tx,
-            kernel_mask: KernelMask::EMPTY,
-            resource_owner,
-        };
+        TestContext {
+            ctx: AsyncCtx {
+                pid,
+                inbound,
+                ack: AckLatch::new(init_tx),
+                host_op_tx: HostOpSender::without_wake(host_op_tx),
+                kernel_mask: KernelMask::EMPTY,
+                resource_owner,
+            },
+            inbound: inbound_tx,
+            host_ops,
+            _registry: registry,
+        }
+    }
+
+    fn dead_target(ctx: &AsyncCtx) -> ErlPid {
+        ErlPid::new(ctx.pid.node().clone(), 99, 0, 0)
+    }
+
+    #[test]
+    fn dropping_acknowledged_timer_arm_cancels_before_commit() {
+        let TestContext {
+            mut ctx, host_ops, ..
+        } = test_context("cancel@localhost");
+        let pid = ctx.pid.clone();
 
         let mut arm = Box::pin(ctx.send_after(pid, Duration::ZERO, 42_u64));
         let mut task_context = Context::from_waker(Waker::noop());
@@ -346,7 +368,7 @@ mod async_timer_cancellation_tests {
             arm.as_mut().poll(&mut task_context),
             Poll::Pending
         ));
-        let (reference, ack) = match host_op_rx.recv().expect("queued timer prepare") {
+        let (reference, ack) = match host_ops.recv().expect("queued timer prepare") {
             HostOp::ArmNativeTimer {
                 ref_,
                 deferred: true,
@@ -358,7 +380,7 @@ mod async_timer_cancellation_tests {
         ack.complete(Ok(ProcessEffectOutcome::Done));
         drop(arm);
 
-        match host_op_rx.recv().expect("queued timer compensation") {
+        match host_ops.recv().expect("queued timer compensation") {
             HostOp::CancelNativeTimer { ref_, ack: None } => assert_eq!(ref_, reference),
             other => panic!("expected timer cancellation, got {other:?}"),
         }
@@ -366,22 +388,10 @@ mod async_timer_cancellation_tests {
 
     #[test]
     fn completed_timer_arm_commits_without_compensation() {
-        let node = Atom::from_utf8(b"commit@localhost").expect("valid node atom");
-        let pid = ErlPid::new(node, 1, 0, 0);
-        let (_inbound_tx, inbound) = unbounded_channel();
-        let (init_tx, _init_rx) = std::sync::mpsc::channel();
-        let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
-        let host_op_tx = HostOpSender::without_wake(host_op_tx);
-        let registry = Arc::new(ResourceOwnerRegistry::new());
-        let resource_owner = registry.capture_live_process(DreamPid::new(pid.clone()));
-        let mut ctx = AsyncCtx {
-            pid: pid.clone(),
-            inbound,
-            ack: AckLatch::new(init_tx),
-            host_op_tx,
-            kernel_mask: KernelMask::EMPTY,
-            resource_owner,
-        };
+        let TestContext {
+            mut ctx, host_ops, ..
+        } = test_context("commit@localhost");
+        let pid = ctx.pid.clone();
 
         let mut arm = Box::pin(ctx.send_after(pid, Duration::ZERO, 42_u64));
         let mut task_context = Context::from_waker(Waker::noop());
@@ -389,7 +399,7 @@ mod async_timer_cancellation_tests {
             arm.as_mut().poll(&mut task_context),
             Poll::Pending
         ));
-        let (reference, ack) = match host_op_rx.recv().expect("queued timer prepare") {
+        let (reference, ack) = match host_ops.recv().expect("queued timer prepare") {
             HostOp::ArmNativeTimer {
                 ref_,
                 deferred: true,
@@ -405,14 +415,164 @@ mod async_timer_cancellation_tests {
             Poll::Ready(Ok(ref_)) if ref_ == reference
         ));
         drop(arm);
-        match host_op_rx.recv().expect("queued timer commit") {
+        match host_ops.recv().expect("queued timer commit") {
             HostOp::CommitNativeTimer { ref_ } => assert_eq!(ref_, reference),
             other => panic!("expected timer commit, got {other:?}"),
         }
         assert!(
-            host_op_rx.try_recv().is_err(),
+            host_ops.try_recv().is_err(),
             "completed arms do not queue cancellation"
         );
+    }
+
+    #[test]
+    fn dropping_acknowledged_monitor_does_not_publish_it() {
+        let TestContext {
+            mut ctx, host_ops, ..
+        } = test_context("monitor-cancel@localhost");
+        let dead_target = dead_target(&ctx);
+
+        let mut monitor = Box::pin(ctx.monitor(dead_target));
+        let mut task_context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            monitor.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        let ack = match host_ops.recv().expect("queued monitor prepare") {
+            HostOp::Monitor {
+                deferred: true,
+                ack: Some(ack),
+                ..
+            } => ack,
+            other => panic!("expected monitor prepare, got {other:?}"),
+        };
+        ack.complete(Ok(ProcessEffectOutcome::Done));
+        drop(monitor);
+
+        assert!(
+            host_ops.try_recv().is_err(),
+            "an abandoned monitor preparation has no published state to clean up"
+        );
+    }
+
+    #[test]
+    fn completed_monitor_queues_commit_before_returning_handle() {
+        let TestContext {
+            mut ctx, host_ops, ..
+        } = test_context("monitor-commit@localhost");
+        let pid = ctx.pid.clone();
+        let dead_target = dead_target(&ctx);
+
+        let mut monitor = Box::pin(ctx.monitor(dead_target.clone()));
+        let mut task_context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            monitor.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        let (reference, ack) = match host_ops.recv().expect("queued monitor prepare") {
+            HostOp::Monitor {
+                ref_,
+                deferred: true,
+                ack: Some(ack),
+                ..
+            } => (ref_, ack),
+            other => panic!("expected monitor prepare, got {other:?}"),
+        };
+        ack.complete(Ok(ProcessEffectOutcome::Done));
+
+        assert!(matches!(
+            monitor.as_mut().poll(&mut task_context),
+            Poll::Ready(Ok(handle)) if handle.as_ref() == &reference
+        ));
+        match host_ops.recv().expect("queued monitor commit") {
+            HostOp::CommitMonitor {
+                from,
+                target: HostMonitorTarget::Pid(target),
+                ref_,
+            } => {
+                assert_eq!(from, pid);
+                assert_eq!(target, dead_target);
+                assert_eq!(ref_, reference);
+            }
+            other => panic!("expected monitor commit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn monitor_prepare_reports_runtime_stop_without_commit() {
+        let TestContext {
+            mut ctx, host_ops, ..
+        } = test_context("monitor-stop@localhost");
+        let dead_target = dead_target(&ctx);
+
+        let mut monitor = Box::pin(ctx.monitor(dead_target));
+        let mut task_context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            monitor.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        let ack = match host_ops.recv().expect("queued monitor prepare") {
+            HostOp::Monitor { ack: Some(ack), .. } => ack,
+            other => panic!("expected monitor prepare, got {other:?}"),
+        };
+        drop(host_ops);
+        ack.complete(Ok(ProcessEffectOutcome::Done));
+
+        assert!(matches!(
+            monitor.as_mut().poll(&mut task_context),
+            Poll::Ready(Err(ProcessEffectError::RuntimeStopped))
+        ));
+    }
+
+    #[test]
+    fn dropped_node_snapshot_future_keeps_events_typed() {
+        let TestContext {
+            mut ctx,
+            inbound,
+            host_ops,
+            ..
+        } = test_context("nodes-cancel@localhost");
+
+        let mut subscribe = Box::pin(ctx.monitor_nodes());
+        let mut task_context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            subscribe.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        assert!(matches!(
+            host_ops.recv().expect("queued node subscription"),
+            HostOp::MonitorNodes { .. }
+        ));
+        drop(subscribe);
+
+        let event = Term::tuple2(
+            Term::atom(Atom::known("nodeup")),
+            Term::atom(Atom::from_utf8(b"peer@localhost").expect("valid peer atom")),
+        );
+        inbound
+            .send(PendingMessageTracker::new().track(OffHeapTerm::detach(&event)))
+            .expect("queue node event");
+        match ctx.try_recv::<u64>().expect("queued typed node event") {
+            Delivery::NodeUp { node, .. } => assert_eq!(node.as_str(), "peer@localhost"),
+            other => panic!("expected typed nodeup after snapshot cancellation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failed_node_subscription_enqueue_restores_decode_mask() {
+        let TestContext {
+            mut ctx, host_ops, ..
+        } = test_context("nodes-stop@localhost");
+        drop(host_ops);
+
+        let mut subscribe = Box::pin(ctx.monitor_nodes());
+        let mut task_context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            subscribe.as_mut().poll(&mut task_context),
+            Poll::Ready(Err(ProcessEffectError::RuntimeStopped))
+        ));
+        drop(subscribe);
+        assert_eq!(ctx.kernel_mask, KernelMask::EMPTY);
     }
 }
 
@@ -690,16 +850,27 @@ impl AsyncCtx {
     pub async fn monitor(&mut self, target: ErlPid) -> Result<ProcessMonitor, ProcessEffectError> {
         let reference = fresh_process_ref(self.pid.node());
         let (ack, rx) = ProcessEffectAck::channel();
+        let target = HostMonitorTarget::Pid(target);
         self.host_op_tx
             .send(HostOp::Monitor {
                 from: self.pid.clone(),
-                target: HostMonitorTarget::Pid(target),
+                target: target.clone(),
                 ref_: reference.clone(),
+                deferred: true,
                 ack: Some(ack),
             })
             .map_err(|_| ProcessEffectError::RuntimeStopped)?;
         match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
-            ProcessEffectOutcome::Done => Ok(ProcessMonitor::new(reference)),
+            ProcessEffectOutcome::Done => {
+                self.host_op_tx
+                    .send(HostOp::CommitMonitor {
+                        from: self.pid.clone(),
+                        target,
+                        ref_: reference.clone(),
+                    })
+                    .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+                Ok(ProcessMonitor::new(reference))
+            }
             other => unreachable!("monitor returned {other:?}"),
         }
     }
@@ -727,20 +898,26 @@ impl AsyncCtx {
     ///
     /// The returned connected-node snapshot is taken after the subscription is
     /// armed. A concurrent connection may appear in both the snapshot and a
-    /// later [`Delivery::NodeUp`], but it is not missed.
+    /// later [`Delivery::NodeUp`], but it is not missed. The subscription is
+    /// committed once queued; dropping this future abandons only the snapshot,
+    /// and later node events remain typed for this context.
     pub async fn monitor_nodes(&mut self) -> Result<Vec<NodeName>, ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
-        self.host_op_tx
+        let previous_mask = self.kernel_mask;
+        self.kernel_mask = self.kernel_mask.with(KernelMask::NODES);
+        if self
+            .host_op_tx
             .send(HostOp::MonitorNodes {
                 subscriber: self.pid.clone(),
                 ack,
             })
-            .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+            .is_err()
+        {
+            self.kernel_mask = previous_mask;
+            return Err(ProcessEffectError::RuntimeStopped);
+        }
         match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
-            ProcessEffectOutcome::NodeSnapshot(nodes) => {
-                self.kernel_mask = self.kernel_mask.with(KernelMask::NODES);
-                Ok(nodes)
-            }
+            ProcessEffectOutcome::NodeSnapshot(nodes) => Ok(nodes),
             other => unreachable!("monitor nodes returned {other:?}"),
         }
     }
@@ -1039,6 +1216,7 @@ impl ThreadCtx {
                 from: self.pid.clone(),
                 target: HostMonitorTarget::Pid(target),
                 ref_: reference.clone(),
+                deferred: false,
                 ack: Some(ack),
             })
             .map_err(|_| ProcessEffectError::RuntimeStopped)?;

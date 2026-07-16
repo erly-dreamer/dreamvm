@@ -404,6 +404,10 @@ blocking-looking style. A link to a missing local pid returns
 `unlink` succeeds when the link or peer is already gone, as BEAM's `unlink/1`
 does. Monitoring a missing pid succeeds and queues the usual `Delivery::Down`
 with reason `noproc`. `demonitor` returns whether the monitor was still active.
+An async monitor queues its commit immediately before its future returns the
+`ProcessMonitor`; the scheduler may apply that commit just after the return.
+Dropping a pending future leaves no monitor and no immediate `DOWN`; a later
+`demonitor` is ordered after the commit on the same process-effect lane.
 Remote pids use Erlang distribution when the VM runs as a named node, including
 an embedded VM whose processes were created before its wire name was installed.
 An unreachable peer produces the ordinary `noconnection` exit or `DOWN`. A
@@ -422,7 +426,10 @@ Each context can call `monitor_nodes` to subscribe to typed
 `Delivery::NodeUp` and `Delivery::NodeDown` events. The operation returns the
 connected-node snapshot after arming the subscription, so callers can seed
 their current view without a gap. A concurrent connection may also arrive as a
-node-up event; consumers should treat that duplicate as idempotent.
+node-up event; consumers should treat that duplicate as idempotent. For
+`AsyncCtx`, queueing the subscription commits it. Dropping the pending future
+abandons only the snapshot; the context keeps decoding later node events as
+typed deliveries.
 
 Process bodies return `Result<(), ExitReason>`. Panics are caught at native
 process boundaries and become abnormal exits. Every service and process home

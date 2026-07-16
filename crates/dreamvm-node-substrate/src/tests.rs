@@ -411,6 +411,7 @@ fn monitor_mints_ref_and_queues_bookkeeping() {
             from: f,
             target: HostMonitorTarget::Pid(t),
             ref_: r,
+            deferred: false,
             ack: None,
         } => {
             assert_eq!(f, from);

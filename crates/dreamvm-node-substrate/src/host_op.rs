@@ -517,9 +517,11 @@ pub enum HostOp {
 
     /// Establish a monitor from `from` to `target`, recorded under `ref_`.
     ///
-    /// The Tx mints `ref_` via `local_ref` (so the host knows the monitor ref
-    /// synchronously) and queues the table-side bookkeeping here. A remote
-    /// target routes onto the dist monitor path in the drain.
+    /// The host mints `ref_` before queueing this operation. Synchronous hosts
+    /// publish the table-side bookkeeping directly. Async process homes first
+    /// validate with `deferred`, then publish through [`Self::CommitMonitor`]
+    /// as they return the handle. A remote target routes onto the distribution
+    /// monitor path in the drain.
     Monitor {
         /// The monitoring process.
         from: Pid,
@@ -527,8 +529,24 @@ pub enum HostOp {
         target: MonitorTarget,
         /// The monitor ref the Tx already returned to the host.
         ref_: Ref,
+        /// Validate without publishing until [`Self::CommitMonitor`].
+        deferred: bool,
         /// Optional result channel for a public process-home call.
         ack: Option<ProcessEffectAck>,
+    },
+
+    /// Publish a validated deferred monitor.
+    ///
+    /// Async process homes queue this immediately before returning the monitor
+    /// handle. A dropped acknowledgement future never queues the commit, so a
+    /// dead target cannot leave an unowned monitor or `DOWN` behind.
+    CommitMonitor {
+        /// The monitoring process.
+        from: Pid,
+        /// The monitored target.
+        target: MonitorTarget,
+        /// Reference returned by the completing async operation.
+        ref_: Ref,
     },
 
     /// Remove a monitor (`from`'s monitor identified by `ref_`).

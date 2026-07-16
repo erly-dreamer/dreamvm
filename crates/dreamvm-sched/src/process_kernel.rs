@@ -1109,10 +1109,19 @@ impl ProcessKernel {
                 from,
                 target,
                 ref_,
+                deferred,
                 ack,
             } => {
                 let outcome = if !self.table.is_alive(&from) {
                     Err(ProcessEffectError::ProcessGone)
+                } else if deferred {
+                    match &target {
+                        HostMonitorTarget::Pid(pid) if self.table.is_local_node(pid.node()) => {
+                            Ok(ProcessEffectOutcome::Done)
+                        }
+                        HostMonitorTarget::Name(_) => Ok(ProcessEffectOutcome::Done),
+                        HostMonitorTarget::Pid(_) => Err(ProcessEffectError::RemoteUnsupported),
+                    }
                 } else {
                     match target {
                         HostMonitorTarget::Pid(pid) if self.table.is_local_node(pid.node()) => {
@@ -1134,6 +1143,26 @@ impl ProcessKernel {
                 };
                 if let Some(ack) = ack {
                     ack.complete(outcome);
+                }
+            }
+            HostOp::CommitMonitor { from, target, ref_ } => {
+                if !self.table.is_alive(&from) {
+                    return;
+                }
+                match target {
+                    HostMonitorTarget::Pid(pid) if self.table.is_local_node(pid.node()) => {
+                        if self.table.monitor(&from, &pid, ref_.clone()).is_none() {
+                            self.table.deliver_immediate_pid_down(&from, &ref_, &pid);
+                        }
+                    }
+                    HostMonitorTarget::Name(name) => {
+                        let name = AtomIndex::pack(name, 0, 0);
+                        if !self.table.monitor_by_name(&from, &name, ref_.clone()) {
+                            self.table
+                                .deliver_immediate_named_down(&from, &ref_, &name, "noproc");
+                        }
+                    }
+                    HostMonitorTarget::Pid(_) => {}
                 }
             }
             HostOp::Demonitor { from, ref_, ack } => {
@@ -2597,6 +2626,52 @@ mod tests {
     }
 
     #[test]
+    fn deferred_dead_monitor_has_no_down_until_commit() {
+        let mut kernel = ProcessKernel::new();
+        let observer = kernel.table.spawn(SpawnOpts::default());
+        let dead_target = ErlPid::new(kernel.table.local_node().clone(), 99, 0, 0);
+        let monitor_ref = ErlRef::new(kernel.table.local_node().clone(), 0, &[3, 0, 0])
+            .expect("valid local monitor reference");
+        let (ack, ack_rx) = ProcessEffectAck::channel();
+
+        kernel.apply_host_op(HostOp::Monitor {
+            from: observer.clone(),
+            target: HostMonitorTarget::Pid(dead_target.clone()),
+            ref_: monitor_ref.clone(),
+            deferred: true,
+            ack: Some(ack),
+        });
+        assert_eq!(
+            ack_rx.blocking_recv().expect("monitor prepare ack"),
+            Ok(ProcessEffectOutcome::Done)
+        );
+        let observer_process = kernel.table.get(&observer).expect("observer remains alive");
+        assert!(observer_process.inbox.message_is_empty());
+        assert!(
+            observer_process
+                .rare_opt()
+                .is_none_or(|rare| !rare.monitors_out.contains_key(&monitor_ref)),
+            "preparation does not publish an unreachable monitor"
+        );
+
+        kernel.apply_host_op(HostOp::CommitMonitor {
+            from: observer.clone(),
+            target: HostMonitorTarget::Pid(dead_target),
+            ref_: monitor_ref,
+        });
+        assert_eq!(
+            kernel
+                .table
+                .get(&observer)
+                .expect("observer remains alive")
+                .inbox
+                .message_len(),
+            1,
+            "a completed monitor retains BEAM's immediate noproc DOWN"
+        );
+    }
+
+    #[test]
     fn native_signal_limit_uses_typed_overflow_reason() {
         let mut kernel = ProcessKernel::new();
         kernel.set_max_signal_queue_len(1).unwrap();
@@ -2774,6 +2849,7 @@ mod tests {
             from: from.clone(),
             target: HostMonitorTarget::Pid(remote.clone()),
             ref_: monitor_ref,
+            deferred: false,
             ack: Some(monitor_ack),
         });
         assert_eq!(

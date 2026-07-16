@@ -2814,8 +2814,24 @@ impl Scheduler {
                 from,
                 target,
                 ref_,
+                deferred,
                 ack,
-            } => self.apply_host_monitor(from, target, ref_, ack),
+            } => {
+                if deferred {
+                    let outcome = self.validate_host_monitor(&from, &target);
+                    if let Some(ack) = ack {
+                        ack.complete(outcome);
+                    }
+                } else {
+                    self.apply_host_monitor(from, target, ref_, ack);
+                }
+            }
+
+            HostOp::CommitMonitor {
+                from,
+                target,
+                ref_,
+            } => self.apply_host_monitor(from, target, ref_, None),
 
             HostOp::Demonitor { from, ref_, ack } => {
                 self.apply_host_demonitor(from, ref_, ack)
@@ -4132,6 +4148,28 @@ impl Scheduler {
             remote: to.clone(),
         });
         Ok(ProcessEffectOutcome::Done)
+    }
+
+    /// Validate a deferred monitor without making it observable.
+    fn validate_host_monitor(
+        &self,
+        from: &ErlPid,
+        target: &HostMonitorTarget,
+    ) -> Result<ProcessEffectOutcome, ProcessEffectError> {
+        if !self.kernel.table.is_alive(from) {
+            return Err(ProcessEffectError::ProcessGone);
+        }
+        match target {
+            HostMonitorTarget::Pid(pid)
+                if !self.kernel.table.is_local_node(pid.node())
+                    && !self.kernel.table.has_distribution_identity() =>
+            {
+                Err(ProcessEffectError::RemoteUnsupported)
+            }
+            HostMonitorTarget::Pid(_) | HostMonitorTarget::Name(_) => {
+                Ok(ProcessEffectOutcome::Done)
+            }
+        }
     }
 
     /// Apply a [`HostOp::Monitor`] (local primitive or remote dist queue).
