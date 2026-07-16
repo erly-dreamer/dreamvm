@@ -41,7 +41,7 @@ route to current behavior and remaining limitations:
 | `erlang:system_monitor/2` `large_heap`    | PARTIAL (`#[ignore]`'d, blocked on the GC bug) |
 | `erlang:system_monitor/2` `long_message_queue` | LANDED (O3 -- edge-triggered watermark) |
 | `erlang:system_monitor/2` `busy_port`, `busy_dist_port` | OPTION + SHAPE LANDED (O3); no live trigger -- DREAM has no port back-pressure |
-| `erlang:system_profile/2`                 | PARTIAL: tuple shapes, timestamps, activity edges, and self-drop are implemented. Cross-scheduler delivery is incorrect when the profiler and emitting scheduler differ; see below. `exclusive` / `runnable_ports` have no DREAM runtime analogue. |
+| `erlang:system_profile/2`                 | PARTIAL: `runnable_procs` and `scheduler` tuple shapes, timestamps, activity edges, self-drop, and cross-scheduler delivery are implemented. `exclusive` / `runnable_ports` have no DREAM runtime analogue. |
 | `seq_trace` token propagation (set/get/print + serial/label threading through send -> mailbox -> receive) | LANDED (local AND cross-node -- O6) |
 | `seq_trace` cross-node token on the dist wire (`_TT` opcodes carry the token 5-tuple, encode + decode + re-establish) | LANDED (O6) |
 | `seq_trace` *event* emission (`{seq_trace, Label, {send\|receive\|print, ...}}` to a system seq tracer) | LANDED (system-seq-tracer registry + event builder; local AND cross-node) |
@@ -111,12 +111,14 @@ queue that the dedicated `sys_msg_dispatcher` thread drains FIFO. For a
 SYSPROF entry the dispatcher resolves the receiver at delivery
 (`receiver = erts_get_system_profile()`, `erl_trace.c:2766`) and then
 `erts_queue_message(profiler, ..., am_system)` onto the profiler's
-mailbox. DREAM emits inline from the schedule boundary via
-`ProcessTable::deliver_external`, which is precisely the dispatcher's
-final step: it *enqueues* onto the profiler's mailbox and marks it
-runnable, so the profiler consumes the message on its own next slot (not
-synchronously inside the emitting context). At N=1 the emit call order is the
-FIFO order, so the delivered message ordering already matches OTP. One
+mailbox. DREAM emits inline from the schedule boundary through
+`ProcessTable::deliver_routed`, which performs the dispatcher's final step at
+the profiler's current scheduler: it *enqueues* onto the profiler's mailbox and
+marks it runnable, so the profiler consumes the message on its own next slot
+(not synchronously inside the emitting context). The routed path follows
+migration overrides, so registration and emission do not need to happen on the
+same scheduler. At N=1 the emit call order is the FIFO order, so the delivered
+message ordering already matches OTP. One
 observable behavior supplied by OTP's dispatcher is the **`from == receiver`
 drop** (`erl_trace.c:2769`):
 `from` for `runnable_procs` is the profiled pid, so a process that
@@ -130,12 +132,11 @@ drop; scheduler-activity messages are enqueued by OTP with `from = NIL`
 and so are never self-dropped. Pinned by
 `runnable_procs_self_drop_oracle.rs`.
 
-DREAM does not use a separate global system-message dispatcher. Its scheduler
-emit sites currently call the local `ProcessTable::deliver_external` path. At
-N>1 that is a correctness gap: an event emitted on a sibling is dropped when
-the profiler process belongs to another scheduler. The fix is to use the
-migration-stable routed delivery path and cover a profiler and tracee placed on
-different schedulers. This is tracked as fix-now work in the backlog.
+DREAM does not use a separate global system-message dispatcher. The scheduler
+emit sites use the same migration-stable routed delivery seam as other
+tokenless VM messages. `cross_sched_system_profile.rs` pins both
+`runnable_procs` and `scheduler` events with a real BEAM profiler and workload
+placed on different schedulers.
 
 ## 1. `erlang:trace/3` + `trace_pattern/3` -- the workhorse
 

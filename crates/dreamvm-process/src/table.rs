@@ -5538,12 +5538,10 @@ impl ProcessTable {
     /// waking it. The routed analogue of [`Self::send`] (which is local-only): this
     /// is the same `deliver_to_local_pid_routed` seam the timer-fire path uses.
     ///
-    /// Used by the cross-scheduler `cancel_timer` / `read_timer` async path (#126):
-    /// the arming scheduler owns the wheel but the caller may be on another
-    /// scheduler, so the `{cancel_timer | read_timer, Ref, Result}` info message
-    /// must route to the caller's home. Returns `false` only for a genuinely dead
-    /// target (BEAM's silent drop). At N=1 (no outbox) this is the byte-identical
-    /// local delivery.
+    /// Used by tokenless VM messages whose receiver may be sibling-owned, such
+    /// as async timer replies and `system_profile/2` events. Returns `false` only
+    /// for a genuinely dead target (BEAM's silent drop). At N=1 (no outbox) this
+    /// is the byte-identical local delivery.
     pub fn deliver_routed(&mut self, target: &ErlPid, msg: Term) -> bool {
         self.deliver_to_local_pid_routed(target.clone(), &msg, MsgToken::Undefined, true, false)
             .is_some()

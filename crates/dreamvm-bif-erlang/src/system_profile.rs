@@ -160,8 +160,9 @@ pub fn emit_runnable_proc(
         where_term,
         ts,
     ]);
-    // `deliver_external` wakes a profiler parked on `receive`.
-    table.deliver_external(&profiler, msg);
+    // The profiler is VM-wide and may live on a sibling scheduler. Routed
+    // delivery also wakes it when it is parked on `receive`.
+    table.deliver_routed(&profiler, msg);
 }
 
 /// Emit a `scheduler` profile message:
@@ -198,5 +199,7 @@ pub fn emit_scheduler(
         Term::int(active_count as i64),
         ts,
     ]);
-    table.deliver_external(&profiler, msg);
+    // Scheduler activity is VM-wide; the registered profiler need not be in
+    // this scheduler's local process table.
+    table.deliver_routed(&profiler, msg);
 }

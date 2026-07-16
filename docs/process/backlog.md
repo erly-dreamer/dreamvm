@@ -519,15 +519,6 @@ as a wall is stale on that row).
 - **[Process]** Signal-ordering chunk 4-5 residual (optional): chunk 4 -- a criterion A/B re-confirmation of the message hot path (`dreamvm-process/benches/inbox_recv.rs`); chunk 5 -- optional `.beam`-fixture breadth for arrival-order edge cases. See `docs/design/signal-message-arrival-ordering.md`.
 - **[Process]** Newly-spawned process scheduling-latency tail: load-dependent + architectural (bounded park intervals + the 3-hop async steal/migration handoff stacking under core oversubscription). Re-measure on a clean/CI host before investing; the bounded ms-scale tail may already be acceptable. See `docs/design/multi-scheduler-runtime.md` (proactive wakeup-other poking).
 - **[Observability]** `system_information:load_report/0` crashes the boot-driver watchdog: `erl_parse:parse_term/1` on the ~158K-token dump ~14s vs OTP ~34ms (the Gate-2 dispatch wall on `erl_scan`/`erl_parse`). The gen_server `load_report/2` path works. Tracks the dispatch lever.
-- **[FIX-NOW / Multi-sched observability]** Route `system_profile/2` messages
-  through the target process's migration-stable inbox. Both emitters in
-  `dreamvm-bif-erlang::system_profile` currently call the emitting scheduler's
-  local `ProcessTable::deliver_external`; if the profiler belongs to another
-  scheduler, that lookup misses and the profile event is silently dropped.
-  Use the routed system-message seam (`ProcessTable::deliver_routed`) and add a
-  real-BEAM N>1 regression that places the profiler and emitting process on
-  different schedulers. Cover `runnable_procs` and `scheduler` events, including
-  a migration between registration and emission.
 - **[FIX-NOW / Multi-sched code lifecycle]** Make `soft_purge` and `purge`
   inspect old-code frames on every scheduler. `try_purge_orchestrate` currently
   builds candidates from `ctx.table.iter_pids()`, which sees only the caller's

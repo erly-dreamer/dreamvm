@@ -149,9 +149,9 @@ limitation are documented in `docs/profilers-guide.md`.
 The multi-scheduler runtime also resolved this ADR's statistics deferral.
 Normal-scheduler run queues, wall time, active tasks, and microstate accounting
 are reported per configured scheduler, including offline workers where OTP does
-so. `system_profile/2` has a separate N>1 delivery bug: sibling emitters still
-use a scheduler-local mailbox path when the profiler may live elsewhere. That
-BEAM-visible divergence is fix-now work, not a restored deferral.
+so. `system_profile/2` events also route to the profiler's current scheduler;
+the real-BEAM N>1 regression places the profiler and emitter on different
+schedulers.
 
 ## References
 
