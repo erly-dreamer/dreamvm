@@ -134,6 +134,34 @@ VM closes its ingress. Its `Rejected` variant retains `AtomTableError` for the
 immediate-atom exhaustion. A call already racing shutdown may complete when it
 observes an open ingress, matching the other `Node` operations.
 
+### State scope
+
+Mutable runtime behavior belongs to one `Vm`. Process tables, code and ETS
+registries, application environment, native-import diagnostics, queue limits,
+host adapters, reply scopes, and process-home pools are created with that VM
+and released with it. Equal pid values from independent VMs are safe because
+application-facing handles retain the private VM ingress that owns them.
+
+The process-wide state used by this layer has narrower jobs:
+
+- link-time inventories describe executable capabilities: native child types,
+  typed imports, application-environment accessors, and NIF interceptions;
+- canonical identity registries and monotonic IDs prevent atom, code-server,
+  and connection identities from colliding; and
+- the hard-exit cleanup registry holds weak references so an explicit process
+  exit can release still-owned OS resources without retaining or sharing them.
+
+None of those stores per-VM policy or live process state. Scheduler
+thread-locals are dispatch context, not ownership: the run-loop guard installs
+handles from the current VM and clears them on every exit path. Work leaving a
+scheduler slot captures an explicit handle instead of inheriting ambient
+state. The concurrent and recreated-VM cases are pinned by
+`process_handle_isolation`, `native_import_isolation`,
+`vm_environment_isolation`, `embed_queue_limits`, and
+`net_kernel_roundtrip`. A new mutable process static that changes VM behavior
+would violate this boundary unless it is deliberately designed as a shared
+host-level envelope.
+
 ### Hosted Rust services
 
 ```text
