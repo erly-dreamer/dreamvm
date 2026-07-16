@@ -155,9 +155,12 @@ queries follow the same residency rule. A producer reports work to the owning
 scheduler; it does not mutate the destination table itself.
 
 Distribution uses a separate event inbox. The reusable router can fan node-wide
-events to all shards and pid-scoped events to one shard. The CLI distribution
-serve loop still drives one scheduler directly, so connecting the full
-multi-scheduler shard set to that loop remains a distinct integration task.
+events to all shards and pid-scoped events to one shard. In the CLI runtime the
+primary scheduler owns the distribution coordinator while sibling schedulers
+continue to execute BEAM work; process-targeted delivery follows current
+residency. The named embedded distribution service is not yet connected to the
+full shard set, so `Vm` configuration rejects named distribution with more than
+one scheduler before acquiring network resources.
 
 ## Reductions and fairness
 

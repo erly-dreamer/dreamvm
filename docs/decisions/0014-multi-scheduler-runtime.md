@@ -1,33 +1,23 @@
 # 0014: Multi-scheduler runtime -- N dedicated scheduler threads over a shared `Arc<Environment>`
 
-Status: Accepted -- IMPLEMENTED (R1-R6 landed; the multi-scheduler runtime is
-COMPLETE). The cross-table migration / steal-on-idle work-pulling follow-on
-now has a committed design (`docs/design/scheduler-migration.md`, the M1-M5
-chunk series) -- see the "Amendment (migration)" section below for the
-ownership decision that discharges the "After R6" deferral. The
-`DistInboxRouter` N-shard cross-node fan-out remains the one open follow-on
-noted in `multi-scheduler-runtime.md` "After R6".
+Status: Accepted and implemented. The migration amendment is implemented as
+well. Named embedded distribution remains limited to one scheduler until its
+inbound coordinator is connected to the scheduler shard set.
 Date: 2026-06-12 (amended 2026-06-13: migration ownership decision)
 
 ## Context
 
-DREAM is single-scheduler. A single scheduler loses any multi-core
-comparison against C BEAM, and the measured v0.6 perf gaps -- ring
-throughput ~98x, spawn cost, list-compute (sieve) -- have a multi-core
-runtime as a primary lever (`MEMORY.md` "v0.6 parallel sweep COMPLETE +
-perf bar adjudicated"; backlog "## Substrate / scheduler readiness",
-which names "Multi-scheduler / threaded pool execution" the **headline
-v0.6 substrate item**). C BEAM has had SMP schedulers since R12 (2007);
-parity requires DREAM to run N BEAM schedulers across N cores.
+When this decision was made, DREAM ran one BEAM scheduler. That prevented BEAM
+work from using several cores and left large gaps in compute and message-
+passing workloads. C BEAM has used SMP schedulers since R12 (2007); DREAM
+needed several schedulers running concurrently to pursue compatibility and
+performance parity.
 
-The `Scheduler` / `Environment` / `ControllerSet` structural split is
-done, and `docs/design/scheduler-environment-decomposition.md` (8 chunks)
-makes `Environment` shareable as `Arc<Environment>` without changing
-scheduler cardinality. That decomposition explicitly defers the N-thread
-*runtime* -- cross-scheduler send (its H4), port migration (H6), shared
-halt (H7), work-stealing, `fcalls` carry-forward -- to "a separate,
-dependent chunk series." This ADR decides that runtime; the full
-architecture + roadmap is `docs/design/multi-scheduler-runtime.md`.
+The existing `Scheduler` / `Environment` / `ControllerSet` split made
+`Environment` shareable as `Arc<Environment>` without changing scheduler
+cardinality. This ADR decided the N-thread runtime, including ownership,
+cross-scheduler delivery, shutdown, and balancing. The maintained architecture
+is in `docs/design/multi-scheduler-runtime.md`.
 
 The decision space (from the maintainer mandate): (a) N dedicated OS
 threads each running a scheduler loop, tokio as a separate async runtime
@@ -36,7 +26,7 @@ BEAM process / scheduler loop is a tokio task); (c) a hybrid.
 
 ### The decisive facts (verified against source)
 
-- **DREAM already runs option (a) at N=1 in production.** The daemon
+- **DREAM already ran option (a) at N=1.** The daemon
   drives `scheduler.run_one()` on a dedicated `std::thread::spawn`
   thread named `dreamvm-scheduler` (16 MiB stack,
   `dreamvm_sched::BEAM_INTERP_STACK_SIZE`), `Handle::enter()`d into a
@@ -142,37 +132,33 @@ on (option (a)).** Specifically:
    Per-sender FIFO is preserved, including across migration, by flushing
    a process's pending cross-scheduler sends before it migrates.
 
-4. **Send + Sync plan.** `Environment` becomes `Sync` via the
-   decomposition (chunks 1-8). `Scheduler` is already `Send`.
+4. **Send + Sync plan.** `Environment` becomes `Sync` through the ownership
+   decomposition. `Scheduler` is already `Send`.
    `ProcessTable` and per-process `SignalQueue` stay per-scheduler and
    un-shared (no lock); cross-scheduler effects are an enqueue onto the
    destination scheduler's inbox, applied under that scheduler's `&mut`
    -- so the "signal queue MPSC" requirement is satisfied by the
    *inbox* MPSC, not by making the per-process queue concurrent.
    `PortTable` needs `Send` (it moves with its `Scheduler`), not `Sync`
-   (no two schedulers share one). `async_bif::CURRENT_PID` is already
-   correct (verification + loom test only).
+   (no two schedulers share one). Async-BIF caller attribution remains
+   scheduler-local and is installed for each slot.
 
 5. **Reduction / preemption.** Per-thread and unchanged: the interpreter
-   yields at `fcalls <= 0`; multi-scheduler only changes which thread
-   runs the next slot. `fcalls` carry-forward (OTP's watermark vs
-   DREAM's per-slot reset) is fixed as an independent chunk -- it is a
-   fairness divergence present at N=1 too, orthogonal to thread count.
-   The JIT-Tier-1 preemption gap stays a JIT concern; the interpreter
-   carries the v0.6 headline workloads, so multi-scheduler does not
-   block on it.
+   yields at `fcalls <= 0`; multi-scheduler only changes which thread runs the
+   next slot. Process reduction totals, including boundary-operation overshoot,
+   remain attached to the process when its owner changes. The JIT participates
+   in the same budget through its own execution contract.
 
-6. **loom DoD.** Every chunk touching a lock-free seam ships a
-   `#[cfg(loom)]` harness in the same commit: cross-scheduler MPSC inbox
-   (FIFO + no-loss), work-stealing deque integration, `DistInboxRouter`
-   sharding, `PortTable` notify race, `AsyncBifVmState` isolation,
-   migration-FIFO flush.
+6. **Concurrency verification.** Lock-free seams require focused concurrency
+   coverage: FIFO and no-loss for the scheduler inbox, work-stealing and
+   migration handoff, VM-local async-BIF attribution, and routing that remains
+   ordered while a process changes owners. Loom is used where it can model the
+   owned primitive; real-thread and real-BEAM tests cover the full runtime.
 
-7. **Incremental landing.** Six runtime chunks R1-R6 after decomposition
-   chunk 8. R1-R5 keep N=1 byte-identical (real-`.beam`-fixture suite is
-   the gate at each step); R6 is the N>1 flip, gated additionally by a
-   multi-core throughput measurement toward the 1.5x-of-C-BEAM bar and
-   the full acceptance / dist / Phoenix suites under N>1.
+7. **One-scheduler compatibility.** The one-scheduler mode uses the same
+   ownership and delivery model without installing sibling routing on its local
+   fast path. Multi-scheduler activation is additionally gated by N>1 behavior,
+   shutdown, and throughput coverage.
 
 ## Consequences
 
@@ -201,45 +187,34 @@ on (option (a)).** Specifically:
   deques are easy to get subtly wrong; the audited, loom-tested upstream
   is the right call vs forking a Chase-Lev. ADR 0009 satisfied (`unsafe`
   + evidence live in the dep).
-- **Steal-on-idle is not OTP's full `check_balance`.** A
-  slow-producer/fast-consumer topology could be less fair than OTP until
-  the periodic-rebalance follow-on lands. Accepted: steal-on-idle covers
-  the named workloads; the gap has a trigger (a fairness oracle), not a
-  silent defer.
-- **Ports pinned to their owner's scheduler** (no migration at v0.6,
-  decomposition H6). A port-heavy process cannot be stolen. Accepted
-  with a trigger.
-- **fcalls carry-forward is a behaviour change** (vs the current per-slot
-  reset). It moves DREAM *toward* OTP, gated by the K3 reduction-cost
-  fixtures and a fairness micro-fixture.
+- **Balancing is simpler than OTP's full `check_balance`.** DREAM combines
+  steal-on-idle with bounded proactive pushes. A slow-producer/fast-consumer
+  topology may still balance differently from OTP; the maintained policy and
+  fairness coverage live in `docs/design/multi-scheduler-runtime.md`.
+- **Ports pin their owning process to one scheduler.** A port-heavy process
+  cannot be stolen until port ownership has a safe migration protocol.
+- **Reduction accounting must survive scheduler changes.** The scheduler now
+  records a boundary operation's budget overshoot in the process reduction
+  tally, so migration does not discard work already charged.
 
 ### Neutral
 
 - Dirty schedulers (the rejected (c)-hybrid's real home) layer on top of
   the present tokio runtime if/when a NIF ABI lands. Not in this ADR's
   scope.
-- The tokio worker pool sizes I/O multiplexing, not BEAM execution, so
-  it need not scale 1:1 with `+S`. The daemon's current
-  `worker_threads = CPU count` is likely oversized once BEAM execution
-  moves off the tokio pool; tuned at R6.
+- The Tokio worker pool sizes I/O multiplexing, not BEAM execution, so it need
+  not scale 1:1 with `+S` and may be tuned independently.
 
 ## Amendment (migration): the cross-table process-migration ownership model
 
-*Added 2026-06-13. Discharges the "Steal-on-idle is not OTP's full
-`check_balance`" / "cross-table migration is the documented post-R6
-follow-on" deferral recorded in this ADR's "Negative / risks accepted"
-and in `multi-scheduler-runtime.md` "After R6". The full design is
-`docs/design/scheduler-migration.md` (the M1-M5 chunk series); this
-amendment records the load-bearing ownership decision so the ADR stays
-the authority on it. No landed decision changes; this fills the one
-reserved seam (the "sharded override consulted only after migration"
-named in Decision point 3).*
+*Added 2026-06-13. This amendment decides how a process moves between two
+scheduler-owned tables. The maintained protocol and balancing policy are in
+`docs/design/scheduler-migration.md`; this ADR remains the authority for the
+ownership choice.*
 
-R6 distributes load by **placement** (independent process trees seeded
-across the N schedulers via the home-by-pid-id resolver); a process
-never moves between schedulers. Dynamic balancing -- an idle scheduler
-pulling work off a busy one (steal-on-idle, the R3 `Stealer` seam's
-purpose) -- requires *migrating* a process across two scheduler tables.
+Initial placement distributes process trees across the scheduler set. Dynamic
+balancing -- an idle scheduler pulling work from a busy one -- requires
+*migrating* a process across two scheduler tables.
 DREAM's `Process` (lifecycle) lives by value in the owning scheduler's
 `ProcessTable`, and its `Task` (interp state) lives by value in the
 owning scheduler's `Pool`; a run-queue entry is only a pid. So a steal
@@ -250,12 +225,12 @@ move of two owned records**.
 
 **Decision: migration is move-via-inbox, not shared-structure.** A
 migration is a new `CrossSchedSignal` variant: the thief (idle scheduler)
-sends a `MigrateRequest` onto the victim's R2 inbox; the victim, at its
+sends a `MigrateRequest` onto the victim's inbox; the victim, at its
 own slot boundary under its own `&mut`, removes the `Process` from its
 `ProcessTable` and the `Task` from its `Pool`, packs them into a handoff
 envelope, and enqueues it onto the thief's inbox; the thief installs them
 under its own `&mut` at its next slot boundary. The records travel by
-value over the same MPSC `Channel` the R2 signal inbox uses (`Process`
+value over the same MPSC channel used for scheduler signals (`Process`
 and `Task` are already `Send`). This **preserves this ADR's central
 invariant verbatim** -- a process lives in exactly one scheduler's table,
 every `&mut Process` runs on its owner, cross-scheduler effects are an
@@ -269,15 +244,14 @@ The alternative -- making `Process`/`Task` live in a shared
 (OTP's model) -- is **rejected** on the same grounds this ADR rejected
 option (b) for the runtime: it re-introduces the per-process lock OTP
 keeps off the hot path (the interpreter's per-instruction `get_mut`), it
-un-lands the by-value `ProcessTable` every R1-R6 seam assumes, and it
-re-pays on the common case a cost the inbox already eliminated to "save"
+discards the by-value `ProcessTable` ownership used throughout the runtime,
+and it re-pays on the common case a cost the inbox already eliminated to "save"
 on an event (migration) that is rare by construction. Owned-by-value
 tables are *why* the rest of the VM is lock-free; migration pays the
 one-time record move so the interpreter never pays a lock.
 
-**The reserved override directory ships with M1.** Decision point 3
-reserved "a sharded override consulted only after migration." Migration
-makes it load-bearing: a migrated process no longer lives where
+**Migration requires the residency override directory.** A migrated process no
+longer lives where
 `pid.id() % N` says, so `home_of` consults a sharded
 `pid -> scheduler` override (empty until the first migration, written
 only at migration, scrubbed at exit) after the pure resolver. A signal
@@ -287,24 +261,23 @@ the migration analogue of OTP's proxy-process forward (`erl_process.c:6460`)
 without a standing proxy object. The per-sender FIFO invariant (this
 ADR's invariant #2, "including across migration") holds via the
 slot-boundary-pack discipline (a process is packed only between slots,
-never mid-slot) plus the single-receiver-inbox FIFO; loom harness #6
-(deferred at R6 with "there is no migration-flush code path to model
-yet") models it directly. The steal *policy* (steal half the victim's
+never mid-slot) plus the single-receiver-inbox FIFO. The steal *policy*
+(steal half the victim's
 lower-priority lane, capped; anti-thrash guards) follows OTP's
 `try_steal_task_from_victim` (`erl_process.c:4468`); the full periodic
-`check_balance` push (`erl_process.c:4894`) stays deferred behind the
-fairness oracle (the M4 producer/consumer fixture is its named,
-reproducible trigger). See `docs/design/scheduler-migration.md`.
+`check_balance` push (`erl_process.c:4894`) remains unnecessary unless a
+maintained fairness workload demonstrates a gap. See
+`docs/design/scheduler-migration.md`.
 
 ## References
 
-- `docs/design/scheduler-migration.md` -- the migration + work-stealing
-  design (the M1-M5 chunk series; the move-via-inbox ownership decision,
-  the override directory, the steal/balance policy, the fairness oracle).
+- `docs/design/scheduler-migration.md` -- migration and work stealing: the
+  move-via-inbox protocol, residency directory, balancing policy, and fairness
+  coverage.
 - `docs/design/multi-scheduler-runtime.md` -- the full architecture +
   roadmap (this ADR is the core commitment).
-- `docs/design/scheduler-environment-decomposition.md` -- the
-  prerequisite `Arc<Environment>` chunk series (1-8).
+- `docs/design/scheduler-environment-decomposition.md` -- the prerequisite
+  `Arc<Environment>` ownership split.
 - OTP source: `~/github/erlang/otp/erts/emulator/beam/erl_process.{c,h}`
   (`ErtsSchedulerData` per-scheduler state `erl_process.h:687`;
   `try_steal_task` `erl_process.c:4640`; `check_balance`
@@ -312,11 +285,9 @@ reproducible trigger). See `docs/design/scheduler-migration.md`.
   `scheduler_wait` `erl_process.c:3452`; balance cadence
   `ERTS_RUNQ_CHECK_BALANCE_REDS_PER_SCHED` `erl_process.c:63`),
   `erl_vm.h:53` (`CONTEXT_REDS 4000`).
-- DREAM source: `daemon_cmd.rs::drive_scheduler_until_signal` (the N=1
-  dedicated-thread topology), `dreamvm-interp/src/lib.rs:587,716`
-  (SLOT_BUDGET + should_yield), `run_loop/mod.rs:159` (the slot state
-  machine), `run_loop/drain.rs:966` (trap resume),
-  `dreamvm-bif-inet/src/trap.rs:62` (trap_io spawn),
-  `dreamvm-resources/src/async_bif.rs` (per-VM CURRENT_PID),
-  `dreamvm-resources/src/dist_inbox.rs:550` (DistInboxRouter sharding).
+- DREAM source: `dreamvm-cli::daemon_cmd::drive_scheduler_until_signal` and
+  `dreamvm-host-runtime::SchedulerRuntime` (scheduler thread ownership),
+  `dreamvm-sched::SchedulerSet` (construction and routing), the scheduler run
+  loop (slot execution and trap resume), and
+  `dreamvm-resources::async_bif` (scheduler-local current-process attribution).
 - ADR 0008 (differential testing), ADR 0009 (feature-gated `unsafe`).

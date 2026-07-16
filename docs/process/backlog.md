@@ -519,6 +519,24 @@ as a wall is stale on that row).
 - **[Process]** Signal-ordering chunk 4-5 residual (optional): chunk 4 -- a criterion A/B re-confirmation of the message hot path (`dreamvm-process/benches/inbox_recv.rs`); chunk 5 -- optional `.beam`-fixture breadth for arrival-order edge cases. See `docs/design/signal-message-arrival-ordering.md`.
 - **[Process]** Newly-spawned process scheduling-latency tail: load-dependent + architectural (bounded park intervals + the 3-hop async steal/migration handoff stacking under core oversubscription). Re-measure on a clean/CI host before investing; the bounded ms-scale tail may already be acceptable. See `docs/design/multi-scheduler-runtime.md` (proactive wakeup-other poking).
 - **[Observability]** `system_information:load_report/0` crashes the boot-driver watchdog: `erl_parse:parse_term/1` on the ~158K-token dump ~14s vs OTP ~34ms (the Gate-2 dispatch wall on `erl_scan`/`erl_parse`). The gen_server `load_report/2` path works. Tracks the dispatch lever.
+- **[FIX-NOW / Multi-sched observability]** Route `system_profile/2` messages
+  through the target process's migration-stable inbox. Both emitters in
+  `dreamvm-bif-erlang::system_profile` currently call the emitting scheduler's
+  local `ProcessTable::deliver_external`; if the profiler belongs to another
+  scheduler, that lookup misses and the profile event is silently dropped.
+  Use the routed system-message seam (`ProcessTable::deliver_routed`) and add a
+  real-BEAM N>1 regression that places the profiler and emitting process on
+  different schedulers. Cover `runnable_procs` and `scheduler` events, including
+  a migration between registration and emission.
+- **[FIX-NOW / Multi-sched code lifecycle]** Make `soft_purge` and `purge`
+  inspect old-code frames on every scheduler. `try_purge_orchestrate` currently
+  builds candidates from `ctx.table.iter_pids()`, which sees only the caller's
+  scheduler table; a process running old code on a sibling can be missed, so
+  `soft_purge` may remove that generation incorrectly. Gather VM-wide candidate
+  pids through the scheduler-set query surface, reuse the routed
+  `CheckProcessCode` request/reply path, and add a real-BEAM N>1 fixture with the
+  old-frame holder and purger on different schedulers. Cover migration during
+  the scan and both refusing soft purge and killing hard purge.
 - **[File I/O]** Async file I/O off the scheduler thread (currently blocks). Trigger: profiler shows file I/O blocking a scheduler thread. (Long-running I/O inside the host task already offloads to the tokio blocking pool via the trap seam.)
 - **[App/OTP]** KA-4 -- native `file_server_2` as the SOLE file front door: retire OTP's `kernel_sup` `{file_server, start_link, []}` boot child + the interp `dispatch_file_bif` whole-file intercept together (sub-flips KA-4a/KA-4b). No correctness gap today (the native host installs only when `file_server_2` is unbound); gated on the perf bar measuring the double-path cost. High risk / low value. See `ka3-ka4-native-file-front-door.md`.
 - **[Compat-tree]** Dispatch-loop perf wall (whole compat-tool tier): rebar3, Elixir/iex, typer/dialyzer boot through the same interpreter dispatch path; the usability floor is met, remaining is the Gate-2 ratio (~4.4-6.4x wall, ~2.6-5x RSS). Lever: the dispatch `match` tax + move/store/construct clones (`op_move`, `put_list`, `put_tuple`); hot workload `erl_scan`/`erl_parse`. Re-adjudicate against `docs/perf/status.md` before pickup; implementation evidence lives in `docs/crates/dreamvm-interp.md`.

@@ -104,7 +104,7 @@ command.
     `out`-only port does *not* read the child's stdout, so the owner receives
     no `{Port, {data, _}}` messages (DREAM lets the child's stdout inherit the
     VM's, matching the OS-level behaviour of a write-only port).
-  - **Validated no-ops (single-scheduler model).** `overlapped_io` (Windows
+  - **Validated no-ops in DREAM's port model.** `overlapped_io` (Windows
     I/O-completion, off-Windows no-op like `hide`), `{parallelism, true|false}`
     (driver parallel-run hint; only `true`/`false` accepted), and
     `{busy_limits_msgq, disabled | {Low, High}}` are accepted and validated but
@@ -478,8 +478,8 @@ the engineering reason for deferral, and the milestone target.
   `queue_size`, the owner link, and `registered_name` are live values. `memory`
   is an explicit estimate because DREAM does not use OTP's port allocation
   layout. `monitors` and `monitored_by` remain empty until port-monitor sets are
-  represented, while `parallelism` and `locking` reflect DREAM's current
-  single-scheduler driver model rather than OTP driver flags.
+  represented, while `parallelism` and `locking` reflect DREAM's
+  scheduler-owned port driver model rather than OTP driver flags.
 
 ## Release-readiness checklist (ADR 0005 7-item walk)
 

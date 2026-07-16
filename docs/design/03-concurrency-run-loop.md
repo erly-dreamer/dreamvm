@@ -1,214 +1,138 @@
-# Concurrency: the unified single-scheduler run loop (K1)
+# Concurrency: scheduler run loops and trap-and-resume
 
-How DREAM runs real workloads -- HTTP/WS connections, cross-node
-distribution, the pg host, and timers -- on a single scheduler thread
-without wedging. This is the K1 design unit: the BIF trap-and-resume
-convention, the combined node drive loop, and the reduction-accounting
-model that paces them. It is the architectural keystone for the v0.5
-Phoenix-LiveView-clustered acceptance: without it the VM wedges on the
-first Thousand-Island acceptor.
+DREAM runs BEAM work on dedicated scheduler threads. Each scheduler owns its
+process table and run queues, while every scheduler in a VM shares the VM
+environment. Tokio runs asynchronous I/O and other work that must not block a
+scheduler.
 
-The model follows OTP's: a budget of reductions per scheduler slice, a
-trap/yield convention for work that cannot complete in one slice, and a
-scheduler that reschedules a process when its dependency is ready. DREAM
-does not replicate C BEAM's exact continuation machinery or reduction
-counts -- the *model* is what holds.
+This page explains how one scheduler slice runs, how an asynchronous BIF parks
+and resumes its caller, and how the command-line and embedded runtimes drive a
+set of schedulers. [Multi-scheduler runtime](multi-scheduler-runtime.md) covers
+placement, cross-scheduler delivery, migration, and ownership in more detail.
 
-## The problem K1 solves
+## Why I/O must leave the scheduler thread
 
-At v0.4 a blocking I/O BIF (`gen_tcp:accept/recv/send`, `ssl:*`) ran
-`tokio::runtime::Handle::block_on(...)` on the single scheduler thread.
-With one scheduler that freezes the **whole VM** for the duration of the
-I/O: every other process -- other connections, dist traffic, timers --
-stalls. Thousand-Island (Phoenix's acceptor pool) spawns ~100 acceptor
-processes each looping `gen_tcp:accept` at `infinity`; the first one
-scheduled would `block_on` forever and the node would never serve a
-second connection. And the v0.4 daemon loop polled distribution on a
-50ms tick and **never called `scheduler.run_one()`**, so BEAM execution
-and I/O were never interleaved.
+A scheduler may have many runnable or parked BEAM processes. Calling
+`Handle::block_on` inside a BIF would stop every process owned by that scheduler
+until the I/O completed. A process waiting indefinitely in `gen_tcp:accept/1`,
+for example, would prevent connection handlers, timers, and distribution work
+on the same scheduler from making progress.
 
-## BIF trap-and-resume convention
+Blocking I/O BIFs therefore return an asynchronous continuation. The caller
+parks, Tokio drives the I/O, and the owning scheduler resumes the process when
+the result is ready. Other schedulers and Tokio workers continue independently.
 
-A blocking I/O BIF does not block the scheduler thread. It **traps**:
-parks its caller and registers the async operation, then the scheduler
-drives the operation and resumes the caller with the result. The pieces:
+## Trap-and-resume
 
-1. **The trap registry** (`dreamvm_resources::async_bif`, layer 5). A
-   process-global registry of in-flight traps keyed by pid, plus two
-   thread-locals: a trap-intent flag and the current-process pid. It is
-   the sibling of `socket_delivery` (A7) and lives at layer 5 for the
-   identical reason -- the producer (a BIF crate, layer 6/7) and the
-   consumer (the scheduler, layer 7) both reach down to it, neither up to
-   the other. It stays sans-IO: it holds a `std::sync::mpsc::Receiver`
-   and the thread-locals; the tokio task that drives the future lives in
-   the BIF crate.
+The trap path has four parts:
 
-2. **The BIF side** (`dreamvm_bif_inet::trap_io`, shared with
-   `dreamvm-bif-ssl`). Instead of `block_on`, the BIF:
-   - recovers its caller pid from `async_bif::current_pid` (the scheduler
-     publishes it around each slot);
-   - spawns a tokio task that drives the I/O future to a result `Term`
-     (`{ok, _}` / `{error, _}`) and pushes it on a channel;
-   - arms the trap (`async_bif::arm`) under the caller pid;
-   - raises the trap-intent flag (`async_bif::set_pending_trap`);
-   - returns a placeholder term.
+1. A BIF that needs asynchronous work returns `NativeOutcome::Trap(future)`.
+   The future owns its operation and result; there is no process-global trap
+   registry or result channel.
+2. The interpreter turns that outcome into `InterpError::Trapped`, carrying the
+   future and the instruction after the BIF call.
+3. The scheduler stores the future on the process, advances its instruction
+   pointer, and parks it as `ProcessStatus::TrapWaiting`.
+4. At scheduler boundaries, `resume_completed_traps` polls the owning
+   scheduler's published trap futures. A completed value goes into `X[0]`; an
+   error becomes the process's pending exception. The process is then runnable
+   at the saved instruction.
 
-   The pure BIF dispatch surface is `fn(&[Term]) -> Result<Term,
-   Exception>`; it has no third "I trapped" channel, so the flag is the
-   carrier rather than churning every BIF signature. A BIF that must
-   *raise* does so synchronously (returns `Err`, never traps); a trapped
-   BIF always resolves to a `Term`, so resume is a single `X[0]` write
-   with no exception-injection path.
+`TrapWaiting` is distinct from a process waiting in `receive`. An unrelated
+message should wake a receive waiter so it can inspect its mailbox, but it must
+not make an ordinary I/O trap return early with an unfinished value. The
+message remains available for the process after the trap completes. Mailbox-
+aware native operations use an explicit await state rather than relying on an
+ordinary trap wake.
 
-3. **The interpreter side** (`dreamvm-interp`). After every synchronous
-   `BifTable::dispatch`, the dispatch loop checks
-   `async_bif::take_pending_trap()`. If set, it discards the placeholder
-   and returns `Err(InterpError::Trapped { resume_ip })`, where
-   `resume_ip` is the instruction *after* the call -- the same offset a
-   synchronous BIF would advance to. Wired at the `CallExt`,
-   `CallExtOnly`, `Apply`, and `ApplyLast` BIF-dispatch sites. (A trap
-   from a top-level bare tail call -- a process whose entire body is
-   `gen_tcp:accept(L)` with no caller frame -- is not on any real path
-   and fails fast rather than fabricating a continuation.)
+Trap futures stay with their process and are migration-pinned while active.
+Fibers use the same pending-future storage but are also pinned to the scheduler
+thread that first polls their stack.
 
-4. **The scheduler side** (`dreamvm-sched`). `run_one`'s match on the
-   dispatch outcome gains a `Trapped` arm: park the process in a
-   **distinct `ProcessStatus::TrapWaiting` state** (NOT `Waiting`) with
-   its IP set to `resume_ip`. The distinct state is load-bearing:
-   trap-park and receive-park have OPPOSITE wakeup semantics. A
-   receive-parked (`Waiting`) process re-checks its mailbox at `LoopRec`
-   on resume, so it correctly wakes on ANY message/signal/monitor-DOWN. A
-   trap-parked process must NOT: its IP is already advanced past the BIF
-   call and `X[0]` holds a placeholder, so waking it on a message would
-   resume it with the placeholder `trap` atom instead of the real
-   `{ok, _}` -- a silent corruption (an ordinary Phoenix.PubSub broadcast
-   or `gen_server` cast arriving for a connection handler blocked in
-   `gen_tcp:recv` would make recv "return" the wrong value with no crash
-   to flag it). Every Waiting -> Runnable wake path gates on
-   `== Waiting`, so `TrapWaiting` is skipped structurally; the arriving
-   message/signal/DOWN is still **delivered to the mailbox** (the process
-   sees it at its next `receive` after resume), only the premature wake
-   is suppressed. The SOLE exit from trap-park is `resume_completed_traps`,
-   which (each slot, before dequeueing) first **reaps** traps whose owner
-   is no longer `TrapWaiting` (it exited via any path -- signal kill,
-   table exit, node sweep -- so a driver task that never completes does
-   not leave a phantom pending trap), then drains `async_bif::drain()`:
-   for every trap whose driver task finished AND whose owner is still
-   `TrapWaiting`, it writes the result into `X[0]` and transitions it
-   Runnable (the A4 contract). An abnormal kill still terminates a
-   trap-parked process (the kill path sets `Exiting` unconditionally; the
-   dispatch's reduction-boundary signal drain fires the kill at resume
-   before the placeholder `X[0]` matters), and exit cleanup cancels the
-   trap.
+This is DREAM's analogue of OTP's BIF trap convention: a BIF that cannot finish
+inside one scheduler slice preserves a continuation and yields until its
+dependency is ready.
 
-This is DREAM's analogue of OTP's `ERTS_BIF_YIELD` / trap convention
-(`erts/emulator/beam/bif.h`): a BIF that cannot finish in one slice sets
-up a continuation and yields; the scheduler reschedules it when the work
-is ready, with the result in its argument registers.
+## VM and resource attribution
 
-### Resource-table consequence
+Before dispatching a slot, a scheduler installs the VM-scoped registries and
+the current process identity for that thread. Socket, TLS, port, and resource
+paths can then attribute newly created state to the correct VM and process.
+The slot state is cleared after dispatch.
 
-The blocking BIFs' resource tables (`gen_tcp` listener/socket,
-`ssl` listener/socket) moved from thread-local to process-global
-(`OnceLock<Mutex<HashMap>>`). The trap driver task runs on a tokio
-*worker* thread, not the scheduler thread, and must register the
-freshly-accepted socket + build the `{ok, Socket}` result term itself
-(the scheduler resumes with a ready `Term` and has no inet-specific
-knowledge). The crate scope docs anticipated this exact migration ("if
-v0.5 introduces multi-threaded scheduling, this table must become an
-`Arc<Mutex<...>>`"); a single scheduler thread plus tokio workers is that
-condition.
+Each scheduler has its own attribution state. Several VMs may run in one OS
+process without sharing current-pid state, and several schedulers in one VM may
+run concurrently without overwriting one another. Off-slot test helpers use a
+thread-local fallback; that fallback is not an embedding boundary.
 
-## The combined node drive loop
+## Driving a scheduler set
 
-The daemon (`dreamvm-cli::daemon_cmd::run_until_signal`) is now the
-event-driven node loop, not a polled tick. Each iteration:
+The command-line runtime builds a `SchedulerSet` from `+S N:M`. It starts one
+dedicated OS thread for each scheduler, with `N` total workers and `M` initially
+online. The primary scheduler coordinates boot, shutdown, and the command-line
+distribution service. Siblings run the same slot state machine and receive
+cross-scheduler wakes through their inboxes.
 
-1. **Reductions.** Drive `scheduler.run_one()` for a bounded batch of
-   slots (BEAM processes make progress). `run_one` drains completed
-   traps (K1), socket deliveries (A7), and fires timers (A4) at the top
-   of every slot, so async-IO completions are picked up here. The batch
-   is bounded so the I/O leg and shutdown check stay responsive under a
-   busy BEAM workload. A `NodeTerminated` outcome (a permanent/transient
-   app master died, B1b) breaks the loop -> orderly node shutdown.
-2. **Distribution I/O.** Accept pending inbound peers + poll every peer
-   once, routing dist traffic into the `ProcessTable`. Transport errors
-   are logged, not fatal.
-3. **Wait without busy-spin.** When BEAM still has runnable work (the
-   batch did not drain) **or** a trap is in flight
-   (`scheduler.has_pending_traps()`), the loop yields ~1ms so trap and
-   socket-reader completions interleave with reductions at low latency.
-   When the node is genuinely idle -- all processes parked, no traps
-   pending -- it blocks on the dist-poll tick (or the shutdown signal),
-   which is a real wait on the next event, not a spin.
+An online worker repeatedly:
 
-The socket reader tasks (A7) and trap driver tasks (K1) run on the tokio
-reactor; the ~1ms active yield and the idle tick both give the reactor
-time to drive them, and the next `run_one` batch drains their results.
+- applies pending cross-scheduler, host, socket, port, timer, and async
+  completions;
+- dispatches one bounded process slice;
+- accounts for the reductions and state transitions from that slice; and
+- looks for local or stealable work before parking on its notification sources
+  and nearest deadline.
 
-This loop is deliberately localized to the daemon. DREAM's K1
-trap-and-resume is the substrate that further daemon-loop work builds on.
-The `dreamvm-node` accept/poll surface is consumed unchanged (no edits to
-`node.rs`).
+`run_one_gated` prevents an offline scheduler from executing ordinary BEAM
+reductions. Offline workers still service the control work needed to evacuate
+movable processes, settle VM-wide barriers, come online again, and shut down.
 
-## Reduction-accounting model (K3)
+The embedded BEAM runtime uses the same `SchedulerSet` ownership through
+`VmConfig::scheduler_topology`. It joins every worker on startup rollback,
+graceful shutdown, and `Drop`, whether DREAM owns the Tokio runtime or borrows a
+host handle. Named embedded distribution currently accepts only one scheduler;
+configuration preflight rejects a larger topology before opening EPMD or
+listener resources because its inbound distribution service is not yet wired
+to all scheduler shards.
 
-The pacing that makes preemption fair:
+The Rust-only `native-processes` runtime does not expose `SchedulerTopology`.
+Its process homes have their own execution contracts, and the native
+`ProcessKernel` does not yet have a sibling-sharding design.
 
-- **Per-instruction cost.** Each IR instruction decrements `fcalls` by
-  `P::CostModel::cost(op)` (uniform 1 under `LatencyPolicy`). When
-  `fcalls` reaches zero at the reduction boundary the process yields
-  (`InterpError::Yielded`) and the scheduler re-enqueues it `Runnable` at
-  its priority tail, so a tight loop cannot starve other runnable
-  processes. `fcalls` is reset to `SLOT_BUDGET` at the top of each slot
-  (carry-forward across a yield is via the fresh budget, matching the
-  reschedule semantics).
-- **Per-BIF cost.** A `BifTable::dispatch` BIF now charges its declared
-  reduction cost (the `cost` field of its registry entry), scaled by the
-  policy's `COST_MULTIPLIER_NUMERATOR / DENOMINATOR` -- the same formula
-  the `#[bif]` macro applies. Before K3 a direct-dispatch BIF cost only
-  the single reduction of its `CallExt` opcode regardless of declared
-  cost, so a heavy BIF never paced the scheduler. OTP's `BUMP_REDS`
-  charges a BIF's reductions whether it succeeds or raises; DREAM charges
-  before the result match for the same reason.
-- **ETS scan cost (B5).** The `ets:select`/`match` scan family does O(n)
-  work over the table, ignoring `Limit` as a work bound (DREAM does the
-  full match in one slice). The dispatch loop charges reductions
-  proportional to the table's object count (`EtsRegistry::item_count_of`)
-  for those functions, so a `select` over a large Presence/Tracker table
-  paces the scheduler instead of monopolising a slot silently. OTP's
-  `db_select` bumps reductions per matched row and traps on a budget
-  (`erl_db.c`); DREAM approximates with an up-front size-proportional
-  charge.
-- **A trapped BIF** charges its trap-setup reductions (the BIF's declared
-  cost), not the I/O wait -- the wait is parked time, not reductions,
-  matching OTP (a trapped BIF's wait is not charged to the process).
+## Reduction accounting
 
-### Deferred within K3 (engineering reasons)
+Reduction-counted preemption is independent of scheduler count:
 
-- **JIT `fcalls` decrement.** `dreamvm-jit-cranelift` reserves a
-  `JitFrame::fcalls` field but deliberately does not decrement it in
-  every shim call -- the crate documents this as a per-shim overhead
-  decision. The JIT is Tier-1-only at v0.5 and off the functional
-  acceptance path. Wiring the decrement is a v0.6 perf concern, not a
-  correctness one, and is deferred to that pass.
+- Each interpreted instruction charges its cost to the current slot budget.
+  When the budget is exhausted, the interpreter yields and the scheduler puts
+  the process back on the appropriate priority queue.
+- A BIF charges its declared cost before its result is handled, so successful,
+  raising, and trapping calls account for the work already performed.
+- Operations with data-dependent work add explicit charges. ETS scans, for
+  example, charge in proportion to the records inspected.
+- Waiting for an asynchronous dependency does not consume reductions. Only the
+  trap setup and the work performed when the continuation runs are charged.
 
-## What the tests prove
+The JIT participates in the same budget and returns its remaining count to the
+scheduler on completion or yield. The exact interpreter and JIT contracts live
+in [Reduction cost model](reduction-cost-model.md) and the
+[`dreamvm-jit-cranelift` scope](../crates/dreamvm-jit-cranelift.md).
 
-Real-fixture, no-mock proofs (`dreamvm-sched/tests/async_bif_trap.rs`,
-live localhost sockets, multi-thread tokio runtime):
+## Verification
 
-- **A blocking `gen_tcp:accept` parks** -- a concurrent worker process
-  runs to completion while the acceptor waits, and the acceptor resumes
-  with `{ok, Socket}` only once a client connects. The no-wedge proof.
-- **A blocking `gen_tcp:recv` parks** until the peer sends data, then
-  resumes with `{ok, Data}` -- the HTTP-request-leg trap path.
-- **100 parked acceptors do not wedge the VM** -- the G1b-relevant proof
-  in miniature: 100 acceptor processes all parked on `accept`, yet the
-  scheduler reaches `Drained` (all parked) and a concurrent worker still
-  completes. A wedge would hang the first accept slot forever.
+The runtime uses real `.beam` fixtures for behavior visible to BEAM code. The
+main coverage includes:
 
-Reduction model (`dreamvm-interp` unit tests + existing sched
-reduction-budget tests): a declared BIF cost is charged to `fcalls`; the
-ETS scan family is classified for size-proportional charging; a process
-that exhausts its budget yields and others get scheduled.
+- `dreamvm-sched/tests/async_bif_trap.rs` for accept, receive, and many parked
+  I/O callers without scheduler starvation;
+- `dreamvm-sched/tests/pending_trap_resume.rs` and
+  `kill_trap_parked_no_continuation.rs` for completion and exit behavior;
+- `dreamvm-sched/tests/schedulers_online_park.rs` for online and offline worker
+  gates;
+- the migration, cross-scheduler host-operation, and multi-scheduler stress
+  tests for ownership and wake routing; and
+- `dreamvm-host-runtime/tests/embed_gateway.rs` for embedded topology,
+  initially-offline workers, owned and borrowed Tokio runtimes, rollback,
+  shutdown, and `Drop`.
+
+When changing a BIF or scheduler path, test both the one-scheduler fast path and
+an N>1 path that places the producer and receiver on different schedulers.

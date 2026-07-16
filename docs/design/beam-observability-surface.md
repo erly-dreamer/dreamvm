@@ -1,17 +1,16 @@
-# BEAM observability surface -- v0.6 scope + roadmap
+# BEAM observability surface
 
 Status: Decided (governs ADR 0016)
 Date: 2026-06-12
 
-A production-grade drop-in BEAM replacement must let the *standard
-BEAM observability tools* observe it: `:dbg`, `:recon`, `observer` /
+A BEAM-compatible VM must let the *standard BEAM observability tools* observe
+it: `:dbg`, `:recon`, `observer` /
 `observer_cli`, `:tprof` / `:eprof` / `:fprof`, `:seq_trace`,
 `erlang:system_monitor/2`, and the introspection BIFs those tools
-drive (`process_info`, `statistics`, `system_info`). This document
-inventories the OTP surface, records the current DREAM state (much is
-already landed), draws the v0.6 IN/OUT boundary, and lays out the
-chunked roadmap an implementor executes against. ADR 0016 is the core
-commitment; this doc is the detail.
+drive (`process_info`, `statistics`, `system_info`). This document inventories
+the OTP surface, records DREAM's current behavior and limitations, and
+preserves the boundary decided for the original v0.6 work. ADR 0016 records the
+commitment; this page carries the implementation detail.
 
 The governing constraint is `docs/stewardship/beam-compatibility.md`:
 observability is "Better observability ... additive instrumentation
@@ -24,9 +23,8 @@ pins those shapes against OTP 29.0.1.
 
 ## 0. Current state (what is already landed)
 
-The observability surface is far more built-out than the scattered
-backlog entries suggested. Verified against the tree on
-`agent-slot-2` (2026-06-12):
+The observability surface is broadly implemented. The table below is a quick
+route to current behavior and remaining limitations:
 
 | Surface                                   | State   |
 | ----------------------------------------- | ------- |
@@ -43,13 +41,13 @@ backlog entries suggested. Verified against the tree on
 | `erlang:system_monitor/2` `large_heap`    | PARTIAL (`#[ignore]`'d, blocked on the GC bug) |
 | `erlang:system_monitor/2` `long_message_queue` | LANDED (O3 -- edge-triggered watermark) |
 | `erlang:system_monitor/2` `busy_port`, `busy_dist_port` | OPTION + SHAPE LANDED (O3); no live trigger -- DREAM has no port back-pressure |
-| `erlang:system_profile/2`                 | LANDED (`runnable_procs` + `scheduler` emission at the slot schedule-in/out boundaries; `{profile, Pid, Activity, MFA\|0, Ts}` TUPLE5 + `{profile, scheduler, Id, Activity, Count, Ts}` TUPLE6, NOW/mono/strict-mono Ts; the `from == receiver` self-drop so a self-registered profiler never receives messages about its own transitions -- O-obs). `exclusive` / `runnable_ports` are a MODEL DIFFERENCE, not a stub -- see below |
+| `erlang:system_profile/2`                 | PARTIAL: tuple shapes, timestamps, activity edges, and self-drop are implemented. Cross-scheduler delivery is incorrect when the profiler and emitting scheduler differ; see below. `exclusive` / `runnable_ports` have no DREAM runtime analogue. |
 | `seq_trace` token propagation (set/get/print + serial/label threading through send -> mailbox -> receive) | LANDED (local AND cross-node -- O6) |
 | `seq_trace` cross-node token on the dist wire (`_TT` opcodes carry the token 5-tuple, encode + decode + re-establish) | LANDED (O6) |
 | `seq_trace` *event* emission (`{seq_trace, Label, {send\|receive\|print, ...}}` to a system seq tracer) | LANDED (system-seq-tracer registry + event builder; local AND cross-node) |
 | `process_info/1,2` (~40 keys real)        | LANDED  |
 | `process_info` cross-process `backtrace`/`stack_size`/`dictionary`/`catchlevel`/`label`/`garbage_collection_info`/`sequential_trace_token` | PARTIAL (honest stubs: `not_implemented`/`[]`) |
-| `statistics/1` (most keys), `scheduler_wall_time` | LANDED (single-scheduler proxies) |
+| `statistics/1` (most keys), `scheduler_wall_time` | LANDED (per-scheduler run-queue, wall-time, active-task, and microstate records; total and initially-online counts follow the VM topology) |
 | `statistics(garbage_collection)` -> `{NumGcs, WordsReclaimed, 0}` | LANDED (node-wide aggregate in `dreamvm-gc::node_accounting`, recorded at the scheduler GC trigger; words == reclaimed `Term` cells, 1 word each under NaN-boxed packing -- O-obs) |
 | `statistics(io)` -> `{{input, In}, {output, Out}}` | LANDED (per-VM typed aggregate in `dreamvm-resources::io_accounting`; spawned/fd ports and native inet/TLS/distribution objects capture the handle before async I/O; console counters are summed separately; file I/O remains excluded -- O-obs) |
 | `statistics(microstate_accounting)` + `system_flag(microstate_accounting, true\|false\|reset)` | LANDED (faithful subset: per-scheduler thread-state timing instrumented at the run-loop slot phases; states `aux`/`emulator`/`gc`/`other`/`sleep`; `check_io`/`port` omitted -- no DREAM thread analogue; disabled-default zero-cost; counters in ns matching `perf_counter_unit`; `dreamvm-bif-erlang::msacc` + `dreamvm-sched` run_loop) |
@@ -117,10 +115,10 @@ mailbox. DREAM emits inline from the schedule boundary via
 `ProcessTable::deliver_external`, which is precisely the dispatcher's
 final step: it *enqueues* onto the profiler's mailbox and marks it
 runnable, so the profiler consumes the message on its own next slot (not
-synchronously inside the emitting context). At N=1 the emit call order is
-the FIFO order, so the delivered message ordering already matches OTP;
-the only behaviour the separate dispatcher thread adds that is observable
-and deterministic is the **`from == receiver` drop** (`erl_trace.c:2769`):
+synchronously inside the emitting context). At N=1 the emit call order is the
+FIFO order, so the delivered message ordering already matches OTP. One
+observable behavior supplied by OTP's dispatcher is the **`from == receiver`
+drop** (`erl_trace.c:2769`):
 `from` for `runnable_procs` is the profiled pid, so a process that
 registered itself as the profiler must NOT receive profile messages about
 its own runnable transitions. DREAM previously delivered those
@@ -132,14 +130,12 @@ drop; scheduler-activity messages are enqueued by OTP with `from = NIL`
 and so are never self-dropped. Pinned by
 `runnable_procs_self_drop_oracle.rs`.
 
-A separate global sys-message queue + dispatcher thread (the rest of
-OTP's machinery) buys nothing observable at N=1 -- it exists in C BEAM
-because emit sites run under process main locks and cannot safely queue
-to an arbitrary mailbox inline, a constraint DREAM's scheduler-owns-table
-model does not have. A cross-scheduler serialization point is an R6
-(multi-scheduler) concern; it is not built here because no reachable test
-distinguishes it from the mailbox-enqueue path, and building it now would
-be a speculative costume (`simplicity.md`).
+DREAM does not use a separate global system-message dispatcher. Its scheduler
+emit sites currently call the local `ProcessTable::deliver_external` path. At
+N>1 that is a correctness gap: an event emitted on a sibling is dropped when
+the profiler process belongs to another scheduler. The fix is to use the
+migration-stable routed delivery path and cover a profiler and tracee placed on
+different schedulers. This is tracked as fix-now work in the backlog.
 
 ## 1. `erlang:trace/3` + `trace_pattern/3` -- the workhorse
 
@@ -386,19 +382,15 @@ This is the single highest-leverage observability substrate item: one
 snapshot mechanism closes the whole cluster. It is architectural (XL),
 so it is sequenced as its own chunk and the keys land behind it.
 
-`statistics(garbage_collection)` and `statistics(io)` return zeroed
-tuples today; they need GC-aggregate and port-IO byte counters
-respectively. v0.6-IN (observer's "IO" and "GC" panes read them);
-small once the GC counter surface exists (it pairs with
-`garbage_collection_info` above). The multi-scheduler `statistics` keys
-(`run_queue_lengths` per scheduler, `scheduler_wall_time` per scheduler)
-are **DEFER-to-multi-scheduler**: DREAM's single-element lists are
-*truthful* for one run queue and grow naturally to one-per-scheduler when
-the ADR-0014 pool lands. Not a fix-now divergence (backlog WS-10).
+`statistics(garbage_collection)` and `statistics(io)` use VM-wide counters.
+Run-queue lengths and active-task values read a live snapshot of every normal
+scheduler. `scheduler_wall_time` and `microstate_accounting` likewise return one
+record per total normal scheduler, including workers that are initially or
+dynamically offline. The multi-scheduler cases are covered at `+S3` and
+`+S4:2`; these surfaces are no longer deferred behind scheduler topology.
 
-`microstate_accounting` was originally on the same DEFER-to-multi-scheduler
-line, but the ADR-0014 R1-R6 + M2 work landed real scheduler threads, so it
-is now **LANDED as a faithful subset** (see the surface table above). The
+`microstate_accounting` is implemented as a faithful subset (see the surface
+table above). The
 run-loop slot-state machine (`Scheduler::run_one`) is instrumented to
 accumulate per-scheduler per-state nanoseconds -- `emulator` (the dispatch
 span), `gc` (the GC sweep span), `aux` (the per-slot drains), `sleep` (the
@@ -665,12 +657,8 @@ the replay harness needs `dreamvm-sched`).
 
 - **`running_procs`/`running_ports`** scheduler events -- DREAM's port
   surface is minimal; promote if a port-scheduler-aware tool needs them.
-- **Per-scheduler `statistics` keys** (`run_queue_lengths` /
-  `scheduler_wall_time` per scheduler) -- DEFER-to-multi-scheduler (ADR
-  0014); single-element lists are truthful at N=1.
-  `statistics(microstate_accounting)` is **no longer here -- it LANDED**
-  (faithful subset) once R1-R6 + M2 made real scheduler threads available;
-  see the surface table + section 4.
+- Per-scheduler statistics are implemented; see the surface table and section
+  4. They are not part of the remaining contingent surface.
 
 The per-MFA `call_time` accumulator has since landed. OTP's profiler modules
 consume the VM trace and statistics interfaces directly; no separate
@@ -816,9 +804,8 @@ real-`.beam`-fixture gate. Dependencies noted.
     (`erl_trace.c:703`); the `exiting` flag (`F_TRACE_SCHED_EXIT`) emits
     the `in_exiting`/`out_exiting` variants. MFA is the function at the
     resume IP, or the small integer `0` when unknown (OTP's
-    `make_small(0)` fallback). The two emit sites are a MINIMAL hook at
-    the `run_one` schedule boundaries, flagged `R3 RECONCILE` for the
-    multi-scheduler run-loop restructure.
+    `make_small(0)` fallback). Each scheduler emits from its own `run_one`
+    schedule boundaries.
   - **`procs` completeness** -- `register` / `unregister` (Data = name
     atom, `register.c:238/518`) on the named process, `link` / `unlink`
     (Data = other pid) on the linking process, and `getting_linked` /
@@ -1165,8 +1152,8 @@ oracle work or land standalone against the `erly-sys` oracle.
   `msgq_mon_low` -- the O3 edge-trigger armed state),
   `dreamvm-sched/src/run_loop/helpers.rs` (`sched_trace_hook` + the O3
   `check_long_msgq` / `build_busy_port_monitor_msg` helpers) +
-  `mod.rs` (the two `R3 RECONCILE` schedule-boundary emit sites + the O3
-  `long_message_queue` post-slot hook),
+  `mod.rs` (the schedule-boundary emit sites + the O3 `long_message_queue`
+  post-slot hook),
   `dreamvm-interp/src/dispatch/runtime_statistics.rs` (`statistics/1`),
   `dreamvm-interp/src/dispatch/runtime_erts_internal.rs`
   (`scheduler_wall_time`); test probes

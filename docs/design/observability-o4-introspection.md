@@ -74,13 +74,11 @@ mechanism.
 
 ## 1. Decision: (A) -- async self-serve introspection signal
 
-**DREAM mirrors OTP. A `process_info`/introspection request is an
-asynchronous signal routed to the target via the R1/R2
-`CrossSchedSignal` inbox; the target serves it from *inside its own
-dispatch context* at its next reduction slot, snapshotting its live
-`ProcessImpl` and replying to the requester by message. The requester
-BIF traps and resumes on the reply.** This is option (A) from the
-mandate.
+**A `process_info` / introspection request is an asynchronous signal routed to
+the target's owning scheduler. The target serves it from inside its own dispatch
+context at its next reduction slot, snapshots its live `ProcessImpl`, and fills
+the request's reply cell. The requester BIF traps and resumes when that cell is
+ready.**
 
 Option (B) -- a stop-the-world snapshot or a shared read-locked PCB
 region -- is **rejected** on three counts:
@@ -100,15 +98,10 @@ region -- is **rejected** on three counts:
    BEAM process for an `observer_cli` poll -- the
    `Handle::block_on`-in-a-BIF anti-pattern at runtime scale
    (`stewardship/resilience.md`).
-3. **The async path already exists in DREAM as built infrastructure.**
-   R1 landed `CrossSchedSignal` + the routing function; R2 landed the
-   per-scheduler MPSC inbox (`SchedulerIo::sched_inbox_tx/rx`,
-   `dreamvm-sched/src/io.rs`), the slot-boundary `drain_scheduler_inbox`
-   (`run_loop/drain.rs:284`), and `apply_cross_sched_signal`
-   (`:298`). DREAM also already has the request/trap/reply substrate: a
-   BIF returns `BifReturn::Trap(future)`, the scheduler polls it at slot
-   boundaries (the inet trap pattern, ADR 0014's decisive-facts list).
-   Option (A) is *assembling landed parts*, not new concurrency.
+3. **The async path reuses scheduler infrastructure.** `CrossSchedSignal`, the
+   per-scheduler inbox, and the normal trap continuation already provide the
+   request, ownership handoff, and non-blocking reply wait. No shared
+   `ProcessImpl` or second concurrency mechanism is needed.
 
 ### OTP evidence (the authority)
 
@@ -220,23 +213,20 @@ fast/slow split and keeps the common `observer_cli` poll cheap.
 > the differential oracle still passes (the oracle pins the term, not
 > the route).
 
-### 2.3 The N=1 short-circuit (what ships today)
+### 2.3 One-scheduler and cross-scheduler routes
 
-At N=1 the target always resolves to `SchedulerId::FIRST` (the routing
-function, `routing.rs`, returns FIRST for every pid). The requester and
-target share one scheduler and one `ProcessTable`. So at N=1 the inbox
-hop is *elided*: the requester parks an `IntrospectRequest` directly
-onto the target `Process` (Phase 1 without the MPSC), the target serves
-it on its next slot (Phase 2), replies, the requester resumes. **This
-is a complete, shippable O4 at N=1** -- it closes all four backlog
-clusters today, because the deferred-request-and-reply shape is
-independent of thread count. The R2 inbox is the *transport* that makes
-Phase 1 also correct when the target is on another scheduler; it is not
-a prerequisite for the mechanism's correctness at N=1.
+When requester and target share a scheduler, the requester parks an
+`IntrospectRequest` directly on the target process. A sibling-owned target uses
+the scheduler inbox and serves the same request under its owner's `&mut`
+access. The observable reply shape is independent of that route.
 
-This matters for sequencing (section 6): O4 does **not** block on R6
-(the N>1 flip). It builds on R1+R2 (landed) for the cross-scheduler
-*envelope*, and is fully exercisable and correct at N=1 today.
+Individual cross-process `process_info` and `check_process_code` requests use
+this ownership-safe path. Node-wide purge has a separate N>1 gap: the purge
+orchestrator currently enumerates only `ctx.table.iter_pids()`, so it does not
+ask processes resident on sibling schedulers whether they hold old code. That
+can let `soft_purge` succeed incorrectly. The fix requires node-wide candidate
+enumeration plus the existing routed request/reply collection, with a real-BEAM
+old-frame fixture split across schedulers.
 
 ## 3. soft_purge / check_process_code -- bundle, but as a sibling sub-chunk
 
@@ -415,37 +405,25 @@ The interpreter drains `pending_introspect` at a yield-safe slot point,
 builds the reply via the shared `process_info_self_exec_state` builder,
 and sends `{req_ref, ResultList}` back.
 
-## 6. R-series dependency + what ships when
+## 6. Current topology contract
 
-| Capability | Needs | Ships |
-| --- | --- | --- |
-| O4 mechanism (park-request, serve-in-dispatch, reply) | R1 (`CrossSchedSignal` enum, landed) + R2 (inbox + drain, landed) | **Now** (N=1 path elides the inbox hop; correct today) |
-| Cross-process `process_info` snapshot keys at N=1 | O4 mechanism | **Now** |
-| Same keys correct when target is on another scheduler | The scheduler set's residency resolver and cross-scheduler outbox route `IntrospectRequest` to the owner | Implemented |
-| soft_purge / check_process_code real scan at N=1 | O4 mechanism (frame-reach) | **Now** (O4d) |
-| soft_purge fan-out/collect correct at N>1 | R6 + a thread-progress-equivalent barrier (the per-scheduler "all schedulers have run one slot" guarantee OTP gets from `erts_schedule_thr_prgr_later_op`) | At R6; **the barrier is the one genuinely-new N>1 primitive O4d needs and must be designed with R6** |
+| Capability | Current contract |
+| --- | --- |
+| Cross-process `process_info` snapshot | Routes to the target's current scheduler and replies after the owner snapshots its state. |
+| Direct `check_process_code(Pid, Module)` | Uses the same routed owner request. |
+| `soft_purge` / `purge` with one scheduler | Scans every process in the local table before deciding. |
+| `soft_purge` / `purge` with several schedulers | **Incorrect:** candidate enumeration is local to the caller's scheduler and can miss old frames on siblings. Fix-now. |
 
-So: **O4 is N=1-shippable now on landed R1+R2.** It needs no un-landed
-R-chunk to be *correct at N=1*. At N>1, the cross-scheduler routing is
-already provided by R6's outbox install -- O4's signal variant rides it
-with zero rework, because the variant + drain arm are built now and lie
-dormant at N=1 (exactly how the other `CrossSchedSignal` variants sit
-dormant today). The **one** O4 item that needs an N>1 primitive beyond
-R6's existing scope is **O4d's purge barrier** (a "wait for every
-scheduler to have drained its parked check-process-code requests once"
-quiesce). That barrier should be co-designed with R6 (it is the same
-thread-progress discipline R6's shutdown coordinator and steal-on-idle
-already reason about); until N>1, the single-scheduler purge scan is
-complete and correct on its own.
+The request transport is already suitable for the N>1 purge fix. The missing
+piece is complete VM-wide enumeration and collection, not a new shared-process
+or locking model.
 
-A loom harness for the new request/reply `IntrospectRequest` round-trip
-joins the existing `loom_cross_sched_inbox` suite
-(`dreamvm-resources/tests/loom_cross_sched_inbox.rs`), per ADR 0014's
-"every lock-free seam ships a loom harness in the same commit" DoD --
-asserting the reply is never lost and the `req_ref` correlation holds
-under interleaving.
+Concurrency coverage should assert that an introspection reply is never lost
+and that its request reference remains correlated under interleaving. The
+cross-scheduler inbox loom suite covers the transport; real-BEAM tests must
+cover the node-wide operation that uses it.
 
-## 7. Chunked O4 roadmap
+## 7. Implementation map
 
 Each chunk is a cohesive commit (or small series) gated by a
 real-`.beam`-fixture differential oracle (ADR 0008). Sequenced so the
@@ -462,19 +440,12 @@ substrate (O4a) lands first and the keys hang off it.
   slot point (top of `Dispatcher::run`, before any reduction) that calls
   the shared `process_info_self_exec_state` builder
   (`serve_introspect_items`) and delivers the reply; added the
-  requester-side intercept `try_process_info_cross_intercept` that mints a
-  ref, parks the request onto the live local target, and TRAPS via the
-  landed `pending_trap` substrate (an `IntrospectReply`-polling future,
-  resumed by `resume_completed_traps`). At N=1 the inbox hop is elided:
-  the intercept parks directly onto the local target (the routing
-  function returns FIRST for every pid), so the drain arm lies dormant.
-  *Reply transport decision:* the N=1 reply rides an `IntrospectReply`
-  cell (an `Arc<Mutex<Option<OffHeapTerm>>>` the trap future polls) rather than a
-  mailbox message -- it reuses the existing trap-resume path exactly (no
-  new "BIF parks on a selective receive" primitive) and stays on-thread.
-  The mailbox `{req_ref, Result}` route the design sketched is the N>1
-  (R6) pickup; the observable `process_info/2` value is identical, only
-  the internal route differs (the oracle pins the term, not the route).
+  requester-side intercept `try_process_info_cross_intercept` that mints a ref,
+  routes the request to the live target, and traps on an
+  `IntrospectReply`-polling future resumed by `resume_completed_traps`. A local
+  target receives the request directly; a sibling target receives the same
+  request through its scheduler inbox. Both routes fill the same reply cell,
+  so neither needs a mailbox-selective-receive primitive.
   *Gate (green):* `process_info_cross_stacktrace.beam` -- A spawns B in a
   known NON-TAIL call chain (`worker_loop -> deeper -> innermost`, parked
   in a receive), then `process_info(B, current_stacktrace)`; differential
@@ -483,7 +454,7 @@ substrate (O4a) lands first and the keys hang off it.
   emits `[]`, an additive structural difference). **+ loom harness**
   (`loom_introspect_reply.rs`) for the request/reply round-trip (no-loss
   + exactly-once on the reply cell).
-  *Depends on:* R1, R2 (landed). N=1.
+  The same mechanism covers local and sibling-owned targets.
 
 - **O4b -- stack + dictionary keys. LANDED.** Routed `dictionary`,
   `{dictionary, Key}`, `stack_size`, `catchlevel`, `label`,
@@ -587,9 +558,9 @@ substrate (O4a) lands first and the keys hang off it.
   count). DREAM has no separate `ftrace` exception-stackdump scan
   (OTP `:1191-1214`): DREAM's caught stacktrace is a materialised BEAM
   term, not raw code pointers, so it holds no CP into the old instance.
-  The orchestrator (`try_purge_orchestrate`, `dreamvm-interp`) fans the
-  scan out to every other live process (the calling process scans its
-  own frames in-hand), parks the in-flight state on the layer-6
+  The orchestrator (`try_purge_orchestrate`, `dreamvm-interp`) fans the scan out
+  to every other process in the caller's scheduler table (the calling process
+  scans its own frames in-hand), parks the in-flight state on the layer-6
   `Process.pending_purge_scan` field, TRAPS the calling process,
   collects the per-process boolean verdicts at resume, and acts:
   `soft_purge` refuses (`false`) iff any process holds a live old frame,
@@ -599,11 +570,9 @@ substrate (O4a) lands first and the keys hang off it.
   (the application_controller placeholder) never runs a slot to serve
   its parked request, so the scheduler reaps its `CheckProcessCode`
   request as `false` (`reap_taskless_introspect`) -- a task-less
-  process holds no BEAM frame -- so the trapped orchestrator never
-  deadlocks on a cell that would never be filled. The N>1 fan-out
-  barrier (wait for every scheduler to drain its parked
-  check-process-code requests once) co-designs with R6 (sec 6); the
-  single-scheduler scan is complete and correct on its own.
+  process holds no BEAM frame -- so the trapped orchestrator never deadlocks on
+  a cell that would never be filled. VM-wide candidate enumeration is still
+  missing at N>1, as described in section 6.
   *Gate (green):* `purge_live_frame.beam` +
   `dreamvm-sched/tests/purge_live_frame_oracle.rs` -- a worker parked
   WITH a live frame in the OLD instance (staged by a BEAM `spawn/3` so
@@ -613,8 +582,8 @@ substrate (O4a) lands first and the keys hang off it.
   DROPPED). Behavioural differential against OTP 29.0.1's documented
   `soft_purge` contract. This is the **Phoenix-rolling-reload
   correctness** proof.
-  *Depends on:* O4a. N=1 correct now; the N>1 fan-out barrier
-  co-designs with R6 (sec 6).
+  The one-scheduler oracle is green. An N>1 old-frame regression is required
+  before the node-wide purge contract is complete.
 
 - **O4e -- trace-action frame reach (O1 follow-on). LANDED.** Wired
   the O1-deferred match-spec actions that need frame reach: `caller`
@@ -698,10 +667,9 @@ regeneration-is-audited rule.
 
 - **ADR 0014 (lock-free per-scheduler).** Honoured: no shared
   `ProcessImpl`, no lock over another scheduler's state. The only
-  cross-thread operations are MPSC enqueues (request onto the target's
-  inbox, reply onto the requester's mailbox) -- both already part of
-  R1/R2. The target reads only *its own* state, in *its own* dispatch
-  context. This is OTP's exact discipline
+  cross-thread operation is an inbox enqueue to the target owner; the reply
+  uses the request's one-shot cell. The target reads only *its own* state, in
+  *its own* dispatch context. This is OTP's exact discipline
   (`erl_proc_sig_queue.c:5397` runs `erts_process_info` on `c_p`).
 - **resilience.md (no `block_on` in a BIF; degrade gracefully).** The
   requester *traps* (does not block the scheduler) while awaiting the
@@ -728,10 +696,9 @@ regeneration-is-audited rule.
 - `docs/design/beam-observability-surface.md` section 4 + section 9 O4
   -- the key cluster and the chunk slot this doc fills.
 - `docs/decisions/0014-multi-scheduler-runtime.md` -- the per-scheduler
-  lock-free `ProcessTable` constraint; R1 (`CrossSchedSignal`), R2
-  (inbox + drain), R6 (N>1 flip) this doc builds on / sequences against.
-- `docs/design/multi-scheduler-runtime.md` -- the R-series chunk
-  definitions.
+  lock-free `ProcessTable` constraint and cross-scheduler ownership rule.
+- `docs/design/multi-scheduler-runtime.md` -- the current scheduler-set and
+  migration architecture.
 - `docs/stewardship/resilience.md` (trap not block; degrade on
   user-facing input), `beam-compatibility.md` (shapes are compat
   surface), `simplicity.md` (one builder).

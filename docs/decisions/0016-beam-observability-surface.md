@@ -50,12 +50,13 @@ mechanism; `statistics(garbage_collection|io)` real counters; the
 IP-tracer port (`dbg:trace_port(ip,...)`); `sys:get_state/get_status`
 shape verification; and the trace differential oracle.
 
-**v0.6-CONTINGENT**: `running_procs`/`running_ports` scheduler events and
-per-scheduler `statistics` keys (DEFER-to-multi-scheduler, ADR 0014 --
-single-element lists are truthful at N=1). The `call_time` accumulator and
-microstate accounting were later implemented. OTP's profiler modules consume
-the trace and statistics surfaces directly; they do not require a separate
-collector BIF crate.
+**v0.6-CONTINGENT** at the time of this decision: `running_procs` /
+`running_ports` scheduler events and per-scheduler `statistics` keys. The
+statistics dependency has since landed with the multi-scheduler runtime;
+`run_queue_lengths`, `scheduler_wall_time`, active-task values, and microstate
+accounting now report the configured scheduler set. OTP's profiler modules
+consume the trace and statistics surfaces directly; they do not require a
+separate collector BIF crate.
 
 **v0.6-OUT** (not part of that milestone): the `observer` wx GUI front-end
 (wxErlang bindings were not implemented; the node-side introspection surface it
@@ -113,9 +114,9 @@ sooner is a single-user costume per `simplicity.md`).
   This used the already-wired `DispatchStep::Yield` suspension path, not
   budget-based preemption (which remains a stub) -- so no dependency on
   that work after all. `system_monitor_large_heap_fires` is un-`#[ignore]`'d.
-- **Per-scheduler `statistics` accuracy waits on multi-scheduler**
-  (ADR 0014). Single-element lists are truthful at N=1; not a fix-now
-  divergence.
+- At acceptance, per-scheduler statistics waited on the multi-scheduler
+  runtime. That dependency is resolved; the maintained implementation state
+  lives in `docs/design/beam-observability-surface.md`.
 - **Trace-oracle determinism** requires normalising timestamps, pids,
   and refs, and choosing single-order workloads. Accepted: the oracle
   pins tuple arity + shape + ordering constraints, not wall-clock values
@@ -144,6 +145,13 @@ interfaces. The similarly named erly crates parse profiler output; they are not
 runtime collectors. The empty `dreamvm-bif-runtime-tools` placeholder was
 therefore retired. Current profiler support and its remaining file-trace
 limitation are documented in `docs/profilers-guide.md`.
+
+The multi-scheduler runtime also resolved this ADR's statistics deferral.
+Normal-scheduler run queues, wall time, active tasks, and microstate accounting
+are reported per configured scheduler, including offline workers where OTP does
+so. `system_profile/2` has a separate N>1 delivery bug: sibling emitters still
+use a scheduler-local mailbox path when the profiler may live elsewhere. That
+BEAM-visible divergence is fix-now work, not a restored deferral.
 
 ## References
 

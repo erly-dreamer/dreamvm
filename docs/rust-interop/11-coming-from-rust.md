@@ -116,8 +116,13 @@ The host-facing API has four main pieces:
 
 - `Vm` owns one running VM, its runtime resources, and its shutdown.
 - `VmConfig` chooses Tokio ownership, thread-home admission, and shutdown
-  policy. BEAM-capable builds also configure BEAM-process queue
-  backstops, code paths, runtime contents, and applications there.
+  policy. BEAM-capable builds also configure scheduler topology, BEAM-process
+  queue backstops, code paths, runtime contents, and applications there. The
+  default is one scheduler. Use `SchedulerTopology::new(n)` when independent
+  BEAM work should use several cores, or `with_online(total, online)` when some
+  workers should start offline. This setting does not change the execution
+  contract of native async, thread, or fiber process homes. Named embedded
+  distribution currently requires the default one-scheduler topology.
 - `Node` is the cloneable handle host tasks and threads use to spawn, call,
   send, and evaluate within the VM. Its equality and hash identity follow that
   VM, so clones compare equal and independent VMs remain distinct even when
