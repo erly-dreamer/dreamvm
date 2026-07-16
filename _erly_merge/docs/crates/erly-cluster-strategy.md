@@ -491,9 +491,10 @@ succeeds and every inner returns `steady = true`.
   need a careful sans-io / blocking wrapper to match this
   crate's posture. The `AHost` variant covers the common
   A-record case, which is what most Kubernetes
-  headless-Service deployments use today. Lands when a
-  caller surfaces who needs SRV (or when we add the
-  resolver crate for another reason). The additive change
+  headless-Service deployments use today. The blocker clears
+  when a DNS resolver crate enters the workspace (whether for
+  this feature or another reason); the integration wrapper
+  design follows at that point. The additive change
   is a new `DnsQuery::Srv { service: String }` variant on
   the existing enum; the SRV path naturally yields hostnames
   (the SRV record's target is a hostname, not an IP),
@@ -664,12 +665,12 @@ public surface plus `erly-symbols` and
 ## Open questions
 
 1. **DNS SRV record support.** Deferred. Engineering blocker:
-   no DNS resolver crate in the workspace. Trigger: a caller
-   profile surfaces who needs SRV (most commonly Consul-managed
-   service discovery or Kubernetes Service ports), or an
-   unrelated reason brings a DNS resolver into the workspace.
-   When it lands, the additive change is a new `DnsQuery::Srv
-   { srv: String }` variant on the existing `DnsQuery` enum.
+   no DNS resolver crate in the workspace. The blocker clears
+   when a DNS resolver enters the workspace (for this feature
+   or another reason); the sans-io / blocking wrapper design
+   follows at that point. When it lands, the additive change
+   is a new `DnsQuery::Srv { service: String }` variant on
+   the existing `DnsQuery` enum.
 2. **Change-driven discovery shape.** The current trait is
    poll-driven: drivers call `poll` on an interval, the
    strategy returns the current snapshot. Sources with native
