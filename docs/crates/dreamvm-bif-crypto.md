@@ -154,10 +154,13 @@ verification adapters, and the certificate operations required by TLS and SSH.
 Pure-BEAM `public_key` code builds higher-level path validation on these leaves.
 
 `cacerts_get/0` rebuilds `#cert{}` terms from cached DER bytes so the cache never
-retains VM heap terms. Each VM owns its cache through `VmRegistries`; sibling
-VMs in one Rust process can load and clear their trust stores independently.
-Readers take an `Arc` snapshot before decoding, keeping certificate work outside
-the cache lock.
+retains VM heap terms. The `otp` field is the deep
+`public_key:pkix_decode_cert(Der, otp)` form, including transformed
+`SignatureAlgorithm` and `OTPSubjectPublicKeyInfo` records, rather than the bare
+`der_decode('OTPCertificate', Der)` form. Each VM owns its cache through
+`VmRegistries`; sibling VMs in one Rust process can load and clear their trust
+stores independently. Readers take an `Arc` snapshot before decoding, keeping
+certificate work outside the cache lock.
 
 `cacerts_load/1` accepts one OTP `filename_all()` path, as a charlist or native
 filename binary. A file may use any basename. A directory is non-recursive and

@@ -252,13 +252,14 @@ pub(crate) fn cert_ders_from_pem(pem: &[u8]) -> Result<Vec<Vec<u8>>, ()> {
 }
 
 /// Build a single OTP `combined_cert()` record (`{cert, Der, OtpCert}`) from one
-/// certificate DER. `None` if the DER fails to decode (OTP drops it).
+/// certificate DER. `OtpCert` uses the deep `pkix_decode_cert(Der, otp)` shape;
+/// `None` means that decode failed, in which case OTP drops the certificate.
 ///
 /// Used by the cacerts cache, which stores raw DERs and rebuilds the record
 /// list per `cacerts_get/0` call. See `combined_certs_from_pem` for the bundle
 /// form and the OTP citation.
 pub(crate) fn combined_cert_from_der(der: &[u8]) -> Option<Term> {
-    let otp = decode_cert(der).ok()?;
+    let otp = decode_cert_deep(der).ok()?;
     Some(Term::tuple(vec![
         Term::atom(Atom::from_utf8(b"cert").expect("ascii")),
         Term::binary(der.to_vec()),

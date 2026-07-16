@@ -271,11 +271,32 @@ fn cacerts_load_then_get_matches_otp_shape_and_order() {
                     "#cert.der must be a DER binary"
                 );
                 match e[2].view() {
-                    ReprView::Tuple(otp) if otp.len() == 4 => assert_eq!(
-                        atom_str(&otp[0]).as_deref(),
-                        Some("OTPCertificate"),
-                        "#cert.otp must be an 'OTPCertificate' record (arity 4)"
-                    ),
+                    ReprView::Tuple(otp) if otp.len() == 4 => {
+                        assert_eq!(
+                            atom_str(&otp[0]).as_deref(),
+                            Some("OTPCertificate"),
+                            "#cert.otp must be an 'OTPCertificate' record (arity 4)"
+                        );
+                        let ReprView::Tuple(tbs) = otp[1].view() else {
+                            panic!("#cert.otp tbsCertificate must be a tuple")
+                        };
+                        let ReprView::Tuple(signature) = tbs[3].view() else {
+                            panic!("#cert.otp signature must be a tuple")
+                        };
+                        assert_eq!(
+                            atom_str(&signature[0]).as_deref(),
+                            Some("SignatureAlgorithm"),
+                            "cacerts_get must use pkix_decode_cert(Der, otp), not the bare OTPCertificate decoder"
+                        );
+                        let ReprView::Tuple(spki) = tbs[7].view() else {
+                            panic!("#cert.otp subjectPublicKeyInfo must be a tuple")
+                        };
+                        assert_eq!(
+                            atom_str(&spki[0]).as_deref(),
+                            Some("OTPSubjectPublicKeyInfo"),
+                            "cacerts_get must return the deep OTP certificate shape"
+                        );
+                    }
                     other => panic!("#cert.otp must be a 4-tuple, got {other:?}"),
                 }
             }
