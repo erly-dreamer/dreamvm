@@ -2,14 +2,15 @@
 //! terms, excluding `Term::Map` (see scope doc Open Q on map equality).
 //!
 //! The generator produces the `Term` variants our parser can output:
-//! SmallInteger, Integer, BigInt, Float, Atom, Nil, List, Tuple, Binary.
+//! SmallInteger, Integer, BigInt, Float, Atom, Nil, List, Tuple, Binary,
+//! BitBinary (canonical, trailing bits zeroed).
 //!
 //! Maps are excluded because `Term::Map(Vec<(Term, Term)>)` uses order-
 //! sensitive equality in erly-etf but OTP maps are order-insensitive.
 //! The round-trip for maps is covered by per-shape unit tests instead.
 
 use erly_erl_term::{Term, parse_term, print_term};
-use erly_etf::{BigInt, EtfFloat, Sign};
+use erly_etf::{BigInt, BitBinary, EtfFloat, Sign};
 use erly_symbols::Atom;
 use proptest::prelude::*;
 
@@ -95,6 +96,26 @@ fn binary_strategy() -> impl Strategy<Value = Term> {
     proptest::collection::vec(any::<u8>(), 0..MAX_SIZE).prop_map(Term::Binary)
 }
 
+/// Non-byte-aligned bitstrings. The parser only ever produces *canonical*
+/// `BitBinary`s -- the trailing (non-significant) bits of the final byte are
+/// zero, because construction packs bits MSB-first. Restrict generation to
+/// that canonical shape (mask off the trailing bits) so the print -> parse
+/// round trip is reachable, exactly as the improper-list strategy restricts
+/// to parser-reachable shapes.
+fn bitbinary_strategy() -> impl Strategy<Value = Term> {
+    (
+        proptest::collection::vec(any::<u8>(), 1..MAX_SIZE),
+        1u8..=7u8,
+    )
+        .prop_map(|(mut bytes, bits)| {
+            // Zero the non-significant low bits of the final byte.
+            let last = bytes.len() - 1;
+            let keep = 0xFFu8 << (8 - bits);
+            bytes[last] &= keep;
+            Term::BitBinary(BitBinary::new(bytes, bits).unwrap())
+        })
+}
+
 fn nil_strategy() -> impl Strategy<Value = Term> {
     Just(Term::Nil)
 }
@@ -108,6 +129,7 @@ fn leaf_strategy() -> impl Strategy<Value = Term> {
         bigint_strategy(),
         float_strategy(),
         binary_strategy(),
+        bitbinary_strategy(),
         nil_strategy(),
     ]
 }

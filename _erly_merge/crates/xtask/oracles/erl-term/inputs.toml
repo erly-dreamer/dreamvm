@@ -457,3 +457,80 @@ source = "1.0e1_0"
 [[input]]
 description = "integer: above i128::MAX (2^127)"
 source = "170141183460469231731687303715884105728"
+
+# ---------------------------------------------------------------------------
+# Binaries: utf16/utf32, signed, little/native, unit, and sub-byte segments.
+#
+# erl_parse:parse_term/1 evaluates these via eval_bits:expr_grp/3, so the
+# probe emits the correct term_to_binary bytes (BIT_BINARY_EXT for the
+# non-byte-aligned forms). Do NOT run gen-erl-term-oracle here; the
+# orchestrator regenerates the committed oracle at merge.
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "binary: 16-bit little-endian integer"
+source = "<<300:16/little>>"
+
+[[input]]
+description = "binary: 16-bit big-endian integer"
+source = "<<300:16/big>>"
+
+[[input]]
+description = "binary: signed negative 8-bit"
+source = "<<-1:8/signed>>"
+
+[[input]]
+description = "binary: 16-bit little-endian signed negative"
+source = "<<-2:16/little-signed>>"
+
+[[input]]
+description = "binary: utf16 codepoint big-endian"
+source = "<<65/utf16>>"
+
+[[input]]
+description = "binary: utf16 codepoint little-endian"
+source = "<<65/utf16-little>>"
+
+[[input]]
+description = "binary: utf16 surrogate pair (U+1F600)"
+source = "<<128512/utf16>>"
+
+[[input]]
+description = "binary: utf32 codepoint big-endian"
+source = "<<65/utf32>>"
+
+[[input]]
+description = "binary: utf32 codepoint little-endian"
+source = "<<65/utf32-little>>"
+
+[[input]]
+description = "binary: string utf16"
+source = '<<"AB"/utf16>>'
+
+[[input]]
+description = "binary: sub-byte 3-bit segment (bitstring)"
+source = "<<5:3>>"
+
+[[input]]
+description = "binary: single-bit segments (bitstring)"
+source = "<<1:1,0:1,1:1>>"
+
+[[input]]
+description = "binary: sub-byte 12-bit segment (bitstring)"
+source = "<<300:12>>"
+
+[[input]]
+description = "binary: full bytes then partial byte (bitstring)"
+source = "<<1,2,5:3>>"
+
+[[input]]
+description = "binary: unit multiplies explicit size"
+source = "<<300:8/unit:2>>"
+
+[[input]]
+description = "binary: unit:8 with size 2"
+source = "<<1:2/unit:8>>"
+
+[[input]]
+description = "binary: 32-bit little-endian float"
+source = "<<1:32/float-little>>"

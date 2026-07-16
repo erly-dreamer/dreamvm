@@ -87,9 +87,15 @@
 //! accepted surface is exactly what `file:consult/1` accepts: records
 //! (`#name{...}`), variables, and expression-level syntax (`1 + 2`,
 //! function calls) are rejected with
-//! [`ParseErrorKind::UnsupportedSyntax`]. The `utf16`, `utf32`,
-//! `signed`, `little`, and `native` binary segment specifiers, and
-//! non-byte-aligned segment sizes, are not accepted.
+//! [`ParseErrorKind::UnsupportedSyntax`]. The full binary-segment
+//! specifier set is supported: the `integer`, `float`, `binary`,
+//! `bytes`, `bitstring`, `bits`, `utf8`, `utf16`, and `utf32` types;
+//! `signed` / `unsigned` signedness; `big` / `little` / `native`
+//! endianness; `unit:N`; and non-byte-aligned sizes (which produce a
+//! [`Term::BitBinary`](erly_etf::Term::BitBinary)). The one deferred
+//! corner is `little` / `native` endianness combined with a size that
+//! is greater than eight bits and not a multiple of eight; it surfaces
+//! [`ParseErrorKind::BadBinarySegment`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

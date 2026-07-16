@@ -52,6 +52,7 @@ fn write_term(term: &Term, out: &mut String) {
         Term::List { elements, tail } => write_list(elements, tail.as_ref(), out),
         Term::Tuple(elems) => write_tuple(elems, out),
         Term::Binary(bytes) => write_binary(bytes, out),
+        Term::BitBinary(bb) => write_bitbinary(bb, out),
         Term::Map(pairs) => write_map(pairs, out),
         Term::NativeRecord(record) => write_native_record(record, out),
         // Runtime-only variants should not be produced by this crate's parser,
@@ -67,11 +68,7 @@ fn write_term(term: &Term, out: &mut String) {
         }
         // The following variants are not produced by the parser; emit a
         // best-effort representation so the printer doesn't panic.
-        Term::Pid(_)
-        | Term::Port(_)
-        | Term::Reference(_)
-        | Term::NewFun(_)
-        | Term::BitBinary(_) => {
+        Term::Pid(_) | Term::Port(_) | Term::Reference(_) | Term::NewFun(_) => {
             out.push_str("'<unsupported>'");
         }
     }
@@ -228,6 +225,35 @@ fn write_binary(bytes: &[u8], out: &mut String) {
             out.push(',');
         }
         out.push_str(&b.to_string());
+    }
+    out.push_str(">>");
+}
+
+/// Print a bit-shaped binary as `<<B0,B1,...,LastBits:N>>`.
+///
+/// The leading full bytes print as decimal byte segments; the final byte's
+/// `bits_in_last_byte` significant bits (its most-significant positions)
+/// print as `Value:N`, mirroring how OTP's shell renders a bitstring and
+/// round-tripping back through [`crate::parse_term`]. A `bits_in_last_byte`
+/// of 8 means the buffer is byte-aligned and every byte is a full segment.
+fn write_bitbinary(bb: &erly_etf::BitBinary, out: &mut String) {
+    let bytes = bb.bytes();
+    let bits = bb.bits_in_last_byte();
+    out.push_str("<<");
+    let last = bytes.len().saturating_sub(1);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if i == last && bits != 8 {
+            // Final partial byte: emit only its significant high bits.
+            let value = b >> (8 - bits);
+            out.push_str(&value.to_string());
+            out.push(':');
+            out.push_str(&bits.to_string());
+        } else {
+            out.push_str(&b.to_string());
+        }
     }
     out.push_str(">>");
 }

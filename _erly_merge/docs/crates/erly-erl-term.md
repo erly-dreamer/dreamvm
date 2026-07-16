@@ -123,18 +123,24 @@ The `Term` variants this crate produces:
   maps. Map literals appear in `Apply.args` of appup
   instructions in principle; v0.1 accepts them but documents
   the map-key-ordering caveat (see Open questions).
-- `Term::Binary(Vec<u8>)` for `<<...>>` binaries containing
-  byte-level segments (`<<"text">>`, `<<"text"/utf8>>`,
-  `<<1, 2, 3>>`, `<<255>>`).
+- `Term::Binary(Vec<u8>)` for byte-aligned `<<...>>` binaries
+  (`<<"text">>`, `<<"text"/utf8>>`, `<<1, 2, 3>>`, `<<255>>`,
+  `<<300:16/little>>`, `<<-1:8/signed>>`, `<<65/utf16>>`).
+- `Term::BitBinary(BitBinary)` for `<<...>>` whose total bit
+  length is not a multiple of eight (`<<5:3>>`,
+  `<<1:1, 0:1, 1:1>>`, `<<1, 2, 5:3>>`). The bits pack
+  most-significant-first, so the final byte carries its
+  significant bits in the top positions -- exactly the
+  `BitBinary` shape. See the binary-segment coverage note below.
 
 The ETF variants this crate does **not** produce:
 
 - `Term::Reference`, `Term::Pid`, `Term::Port`,
-  `Term::ExternalFun`, `Term::NewFun`, `Term::Export`,
-  `Term::BitBinary` -- runtime-only or non-source-form
-  values. A caller encountering these in a real `.appup` or
-  `.rel` would be a build-pipeline bug or a synthetic input
-  outside `file:consult/1`'s acceptable surface.
+  `Term::ExternalFun`, `Term::NewFun`, `Term::Export` --
+  runtime-only or non-source-form values. A caller
+  encountering these in a real `.appup` or `.rel` would be a
+  build-pipeline bug or a synthetic input outside
+  `file:consult/1`'s acceptable surface.
 
 Both `"hello"` (double-quoted charlist) and `[$h, $e, $l, $l, $o]`
 (explicit list-of-integer form) decode as a proper list of
@@ -252,38 +258,59 @@ printer is not the bar.
   that needs its own scope doc before it ships, not a surface
   this crate grows.
 
-### Known gaps (in-domain, not yet implemented)
+### Binary-segment coverage
 
-Binary-segment specifier coverage is the gap. `file:consult/1`
-accepts each of these as valid term syntax; v0.1 rejects them
-with `BadBinarySegment`. Each is in-domain for a
-`file:consult/1`-compatible parser.
+The full `<<...>>` segment-specifier surface is supported,
+following OTP's `eval_bits:expr_grp/3` construction semantics
+(the evaluator `erl_parse:parse_term/1` runs over a binary
+literal):
 
-- **`utf16` and `utf32` binary segment specifiers.** v0.1
-  rejects `<<X/utf16>>` and `<<X/utf32>>`. Implementing these
-  requires UCS-2 / UTF-16 LE / BE conversion (the OTP semantics
-  depend on endianness flags). The work is a focused commit
-  either pulling `encoding_rs` or hand-rolling the conversion;
-  no engineering blocker.
-- **Non-byte-aligned binary segment sizes.** v0.1 rejects
-  segments where `size_bits % 8 != 0` (e.g. `<<X:3>>`).
-  `erly_etf::Term::BitBinary(BitBinary)` already models sub-
-  byte trailing bits; the v0.1 deferral reason ("would need a
-  new `Term::Bitstring` variant") was wrong on the facts. The
-  gap is parser-side: the binary-segment decoder needs to
-  produce `Term::BitBinary` for non-byte-aligned sizes. No
-  engineering blocker.
-- **`signed`, `little`, and `native` binary segment
-  specifiers.** v0.1 rejects `<<X/signed>>`, `<<X/little>>`,
-  and `<<X/native>>` (only `big`, `unsigned`, `integer`,
-  `float`, and `utf8` are accepted). Byte-level segment values
-  in `file:consult/1` source are big-endian unsigned by
-  default; supporting `signed` / `little` / `native` means
-  threading signedness and endianness flags through the
-  segment-packing path and reconciling them with explicit
-  sizes. No engineering blocker.
+- **Types**: `integer` (default), `float`, `binary` / `bytes`,
+  `bitstring` / `bits`, `utf8`, `utf16`, `utf32`.
+- **Signedness**: `signed` / `unsigned`. Accepted and validated;
+  it does not change the constructed bytes, because a literal
+  value is emitted as its two's-complement bit pattern regardless
+  (`<<-1:8>>` and `<<-1:8/signed>>` both give `0xFF`). Sign only
+  affects a *pattern* (extraction), which this construction parser
+  never does.
+- **Endianness**: `big` (default), `little`, `native`. `native`
+  resolves to the host byte order at compile time
+  (`cfg!(target_endian)`), mirroring how the BEAM resolves
+  `native` when it compiles a `<<...>>` literal; on the crate's
+  little-endian build targets `native` == `little`.
+- **Unit**: `unit:N` (1..=256). Effective segment bit-size is
+  `Size * unit`. A `unit` with no explicit size is rejected for
+  integer / float segments, matching OTP `erl_bits.erl`
+  `check_unit`.
+- **Non-byte-aligned sizes**: `<<5:3>>`, `<<1:1, 0:1, 1:1>>`, and
+  any total that is not a multiple of eight produce a
+  `Term::BitBinary`. `erly_etf::Term::BitBinary(BitBinary)`
+  already models sub-byte trailing bits -- the earlier v0.1
+  deferral reason ("would need a new `Term::Bitstring` variant")
+  was wrong on the facts.
+
+One corner is deferred: `little` / `native` endianness combined
+with a size that is greater than eight bits and not a multiple
+of eight (`<<300:12/little>>`). OTP's `erts_bs_put_integer_le`
+bit-weaving for that shape is well-defined but exotic and does
+not appear in `file:consult/1` term text; it surfaces a typed
+`BadBinarySegment` rather than a guessed byte layout. Big-endian
+sub-byte segments of any size, and byte-multiple little / native
+segments, are fully supported.
 
 ### Deferred (with engineering reason)
+
+- **`little` / `native` endianness with a non-byte-multiple size
+  greater than eight bits.** Tool-builder test:
+  `parse_term(b"<<300:12/little>>")` succeeds. Engineering
+  reason: OTP `erts_bs_put_integer_le`'s `restore_and_shift`
+  weaving for this shape (a partial byte, then complete bytes,
+  then a final partial byte, all reversed) is well-defined but
+  effectively never appears in term text. Implementing it means
+  reproducing that bit-twiddling exactly and differential-testing
+  it; without a real fixture that needs it, surfacing a typed
+  `BadBinarySegment` is the honest choice over a guessed layout.
+  Every other endianness/size combination is supported.
 
 - **Lenient duplicate-map-keys mode.** Tool-builder test:
   `parse_term(b"#{a => 1, a => 2}")` succeeds, last value
@@ -345,12 +372,15 @@ with `BadBinarySegment`. Each is in-domain for a
   precision integers above `i128::MAX`, prefix `+` and `-`
   operators (the latter both eager and whitespace-separated),
   adjacent string-literal concatenation, complex improper-list
-  tails (`[1, 2 | [3, 4]]`), and byte-aligned binary segments
-  of every documented type specifier (integer with default and
-  explicit sizes, float with default and explicit sizes,
-  binary/bits/bitstring as rest, utf8). utf16/utf32,
-  signed/little/native, and non-byte-aligned sizes deferred per
-  the Deferred section.
+  tails (`[1, 2 | [3, 4]]`), and binary segments of every
+  documented type specifier: integer (default and explicit
+  sizes, big / little / native, signed, `unit:N`), float
+  (default and explicit sizes, big / little / native), utf8 /
+  utf16 / utf32 (both endiannesses, including surrogate pairs),
+  and non-byte-aligned sizes that produce `BitBinary`
+  (`<<5:3>>`, `<<1:1, 0:1, 1:1>>`, `<<300:12>>`). Only
+  little / native endianness with a non-byte-multiple size
+  greater than eight bits is deferred per the Deferred section.
 - Layer 2 entry in `crates/xtask/src/main.rs::layer_map`. All
   five gates green.
 - Scope-doc Status set to `ready` (Release: v0.1) and the

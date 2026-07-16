@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 
-use erly_etf::{BigInt, EtfFloat, Sign, Term};
+use erly_etf::{BigInt, BitBinary, EtfFloat, Sign, Term};
 use erly_symbols::Atom;
 use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
 
@@ -570,11 +570,15 @@ impl<'a> Parser<'a> {
             return Ok(Term::Binary(Vec::new()));
         }
 
-        let mut bytes = Vec::<u8>::new();
+        // Segments accumulate into a bit buffer, not a byte buffer: a sub-byte
+        // segment (`<<5:3>>`) or a run of them (`<<1:1, 0:1, 1:1>>`) leaves the
+        // buffer non-byte-aligned, and the final term is a `Term::BitBinary`.
+        // A byte-aligned total collapses to `Term::Binary`.
+        let mut buf = BitBuf::new();
 
         loop {
             // Parse one segment.
-            self.parse_binary_segment(&mut bytes, open_line, open_col)?;
+            self.parse_binary_segment(&mut buf, open_line, open_col)?;
 
             match self.peek() {
                 Some(t) if matches!(t.kind, TokenKind::Comma) => {
@@ -605,294 +609,67 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Ok(Term::Binary(bytes))
+        Ok(buf.into_term())
     }
 
-    /// Parse one binary segment and append its bytes to `out`.
+    /// Parse one binary segment (`Value`, `Value:Size`, or
+    /// `Value:Size/TypeSpecifierList`) and append its bits to `buf`.
+    ///
+    /// Construction semantics follow OTP's `eval_bits:expr_grp/3` (the
+    /// evaluator `erl_parse:parse_term/1` runs over a `<<...>>` literal).
+    /// Signedness (`signed` / `unsigned`) is parsed and validated but does
+    /// not change the constructed bytes: a literal value is emitted as its
+    /// two's-complement bit pattern regardless, so `<<-1:8>>` and
+    /// `<<-1:8/signed>>` produce the same `0xFF`. Sign only matters when a
+    /// segment is a *pattern* (extraction), which this construction parser
+    /// never does. Endianness (`big` / `little` / `native`) and non-byte
+    /// sizes are honoured; `native` resolves to the host byte order, exactly
+    /// as the BEAM resolves it at compile time.
     fn parse_binary_segment(
         &mut self,
-        out: &mut Vec<u8>,
+        buf: &mut BitBuf,
         open_line: u32,
         open_col: u32,
     ) -> Result<(), ParseError> {
-        match self.peek().map(|t| &t.kind) {
+        // ----- 1. Parse the segment value. -----
+        let value = match self.peek().map(|t| &t.kind) {
             Some(TokenKind::StringLit(_)) => {
                 let t = self.advance().unwrap();
-                let seg_codepoints = match &t.kind {
+                let (line, col) = (t.line, t.col);
+                let cps = match &t.kind {
                     TokenKind::StringLit(cps) => cps.clone(),
                     _ => unreachable!(),
                 };
-                // Check for /utf8 or /utf16 specifier
-                if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Slash)) {
-                    self.advance(); // consume '/'
-                    let spec_tok = self.expect("type specifier after '/'")?;
-                    match &spec_tok.kind {
-                        TokenKind::Atom(s) if s == "utf8" => {
-                            // UTF-8 encode each codepoint.
-                            for &cp in &seg_codepoints {
-                                if let Some(c) = char::from_u32(cp) {
-                                    let mut buf = [0u8; 4];
-                                    let s = c.encode_utf8(&mut buf);
-                                    out.extend_from_slice(s.as_bytes());
-                                } else {
-                                    out.push((cp & 0xFF) as u8);
-                                }
-                            }
-                        }
-                        TokenKind::Atom(s) if s == "utf16" || s == "utf32" => {
-                            let (l, c) = (spec_tok.line, spec_tok.col);
-                            return Err(ParseError {
-                                line: l,
-                                col: c,
-                                kind: ParseErrorKind::BadBinarySegment {
-                                    detail: format!("/{s} string specifier not supported at v0.1"),
-                                },
-                            });
-                        }
-                        other => {
-                            let (l, c) = (spec_tok.line, spec_tok.col);
-                            return Err(ParseError {
-                                line: l,
-                                col: c,
-                                kind: ParseErrorKind::BadBinarySegment {
-                                    detail: format!("unsupported binary segment type: {other:?}"),
-                                },
-                            });
-                        }
-                    }
-                } else {
-                    // Raw bytes from the string: each codepoint 0..=255 -> one byte.
-                    // Codepoints > 255 are truncated (per Erlang's latin-1 binary rule).
-                    for &cp in &seg_codepoints {
-                        out.push((cp & 0xFF) as u8);
-                    }
-                }
+                SegValue::Str { cps, line, col }
             }
             Some(TokenKind::Integer(_) | TokenKind::NegativeInteger(_)) => {
                 let t = self.advance().unwrap();
-                let (int_line, int_col) = (t.line, t.col);
+                let (line, col) = (t.line, t.col);
                 let raw = match &t.kind {
                     TokenKind::Integer(s) | TokenKind::NegativeInteger(s) => s.clone(),
                     _ => unreachable!(),
                 };
-                let value = parse_integer_value_i128(&raw, int_line, int_col)?;
-
-                // Check for explicit size: Value:Size
-                if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Colon)) {
-                    self.advance(); // consume ':'
-                    let size_tok = self.expect("size after ':'")?;
-                    let (sl, sc) = (size_tok.line, size_tok.col);
-                    let size_raw = match &size_tok.kind {
-                        TokenKind::Integer(s) => s.clone(),
-                        other => {
-                            return Err(ParseError {
-                                line: sl,
-                                col: sc,
-                                kind: ParseErrorKind::BadBinarySegment {
-                                    detail: format!("expected integer size, got {other:?}"),
-                                },
-                            });
-                        }
-                    };
-                    let size_bits = parse_integer_value_usize(&size_raw, sl, sc)?;
-                    if size_bits == 0 || size_bits % 8 != 0 {
-                        return Err(ParseError {
-                            line: sl,
-                            col: sc,
-                            kind: ParseErrorKind::BadBinarySegment {
-                                detail: format!(
-                                    "size {size_bits} is not a non-zero multiple of 8 bits (non-byte-aligned segments not supported at v0.1)"
-                                ),
-                            },
-                        });
-                    }
-                    let n_bytes = size_bits / 8;
-                    // Emit big-endian bytes.
-                    let unsigned: u128 = if value < 0 {
-                        // For negative values, compute two's complement.
-                        let mask = if n_bytes < 16 {
-                            (1u128 << (n_bytes * 8)) - 1
-                        } else {
-                            u128::MAX
-                        };
-                        (value as i128 as u128) & mask
-                    } else {
-                        value as u128
-                    };
-                    for i in (0..n_bytes).rev() {
-                        out.push(((unsigned >> (i * 8)) & 0xFF) as u8);
-                    }
-                    // Check for type specifier after the size.
-                    if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Slash)) {
-                        self.advance(); // consume '/'
-                        let spec_tok = self.expect("type specifier")?;
-                        match &spec_tok.kind {
-                            TokenKind::Atom(s)
-                                if s == "big" || s == "unsigned" || s == "integer" =>
-                            {
-                                // Acceptable; matches the default big-endian integer
-                                // encoding we already emitted above.
-                            }
-                            TokenKind::Atom(s) if s == "float" => {
-                                // OTP erl_bits.erl:155-156 (apply_defaults): float
-                                // with an explicit size uses unit 1, so the effective
-                                // bit-width is size_bits.  OTP eval_bits.erl:167-168
-                                // (eval_exp_field/6): `<<Val:(Size*Unit)/float>>`.
-                                // Supported widths that map to IEEE 754 formats:
-                                // 16-bit (half), 32-bit (single), 64-bit (double).
-                                // We already wrote integer bytes above; overwrite out
-                                // by draining those bytes and rewriting as float.
-                                let float_val = value as f64;
-                                let new_bytes: Vec<u8> = match size_bits {
-                                    16 => (float_val as f32 as u16).to_be_bytes().to_vec(),
-                                    32 => (float_val as f32).to_bits().to_be_bytes().to_vec(),
-                                    64 => float_val.to_bits().to_be_bytes().to_vec(),
-                                    _ => {
-                                        let (l, c) = (spec_tok.line, spec_tok.col);
-                                        return Err(ParseError {
-                                            line: l,
-                                            col: c,
-                                            kind: ParseErrorKind::BadBinarySegment {
-                                                detail: format!(
-                                                    "/float requires size 16, 32, or 64 \
-                                                     (got {size_bits})"
-                                                ),
-                                            },
-                                        });
-                                    }
-                                };
-                                // Replace the integer bytes written above with the
-                                // correct float bytes.
-                                let drain_start = out.len() - n_bytes;
-                                out.truncate(drain_start);
-                                out.extend_from_slice(&new_bytes);
-                            }
-                            TokenKind::Atom(s) => {
-                                let (l, c) = (spec_tok.line, spec_tok.col);
-                                return Err(ParseError {
-                                    line: l,
-                                    col: c,
-                                    kind: ParseErrorKind::BadBinarySegment {
-                                        detail: format!("unsupported binary type specifier '/{s}'"),
-                                    },
-                                });
-                            }
-                            other => {
-                                let (l, c) = (spec_tok.line, spec_tok.col);
-                                return Err(ParseError {
-                                    line: l,
-                                    col: c,
-                                    kind: ParseErrorKind::BadBinarySegment {
-                                        detail: format!("unexpected specifier {other:?}"),
-                                    },
-                                });
-                            }
-                        }
-                    }
-                } else if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Slash)) {
-                    // Typed segment without explicit size: `<<1/float>>`,
-                    // `<<1/integer>>`, `<<1/binary>>`, etc.
-                    // OTP default sizes per erl_bits.erl and the OTP Reference
-                    // Manual binary-syntax section:
-                    //   integer  -> 8 bits  (1 byte)
-                    //   float    -> 64 bits (8 bytes)
-                    //   binary / bits / bitstring -> "rest" (treat as no bytes here;
-                    //     file:consult/1 files virtually never use rest-binary
-                    //     literals, so we emit 0 bytes for the rest case)
-                    //   utf8 / utf16 / utf32 -> size encoded in spec; deferred for
-                    //     utf16/utf32, utf8 handled via the string path above
-                    self.advance(); // consume '/'
-                    let spec_tok = self.expect("type specifier")?;
-                    let (sl, sc) = (spec_tok.line, spec_tok.col);
-                    match &spec_tok.kind {
-                        TokenKind::Atom(s) if s == "integer" || s == "big" || s == "unsigned" => {
-                            // Default integer size: 8 bits = 1 byte.
-                            let wrapped = ((value % 256 + 256) % 256) as u8;
-                            out.push(wrapped);
-                        }
-                        TokenKind::Atom(s) if s == "float" => {
-                            // Default float size: 64 bits = 8 bytes, big-endian.
-                            let f = value as f64;
-                            let bits = f.to_bits();
-                            for i in (0..8).rev() {
-                                out.push(((bits >> (i * 8)) & 0xFF) as u8);
-                            }
-                        }
-                        TokenKind::Atom(s) if s == "binary" || s == "bits" || s == "bitstring" => {
-                            // OTP eval_bits.erl:169-175 (eval_exp_field/6):
-                            // `eval_exp_field(Val, all, Unit, binary, _, _)` calls
-                            // `bit_size(Val)`.  When Val is an integer, `bit_size/1`
-                            // raises `error(badarg)`.  Silently emitting 0 bytes
-                            // would fabricate a value from malformed input.
-                            return Err(ParseError {
-                                line: sl,
-                                col: sc,
-                                kind: ParseErrorKind::BadBinarySegment {
-                                    detail: format!(
-                                        "/{s} requires a bitstring value, not an integer; \
-                                         OTP eval_bits.erl:169-175 raises badarg here"
-                                    ),
-                                },
-                            });
-                        }
-                        TokenKind::Atom(s) if s == "utf8" => {
-                            // UTF-8 encode the integer value as a Unicode codepoint.
-                            // Bound value to the Unicode scalar range BEFORE casting
-                            // to u32; `value as u32` silently truncates values like
-                            // 2^32 to 0, defeating the char::from_u32 guard below.
-                            // OTP raises badarg for out-of-range values
-                            // (erts/emulator/beam/erl_bits.c::erts_bs_put_utf8).
-                            let in_range = (0..=0x10FFFF_i128).contains(&value);
-                            let scalar = in_range.then(|| char::from_u32(value as u32)).flatten();
-                            if let Some(c) = scalar {
-                                let mut buf = [0u8; 4];
-                                let encoded = c.encode_utf8(&mut buf);
-                                out.extend_from_slice(encoded.as_bytes());
-                            } else {
-                                return Err(ParseError {
-                                    line: sl,
-                                    col: sc,
-                                    kind: ParseErrorKind::BadBinarySegment {
-                                        detail: format!(
-                                            "value {value} is not a valid Unicode codepoint for /utf8"
-                                        ),
-                                    },
-                                });
-                            }
-                        }
-                        TokenKind::Atom(s) if s == "utf16" || s == "utf32" => {
-                            return Err(ParseError {
-                                line: sl,
-                                col: sc,
-                                kind: ParseErrorKind::BadBinarySegment {
-                                    detail: format!(
-                                        "/{s} specifier without explicit size not supported at v0.1"
-                                    ),
-                                },
-                            });
-                        }
-                        other => {
-                            let spec_name = format!("{other:?}");
-                            return Err(ParseError {
-                                line: sl,
-                                col: sc,
-                                kind: ParseErrorKind::BadBinarySegment {
-                                    detail: format!(
-                                        "unsupported binary type specifier: {spec_name}"
-                                    ),
-                                },
-                            });
-                        }
-                    }
-                } else {
-                    // Default: 1-byte integer segment.
-                    // OTP wraps the value mod 256 for default byte segments.
-                    let wrapped = ((value % 256 + 256) % 256) as u8;
-                    out.push(wrapped);
+                let value = parse_integer_value_i128(&raw, line, col)?;
+                SegValue::Int { value, line, col }
+            }
+            Some(TokenKind::CharLit(_)) => {
+                // `$A` in a binary is the character's codepoint as an integer
+                // value, e.g. `<<$A/utf16>>` == `<<65/utf16>>`.
+                let t = self.advance().unwrap();
+                let (line, col) = (t.line, t.col);
+                let cp = match &t.kind {
+                    TokenKind::CharLit(cp) => *cp,
+                    _ => unreachable!(),
+                };
+                SegValue::Int {
+                    value: cp as i128,
+                    line,
+                    col,
                 }
             }
             Some(TokenKind::GtGt) => {
-                // Empty segment list -- shouldn't reach here.
+                // Empty trailing segment (e.g. `<<1,>>`): nothing to emit.
+                return Ok(());
             }
             Some(other) => {
                 let t = self.peek().unwrap();
@@ -913,8 +690,185 @@ impl<'a> Parser<'a> {
                     kind: ParseErrorKind::UnterminatedBinary,
                 });
             }
+        };
+
+        // ----- 2. Optional explicit size: `Value:Size`. -----
+        let size: Option<usize> = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Colon))
+        {
+            self.advance(); // consume ':'
+            let size_tok = self.expect("size after ':'")?;
+            let (sl, sc) = (size_tok.line, size_tok.col);
+            let size_raw = match &size_tok.kind {
+                TokenKind::Integer(s) => s.clone(),
+                other => {
+                    return Err(ParseError {
+                        line: sl,
+                        col: sc,
+                        kind: ParseErrorKind::BadBinarySegment {
+                            detail: format!("expected integer size, got {other:?}"),
+                        },
+                    });
+                }
+            };
+            Some(parse_integer_value_usize(&size_raw, sl, sc)?)
+        } else {
+            None
+        };
+
+        // ----- 3. Optional type-specifier list: `/spec-spec-...`. -----
+        let specs = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Slash)) {
+            self.advance(); // consume '/'
+            self.parse_segment_specs()?
+        } else {
+            SegSpecs::default()
+        };
+
+        // ----- 4. Resolve defaults, validate, and emit. -----
+        emit_segment(buf, value, size, specs)
+    }
+
+    /// Parse the dash-separated `TypeSpecifierList` after a segment's `/`.
+    ///
+    /// The tokenizer emits each dash between specifiers as a standalone
+    /// `Minus` token (`little-signed` -> `little`, `-`, `signed`), so the
+    /// list is a `Minus`-separated run of specifier atoms plus the
+    /// `unit:N` form. Conflicting specifiers (`big-little`,
+    /// `signed-unsigned`, two type atoms) are rejected.
+    fn parse_segment_specs(&mut self) -> Result<SegSpecs, ParseError> {
+        let mut ty: Option<SegType> = None;
+        let mut endian: Option<Endian> = None;
+        // Signedness is parsed for validation only; it does not affect the
+        // constructed bytes (see `parse_binary_segment` doc comment).
+        let mut sign: Option<bool> = None;
+        let mut unit: Option<usize> = None;
+
+        loop {
+            let tok = self.expect("binary type specifier")?;
+            let (l, c) = (tok.line, tok.col);
+            let name = match &tok.kind {
+                TokenKind::Atom(s) => s.clone(),
+                other => {
+                    return Err(bad_seg(
+                        l,
+                        c,
+                        format!("expected binary type specifier atom, got {other:?}"),
+                    ));
+                }
+            };
+            match name.as_str() {
+                "integer" | "float" | "binary" | "bytes" | "bitstring" | "bits" | "utf8"
+                | "utf16" | "utf32" => {
+                    let new_ty = match name.as_str() {
+                        "integer" => SegType::Integer,
+                        "float" => SegType::Float,
+                        "binary" | "bytes" => SegType::Binary,
+                        "bitstring" | "bits" => SegType::Bitstring,
+                        "utf8" => SegType::Utf8,
+                        "utf16" => SegType::Utf16,
+                        "utf32" => SegType::Utf32,
+                        _ => unreachable!(),
+                    };
+                    if ty.is_some_and(|t| t != new_ty) {
+                        return Err(bad_seg(l, c, "conflicting type specifiers".to_string()));
+                    }
+                    ty = Some(new_ty);
+                }
+                "signed" => {
+                    if sign == Some(false) {
+                        return Err(bad_seg(
+                            l,
+                            c,
+                            "conflicting signed/unsigned specifiers".to_string(),
+                        ));
+                    }
+                    sign = Some(true);
+                }
+                "unsigned" => {
+                    if sign == Some(true) {
+                        return Err(bad_seg(
+                            l,
+                            c,
+                            "conflicting signed/unsigned specifiers".to_string(),
+                        ));
+                    }
+                    sign = Some(false);
+                }
+                "big" => {
+                    if endian.is_some_and(|e| e != Endian::Big) {
+                        return Err(bad_seg(
+                            l,
+                            c,
+                            "conflicting endianness specifiers".to_string(),
+                        ));
+                    }
+                    endian = Some(Endian::Big);
+                }
+                "little" => {
+                    if endian.is_some_and(|e| e != Endian::Little) {
+                        return Err(bad_seg(
+                            l,
+                            c,
+                            "conflicting endianness specifiers".to_string(),
+                        ));
+                    }
+                    endian = Some(Endian::Little);
+                }
+                "native" => {
+                    if endian.is_some_and(|e| e != Endian::Native) {
+                        return Err(bad_seg(
+                            l,
+                            c,
+                            "conflicting endianness specifiers".to_string(),
+                        ));
+                    }
+                    endian = Some(Endian::Native);
+                }
+                "unit" => {
+                    self.expect_kind("':' after 'unit'", |k| matches!(k, TokenKind::Colon))?;
+                    let n_tok = self.expect("integer after 'unit:'")?;
+                    let (nl, nc) = (n_tok.line, n_tok.col);
+                    let n_raw = match &n_tok.kind {
+                        TokenKind::Integer(s) => s.clone(),
+                        other => {
+                            return Err(bad_seg(
+                                nl,
+                                nc,
+                                format!("expected integer after 'unit:', got {other:?}"),
+                            ));
+                        }
+                    };
+                    let n = parse_integer_value_usize(&n_raw, nl, nc)?;
+                    // OTP erl_bits.erl: unit must be in 1..=256.
+                    if !(1..=256).contains(&n) {
+                        return Err(bad_seg(nl, nc, format!("unit must be in 1..=256, got {n}")));
+                    }
+                    if unit.is_some() {
+                        return Err(bad_seg(l, c, "duplicate 'unit' specifier".to_string()));
+                    }
+                    unit = Some(n);
+                }
+                other => {
+                    return Err(bad_seg(
+                        l,
+                        c,
+                        format!("unknown binary type specifier '{other}'"),
+                    ));
+                }
+            }
+
+            if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Minus)) {
+                self.advance(); // consume the dash between specifiers
+                continue;
+            }
+            break;
         }
-        Ok(())
+
+        Ok(SegSpecs {
+            ty,
+            endian,
+            unit,
+            sign,
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1124,6 +1078,481 @@ fn parse_integer_value_bigint(raw: &str, line: u32, col: u32) -> Result<NumBigIn
     };
 
     Ok(if negative { -magnitude } else { magnitude })
+}
+
+// ---------------------------------------------------------------------------
+// Binary-segment construction
+// ---------------------------------------------------------------------------
+
+/// The `Type` field of a binary segment's specifier list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegType {
+    Integer,
+    Float,
+    Binary,
+    Bitstring,
+    Utf8,
+    Utf16,
+    Utf32,
+}
+
+/// The `Endianness` field of a binary segment's specifier list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Endian {
+    Big,
+    Little,
+    Native,
+}
+
+/// The parsed (pre-defaulting) specifier list of one binary segment.
+#[derive(Default)]
+struct SegSpecs {
+    ty: Option<SegType>,
+    endian: Option<Endian>,
+    unit: Option<usize>,
+    /// `Some(true)` for `signed`, `Some(false)` for `unsigned`. Parsed for
+    /// validation and conflict detection only; construction emits the
+    /// two's-complement bit pattern regardless of this flag.
+    sign: Option<bool>,
+}
+
+/// A binary segment's value, before size/type resolution.
+enum SegValue {
+    Int { value: i128, line: u32, col: u32 },
+    Str { cps: Vec<u32>, line: u32, col: u32 },
+}
+
+/// A bit-granular accumulator for binary construction.
+///
+/// Bits are packed most-significant-first: the first bit written lands in
+/// bit 7 of byte 0, matching OTP's bitstring bit order. A non-byte-aligned
+/// total therefore leaves `bits_in_last_byte` significant bits in the top of
+/// the final byte -- exactly the [`BitBinary`] shape.
+struct BitBuf {
+    bytes: Vec<u8>,
+    bit_len: usize,
+}
+
+impl BitBuf {
+    fn new() -> Self {
+        BitBuf {
+            bytes: Vec::new(),
+            bit_len: 0,
+        }
+    }
+
+    /// Append a single bit (only bit 0 of `bit` is used).
+    fn push_bit(&mut self, bit: u8) {
+        let bit_in_byte = self.bit_len % 8;
+        if bit_in_byte == 0 {
+            self.bytes.push(0);
+        }
+        if bit & 1 != 0 {
+            let idx = self.bytes.len() - 1;
+            self.bytes[idx] |= 1 << (7 - bit_in_byte);
+        }
+        self.bit_len += 1;
+    }
+
+    /// Append a full byte, MSB-first. Works at any current bit offset.
+    fn push_byte(&mut self, b: u8) {
+        for i in (0..8).rev() {
+            self.push_bit((b >> i) & 1);
+        }
+    }
+
+    /// Append the low `nbits` bits of `value` (two's complement), MSB-first.
+    ///
+    /// For `nbits` beyond 128 the high bits are the sign extension of `value`.
+    fn push_int_be(&mut self, value: i128, nbits: usize) {
+        let uval = value as u128; // two's-complement low 128 bits
+        let sign_bit = if value < 0 { 1u8 } else { 0u8 };
+        for i in (0..nbits).rev() {
+            let bit = if i < 128 {
+                ((uval >> i) & 1) as u8
+            } else {
+                sign_bit
+            };
+            self.push_bit(bit);
+        }
+    }
+
+    /// Collapse to `Term::Binary` when byte-aligned, else `Term::BitBinary`.
+    fn into_term(self) -> Term {
+        let rem = self.bit_len % 8;
+        if rem == 0 {
+            Term::Binary(self.bytes)
+        } else {
+            let bb = BitBinary::new(self.bytes, rem as u8)
+                .expect("bit_len % 8 in 1..=7 is always a valid BitBinary bit count");
+            Term::BitBinary(bb)
+        }
+    }
+}
+
+/// Build a `BadBinarySegment` error.
+fn bad_seg(line: u32, col: u32, detail: String) -> ParseError {
+    ParseError {
+        line,
+        col,
+        kind: ParseErrorKind::BadBinarySegment { detail },
+    }
+}
+
+/// Name a `SegType` for error messages.
+fn ty_name(ty: SegType) -> &'static str {
+    match ty {
+        SegType::Integer => "integer",
+        SegType::Float => "float",
+        SegType::Binary => "binary",
+        SegType::Bitstring => "bitstring",
+        SegType::Utf8 => "utf8",
+        SegType::Utf16 => "utf16",
+        SegType::Utf32 => "utf32",
+    }
+}
+
+/// Resolve an optional endianness specifier to a big/little flag.
+///
+/// `native` resolves to the host byte order at compile time, mirroring how
+/// the BEAM resolves `native` when it compiles a `<<...>>` literal. On the
+/// little-endian targets this crate builds for (`x86_64`, `aarch64`),
+/// `native` == `little`.
+fn resolve_little(endian: Option<Endian>) -> bool {
+    match endian.unwrap_or(Endian::Big) {
+        Endian::Big => false,
+        Endian::Little => true,
+        Endian::Native => cfg!(target_endian = "little"),
+    }
+}
+
+/// The `nbytes` big-endian bytes of `value` (two's complement).
+fn int_be_bytes(value: i128, nbytes: usize) -> Vec<u8> {
+    let uval = value as u128;
+    let sign = if value < 0 { 0xFFu8 } else { 0x00 };
+    (0..nbytes)
+        .rev()
+        .map(|i| {
+            if i < 16 {
+                ((uval >> (i * 8)) & 0xFF) as u8
+            } else {
+                sign
+            }
+        })
+        .collect()
+}
+
+/// Push a `u16` as two bytes in the requested byte order.
+fn push_u16(buf: &mut BitBuf, v: u16, little: bool) {
+    let b = v.to_be_bytes();
+    if little {
+        buf.push_byte(b[1]);
+        buf.push_byte(b[0]);
+    } else {
+        buf.push_byte(b[0]);
+        buf.push_byte(b[1]);
+    }
+}
+
+/// Push a `u32` as four bytes in the requested byte order.
+fn push_u32(buf: &mut BitBuf, v: u32, little: bool) {
+    let b = v.to_be_bytes();
+    if little {
+        for x in b.iter().rev() {
+            buf.push_byte(*x);
+        }
+    } else {
+        for x in &b {
+            buf.push_byte(*x);
+        }
+    }
+}
+
+/// Resolve defaults and emit one segment's bits into `buf`.
+fn emit_segment(
+    buf: &mut BitBuf,
+    value: SegValue,
+    size: Option<usize>,
+    specs: SegSpecs,
+) -> Result<(), ParseError> {
+    let SegSpecs {
+        ty,
+        endian,
+        unit,
+        sign,
+    } = specs;
+    // Signedness is accepted but never changes the constructed bytes.
+    let _ = sign;
+    match value {
+        SegValue::Str { cps, line, col } => {
+            emit_string_segment(buf, &cps, size, ty, unit, endian, line, col)
+        }
+        SegValue::Int { value, line, col } => {
+            emit_int_segment(buf, value, size, ty, unit, endian, line, col)
+        }
+    }
+}
+
+/// Emit an integer-valued segment (`<<300:16/little>>`, `<<5:3>>`,
+/// `<<$A/utf16>>`, `<<1/float>>`, ...).
+#[allow(clippy::too_many_arguments)]
+fn emit_int_segment(
+    buf: &mut BitBuf,
+    value: i128,
+    size: Option<usize>,
+    ty: Option<SegType>,
+    unit: Option<usize>,
+    endian: Option<Endian>,
+    line: u32,
+    col: u32,
+) -> Result<(), ParseError> {
+    let ty = ty.unwrap_or(SegType::Integer);
+    match ty {
+        SegType::Integer => {
+            // OTP erl_bits.erl check_unit: a unit with no explicit size is an
+            // error for integer/float segments.
+            if unit.is_some() && size.is_none() {
+                return Err(bad_seg(
+                    line,
+                    col,
+                    "unit specifier requires an explicit size for an integer segment".to_string(),
+                ));
+            }
+            let sz = size.unwrap_or(8); // OTP default integer size: 8 bits.
+            let unit = unit.unwrap_or(1); // OTP default integer unit: 1.
+            let effective = sz
+                .checked_mul(unit)
+                .ok_or_else(|| bad_seg(line, col, "segment bit-size overflow".to_string()))?;
+            emit_int_bits(buf, value, effective, resolve_little(endian), line, col)
+        }
+        SegType::Float => {
+            if unit.is_some() && size.is_none() {
+                return Err(bad_seg(
+                    line,
+                    col,
+                    "unit specifier requires an explicit size for a float segment".to_string(),
+                ));
+            }
+            let sz = size.unwrap_or(64); // OTP default float size: 64 bits.
+            let unit = unit.unwrap_or(1);
+            let effective = sz
+                .checked_mul(unit)
+                .ok_or_else(|| bad_seg(line, col, "segment bit-size overflow".to_string()))?;
+            emit_float_bits(
+                buf,
+                value as f64,
+                effective,
+                resolve_little(endian),
+                line,
+                col,
+            )
+        }
+        SegType::Binary | SegType::Bitstring => {
+            // OTP eval_bits.erl: `bit_size(Val)` on an integer raises badarg.
+            // Emitting anything here would fabricate a value from bad input.
+            Err(bad_seg(
+                line,
+                col,
+                format!(
+                    "/{} requires a bitstring value, not an integer; \
+                     OTP eval_bits.erl raises badarg here",
+                    ty_name(ty)
+                ),
+            ))
+        }
+        SegType::Utf8 | SegType::Utf16 | SegType::Utf32 => {
+            // OTP erl_bits.erl check_size_unit: utf types accept no size or unit.
+            if size.is_some() || unit.is_some() {
+                return Err(bad_seg(
+                    line,
+                    col,
+                    format!("/{} does not accept a size or unit", ty_name(ty)),
+                ));
+            }
+            emit_utf(buf, value, ty, resolve_little(endian), line, col)
+        }
+    }
+}
+
+/// Emit the low `nbits` bits of an integer value in the requested byte order.
+fn emit_int_bits(
+    buf: &mut BitBuf,
+    value: i128,
+    nbits: usize,
+    little: bool,
+    line: u32,
+    col: u32,
+) -> Result<(), ParseError> {
+    if nbits == 0 {
+        // `<<X:0>>` contributes no bits.
+        return Ok(());
+    }
+    if !little || nbits <= 8 {
+        // Big-endian is natural MSB-first packing. Little-endian for a field
+        // of 8 bits or fewer is bit-identical to big-endian (OTP places the
+        // low `nbits` bits contiguously in both cases).
+        buf.push_int_be(value, nbits);
+    } else if nbits.is_multiple_of(8) {
+        // Little-endian byte-multiple: reverse the big-endian bytes, then pack
+        // them contiguously MSB-first (OTP `erts_bs_put_integer_le`).
+        for b in int_be_bytes(value, nbits / 8).into_iter().rev() {
+            buf.push_byte(b);
+        }
+    } else {
+        // Little/native endianness with a non-byte-multiple size greater than
+        // 8 bits: OTP's `restore_and_shift` bit-weaving is well-defined but
+        // exotic and effectively never appears in file:consult/1 term text.
+        // Deferred with a typed error rather than guessing the layout.
+        return Err(bad_seg(
+            line,
+            col,
+            format!(
+                "little/native endianness with a non-byte-multiple size \
+                 greater than 8 bits (got {nbits} bits) is not supported"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Emit an IEEE 754 float in the requested byte order (widths 16/32/64).
+fn emit_float_bits(
+    buf: &mut BitBuf,
+    f: f64,
+    effective: usize,
+    little: bool,
+    line: u32,
+    col: u32,
+) -> Result<(), ParseError> {
+    let be: Vec<u8> = match effective {
+        16 => (f as f32 as u16).to_be_bytes().to_vec(),
+        32 => (f as f32).to_bits().to_be_bytes().to_vec(),
+        64 => f.to_bits().to_be_bytes().to_vec(),
+        _ => {
+            return Err(bad_seg(
+                line,
+                col,
+                format!(
+                    "/float requires an effective size of 16, 32, or 64 bits (got {effective})"
+                ),
+            ));
+        }
+    };
+    if little {
+        for b in be.iter().rev() {
+            buf.push_byte(*b);
+        }
+    } else {
+        for b in &be {
+            buf.push_byte(*b);
+        }
+    }
+    Ok(())
+}
+
+/// Emit a utf8/utf16/utf32 codepoint in the requested byte order.
+fn emit_utf(
+    buf: &mut BitBuf,
+    value: i128,
+    ty: SegType,
+    little: bool,
+    line: u32,
+    col: u32,
+) -> Result<(), ParseError> {
+    // Bound to the Unicode scalar range BEFORE the u32 cast; `value as u32`
+    // would silently truncate an out-of-range value into a valid-looking one.
+    let scalar = (0..=0x10FFFF_i128)
+        .contains(&value)
+        .then(|| char::from_u32(value as u32))
+        .flatten();
+    let c = scalar.ok_or_else(|| {
+        bad_seg(
+            line,
+            col,
+            format!(
+                "value {value} is not a valid Unicode codepoint for /{}",
+                ty_name(ty)
+            ),
+        )
+    })?;
+    match ty {
+        SegType::Utf8 => {
+            let mut b = [0u8; 4];
+            for byte in c.encode_utf8(&mut b).as_bytes() {
+                buf.push_byte(*byte);
+            }
+        }
+        SegType::Utf16 => {
+            let mut u = [0u16; 2];
+            for unit in c.encode_utf16(&mut u) {
+                push_u16(buf, *unit, little);
+            }
+        }
+        SegType::Utf32 => push_u32(buf, value as u32, little),
+        _ => unreachable!("emit_utf called with a non-utf type"),
+    }
+    Ok(())
+}
+
+/// Emit a charlist-string segment (`<<"text">>`, `<<"text"/utf8>>`, ...).
+#[allow(clippy::too_many_arguments)]
+fn emit_string_segment(
+    buf: &mut BitBuf,
+    cps: &[u32],
+    size: Option<usize>,
+    ty: Option<SegType>,
+    unit: Option<usize>,
+    endian: Option<Endian>,
+    line: u32,
+    col: u32,
+) -> Result<(), ParseError> {
+    if size.is_some() {
+        return Err(bad_seg(
+            line,
+            col,
+            "explicit size on a string segment in a binary is not supported".to_string(),
+        ));
+    }
+    if unit.is_some() {
+        return Err(bad_seg(
+            line,
+            col,
+            "unit specifier on a string segment is not supported".to_string(),
+        ));
+    }
+    let little = resolve_little(endian);
+    match ty {
+        // Default / binary / bitstring: each codepoint's low 8 bits (Erlang's
+        // latin-1 binary rule for string literals).
+        None | Some(SegType::Binary) | Some(SegType::Bitstring) => {
+            for &cp in cps {
+                buf.push_byte((cp & 0xFF) as u8);
+            }
+        }
+        Some(SegType::Utf8) => {
+            for &cp in cps {
+                emit_utf(buf, cp as i128, SegType::Utf8, little, line, col)?;
+            }
+        }
+        Some(SegType::Utf16) => {
+            for &cp in cps {
+                emit_utf(buf, cp as i128, SegType::Utf16, little, line, col)?;
+            }
+        }
+        Some(SegType::Utf32) => {
+            for &cp in cps {
+                emit_utf(buf, cp as i128, SegType::Utf32, little, line, col)?;
+            }
+        }
+        Some(SegType::Integer) | Some(SegType::Float) => {
+            return Err(bad_seg(
+                line,
+                col,
+                "integer/float type specifier on a string segment is not supported".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Parse a source integer into `i128` for the fixed-width binary-segment

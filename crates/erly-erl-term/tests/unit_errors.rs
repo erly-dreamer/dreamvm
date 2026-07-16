@@ -192,8 +192,11 @@ fn error_bad_float_missing_exponent_digits() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn error_bad_binary_segment_non_byte_aligned() {
-    let err = parse_term(b"<<1:7>>.").unwrap_err();
+fn error_bad_binary_segment_little_sub_byte() {
+    // Non-byte-aligned sizes are supported (they produce a BitBinary), but
+    // little/native endianness with a non-byte-multiple size greater than
+    // eight bits is the one deferred corner and stays a typed error.
+    let err = parse_term(b"<<300:12/little>>.").unwrap_err();
     assert!(
         matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }),
         "expected BadBinarySegment, got {err:?}"

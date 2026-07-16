@@ -467,3 +467,88 @@ encoded_hex = "83464202A05F20000000"
 description = "integer: above i128::MAX (2^127)"
 source = "170141183460469231731687303715884105728"
 encoded_hex = "836E100000000000000000000000000000000080"
+
+[[entry]]
+description = "binary: 16-bit little-endian integer"
+source = "<<300:16/little>>"
+encoded_hex = "836D000000022C01"
+
+[[entry]]
+description = "binary: 16-bit big-endian integer"
+source = "<<300:16/big>>"
+encoded_hex = "836D00000002012C"
+
+[[entry]]
+description = "binary: signed negative 8-bit"
+source = "<<-1:8/signed>>"
+encoded_hex = "836D00000001FF"
+
+[[entry]]
+description = "binary: 16-bit little-endian signed negative"
+source = "<<-2:16/little-signed>>"
+encoded_hex = "836D00000002FEFF"
+
+[[entry]]
+description = "binary: utf16 codepoint big-endian"
+source = "<<65/utf16>>"
+encoded_hex = "836D000000020041"
+
+[[entry]]
+description = "binary: utf16 codepoint little-endian"
+source = "<<65/utf16-little>>"
+encoded_hex = "836D000000024100"
+
+[[entry]]
+description = "binary: utf16 surrogate pair (U+1F600)"
+source = "<<128512/utf16>>"
+encoded_hex = "836D00000004D83DDE00"
+
+[[entry]]
+description = "binary: utf32 codepoint big-endian"
+source = "<<65/utf32>>"
+encoded_hex = "836D0000000400000041"
+
+[[entry]]
+description = "binary: utf32 codepoint little-endian"
+source = "<<65/utf32-little>>"
+encoded_hex = "836D0000000441000000"
+
+[[entry]]
+description = "binary: string utf16"
+source = '<<"AB"/utf16>>'
+encoded_hex = "836D0000000400410042"
+
+[[entry]]
+description = "binary: sub-byte 3-bit segment (bitstring)"
+source = "<<5:3>>"
+encoded_hex = "834D0000000103A0"
+
+[[entry]]
+description = "binary: single-bit segments (bitstring)"
+source = "<<1:1,0:1,1:1>>"
+encoded_hex = "834D0000000103A0"
+
+[[entry]]
+description = "binary: sub-byte 12-bit segment (bitstring)"
+source = "<<300:12>>"
+encoded_hex = "834D000000020412C0"
+
+[[entry]]
+description = "binary: full bytes then partial byte (bitstring)"
+source = "<<1,2,5:3>>"
+encoded_hex = "834D00000003030102A0"
+
+[[entry]]
+description = "binary: unit multiplies explicit size"
+source = "<<300:8/unit:2>>"
+encoded_hex = "836D00000002012C"
+
+[[entry]]
+description = "binary: unit:8 with size 2"
+source = "<<1:2/unit:8>>"
+encoded_hex = "836D000000020001"
+
+[[entry]]
+description = "binary: 32-bit little-endian float"
+source = "<<1:32/float-little>>"
+encoded_hex = "836D000000040000803F"
