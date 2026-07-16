@@ -1623,11 +1623,13 @@ Handled inbound + outbound:
   peer asks us to spawn. Surfaced as `NodeEvent::SpawnRequest`;
   the caller replies via `Node::reply_spawn_request`.
 - `DOP_SPAWN_REPLY` (31), `DOP_SPAWN_REPLY_TT` (32) --
-  peer replies to a `SPAWN_REQUEST` we sent. Note: v0.1
-  does not expose an outbound `Node::spawn` (no caller
-  has surfaced wanting to ask a peer to spawn for us);
-  inbound is the load-bearing direction. Emitting the
-  outbound side is deferred (see Deferred section).
+  peer replies to a `SPAWN_REQUEST` we sent. Inbound is the
+  load-bearing direction for this crate (peers asking us to
+  spawn). Outbound spawn-then-call is already available via
+  `erly-rpc`'s call mechanism (modern OTP `rpc:call/4` uses
+  `spawn_request` internally); a direct `Node::spawn`
+  convenience API is not exposed at v0.1 because the RPC
+  path covers the caller need.
 - `DOP_UNLINK_ID` (35), `DOP_UNLINK_ID_ACK` (36) -- the
   OTP 26+ monotonic-unlink protocol. Mandatory under
   `DFLAG_UNLINK_ID`; erly-node-blocking implements the full
@@ -1767,13 +1769,18 @@ or not):
   legacy (non-payload) DOP_EXIT / DOP_EXIT2 variants
   regardless of negotiated flags. OTP accepts the legacy
   variants unconditionally so this is not a wire-protocol
-  violation. Switching outbound to the payload variants is
-  deferred; no engineering blocker, low impact.
+  violation. Switching outbound to the payload variants is a
+  known gap (no engineering blocker); the inbound side is
+  complete, the outbound side emits legacy variants that
+  peers accept unconditionally. Listed for completeness, not
+  classified as a deferral because there is no engineering
+  reason to omit it -- just not yet implemented.
 - `DFLAG_SEND_SENDER` (16#80000) -- `DOP_SEND_SENDER`
   variant for sends that carry an explicit sender pid.
   erly-node-blocking advertises and accepts both inbound variants;
   outbound `Node::send` always emits the legacy DOP_SEND
-  variant. Same deferral posture as DFLAG_EXIT_PAYLOAD.
+  variant. Same posture as DFLAG_EXIT_PAYLOAD: known gap, no
+  engineering blocker, peers accept the legacy variant.
 - `DFLAG_BIG_SEQTRACE_LABELS` (16#100000) -- large
   seq_trace labels. Forwarded verbatim through the
   decode path; erly-node-blocking does not interpret seq_trace
@@ -1947,25 +1954,29 @@ node-introspection BIFs. A real node would execute those and
 return a value; replying `{undef, [{erlang, system_info, ...}]}`
 falsely claims the function is undefined, which a caller cannot
 distinguish from a genuine `undef`. Fail-fast wins over hanging,
-but the reply lies about *why* it failed. This is an accepted
-imprecision for the minimal built-in, not a faithful answer.
+but the reply lies about *why* it failed. This is a known
+correctness gap: the no-fabrication discipline (fail loud with a
+typed error, never synthesise a value from an untyped one to
+"keep going") is violated for pragmatic reasons. The gap closes
+when the rex-handler hook below lands.
 
 A richer design -- a **caller-supplied rex / RPC handler
 hook** (analogous to the event-driven inbound `SPAWN_REQUEST`
 seam per ADR 0035) that lets a
 caller answer additional MFAs while `process_info` stays the
-built-in -- is the natural next step if a caller needs to
-serve more than `process_info` over rex. Beyond serving extra
+built-in -- is the natural next step. Beyond serving extra
 MFAs, the hook should let the caller return *truthful*
 results and distinguish "unimplemented-by-erly" (the MFA exists
 on a real node; erly has no handler) from a genuine `undef`
 (the function does not exist anywhere), so the caller is not
-told a real function is undefined. Deferred until such a
-caller surfaces: the API shape (sync reply vs deferred reply,
-per-MFA dispatch vs catch-all, and how the
-unimplemented-vs-undef distinction is signalled back) wants a
-real workload to anchor it, and the fail-fast `undef` reply
-keeps callers from hanging in the meantime.
+told a real function is undefined. The API shape (sync reply
+vs deferred reply, per-MFA dispatch vs catch-all, and how the
+unimplemented-vs-undef distinction is signalled back) is the
+open design question. Pre-1.0 the shape is cheap to change;
+the OTP-faithful default is a sync per-MFA dispatch table with
+a typed `unimplemented` sentinel distinct from `undef`. The
+fail-fast `undef` reply keeps callers from hanging until the
+hook ships.
 
 ## Out of scope
 
@@ -1991,10 +2002,12 @@ crate does not pick these up.
   claims zero names and never serves any; full participation
   in the global consensus protocol (lock acquisition, name
   resolution, conflict resolution per `global.erl`'s 1.2k-line
-  state machine) is a substantially different abstraction. If a
-  caller surfaces who needs full global participation, a
-  `erly-node-global-full` sibling crate covers it; it does not
-  retrofit into this crate.
+  state machine) is a substantially different abstraction from
+  the stub-participation substrate this crate provides. A
+  `erly-node-global-full` sibling crate is the right home; the
+  scope cut is permanent, not a deferral. The HonestStub /
+  Refuse / Custom strategies cover the stub-participation
+  surface this crate owns.
 - **Cluster orchestration.** Fanning queries across peers is
   `erly-cluster-fanout`'s job; rolling out releases is
   `erly-rollout`'s. The node is the substrate, not the
@@ -2050,25 +2063,15 @@ crate does not pick these up.
 In-domain features a tool builder would reasonably expect,
 deferred for concrete engineering reasons.
 
-- **Full `global` participation.** *Tool-builder test:* a
-  tool that wants its registered names to be globally
-  resolvable, or that wants to participate in the
-  global-name resolution dance, would expect this.
-  *Engineering reason:* implementing the consensus protocol
-  requires committed real-OTP captures of the five phases
-  under both healthy and conflict-resolution conditions,
-  plus careful conformance against the
-  `~/github/erlang/otp/lib/kernel/src/global.erl` state
-  machine. `HonestStub` is the right primitive at this
-  layer; full participation is a separate substantial
-  undertaking that lands as a sibling crate when a
-  caller's use case justifies the work.
 - **`pg` (process groups) participation.** *Tool-builder
   test:* a tool that wants to join a process group across
-  the cluster. *Engineering reason:* `pg` is its own
-  protocol with its own state machine, distinct from
-  `global`. Lands as a sibling crate (`erly-node-pg`) when
-  a caller surfaces.
+  the cluster. *Engineering reason:* `pg` is an application-
+  level protocol with its own leader-election and state-
+  machine, distinct from the wire-level `global` / `net_kernel`
+  responders this crate hosts. The `erly-pg-host-{blocking,tokio}`
+  crates are the right surface for a Rust node that wants to
+  participate as a `pg` group member; routing it into the node's
+  protocol-responder layer would misplace the abstraction.
 - **Outbound `monitor_nodes` subscription.** *Tool-builder
   test:* a tool that wants to *receive* `nodeup` / `nodedown`
   notifications from peers about *their* cluster view.
