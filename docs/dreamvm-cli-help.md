@@ -196,6 +196,14 @@ same cookie. `-master` requires `-name` or `-sname`. The early boot path
 supports default EPMD discovery and `ERL_DIST_PORT`; a custom BEAM
 `epmd_module` is not available unless `ERL_DIST_PORT` bypasses its callbacks.
 
+On Unix, `dreamvm erl -man lists` opens an installed OTP manual page through
+the operating system's `man` command. DREAM points `MANPATH` at the `man/`
+directory beside its installation; it does not look through a source checkout
+or borrow documentation from another Erlang installation. This command needs
+the host `man` viewer and a matching manual-page tree on disk. Those files are
+optional installation documentation and are not part of the embedded runtime
+archive.
+
 To compile the modules selected by an ordinary `Emakefile`, use the Erlang
 launcher directly:
 

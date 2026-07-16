@@ -947,11 +947,132 @@ pub(crate) fn normalize_erlexec_mode_flags(tokens: Vec<String>) -> (Vec<String>,
             );
             return (flags, true);
         }
+        if tokens[i] == "-man" {
+            // Unix erlexec replaces itself with `man` as soon as this mode is
+            // reached. Its remaining tokens belong to that external command,
+            // so later launcher-looking values must not be rewritten.
+            flags.extend(tokens[i..].iter().cloned());
+            return (flags, rewritten);
+        }
         let end = (i + 1 + erlexec_value_skip(&tokens, i)).min(tokens.len());
         flags.extend(tokens[i..end].iter().cloned());
         i = end;
     }
     (flags, rewritten)
+}
+
+/// Run OTP's `erl -man` launcher mode before constructing a VM.
+///
+/// On Unix, erlexec sets `MANPATH` to the launcher's own `$ROOTDIR/man` and
+/// calls `execvp("man", ...)`. Replacing this process matters: the external
+/// viewer or its pager owns the terminal, signals, streams, and exit status.
+/// A token beginning with `--` terminates the forwarded argv, matching the
+/// pinned erlexec's two-byte separator check.
+fn dispatch_erlexec_man(tokens: &[String]) -> Option<u8> {
+    if let Some(i) = erlexec_man_index(tokens) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+
+            let environment = match erlexec_man_environment(tokens, i) {
+                Ok(environment) => environment,
+                Err(DaemonError { code, message }) => {
+                    eprintln!("error: {message}");
+                    return Some(code);
+                }
+            };
+            let args = tokens[i + 1..]
+                .iter()
+                .take_while(|arg| !arg.starts_with("--"));
+            let _ = std::process::Command::new("man")
+                .args(args)
+                .envs(environment)
+                .env("MANPATH", erlexec_man_root().join("man"))
+                .exec();
+            eprintln!("erlexec: Could not execute the 'man' command.");
+            return Some(1);
+        }
+        #[cfg(not(unix))]
+        {
+            eprintln!("erlexec: -man not supported on Windows");
+            return Some(1);
+        }
+    }
+    None
+}
+
+/// Collect erlexec `-env NAME VALUE` assignments that occur before `-man`.
+/// They configure the replacement process just as they would have configured
+/// the emulator; values after `-man` remain ordinary manual-viewer arguments.
+#[cfg(unix)]
+fn erlexec_man_environment(
+    tokens: &[String],
+    man_index: usize,
+) -> Result<Vec<(String, String)>, DaemonError> {
+    let mut assignments = Vec::new();
+    let mut i = 0;
+    while i < man_index {
+        if tokens[i] == "-env" {
+            let Some(name) = tokens.get(i + 1).filter(|value| value.as_str() != "--") else {
+                return Err(DaemonError::usage("-env requires NAME and VALUE"));
+            };
+            let Some(value) = tokens.get(i + 2).filter(|value| value.as_str() != "--") else {
+                return Err(DaemonError::usage("-env requires NAME and VALUE"));
+            };
+            if name.is_empty() || name.contains('=') || name.contains('\0') {
+                return Err(DaemonError::usage(
+                    "-env requires a non-empty environment name without '=' or NUL",
+                ));
+            }
+            if value.contains('\0') {
+                return Err(DaemonError::usage("-env value cannot contain a NUL byte"));
+            }
+            assignments.push((name.clone(), value.clone()));
+            i += 3;
+        } else {
+            i += 1 + erlexec_value_skip(tokens, i);
+        }
+    }
+    Ok(assignments)
+}
+
+/// Locate a real `-man` mode while respecting positional launcher values and
+/// the terminals beyond which erlexec no longer interprets flags.
+fn erlexec_man_index(tokens: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            "-extra" | "++S" | "-make" => return None,
+            "-man" => return Some(i),
+            _ => i += 1 + erlexec_value_skip(tokens, i),
+        }
+    }
+    None
+}
+
+/// Find the disk installation root whose optional `man/` tree belongs to this
+/// executable. Runtime archives intentionally contain VM code rather than
+/// host manual files, so this must never discover an OTP source or toolchain
+/// checkout. Release launchers may provide the same root variables as OTP;
+/// otherwise a binary in `ROOT/bin/` uses `ROOT`, and a standalone binary uses
+/// its containing directory.
+#[cfg(unix)]
+fn erlexec_man_root() -> PathBuf {
+    for name in ["ERL_ROOTDIR", "ROOTDIR", "DREAM_RELEASE_ROOT"] {
+        if let Some(root) = std::env::var_os(name).filter(|value| !value.is_empty()) {
+            return PathBuf::from(root);
+        }
+    }
+
+    let executable = std::env::current_exe().ok();
+    let directory = executable.as_deref().and_then(Path::parent);
+    match directory {
+        Some(bin) if bin.file_name().is_some_and(|name| name == "bin") => {
+            bin.parent().unwrap_or(bin).to_path_buf()
+        }
+        Some(directory) => directory.to_path_buf(),
+        None => PathBuf::from("."),
+    }
 }
 
 fn terminal_s_missing_module(tokens: &[String]) -> bool {
@@ -1093,18 +1214,24 @@ enum CompatFlagSupport {
 }
 
 fn check_compat_flag_support(tool: &str, erl_flags: &[String]) -> Result<(), DaemonError> {
-    validate_emulator_selection(erl_flags)
+    // Once erlexec reaches `-man`, every remaining token belongs to the
+    // external viewer. Do not reject a man option merely because its spelling
+    // resembles an unsupported VM flag.
+    let launcher_flags = erlexec_man_index(erl_flags)
+        .map(|index| &erl_flags[..=index])
+        .unwrap_or(erl_flags);
+    validate_emulator_selection(launcher_flags)
         .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
-    parse_start_epmd(erl_flags)
+    parse_start_epmd(launcher_flags)
         .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
-    parse_epmd_start_command(erl_flags)
+    parse_epmd_start_command(launcher_flags)
         .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
-    validate_no_epmd_protocol(erl_flags)
+    validate_no_epmd_protocol(launcher_flags)
         .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
 
     let mut i = 0;
-    while i < erl_flags.len() {
-        let tok = erl_flags[i].as_str();
+    while i < launcher_flags.len() {
+        let tok = launcher_flags[i].as_str();
         if matches!(tok, "-extra" | "++S") {
             break;
         }
@@ -1114,7 +1241,7 @@ fn check_compat_flag_support(tool: &str, erl_flags: &[String]) -> Result<(), Dae
         // (passthrough) + `disable` (its consumed mode word), so the
         // pair must be caught here to stay faithful. Report it under the
         // OTP-visible `-smp disable` name.
-        if tok == "-smp" && erl_flags.get(i + 1).is_some_and(|v| v == "disable") {
+        if tok == "-smp" && launcher_flags.get(i + 1).is_some_and(|v| v == "disable") {
             record_compat_flag_gap(tool, "-smp disable");
             return Err(DaemonError::usage(format!(
                 "dream: {tool}: flag '-smp disable' not yet supported"
@@ -1126,7 +1253,7 @@ fn check_compat_flag_support(tool: &str, erl_flags: &[String]) -> Result<(), Dae
                 "dream: {tool}: flag '{tok}' not yet supported"
             )));
         }
-        i += 1 + erlexec_value_skip(erl_flags, i);
+        i += 1 + erlexec_value_skip(launcher_flags, i);
     }
     Ok(())
 }
@@ -1249,7 +1376,6 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         "-configfd"
         | "-epmd"
         | "-no_epmd"
-        | "-man"
         | "-version"
         | "-emu_args"
         | "-emu_args_exit"
@@ -1260,6 +1386,10 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         // DREAM is always SMP, so the faithful response is the same loud refusal
         // -- raise-and-record, not a silent accept.
         | "-smpdisable" => RaiseNotYet,
+
+        // erlexec replaces itself with the host manual viewer before the VM
+        // starts. DREAM reproduces that process contract without a host `erl`.
+        "-man" => Supported,
 
         _ => return None,
     };
@@ -1534,6 +1664,9 @@ fn run_inner(
     let mut args = args;
     let expanded = expand_args_file_in_erl_flags(std::mem::take(&mut args.erl_flags))?;
     let (expanded, batch_mode) = normalize_erlexec_mode_flags(expanded);
+    if let Some(code) = dispatch_erlexec_man(&expanded) {
+        return Ok(code);
+    }
     if terminal_s_missing_module(&expanded) {
         eprint!(
             "Error! The -S option must be followed by at least a module to start, such as \
@@ -14241,6 +14374,34 @@ mod tests {
         );
         check_compat_flag_support("erl", &flags(&["-compile"]))
             .expect("the implemented launcher mode is classified as supported");
+    }
+
+    #[test]
+    fn man_mode_keeps_external_viewer_arguments_verbatim() {
+        let tokens = flags(&[
+            "-noshell",
+            "-man",
+            "lists",
+            "-make",
+            "-compile",
+            "-master",
+            "+J",
+            "--long-option",
+        ]);
+        assert_eq!(
+            normalize_erlexec_mode_flags(tokens.clone()),
+            (tokens.clone(), false),
+            "launcher-looking tokens after -man belong to the external viewer"
+        );
+        check_compat_flag_support("erl", &tokens)
+            .expect("-man is implemented at the erlexec boundary");
+
+        let value = flags(&["+A", "-man", "-noshell"]);
+        assert_eq!(
+            normalize_erlexec_mode_flags(value.clone()),
+            (value, false),
+            "-man used as another launcher's positional value is not a mode"
+        );
     }
 
     #[test]

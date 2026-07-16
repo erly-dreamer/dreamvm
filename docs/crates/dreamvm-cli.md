@@ -324,6 +324,16 @@ This early static path supports ordinary `erl_epmd` discovery and
 port bypass makes its callbacks irrelevant, because those callbacks cannot run
 before the OTP boot executor exists.
 
+On Unix, `erl -man [MANOPT...] PAGE` follows erlexec's host-tool contract. It
+sets `MANPATH` to the `man/` directory of the DREAM installation and replaces
+the launcher process with the operating system's `man` command. The viewer and
+its pager therefore own the terminal, streams, signals, and exit status. This
+mode does not need a host Erlang executable, but it does need a host `man`
+program and a matching manual-page tree on disk. Runtime archives do not claim
+to contain host manual files. A standalone binary without that optional tree
+gets the same clear missing-viewer or missing-page result as a similarly
+minimal OTP installation.
+
 `erl -make` uses the bundled OTP `make` module. It reads the ordinary
 `Emakefile` in the current directory, recompiles changed modules, ignores later
 launcher arguments as erlexec does, and exits with the build result. The

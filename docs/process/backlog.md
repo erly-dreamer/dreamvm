@@ -36,8 +36,11 @@ ADR 0029 owns the architecture. Task guides live in
 
 - **Language-launcher parity.** Close the remaining pinned-OTP and Elixir
   launcher gaps without depending on host language binaries. Known gaps are
-  `erl`'s `-no_epmd` and `-man`, plus Elixir and IEx detached
-  `--pipe-to` mode. Unsupported high-level options must fail clearly.
+  `erl`'s `-no_epmd`, plus Elixir and IEx detached
+  `--pipe-to` mode. The `erl` launcher also needs OTP's ordered
+  `ERL_AFLAGS`/command-line/`ERL_FLAGS`/`ERL_ZFLAGS` merge; today only explicit
+  command-line and args-file tokens reach its erlexec classifier. Unsupported
+  high-level options must fail clearly.
 - **Network compatibility.** Close the standard-OTP successes recorded in the
   `dreamvm-bif-inet` scope: classic socket metadata, `prim_inet:open`, modern
   `socket` registry and global-control behavior, open options, and options that
