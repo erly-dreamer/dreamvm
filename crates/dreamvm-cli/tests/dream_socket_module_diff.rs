@@ -92,6 +92,90 @@ main(_) ->
     halt(0).
 "#;
 
+/// The Unix select-mode state machine for `socket:accept/2`. Each cancellation
+/// case then accepts the same queued connection, proving that readiness alone
+/// never dequeues or abandons a client.
+const ACCEPT_MODES_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok, L} = socket:open(inet, stream, tcp),
+    ok = socket:bind(L, #{family => inet, addr => loopback, port => 0}),
+    ok = socket:listen(L),
+    {ok, #{port := Port}} = socket:sockname(L),
+    Connect = fun() ->
+        {ok, C} = socket:open(inet, stream, tcp),
+        ok = socket:connect(
+               C, #{family => inet, addr => loopback, port => Port}),
+        C
+    end,
+
+    Zero = socket:accept(L, 0),
+    {select, {select_info, accept, CancelHandle} = CancelInfo} =
+        socket:accept(L, nowait),
+    Cancel = socket:cancel(L, CancelInfo),
+    CancelMailbox = receive _ -> message after 0 -> empty end,
+    CancelClient = Connect(),
+    {ok, CancelAccepted} = socket:accept(L, 0),
+    ok = socket:close(CancelAccepted),
+    ok = socket:close(CancelClient),
+
+    Deadline = socket:accept(L, 10),
+    DeadlineMailbox = receive _ -> message after 0 -> empty end,
+
+    Handle = make_ref(),
+    {select, {select_info, accept, Handle}} = socket:accept(L, Handle),
+    HandleClient = Connect(),
+    SelectReceived =
+        receive
+            {'$socket', L, select, Handle} -> true
+        after 1000 -> false
+        end,
+    {ok, HandleAccepted} = socket:accept(L, Handle),
+    ok = socket:close(HandleAccepted),
+    ok = socket:close(HandleClient),
+
+    Parent = self(),
+    BlockingPid = spawn(fun() ->
+        timer:sleep(10),
+        BlockingClient = Connect(),
+        Parent ! {blocking_client, self(), BlockingClient},
+        receive stop -> ok = socket:close(BlockingClient) end
+    end),
+    {ok, BlockingAccepted} = socket:accept(L, infinity),
+    receive {blocking_client, BlockingPid, _} -> ok end,
+    BlockingPid ! stop,
+    ok = socket:close(BlockingAccepted),
+
+    {select, QueuedInfo} = socket:accept(L, nowait),
+    QueuedClient = Connect(),
+    timer:sleep(20),
+    QueuedCancel = socket:cancel(L, QueuedInfo),
+    QueuedMailbox = receive _ -> message after 0 -> empty end,
+    {ok, QueuedAccepted} = socket:accept(L, 0),
+    ok = socket:close(QueuedAccepted),
+    ok = socket:close(QueuedClient),
+
+    {select, {select_info, accept, CloseHandle}} =
+        socket:accept(L, nowait),
+    ok = socket:close(L),
+    CloseAbort =
+        receive
+            {'$socket', L, abort, {CloseHandle, closed}} -> true
+        after 1000 -> false
+        end,
+
+    io:format("accept_modes=~0p~n",
+              [{Zero,
+                is_reference(CancelHandle), Cancel, CancelMailbox,
+                is_tuple(CancelAccepted),
+                Deadline, DeadlineMailbox,
+                SelectReceived, is_tuple(HandleAccepted),
+                is_tuple(BlockingAccepted),
+                QueuedCancel, QueuedMailbox, is_tuple(QueuedAccepted),
+                CloseAbort}]),
+    halt(0).
+"#;
+
 /// The Unix select-mode state machine for `socket:recvfrom/4`. References and
 /// socket handles are normalized to booleans so the output remains directly
 /// comparable across VMs.
@@ -920,6 +1004,31 @@ fn dream_socket_module_udp_roundtrip_matches_otp() {
     assert_eq!(
         dream, otp,
         "DREAM socket:* UDP round-trip diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
+/// Accept must retain OTP's select lifecycle across every public timeout and
+/// handle mode, including cancellation after readiness reached native ingress.
+#[test]
+fn dream_socket_accept_modes_and_cancellation_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-accept-modes", ACCEPT_MODES_PROBE);
+    let otp = otp_line(&otp_root, &script, "accept_modes=");
+    let dream = dream_line(&script, "accept_modes=");
+
+    let expected = "accept_modes={{error,timeout},true,ok,empty,true,{error,timeout},empty,true,true,true,ok,empty,true,true}";
+    assert_eq!(
+        otp.as_deref(),
+        Some(expected),
+        "sanity: OTP 29.0.1 accept select contract changed"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM socket:accept/2 modes diverged from OTP 29.0.1:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
