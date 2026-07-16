@@ -252,14 +252,12 @@ directly via `Arc<Registry>`.
 
 ## Single-scheduler assumptions accrete silently
 
-DREAM ships a single-scheduler VM with K1 trapping; multi-scheduler
-is active v0.6 work. Each substrate decision (a global trap registry,
-a thread-local `pending_trap`, a single `current_pid`) bakes in a
-single-scheduler invariant. The cost of unwinding them grows with
-each release; designing for multi-scheduler now is cheaper.
+DREAM now ships the multi-scheduler design that this rule anticipated. The
+lesson still applies to new substrate work: a global trap registry, a
+thread-local `pending_trap`, or one process-wide `current_pid` silently restores
+a single-scheduler invariant. Catch that assumption before it reaches another
+release.
 
-Bias the simpler refactor that way. "Would this be different if I
-knew multi-scheduler was coming v0.6?" is a real question at every
-substrate-design step. The answer "no" is fine; surface the answer
-"yes, and the multi-scheduler shape costs the same to build now,"
-and prefer it.
+Ask whether a design remains correct when two scheduler owners run at once.
+The answer "yes" can stay simple. If the answer is "no" and the ownership-safe
+shape costs the same to build now, use it now.

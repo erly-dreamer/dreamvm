@@ -43,7 +43,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface -- `dreamvm-native` (188 items, 12 modules)
+## The Rust SDK surface -- `dreamvm-native` (191 items, 12 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -152,7 +152,7 @@ requires every prelude item to have a tiered named-module owner.
 | `decode_arg` | `dreamvm-nif` |
 | `encode_return` | `dreamvm-nif` |
 
-### `dreamvm_native::embed` -- tier `experimental` (35 items)
+### `dreamvm_native::embed` -- tier `experimental` (38 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -176,6 +176,7 @@ requires every prelude item to have a tiered named-module owner.
 | `LocalCluster` | `dreamvm-node` |
 | `LocalClusterConfig` | `dreamvm-node` |
 | `LocalClusterStartError` | `dreamvm-node` |
+| `MAX_SCHEDULERS` | `dreamvm-host-runtime` |
 | `NamedNodeBootError` | `dreamvm-node` |
 | `NamedNodeConfig` | `dreamvm-node` |
 | `NativeImportTargets` | `dreamvm-host-runtime` |
@@ -185,6 +186,8 @@ requires every prelude item to have a tiered named-module owner.
 | `RuntimeBundleError` | `dreamvm-host-runtime` |
 | `RuntimeProfile` | `dreamvm-host-runtime` |
 | `SchedulerRuntimeError` | `dreamvm-host-runtime` |
+| `SchedulerTopology` | `dreamvm-host-runtime` |
+| `SchedulerTopologyError` | `dreamvm-host-runtime` |
 | `ShutdownError` | `dreamvm-host-runtime` |
 | `ShutdownOutcome` | `dreamvm-host-runtime` |
 | `SpawnLimitError` | `dreamvm-process` |

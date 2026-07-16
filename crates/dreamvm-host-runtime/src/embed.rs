@@ -20,6 +20,8 @@
 //! ```
 //!
 //! [`VmConfig::new`] starts one local scheduler with an empty BEAM code path.
+//! Use [`SchedulerTopology`](crate::SchedulerTopology) when BEAM work should
+//! run across several scheduler workers.
 //! Add OTP-style library directories with [`VmConfig::library_dir`] when
 //! BEAM modules need to be loadable, or install an immutable runtime payload
 //! with [`VmConfig::runtime_bundle`]. The VM takes a one-time host
@@ -319,14 +321,21 @@ impl IntoIterator for NativeImportTargets {
     }
 }
 
-type RuntimeServiceFactory = Arc<
-    dyn Fn(
-            &mut dreamvm_sched::Scheduler,
-            &tokio::runtime::Handle,
-        ) -> Result<RuntimeService, Box<dyn std::error::Error + Send + Sync>>
-        + Send
-        + Sync,
->;
+type RuntimeServiceError = Box<dyn std::error::Error + Send + Sync>;
+type RuntimeServicePreflight =
+    dyn Fn(crate::SchedulerTopology) -> Result<(), RuntimeServiceError> + Send + Sync;
+type RuntimeServiceBuilder = dyn Fn(
+        &mut dreamvm_sched::Scheduler,
+        &tokio::runtime::Handle,
+    ) -> Result<RuntimeService, RuntimeServiceError>
+    + Send
+    + Sync;
+
+#[derive(Clone)]
+struct RuntimeServiceFactory {
+    preflight: Arc<RuntimeServicePreflight>,
+    build: Arc<RuntimeServiceBuilder>,
+}
 
 /// Programmatic boot configuration for [`Vm::start`].
 ///
@@ -336,6 +345,8 @@ type RuntimeServiceFactory = Arc<
 /// shutdown policy the application needs.
 #[derive(Clone)]
 pub struct VmConfig {
+    /// Checked BEAM scheduler-worker counts for this VM.
+    scheduler_topology: crate::SchedulerTopology,
     /// A host-lent tokio runtime handle. `Some` selects the host-owns-the-runtime
     /// mode; `None` (default) makes DREAM own its runtime.
     tokio_handle: Option<tokio::runtime::Handle>,
@@ -375,6 +386,7 @@ impl VmConfig {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            scheduler_topology: crate::SchedulerTopology::single(),
             tokio_handle: None,
             thread_ceiling: DEFAULT_THREAD_CEILING,
             pending_work_limits: dreamvm_process::PendingWorkLimits::new(),
@@ -387,6 +399,23 @@ impl VmConfig {
             shutdown_timeout: None,
             runtime_service_factories: Vec::new(),
         }
+    }
+
+    /// Select the BEAM scheduler workers owned by this VM.
+    ///
+    /// The default is one online scheduler. Every configured worker gets a
+    /// dedicated OS thread and is joined when the VM stops or startup rolls
+    /// back. This setting controls BEAM reduction scheduling; native async,
+    /// thread, and fiber process homes retain their own execution contracts.
+    ///
+    /// Named distribution currently accepts only the single-scheduler
+    /// topology because inbound distribution routing has not yet been sharded.
+    /// That combination fails startup with a typed named-node error before
+    /// acquiring EPMD or listener resources.
+    #[must_use]
+    pub fn scheduler_topology(mut self, topology: crate::SchedulerTopology) -> Self {
+        self.scheduler_topology = topology;
+        self
     }
 
     /// Put BEAM code on the embedded VM's code path.
@@ -610,12 +639,41 @@ impl VmConfig {
         S: SchedulerRuntimeService,
         E: std::error::Error + Send + Sync + 'static,
     {
-        self.runtime_service_factories
-            .push(Arc::new(move |scheduler, runtime| {
+        self.runtime_service_factories.push(RuntimeServiceFactory {
+            preflight: Arc::new(|_| Ok(())),
+            build: Arc::new(move |scheduler, runtime| {
                 factory(scheduler, runtime)
                     .map(|service| Box::new(service) as RuntimeService)
-                    .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
-            }));
+                    .map_err(|error| Box::new(error) as RuntimeServiceError)
+            }),
+        });
+        self
+    }
+
+    pub(crate) fn attach_checked_runtime_service<P, F, S, E>(
+        mut self,
+        preflight: P,
+        factory: F,
+    ) -> Self
+    where
+        P: Fn(crate::SchedulerTopology) -> Result<(), E> + Send + Sync + 'static,
+        F: Fn(&mut dreamvm_sched::Scheduler, &tokio::runtime::Handle) -> Result<S, E>
+            + Send
+            + Sync
+            + 'static,
+        S: SchedulerRuntimeService,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        self.runtime_service_factories.push(RuntimeServiceFactory {
+            preflight: Arc::new(move |topology| {
+                preflight(topology).map_err(|error| Box::new(error) as RuntimeServiceError)
+            }),
+            build: Arc::new(move |scheduler, runtime| {
+                factory(scheduler, runtime)
+                    .map(|service| Box::new(service) as RuntimeService)
+                    .map_err(|error| Box::new(error) as RuntimeServiceError)
+            }),
+        });
         self
     }
 }
@@ -693,6 +751,10 @@ impl Vm {
 
     /// Build the [`SchedulerRuntime`] for the requested runtime-ownership mode.
     fn boot(config: &VmConfig) -> Result<(SchedulerRuntime, Option<ChildCommandGuard>), BootError> {
+        for factory in &config.runtime_service_factories {
+            (factory.preflight)(config.scheduler_topology)
+                .map_err(|source| BootError::from(BeamBootError::from_runtime_service(source)))?;
+        }
         // The transient `dreamvm::Vm` owns a current-thread Tokio runtime.
         // Construct and drop it on a helper thread because an async host cannot
         // synchronously drop that runtime. The resulting scheduler is `Send`.
@@ -751,7 +813,7 @@ impl Vm {
                 crate::install_native_spawner(scheduler, handle);
                 let mut services = Vec::with_capacity(runtime_service_factories.len());
                 for factory in &runtime_service_factories {
-                    match factory(scheduler, handle) {
+                    match (factory.build)(scheduler, handle) {
                         Ok(service) => services.push(service),
                         Err(source) => {
                             while let Some(service) = services.pop() {
@@ -782,15 +844,17 @@ impl Vm {
         };
         let runtime = match &config.tokio_handle {
             // Host lends a runtime: DREAM's tasks ride the host's handle.
-            Some(handle) => SchedulerRuntime::try_spawn_with_handle_and_thread_ceiling_and_service(
+            Some(handle) => SchedulerRuntime::try_spawn_with_handle_topology_and_service(
                 scheduler,
                 handle.clone(),
+                config.scheduler_topology,
                 config.thread_ceiling,
                 boot,
             ),
             // DREAM owns a runtime (default).
-            None => SchedulerRuntime::try_spawn_with_thread_ceiling_and_service(
+            None => SchedulerRuntime::try_spawn_with_topology_and_service(
                 scheduler,
+                config.scheduler_topology,
                 config.thread_ceiling,
                 boot,
             ),

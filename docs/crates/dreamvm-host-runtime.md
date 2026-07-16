@@ -221,6 +221,15 @@ behavior. When enabled, their process-owned counts follow deliveries through
 native process homes and hosted-service channels until the body receives them.
 They are resilience bounds, not hostile-tenant isolation.
 
+BEAM-capable embedders select scheduler workers with one checked
+`SchedulerTopology` value. `SchedulerTopology::new(total)` starts every worker
+online; `with_online(total, online)` keeps the total fixed while selecting the
+initial online count. Both counts are validated before startup, and the default
+is one online worker. Each worker owns an OS thread and participates in the
+same routing, migration, quiescence, and shutdown protocol. This setting is
+specifically for BEAM reduction scheduling. Native async, thread, and fiber
+process homes keep their existing execution contracts.
+
 The `beam` configuration additionally owns:
 
 - optional OTP-style library directories whose `<app>/ebin` children feed the
@@ -270,9 +279,9 @@ names, falling back to copies when the executable and temporary directory are
 on different filesystems or hard links are unavailable.
 
 `SchedulerRuntime` is the lower-level bridge used by `Vm` and
-`dreamvm-test`. It drives a compile-selected `Scheduler` on a dedicated OS
-thread, keeps the owned or borrowed Tokio runtime available to native hosts,
-constructs the `Node` ingress handles, and joins the scheduler during teardown.
+`dreamvm-test`. It drives the configured scheduler workers on dedicated OS
+threads, keeps the owned or borrowed Tokio runtime available to native hosts,
+constructs the `Node` ingress handles, and joins every worker during teardown.
 Its constructors return `SchedulerRuntimeError` for Tokio runtime and
 scheduler-thread failures; service constructors retain the factory error in
 `SchedulerRuntimeStartError`. It is runtime plumbing rather than the
@@ -639,11 +648,13 @@ linked process on another scheduler and then propagates again. Parked
 processes, future timers, and idle long-lived services do not hold the fence
 open, and unrelated producers are not pulled into the source lane's ordering.
 
-`Vm::stop` first settles work that was already runnable, then asks OTP's
+`Vm::stop` first settles work that was already runnable across the scheduler
+set, then asks OTP's
 application controller to stop applications in controller order. The bounded
 drain keeps timers and I/O moving while a managed stop callback is in progress;
-an empty run queue by itself does not end that drain. It then joins the
-scheduler thread and reports `Drained`, `TimedOut`, or `SchedulerStopped`.
+an empty run queue by itself does not end that drain. Teardown is fanned out to
+every worker before their threads are joined. The call reports `Drained`,
+`TimedOut`, or `SchedulerStopped`.
 Async shutdown wraps that outcome in `Result` and returns `ShutdownError` when
 Tokio cancels or panics the blocking task which performs the join.
 Async startup makes the same host-task distinction in `BootError`; runtime

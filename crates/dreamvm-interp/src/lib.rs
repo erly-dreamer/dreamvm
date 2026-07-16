@@ -1041,7 +1041,6 @@ pub struct ProcessBifCtx<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerInfo {
     /// Total scheduler count (`system_info(schedulers)`), fixed at pool startup.
-    /// Currently 1 at the shipped default.
     pub scheduler_count: u32,
     /// Online scheduler count (`system_info(schedulers_online)`), the mutable
     /// value `erlang:system_flag(schedulers_online, N)` sets. Snapshotted from
@@ -1049,9 +1048,9 @@ pub struct SchedulerInfo {
     /// fallback; scheduled `system_info` calls read the live VM atomic so a
     /// same-slot change is visible immediately. Bounded by `scheduler_count`.
     pub online_count: u32,
-    /// ID of the scheduler driving this slot (`scheduler_id`). Currently 1.
+    /// One-based ID of the scheduler driving this slot (`scheduler_id`).
     pub scheduler_id: u32,
-    /// Whether SMP is enabled (`smp_support`). Currently false.
+    /// Whether SMP is enabled (`smp_support`).
     pub smp_support: bool,
     /// Distribution buffer busy limit in bytes (`+zdbbl`).
     ///

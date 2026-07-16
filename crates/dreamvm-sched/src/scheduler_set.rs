@@ -387,8 +387,8 @@ impl SchedulerSet {
     }
 
     /// Consume the set, returning the N owned `Scheduler`s (index `i` =
-    /// `SchedulerId(i + 1)`). The daemon spawns one thread per returned
-    /// scheduler, moving each by value into its thread.
+    /// `SchedulerId(i + 1)`). Runtime owners spawn one thread per returned
+    /// scheduler, moving each worker by value into its thread.
     pub fn into_schedulers(self) -> Vec<Scheduler> {
         self.schedulers
     }

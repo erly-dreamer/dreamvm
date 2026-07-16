@@ -30,6 +30,29 @@ where
     config.attach_runtime_service(factory)
 }
 
+/// Attach a VM-local runtime service with a topology preflight.
+///
+/// `preflight` runs before DREAM constructs a scheduler, Tokio runtime, or
+/// service resource. Higher runtime layers use it when their current routing
+/// implementation cannot honor every otherwise-valid scheduler topology.
+#[cfg(feature = "beam")]
+pub fn attach_checked_runtime_service<P, F, S, E>(
+    config: VmConfig,
+    preflight: P,
+    factory: F,
+) -> VmConfig
+where
+    P: Fn(crate::SchedulerTopology) -> Result<(), E> + Send + Sync + 'static,
+    F: Fn(&mut dreamvm_sched::Scheduler, &tokio::runtime::Handle) -> Result<S, E>
+        + Send
+        + Sync
+        + 'static,
+    S: SchedulerRuntimeService,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    config.attach_checked_runtime_service(preflight, factory)
+}
+
 /// Assemble a node handle from one scheduler's runtime parts.
 ///
 /// This supports focused integration tests for bounded ingress and manual

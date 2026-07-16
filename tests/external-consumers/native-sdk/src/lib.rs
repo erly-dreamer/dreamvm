@@ -14,7 +14,8 @@ use sdk::embed::{
     ChildCommandPolicyError, EmbeddedApplication, EpmdOwnership, EpmdStartError, EpmdStrategy,
     LocalClusterConfig, LocalClusterStartError, NamedNodeBootError, NamedNodeConfig,
     NativeImportTargets, NodeCoordError, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
-    SchedulerRuntimeError, SpawnLimitError, VmConfigNodeExt,
+    SchedulerRuntimeError, SchedulerTopology, SchedulerTopologyError, SpawnLimitError,
+    VmConfigNodeExt,
 };
 use sdk::imports::{EnvImportHost, ImportError, beam_module};
 use sdk::interception::register_nif_interception;
@@ -59,6 +60,11 @@ register_nif_interception! {
         max: "1.0.0",
         provenance: "native-sdk consumer fixture 1.0.0",
     },
+}
+
+/// Configure checked BEAM scheduler workers through the one-dependency facade.
+pub fn multi_scheduler_config(total: usize) -> Result<VmConfig, SchedulerTopologyError> {
+    Ok(VmConfig::new().scheduler_topology(SchedulerTopology::new(total)?))
 }
 
 /// Fixed names and lifecycle effect types have one named process-module home.

@@ -384,8 +384,9 @@ pub mod embed {
     pub use dreamvm_host_runtime::{
         AppKeysLoadError, ApplicationBundle, ApplicationBundleError, BeamEnvironment,
         BeamEnvironmentError, BootExecError, BootScriptError, ChildCommandInstallError,
-        ChildCommandPolicy, ChildCommandPolicyError, EmbeddedApplication, NativeImportTargets,
-        RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+        ChildCommandPolicy, ChildCommandPolicyError, EmbeddedApplication, MAX_SCHEDULERS,
+        NativeImportTargets, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError,
+        RuntimeProfile, SchedulerTopology, SchedulerTopologyError,
     };
     pub use dreamvm_host_runtime::{
         BeamBootError, BeamBootStage, BootError, SchedulerRuntimeError, ShutdownError,

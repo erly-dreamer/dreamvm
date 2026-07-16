@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
-    BeamBootStage, BootError, SchedulerRuntimeService, ShutdownOutcome, Vm, VmConfig,
-    runtime_assembly,
+    BeamBootStage, BootError, SchedulerRuntimeService, SchedulerTopology, ShutdownOutcome, Vm,
+    VmConfig, runtime_assembly,
 };
 use dreamvm_node::{EpmdStrategy, NamedNodeBootError, NamedNodeConfig, VmConfigNodeExt};
 use dreamvm_sched::Scheduler;
@@ -245,6 +245,25 @@ fn invalid_identity_and_listener_conflict_preserve_typed_sources() {
     assert!(matches!(
         named_source(&conflict),
         NamedNodeBootError::Node(_)
+    ));
+}
+
+#[test]
+fn named_distribution_rejects_multi_scheduler_topology_before_service_boot() {
+    let _serial = serial_test();
+    let topology = SchedulerTopology::new(2).expect("valid scheduler topology");
+    let error = boot_error(
+        VmConfig::new()
+            .scheduler_topology(topology)
+            // The invalid identity would be the first build-time error. Seeing
+            // the topology error proves the checked service stopped before its
+            // resource-building callback ran.
+            .named_node(private_node("missing_host", unused_address())),
+    );
+
+    assert!(matches!(
+        named_source(&error),
+        NamedNodeBootError::MultiSchedulerUnsupported { scheduler_count: 2 }
     ));
 }
 

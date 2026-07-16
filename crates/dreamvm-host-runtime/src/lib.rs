@@ -82,6 +82,8 @@ pub mod raw_gen_server;
 #[doc(hidden)]
 pub mod runtime_assembly;
 mod scheduler_runtime;
+#[cfg(feature = "beam")]
+mod scheduler_topology;
 mod service_spec;
 mod service_start;
 mod supervise;
@@ -213,6 +215,8 @@ pub use scheduler_runtime::{
     DEFAULT_SHUTDOWN_TIMEOUT, SchedulerRuntimeError, SchedulerRuntimeService,
     SchedulerRuntimeStartError, ShutdownError, ShutdownOutcome,
 };
+#[cfg(feature = "beam")]
+pub use scheduler_topology::{MAX_SCHEDULERS, SchedulerTopology, SchedulerTopologyError};
 // Public embedding surface.
 #[cfg(feature = "beam")]
 pub use embed::{

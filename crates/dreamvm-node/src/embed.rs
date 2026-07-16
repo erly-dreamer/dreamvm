@@ -134,7 +134,10 @@ impl NamedNodeConfig {
 /// The service establishes the node name, cookie, creation, listener, and
 /// `net_kernel` host before OTP applications start. Application callbacks
 /// therefore observe the final node identity, matching static `-name` and
-/// `-sname` startup in OTP.
+/// `-sname` startup in OTP. Named distribution currently requires a
+/// single-scheduler [`VmConfig`]; a larger topology returns
+/// [`NamedNodeBootError::MultiSchedulerUnsupported`] before acquiring runtime
+/// or network resources.
 pub trait VmConfigNodeExt {
     /// Attach one named distribution service to this VM.
     #[must_use]
@@ -143,15 +146,29 @@ pub trait VmConfigNodeExt {
 
 impl VmConfigNodeExt for VmConfig {
     fn named_node(self, config: NamedNodeConfig) -> Self {
-        runtime_assembly::attach_runtime_service(self, move |scheduler, runtime| {
-            build_named_node(config.clone(), scheduler, runtime)
-        })
+        runtime_assembly::attach_checked_runtime_service(
+            self,
+            |topology| {
+                (topology.total() == 1).then_some(()).ok_or(
+                    NamedNodeBootError::MultiSchedulerUnsupported {
+                        scheduler_count: topology.total(),
+                    },
+                )
+            },
+            move |scheduler, runtime| build_named_node(config.clone(), scheduler, runtime),
+        )
     }
 }
 
 /// Why a configured named node could not start.
 #[derive(Debug, thiserror::Error)]
 pub enum NamedNodeBootError {
+    /// Inbound distribution routing is not yet sharded across scheduler workers.
+    #[error("named distribution currently requires one scheduler worker, got {scheduler_count}")]
+    MultiSchedulerUnsupported {
+        /// Configured BEAM scheduler-worker count.
+        scheduler_count: usize,
+    },
     /// The node name is not a valid `name@host` identity.
     #[error("invalid named-node identity {name:?}: {reason}")]
     InvalidNodeName {

@@ -81,6 +81,12 @@ visibility, long-name mode, or tick time. The tick time controls both inbound
 and outbound distribution deadlines and the value reported by
 `net_kernel:get_net_ticktime/0`.
 
+Named distribution currently accepts only a single-worker
+`SchedulerTopology`. A larger topology returns the typed
+`NamedNodeBootError::MultiSchedulerUnsupported` before DREAM constructs the
+runtime or acquires EPMD and listener resources. Local unnamed VMs can use
+multiple scheduler workers; named nodes need inbound distribution fanout first.
+
 `NamedNodeConfig` is deliberately an infallible value builder. Validation and
 resource acquisition happen together at `Vm::start`, so embedders have one
 typed boot-error path rather than a mix of constructor and startup errors.
@@ -303,6 +309,9 @@ There is no static oracle for nonces, sockets, and assigned ports.
 
 ## Current limitations
 
+- Named embedded distribution is limited to one scheduler worker. Its inbound
+  coordinator currently drives one distribution inbox; combining it with a
+  larger scheduler set is rejected during configuration preflight.
 - Named `Vm` configuration composes one node service. It does not expose
   seed topology, periodic convergence, TLS, fixed-port bypass, or custom
   `epmd_module` through the application facade; those remain lower-level

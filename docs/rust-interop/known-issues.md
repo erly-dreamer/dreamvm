@@ -10,33 +10,28 @@ not keep resolved items.
 
 ## Missing runtime mechanisms
 
-### Embedded VMs cannot select a multi-scheduler topology
+### Named embedded distribution is limited to one scheduler
 
-The daemon owns and drives a complete `SchedulerSet`, but the Rust embedding
-runtime still owns one scheduler thread and one join handle. `VmConfig` does
-not offer a scheduler-count builder because a larger value cannot yet be
-honored.
+Local BEAM-capable `Vm` instances can own and drive a checked multi-scheduler
+topology. Named distribution cannot yet join that topology because its inbound
+coordinator drives one distribution inbox rather than routing accepted work to
+every scheduler shard. `Vm::start` rejects the combination with
+`NamedNodeBootError::MultiSchedulerUnsupported` before it constructs a runtime
+or acquires EPMD and listener resources.
 
-The eventual configuration surface should use one validated topology value,
-not independent integer fields: total and initially-online scheduler counts
-must both be nonzero, the online count cannot exceed the total, and the total
-needs a documented upper bound. That public contract should land with the
-runtime ownership that makes it useful rather than reserve API names now.
+Close this issue by giving distribution one scheduler-set router with N-shard
+inbox fanout, then cover inbound messages, links, monitors, spawn replies,
+disconnect cleanup, and shutdown on processes owned by non-primary schedulers.
+The public `SchedulerTopology` shape does not need to change.
 
-Enabling the builder requires one runtime owner to construct every scheduler,
-start and join every worker, route the public `Node` ingress across the set,
-and preserve quiescence, graceful shutdown, borrowed-Tokio, and VM-local
-service lifecycles. Native-only builds need an equivalent shared-kernel design;
-`ProcessKernel` currently has no sibling constructor. Named distribution also
-needs N-shard inbound routing before it can be combined with this surface.
+Native-only `Vm` deliberately has no scheduler-topology builder. Its
+`ProcessKernel` has no sibling ownership or work-distribution mechanism, while
+native async, thread, and fiber homes already promise distinct execution
+contracts. Add a native-only topology only if a concrete workload can define
+what another kernel worker should distribute without making those process-home
+contracts misleading.
 
-Close this issue with external-facade coverage plus real N>1 process migration,
-online-count, quiescence, application-shutdown, drop, startup-rollback, and
-named-distribution tests. The runtime must reject a worker-thread launch
-failure without leaving an earlier worker or owned Tokio runtime behind.
-
-Owner: `dreamvm-host-runtime`, `dreamvm-sched`, and embedded distribution
-composition.
+Owner: embedded distribution composition and `dreamvm-sched` routing.
 
 ### `os_mon` needs its observable services
 

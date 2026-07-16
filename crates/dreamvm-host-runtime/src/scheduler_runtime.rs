@@ -1,6 +1,6 @@
-//! Drives a seeded DREAM scheduler on a dedicated thread.
+//! Drives seeded DREAM scheduler workers on dedicated threads.
 //!
-//! [`SchedulerRuntime`] pairs the scheduler with the [`Node`] handle used by
+//! [`SchedulerRuntime`] pairs the scheduler set with the [`Node`] handle used by
 //! off-VM callers. It can own a Tokio runtime or borrow one supplied by the host.
 //! Higher layers can attach [`SchedulerRuntimeService`] implementations without
 //! making host-runtime depend on those services' crates.
@@ -14,6 +14,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use dreamvm_node_substrate::{HostOp, QuiescenceAck};
+#[cfg(feature = "beam")]
+use dreamvm_sched::SchedulerSet;
 use dreamvm_sched::{RunResult, Scheduler};
 
 use crate::Node;
@@ -81,8 +83,10 @@ pub enum SchedulerRuntimeError {
         source: std::io::Error,
     },
     /// DREAM could not create the scheduler's owning thread.
-    #[error("DREAM could not start its scheduler thread: {source}")]
+    #[error("DREAM could not start scheduler worker {scheduler_id}: {source}")]
     SchedulerThread {
+        /// One-based scheduler worker identity.
+        scheduler_id: usize,
         /// The thread builder's operating-system error.
         #[source]
         source: std::io::Error,
@@ -222,6 +226,22 @@ struct ShutdownRequest {
     reply: std::sync::mpsc::SyncSender<ShutdownOutcome>,
 }
 
+#[cfg(feature = "beam")]
+struct SiblingShutdownRequest {
+    deadline: Option<Instant>,
+    reply: std::sync::mpsc::SyncSender<ShutdownOutcome>,
+}
+
+#[cfg(feature = "beam")]
+#[derive(Clone)]
+struct SiblingShutdownHandle {
+    request: Sender<SiblingShutdownRequest>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(not(feature = "beam"))]
+struct SiblingShutdownHandle;
+
 struct QuiescenceRequest {
     reply: std::sync::mpsc::SyncSender<RuntimeCancellationState>,
 }
@@ -233,10 +253,10 @@ struct RuntimeCancellationState {
     eval_runners: usize,
 }
 
-/// A scheduler running on a dedicated thread, with a [`Node`] handle for
+/// VM scheduler workers running on dedicated threads, with a [`Node`] handle for
 /// off-VM callers.
 ///
-/// Dropping it stops and joins the scheduler thread. [`Self::shutdown`] first
+/// Dropping it stops and joins every scheduler thread. [`Self::shutdown`] first
 /// attempts the bounded application drain.
 ///
 /// This is an inter-crate runtime seam, not the supported application facade.
@@ -250,6 +270,8 @@ pub struct SchedulerRuntime {
     quiescence_tx: Sender<QuiescenceRequest>,
     ingress_tx: tokio::sync::mpsc::Sender<HostOp>,
     thread: Option<JoinHandle<()>>,
+    sibling_threads: Vec<JoinHandle<()>>,
+    sibling_notifies: Vec<Arc<tokio::sync::Notify>>,
     /// The owned runtime used for async BIFs and native drive tasks. It is
     /// released after the scheduler joins. `shutdown_background` keeps that
     /// release safe when an async host drops the VM.
@@ -312,6 +334,33 @@ impl SchedulerRuntime {
         let handle = runtime.handle().clone();
         scheduler.configure_blocking_pool_size(Some(OWNED_BLOCKING_POOL_SIZE));
         Self::try_spawn_inner(scheduler, handle, Some(runtime), thread_ceiling, boot)
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn try_spawn_with_topology_and_service<E, F>(
+        scheduler: Scheduler,
+        topology: crate::SchedulerTopology,
+        thread_ceiling: usize,
+        boot: F,
+    ) -> Result<Self, SchedulerRuntimeStartError<E>>
+    where
+        E: std::error::Error + Send + Sync + 'static,
+        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<Option<RuntimeService>, E>
+            + Send
+            + 'static,
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(OWNED_BLOCKING_POOL_SIZE)
+            .enable_all()
+            .build()
+            .map_err(|source| SchedulerRuntimeError::TokioRuntime { source })?;
+        let handle = runtime.handle().clone();
+        scheduler.configure_blocking_pool_size(Some(OWNED_BLOCKING_POOL_SIZE));
+        let schedulers =
+            SchedulerSet::build_with_online(scheduler, topology.total(), topology.online())
+                .into_schedulers();
+        Self::try_spawn_schedulers_inner(schedulers, handle, Some(runtime), thread_ceiling, boot)
     }
 
     /// Spawn with one higher-layer VM-local service on a DREAM-owned runtime.
@@ -388,6 +437,27 @@ impl SchedulerRuntime {
         Self::try_spawn_inner(scheduler, handle, None, thread_ceiling, boot)
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn try_spawn_with_handle_topology_and_service<E, F>(
+        scheduler: Scheduler,
+        handle: tokio::runtime::Handle,
+        topology: crate::SchedulerTopology,
+        thread_ceiling: usize,
+        boot: F,
+    ) -> Result<Self, SchedulerRuntimeStartError<E>>
+    where
+        E: std::error::Error + Send + Sync + 'static,
+        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<Option<RuntimeService>, E>
+            + Send
+            + 'static,
+    {
+        scheduler.configure_blocking_pool_size(None);
+        let schedulers =
+            SchedulerSet::build_with_online(scheduler, topology.total(), topology.online())
+                .into_schedulers();
+        Self::try_spawn_schedulers_inner(schedulers, handle, None, thread_ceiling, boot)
+    }
+
     /// [`spawn_with_service`](Self::spawn_with_service) using a
     /// host-owned Tokio runtime.
     ///
@@ -433,8 +503,30 @@ impl SchedulerRuntime {
             + Send
             + 'static,
     {
+        Self::try_spawn_schedulers_inner(
+            vec![scheduler],
+            handle,
+            owned_runtime,
+            thread_ceiling,
+            boot,
+        )
+    }
+
+    fn try_spawn_schedulers_inner<E, F>(
+        schedulers: Vec<Scheduler>,
+        handle: tokio::runtime::Handle,
+        owned_runtime: Option<tokio::runtime::Runtime>,
+        thread_ceiling: usize,
+        boot: F,
+    ) -> Result<Self, SchedulerRuntimeStartError<E>>
+    where
+        E: std::error::Error + Send + Sync + 'static,
+        F: FnOnce(&mut Scheduler, &tokio::runtime::Handle) -> Result<Option<RuntimeService>, E>
+            + Send
+            + 'static,
+    {
         Self::try_spawn_inner_with_idle_park(
-            scheduler,
+            schedulers,
             handle,
             owned_runtime,
             thread_ceiling,
@@ -454,7 +546,7 @@ impl SchedulerRuntime {
         idle_park_tx: Option<std::sync::mpsc::Sender<()>>,
     ) -> Self {
         Self::try_spawn_inner_with_idle_park(
-            scheduler,
+            vec![scheduler],
             handle,
             owned_runtime,
             thread_ceiling,
@@ -467,7 +559,7 @@ impl SchedulerRuntime {
     }
 
     fn try_spawn_inner_with_idle_park<E, F>(
-        mut scheduler: Scheduler,
+        schedulers: Vec<Scheduler>,
         handle: tokio::runtime::Handle,
         mut owned_runtime: Option<tokio::runtime::Runtime>,
         thread_ceiling: usize,
@@ -481,6 +573,11 @@ impl SchedulerRuntime {
             + Send
             + 'static,
     {
+        let mut schedulers = schedulers.into_iter();
+        let mut scheduler = schedulers
+            .next()
+            .expect("a scheduler runtime must own a primary worker");
+        let siblings: Vec<_> = schedulers.collect();
         let ingress_tx = scheduler.host_op_bounded_sender();
         let node = Node::assemble(
             scheduler.eval_handle(),
@@ -495,6 +592,88 @@ impl SchedulerRuntime {
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<ShutdownRequest>();
         let (quiescence_tx, quiescence_rx) = std::sync::mpsc::channel::<QuiescenceRequest>();
         let (boot_tx, boot_rx) = std::sync::mpsc::sync_channel(1);
+
+        #[cfg(feature = "beam")]
+        let sibling_notifies: Vec<_> = siblings
+            .iter()
+            .map(Scheduler::scheduler_inbox_notify)
+            .collect();
+        #[cfg(not(feature = "beam"))]
+        let sibling_notifies: Vec<Arc<tokio::sync::Notify>> = Vec::new();
+
+        let mut sibling_threads = Vec::with_capacity(siblings.len());
+        #[cfg(feature = "beam")]
+        let mut sibling_shutdown_handles: Vec<SiblingShutdownHandle> =
+            Vec::with_capacity(siblings.len());
+        #[cfg(not(feature = "beam"))]
+        let sibling_shutdown_handles: Vec<SiblingShutdownHandle> = Vec::new();
+        for (index, mut sibling) in siblings.into_iter().enumerate() {
+            let scheduler_id = index + 2;
+            let stop_sibling = Arc::clone(&stop);
+            let sibling_handle = handle.clone();
+            #[cfg(feature = "beam")]
+            let (sibling_shutdown_tx, sibling_shutdown_rx) =
+                std::sync::mpsc::channel::<SiblingShutdownRequest>();
+            #[cfg(feature = "beam")]
+            let sibling_notify = Arc::clone(&sibling_notifies[index]);
+            let thread = std::thread::Builder::new()
+                .name(format!("dreamvm-scheduler-{scheduler_id}"))
+                .stack_size(scheduler_stack_size())
+                .spawn(move || {
+                    let _guard = sibling_handle.enter();
+                    #[cfg(feature = "beam")]
+                    sibling.claim_fiber_home_thread();
+                    while !stop_sibling.load(Ordering::Relaxed) {
+                        #[cfg(feature = "beam")]
+                        if let Ok(request) = sibling_shutdown_rx.try_recv() {
+                            let outcome = drain_sibling_for_shutdown(
+                                &mut sibling,
+                                &sibling_handle,
+                                request.deadline,
+                            );
+                            let _ = request.reply.send(outcome);
+                            return;
+                        }
+                        let result = run_scheduler_once(&mut sibling);
+                        if sibling_run_is_terminal(&result) {
+                            return;
+                        }
+                        if matches!(result, RunResult::Drained)
+                            && !scheduler_has_pollable_traps(&sibling)
+                        {
+                            sibling.park_for_io_public(idle_park_ms);
+                        }
+                    }
+                });
+            match thread {
+                Ok(thread) => {
+                    sibling_threads.push(thread);
+                    #[cfg(feature = "beam")]
+                    sibling_shutdown_handles.push(SiblingShutdownHandle {
+                        request: sibling_shutdown_tx,
+                        notify: sibling_notify,
+                    });
+                }
+                Err(source) => {
+                    stop.store(true, Ordering::Relaxed);
+                    for notify in &sibling_notifies {
+                        notify.notify_one();
+                    }
+                    for thread in sibling_threads {
+                        let _ = thread.join();
+                    }
+                    if let Some(runtime) = owned_runtime.take() {
+                        runtime.shutdown_background();
+                    }
+                    return Err(SchedulerRuntimeError::SchedulerThread {
+                        scheduler_id,
+                        source,
+                    }
+                    .into());
+                }
+            }
+        }
+
         let drive_handle = handle.clone();
         let thread = std::thread::Builder::new()
             .name("dreamvm-scheduler".into())
@@ -532,6 +711,7 @@ impl SchedulerRuntime {
                             &drive_handle,
                             request.started,
                             request.timeout,
+                            &sibling_shutdown_handles,
                         );
                         if let Some(service) = service.take() {
                             service.finish_shutdown(&mut scheduler, &drive_handle);
@@ -556,7 +736,7 @@ impl SchedulerRuntime {
                     }
                     // Idle: park briefly so an arriving eval op wakes us within the
                     // backstop rather than busy-spinning a core.
-                    let result = scheduler.run_one();
+                    let result = run_scheduler_once(&mut scheduler);
                     if let Some(service) = service.as_mut() {
                         service.drive(&mut scheduler, &drive_handle);
                     }
@@ -576,10 +756,21 @@ impl SchedulerRuntime {
         let thread = match thread {
             Ok(thread) => thread,
             Err(source) => {
+                stop.store(true, Ordering::Relaxed);
+                for notify in &sibling_notifies {
+                    notify.notify_one();
+                }
+                for thread in sibling_threads {
+                    let _ = thread.join();
+                }
                 if let Some(runtime) = owned_runtime.take() {
                     runtime.shutdown_background();
                 }
-                return Err(SchedulerRuntimeError::SchedulerThread { source }.into());
+                return Err(SchedulerRuntimeError::SchedulerThread {
+                    scheduler_id: 1,
+                    source,
+                }
+                .into());
             }
         };
 
@@ -587,6 +778,13 @@ impl SchedulerRuntime {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 let _ = thread.join();
+                stop.store(true, Ordering::Relaxed);
+                for notify in &sibling_notifies {
+                    notify.notify_one();
+                }
+                for sibling in sibling_threads {
+                    let _ = sibling.join();
+                }
                 if let Some(runtime) = owned_runtime.take() {
                     runtime.shutdown_background();
                 }
@@ -598,6 +796,13 @@ impl SchedulerRuntime {
                 } else {
                     SchedulerRuntimeError::SchedulerBootStopped
                 };
+                stop.store(true, Ordering::Relaxed);
+                for notify in &sibling_notifies {
+                    notify.notify_one();
+                }
+                for sibling in sibling_threads {
+                    let _ = sibling.join();
+                }
                 if let Some(runtime) = owned_runtime.take() {
                     runtime.shutdown_background();
                 }
@@ -612,6 +817,8 @@ impl SchedulerRuntime {
             quiescence_tx,
             ingress_tx,
             thread: Some(thread),
+            sibling_threads,
+            sibling_notifies,
             runtime: owned_runtime,
         })
     }
@@ -693,8 +900,9 @@ impl SchedulerRuntime {
             .is_err()
         {
             let joined = thread.join();
+            let sibling_panicked = self.stop_siblings_and_join();
             self.release_runtime();
-            return if joined.is_err() {
+            return if joined.is_err() || sibling_panicked {
                 ShutdownOutcome::SchedulerPanicked
             } else {
                 ShutdownOutcome::SchedulerStopped
@@ -702,8 +910,9 @@ impl SchedulerRuntime {
         }
         let outcome = reply_rx.recv().unwrap_or(ShutdownOutcome::SchedulerStopped);
         let joined = thread.join();
+        let sibling_panicked = self.stop_siblings_and_join();
         self.release_runtime();
-        if joined.is_err() {
+        if joined.is_err() || sibling_panicked {
             ShutdownOutcome::SchedulerPanicked
         } else {
             outcome
@@ -712,10 +921,26 @@ impl SchedulerRuntime {
 
     pub(crate) fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        for notify in &self.sibling_notifies {
+            notify.notify_one();
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        for thread in self.sibling_threads.drain(..) {
+            let _ = thread.join();
+        }
         self.release_runtime();
+    }
+
+    fn stop_siblings_and_join(&mut self) -> bool {
+        self.stop.store(true, Ordering::Relaxed);
+        for notify in &self.sibling_notifies {
+            notify.notify_one();
+        }
+        self.sibling_threads
+            .drain(..)
+            .fold(false, |panicked, thread| thread.join().is_err() || panicked)
     }
 
     fn release_runtime(&mut self) {
@@ -727,12 +952,36 @@ impl SchedulerRuntime {
     }
 }
 
+#[cfg(feature = "beam")]
+fn run_scheduler_once(scheduler: &mut Scheduler) -> RunResult {
+    scheduler.run_one_gated()
+}
+
+#[cfg(not(feature = "beam"))]
+fn run_scheduler_once(scheduler: &mut Scheduler) -> RunResult {
+    scheduler.run_one()
+}
+
+#[cfg(feature = "beam")]
+fn sibling_run_is_terminal(result: &RunResult) -> bool {
+    matches!(
+        result,
+        RunResult::NodeTerminated(_) | RunResult::HaltRequested(_)
+    )
+}
+
+#[cfg(not(feature = "beam"))]
+fn sibling_run_is_terminal(_result: &RunResult) -> bool {
+    false
+}
+
 fn drain_for_shutdown(
     scheduler: &mut Scheduler,
     mut service: Option<&mut dyn SchedulerRuntimeService>,
     runtime: &tokio::runtime::Handle,
     started: Instant,
     requested: Option<Duration>,
+    sibling_shutdown_handles: &[SiblingShutdownHandle],
 ) -> ShutdownOutcome {
     let mut timeout_ms = requested.map(|timeout| {
         let millis = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
@@ -761,12 +1010,81 @@ fn drain_for_shutdown(
 
     let hooks_completed =
         scheduler.apply_kernel_shutdown_hooks_bounded(&mut timeout_ms, started, fallback_ms);
+    let sibling_replies = request_sibling_shutdown(sibling_shutdown_handles, deadline);
     scheduler.begin_shutdown_drain();
     if !hooks_completed {
         return ShutdownOutcome::TimedOut;
     }
 
-    if drive_until_terminal(scheduler, service, runtime, deadline, true) {
+    let primary_drained = drive_until_terminal(scheduler, service, runtime, deadline, true);
+    let mut sibling_stopped = false;
+    let mut sibling_timed_out = false;
+    for (admitted, reply) in sibling_replies {
+        let outcome = if !admitted {
+            ShutdownOutcome::SchedulerStopped
+        } else if let Some(deadline) = deadline {
+            reply
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or(ShutdownOutcome::SchedulerStopped)
+        } else {
+            reply.recv().unwrap_or(ShutdownOutcome::SchedulerStopped)
+        };
+        sibling_stopped |= matches!(outcome, ShutdownOutcome::SchedulerStopped);
+        sibling_timed_out |= matches!(outcome, ShutdownOutcome::TimedOut);
+    }
+
+    if !primary_drained || sibling_timed_out {
+        ShutdownOutcome::TimedOut
+    } else if sibling_stopped {
+        ShutdownOutcome::SchedulerStopped
+    } else {
+        ShutdownOutcome::Drained
+    }
+}
+
+#[cfg(feature = "beam")]
+fn request_sibling_shutdown(
+    sibling_shutdown_handles: &[SiblingShutdownHandle],
+    deadline: Option<Instant>,
+) -> Vec<(bool, std::sync::mpsc::Receiver<ShutdownOutcome>)> {
+    sibling_shutdown_handles
+        .iter()
+        .map(|sibling| {
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            let admitted = sibling
+                .request
+                .send(SiblingShutdownRequest {
+                    deadline,
+                    reply: reply_tx,
+                })
+                .is_ok();
+            if admitted {
+                sibling.notify.notify_one();
+            }
+            (admitted, reply_rx)
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "beam"))]
+fn request_sibling_shutdown(
+    _sibling_shutdown_handles: &[SiblingShutdownHandle],
+    _deadline: Option<Instant>,
+) -> Vec<(bool, std::sync::mpsc::Receiver<ShutdownOutcome>)> {
+    Vec::new()
+}
+
+#[cfg(feature = "beam")]
+fn drain_sibling_for_shutdown(
+    scheduler: &mut Scheduler,
+    runtime: &tokio::runtime::Handle,
+    deadline: Option<Instant>,
+) -> ShutdownOutcome {
+    // Shutdown deliberately bypasses the online-scheduler gate. An offline
+    // worker can still own parked processes; it must apply teardown signals
+    // and empty that local table or the VM could never join it cleanly.
+    scheduler.begin_shutdown_drain();
+    if drive_until_terminal(scheduler, None, runtime, deadline, true) {
         ShutdownOutcome::Drained
     } else {
         ShutdownOutcome::TimedOut

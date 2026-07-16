@@ -1,5 +1,6 @@
 -module(node_eval_probe).
--export([add/2, pair/2, boom/0, stuck/0, shutdown_master/0]).
+-export([add/2, pair/2, boom/0, stuck/0, shutdown_master/0,
+         scheduler_info/0, scheduler_mask/2, park_scheduler_workers/2]).
 
 add(A, B) ->
     A + B.
@@ -21,3 +22,52 @@ shutdown_master() ->
     receive
         {'EXIT', _From, shutdown} -> shutdown_received
     end.
+
+%% Public-embedding topology probe. The children remain runnable long enough
+%% for idle siblings to steal work, then report the scheduler which completed
+%% their reduction loop. The bit mask keeps the result independent of arrival
+%% order and avoids relying on stdlib modules in a minimal runtime bundle.
+scheduler_info() ->
+    {erlang:system_info(schedulers), erlang:system_info(schedulers_online)}.
+
+scheduler_mask(Count, Reductions) when Count > 0, Reductions >= 0 ->
+    Parent = self(),
+    spawn_scheduler_workers(Count, Reductions, Parent),
+    collect_scheduler_mask(Count, 0).
+
+park_scheduler_workers(Count, Reductions) when Count > 0, Reductions >= 0 ->
+    Parent = self(),
+    spawn_parked_workers(Count, Reductions, Parent),
+    collect_scheduler_mask(Count, 0).
+
+spawn_parked_workers(0, _Reductions, _Parent) ->
+    ok;
+spawn_parked_workers(Count, Reductions, Parent) ->
+    spawn(fun() ->
+        spin(Reductions),
+        Parent ! {scheduler, erlang:system_info(scheduler_id)},
+        receive after infinity -> ok end
+    end),
+    spawn_parked_workers(Count - 1, Reductions, Parent).
+
+spawn_scheduler_workers(0, _Reductions, _Parent) ->
+    ok;
+spawn_scheduler_workers(Count, Reductions, Parent) ->
+    spawn(fun() ->
+        spin(Reductions),
+        Parent ! {scheduler, erlang:system_info(scheduler_id)}
+    end),
+    spawn_scheduler_workers(Count - 1, Reductions, Parent).
+
+collect_scheduler_mask(0, Mask) ->
+    Mask;
+collect_scheduler_mask(Count, Mask) ->
+    receive
+        {scheduler, Id} ->
+            collect_scheduler_mask(Count - 1, Mask bor (1 bsl (Id - 1)))
+    end.
+
+spin(0) ->
+    ok;
+spin(Count) ->
+    spin(Count - 1).

@@ -37,7 +37,7 @@ The crate exposes two additive capability levels:
 
 | Feature selection | Available API |
 | --- | --- |
-| Default `beam` feature | Complete native process API plus BEAM execution, code loading, BIF authoring, typed imports, application configuration, named-node and local-cluster distribution, NIF interception, and runtime bundles |
+| Default `beam` feature | Complete native process API plus BEAM execution, checked scheduler topology, code loading, BIF authoring, typed imports, application configuration, named-node and local-cluster distribution, NIF interception, and runtime bundles |
 | `default-features = false, features = ["native-processes"]` | Local pids, mailboxes, links, monitors, supervision, embedding, introspection, and async, thread, and fiber process homes |
 
 `beam` implies `native-processes`, so Cargo feature unification can add the
@@ -116,7 +116,8 @@ consumer; it is not a requirement that every public item be glob-importable.
 - `process` provides `Node`, VM-scoped `ProcessHandle` values, typed services,
   Rust supervisors, and the async, thread, and fiber process homes.
 - `embed` owns `Vm`, `VmConfig`, runtime ownership, named-node and
-  in-process full-mesh configuration, VM-local child commands, and shutdown.
+  in-process full-mesh configuration, checked BEAM scheduler topology,
+  VM-local child commands, and shutdown.
 - `resources` exposes shared Rust state through resource terms. Registered
   live-allocation counts are host-process-wide; owner-down capabilities remain
   bound to one VM and process.
@@ -322,7 +323,11 @@ instead of translating them into a second set of startup variants.
   from atom-policy rejection and retains `AtomTableError` as the rejection's
   typed source.
 - `Vm::start` can create several independent VMs in one process. With the
-  default `beam` feature, `VmConfig::named_node` gives each VM its own named
+  default `beam` feature, `SchedulerTopology` selects the total and initially
+  online BEAM reduction workers for each local VM. Native process homes retain
+  their own async, thread, or fiber contract; the native-only feature does not
+  expose a scheduler-count setting that its single `ProcessKernel` cannot
+  honor. `VmConfig::named_node` gives each VM its own named
   distribution service without connecting peers implicitly. `LocalCluster`
   explicitly composes several member configs into a full mesh with shared EPMD
   and Tokio ownership. Co-resident VMs remain independent VM states, not

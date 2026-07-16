@@ -11,14 +11,27 @@
 //! running scheduler thread, both runtime-ownership modes serve calls, and
 //! concurrent starts produce independent VMs.
 
+#[cfg(feature = "beam")]
+use std::io::{Cursor, Write};
+
 use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
 
 use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
+#[cfg(feature = "beam")]
+use dreamvm_host_runtime::{
+    ApplicationBundle, EmbeddedApplication, RuntimeBundle, SchedulerRuntimeService,
+    SchedulerTopology, runtime_assembly,
+};
 use dreamvm_host_runtime::{ProcessSpec, ServiceSpec, ShutdownOutcome, SpawnError, Vm, VmConfig};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
+#[cfg(feature = "beam")]
+use sha2::{Digest, Sha256};
+
+#[cfg(feature = "beam")]
+use dreamvm_code_server::{APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER};
 
 fn serial_embed_test() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -29,9 +42,17 @@ fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
 }
 
-#[cfg(target_os = "linux")]
-fn current_task_path() -> std::path::PathBuf {
-    std::fs::canonicalize("/proc/thread-self").expect("current Linux task path")
+#[cfg(all(target_os = "linux", feature = "beam"))]
+fn scheduler_task_paths() -> Vec<std::path::PathBuf> {
+    std::fs::read_dir("/proc/self/task")
+        .expect("read Linux tasks")
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = std::fs::read_to_string(path.join("comm")).ok()?;
+            name.starts_with("dreamvm-sched").then_some(path)
+        })
+        .collect()
 }
 
 fn int_of(t: &EtfTerm) -> i64 {
@@ -80,6 +101,49 @@ fn registered_sum() -> ServiceSpec {
     ServiceSpec::gen_server::<Sum>(EtfTerm::Nil).registered(atom("sum"))
 }
 
+#[cfg(feature = "beam")]
+fn probe_runtime_bundle() -> RuntimeBundle {
+    let app = b"{application, node_eval_probe, [{vsn, \"1.0.0\"}, {modules, [node_eval_probe]}]}.";
+    let beam = dreamvm_test_fixtures::fixture_bytes("node_eval_probe");
+    let mut index = format!("{APPLICATION_INDEX_HEADER}\nname=node_eval_probe\nversion=1.0.0\n");
+    for (path, bytes) in [
+        ("ebin/node_eval_probe.app", app.as_slice()),
+        ("ebin/node_eval_probe.beam", beam),
+    ] {
+        let digest: String = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        index.push_str(&format!(
+            "file={path}\t{}\t{:o}\t{digest}\n",
+            bytes.len(),
+            APPLICATION_FILE_MODE,
+        ));
+    }
+
+    let mut archive = Vec::new();
+    {
+        let mut zip = zip::ZipWriter::new(Cursor::new(&mut archive));
+        let options = zip::write::FileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::default())
+            .unix_permissions(APPLICATION_FILE_MODE);
+        for (path, bytes) in [
+            (".dreamvm/index", index.as_bytes()),
+            ("ebin/node_eval_probe.app", app.as_slice()),
+            ("ebin/node_eval_probe.beam", beam),
+        ] {
+            zip.start_file(path, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    let application =
+        EmbeddedApplication::from_zip_bytes("node_eval_probe", "1.0.0", archive).unwrap();
+    RuntimeBundle::minimal(ApplicationBundle::new([application]).unwrap())
+}
+
 /// `{sum_req, A, B}` -- the codec tuple `Sum` matches; the reply decodes as `i64`.
 #[derive(Encode, Decode, Request, Clone)]
 #[term(tuple)]
@@ -123,6 +187,66 @@ fn embedded_vm_serves_a_native_gen_server_call_end_to_end() {
         .expect("call sum again");
     assert_eq!(again, 3);
 
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+#[cfg(feature = "beam")]
+fn embedded_vm_reports_and_stops_its_scheduler_topology() {
+    let _serial = serial_embed_test();
+    let topology = SchedulerTopology::with_online(3, 2).expect("valid topology");
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .scheduler_topology(topology)
+            .runtime_bundle(probe_runtime_bundle()),
+    )
+    .expect("multi-scheduler embedded boot");
+
+    let (schedulers, online): (i64, i64) = vm
+        .node()
+        .eval_blocking(
+            "node_eval_probe",
+            "scheduler_info",
+            &[] as &[i64],
+            std::time::Duration::from_secs(2),
+        )
+        .expect("scheduler topology");
+    let scheduler_mask: i64 = vm
+        .node()
+        .eval_blocking(
+            "node_eval_probe",
+            "scheduler_mask",
+            &[32_i64, 50_000_i64],
+            std::time::Duration::from_secs(10),
+        )
+        .expect("parallel scheduler probe");
+
+    assert_eq!(schedulers, 3);
+    assert_eq!(online, 2);
+    assert_ne!(
+        scheduler_mask & 0b10,
+        0,
+        "an online sibling must execute BEAM reductions"
+    );
+    assert_eq!(
+        scheduler_mask & !0b11,
+        0,
+        "the initially-offline scheduler must not execute BEAM reductions"
+    );
+    let parked_mask: i64 = vm
+        .node()
+        .eval_blocking(
+            "node_eval_probe",
+            "park_scheduler_workers",
+            &[32_i64, 50_000_i64],
+            std::time::Duration::from_secs(10),
+        )
+        .expect("park work across schedulers");
+    assert_ne!(
+        parked_mask & 0b10,
+        0,
+        "the graceful drain must include a sibling-owned parked process"
+    );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
@@ -185,6 +309,30 @@ fn embedded_vm_on_a_lent_runtime_serves_a_call() {
 
         assert_eq!(reply, 42);
     });
+}
+
+#[cfg(feature = "beam")]
+#[test]
+fn multi_scheduler_vm_can_borrow_the_host_tokio_runtime() {
+    let _serial = serial_embed_test();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .scheduler_topology(SchedulerTopology::with_online(3, 2).unwrap())
+            .tokio_handle(runtime.handle().clone()),
+    )
+    .expect("multi-scheduler boot on a lent runtime");
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(
+        runtime.block_on(async { tokio::spawn(async { 42 }).await.unwrap() }),
+        42,
+        "stopping the VM leaves the lent runtime running"
+    );
 }
 
 #[test]
@@ -278,45 +426,90 @@ fn lent_runtime_honors_the_configured_thread_ceiling() {
     });
 }
 
-/// Clean teardown: [`Vm::stop_blocking`] joins this VM's scheduler thread
+/// Clean teardown: explicit stop and `Drop` join all of this VM's scheduler threads
 /// before it returns. The owned runtime's workers may still tear down in the
 /// background.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "beam"))]
 #[test]
-fn start_stop_round_trip_leaks_no_scheduler_thread() {
+fn stop_and_drop_leak_no_scheduler_threads() {
     let _serial = serial_embed_test();
 
-    for _ in 0..3 {
-        let vm = Vm::start_blocking(VmConfig::new()).expect("boot");
-        let (task_tx, task_rx) = std::sync::mpsc::sync_channel(1);
-        vm.node()
-            .spawn_process_blocking(
-                ProcessSpec::fiber(move |_fiber| {
-                    task_tx
-                        .send(current_task_path())
-                        .expect("test receives this VM's scheduler task");
-                    Ok(())
-                })
-                .registered(atom("scheduler_task_probe")),
-            )
-            .expect("scheduler task probe starts");
-        let task = task_rx.recv().expect("probe reported its Linux task path");
-        assert!(task.exists(), "this VM's scheduler task is live");
+    for graceful in [true, false] {
+        let baseline = scheduler_task_paths();
+        let vm = Vm::start_blocking(
+            VmConfig::new().scheduler_topology(SchedulerTopology::new(3).unwrap()),
+        )
+        .expect("boot");
+        let tasks: Vec<_> = scheduler_task_paths()
+            .into_iter()
+            .filter(|task| !baseline.contains(task))
+            .collect();
+        assert_eq!(tasks.len(), 3, "the VM owns every configured worker");
 
-        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
-        let mut went_down = false;
+        if graceful {
+            assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+        } else {
+            drop(vm);
+        }
         for _ in 0..200 {
-            if !task.exists() {
-                went_down = true;
+            if tasks.iter().all(|task| !task.exists()) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(
-            went_down,
-            "stop_blocking() did not join this VM's scheduler thread"
+            tasks.iter().all(|task| !task.exists()),
+            "VM teardown did not join every scheduler thread"
         );
     }
+}
+
+#[cfg(feature = "beam")]
+struct NeverStartedService;
+
+#[cfg(feature = "beam")]
+impl SchedulerRuntimeService for NeverStartedService {
+    fn drive(
+        &mut self,
+        _scheduler: &mut dreamvm_sched::Scheduler,
+        _runtime: &tokio::runtime::Handle,
+    ) {
+    }
+
+    fn begin_shutdown(
+        &mut self,
+        _scheduler: &mut dreamvm_sched::Scheduler,
+        _runtime: &tokio::runtime::Handle,
+    ) {
+    }
+
+    fn finish_shutdown(
+        self: Box<Self>,
+        _scheduler: &mut dreamvm_sched::Scheduler,
+        _runtime: &tokio::runtime::Handle,
+    ) {
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "beam"))]
+#[test]
+fn failed_boot_rolls_back_every_scheduler_thread() {
+    let _serial = serial_embed_test();
+    let baseline = scheduler_task_paths();
+    let config = runtime_assembly::attach_runtime_service(
+        VmConfig::new().scheduler_topology(SchedulerTopology::new(3).unwrap()),
+        |_, _| {
+            Err::<NeverStartedService, _>(std::io::Error::other("injected service boot failure"))
+        },
+    );
+
+    assert!(Vm::start_blocking(config).is_err());
+    assert!(
+        scheduler_task_paths()
+            .iter()
+            .all(|task| baseline.contains(task)),
+        "failed boot left a scheduler worker behind"
+    );
 }
 
 #[test]
