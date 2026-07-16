@@ -23,10 +23,13 @@
 
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+use dreamvm_acceptance::port::TcpPortReservation;
 
 use super::{otp_executable, require_otp};
 
@@ -98,15 +101,6 @@ fn dream_cli_bin() -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// An OS-assigned free TCP port.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind 0")
-        .local_addr()
-        .expect("local_addr")
-        .port()
 }
 
 // ---------------------------------------------------------------------------
@@ -498,9 +492,22 @@ impl ClusterLab {
             .then(|| otp_executable(&otp, "erl"));
         let dir = TempDir::new("boot");
 
-        // One shared embedded EPMD port for the whole cluster.
-        let epmd_port = free_port();
+        // Hold every startup port while the cluster configuration is assembled.
+        // Bind-and-drop selection can hand two not-yet-listening daemons the
+        // same port. Releasing one reservation per launch, then waiting for that
+        // daemon to take ownership, removes that race without retry sleeps.
+        let mut epmd_reservation =
+            Some(TcpPortReservation::reserve().expect("reserve the shared embedded-EPMD port"));
+        let epmd_port = epmd_reservation
+            .as_ref()
+            .expect("EPMD reservation is present before the first daemon")
+            .port();
         let epmd_addr = format!("127.0.0.1:{epmd_port}");
+        let mut dist_reservations = specs
+            .iter()
+            .filter(|spec| spec.kind == NodeKind::Dream)
+            .map(|_| TcpPortReservation::reserve().expect("reserve a DREAM distribution port"))
+            .collect::<VecDeque<_>>();
 
         let node_names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
 
@@ -545,11 +552,16 @@ impl ClusterLab {
                             .collect()
                     };
 
-                    // Pin the distribution port so restart preserves identity.
+                    // Pin the distribution port so restart preserves the same
+                    // externally observable listener address.
+                    let dist_reservation = dist_reservations
+                        .pop_front()
+                        .expect("every DREAM spec has a port reservation");
+                    let dist_port = dist_reservation.port();
                     let toml = write_dream_toml(
                         dir.path(),
                         &spec.name,
-                        free_port(),
+                        dist_port,
                         &epmd_addr,
                         &spec.epmd_mode,
                         &code_paths,
@@ -573,6 +585,16 @@ impl ClusterLab {
 
                     // `spawn_daemon` records the name / bin / toml / sys.config /
                     // env in the guard so `restart` can re-launch this exact node.
+                    // Release only this daemon's port (and, for the owner, the
+                    // EPMD port) immediately before spawn. Future daemon ports
+                    // remain bound by the harness until their turn.
+                    if daemons.is_empty() {
+                        epmd_reservation
+                            .take()
+                            .expect("the first DREAM daemon owns EPMD")
+                            .release();
+                    }
+                    dist_reservation.release();
                     match spawn_daemon(&spec.name, &bin, &toml, sys_config.as_deref(), &daemon_env)
                     {
                         Ok(guard) => {
@@ -592,6 +614,14 @@ impl ClusterLab {
                                     "SKIP ClusterLab::boot: the first DREAM daemon ({}) \
                                     never brought up the shared embedded EPMD on \
                                     {epmd_addr} (cluster cannot form).",
+                                    spec.name
+                                );
+                                return None;
+                            }
+                            if !wait_tcp(dist_port, Duration::from_secs(60)) {
+                                eprintln!(
+                                    "SKIP ClusterLab::boot: DREAM daemon {} never bound its \
+                                     reserved distribution port {dist_port} (cluster cannot form).",
                                     spec.name
                                 );
                                 return None;

@@ -61,11 +61,11 @@
 mod harness;
 
 use std::io::Write as _;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use dreamvm_acceptance::port::TcpPortReservation;
 use erly_erldist_tokio::{ConnectOptions, DFlag, DFlags, HandshakeIdentity, HandshakeRole};
 use erly_etf::Term;
 use erly_rpc::{LocalCaller, Rpc, RpcEnvelope};
@@ -107,14 +107,6 @@ fn dream_cli_bin() -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind 0")
-        .local_addr()
-        .expect("local_addr")
-        .port()
 }
 
 /// Readiness poll: wait until `127.0.0.1:port` accepts a TCP connection, or
@@ -422,7 +414,12 @@ fn boot_cluster(bin: &Path, otp_ebins: &[PathBuf]) -> Option<Cluster> {
     let n1 = "n1@127.0.0.1";
     let n2 = "n2@127.0.0.1";
 
-    let epmd_port = free_port();
+    let epmd_reservation = TcpPortReservation::reserve().expect("reserve the embedded-EPMD port");
+    let n1_reservation = TcpPortReservation::reserve().expect("reserve n1's distribution port");
+    let n2_reservation = TcpPortReservation::reserve().expect("reserve n2's distribution port");
+    let epmd_port = epmd_reservation.port();
+    let n1_port = n1_reservation.port();
+    let n2_port = n2_reservation.port();
     let epmd_addr = format!("127.0.0.1:{epmd_port}");
 
     // n1 (the ACTOR, never killed mid-run) owns the embedded EPMD; n2 (the node
@@ -431,22 +428,16 @@ fn boot_cluster(bin: &Path, otp_ebins: &[PathBuf]) -> Option<Cluster> {
     let toml1 = write_dream_toml(
         dir.path(),
         n1,
-        free_port(),
+        n1_port,
         &epmd_addr,
         "embedded",
         &code_paths,
         n2,
     );
-    let toml2 = write_dream_toml(
-        dir.path(),
-        n2,
-        free_port(),
-        &epmd_addr,
-        "auto",
-        &code_paths,
-        n1,
-    );
+    let toml2 = write_dream_toml(dir.path(), n2, n2_port, &epmd_addr, "auto", &code_paths, n1);
 
+    epmd_reservation.release();
+    n1_reservation.release();
     let d1 = match spawn_daemon(bin, &toml1) {
         Ok(d) => d,
         Err(e) => {
@@ -465,6 +456,13 @@ fn boot_cluster(bin: &Path, otp_ebins: &[PathBuf]) -> Option<Cluster> {
         );
         return None;
     }
+    if !wait_tcp(n1_port, Duration::from_secs(60)) {
+        eprintln!(
+            "SKIP dist_exit_link_e2e: n1 never bound its reserved distribution port {n1_port}."
+        );
+        return None;
+    }
+    n2_reservation.release();
     let d2 = match spawn_daemon(bin, &toml2) {
         Ok(d) => d,
         Err(e) => {

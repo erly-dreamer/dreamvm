@@ -19,6 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use dreamvm_acceptance::pki::ClusterPki;
+use dreamvm_acceptance::port::TcpPortReservation;
 use dreamvm_acceptance::prerequisite::{require, unavailable};
 use dreamvm_test_toolchain::OtpInstallation;
 
@@ -173,16 +174,16 @@ impl EpmdGuard {
     pub fn start() -> Option<Self> {
         let otp = require_otp("private EPMD")?;
         let epmd = otp_executable(&otp, "epmd");
-        // Grab an OS-assigned free port, then drop the listener so epmd can bind
-        // it. A small race window remains (another process could grab it first),
-        // but on a loopback test box it is negligible and the wait-loop below
-        // catches a failed bind by timing out (-> skip, not a false failure).
-        let port = free_port();
+        let reservation = TcpPortReservation::reserve().expect("reserve a private EPMD port");
+        let port = reservation.port();
         // Keep EPMD in the foreground. `-daemon` double-forks and starts a new
         // session, leaving this `Child` attached only to the launcher. That
         // detached process survives if a test runner cancels the test binary
         // before `Drop` runs. A foreground child remains directly owned here
         // and in the test's process group.
+        // Keep the port bound until every launch argument is ready, then hand it
+        // directly to EPMD. The readiness poll below confirms EPMD took over.
+        reservation.release();
         let mut child = Command::new(&epmd)
             .arg("-relaxed_command_check")
             .arg("-port")
@@ -1352,11 +1353,28 @@ fn start_cluster_with_binary(code_paths: Option<Vec<PathBuf>>, bin: PathBuf) -> 
         }
     }
 
-    // 2. Spawn the three long-lived daemons, each pointed at the private EPMD
-    //    and seeded with the other two nodes.
+    // Reserve every listener before launching any daemon. Otherwise an
+    // ephemeral bind-and-drop can return the same port for two daemons that
+    // have not reached their bind yet. Future nodes retain their reservations
+    // while each launched node takes ownership of its port.
+    let port_reservations = NODE_NAMES
+        .iter()
+        .map(|_| {
+            let dist = TcpPortReservation::reserve().expect("reserve a DREAM distribution port");
+            let endpoint = code_paths
+                .is_some()
+                .then(|| TcpPortReservation::reserve().expect("reserve a DREAM endpoint port"));
+            (dist, endpoint)
+        })
+        .collect::<Vec<_>>();
+
+    // Spawn the three long-lived daemons, each pointed at the private EPMD and
+    // seeded with the other two nodes.
     let mut daemons = Vec::with_capacity(NODE_NAMES.len());
-    for (idx, node) in NODE_NAMES.iter().enumerate() {
-        let dist_port = free_port();
+    for (idx, (node, (dist_reservation, endpoint_reservation))) in
+        NODE_NAMES.iter().zip(port_reservations).enumerate()
+    {
+        let dist_port = dist_reservation.port();
         let toml = write_dream_toml(
             dir.path(),
             idx,
@@ -1380,8 +1398,8 @@ fn start_cluster_with_binary(code_paths: Option<Vec<PathBuf>>, bin: PathBuf) -> 
         // (server: true, HTTPS-only on a per-node port). It is written only for
         // the acceptance-app shape; the dist-only cluster has no endpoint.
         // The HTTPS leaf cert + key come from the shared cluster PKI.
-        let endpoint_port = if code_paths.is_some() {
-            let port = free_port();
+        let endpoint_port = if let Some(reservation) = endpoint_reservation.as_ref() {
+            let port = reservation.port();
             let sys_config = write_sys_config(
                 dir.path(),
                 idx,
@@ -1397,6 +1415,10 @@ fn start_cluster_with_binary(code_paths: Option<Vec<PathBuf>>, bin: PathBuf) -> 
         };
 
         let launch = DaemonLaunch { args: launch_args };
+        dist_reservation.release();
+        if let Some(reservation) = endpoint_reservation {
+            reservation.release();
+        }
         let child = launch
             .command(&bin)
             .stdin(Stdio::null())
@@ -1406,13 +1428,20 @@ fn start_cluster_with_binary(code_paths: Option<Vec<PathBuf>>, bin: PathBuf) -> 
             .stderr(Stdio::inherit())
             .spawn();
         let child = require(child.ok(), format!("could not start DREAM daemon {node}"))?;
-        daemons.push(DaemonGuard {
+        let daemon = DaemonGuard {
             node: node.to_string(),
             dist_port,
             endpoint_port,
             child: Some(child),
             launch: Some(launch),
-        });
+        };
+        if !tcp_connectable(dist_port, Duration::from_secs(60)) {
+            unavailable(format!(
+                "DREAM daemon {node} never bound its reserved distribution port {dist_port}"
+            ));
+            return None;
+        }
+        daemons.push(daemon);
     }
 
     Some(Cluster {

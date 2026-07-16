@@ -6,6 +6,8 @@
 //!
 //! - [`pki`] creates a temporary CA and the certificates used by cluster and
 //!   HTTPS scenarios.
+//! - [`port`] reserves TCP ports while multi-process test clusters are being
+//!   assembled.
 //! - [`prerequisite`] lets ordinary workspace runs explain why an external
 //!   scenario could not run. The release acceptance recipe turns the same
 //!   condition into a failure.
@@ -17,5 +19,6 @@
 #![forbid(unsafe_code)]
 
 pub mod pki;
+pub mod port;
 pub mod prerequisite;
 pub mod ws_load;
