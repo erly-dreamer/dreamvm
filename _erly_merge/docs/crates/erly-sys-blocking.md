@@ -63,8 +63,10 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   serves only as the originator-slot value the wire format
   demands, and inherits the `block_call` Gleader divergence
   (see `docs/by-design.md`). Mode-A initiator-only callers
-  with no `erly-node-blocking` use this path. This is the only
-  constructor shipping today.
+  with no `erly-node-blocking` use this path. The
+  `with_adapter` constructor on this same type covers the
+  pre-authenticated-adapter case (ADR 0024); the Node-bound
+  counterpart below covers the hosted-Node case.
 
 - **Node-bound** (`Node::start_sys_blocking`, **shipped**;
   hosted on `erly-node-blocking` per ADR 0025). When a
@@ -130,13 +132,28 @@ the OTP type definition; `flag` arguments use the codec's typed
 - **Sans-io codec.** Encoders, decoders, typed shapes, and the
   codec error type all live in `erly-sys`. Adding any of those
   here would re-introduce the conflation ADR 0017 split apart.
-- **Mutating `sys` operations.** Inherited from `erly-sys` --
-  this crate is the blocking half of a read-only query pair.
 - **Wire-format hardening / DoS resistance.** Per the trust
   model: this crate trusts its peer is cookie-authenticated.
   Adversarial-input handling is not a goal.
 - **Async surface.** Lives in the future `erly-sys-tokio`
   crate (ADR 0028); out of domain for this blocking crate.
+
+### Known gaps (in-domain, inherited from the codec)
+
+Tracked in `docs/process/backlog.md` under "BIF codec mutation
+gap." These belong in the codec first; this wrapper inherits
+them when the codec adds them.
+
+- **Additional mutation BIFs.** `sys:replace_state/2,3`,
+  `sys:install/2,3`, `sys:remove/2,3`, `sys:no_debug/1,2`,
+  `sys:change_code/4,5`, `sys:terminate/2,3` are not yet
+  implemented in the codec (`erly-sys`). See that crate's Known
+  gaps section. Same codec shape as the shipped `suspend` /
+  `resume` BIFs; a tool builder doing process control on a
+  remote peer would expect to call `terminate` to stop a
+  process or `change_code` for hot-code swapping via the same
+  client. This wrapper will inherit them when the codec adds
+  them.
 
 ## Definition of done for v0.1
 
@@ -280,9 +297,11 @@ Foundation primitives this blocking crate composes with:
 - **Backpressure.** `DistConnection::send_blocking` for
   OTP-faithful sender suspension when the dist port is busy.
 
-This crate's read-only BIFs install no peer-side state, so the
-`erly-anchor` cleanup-on-disconnect pattern is not relevant
-for `SysClient` itself. A caller that wires `sys:log(_, true)`
-or `sys:statistics(_, true)` (currently out of scope -- both
-mutate the target gen_server's debug flags) would want anchor
-to ensure the flag is cleared on disconnect.
+This crate ships `suspend` / `resume` (lifecycle mutation) and
+the `On` / `Off` / `OnLast` / `Print` flag arms of `log` /
+`statistics` (debug-state mutation), all of which change
+peer-side state with no built-in dead-man's-switch. A caller
+that leaves a target suspended, or leaves debug flags enabled
+and then disconnects, leaves the peer in that state. Compose
+with `erly-anchor`'s linked-anchor pattern to ensure the
+mutation is rolled back on disconnect.
