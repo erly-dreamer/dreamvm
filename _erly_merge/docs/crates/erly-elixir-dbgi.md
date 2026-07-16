@@ -55,10 +55,11 @@ Module-level and definition-level metadata is in scope:
 Deep-typed expression / pattern / guard trees inside each
 clause's body are NOT in v0.1 scope. The body surfaces as raw
 `Term`; callers wanting deep traversal walk the term shape
-themselves or wait on a future `erly-elixir-expr` sibling.
-Prior-art experience suggests this is substantial separable
-work; toolbox philosophy ships small focused crates rather than
-bundling.
+themselves today. The Elixir expression grammar is large
+(matches, pin operators, `cond`/`case`/`with` chains, module
+attributes, compile-time constructs); typing it faithfully
+would roughly double the crate's surface and demands its own
+round-trip oracle. See the Deferred entry below.
 
 Concrete caller: `erly-elixir-spec` (Status: ready) consumes
 the raw `Spec` / `TypeDef` / `Callback` `Term`s this crate
@@ -266,10 +267,6 @@ Detailed during pickup. Headline guarantees:
 
 ### Out of domain
 
-- **Expression / pattern / guard typing.** A future
-  `erly-elixir-expr` sibling crate is anticipated when a
-  caller surfaces the need. v0.1 surfaces bodies as raw
-  `Term` so callers can walk them.
 - **Macro expansion.** The compiler has already expanded
   macros by the time the Dbgi chunk is written; this crate
   reads what's there. Capturing pre-expansion source is
@@ -290,7 +287,15 @@ Detailed during pickup. Headline guarantees:
 
 ### Deferred (with engineering reason)
 
-- **Deep expression typing** -- separate crate when needed.
+- **Deep expression typing.** Typed AST for clause bodies
+  (expressions, patterns, guards). *Engineering reason:* the
+  Elixir expression grammar is large enough to warrant its
+  own crate with its own scope doc and oracle, mirroring the
+  `erly-elixir-spec` split for typespec parsing. v0.1 surfaces
+  bodies as raw `Term`, which is a functional substrate
+  (consumed by `erly-elixir-spec` and walkable by callers
+  directly). A sibling `erly-elixir-expr` crate can layer
+  typed parsing on top without changing this crate's surface.
 - **`:elixir_v2`+ schema support** -- *Engineering reason:*
   forward-compat via `UnknownVersion` is sufficient until a
   schema change ships. Earns its place then with regenerated
