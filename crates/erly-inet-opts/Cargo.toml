@@ -1,0 +1,25 @@
+[package]
+name = "erly-inet-opts"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Typed sans-io model of Erlang inet socket options for the erly toolbox."
+
+# Layer 3: a typed codec over the format tier (see
+# crates/xtask/src/main.rs::layer_map). Sans-io per ADR 0002 (in
+# spirit -- pure functions over `erly_etf::Term`, no I/O, no runtime).
+# No salsa per ADR 0003. Identity types (`Atom`) come from
+# `erly-symbols` per ADR 0004; term shapes and the canonical
+# `TermDescription` / `expect_*` decode helpers come from `erly-etf`.
+# Sits above erly-etf (layer 2), matching the BIF-codec crates that
+# model an OTP module's argument terms. Surface declared in
+# `docs/crates/erly-inet-opts.md`.
+
+[dependencies]
+erly-symbols = { path = "../erly-symbols" }
+erly-etf = { path = "../erly-etf" }
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest = "1"

@@ -1740,6 +1740,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "erly-inet-opts"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
 name = "erly-instrument"
 version = "0.0.0"
 dependencies = [

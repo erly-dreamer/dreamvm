@@ -2620,6 +2620,12 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("erly-crashdump-encode", 3),
         ("erly-trace-events", 3),
         ("erly-types-stdlib", 3),
+        // Typed sans-io model of Erlang inet socket options. Pure Term
+        // data model over erly-etf (2) + erly-symbols (1) with no RPC or
+        // dist dependency, so it sits at the data-model tier (layer 3),
+        // below the layer-4 BIF-codec crates (erly-net-kernel, ...) that
+        // will consume it for setopts/2 argument encoding.
+        ("erly-inet-opts", 3),
         ("erly-mnesia", 3),
         ("erly-fprof", 3),
         ("erly-eprof", 3),
