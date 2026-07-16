@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-16T10:26:40Z"
-git_commit       = "2d183a9e3cb86708ba09cf6f493708e623d417ab"
+generated_at     = "2026-07-16T12:59:43Z"
+git_commit       = "9d95ba00d4f32b7666a8c85376a1f92399a96228"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -60,6 +60,7 @@ delete_reload_target_v2 = "c97efa7821487d7c7ca8f4d0a4c481484ad6819f17edae999a461
 dets_probe = "0961c5e8f8cd9bd358bbdbc0c9e933df9ee7acc588338f643e0d2ee4a5894f57"
 discovery_SUITE = "8a7439c130ea347ff96c7119e3cf1ffe20f14dda8a45c7f9c14a6a3b9b7636ca"
 dist_exit_link_drv = "820bb1f65f3a13dd3d156ac5d21c49612371671da06da164850c65a3e2b17e6e"
+dist_monitor_failure_probe = "e23c69e0d43176dde13a39b2a2fbc27fdcb8dfa14353543ef5202251d1bbaa91"
 dreamvm_rolling_sentinel = "74b9f531f9d1fb897aae5b672ac8f5b22fdbc6837136d709765942936258b52c"
 dreamvm_rolling_sentinel_v2 = "5a40321eb75976942bf7c0ade32c5975121928007ad56c9cfa8f7b56169f46c7"
 eep76_priority_msg_test = "3ffae50d359fcd0a69bdb467f421513f2cf9a0b873a2ae705f8c000fc9bf8d81"

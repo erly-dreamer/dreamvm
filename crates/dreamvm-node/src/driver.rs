@@ -9,7 +9,10 @@
 use std::future::Future;
 use std::time::Duration;
 
-use dreamvm_process::{OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistRelationshipNoproc};
+use dreamvm_process::{
+    OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistRelationshipNoproc,
+    signal_queue::{MonitorObject, Signal},
+};
 use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Term};
 
@@ -477,51 +480,38 @@ async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Sched
             .await;
         let delivered = matches!(result, Ok(true));
         if !delivered {
-            // Synthesise an immediate `{DOWN, Ref, process, Object, noconnection}`
-            // to the watcher. For a `{Name, Node}` name-target monitor the
-            // Object is `{Name, Node}` (OTP `ERTS_ML_FLG_NAME`); for a remote
-            // pid monitor it is the target pid.
+            // Queue the same typed monitor-DOWN used by the committed
+            // connection-loss path. Signal drain owns the one-shot monitor
+            // bookkeeping, custom tag, priority, and alias-mode decisions;
+            // building a mailbox tuple here would bypass all four and break
+            // arrival ordering against neighboring signals.
             let atom_table = scheduler.arc_atom_table();
-            let noconnection = dreamvm_term::Term::atom(
-                erly_symbols::Atom::from_utf8(b"noconnection")
-                    .expect("noconnection is a valid atom"),
+            let noconnection = Term::atom_indexed(
+                atom_table
+                    .intern("noconnection")
+                    .expect("noconnection atom table entry"),
             );
-            let down = match &entry.watched_name {
-                Some(name) => {
-                    let object = dreamvm_term::Term::tuple(vec![
-                        dreamvm_term::Term::atom(name.clone()),
-                        dreamvm_term::Term::atom(
-                            erly_symbols::Atom::from_utf8(entry.target_node.as_bytes())
-                                .expect("node name is a valid atom"),
-                        ),
-                    ]);
-                    dreamvm_process::signal_queue::down_message_with_object(
-                        &entry.ref_,
-                        object,
-                        noconnection,
-                        &atom_table,
-                    )
-                }
-                None => dreamvm_process::signal_queue::down_message(
-                    &entry.ref_,
-                    &dreamvm_term::Pid::new(entry.target.clone()),
-                    noconnection,
-                    &atom_table,
-                ),
+            let object = match entry.watched_name {
+                Some(name) => MonitorObject::Name {
+                    name: atom_table
+                        .intern(name.as_str())
+                        .expect("monitor name was already interned"),
+                    node: atom_table
+                        .intern(&entry.target_node)
+                        .expect("monitor node was already interned"),
+                },
+                None => MonitorObject::Pid(DreamPid::new(entry.target)),
+            };
+            let signal = Signal::Down {
+                ref_id: entry.ref_,
+                object,
+                reason: noconnection,
             };
             let table = scheduler.process_table_mut();
-            table.deliver_external(&entry.watcher, down);
-
-            // The noconnection DOWN is a one-shot signal; the watcher's
-            // `monitors_out[ref]` must also be
-            // cleared, otherwise a later `erlang:demonitor/1,2` on the
-            // ref walks a stale entry pointing at the unreachable target.
-            // Use the dead-target arm of `demonitor` (flush=false because
-            // we just delivered the DOWN; no mailbox scrub needed) -- it
-            // does exactly the observer-side cleanup we want without
-            // touching any remote-side state.
-            let mref = dreamvm_process::MonitorRef(entry.ref_.clone());
-            table.demonitor(&entry.watcher, &entry.target, &mref, false);
+            if let Some(watcher) = table.get_mut(&entry.watcher) {
+                watcher.push_signal(signal);
+                table.pending_wakeups.push(entry.watcher);
+            }
         }
     }
 }
@@ -1041,6 +1031,191 @@ mod tests {
         use dreamvm_atom_table::AtomTable;
         use dreamvm_bif_erlang::BifTable;
         Scheduler::new(AtomTable::default(), BifTable::new())
+    }
+
+    fn lower_monitor_failure_probe(bytes: &[u8], scheduler: &Scheduler) -> dreamvm_ir::DreamModule {
+        use dreamvm_ir::{AtomLowerer, lower};
+
+        struct TableLowerer<'a>(&'a dreamvm_atom_table::AtomTable);
+        impl AtomLowerer for TableLowerer<'_> {
+            fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
+                self.0.intern(atom.as_str()).expect("atom table capacity")
+            }
+        }
+
+        let repr = dreamvm_loader::parse_beam(bytes).expect("parse monitor probe");
+        lower(
+            &repr,
+            &TableLowerer(scheduler.atom_table()),
+            &dreamvm_bif_erlang::BifTable::new(),
+        )
+        .expect("lower monitor probe")
+    }
+
+    fn atom(name: &str) -> Term {
+        Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid test atom"))
+    }
+
+    fn tuple_elements(term: &Term) -> &[Term] {
+        let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
+            panic!("expected tuple, got {term:?}");
+        };
+        elements
+    }
+
+    async fn monitor_establishment_failure_probe(bytes: &[u8], alias_mode: &str) {
+        use dreamvm_process::SpawnOpts;
+        use dreamvm_sched::EntryPoint;
+        use dreamvm_term::ReprView;
+
+        let mut scheduler = new_test_scheduler();
+        dreamvm_bif_erlang::lifecycle::seed_live_node(&scheduler.vm_registries(), "dream@host");
+        dreamvm_bif_erlang::lifecycle::seed_node_alive(&scheduler.vm_registries(), true);
+        dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&scheduler.vm_registries(), true);
+        scheduler
+            .process_table_mut()
+            .set_wire_node_alias(erly_symbols::Atom::from_utf8(b"dream@host").expect("node atom"));
+        let module = lower_monitor_failure_probe(bytes, &scheduler);
+        let parent = scheduler.process_table_mut().spawn(SpawnOpts::default());
+        let run = scheduler.atom_table().intern("run").expect("run atom");
+        let watcher = scheduler.spawn(
+            module,
+            EntryPoint {
+                function: run,
+                args: vec![
+                    Term::pid(DreamPid::new(parent.clone())),
+                    atom("missing_worker"),
+                    atom("peer@host"),
+                    atom(alias_mode),
+                ],
+            },
+            SpawnOpts::default(),
+        );
+
+        for _ in 0..64 {
+            let _ = scheduler.run_one();
+            if scheduler.process_table().pending_dist_monitors.len() == 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            scheduler.process_table().pending_dist_monitors.len(),
+            1,
+            "monitor/3 must queue exactly one remote establishment"
+        );
+        let ready = scheduler
+            .process_table()
+            .get(&parent)
+            .expect("parent alive")
+            .inbox
+            .peek_all();
+        assert_eq!(ready.len(), 1, "probe must announce one monitor ref");
+        let ready = tuple_elements(&ready[0]);
+        assert!(matches!(ready[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ready"));
+        assert!(matches!(ready[1].view(), ReprView::Pid(p) if p.inner() == &watcher));
+        let ReprView::Ref(reference) = ready[2].view() else {
+            panic!("ready message must carry the monitor ref");
+        };
+        let reference = reference.inner().clone();
+        assert_eq!(
+            scheduler.process_table().resolve_alias(&reference),
+            Some(watcher.clone()),
+            "monitor/3 alias must be live before the DOWN"
+        );
+
+        let mut node = DreamNode::start("dream@host", "cookie", scheduler.arc_atom_table())
+            .expect("construct disconnected node");
+        flush_pending_dist_monitors(&mut node, &mut scheduler).await;
+        flush_pending_dist_monitors(&mut node, &mut scheduler).await;
+
+        let watcher_process = scheduler
+            .process_table()
+            .get(&watcher)
+            .expect("watcher parked on receive");
+        assert_eq!(
+            watcher_process.pending_signal_len(),
+            1,
+            "one failed establishment must queue one DOWN signal, even across a second flush"
+        );
+        assert!(
+            scheduler.process_table().pending_wakeups.contains(&watcher),
+            "the failed establishment must wake the receiving watcher"
+        );
+
+        for _ in 0..64 {
+            let _ = scheduler.run_one();
+            if scheduler
+                .process_table()
+                .get(&parent)
+                .expect("parent alive")
+                .inbox
+                .message_len()
+                == 2
+            {
+                break;
+            }
+        }
+        let messages = scheduler
+            .process_table()
+            .get(&parent)
+            .expect("parent alive")
+            .inbox
+            .peek_all();
+        assert_eq!(messages.len(), 2, "ready plus exactly one completion");
+        let done = tuple_elements(&messages[1]);
+        assert!(matches!(done[0].view(), ReprView::Atom(a) if a.atom().as_str() == "done"));
+        assert!(matches!(done[1].view(), ReprView::Ref(r) if r.inner() == &reference));
+        let down = tuple_elements(&done[2]);
+        assert_eq!(down.len(), 5);
+        assert!(
+            matches!(down[0].view(), ReprView::Atom(a) if a.atom().as_str() == "monitor_failed")
+        );
+        assert!(matches!(down[1].view(), ReprView::Ref(r) if r.inner() == &reference));
+        assert!(matches!(down[2].view(), ReprView::Atom(a) if a.atom().as_str() == "process"));
+        let object = tuple_elements(&down[3]);
+        assert!(
+            matches!(object[0].view(), ReprView::Atom(a) if a.atom().as_str() == "missing_worker")
+        );
+        assert!(matches!(object[1].view(), ReprView::Atom(a) if a.atom().as_str() == "peer@host"));
+        assert!(matches!(down[4].view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection"));
+
+        let expected_alias_result = if alias_mode == "explicit_unalias" {
+            "survived"
+        } else {
+            "rejected"
+        };
+        assert!(
+            matches!(done[3].view(), ReprView::Atom(a) if a.atom().as_str() == expected_alias_result),
+            "{alias_mode} alias result must be {expected_alias_result}; done={:?}",
+            messages[1]
+        );
+
+        let watcher_process = scheduler
+            .process_table()
+            .get(&watcher)
+            .expect("probe waits for stop after reporting");
+        let rare = watcher_process.rare_opt().expect("monitor state allocated");
+        assert!(!rare.monitors_out.contains_key(&reference));
+        assert!(!rare.name_monitors_out.contains_key(&reference));
+        assert!(!rare.alias_monitors_out.contains(&reference));
+        assert!(
+            !scheduler
+                .process_table()
+                .monitor_tags
+                .contains_key(&reference)
+        );
+        assert_eq!(
+            scheduler.process_table().resolve_alias(&reference),
+            (alias_mode == "explicit_unalias").then_some(watcher),
+            "only explicit_unalias survives the DOWN"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_remote_name_monitor_uses_the_canonical_down_signal_path() {
+        let bytes = dreamvm_test_fixtures::fixture_bytes("dist_monitor_failure_probe");
+        monitor_establishment_failure_probe(bytes, "demonitor").await;
+        monitor_establishment_failure_probe(bytes, "explicit_unalias").await;
     }
 
     /// The regression for the `erpc:multicall` noconnection hang:

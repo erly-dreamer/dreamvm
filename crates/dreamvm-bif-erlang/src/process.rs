@@ -3819,7 +3819,7 @@ pub fn cleanup_mailbox_await(
 ///
 /// OTP 25+ 3-arg form: `monitor(Type, Target, Opts)`.
 /// Options: `{alias, demonitor}`, `{alias, reply_demonitor}`,
-/// `{alias, explicit_unalias}`, `{tag, Atom}`.
+/// `{alias, explicit_unalias}`, `{tag, Term}`, and `priority`.
 ///
 /// When `{alias, ...}` is present, the returned monitor ref is registered
 /// in `ProcessTable::alias_table` pointing to the caller. Sending a message
@@ -3831,8 +3831,8 @@ pub fn cleanup_mailbox_await(
 /// `reply_demonitor` auto-deactivates on both receive AND when the monitor
 /// fires. Auto-deactivation on receive is not yet wired (see Deferrals).
 ///
-/// The `tag` option customises the DOWN message tag; silently ignored (DREAM
-/// always emits `'DOWN'`).
+/// The `tag` option customises the DOWN message tag. DREAM retains it off-heap
+/// until the monitor fires or is removed.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` -- `monitor_3` calls `erts_monitor`.
 /// Alias registration: `erl_proc_sig_queue.c` `erts_proc_sig_send_monitor`
