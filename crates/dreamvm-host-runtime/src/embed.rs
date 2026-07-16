@@ -449,9 +449,8 @@ impl VmConfig {
     /// should normally use [`Self::library_dir`] or [`Self::library_dirs`] so
     /// paths remain typed and non-Unicode paths are preserved.
     #[must_use]
-    pub fn erl_libs(mut self, erl_libs: impl Into<String>) -> Self {
-        let erl_libs = erl_libs.into();
-        self.library_dirs = std::env::split_paths(&erl_libs).collect();
+    pub fn erl_libs(mut self, erl_libs: impl AsRef<std::ffi::OsStr>) -> Self {
+        self.library_dirs = std::env::split_paths(erl_libs.as_ref()).collect();
         self
     }
 
@@ -1079,6 +1078,21 @@ mod tests {
         let store = environment.store();
 
         assert_eq!(store.get(OsStr::new(&key)), Some(value));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn erl_libs_preserves_non_unicode_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let first = PathBuf::from("/tmp/dreamvm-erlang-lib");
+        let second = PathBuf::from(OsString::from_vec(b"/tmp/dreamvm-erlang-lib-\xff".to_vec()));
+        let value = std::env::join_paths([&first, &second]).expect("valid ERL_LIBS path list");
+
+        let config = VmConfig::new().erl_libs(value);
+
+        assert_eq!(config.library_dirs, vec![first, second]);
     }
 
     #[test]
