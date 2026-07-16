@@ -5151,8 +5151,14 @@ impl Scheduler {
                     // monitor, no custom DOWN tag. The `rpc`/`erpc` timeout path
                     // abandons the request so the timed-out reply never reaches
                     // the caller (OTP `spawn_request_abandon/1` semantics).
-                    if self.kernel.table.dist_spawn_abandoned.remove(&request_id) {
-                        self.kernel.table.dist_spawn_reply_state.remove(&request_id);
+                    if self
+                        .kernel
+                        .table
+                        .take_dist_spawn_abandoned(&key, &request_id)
+                    {
+                        self.kernel
+                            .table
+                            .take_dist_spawn_reply_state(&key, &request_id);
                         continue;
                     }
 
@@ -5160,7 +5166,10 @@ impl Scheduler {
                     // (reply tag + reply-mode flags + monitor DOWN tag), keyed by
                     // the spawn ref. Absent -> OTP defaults (tag `spawn_reply`,
                     // both messages enabled, no custom DOWN tag).
-                    let reply_state = self.kernel.table.dist_spawn_reply_state.remove(&request_id);
+                    let reply_state = self
+                        .kernel
+                        .table
+                        .take_dist_spawn_reply_state(&key, &request_id);
 
                     // Install the initiator's local origin monitor. With the
                     // `monitor` spawn option the requester watches the new child

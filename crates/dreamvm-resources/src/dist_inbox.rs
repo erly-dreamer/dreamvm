@@ -715,7 +715,8 @@ impl DistEvent {
             | Self::UnlinkAck { to, .. }
             | Self::MonitorP { to, .. }
             | Self::DemonitorP { to, .. }
-            | Self::SetGroupLeader { to, .. } => Some(to),
+            | Self::SetGroupLeader { to, .. }
+            | Self::SpawnReply { to, .. } => Some(to),
             Self::MonitorPExit {
                 recipient: DistMonitorRecipient::Process(to),
                 ..
@@ -735,10 +736,6 @@ impl DistEvent {
             | Self::DemonitorPName { .. }
             | Self::AliasSend { .. }
             | Self::SpawnRequest { .. }
-            // Spawn replies also consult scheduler-owned request metadata keyed
-            // by the request ref. They cannot follow the pid directory until
-            // that metadata migrates with the requester or becomes VM-shared.
-            | Self::SpawnReply { .. }
             | Self::ResumeDistSenders { .. }
             | Self::NodeDown { .. } => None,
         }

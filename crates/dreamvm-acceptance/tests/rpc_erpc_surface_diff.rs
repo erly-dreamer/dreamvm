@@ -43,7 +43,7 @@
 //! preloaded `erlang.beam` `nif_error(undefined)` stub and EVERY `rpc`/`erpc`
 //! timeout raised `error:undefined` instead of `{badrpc, timeout}` /
 //! `error:{erpc, timeout}`. The fix (the `spawn_request_abandon/1` BIF +
-//! dispatch intercept + the `dist_spawn_abandoned` reply-drop) makes the whole
+//! dispatch intercept + the process-owned abandoned-reply drop) makes the whole
 //! timeout + multicall-bad-node surface match C BEAM.
 //!
 //! # Remote-fun apply: now MATCHES C BEAM (the wire-decoded-fun fix)

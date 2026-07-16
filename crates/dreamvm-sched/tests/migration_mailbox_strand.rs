@@ -45,15 +45,15 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
-use dreamvm_process::{MsgToken, ProcessStatus};
+use dreamvm_process::{DistSpawnReplyState, ExitReason, MsgToken, ProcessStatus};
 use dreamvm_resources::DistEvent;
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, ReprView, Term};
+use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 
 fn off(term: Term) -> OffHeapTerm {
     OffHeapTerm::detach(&term)
 }
-use erly_symbols::Pid as ErlPid;
+use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 const VICTIM: usize = 0;
 const THIEF: usize = 1;
@@ -655,6 +655,221 @@ fn stale_distribution_shard_forwards_after_migration() {
         })
         .collect();
     assert_eq!(messages, vec![73]);
+}
+
+/// A pending distributed-spawn reply belongs to the requesting process, not to
+/// the scheduler that happened to run the request BIF. Its custom reply tag and
+/// suppression/monitor policy must therefore cross the same migration handoff.
+#[test]
+fn distributed_spawn_reply_state_follows_requester_migration() {
+    let (mut scheds, placement) = two_schedulers();
+    let requester = spawn_parked_receiver(&mut scheds[VICTIM], "dist_spawn_reply");
+    placement
+        .lock()
+        .expect("placement poisoned")
+        .insert(requester.clone(), VICTIM);
+
+    let request_ref =
+        ErlRef::new(requester.node().clone(), 0, &[801, 0, 0]).expect("valid spawn request ref");
+    let custom_tag = Term::atom_indexed(
+        scheds[VICTIM]
+            .atom_table()
+            .intern("migrated_spawn_reply")
+            .expect("intern custom reply tag"),
+    );
+    scheds[VICTIM]
+        .process_table_mut()
+        .record_dist_spawn_reply_state(
+            &requester,
+            request_ref.clone(),
+            DistSpawnReplyState {
+                reply_tag: off(custom_tag),
+                no_smsg: false,
+                no_emsg: false,
+                monitor: false,
+                monitor_tag: None,
+            },
+        );
+
+    scheds[VICTIM]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::MigrateRequest {
+            pid: DreamPid::new(requester.clone()),
+            requester_home: THIEF,
+        });
+    let _ = scheds[VICTIM].run_one();
+    for _ in 0..8 {
+        let _ = scheds[THIEF].run_one();
+    }
+
+    let child = ErlPid::new("peer@host".parse().expect("valid peer node"), 41, 0, 0);
+    // Deliberately choose the stale shard. Both the event and the requester's
+    // pending reply state must converge on the new owner.
+    scheds[VICTIM]
+        .dist_inbox_sender()
+        .push(DistEvent::SpawnReply {
+            to: DreamPid::new(requester.clone()),
+            request_id: DreamRef::new(request_ref.clone()),
+            ok: true,
+            pid: DreamPid::new(child.clone()),
+            error_reason: String::new(),
+            monitor: false,
+        });
+    let _ = scheds[VICTIM].run_one();
+    let _ = scheds[THIEF].run_one();
+
+    let messages = scheds[THIEF]
+        .process_table()
+        .get(&requester)
+        .expect("migrated requester remains resident")
+        .inbox
+        .peek_all();
+    assert_eq!(messages.len(), 1, "spawn reply reaches the requester once");
+    let ReprView::Tuple(parts) = messages[0].view() else {
+        panic!("spawn reply must be a tuple, got {:?}", messages[0]);
+    };
+    assert!(
+        matches!(parts[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "migrated_spawn_reply"),
+        "the process-owned custom reply tag survives migration"
+    );
+    assert!(matches!(parts[1].view(), ReprView::Ref(r) if r.inner() == &request_ref));
+    assert!(matches!(parts[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"));
+    assert!(matches!(parts[3].view(), ReprView::Pid(pid) if pid.inner() == &child));
+}
+
+/// Abandonment is also requester-owned. A reply that arrives after the caller
+/// migrated must remain a silent stale reply: no message and no monitor setup.
+#[test]
+fn distributed_spawn_abandonment_follows_requester_migration() {
+    let (mut scheds, placement) = two_schedulers();
+    let requester = spawn_parked_receiver(&mut scheds[VICTIM], "dist_spawn_abandon");
+    placement
+        .lock()
+        .expect("placement poisoned")
+        .insert(requester.clone(), VICTIM);
+
+    let request_ref =
+        ErlRef::new(requester.node().clone(), 0, &[802, 0, 0]).expect("valid spawn request ref");
+    let reply_tag = Term::atom_indexed(
+        scheds[VICTIM]
+            .atom_table()
+            .intern("spawn_reply")
+            .expect("intern spawn_reply"),
+    );
+    scheds[VICTIM]
+        .process_table_mut()
+        .record_dist_spawn_reply_state(
+            &requester,
+            request_ref.clone(),
+            DistSpawnReplyState {
+                reply_tag: off(reply_tag),
+                no_smsg: false,
+                no_emsg: false,
+                monitor: true,
+                monitor_tag: None,
+            },
+        );
+    scheds[VICTIM]
+        .process_table_mut()
+        .mark_dist_spawn_abandoned(&requester, request_ref.clone());
+
+    scheds[VICTIM]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::MigrateRequest {
+            pid: DreamPid::new(requester.clone()),
+            requester_home: THIEF,
+        });
+    let _ = scheds[VICTIM].run_one();
+    for _ in 0..8 {
+        let _ = scheds[THIEF].run_one();
+    }
+
+    let child = ErlPid::new("peer@host".parse().expect("valid peer node"), 42, 0, 0);
+    scheds[THIEF]
+        .dist_inbox_sender()
+        .push(DistEvent::SpawnReply {
+            to: DreamPid::new(requester.clone()),
+            request_id: DreamRef::new(request_ref.clone()),
+            ok: true,
+            pid: DreamPid::new(child),
+            error_reason: String::new(),
+            monitor: true,
+        });
+    let _ = scheds[THIEF].run_one();
+
+    let process = scheds[THIEF]
+        .process_table()
+        .get(&requester)
+        .expect("migrated requester remains resident");
+    assert!(process.inbox.message_is_empty(), "late reply stays silent");
+    assert!(
+        process
+            .rare_opt()
+            .is_none_or(|rare| !rare.monitors_out.contains_key(&request_ref)),
+        "late reply cannot install the abandoned monitor"
+    );
+}
+
+/// Request state cannot remain on a former scheduler after its owner migrates
+/// and exits. OTP stores pending distributed-spawn state in the process monitor
+/// tree, so process teardown drops it with the requester.
+#[test]
+fn distributed_spawn_state_drops_with_migrated_requester_exit() {
+    let (mut scheds, placement) = two_schedulers();
+    let requester = spawn_parked_receiver(&mut scheds[VICTIM], "dist_spawn_exit");
+    placement
+        .lock()
+        .expect("placement poisoned")
+        .insert(requester.clone(), VICTIM);
+
+    let request_ref =
+        ErlRef::new(requester.node().clone(), 0, &[803, 0, 0]).expect("valid spawn request ref");
+    let reply_tag = Term::atom_indexed(
+        scheds[VICTIM]
+            .atom_table()
+            .intern("spawn_reply")
+            .expect("intern spawn_reply"),
+    );
+    scheds[VICTIM]
+        .process_table_mut()
+        .record_dist_spawn_reply_state(
+            &requester,
+            request_ref.clone(),
+            DistSpawnReplyState {
+                reply_tag: off(reply_tag),
+                no_smsg: false,
+                no_emsg: false,
+                monitor: false,
+                monitor_tag: None,
+            },
+        );
+
+    scheds[VICTIM]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::MigrateRequest {
+            pid: DreamPid::new(requester.clone()),
+            requester_home: THIEF,
+        });
+    let _ = scheds[VICTIM].run_one();
+    for _ in 0..8 {
+        let _ = scheds[THIEF].run_one();
+    }
+    scheds[THIEF]
+        .process_table_mut()
+        .exit_process(&requester, ExitReason::Normal);
+
+    assert!(
+        !scheds[VICTIM]
+            .process_table()
+            .has_dist_spawn_reply_state(&requester, &request_ref),
+        "the former scheduler must not retain requester-owned state"
+    );
+    assert!(
+        !scheds[THIEF]
+            .process_table()
+            .has_dist_spawn_reply_state(&requester, &request_ref),
+        "requester exit drops its pending distributed-spawn state"
+    );
 }
 
 /// #168 HOP 6 -- the stale-home wake targets a home the owner has since LEFT

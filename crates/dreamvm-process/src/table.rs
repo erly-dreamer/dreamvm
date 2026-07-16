@@ -1165,11 +1165,13 @@ impl PendingDistSpawnRequest {
 /// carries the `monitor_tag`.
 ///
 /// DREAM keeps the wire `DOP_SPAWN_REPLY` tag-free (matching OTP -- the tag is a
-/// purely local concern) and threads the per-ref state through this map instead
-/// of widening the `DistEvent::SpawnReply` event. The initiating BIF
-/// (`erts_internal:dist_spawn_request/4`) records an entry; the inbound-reply
-/// handlers (`dreamvm-distribution` router + `dreamvm-sched` `apply_dist_events`)
-/// consume it to honour the reply mode + custom tags.
+/// purely local concern) and stores the per-ref state in the requesting
+/// process's cold state instead of widening the `DistEvent::SpawnReply` event.
+/// The initiating BIF (`erts_internal:dist_spawn_request/4`) records an entry;
+/// the inbound-reply handlers (`dreamvm-distribution` router + `dreamvm-sched`
+/// `apply_dist_events`) consume it to honour the reply mode + custom tags. This
+/// matches OTP's process-owned pending monitor and makes migration and requester
+/// teardown carry or drop the state automatically.
 ///
 /// The `reply_tag` / `monitor_tag` `Term`s are detached off-heap on insert (the
 /// same C4 ownership-boundary discipline as [`ProcessTable::monitor_tags`]): they
@@ -1696,41 +1698,6 @@ pub struct ProcessTable {
     /// `u.refc` + the `tag` term; `erts_monitor_opts` `am_tag`.
     pub monitor_tags: HashMap<ErlRef, dreamvm_term::OffHeapTerm>,
 
-    /// Initiator-side reply state for outstanding distributed `spawn_request`s,
-    /// keyed by the spawn correlation ref: `request_ref -> DistSpawnReplyState`.
-    ///
-    /// Populated by `erts_internal:dist_spawn_request/4` (the reply tag, the
-    /// `reply` mode flags, and the `{monitor, [{tag, T}]}` DOWN tag). Consumed
-    /// (and removed) by the inbound `DOP_SPAWN_REPLY` handlers in
-    /// `dreamvm-distribution` + `dreamvm-sched`, which honour the reply mode and
-    /// custom tags. Mirrors OTP's pending `ERTS_MON_TYPE_DIST_PROC` monitor that
-    /// carries `tag` / `monitor_tag` / `monitor_oflags` across the round trip
-    /// (`dist.c:6092`, consumed in `erl_proc_sig_queue.c` `handle_dist_spawn_reply`).
-    ///
-    /// The stored `Term` tags are detached off-heap on insert, so this map needs
-    /// no GC rootset entry (see [`DistSpawnReplyState`]).
-    pub dist_spawn_reply_state: HashMap<ErlRef, DistSpawnReplyState>,
-
-    /// Spawn refs for distributed `spawn_request`s the initiator has abandoned
-    /// via `erlang:spawn_request_abandon/1` before the `DOP_SPAWN_REPLY`
-    /// arrived. A late reply for an abandoned ref must have NO direct effect on
-    /// the caller: no `spawn_reply` message is delivered and no origin monitor /
-    /// custom DOWN tag is installed (OTP `spawn_request_abandon/1` semantics --
-    /// "the caller will not be affected by future direct effects of the spawn
-    /// request itself"; `erts/preloaded/src/erlang.erl:11451`). The inbound
-    /// `DOP_SPAWN_REPLY` handlers (`dreamvm-sched` `apply_dist_events` +
-    /// `dreamvm-distribution` router) consult and drain this set before any
-    /// message / monitor side effect.
-    ///
-    /// `erpc`/`rpc` rely on this: `erpc:call/5` (and `rpc:call/5`, which routes
-    /// through `erpc` in OTP 27+) issues the remote call as a `spawn_request`
-    /// with `{reply, error_only}, monitor` and, on its receive timeout, calls
-    /// `spawn_request_abandon/1` so the timed-out reply never contaminates the
-    /// caller's mailbox (`lib/kernel/src/erpc.erl` `result(timeout, ...)` ->
-    /// `call_abandon/1`). Without abandon support every `rpc`/`erpc` timeout
-    /// path crashes on the `nif_error(undefined)` stub.
-    pub dist_spawn_abandoned: std::collections::HashSet<ErlRef>,
-
     /// Local name registry: atom name -> pid-or-port.
     ///
     /// Node-global registered-name registry backing `erlang:register/2`,
@@ -1994,8 +1961,6 @@ impl ProcessTable {
             pending_dist_spawn_req_replies: Vec::new(),
             alias_table: crate::alias_registry::new_shared(),
             monitor_tags: HashMap::new(),
-            dist_spawn_reply_state: HashMap::new(),
-            dist_spawn_abandoned: std::collections::HashSet::new(),
             name_registry: crate::name_registry::new_shared(),
             live_set: crate::live_set::new_shared(),
             timers: TimerWheel::new(),
@@ -2106,8 +2071,6 @@ impl ProcessTable {
             pending_dist_spawn_req_replies: Vec::new(),
             alias_table: crate::alias_registry::new_shared(),
             monitor_tags: HashMap::new(),
-            dist_spawn_reply_state: HashMap::new(),
-            dist_spawn_abandoned: std::collections::HashSet::new(),
             name_registry: crate::name_registry::new_shared(),
             live_set: crate::live_set::new_shared(),
             timers,
@@ -2619,6 +2582,72 @@ impl ProcessTable {
     /// peer connection.
     pub fn take_pending_dist_spawn_req_replies(&mut self) -> Vec<PendingDistSpawnReply> {
         std::mem::take(&mut self.pending_dist_spawn_req_replies)
+    }
+
+    /// Record one pending distributed-spawn reply on its requesting process.
+    ///
+    /// The state follows process migration and is dropped with process
+    /// teardown, matching OTP's pending monitor-tree entry. Returns `false`
+    /// when the requester is no longer resident.
+    pub fn record_dist_spawn_reply_state(
+        &mut self,
+        requester: &ErlPid,
+        request_ref: ErlRef,
+        state: DistSpawnReplyState,
+    ) -> bool {
+        let Some(process) = self.get_mut(requester) else {
+            return false;
+        };
+        process
+            .rare_mut()
+            .dist_spawn_reply_state
+            .insert(request_ref, state);
+        true
+    }
+
+    /// Consume one requesting process's pending distributed-spawn reply state.
+    pub fn take_dist_spawn_reply_state(
+        &mut self,
+        requester: &ErlPid,
+        request_ref: &ErlRef,
+    ) -> Option<DistSpawnReplyState> {
+        self.get_mut(requester)?
+            .rare_opt_mut()?
+            .dist_spawn_reply_state
+            .remove(request_ref)
+    }
+
+    /// Mark one outstanding distributed-spawn request as abandoned by its
+    /// requester. The marker follows migration and is consumed by a late reply.
+    pub fn mark_dist_spawn_abandoned(&mut self, requester: &ErlPid, request_ref: ErlRef) -> bool {
+        let Some(process) = self.get_mut(requester) else {
+            return false;
+        };
+        process.rare_mut().dist_spawn_abandoned.insert(request_ref);
+        true
+    }
+
+    /// Consume a requester's late-reply abandonment marker.
+    pub fn take_dist_spawn_abandoned(&mut self, requester: &ErlPid, request_ref: &ErlRef) -> bool {
+        self.get_mut(requester)
+            .and_then(Process::rare_opt_mut)
+            .is_some_and(|rare| rare.dist_spawn_abandoned.remove(request_ref))
+    }
+
+    /// Whether the requester still owns pending reply state for this ref.
+    #[must_use]
+    pub fn has_dist_spawn_reply_state(&self, requester: &ErlPid, request_ref: &ErlRef) -> bool {
+        self.get(requester)
+            .and_then(Process::rare_opt)
+            .is_some_and(|rare| rare.dist_spawn_reply_state.contains_key(request_ref))
+    }
+
+    /// Whether the requester has abandoned this still-in-flight spawn ref.
+    #[must_use]
+    pub fn has_dist_spawn_abandoned(&self, requester: &ErlPid, request_ref: &ErlRef) -> bool {
+        self.get(requester)
+            .and_then(Process::rare_opt)
+            .is_some_and(|rare| rare.dist_spawn_abandoned.contains(request_ref))
     }
 
     /// The atom name a pid is registered under, if any.

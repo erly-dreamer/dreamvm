@@ -906,7 +906,7 @@ async fn flush_pending_dist_spawn_requests(node: &mut DreamNode, scheduler: &mut
 ///
 /// Mirrors the initiator-side reply-state consumption in `dreamvm-sched`'s
 /// inbound `DistEvent::SpawnReply` handler (`run_loop/drain.rs`): look up +
-/// REMOVE the `dist_spawn_reply_state` keyed by the spawn ref, honour `no_emsg`
+/// REMOVE the requester's pending reply state keyed by the spawn ref, honour `no_emsg`
 /// (suppress the error reply under `success_only` / `no`), and use the recorded
 /// `reply_tag`. Absent state -> OTP defaults (tag `spawn_reply`, error reply
 /// enabled). Abandoned requests (`spawn_request_abandon/1`) never reach here --
@@ -916,55 +916,22 @@ fn deliver_noconnection_spawn_reply(
     request_ref: erly_symbols::Ref,
     scheduler: &mut Scheduler,
 ) {
-    use dreamvm_term::{Ref as DreamRef, Term};
+    use dreamvm_resources::DistEvent;
+    use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 
-    // Consume the initiator-side reply state (reply tag + reply-mode flags),
-    // keyed by the spawn ref -- the same `remove` the inbound SpawnReply handler
-    // performs once the request resolves. The noconnection synthesis IS that
-    // resolution, so the state must not linger.
-    let reply_state = scheduler
-        .process_table_mut()
-        .dist_spawn_reply_state
-        .remove(&request_ref);
-
-    // OTP `send_error` is gated by `!(monitor_oflags & SPAWN_NO_EMSG)`: a
-    // `success_only` / `no` reply mode suppresses the error reply entirely. With
-    // no recorded state the default is "deliver" (a bare `spawn_request` / the
-    // default `spawn_reply` tag).
-    if reply_state.as_ref().map(|s| s.no_emsg).unwrap_or(false) {
-        return;
-    }
-
-    let atom_table = scheduler.arc_atom_table();
-    let (Ok(error_idx), Ok(noconn_idx)) = (
-        atom_table.intern("error"),
-        atom_table.intern("noconnection"),
-    ) else {
-        return;
-    };
-
-    // Use the recorded custom `reply_tag` (e.g. the erpc multicall per-call ref
-    // `T`); fall back to the default `spawn_reply` atom when no state was
-    // recorded (a plain `spawn_request` with the default reply config).
-    let reply_tag = match reply_state.map(|s| s.reply_tag) {
-        Some(t) => t.into_term(),
-        None => {
-            let Ok(spawn_reply_idx) = atom_table.intern("spawn_reply") else {
-                return;
-            };
-            Term::atom_indexed(spawn_reply_idx)
-        }
-    };
-
-    let msg = Term::tuple(vec![
-        reply_tag,
-        Term::reference(DreamRef::new(request_ref)),
-        Term::atom_indexed(error_idx),
-        Term::atom_indexed(noconn_idx),
-    ]);
-    if scheduler.process_table_mut().deliver_external(&to, msg) {
-        scheduler.wake_for_signal(to);
-    }
+    // Enter through the same scheduler-owned event path as a wire reply. The
+    // requester may have migrated while this async send attempt was in flight,
+    // so only apply-time routing may inspect its reply policy or abandonment
+    // marker. The event will follow the current owner before those effects run.
+    scheduler.dist_inbox_sender().push(DistEvent::SpawnReply {
+        to: DreamPid::new(to.clone()),
+        request_id: DreamRef::new(request_ref),
+        ok: false,
+        pid: DreamPid::new(to),
+        error_reason: "noconnection".to_owned(),
+        monitor: false,
+    });
+    scheduler.dist_inbox_notify().notify_one();
 }
 
 /// Drain `pending_dist_spawn_req_replies` accumulated by the scheduler when
@@ -1054,7 +1021,8 @@ mod tests {
         // The `{reply, error_only}` + `{reply_tag, T}` + `{monitor, [{tag, T}]}`
         // erpc multicall config: NO_SMSG set (suppress success), the error reply
         // (which the noconnection synthesis IS) still delivered, custom tag `T`.
-        scheduler.process_table_mut().dist_spawn_reply_state.insert(
+        scheduler.process_table_mut().record_dist_spawn_reply_state(
+            &requester,
             spawn_ref.clone(),
             DistSpawnReplyState {
                 reply_tag: dreamvm_term::OffHeapTerm::detach(&custom_tag),
@@ -1066,6 +1034,7 @@ mod tests {
         );
 
         deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
+        let _ = scheduler.run_one();
 
         // Exactly one message is delivered: `{T, SpawnRef, error, noconnection}`.
         let proc = scheduler
@@ -1117,8 +1086,7 @@ mod tests {
         assert!(
             !scheduler
                 .process_table()
-                .dist_spawn_reply_state
-                .contains_key(&spawn_ref),
+                .has_dist_spawn_reply_state(&requester, &spawn_ref),
             "the reply state must be removed once the request resolves"
         );
     }
@@ -1136,6 +1104,7 @@ mod tests {
         let spawn_ref = test_ref(11);
 
         deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
+        let _ = scheduler.run_one();
 
         let proc = scheduler
             .process_table()
@@ -1169,7 +1138,8 @@ mod tests {
         let spawn_ref = test_ref(13);
         let tag = Term::reference(DreamRef::new(test_ref(99)));
 
-        scheduler.process_table_mut().dist_spawn_reply_state.insert(
+        scheduler.process_table_mut().record_dist_spawn_reply_state(
+            &requester,
             spawn_ref.clone(),
             DistSpawnReplyState {
                 reply_tag: dreamvm_term::OffHeapTerm::detach(&tag),
@@ -1181,6 +1151,7 @@ mod tests {
         );
 
         deliver_noconnection_spawn_reply(requester.clone(), spawn_ref.clone(), &mut scheduler);
+        let _ = scheduler.run_one();
 
         let proc = scheduler
             .process_table()
@@ -1194,8 +1165,7 @@ mod tests {
         assert!(
             !scheduler
                 .process_table()
-                .dist_spawn_reply_state
-                .contains_key(&spawn_ref),
+                .has_dist_spawn_reply_state(&requester, &spawn_ref),
             "reply state consumed even when the reply is suppressed"
         );
     }

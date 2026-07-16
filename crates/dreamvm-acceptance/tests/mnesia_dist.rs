@@ -33,7 +33,7 @@
 //! The fix parses the full option set in `dreamvm-bif-erlang`
 //! (`erts_internal:spawn_request/4` + `dist_spawn_request/4` -- `reply` /
 //! `reply_tag` / `{monitor, [{tag, _}]}`), records the initiator-side reply state
-//! (`ProcessTable::dist_spawn_reply_state`), and threads it through the inbound
+//! (the requester's cold process state), and threads it through the inbound
 //! `DOP_SPAWN_REPLY` handlers in `dreamvm-sched` + `dreamvm-distribution` (honour
 //! the custom reply/DOWN tags + suppress the success reply under `error_only`).
 //! The two `spawn_request_*` assertions below are the irreducible reproduction;

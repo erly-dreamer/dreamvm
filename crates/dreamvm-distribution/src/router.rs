@@ -2127,8 +2127,8 @@ pub fn apply_events_to_table(
                 // custom DOWN tag. The `rpc`/`erpc` timeout path abandons the
                 // request so the timed-out reply never reaches the caller.
                 // Mirrors the live `apply_dist_events` path in `dreamvm-sched`.
-                if table.dist_spawn_abandoned.remove(request_id.inner()) {
-                    table.dist_spawn_reply_state.remove(request_id.inner());
+                if table.take_dist_spawn_abandoned(&key, request_id.inner()) {
+                    table.take_dist_spawn_reply_state(&key, request_id.inner());
                     continue;
                 }
 
@@ -2136,7 +2136,7 @@ pub fn apply_events_to_table(
                 // tag + reply-mode flags + monitor DOWN tag), keyed by the spawn
                 // ref. Absent -> OTP defaults. Mirrors the live `apply_dist_events`
                 // path in `dreamvm-sched`.
-                let reply_state = table.dist_spawn_reply_state.remove(request_id.inner());
+                let reply_state = table.take_dist_spawn_reply_state(&key, request_id.inner());
 
                 // Install the initiator's local origin monitor on a successful
                 // spawn whose reply confirmed the monitor (mirrors the live
@@ -6977,8 +6977,8 @@ mod tests {
     //
     // The cluster-form blocker fix: `dist_spawn_request/4` records the reply
     // tag, `{reply, Mode}` flags, and `{monitor, [{tag, T}]}` DOWN tag in
-    // `dist_spawn_reply_state` keyed by the spawn ref; the inbound DOP_SPAWN_REPLY
-    // handler consumes it. Without this the reply was always a default-tagged
+    // process-owned reply state keyed by the spawn ref; the inbound
+    // DOP_SPAWN_REPLY handler consumes it. Without this the reply was always a default-tagged
     // `{spawn_reply, Ref, ok, Pid}` -- so erpc:multicall (which selective-receives
     // only the custom `{T, ReqId, ...}` tag, with `{reply, error_only}` expecting
     // NO success reply) blocked forever. OTP `handle_dist_spawn_reply`
@@ -6999,7 +6999,8 @@ mod tests {
         let spawn_ref = make_erl_ref(21);
 
         // The BIF would have recorded: error_only -> no_smsg, default tag.
-        table.dist_spawn_reply_state.insert(
+        table.record_dist_spawn_reply_state(
+            &initiator,
             spawn_ref.clone(),
             DistSpawnReplyState {
                 reply_tag: off(dreamvm_term::Term::atom_indexed(
@@ -7032,7 +7033,7 @@ mod tests {
         );
         // The state entry is consumed.
         assert!(
-            !table.dist_spawn_reply_state.contains_key(&spawn_ref),
+            !table.has_dist_spawn_reply_state(&initiator, &spawn_ref),
             "the reply state must be removed once the reply is handled"
         );
     }
@@ -7054,7 +7055,8 @@ mod tests {
         let spawn_ref = make_erl_ref(22);
         let mytag = dreamvm_term::Term::atom_indexed(at.intern("mytag").unwrap());
 
-        table.dist_spawn_reply_state.insert(
+        table.record_dist_spawn_reply_state(
+            &initiator,
             spawn_ref.clone(),
             DistSpawnReplyState {
                 reply_tag: off(mytag.clone()),

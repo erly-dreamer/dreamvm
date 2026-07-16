@@ -7753,7 +7753,7 @@ fn bif_erts_internal_dist_spawn_request_4(
     //   * `{monitor, [{tag, T}]}` -> the custom DOWN tag for the origin monitor.
     //
     // Only `link`/`monitor` ride the wire; `reply`/`reply_tag`/`monitor_tag` are
-    // purely local concerns recorded in `dist_spawn_reply_state` (mirroring OTP's
+    // purely local concerns recorded on the requesting process (mirroring OTP's
     // pending monitor `tag` / `monitor_tag` / `monitor_oflags`) and consumed by
     // the inbound `DOP_SPAWN_REPLY` handlers.
     let mut has_link = false;
@@ -7845,28 +7845,23 @@ fn bif_erts_internal_dist_spawn_request_4(
         };
     }
 
-    // Record the initiator-side reply state keyed by the spawn ref. The inbound
-    // `DOP_SPAWN_REPLY` handler looks this up to honour the reply mode + custom
-    // tags. Detach the `Term` tags off-heap (retained across the round trip, the
-    // same C4 ownership-boundary discipline as `monitor_tags`).
-    if no_smsg
-        || no_emsg
-        || monitor_tag.is_some()
-        || !matches!(reply_tag.view(), ReprView::Atom(a) if a.atom().as_str() == "spawn_reply")
-    {
-        let reply_tag_off = dreamvm_term::OffHeapTerm::detach(&reply_tag);
-        let monitor_tag_off = monitor_tag.as_ref().map(dreamvm_term::OffHeapTerm::detach);
-        table.dist_spawn_reply_state.insert(
-            request_ref.clone(),
-            dreamvm_process::DistSpawnReplyState {
-                reply_tag: reply_tag_off,
-                no_smsg,
-                no_emsg,
-                monitor: has_monitor,
-                monitor_tag: monitor_tag_off,
-            },
-        );
-    }
+    // Record every outstanding request on the initiating process. Even the
+    // default reply policy needs an ownership marker so
+    // `spawn_request_abandon/1` remains exact if the requester migrates after
+    // the daemon drained its scheduler-local outbound queue. OTP represents
+    // this as a pending monitor in the requester's own monitor tree.
+    let recorded = table.record_dist_spawn_reply_state(
+        &caller_erl,
+        request_ref.clone(),
+        dreamvm_process::DistSpawnReplyState {
+            reply_tag: dreamvm_term::OffHeapTerm::detach(&reply_tag),
+            no_smsg,
+            no_emsg,
+            monitor: has_monitor,
+            monitor_tag: monitor_tag.as_ref().map(dreamvm_term::OffHeapTerm::detach),
+        },
+    );
+    debug_assert!(recorded, "the wants_process caller must remain resident");
 
     // Queue the pending spawn request.
     table
@@ -7938,13 +7933,13 @@ fn bif_erts_internal_dist_spawn_request_4(
 /// without this BIF every `rpc`/`erpc` timeout raised `error:undefined` instead
 /// of `{badrpc, timeout}` / `error:{erpc, timeout}`.
 ///
-/// DREAM tracks an outstanding remote request by the initiator-side reply state
-/// (`dist_spawn_reply_state`, recorded for non-default reply configs -- which
-/// the `{reply, error_only}` `erpc` path always is), the as-yet-unflushed
+/// DREAM tracks an outstanding remote request by process-owned initiator reply
+/// state (recorded for every connected request), the as-yet-unflushed
 /// `pending_dist_spawn_requests` entry, or the origin monitor the confirming
 /// reply would key on. Abandoning removes the reply state and any not-yet-sent
-/// pending request, and marks the ref in `dist_spawn_abandoned` so the inbound
-/// `DOP_SPAWN_REPLY` handlers drop the reply with no side effect.
+/// pending request, and leaves a process-owned abandonment marker so the inbound
+/// `DOP_SPAWN_REPLY` handlers drop the reply with no side effect. Both pieces
+/// follow scheduler migration and disappear on requester exit.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `spawn_request_abandon/1`
 /// (~11451 doc, 11497 stub); `erts/emulator/beam/dist.c`
@@ -7972,15 +7967,16 @@ fn bif_spawn_request_abandon_1(
     let caller_erl = caller.inner().clone();
 
     // An outstanding request from this caller is evidenced by ANY of:
-    //   * the initiator-side reply state keyed on the ref (the `{reply,
-    //     error_only}` erpc/rpc path always records it);
+    //   * the process-owned initiator-side reply state keyed on the ref;
     //   * an unflushed `pending_dist_spawn_requests` entry this caller queued
     //     (abandon arrived before the daemon drained the queue);
     //   * the origin monitor `monitors_out[ref]` (installed by the confirming
     //     reply for the `monitor` option) -- present means a reply already
     //     landed, so NOT outstanding for the message-suppression sense, but the
     //     caller still owns the monitor and OTP removes it on abandon.
-    let had_reply_state = table.dist_spawn_reply_state.remove(&req_ref).is_some();
+    let had_reply_state = table
+        .take_dist_spawn_reply_state(&caller_erl, &req_ref)
+        .is_some();
 
     let had_pending = {
         let before = table.pending_dist_spawn_requests.len();
@@ -8024,7 +8020,7 @@ fn bif_spawn_request_abandon_1(
         // Mark the ref so a late `DOP_SPAWN_REPLY` is dropped with no message /
         // monitor side effect on the caller. Harmless if no reply ever arrives
         // (the set entry simply persists; the ref is unique and never reused).
-        table.dist_spawn_abandoned.insert(req_ref);
+        table.mark_dist_spawn_abandoned(&caller_erl, req_ref);
         Ok(cached_atom!("true"))
     } else {
         Ok(cached_atom!("false"))
@@ -12752,7 +12748,8 @@ mod tests {
         let ref_term = Term::reference(Ref::new(r.clone()));
 
         // Mimic the dist_spawn_request `{reply, error_only}` record.
-        pt.dist_spawn_reply_state.insert(
+        pt.record_dist_spawn_reply_state(
+            caller.inner(),
             r.clone(),
             dreamvm_process::DistSpawnReplyState {
                 reply_tag: dreamvm_term::OffHeapTerm::detach(&cached_atom!("spawn_reply")),
@@ -12769,11 +12766,11 @@ mod tests {
             "abandon of an outstanding request must return true, got {result:?}"
         );
         assert!(
-            !pt.dist_spawn_reply_state.contains_key(&r),
+            !pt.has_dist_spawn_reply_state(caller.inner(), &r),
             "abandon must drop the initiator reply state"
         );
         assert!(
-            pt.dist_spawn_abandoned.contains(&r),
+            pt.has_dist_spawn_abandoned(caller.inner(), &r),
             "abandon must mark the ref so a late SPAWN_REPLY is suppressed"
         );
     }
@@ -18015,8 +18012,9 @@ mod tests {
         };
 
         let state = pt
-            .dist_spawn_reply_state
-            .get(&req_ref)
+            .get(caller.inner())
+            .and_then(dreamvm_process::Process::rare_opt)
+            .and_then(|rare| rare.dist_spawn_reply_state.get(&req_ref))
             .expect("the initiator reply state must be recorded keyed by the spawn ref");
         assert!(
             is_atom_named(&state.reply_tag, "mytag"),

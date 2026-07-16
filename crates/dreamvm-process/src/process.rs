@@ -2537,6 +2537,20 @@ pub struct ProcessRareState {
     /// `name_monitors_out`.
     pub name_monitors_out: HashMap<ErlRef, (AtomIndex, AtomIndex)>,
 
+    /// Outstanding distributed-spawn requests initiated by this process.
+    ///
+    /// OTP stores the same state as pending `ERTS_MON_TYPE_DIST_PROC` entries
+    /// in the requester's monitor tree. Keeping it in the process's cold state
+    /// makes ownership explicit: migration carries it with the requester and
+    /// process teardown drops it without a VM-wide registry walk. The map is
+    /// materialised only for a process that uses distributed spawn.
+    pub dist_spawn_reply_state: HashMap<ErlRef, crate::table::DistSpawnReplyState>,
+
+    /// Distributed-spawn refs this process abandoned while a wire reply could
+    /// still arrive. A late reply consumes the marker without delivering a
+    /// message or installing the requested monitor.
+    pub dist_spawn_abandoned: HashSet<ErlRef>,
+
     /// Monitors other processes placed on this process. Keyed by the monitor
     /// ref; walked on exit to deliver DOWN. Hoisted twin of the former inline
     /// `monitors_in`.
