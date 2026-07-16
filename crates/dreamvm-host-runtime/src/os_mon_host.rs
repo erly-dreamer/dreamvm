@@ -125,8 +125,7 @@ fn disk_interval_ms(term: &EtfTerm) -> Option<u64> {
 }
 
 fn dream_to_etf(term: DreamTerm) -> EtfTerm {
-    dreamvm_etf::dream_to_etf_unindexed(&term)
-        .expect("os_mon reader results contain ETF-compatible terms")
+    dreamvm_etf::dream_to_etf(&term).expect("os_mon reader results contain ETF-compatible terms")
 }
 
 fn normal() -> EtfTerm {

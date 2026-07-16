@@ -781,7 +781,6 @@ impl PeerConnection {
                                             &entry.child,
                                             &reason,
                                             local_id.as_ref(),
-                                            atom_table,
                                         )
                                         .await?;
                                     }
@@ -1412,9 +1411,8 @@ impl PeerConnection {
         child: &ErlPid,
         reason: &Term,
         local_id: Option<&LocalNodeIdentity>,
-        atom_table: &Arc<AtomTable>,
     ) -> Result<(), DistError> {
-        let reason = resolve_local(dream_to_etf(reason, atom_table)?, local_id);
+        let reason = resolve_local(dream_to_etf(reason)?, local_id);
         self.dist_links.remove(requester, child);
         self.conn
             .send(DistMessage::Exit {
@@ -1444,10 +1442,9 @@ impl PeerConnection {
         to: &ErlPid,
         reason: &Term,
         local_id: Option<&LocalNodeIdentity>,
-        atom_table: &Arc<AtomTable>,
     ) -> Result<(), DistError> {
         let wire_from = resolve_local_pid(from.clone(), local_id);
-        let reason_etf = resolve_local(dream_to_etf(reason, atom_table)?, local_id);
+        let reason_etf = resolve_local(dream_to_etf(reason)?, local_id);
         self.conn
             .send(DistMessage::Exit2 {
                 from: wire_from,
@@ -1492,13 +1489,12 @@ impl PeerConnection {
         reason: &Term,
         priority: bool,
         local_id: Option<&LocalNodeIdentity>,
-        atom_table: &Arc<AtomTable>,
     ) -> Result<bool, DistError> {
         if !self.negotiated_flags.contains(DFlag::AltactSig) {
             return Ok(false);
         }
         let wire_from = resolve_local_pid(from.clone(), local_id);
-        let reason_etf = resolve_local(dream_to_etf(reason, atom_table)?, local_id);
+        let reason_etf = resolve_local(dream_to_etf(reason)?, local_id);
         self.conn
             .send(DistMessage::AltactSigSend {
                 from: wire_from,
@@ -1686,10 +1682,9 @@ impl PeerConnection {
         msg: &OffHeapTerm,
         from: Option<&DreamPid>,
         local_id: Option<&LocalNodeIdentity>,
-        atom_table: &Arc<AtomTable>,
         trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), DistError> {
-        let etf_msg = resolve_local(dream_to_etf(msg.as_term(), atom_table)?, local_id);
+        let etf_msg = resolve_local(dream_to_etf(msg.as_term())?, local_id);
         crate::router::trace_pg_payload(&etf_msg, "send_term", to.node().as_str(), to.id());
 
         // Serialize the trace token as a DREAM Term 5-tuple, then convert to ETF.
@@ -1700,8 +1695,7 @@ impl PeerConnection {
         //
         // OTP: `seq_trace_update_serial` sets `SEQ_TRACE_TOKEN_SENDER(p) = p->common.id`
         // before building the control tuple (`dist.c:1611-1615`).
-        let etf_token =
-            trace_token.and_then(|token| dream_to_etf(token.as_term(), atom_table).ok());
+        let etf_token = trace_token.and_then(|token| dream_to_etf(token.as_term()).ok());
 
         let dist_msg = if self.negotiated_flags.contains(DFlag::SendSender)
             && let Some(from_pid) = from
@@ -1801,10 +1795,9 @@ impl PeerConnection {
         from: &DreamPid,
         msg: &OffHeapTerm,
         local_id: Option<&LocalNodeIdentity>,
-        atom_table: &Arc<AtomTable>,
         trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), DistError> {
-        let etf_msg = resolve_local(dream_to_etf(msg, atom_table)?, local_id);
+        let etf_msg = resolve_local(dream_to_etf(msg)?, local_id);
         crate::router::trace_pg_payload(&etf_msg, "send_reg", to_name, 0);
         let name_atom: erly_symbols::Atom = to_name.parse().map_err(|_| {
             DistError::Connection(erly_erldist_tokio::DistTokioError::PeerNotRegistered {
@@ -1819,8 +1812,7 @@ impl PeerConnection {
         //
         // OTP: `dist.c:1669-1673` (`erts_dsig_send_reg_msg`): when `send_token`,
         // emits `{DOP_REG_SEND_TT, sender, am_Empty, remote, token}`.
-        let etf_token =
-            trace_token.and_then(|token| dream_to_etf(token.as_term(), atom_table).ok());
+        let etf_token = trace_token.and_then(|token| dream_to_etf(token.as_term()).ok());
 
         // `+zdbbl` back-pressure on the registered-name send path: same model as
         // `send_term` -- accumulating producer for plaintext (park on the busy
@@ -1948,7 +1940,6 @@ impl PeerConnection {
         link: bool,
         monitor: bool,
         local_id: Option<&LocalNodeIdentity>,
-        atom_table: &Arc<AtomTable>,
     ) -> Result<bool, DistError> {
         if !self.negotiated_flags.contains(DFlag::Spawn) {
             return Ok(false);
@@ -1965,7 +1956,7 @@ impl PeerConnection {
             })
         })?;
 
-        let etf_args = resolve_local(dream_to_etf(args, atom_table)?, local_id);
+        let etf_args = resolve_local(dream_to_etf(args)?, local_id);
         let from_resolved = resolve_local_pid(from.clone(), local_id);
         let gl_resolved = resolve_local_pid(group_leader.clone(), local_id);
 
@@ -2041,7 +2032,6 @@ impl PeerConnection {
         msg: &OffHeapTerm,
         from: &DreamPid,
         local_id: Option<&LocalNodeIdentity>,
-        atom_table: &Arc<AtomTable>,
         priority: bool,
     ) -> Result<bool, DistError> {
         // Choose the wire form BEFORE any encode work: a peer that negotiated
@@ -2051,7 +2041,7 @@ impl PeerConnection {
             return Ok(false);
         }
 
-        let etf_msg = resolve_local(dream_to_etf(msg.as_term(), atom_table)?, local_id);
+        let etf_msg = resolve_local(dream_to_etf(msg.as_term())?, local_id);
         let from_resolved = resolve_local_pid(from.inner().clone(), local_id);
 
         let wire = match form {
@@ -2576,14 +2566,12 @@ impl DistClient {
                 name: to.node().as_str().to_owned(),
             })
         })?;
-        let atom_table = Arc::clone(&self.atom_table);
-
         let peer = self
             .connections
             .get_mut(&node)
             .ok_or_else(|| DistError::NoConnection { node: node.clone() })?;
 
-        peer.send_term(to, msg, from, None, &atom_table, None).await
+        peer.send_term(to, msg, from, None, None).await
     }
 
     /// Poll all active connections for incoming messages and route them.
@@ -3043,17 +3031,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let atom_table = Arc::new(AtomTable::default());
         let abandoned = Term::atom("abandoned".parse().unwrap());
-        peer.send_spawn_link_exit(
-            &requester,
-            &abandoned_child,
-            &abandoned,
-            Some(&local_id),
-            &atom_table,
-        )
-        .await
-        .unwrap();
+        peer.send_spawn_link_exit(&requester, &abandoned_child, &abandoned, Some(&local_id))
+            .await
+            .unwrap();
 
         let mut messages = Vec::new();
         for _ in 0..8 {
@@ -3216,7 +3197,6 @@ mod tests {
         use dreamvm_term::Ref as DreamRef;
 
         let (mut peer, mut server_connection) = connected_test_peer().await;
-        let atoms = Arc::new(AtomTable::default());
         let local_identity =
             LocalNodeIdentity::new(&NodeName::parse("client@127.0.0.1").unwrap(), 1);
         let canonical_node: Atom = "client@127.0.0.1".parse().unwrap();
@@ -3238,7 +3218,6 @@ mod tests {
             &OffHeapTerm::detach(&Term::reference(DreamRef::new(canonical_ref.clone()))),
             None,
             Some(&local_identity),
-            &atoms,
             None,
         )
         .await

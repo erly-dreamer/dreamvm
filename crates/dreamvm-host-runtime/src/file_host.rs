@@ -729,13 +729,13 @@ fn serve_gen_call(
     tx: &mut DreamSubstrateTx,
     lifecycle_tx: &StdSender<DeviceLifecycle>,
     process_admission: &dreamvm_process::ProcessAdmissionHandle,
-    atom_table: &AtomTable,
+    _atom_table: &AtomTable,
     dream_term: &DreamTerm,
 ) {
     // Convert the DREAM mailbox term to erly's etf::Term, then decode the
     // '$gen_call' envelope. A term that does not convert, or is not a gen_call
     // shape, is dropped (the host's gen_server default clause).
-    let Ok(etf_term) = dream_to_etf(dream_term, atom_table) else {
+    let Ok(etf_term) = dream_to_etf(dream_term) else {
         return;
     };
     let Some(envelope) = GenCallEnvelope::try_from_term(&etf_term) else {
@@ -772,7 +772,7 @@ fn serve_device_message(
     tx: &mut DreamSubstrateTx,
     lifecycle_tx: &StdSender<DeviceLifecycle>,
     process_admission: &dreamvm_process::ProcessAdmissionHandle,
-    atom_table: &AtomTable,
+    _atom_table: &AtomTable,
     device_pid: &ErlPid,
     dream_term: &DreamTerm,
 ) {
@@ -780,7 +780,7 @@ fn serve_device_message(
     // (`{io_request, From, ReplyAs, Req}` / `{file_request, ...}`). Convert to
     // etf and lift to a Message event; a non-convertible term is dropped (the
     // device's server_loop catch-all).
-    let Ok(etf_term) = dream_to_etf(dream_term, atom_table) else {
+    let Ok(etf_term) = dream_to_etf(dream_term) else {
         return;
     };
     let mut obs = DeviceObservingTx {

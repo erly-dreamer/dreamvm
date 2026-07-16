@@ -265,7 +265,7 @@ async fn drive(
         // Convert the DREAM mailbox term to erly's etf::Term. A term that does
         // not convert is dropped (the host's gen_server default clause: an
         // undecodable info message gets no reply).
-        let Ok(etf_term) = dream_to_etf(dream_term.as_term(), &atom_table) else {
+        let Ok(etf_term) = dream_to_etf(dream_term.as_term()) else {
             continue;
         };
 

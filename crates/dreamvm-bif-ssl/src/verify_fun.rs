@@ -59,7 +59,7 @@
 
 use std::sync::Arc;
 
-use dreamvm_etf::dream_to_etf_unindexed;
+use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::NativeCallbackHandle;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -439,7 +439,7 @@ fn interpret_outcome(outcome: EtfTerm, event: &VerifyEvent) -> Result<EtfTerm, V
 fn otp_cert_etf(der: &[u8]) -> Result<EtfTerm, String> {
     let term = dreamvm_bif_crypto::decode_otp_certificate_deep(der)
         .map_err(|_| "OTPCertificate decode failed".to_string())?;
-    dream_to_etf_unindexed(&term).map_err(|e| format!("OTPCertificate ETF encode failed: {e}"))
+    dream_to_etf(&term).map_err(|e| format!("OTPCertificate ETF encode failed: {e}"))
 }
 
 /// Map a rustls certificate-verification error onto the OTP `{bad_cert, Reason}`

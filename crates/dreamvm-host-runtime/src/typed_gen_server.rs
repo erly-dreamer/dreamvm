@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_etf::{dream_to_etf_for_format, dream_to_etf_unindexed};
+use dreamvm_etf::{dream_to_etf, dream_to_etf_for_format};
 use dreamvm_messaging::{IntoDest, ProcessEffectError, ReplyTo, Request};
 use dreamvm_nif::{ConvError, Decode, Encode, Inspect, OwnedTerm, TermRef, encode_owned_to_term};
 #[cfg(feature = "beam")]
@@ -814,8 +814,8 @@ impl<T: TypedGenServer> GenServer for TypedAdapter<T> {
                     .map(Inspect::inspect)
                     .unwrap_or_else(|| DreamTerm::atom(Atom::known("$opaque")));
                 let ok_tuple = DreamTerm::tuple(vec![DreamTerm::atom(Atom::known("ok")), rendered]);
-                let reply_term = dream_to_etf_unindexed(&ok_tuple)
-                    .unwrap_or_else(|_| dream_to_etf_for_format(&ok_tuple));
+                let reply_term =
+                    dream_to_etf(&ok_tuple).unwrap_or_else(|_| dream_to_etf_for_format(&ok_tuple));
                 SysReply::Reply { reply_term, state }
             }
             // Unsupported sys commands retain the raw host's ignore behavior.
@@ -841,7 +841,7 @@ impl<T: TypedHibernate> Hibernate for TypedAdapter<T> {
                 reply_router: dormant.reply_router,
             })
             .map_err(|reason| {
-                dream_to_etf_unindexed(reason.borrow().raw())
+                dream_to_etf(reason.borrow().raw())
                     .unwrap_or_else(|_| dream_to_etf_for_format(reason.borrow().raw()))
             })
     }

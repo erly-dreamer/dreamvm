@@ -528,9 +528,6 @@ impl PgOutboundEvents {
 pub struct SupervisedPgHost {
     handle: PgHostHandle,
     pending: PendingMessageTracker,
-    /// Atom table for converting an inbound REG_SEND DREAM term to ETF before
-    /// feeding it into the host's peer-broadcast state machine.
-    atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
 }
 
 impl SupervisedPgHost {
@@ -543,17 +540,10 @@ impl SupervisedPgHost {
     /// an inbound REG_SEND to the scope name lands in this process's mailbox and
     /// its `RustProcess` implementation forwards the message to the host.
     ///
-    /// `atom_table` must be the VM's shared atom table (the same one the node
-    /// coordinator's router converts inbound terms against), so the inbound
-    /// DREAM term -> ETF conversion sees the same interned atoms.
-    pub fn new(
-        handle: PgHostHandle,
-        atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
-    ) -> Self {
+    pub fn new(handle: PgHostHandle) -> Self {
         Self {
             handle,
             pending: PendingMessageTracker::new(),
-            atom_table,
         }
     }
 
@@ -597,7 +587,7 @@ impl dreamvm_rust_process::RustProcess for SupervisedPgHost {
     fn handle_message(&mut self, msg: Term) -> Vec<Term> {
         // A term the converter cannot represent is not a pg protocol message;
         // dropping it is correct (the host would reject it anyway).
-        if let Ok(etf) = dreamvm_distribution::term_conv::dream_to_etf(&msg, &self.atom_table) {
+        if let Ok(etf) = dreamvm_distribution::term_conv::dream_to_etf(&msg) {
             let _ = self.handle.tracked_peer_message(self.pending.track(etf));
         }
         Vec::new()

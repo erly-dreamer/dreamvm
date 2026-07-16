@@ -891,8 +891,8 @@ fn build_verify_fun_driver(
         return Err(());
     }
     let handle = dreamvm_node_substrate::current_native_callback_handle().ok_or(())?;
-    let fun_etf = dreamvm_etf::dream_to_etf_unindexed(&fun).map_err(|_| ())?;
-    let init_etf = dreamvm_etf::dream_to_etf_unindexed(&init_state).map_err(|_| ())?;
+    let fun_etf = dreamvm_etf::dream_to_etf(&fun).map_err(|_| ())?;
+    let init_etf = dreamvm_etf::dream_to_etf(&init_state).map_err(|_| ())?;
     let invoker = Arc::new(crate::verify_fun::HandleInvoker::new(handle, fun_etf));
     Ok(Some(Arc::new(crate::verify_fun::VerifyFunDriver::new(
         invoker, init_etf, arity,
@@ -2525,7 +2525,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
             // encode is a bad option. The default cert built below (from the
             // listener's certfile/keyfile) is the fun's `undefined` / no-SNI
             // fallback; the SniFunState is attached at listener construction.
-            match dreamvm_etf::dream_to_etf_unindexed(&fun) {
+            match dreamvm_etf::dream_to_etf(&fun) {
                 Ok(etf) => Some(etf),
                 Err(_) => return Ok(options_error(Term::atom(atom_sni_fun()))),
             }

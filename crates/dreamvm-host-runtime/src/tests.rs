@@ -701,7 +701,7 @@ fn handle_message_forwards_inbound_term_into_host() {
     // Intern the atoms the inbound term carries so ETF<->DREAM round-trips
     // through the shared table (the router interns these on the real path).
     let bif_handle = handle.clone();
-    let mut process = SupervisedPgHost::new(handle, Arc::clone(&atom_table));
+    let mut process = SupervisedPgHost::new(handle);
 
     let peer = peer_pid("dream2@127.0.0.1", 20);
     let member = peer_pid("dream2@127.0.0.1", 21);
@@ -764,7 +764,7 @@ fn supervised_host_lifecycle_owns_the_task() {
     let atom_table = Arc::new(AtomTable::new(64));
     let mut table = ProcessTable::new(Arc::clone(&atom_table));
 
-    let supervised = SupervisedPgHost::new(handle, Arc::clone(&atom_table));
+    let supervised = SupervisedPgHost::new(handle);
     // The handle a BIF (C7) would hold, kept alive past the process exit so the
     // test can observe the task winding down. The Shutdown is what stops the
     // task; an outstanding handle clone does not keep it running.

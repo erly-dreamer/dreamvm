@@ -133,7 +133,7 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
     // The supervised host process: registered under the scope name so inbound
     // REG_SENDs to the scope resolve to it, and driven each cycle to feed terms
     // into the host. Its drive handle is held by the PgNode.
-    let supervised = SupervisedPgHost::new(handle.clone(), Arc::clone(&atom_table));
+    let supervised = SupervisedPgHost::new(handle.clone());
     let (host_pid, host_drive) = spawn_rust_process(
         supervised,
         dreamvm_process::SpawnOpts::default(),

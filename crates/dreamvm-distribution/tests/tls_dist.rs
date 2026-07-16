@@ -154,7 +154,7 @@ async fn tls_mutual_auth_roundtrip() {
     // `router::route_message` path a plaintext peer uses.
     let msg = Term::int(4242);
     let msg = dreamvm_term::OffHeapTerm::detach(&msg);
-    peer.send_term(&target_pid, &msg, None, None, &atom_table, None)
+    peer.send_term(&target_pid, &msg, None, None, None)
         .await
         .expect("initiator TLS SEND must flush");
 
@@ -365,7 +365,7 @@ async fn tls_busy_dist_port_parks_then_resumes() {
     // send (`write_all`) would DEADLOCK on the full socket; the accumulating
     // rustls path returns immediately having recorded the park.
     let send_start = Instant::now();
-    peer.send_term(&target, &big, Some(&sender), None, &atom_table, None)
+    peer.send_term(&target, &big, Some(&sender), None, None)
         .await
         .expect("oversized TLS send to a stalled peer must not error OR block");
     let send_elapsed = send_start.elapsed();

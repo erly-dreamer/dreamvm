@@ -96,7 +96,7 @@ fn inbound_reg_send_to_scope_reaches_handle_peer_message() {
         .expect("enable_peer_broadcast");
     let bif_handle = handle.clone();
 
-    let supervised = SupervisedPgHost::new(handle, Arc::clone(&atom_table));
+    let supervised = SupervisedPgHost::new(handle);
     let (host_pid, mut host) = spawn_rust_process(
         supervised,
         dreamvm_process::SpawnOpts::default(),

@@ -3596,10 +3596,10 @@ impl Scheduler {
         // storage in the route. Encode before consuming the VM terms for the
         // `enabled/3` args below.
         let (Ok(state_etf), Ok(tag_etf), Ok(term_etf), Ok(opts_etf)) = (
-            dreamvm_etf::dream_to_etf_unindexed(&state),
-            dreamvm_etf::dream_to_etf_unindexed(&tag),
-            dreamvm_etf::dream_to_etf_unindexed(&term),
-            dreamvm_etf::dream_to_etf_unindexed(&opts),
+            dreamvm_etf::dream_to_etf(&state),
+            dreamvm_etf::dream_to_etf(&tag),
+            dreamvm_etf::dream_to_etf(&term),
+            dreamvm_etf::dream_to_etf(&opts),
         ) else {
             return;
         };
@@ -3712,7 +3712,7 @@ impl Scheduler {
                 self.deliver_apply_result(device_pid, token, result);
             }
             crate::io::ApplyResultRoute::Native { reply } => {
-                match dreamvm_etf::dream_to_etf_unindexed(&result) {
+                match dreamvm_etf::dream_to_etf(&result) {
                     Ok(etf) => {
                         let _ = reply.send(etf);
                     }

@@ -131,7 +131,7 @@ pub fn raw_native_gen_server_init<G: crate::raw_gen_server::GenServer>(
     init_args: OffHeapTerm,
     runtime: &Handle,
 ) -> Result<ErlPid, NativeChildStartError> {
-    let init_args = dreamvm_etf::dream_to_etf_unindexed(init_args.as_term()).map_err(|error| {
+    let init_args = dreamvm_etf::dream_to_etf(init_args.as_term()).map_err(|error| {
         text_start_error(format!(
             "gen_server init argument cannot be represented as ETF: {error}"
         ))
@@ -288,7 +288,7 @@ pub fn spawn_native_fiber<F: NativeFiber>(
     init_args: OffHeapTerm,
     _runtime: &Handle,
 ) -> Result<NativeChildStart, NativeChildStartError> {
-    let init_args = dreamvm_etf::dream_to_etf_unindexed(init_args.as_term()).map_err(|error| {
+    let init_args = dreamvm_etf::dream_to_etf(init_args.as_term()).map_err(|error| {
         text_start_error(format!(
             "fiber init argument cannot be represented as ETF: {error}"
         ))

@@ -910,7 +910,6 @@ async fn dream_emits_seq_trace_token_on_remote_send() {
             &message,
             Some(&from),
             None, // local_id: non-registered local node -> nonode@nohost shapes (fine for this assertion)
-            &atom_table,
             Some(&token),
         )
         .await

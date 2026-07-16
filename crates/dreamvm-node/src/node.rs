@@ -1081,7 +1081,6 @@ impl DreamNode {
         msg: &OffHeapTerm,
         from: &DreamPid,
     ) -> Result<(), NodeCoordError> {
-        let atom_table = Arc::clone(&self.atom_table);
         let local_id = self.local_identity();
         let peer = self
             .pool
@@ -1090,7 +1089,7 @@ impl DreamNode {
                 peer: peer_node.clone(),
             })?;
         peer.conn
-            .send_reg(scope_name, from, msg, local_id.as_ref(), &atom_table, None)
+            .send_reg(scope_name, from, msg, local_id.as_ref(), None)
             .await
             .map_err(Into::into)
     }
@@ -2476,7 +2475,6 @@ impl DreamNode {
         monitor: bool,
     ) -> Result<bool, NodeCoordError> {
         let local_id = self.local_identity();
-        let atom_table = Arc::clone(&self.atom_table);
         if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn
                 .send_spawn_request(
@@ -2490,7 +2488,6 @@ impl DreamNode {
                     link,
                     monitor,
                     local_id.as_ref(),
-                    &atom_table,
                 )
                 .await
                 .map_err(NodeCoordError::Transport)
@@ -2601,12 +2598,11 @@ impl DreamNode {
         reason: &Term,
     ) -> Result<bool, NodeCoordError> {
         let local_id = self.local_identity();
-        let atom_table = Arc::clone(&self.atom_table);
         let Some(peer) = self.pool.get_mut(peer_node) else {
             return Ok(false);
         };
         peer.conn
-            .send_spawn_link_exit(requester, child, reason, local_id.as_ref(), &atom_table)
+            .send_spawn_link_exit(requester, child, reason, local_id.as_ref())
             .await
             .map_err(NodeCoordError::Transport)?;
         Ok(true)
@@ -2629,10 +2625,9 @@ impl DreamNode {
         reason: &Term,
     ) -> Result<bool, NodeCoordError> {
         let local_id = self.local_identity();
-        let atom_table = Arc::clone(&self.atom_table);
         if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn
-                .send_exit2(from, to, reason, local_id.as_ref(), &atom_table)
+                .send_exit2(from, to, reason, local_id.as_ref())
                 .await
                 .map_err(NodeCoordError::Transport)?;
             Ok(true)
@@ -2659,17 +2654,9 @@ impl DreamNode {
         priority: bool,
     ) -> Result<bool, NodeCoordError> {
         let local_id = self.local_identity();
-        let atom_table = Arc::clone(&self.atom_table);
         if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn
-                .send_exit2_alias(
-                    from,
-                    alias,
-                    reason,
-                    priority,
-                    local_id.as_ref(),
-                    &atom_table,
-                )
+                .send_exit2_alias(from, alias, reason, priority, local_id.as_ref())
                 .await
                 .map_err(NodeCoordError::Transport)
         } else {
@@ -3000,7 +2987,6 @@ impl DreamNode {
                 reason: error.to_string(),
             }
         })?;
-        let atom_table = Arc::clone(&self.atom_table);
         let local_id = self.local_identity();
         let peer = self
             .pool
@@ -3010,7 +2996,7 @@ impl DreamNode {
             })?;
 
         peer.conn
-            .send_term(to, msg, from, local_id.as_ref(), &atom_table, trace_token)
+            .send_term(to, msg, from, local_id.as_ref(), trace_token)
             .await
             .map_err(Into::into)
     }
@@ -3043,12 +3029,11 @@ impl DreamNode {
         msg: &OffHeapTerm,
         from: &DreamPid,
     ) -> Result<usize, NodeCoordError> {
-        let atom_table = Arc::clone(&self.atom_table);
         let local_id = self.local_identity();
         let mut sent = 0usize;
         for peer in self.pool.values_mut() {
             peer.conn
-                .send_reg(to_name, from, msg, local_id.as_ref(), &atom_table, None)
+                .send_reg(to_name, from, msg, local_id.as_ref(), None)
                 .await?;
             sent += 1;
         }
@@ -3071,7 +3056,6 @@ impl DreamNode {
         msg: &OffHeapTerm,
         from: &DreamPid,
     ) -> Result<(), NodeCoordError> {
-        let atom_table = Arc::clone(&self.atom_table);
         let local_id = self.local_identity();
         let peer = self
             .pool
@@ -3080,7 +3064,7 @@ impl DreamNode {
                 peer: peer_node.to_owned(),
             })?;
         peer.conn
-            .send_reg(to_name, from, msg, local_id.as_ref(), &atom_table, None)
+            .send_reg(to_name, from, msg, local_id.as_ref(), None)
             .await
             .map_err(Into::into)
     }
@@ -3120,7 +3104,6 @@ impl DreamNode {
                 reason: error.to_string(),
             }
         })?;
-        let atom_table = Arc::clone(&self.atom_table);
         let local_id = self.local_identity();
         let peer = self
             .pool
@@ -3129,7 +3112,7 @@ impl DreamNode {
                 peer: peer_name.clone(),
             })?;
         peer.conn
-            .send_alias(alias, msg, from, local_id.as_ref(), &atom_table, priority)
+            .send_alias(alias, msg, from, local_id.as_ref(), priority)
             .await
             .map_err(Into::into)
     }
@@ -3292,7 +3275,7 @@ impl DreamNode {
         // Capture the reason as ETF before `exit_process` consumes it; the
         // reverse DOP_EXIT / DOP_MONITOR_P_EXIT carry the same reason term.
         let reason_term = reason.term_clone(&self.atom_table);
-        let reason_etf = dream_to_etf(&reason_term, &self.atom_table)?;
+        let reason_etf = dream_to_etf(&reason_term)?;
         let local_id = self.local_identity();
 
         // Local half: link/monitor propagation to local processes, name
@@ -3403,7 +3386,7 @@ impl DreamNode {
         pid: &ErlPid,
         reason: &Term,
     ) -> Result<(), NodeCoordError> {
-        let reason_etf = dream_to_etf(reason, &self.atom_table)?;
+        let reason_etf = dream_to_etf(reason)?;
         let local_id = self.local_identity();
 
         // RESILIENCE (mirrors exit_local_process): one peer's socket failure

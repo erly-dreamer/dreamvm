@@ -273,27 +273,18 @@ fn etf_to_dream_with(
 
 /// Convert a `dreamvm_term::Term` to an `erly_etf::Term` for outbound encoding.
 ///
-/// The `atom_table` parameter is accepted for API symmetry with [`etf_to_dream`]
-/// and to keep the distribution call sites unchanged, but encoding does not
-/// consult it: an `AtomIndex` carries its canonical `erly_symbols::Atom`
-/// (ADR 0004), so the atom *name* is read straight from the index. Returns
-/// [`EtfError::UnsupportedTermShape`] for shapes DREAM cannot serialise.
-pub fn dream_to_etf(term: &Term, _atom_table: &AtomTable) -> Result<EtfTerm, EtfError> {
-    dream_to_etf_inner(term)
-}
-
-/// Convert a `dreamvm_term::Term` to an `erly_etf::Term` without an atom table.
-///
-/// Used by `term_to_binary`. Identical to [`dream_to_etf`] -- encoding never
-/// needs a table.
-pub fn dream_to_etf_unindexed(term: &Term) -> Result<EtfTerm, EtfError> {
+/// Encoding does not need an atom table. An `AtomIndex` carries its canonical
+/// `erly_symbols::Atom` identity (ADR 0004), so the encoder reads the atom name
+/// directly from the term. Returns [`EtfError::UnsupportedTermShape`] for
+/// shapes DREAM cannot serialise.
+pub fn dream_to_etf(term: &Term) -> Result<EtfTerm, EtfError> {
     dream_to_etf_inner(term)
 }
 
 /// Convert a `dreamvm_term::Term` to an `erly_etf::Term` for display purposes
 /// (io:format `~p` / `~w`).
 ///
-/// Identical to [`dream_to_etf_unindexed`] except that `Repr::Resource` terms
+/// Identical to [`dream_to_etf`] except that `Repr::Resource` terms
 /// are converted to a synthetic `EtfTerm::Port` instead of returning an error.
 ///
 /// ## OTP fidelity
@@ -710,7 +701,7 @@ mod tests {
         let etf = EtfTerm::Nil;
         let dream = etf_to_dream(&etf, &at).unwrap();
         assert!(matches!(dream.view(), ReprView::Nil));
-        let back = dream_to_etf(&dream, &at).unwrap();
+        let back = dream_to_etf(&dream).unwrap();
         assert!(matches!(back, EtfTerm::Nil));
     }
 
@@ -722,7 +713,7 @@ mod tests {
         let etf = EtfTerm::Integer(4242);
         let dream = etf_to_dream(&etf, &at).unwrap();
         assert!(matches!(dream.view(), ReprView::Int(4242)));
-        let back = dream_to_etf(&dream, &at).unwrap();
+        let back = dream_to_etf(&dream).unwrap();
         assert!(matches!(back, EtfTerm::Integer(4242)));
     }
 
@@ -738,9 +729,8 @@ mod tests {
     fn small_integer_canonicalizes() {
         // dream_to_etf must emit SmallInteger (-> SMALL_INTEGER_EXT) for
         // 0..=255 to match OTP's canonical wire shape (DRIFT 1 fix).
-        let at = atom_table();
         for v in [0i64, 7, 255] {
-            let back = dream_to_etf(&Term::from(v), &at).unwrap();
+            let back = dream_to_etf(&Term::from(v)).unwrap();
             assert!(
                 matches!(back, EtfTerm::SmallInteger(b) if b as i64 == v),
                 "Int({v}) must encode as SmallInteger, got {back:?}"
@@ -748,7 +738,7 @@ mod tests {
         }
         // 256 stays Integer.
         assert!(matches!(
-            dream_to_etf(&Term::from(256i64), &at).unwrap(),
+            dream_to_etf(&Term::from(256i64)).unwrap(),
             EtfTerm::Integer(256)
         ));
     }
@@ -763,7 +753,7 @@ mod tests {
             panic!("expected Atom repr");
         };
         assert_eq!(idx.atom().as_str(), "hello");
-        let back = dream_to_etf(&dream, &at).unwrap();
+        let back = dream_to_etf(&dream).unwrap();
         let EtfTerm::Atom(a) = back else {
             panic!("expected ETF Atom");
         };
@@ -777,7 +767,7 @@ mod tests {
         let at = atom_table();
         let k = at.intern("key").unwrap();
         let dream_in = make_map(vec![(Term::atom_indexed(k), Term::from(42i64))]);
-        let etf = dream_to_etf(&dream_in, &at).unwrap();
+        let etf = dream_to_etf(&dream_in).unwrap();
         assert!(matches!(etf, EtfTerm::Map(_)), "got {etf:?}");
         let dream_out = etf_to_dream(&etf, &at).unwrap();
         assert_eq!(dream_in, dream_out, "map round-trip preserves value");
@@ -788,7 +778,7 @@ mod tests {
         let at = atom_table();
         let n: NumBigInt = NumBigInt::from(1u64) << 64; // 2^64, doesn't fit i64
         let dream_in = Term::bigint(n.clone());
-        let etf = dream_to_etf(&dream_in, &at).unwrap();
+        let etf = dream_to_etf(&dream_in).unwrap();
         let dream_out = etf_to_dream(&etf, &at).unwrap();
         assert!(dream_out.is_bigint(), "2^64 stays BigInt");
         assert_eq!(dream_in, dream_out);
@@ -815,7 +805,7 @@ mod tests {
         assert!(dream_in.as_bit_binary().is_some(), "got {dream_in:?}");
 
         // DREAM -> ETF: tag 77 with the canonical (bytes, bits_in_last_byte).
-        let etf = dream_to_etf(&dream_in, &at).unwrap();
+        let etf = dream_to_etf(&dream_in).unwrap();
         let EtfTerm::BitBinary(ref bb) = etf else {
             panic!("expected EtfTerm::BitBinary, got {etf:?}");
         };
@@ -838,7 +828,7 @@ mod tests {
         let data: Arc<[u8]> = Arc::from([0u8, 0u8].as_slice());
         let dream_in = Term::bitstring(data, 0, 9);
         assert!(dream_in.as_bit_binary().is_some(), "got {dream_in:?}");
-        let etf = dream_to_etf(&dream_in, &at).unwrap();
+        let etf = dream_to_etf(&dream_in).unwrap();
         let EtfTerm::BitBinary(ref bb) = etf else {
             panic!("expected EtfTerm::BitBinary, got {etf:?}");
         };
@@ -853,9 +843,8 @@ mod tests {
     /// OTP probed: `term_to_binary(<<255:8>>)` = `<<131,109,0,0,0,1,255>>`.
     #[test]
     fn byte_aligned_value_does_not_reach_bit_binary() {
-        let at = atom_table();
         let dream = Term::binary(vec![255]);
-        let etf = dream_to_etf(&dream, &at).unwrap();
+        let etf = dream_to_etf(&dream).unwrap();
         assert!(
             matches!(etf, EtfTerm::Binary(_)),
             "byte-aligned encodes as BINARY_EXT, got {etf:?}"
@@ -864,10 +853,9 @@ mod tests {
 
     #[test]
     fn nonvalue_encoding_returns_error() {
-        let at = atom_table();
         let nv = Term::NON_VALUE;
         assert!(matches!(
-            dream_to_etf(&nv, &at),
+            dream_to_etf(&nv),
             Err(EtfError::UnsupportedTermShape { .. })
         ));
     }
@@ -891,7 +879,7 @@ mod tests {
         });
 
         // DREAM -> ETF: must build an EtfTerm::NativeRecord (not an error).
-        let etf = dream_to_etf(&original, &at).expect("record encodes to RECORD_EXT");
+        let etf = dream_to_etf(&original).expect("record encodes to RECORD_EXT");
         let EtfTerm::NativeRecord(ref er) = etf else {
             panic!("expected EtfTerm::NativeRecord, got {etf:?}");
         };
@@ -928,7 +916,7 @@ mod tests {
         assert_eq!(dp.inner(), &erl_port);
 
         // DREAM -> ETF
-        let etf_out = dream_to_etf(&dream, &at).unwrap();
+        let etf_out = dream_to_etf(&dream).unwrap();
         let EtfTerm::Port(ref out_port) = etf_out else {
             panic!("expected EtfTerm::Port, got {etf_out:?}");
         };
@@ -961,7 +949,7 @@ mod tests {
             creator: None,
         });
 
-        let etf = dream_to_etf(&dream_in, &at).unwrap();
+        let etf = dream_to_etf(&dream_in).unwrap();
         assert!(matches!(etf, EtfTerm::Export(_)), "got {etf:?}");
         let dream_out = etf_to_dream(&etf, &at).unwrap();
         let ReprView::Fun(c) = dream_out.view() else {
@@ -1001,7 +989,7 @@ mod tests {
             creator: Some(creator),
         });
 
-        let etf = dream_to_etf(&dream_in, &at).unwrap();
+        let etf = dream_to_etf(&dream_in).unwrap();
         assert!(matches!(etf, EtfTerm::NewFun(_)), "got {etf:?}");
         let dream_out = etf_to_dream(&etf, &at).unwrap();
         let ReprView::Fun(c) = dream_out.view() else {
@@ -1019,7 +1007,6 @@ mod tests {
     /// needs the digest and DREAM must not fabricate it.
     #[test]
     fn local_fun_without_uniq_is_error() {
-        let at = atom_table();
         let module = AtomIndex::pack(ErlAtom::from_utf8(b"mymod").unwrap(), 0, 0);
         let dream_in = Term::fun(FunClosure {
             module: module.clone(),
@@ -1034,7 +1021,7 @@ mod tests {
             creator: None,
         });
         assert!(matches!(
-            dream_to_etf(&dream_in, &at),
+            dream_to_etf(&dream_in),
             Err(EtfError::UnsupportedTermShape { .. })
         ));
     }

@@ -299,7 +299,7 @@ async fn drive(
         // Convert the DREAM mailbox term to erly's etf::Term, then decode the
         // '$gen_call' envelope. A term that does not convert, or is not a
         // gen_call shape, is dropped (a non-call info message gets no reply).
-        let Ok(etf_term) = dream_to_etf(dream_term.as_term(), &atom_table) else {
+        let Ok(etf_term) = dream_to_etf(dream_term.as_term()) else {
             continue;
         };
         let Some(envelope) = GenCallEnvelope::try_from_term(&etf_term) else {

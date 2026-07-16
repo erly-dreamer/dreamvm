@@ -1135,8 +1135,7 @@ fn tab2file_write(
     // value; surface it as badarg rather than writing a truncated file.
     let mut etf_objects: Vec<erly_etf::Term> = Vec::with_capacity(objects.len());
     for obj in &objects {
-        let etf = dreamvm_etf::dream_to_etf_unindexed(obj)
-            .map_err(|_| Exception::badarg_no_interner())?;
+        let etf = dreamvm_etf::dream_to_etf(obj).map_err(|_| Exception::badarg_no_interner())?;
         etf_objects.push(etf);
     }
 
@@ -2914,7 +2913,7 @@ mod tests {
         let dream_payloads: Vec<Vec<u8>> = dream_objs
             .iter()
             .map(|t| {
-                let etf = dreamvm_etf::dream_to_etf_unindexed(t).expect("encode object");
+                let etf = dreamvm_etf::dream_to_etf(t).expect("encode object");
                 encode_with_prefix(&etf)
             })
             .collect();

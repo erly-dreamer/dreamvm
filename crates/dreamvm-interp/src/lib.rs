@@ -3727,7 +3727,7 @@ fn dispatch_init<P: SchedulingPolicy>(
                 },
                 _ => return Some(Err(Exception::badarg_no_interner())),
             };
-            let config = match dreamvm_etf::dream_to_etf(&args[1], ctx.atom_table) {
+            let config = match dreamvm_etf::dream_to_etf(&args[1]) {
                 Ok(config) => config,
                 Err(_) => return Some(Err(Exception::badarg_no_interner())),
             };

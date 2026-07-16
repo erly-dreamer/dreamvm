@@ -5,11 +5,11 @@
 //! `binary_to_term/1,2` BIFs in `dreamvm-bif-erlang` (layer 6) can reach it
 //! without an upward dependency.
 //!
-//! This module is now a thin wrapper that delegates to `dreamvm_etf` and maps
-//! its [`dreamvm_etf::EtfError`] into [`DistError`], keeping the distribution
-//! call sites (`client.rs`, `router.rs`). The wrapper preserves the
-//! `&AtomTable` signature: decoded atoms are interned into the node atom table
-//! exactly as before, which the distribution mailbox path relies on.
+//! This module is a thin wrapper that delegates to `dreamvm_etf` and maps its
+//! [`dreamvm_etf::EtfError`] into [`DistError`]. Decoding takes the node atom
+//! table because newly received names consume that VM's atom allowance.
+//! Encoding reads canonical atom identities directly from the term and needs
+//! no table.
 //!
 //! # Atom-cap error handling
 //!
@@ -76,8 +76,8 @@ pub fn etf_to_dream(etf: &EtfTerm, atom_table: &AtomTable) -> Result<Term, DistE
 /// Convert a `dreamvm_term::Term` to an `erly_etf::Term` for outbound encoding.
 ///
 /// Delegates to [`dreamvm_etf::dream_to_etf`].
-pub fn dream_to_etf(term: &Term, atom_table: &AtomTable) -> Result<EtfTerm, DistError> {
-    Ok(dreamvm_etf::dream_to_etf(term, atom_table)?)
+pub fn dream_to_etf(term: &Term) -> Result<EtfTerm, DistError> {
+    Ok(dreamvm_etf::dream_to_etf(term)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -102,16 +102,15 @@ mod tests {
     fn small_integer_canonicalizes() {
         // dream_to_etf must emit SmallInteger (-> SMALL_INTEGER_EXT) for
         // 0..=255 to match OTP's canonical wire shape.
-        let at = atom_table();
         for v in [0i64, 7, 255] {
-            let back = dream_to_etf(&Term::from(v), &at).unwrap();
+            let back = dream_to_etf(&Term::from(v)).unwrap();
             assert!(
                 matches!(back, EtfTerm::SmallInteger(b) if b as i64 == v),
                 "Int({v}) must encode as SmallInteger, got {back:?}"
             );
         }
         assert!(matches!(
-            dream_to_etf(&Term::from(256i64), &at).unwrap(),
+            dream_to_etf(&Term::from(256i64)).unwrap(),
             EtfTerm::Integer(256)
         ));
     }
@@ -134,9 +133,8 @@ mod tests {
 
     #[test]
     fn nonvalue_encoding_returns_dist_error() {
-        let at = atom_table();
         assert!(matches!(
-            dream_to_etf(&Term::NON_VALUE, &at),
+            dream_to_etf(&Term::NON_VALUE),
             Err(DistError::UnsupportedTermShape { .. })
         ));
     }

@@ -265,7 +265,7 @@ fn typed_native_start_preserves_a_public_non_etf_resource() {
         "the control value must be a public opaque resource"
     );
     assert!(
-        dreamvm_etf::dream_to_etf_unindexed(init.borrow().raw()).is_err(),
+        dreamvm_etf::dream_to_etf(init.borrow().raw()).is_err(),
         "a passing test must not be explainable by an ETF-compatible value"
     );
 

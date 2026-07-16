@@ -1096,7 +1096,7 @@ async fn terminate_surviving_children(
     inbound_rx: &mut UnboundedReceiver<PendingMessage<dreamvm_term::OffHeapTerm>>,
     nested_exit_rx: &mut UnboundedReceiver<EtfTerm>,
     tx: &mut DreamSubstrateTx,
-    atom_table: &AtomTable,
+    _atom_table: &AtomTable,
     mut mode: TreeExitMode,
 ) -> TreeExitMode {
     let children: Vec<(ErlPid, Shutdown)> = sup
@@ -1178,7 +1178,7 @@ async fn terminate_surviving_children(
                 WaitInput::Mailbox(Some(term)) => term,
                 WaitInput::Mailbox(None) => return mode,
             };
-            let Ok(etf) = dream_to_etf(dream_term.as_term(), atom_table) else {
+            let Ok(etf) = dream_to_etf(dream_term.as_term()) else {
                 continue;
             };
             let Some(SubstrateEvent::MonitorDown { target, .. }) = decode_supervisor_event(&etf)
@@ -1451,7 +1451,7 @@ async fn drive(
             DriveInput::Mailbox(Some(term)) => term,
             DriveInput::Mailbox(None) => return,
         };
-        let Ok(etf) = dream_to_etf(dream_term.as_term(), &atom_table) else {
+        let Ok(etf) = dream_to_etf(dream_term.as_term()) else {
             continue;
         };
         let Some(event) = decode_supervisor_event(&etf) else {

@@ -322,7 +322,7 @@ async fn drive(
         // Convert the DREAM mailbox term to erly's etf::Term, then route it. A
         // term that does not convert is dropped (a non-protocol info message
         // gets no reply).
-        let Ok(etf_term) = dream_to_etf(dream_term.as_term(), &atom_table) else {
+        let Ok(etf_term) = dream_to_etf(dream_term.as_term()) else {
             continue;
         };
 

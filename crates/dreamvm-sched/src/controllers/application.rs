@@ -143,7 +143,7 @@ pub fn pack_app_descriptor_etf(
     keys: &AppKeys,
     atoms: &AtomTable,
 ) -> erly_etf::Term {
-    dreamvm_etf::dream_to_etf(&pack_app_descriptor_term(name, keys, atoms), atoms)
+    dreamvm_etf::dream_to_etf(&pack_app_descriptor_term(name, keys, atoms))
         .expect("application descriptors contain only ETF-encodable terms")
 }
 

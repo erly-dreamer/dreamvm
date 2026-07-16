@@ -284,7 +284,6 @@ impl DreamConformance {
     /// `Observed::Message` / `Observed::Exit`.
     fn collect_mailbox_messages(&mut self) {
         let pids: Vec<ErlPid> = self.sinks.keys().cloned().collect();
-        let at = self.sched.arc_atom_table();
         for pid in pids {
             loop {
                 let msg = {
@@ -297,7 +296,7 @@ impl DreamConformance {
                         _ => break,
                     }
                 };
-                let observed = classify_message(&msg, &at);
+                let observed = classify_message(&msg);
                 self.record(&pid, observed);
             }
         }
@@ -609,7 +608,7 @@ fn exit_reason_to_etf(reason: &ExitReason, at: &AtomTable) -> EtfTerm {
         ExitReason::Kill => killed_atom(at),
         ExitReason::Abnormal(t) => t.clone(),
     };
-    dream_to_etf(&term, at).expect("exit reason converts to etf")
+    dream_to_etf(&term).expect("exit reason converts to etf")
 }
 
 /// Clone an `ExitReason` into a fresh one (the original is moved into
@@ -633,20 +632,20 @@ fn clone_reason(reason: &ExitReason, at: &AtomTable) -> ExitReason {
 ///   ([`DownTarget::Name`]); the name atom is preserved and the node half is
 ///   omitted because it is the subject's own node;
 /// - anything else -> a plain [`Observed::Message`].
-fn classify_message(msg: &DreamTerm, at: &AtomTable) -> Observed {
+fn classify_message(msg: &DreamTerm) -> Observed {
     if let ReprView::Tuple(elems) = msg.view() {
         if elems.len() == 3
             && let ReprView::Atom(tag) = elems[0].view()
             && tag.atom().as_str() == "EXIT"
         {
-            let reason = dream_to_etf(&elems[2], at).expect("exit reason converts to etf");
+            let reason = dream_to_etf(&elems[2]).expect("exit reason converts to etf");
             return Observed::Exit { reason };
         }
         if elems.len() == 5
             && let ReprView::Atom(tag) = elems[0].view()
             && tag.atom().as_str() == "DOWN"
         {
-            let reason = dream_to_etf(&elems[4], at).expect("down reason converts to etf");
+            let reason = dream_to_etf(&elems[4]).expect("down reason converts to etf");
             // Classify the DOWN object's shape: a `{Name, Node}` 2-tuple is a
             // name-target monitor (the registered name preserved, atom-stable);
             // anything else (a pid) is pid-target.
@@ -662,7 +661,7 @@ fn classify_message(msg: &DreamTerm, at: &AtomTable) -> Observed {
             return Observed::Down { reason, target };
         }
     }
-    let term = dream_to_etf(msg, at).expect("message converts to etf");
+    let term = dream_to_etf(msg).expect("message converts to etf");
     Observed::Message(term)
 }
 

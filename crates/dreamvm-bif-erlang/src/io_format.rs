@@ -323,7 +323,7 @@ fn format_string(format: &Term) -> Option<String> {
 ///
 /// Returns `None` for an improper list. `Nil` yields the empty vec.
 ///
-/// Uses [`dream_to_etf_for_format`] instead of [`dream_to_etf_unindexed`] so
+/// Uses [`dream_to_etf_for_format`] instead of [`dream_to_etf`] so
 /// that `Repr::Resource` terms (DREAM's model for sockets, listeners, and other
 /// opaque handles) are converted to a synthetic `EtfTerm::Port` rather than
 /// causing the conversion to fail.  The `~p` / `~w` directives must NOT raise
@@ -2872,7 +2872,7 @@ mod tests {
     // OTP: sockets are ports; `io:format("~p", [Socket])` prints `#Port<0.N>`.
     // DREAM models sockets as `Repr::Resource`. The printer must NOT raise
     // badarg -- it must emit a `#Port<N>` shaped string (OTP-faithful) instead
-    // of propagating the ETF-serialisation failure from `dream_to_etf_unindexed`.
+    // of propagating the ETF-serialisation failure from `dream_to_etf`.
     //
     // Differential oracle verification:
     //   `mise exec erlang -- erl -noshell -eval \
@@ -2884,7 +2884,7 @@ mod tests {
     #[test]
     fn tilde_p_on_resource_term_does_not_raise_badarg() {
         // Failing test (pre-fix): collect_etf_args returns None for a Resource
-        // term because dream_to_etf_unindexed rejects resources as non-ETF.
+        // term because dream_to_etf rejects resources as non-ETF.
         // Post-fix: must succeed and produce a #Port<N>-shaped string.
         use dreamvm_term::{ErasedResource, ResourceRef};
         use std::any::Any;

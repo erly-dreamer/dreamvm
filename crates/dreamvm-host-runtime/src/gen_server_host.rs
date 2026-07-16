@@ -743,12 +743,12 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
     fn terminate_from_vm_exit(
         _tx: &mut DreamSubstrateTx,
         _pid: &ErlPid,
-        atom_table: &AtomTable,
+        _atom_table: &AtomTable,
         reason: DreamTerm,
         state: Self::State,
     ) {
-        let reason = dream_to_etf(&reason, atom_table)
-            .unwrap_or_else(|_| EtfTerm::Atom(Atom::known("shutdown")));
+        let reason =
+            dream_to_etf(&reason).unwrap_or_else(|_| EtfTerm::Atom(Atom::known("shutdown")));
         let mut context = raw::Context::new(&state.reply_router);
         G::terminate(reason, state.inner, &mut context);
     }
@@ -1290,7 +1290,7 @@ fn decode_timeout_fire(term: &DreamTerm) -> Option<ErlRef> {
         .map(|reference| reference.inner().clone())
 }
 
-pub(crate) fn is_system_message(term: &DreamTerm, atom_table: &AtomTable) -> bool {
+pub(crate) fn is_system_message(term: &DreamTerm, _atom_table: &AtomTable) -> bool {
     let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
         return false;
     };
@@ -1302,7 +1302,7 @@ pub(crate) fn is_system_message(term: &DreamTerm, atom_table: &AtomTable) -> boo
     {
         return false;
     }
-    dream_to_etf(term, atom_table)
+    dream_to_etf(term)
         .ok()
         .and_then(|term| try_decode_system_message(&term))
         .is_some()
@@ -1595,13 +1595,13 @@ pub(crate) fn serve_one_raw<G: GenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
     pid: &ErlPid,
-    atom_table: &AtomTable,
+    _atom_table: &AtomTable,
     state: G::State,
     dream_term: DreamTerm,
 ) -> Served<G::State> {
     // A term that does not convert (no DREAM analogue) is a non-protocol
     // message; drop it (no reply), the same fail-quiet as net_kernel.
-    let Ok(etf) = dream_to_etf(&dream_term, atom_table) else {
+    let Ok(etf) = dream_to_etf(&dream_term) else {
         return Served::Continue(state);
     };
 
@@ -1656,7 +1656,7 @@ fn serve_one_facade<G: RawGenServer>(
     state: FacadeState<G>,
     dream_term: DreamTerm,
 ) -> Served<FacadeState<G>> {
-    let (caller, request, reply_to) = match decode_facade_call(&dream_term, atom_table) {
+    let (caller, request, reply_to) = match decode_facade_call(&dream_term) {
         Ok(Some(decoded)) => decoded,
         Ok(None) => {
             return serve_one_raw::<FacadeAdapter<G>>(
@@ -1789,7 +1789,6 @@ fn serve_one_facade<G: RawGenServer>(
 
 fn decode_facade_call(
     term: &DreamTerm,
-    atom_table: &AtomTable,
 ) -> Result<Option<(ErlPid, EtfTerm, dreamvm_messaging::ReplyTo)>, dreamvm_etf::EtfError> {
     let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
         return Ok(None);
@@ -1811,7 +1810,7 @@ fn decode_facade_call(
     let Some(reply_to) = dreamvm_messaging::runtime::reply_to_from_wire(&elements[1]) else {
         return Ok(None);
     };
-    let request = dream_to_etf(&elements[2], atom_table)?;
+    let request = dream_to_etf(&elements[2])?;
     Ok(Some((caller, request, reply_to)))
 }
 

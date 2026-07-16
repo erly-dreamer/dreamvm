@@ -32,9 +32,8 @@ bridge and the direct codec used by `erlang:term_to_binary/1,2` and
 - `etf_to_dream` interns decoded atoms into a node `AtomTable`.
   `etf_to_dream_unindexed` preserves canonical atom identity without adding a
   node-local table entry.
-- `dream_to_etf` and `dream_to_etf_unindexed` convert DREAM terms to the generic
-  ETF tree. Encoding reads atom names from their canonical identity and does
-  not otherwise need an atom table.
+- `dream_to_etf` converts DREAM terms to the generic ETF tree. Encoding reads
+  atom names from their canonical identity and does not need an atom table.
 
 `prescan_atoms_safe` and `intern_atoms` operate on the ETF body after the
 leading version byte. They exist for runtime integration; application code
@@ -93,9 +92,6 @@ OTP's `erts/emulator/beam/external.c` is the authority for tag layout and
 
 ## Deferred
 
-- Collapse `dream_to_etf` and `dream_to_etf_unindexed`. Encoding does not use
-  an atom table, so the table-taking form is compatibility-shaped ceremony
-  rather than a meaningful choice.
 - The safe atom scanner and direct decoder duplicate parts of ETF traversal.
   Consolidate them when the shared implementation can preserve the direct
   decoder's allocation and performance properties.
