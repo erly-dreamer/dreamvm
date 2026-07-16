@@ -3,8 +3,10 @@
 %% net_kernel_probe.erl -- Erlang side of the erly-net-kernel
 %%                          differential oracle.
 %%
-%% Pins the four `net_kernel` query BIF decoders against the real OTP
-%% runtime: `nodename/0`, `get_state/0`, `get_net_ticktime/0`, `allowed/0`.
+%% Pins the four `net_kernel` query BIF decoders (`nodename/0`,
+%% `get_state/0`, `get_net_ticktime/0`, `allowed/0`) and the two
+%% mutation BIF decoders (`set_net_ticktime/1,2`, `allow/1`) against
+%% the real OTP runtime.
 %%
 %% Architecture:
 %%   The probe starts two peer nodes:
@@ -24,16 +26,31 @@
 %%          <description><TAB><bif><TAB><peer><TAB><extra>
 %%     2. Optionally sets up peer state (e.g. calls `net_kernel:allow/1`
 %%        for the `allowed_restricted` extra).
-%%     3. Invokes the declared BIF on the declared peer, capturing the
-%%        raw reply term (the exact wire shape the erly-net-kernel
+%%     3. Builds the BIF's argument list from (bif, extra) -- see
+%%        build_args/2 -- and invokes it on the declared peer, capturing
+%%        the raw reply term (the exact wire shape the erly-net-kernel
 %%        decoders will see).
 %%     4. Emits one TSV output line: <description><TAB><reply_hex>
 %%
 %% Input TSV format (one line per scenario):
 %%   description -- human-readable label, echoed back in the oracle
 %%   bif         -- one of: nodename | get_state | get_net_ticktime | allowed
+%%                    | set_net_ticktime | allow
 %%   peer        -- one of: dist_peer | nodist_peer
-%%   extra       -- allowed_restricted | -
+%%   extra       -- bif-specific, see build_args/2:
+%%                    allowed_restricted     (allowed) sets up a restriction first
+%%                    "T:TP"                 (set_net_ticktime) seconds:transition_period
+%%                    invalid                (allow) triggers the `error` reply
+%%                    -                      no extra setup / default args
+%%
+%% Mutation-scenario ordering note: `net_kernel:allow/1` with a non-empty
+%% node list is a one-way mutation (OTP doc: "It is not possible to remove
+%% nodes from the list") and `net_kernel:set_net_ticktime/2` scenarios
+%% depend on the peer's tick time not having been changed by an earlier
+%% scenario. inputs.toml orders the set_net_ticktime block so `T:TP` values
+%% only ever increase relative to the DistPeer's current tick time, and the
+%% allow-bif block's `ok` scenario uses the empty-list no-op form so it is
+%% order-independent.
 %%
 %% OTP source:
 %%   ~/github/erlang/otp/lib/kernel/src/net_kernel.erl
@@ -94,13 +111,41 @@ run_scenario(DistPeerNode, NodistPeer, Line) ->
 
 invoke(DistPeerNode, _NodistPeer, Bif, "dist_peer", Extra) ->
     maybe_setup_allowed(DistPeerNode, Extra),
-    rpc:call(DistPeerNode, net_kernel, list_to_atom(Bif), []);
+    Args = build_args(Bif, Extra),
+    rpc:call(DistPeerNode, net_kernel, list_to_atom(Bif), Args);
 
-invoke(_DistPeerNode, NodistPeer, Bif, "nodist_peer", _Extra) ->
-    peer:call(NodistPeer, net_kernel, list_to_atom(Bif), []);
+invoke(_DistPeerNode, NodistPeer, Bif, "nodist_peer", Extra) ->
+    Args = build_args(Bif, Extra),
+    peer:call(NodistPeer, net_kernel, list_to_atom(Bif), Args);
 
 invoke(_, _, _, Unknown, _) ->
     exit({unknown_peer, Unknown}).
+
+%% ---------------------------------------------------------------------------
+%% build_args/2 -- per-BIF argument list from (Bif, Extra)
+%% ---------------------------------------------------------------------------
+
+%% set_net_ticktime: Extra is "T:TP" (seconds:transition_period). Falls back
+%% to a safe baseline (60, 60) when Extra does not parse -- used by the
+%% nodist_peer `ignored` scenario, where request/1 short-circuits before the
+%% arguments are ever evaluated, so their values do not matter.
+build_args("set_net_ticktime", Extra) ->
+    case string:split(Extra, ":", all) of
+        [T, TP] -> [list_to_integer(T), list_to_integer(TP)];
+        _ -> [60, 60]
+    end;
+%% allow: "invalid" triggers the `error` reply (a non-atom list element);
+%% anything else (including "-") uses the empty-list no-op form, which is
+%% both the `ok` happy path and the safe default for the nodist_peer
+%% `ignored` scenario.
+build_args("allow", "invalid") ->
+    [[999]];
+build_args("allow", _Extra) ->
+    [[]];
+%% The four zero-arg query BIFs (nodename, get_state, get_net_ticktime,
+%% allowed) take no arguments.
+build_args(_Bif, _Extra) ->
+    [].
 
 %% ---------------------------------------------------------------------------
 %% Helpers

@@ -6,15 +6,20 @@
 //! - [`parse_get_net_ticktime_reply`]: decodes the `get_net_ticktime/0`
 //!   integer / tuple / atom reply.
 //! - [`parse_allowed_reply`]: decodes the `allowed/0` `{ok, [node()]}` / `ignored` reply.
+//! - [`parse_set_net_ticktime_reply`]: decodes the `set_net_ticktime/1,2`
+//!   atom / tuple reply.
+//! - [`parse_allow_reply`]: decodes the `allow/1` `ok` / `error` / `ignored`
+//!   reply.
 //!
-//! All four BIFs have distinct wire shapes; no decoder aliasing.
+//! All BIFs have distinct wire shapes; no decoder aliasing.
 
 use erly_etf::{Term, etf_map_get_atom_strict, term_to_u64};
 use erly_rpc::is_badrpc;
 
 use crate::error::NetKernelError;
 use crate::types::{
-    AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NodeName, StartedKind,
+    AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NetTicktimeChange,
+    NodeName, StartedKind,
 };
 
 // ---------------------------------------------------------------------------
@@ -398,4 +403,107 @@ pub fn parse_allowed_reply(term: Term, call: &'static str) -> Result<AllowedNode
     }
 
     Ok(AllowedNodes::Restricted(atoms))
+}
+
+// ---------------------------------------------------------------------------
+// set_net_ticktime
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `net_kernel:set_net_ticktime/1,2`.
+///
+/// OTP's `handle_call({new_ticktime, T, TP}, ...)` returns one of:
+/// - `unchanged` -- requested value equals the current tick time
+///   (`net_kernel.erl` lines 1261-1263).
+/// - `change_initiated` -- a transition to the new tick time has begun
+///   (`net_kernel.erl` lines 1264-1300).
+/// - `{ongoing_change_to, NewNetTicktime}` -- a change is already in
+///   progress; this request was ignored and the in-progress target
+///   (in seconds) is returned (`net_kernel.erl` lines 1306-1311).
+/// - `ignored` -- the `net_kernel` gen_server was unavailable; same
+///   `retry_request_maybe/1` sentinel path as `nodename/0` and
+///   `allowed/0` (`ticktime_res/1` passes any atom through unchanged,
+///   `net_kernel.erl` line 682).
+///
+/// Any other shape, or a non-positive integer inside the
+/// `ongoing_change_to` tuple, is `Err(NetKernelError::UnexpectedReply)`.
+///
+/// Reference: `lib/kernel/src/net_kernel.erl`:
+/// - `set_net_ticktime/1,2` lines 434-445; spec lines 427-433, 438-443
+/// - `handle_call({new_ticktime,...})` lines 1261-1312
+/// - `ticktime_res/1` lines 680-682
+/// - `request/1` lines 745-758; `retry_request_maybe/1` lines 760-771
+pub fn parse_set_net_ticktime_reply(
+    term: Term,
+    call: &'static str,
+) -> Result<NetTicktimeChange, NetKernelError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(NetKernelError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match &term {
+        Term::Atom(a) if a.as_str() == "unchanged" => return Ok(NetTicktimeChange::Unchanged),
+        Term::Atom(a) if a.as_str() == "change_initiated" => {
+            return Ok(NetTicktimeChange::ChangeInitiated);
+        }
+        Term::Atom(a) if a.as_str() == "ignored" => return Ok(NetTicktimeChange::Ignored),
+        Term::Tuple(fields) if fields.len() == 2 => {
+            if let Term::Atom(tag) = &fields[0]
+                && tag.as_str() == "ongoing_change_to"
+            {
+                let secs = term_to_u64(&fields[1]).filter(|&n| n > 0).ok_or_else(|| {
+                    NetKernelError::UnexpectedReply {
+                        call,
+                        term: Box::new(term.clone()),
+                    }
+                })?;
+                return Ok(NetTicktimeChange::OngoingChangeTo(secs));
+            }
+        }
+        _ => {}
+    }
+    Err(NetKernelError::UnexpectedReply {
+        call,
+        term: Box::new(term),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// allow
+// ---------------------------------------------------------------------------
+
+/// Parse the reply from `net_kernel:allow/1`.
+///
+/// OTP's `handle_call({allow, Nodes}, ...)` checks `all_atoms(Nodes)`:
+/// - `ok` -- every element of `Nodes` was an atom; the allow-list was
+///   extended (`net_kernel.erl` lines 1213-1217).
+/// - `error` -- at least one element was not an atom; no change was made
+///   (`net_kernel.erl` lines 1218-1219).
+/// - `ignored` -- the `net_kernel` gen_server was unavailable; same
+///   `retry_request_maybe/1` sentinel path as `nodename/0` and
+///   `allowed/0`.
+///
+/// Any other shape is `Err(NetKernelError::UnexpectedReply)`.
+///
+/// Reference: `lib/kernel/src/net_kernel.erl`:
+/// - `allow/1` line 266; spec lines 264-265
+/// - `handle_call({allow, Nodes}, ...)` lines 1212-1220
+/// - `request/1` lines 745-758; `retry_request_maybe/1` lines 760-771
+pub fn parse_allow_reply(term: Term, call: &'static str) -> Result<AllowOutcome, NetKernelError> {
+    if let Some(reason) = is_badrpc(&term) {
+        return Err(NetKernelError::BadRpc {
+            call,
+            reason: Box::new(reason.clone()),
+        });
+    }
+    match term {
+        Term::Atom(a) if a.as_str() == "ok" => Ok(AllowOutcome::Allowed),
+        Term::Atom(a) if a.as_str() == "error" => Ok(AllowOutcome::Rejected),
+        Term::Atom(a) if a.as_str() == "ignored" => Ok(AllowOutcome::Ignored),
+        other => Err(NetKernelError::UnexpectedReply {
+            call,
+            term: Box::new(other),
+        }),
+    }
 }

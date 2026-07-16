@@ -27,9 +27,10 @@
 
 use erly_etf::{BigInt, Sign, Term};
 use erly_net_kernel::{
-    AllowedNodes, DistState, NameDomain, NameType, NetKernelError, NetTicktime, NodeName,
-    StartedKind, parse_allowed_reply, parse_get_net_ticktime_reply, parse_get_state_reply,
-    parse_nodename_reply,
+    AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetKernelError, NetTicktime,
+    NetTicktimeChange, NodeName, StartedKind, parse_allow_reply, parse_allowed_reply,
+    parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
+    parse_set_net_ticktime_reply,
 };
 use erly_otp_harness::mock::atom_term;
 use erly_symbols::Atom;
@@ -37,6 +38,8 @@ use erly_symbols::Atom;
 const NODENAME: &str = "net_kernel:nodename";
 const GET_STATE: &str = "net_kernel:get_state";
 const GET_NET_TICKTIME: &str = "net_kernel:get_net_ticktime";
+const SET_NET_TICKTIME: &str = "net_kernel:set_net_ticktime";
+const ALLOW: &str = "net_kernel:allow";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -639,6 +642,126 @@ fn get_state_started_no_with_extra_keys_is_short_circuited() {
 }
 
 // ===========================================================================
+// set_net_ticktime
+// ===========================================================================
+
+#[test]
+fn set_net_ticktime_unchanged_atom_returns_unchanged() {
+    let reply = atom_term("unchanged");
+    let result = parse_set_net_ticktime_reply(reply, SET_NET_TICKTIME).expect("set_net_ticktime");
+    assert_eq!(result, NetTicktimeChange::Unchanged);
+}
+
+#[test]
+fn set_net_ticktime_change_initiated_atom_returns_change_initiated() {
+    let reply = atom_term("change_initiated");
+    let result = parse_set_net_ticktime_reply(reply, SET_NET_TICKTIME).expect("set_net_ticktime");
+    assert_eq!(result, NetTicktimeChange::ChangeInitiated);
+}
+
+#[test]
+fn set_net_ticktime_ignored_atom_returns_ignored() {
+    let reply = atom_term("ignored");
+    let result = parse_set_net_ticktime_reply(reply, SET_NET_TICKTIME).expect("set_net_ticktime");
+    assert_eq!(result, NetTicktimeChange::Ignored);
+}
+
+#[test]
+fn set_net_ticktime_ongoing_change_to_tuple_returns_ongoing_change_to() {
+    let reply = Term::Tuple(vec![atom_term("ongoing_change_to"), Term::SmallInteger(65)]);
+    let result = parse_set_net_ticktime_reply(reply, SET_NET_TICKTIME).expect("set_net_ticktime");
+    assert_eq!(result, NetTicktimeChange::OngoingChangeTo(65));
+}
+
+#[test]
+fn set_net_ticktime_ongoing_change_to_bigint_returns_ongoing_change_to() {
+    let big = Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits: vec![0x00, 0xF2, 0x05, 0x2A, 0x01],
+    });
+    let reply = Term::Tuple(vec![atom_term("ongoing_change_to"), big]);
+    let result =
+        parse_set_net_ticktime_reply(reply, SET_NET_TICKTIME).expect("set_net_ticktime bigint");
+    assert_eq!(result, NetTicktimeChange::OngoingChangeTo(5_000_000_000));
+}
+
+#[test]
+fn set_net_ticktime_wrong_tuple_tag_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("unknown_tag"), Term::SmallInteger(65)]);
+    let err = parse_set_net_ticktime_reply(reply, SET_NET_TICKTIME).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn set_net_ticktime_non_pos_int_in_tuple_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("ongoing_change_to"), Term::SmallInteger(0)]);
+    let err = parse_set_net_ticktime_reply(reply, SET_NET_TICKTIME).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn set_net_ticktime_unknown_atom_is_unexpected_reply() {
+    let reply = atom_term("something_else");
+    let err = parse_set_net_ticktime_reply(reply, SET_NET_TICKTIME).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn set_net_ticktime_bare_integer_is_unexpected_reply() {
+    // Unlike get_net_ticktime/0, set_net_ticktime/1,2 never returns a bare
+    // integer -- the closest reply is the ongoing_change_to tuple.
+    let reply = Term::SmallInteger(65);
+    let err = parse_set_net_ticktime_reply(reply, SET_NET_TICKTIME).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+// ===========================================================================
+// allow
+// ===========================================================================
+
+#[test]
+fn allow_ok_atom_returns_allowed() {
+    let reply = atom_term("ok");
+    let result = parse_allow_reply(reply, ALLOW).expect("allow");
+    assert_eq!(result, AllowOutcome::Allowed);
+}
+
+#[test]
+fn allow_error_atom_returns_rejected() {
+    let reply = atom_term("error");
+    let result = parse_allow_reply(reply, ALLOW).expect("allow");
+    assert_eq!(result, AllowOutcome::Rejected);
+}
+
+#[test]
+fn allow_ignored_atom_returns_ignored() {
+    let reply = atom_term("ignored");
+    let result = parse_allow_reply(reply, ALLOW).expect("allow");
+    assert_eq!(result, AllowOutcome::Ignored);
+}
+
+#[test]
+fn allow_unknown_atom_is_unexpected_reply() {
+    let reply = atom_term("maybe");
+    let err = parse_allow_reply(reply, ALLOW).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn allow_non_atom_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(1);
+    let err = parse_allow_reply(reply, ALLOW).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn allow_tuple_reply_is_unexpected_reply() {
+    let reply = Term::Tuple(vec![atom_term("ok"), atom_term("extra")]);
+    let err = parse_allow_reply(reply, ALLOW).expect_err("should fail");
+    assert!(matches!(err, NetKernelError::UnexpectedReply { .. }));
+}
+
+// ===========================================================================
 // BadRpc detection -- every parse_*_reply must surface NetKernelError::BadRpc
 // before attempting shape-level decoding.
 //
@@ -751,6 +874,58 @@ fn allowed_badrpc_nodedown_surfaces_bad_rpc() {
 fn allowed_badrpc_exit_preserves_reason() {
     let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
     let err = parse_allowed_reply(badrpc(reason.clone()), ALLOWED).unwrap_err();
+    let NetKernelError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn set_net_ticktime_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_set_net_ticktime_reply(reply, SET_NET_TICKTIME).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NetKernelError::BadRpc {
+                call: "net_kernel:set_net_ticktime",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn set_net_ticktime_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_set_net_ticktime_reply(badrpc(reason.clone()), SET_NET_TICKTIME).unwrap_err();
+    let NetKernelError::BadRpc { reason: got, .. } = err else {
+        panic!("expected BadRpc");
+    };
+    assert_eq!(*got, reason);
+}
+
+#[test]
+fn allow_badrpc_nodedown_surfaces_bad_rpc() {
+    let reply = badrpc(atom_term("nodedown"));
+    let err = parse_allow_reply(reply, ALLOW).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NetKernelError::BadRpc {
+                call: "net_kernel:allow",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+#[test]
+fn allow_badrpc_exit_preserves_reason() {
+    let reason = Term::Tuple(vec![atom_term("EXIT"), atom_term("system_limit")]);
+    let err = parse_allow_reply(badrpc(reason.clone()), ALLOW).unwrap_err();
     let NetKernelError::BadRpc { reason: got, .. } = err else {
         panic!("expected BadRpc");
     };

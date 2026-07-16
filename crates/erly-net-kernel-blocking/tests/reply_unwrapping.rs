@@ -15,9 +15,10 @@ use erly_etf::Term;
 use erly_otp_harness::mock::{MockAdapter, atom_term, mock_peer_info, mock_rpc};
 
 use erly_net_kernel_blocking::{
-    AllowedNodes, DistState, NetKernelClient, NetKernelClientError, NetTicktime, NodeName,
-    StartedKind,
+    AllowOutcome, AllowedNodes, DistState, NetKernelClient, NetKernelClientError, NetTicktime,
+    NetTicktimeChange, NodeName, StartedKind,
 };
+use erly_symbols::Atom;
 
 fn build_live(replies: Vec<Term>) -> NetKernelClient<MockAdapter> {
     let (adapter, _sent) = MockAdapter::new(replies);
@@ -204,6 +205,84 @@ fn allowed_bad_reply_is_unexpected_reply() {
     let reply = Term::SmallInteger(42);
     let mut live = build_live(vec![reply]);
     let err = live.allowed().unwrap_err();
+    assert!(
+        matches!(err, NetKernelClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `set_net_ticktime` with `unchanged` returns `Unchanged`.
+#[test]
+fn set_net_ticktime_unchanged_returns_unchanged() {
+    let reply = atom_term("unchanged");
+    let mut live = build_live(vec![reply]);
+    let result = live.set_net_ticktime(60, 60).expect("set_net_ticktime");
+    assert_eq!(result, NetTicktimeChange::Unchanged);
+}
+
+/// `set_net_ticktime` with `change_initiated` returns `ChangeInitiated`.
+#[test]
+fn set_net_ticktime_change_initiated_returns_change_initiated() {
+    let reply = atom_term("change_initiated");
+    let mut live = build_live(vec![reply]);
+    let result = live.set_net_ticktime(65, 5).expect("set_net_ticktime");
+    assert_eq!(result, NetTicktimeChange::ChangeInitiated);
+}
+
+/// `set_net_ticktime` with `{ongoing_change_to, 65}` returns `OngoingChangeTo(65)`.
+#[test]
+fn set_net_ticktime_ongoing_change_returns_ongoing_change_to() {
+    let reply = Term::Tuple(vec![atom_term("ongoing_change_to"), Term::SmallInteger(65)]);
+    let mut live = build_live(vec![reply]);
+    let result = live.set_net_ticktime(70, 5).expect("set_net_ticktime");
+    assert_eq!(result, NetTicktimeChange::OngoingChangeTo(65));
+}
+
+/// `allow` with `ok` returns `Allowed`.
+#[test]
+fn allow_ok_returns_allowed() {
+    let reply = atom_term("ok");
+    let mut live = build_live(vec![reply]);
+    let result = live.allow(vec![]).expect("allow");
+    assert_eq!(result, AllowOutcome::Allowed);
+}
+
+/// `allow` with `error` returns `Rejected`.
+#[test]
+fn allow_error_returns_rejected() {
+    let reply = atom_term("error");
+    let mut live = build_live(vec![reply]);
+    let result = live.allow(vec![Atom::known("a@host")]).expect("allow");
+    assert_eq!(result, AllowOutcome::Rejected);
+}
+
+/// `allow` with `ignored` returns `Ignored`.
+#[test]
+fn allow_ignored_returns_ignored() {
+    let reply = atom_term("ignored");
+    let mut live = build_live(vec![reply]);
+    let result = live.allow(vec![]).expect("allow");
+    assert_eq!(result, AllowOutcome::Ignored);
+}
+
+/// `set_net_ticktime` with a malformed reply surfaces as `UnexpectedReply`.
+#[test]
+fn set_net_ticktime_bad_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(1);
+    let mut live = build_live(vec![reply]);
+    let err = live.set_net_ticktime(60, 60).unwrap_err();
+    assert!(
+        matches!(err, NetKernelClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `allow` with a malformed reply surfaces as `UnexpectedReply`.
+#[test]
+fn allow_bad_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(1);
+    let mut live = build_live(vec![reply]);
+    let err = live.allow(vec![]).unwrap_err();
     assert!(
         matches!(err, NetKernelClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"

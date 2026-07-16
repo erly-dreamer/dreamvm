@@ -60,12 +60,14 @@
 //!   [`NetKernelClient::with_adapter`] (pre-existing transport).
 //! - `nodename`, `get_state`, `get_net_ticktime`, `allowed` - read-only
 //!   distribution-state queries (all `async`).
+//! - `set_net_ticktime`, `allow` - distribution-state mutations (async).
 //! - `close` - async shutdown.
 //! - `set_rpc_timeout` / `rpc_timeout` - per-client timeout control.
 //!
 //! The codec types ([`NodeName`], [`DistState`], [`AllowedNodes`],
-//! [`NetTicktime`], etc.) are re-exported so you do not need a separate
-//! `erly-net-kernel` dependency for the common cases.
+//! [`NetTicktime`], [`NetTicktimeChange`], [`AllowOutcome`], etc.) are
+//! re-exported so you do not need a separate `erly-net-kernel` dependency
+//! for the common cases.
 //!
 //! ## Related crates
 //!
@@ -93,10 +95,12 @@ pub use error::NetKernelClientError;
 // do not need a second dep just to name the codec types. Per ADR 0017's
 // API-stability commitment.
 pub use erly_net_kernel::{
-    AllowedNodes, DistState, NameDomain, NameType, NetKernelError, NetTicktime, NodeName,
-    RpcEnvelope, StartedKind, TermDescription, encode_allowed_call, encode_get_net_ticktime_call,
-    encode_get_state_call, encode_nodename_call, parse_allowed_reply, parse_get_net_ticktime_reply,
-    parse_get_state_reply, parse_nodename_reply,
+    AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetKernelError, NetTicktime,
+    NetTicktimeChange, NodeName, RpcEnvelope, StartedKind, TermDescription, encode_allow_call,
+    encode_allowed_call, encode_get_net_ticktime_call, encode_get_state_call, encode_nodename_call,
+    encode_set_net_ticktime_call, parse_allow_reply, parse_allowed_reply,
+    parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
+    parse_set_net_ticktime_reply,
 };
 
 // Re-export upstream dist / connection types callers compose with.

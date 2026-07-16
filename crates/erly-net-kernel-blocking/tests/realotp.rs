@@ -16,11 +16,20 @@
 //! - `get_net_ticktime()` returns `Seconds(n)` with `n > 0` (the default
 //!   OTP net tick time is 60 seconds, but we accept any positive value to
 //!   tolerate custom configurations).
+//! - `set_net_ticktime()` round-trips `unchanged` (querying the current
+//!   value back) then `change_initiated` (a strictly higher value). Only
+//!   ever *increases* the fixture's tick time -- decreasing it risks
+//!   spurious disconnects under load; increasing it is always safe.
+//! - `allow()` round-trips `Allowed` via the empty-list no-op form ("[p]assing
+//!   `Nodes` as an empty list has never any affect at all", doc lines 259),
+//!   which observes the real `ok` reply without permanently restricting the
+//!   fixture's allow-list (a one-way mutation per OTP doc lines 253-257).
 
 use std::time::Duration;
 
 use erly_net_kernel_blocking::{
-    AllowedNodes, NetKernelClient, NetKernelClientError, NetTicktime, NodeName, StartedKind,
+    AllowOutcome, AllowedNodes, NetKernelClient, NetKernelClientError, NetTicktime,
+    NetTicktimeChange, NodeName, StartedKind,
 };
 use erly_otp_harness::{OtpFixture, OtpNodeSpec, SentinelStep};
 
@@ -128,6 +137,49 @@ fn net_kernel_live_against_real_otp() {
         !matches!(allowed, AllowedNodes::Ignored),
         "allowed() returned Ignored for a running fixture node; \
          the net_kernel gen_server should be available"
+    );
+
+    // -- set_net_ticktime() -> Unchanged for the current value, then
+    //    ChangeInitiated for a strictly higher value --
+    // Only ever increase the tick time: decreasing it risks tighter tick
+    // intervals disrupting the fixture's own connection; increasing it is
+    // always safe (net_kernel.erl doc: "If NetTicktime < PreviousNetTicktime,
+    // the net_ticktime change is done at the end of the transition period").
+    let current_secs = match ticktime {
+        NetTicktime::Seconds(n) => n,
+        other => panic!("expected Seconds(_) from get_net_ticktime for baseline; got {other:?}"),
+    };
+    let unchanged = live
+        .set_net_ticktime(current_secs, 60)
+        .expect("set_net_ticktime(current)");
+    eprintln!("set_net_ticktime(current): {unchanged:?}");
+    assert_eq!(
+        unchanged,
+        NetTicktimeChange::Unchanged,
+        "requesting the current tick time should report Unchanged"
+    );
+
+    let higher_secs = current_secs + 5;
+    let initiated = live
+        .set_net_ticktime(higher_secs, 5)
+        .expect("set_net_ticktime(higher)");
+    eprintln!("set_net_ticktime(higher): {initiated:?}");
+    assert_eq!(
+        initiated,
+        NetTicktimeChange::ChangeInitiated,
+        "requesting a strictly higher tick time should report ChangeInitiated"
+    );
+
+    // -- allow() -> Allowed via the no-op empty-list form --
+    // Passing [] is a documented no-op (net_kernel.erl doc lines 259); it
+    // observes the real `ok` reply shape without permanently restricting
+    // the fixture's allow-list.
+    let allow_result = live.allow(vec![]).expect("allow([])");
+    eprintln!("allow([]): {allow_result:?}");
+    assert_eq!(
+        allow_result,
+        AllowOutcome::Allowed,
+        "allow([]) should always report Allowed (vacuously true all_atoms check)"
     );
 
     live.close();

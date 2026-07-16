@@ -1,6 +1,10 @@
 //! net_kernel oracle (erly-net-kernel BIF decoders vs the real OTP
 //!                    `net_kernel` module)
 //!
+//! Covers the four query BIF decoders (`nodename`, `get_state`,
+//! `get_net_ticktime`, `allowed`) and the two mutation BIF decoders
+//! (`set_net_ticktime`, `allow`).
+//!
 //! The probe (`oracles/net-kernel/probe.erl`) starts two OTP peers:
 //!
 //!   - `DistPeer`   -- fully distributed, long names (-name, 127.0.0.1);
@@ -14,8 +18,10 @@
 //!
 //!   1. Optionally sets up peer state (e.g. calls `net_kernel:allow/1`
 //!      for the `allowed_restricted` extra).
-//!   2. Invokes the declared BIF on the declared peer, capturing the raw
-//!      reply -- the exact wire shape the erly-net-kernel decoders will see.
+//!   2. Builds the BIF's argument list from `(bif, extra)` (see
+//!      `build_args/2` in the probe) and invokes it on the declared peer,
+//!      capturing the raw reply -- the exact wire shape the
+//!      erly-net-kernel decoders will see.
 //!   3. Emits one TSV line: `<description>\t<reply_hex>`
 //!
 //! The Rust oracle test (`crates/erly-net-kernel/tests/oracle.rs`) decodes
@@ -43,11 +49,14 @@ const ORACLE_REL: &str = "../erly-net-kernel/tests/fixtures/net_kernel_oracle.to
 struct NetKernelInput {
     /// Human-readable scenario label, echoed back by the probe.
     description: String,
-    /// The BIF to call: `nodename` | `get_state` | `get_net_ticktime` | `allowed`.
+    /// The BIF to call: `nodename` | `get_state` | `get_net_ticktime` |
+    /// `allowed` | `set_net_ticktime` | `allow`.
     bif: String,
     /// Which peer to call against: `dist_peer` | `nodist_peer`.
     peer: String,
-    /// Extra setup: `allowed_restricted` | `-`.
+    /// Extra setup / argument descriptor: `allowed_restricted` |
+    /// `"T:TP"` (set_net_ticktime seconds:transition_period) | `invalid`
+    /// (allow) | `-`.
     extra: String,
 }
 
@@ -129,7 +138,8 @@ pub fn gen_net_kernel_oracle() -> Result<(), String> {
         "# net_kernel_oracle.toml -- committed differential oracle for\n\
          # erly-net-kernel's BIF decoders\n\
          # (parse_nodename_reply / parse_get_state_reply /\n\
-         #  parse_get_net_ticktime_reply / parse_allowed_reply).\n\
+         #  parse_get_net_ticktime_reply / parse_allowed_reply /\n\
+         #  parse_set_net_ticktime_reply / parse_allow_reply).\n\
          #\n\
          # DO NOT HAND-EDIT. Regenerate with:\n\
          #   cargo xtask gen-net-kernel-oracle\n\

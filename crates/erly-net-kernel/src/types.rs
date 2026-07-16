@@ -7,6 +7,8 @@
 //! - [`NameType`] -- the `name_type` field of a `DistState`.
 //! - [`NameDomain`] -- the `name_domain` field of a `DistState`.
 //! - [`NetTicktime`] -- the reply from `net_kernel:get_net_ticktime/0`.
+//! - [`NetTicktimeChange`] -- the reply from `net_kernel:set_net_ticktime/1,2`.
+//! - [`AllowOutcome`] -- the reply from `net_kernel:allow/1`.
 //!
 //! These types live in their own module so the codec (encoding.rs) and
 //! decoder (decoding.rs) can both import them without a circular dependency.
@@ -214,5 +216,74 @@ pub enum NetTicktime {
     ChangingTo(u64),
     /// Distribution is not running on the remote node; the BIF returns
     /// the atom `ignored`.
+    Ignored,
+}
+
+// ---------------------------------------------------------------------------
+// NetTicktimeChange
+// ---------------------------------------------------------------------------
+
+/// The reply from `net_kernel:set_net_ticktime/1,2`.
+///
+/// OTP's `handle_call({new_ticktime, T, TP}, ...)` (`net_kernel.erl` lines
+/// 1261-1312) returns one of three documented forms; `request/1` can also
+/// fall through to `retry_request_maybe/1` and return the bare atom
+/// `ignored`, same sentinel path as `nodename/0` and `allowed/0`
+/// (`ticktime_res/1` passes any atom through unchanged -- `net_kernel.erl`
+/// line 682).
+///
+/// Reference: `lib/kernel/src/net_kernel.erl`:
+/// - `set_net_ticktime/1,2` lines 434-445; spec lines 427-433, 438-443
+/// - `handle_call({new_ticktime,...})` lines 1261-1312
+/// - `ticktime_res/1` lines 680-682
+/// - `request/1` lines 745-758; `retry_request_maybe/1` lines 760-771
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetTicktimeChange {
+    /// The requested tick time already matches the current value; no
+    /// change was made (`net_kernel.erl` lines 1261-1263).
+    Unchanged,
+    /// A transition to the new tick time has begun
+    /// (`net_kernel.erl` lines 1264-1300).
+    ChangeInitiated,
+    /// A change is already in progress; this request was ignored and the
+    /// in-progress target tick time (in seconds) is returned
+    /// (`net_kernel.erl` lines 1306-1311). Note the *requested* value in
+    /// this call is discarded by OTP -- the reply reflects the change
+    /// already underway, not the newly requested target.
+    OngoingChangeTo(u64),
+    /// The `net_kernel` gen_server was unavailable; `request/1` fell
+    /// through to `retry_request_maybe/1`, which returned the atom
+    /// `ignored` for static-name nodes.
+    Ignored,
+}
+
+// ---------------------------------------------------------------------------
+// AllowOutcome
+// ---------------------------------------------------------------------------
+
+/// The reply from `net_kernel:allow/1`.
+///
+/// OTP's `handle_call({allow, Nodes}, ...)` (`net_kernel.erl` lines
+/// 1212-1220) checks `all_atoms(Nodes)`: `ok` on success (the allow-list is
+/// extended, or unchanged if `Nodes` is `[]` -- "\[p\]assing `Nodes` as an
+/// empty list has never any affect at all", doc lines 259), `error` if any
+/// element is not an atom. `request/1` can also fall through to
+/// `retry_request_maybe/1` and return the bare atom `ignored`, same
+/// sentinel path as `nodename/0` and `allowed/0`.
+///
+/// Reference: `lib/kernel/src/net_kernel.erl`:
+/// - `allow/1` line 266; spec lines 264-265
+/// - `handle_call({allow, Nodes}, ...)` lines 1212-1220
+/// - `request/1` lines 745-758; `retry_request_maybe/1` lines 760-771
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowOutcome {
+    /// `Nodes` were all atoms; the allow-list was extended (or left
+    /// unchanged when `Nodes` was empty or already fully present).
+    Allowed,
+    /// At least one element of `Nodes` was not an atom; no change was made.
+    Rejected,
+    /// The `net_kernel` gen_server was unavailable; `request/1` fell
+    /// through to `retry_request_maybe/1`, which returned the atom
+    /// `ignored` for static-name nodes.
     Ignored,
 }

@@ -6,19 +6,23 @@
 //
 //   build_term(x) -> parse_*_reply(term) == Ok(x)
 //
-// Four decoders are covered:
+// Six decoders are covered:
 //   - `nodename`:          `NodeName` (Named atom or Ignored sentinel)
 //   - `get_net_ticktime`:  `NetTicktime` (Seconds / ChangingTo / Ignored)
 //   - `allowed`:           `AllowedNodes` (Open / Restricted / Ignored)
 //   - `get_state`:         `DistState` (No, or Started with name/type/domain)
+//   - `set_net_ticktime`:  `NetTicktimeChange` (Unchanged / ChangeInitiated /
+//                           OngoingChangeTo / Ignored)
+//   - `allow`:             `AllowOutcome` (Allowed / Rejected / Ignored)
 //
 // `get_state` is the most complex: it returns a four-key map when started,
 // or `#{started => no}` when distribution is off. Both paths are covered.
 
 use erly_etf::{BigInt, Sign, Term};
 use erly_net_kernel::{
-    AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NodeName, StartedKind,
-    parse_allowed_reply, parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
+    AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NetTicktimeChange,
+    NodeName, StartedKind, parse_allow_reply, parse_allowed_reply, parse_get_net_ticktime_reply,
+    parse_get_state_reply, parse_nodename_reply, parse_set_net_ticktime_reply,
 };
 use erly_symbols::Atom;
 use proptest::prelude::*;
@@ -27,6 +31,8 @@ const NODENAME: &str = "net_kernel:nodename";
 const GET_STATE: &str = "net_kernel:get_state";
 const GET_NET_TICKTIME: &str = "net_kernel:get_net_ticktime";
 const ALLOWED: &str = "net_kernel:allowed";
+const SET_NET_TICKTIME: &str = "net_kernel:set_net_ticktime";
+const ALLOW: &str = "net_kernel:allow";
 
 // ---------------------------------------------------------------------------
 // Generators
@@ -219,6 +225,52 @@ fn build_dist_state_term(state: &DistState) -> Term {
     ])
 }
 
+/// Generate a `NetTicktimeChange` value.
+///
+/// Same seconds range rationale as `arb_net_ticktime`: up to `i32::MAX` here;
+/// BigInt encoding is exercised by the hand-built unit tests.
+fn arb_net_ticktime_change() -> impl Strategy<Value = NetTicktimeChange> {
+    prop_oneof![
+        Just(NetTicktimeChange::Unchanged),
+        Just(NetTicktimeChange::ChangeInitiated),
+        (1u64..=(i32::MAX as u64)).prop_map(NetTicktimeChange::OngoingChangeTo),
+        Just(NetTicktimeChange::Ignored),
+    ]
+}
+
+/// Build the Term OTP emits for `set_net_ticktime/1,2`.
+fn build_net_ticktime_change_term(change: &NetTicktimeChange) -> Term {
+    match change {
+        NetTicktimeChange::Unchanged => Term::Atom(Atom::from_utf8(b"unchanged").expect("atom")),
+        NetTicktimeChange::ChangeInitiated => {
+            Term::Atom(Atom::from_utf8(b"change_initiated").expect("atom"))
+        }
+        NetTicktimeChange::OngoingChangeTo(n) => Term::Tuple(vec![
+            Term::Atom(Atom::from_utf8(b"ongoing_change_to").expect("atom")),
+            u64_to_term(*n),
+        ]),
+        NetTicktimeChange::Ignored => Term::Atom(Atom::from_utf8(b"ignored").expect("atom")),
+    }
+}
+
+/// Generate an `AllowOutcome` value.
+fn arb_allow_outcome() -> impl Strategy<Value = AllowOutcome> {
+    prop_oneof![
+        Just(AllowOutcome::Allowed),
+        Just(AllowOutcome::Rejected),
+        Just(AllowOutcome::Ignored),
+    ]
+}
+
+/// Build the Term OTP emits for `allow/1`.
+fn build_allow_outcome_term(outcome: &AllowOutcome) -> Term {
+    match outcome {
+        AllowOutcome::Allowed => Term::Atom(Atom::from_utf8(b"ok").expect("atom")),
+        AllowOutcome::Rejected => Term::Atom(Atom::from_utf8(b"error").expect("atom")),
+        AllowOutcome::Ignored => Term::Atom(Atom::from_utf8(b"ignored").expect("atom")),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Round-trip tests
 // ---------------------------------------------------------------------------
@@ -265,5 +317,25 @@ proptest! {
         let decoded = parse_get_state_reply(term, GET_STATE)
             .unwrap_or_else(|e| panic!("decode failed for {:?}: {e}", state));
         prop_assert_eq!(decoded, state);
+    }
+
+    /// `set_net_ticktime` round-trip: Unchanged/ChangeInitiated/
+    /// OngoingChangeTo/Ignored -> Term -> parse -> same.
+    #[test]
+    fn roundtrip_net_ticktime_change(change in arb_net_ticktime_change()) {
+        let term = build_net_ticktime_change_term(&change);
+        let decoded = parse_set_net_ticktime_reply(term, SET_NET_TICKTIME)
+            .unwrap_or_else(|e| panic!("decode failed for {:?}: {e}", change));
+        prop_assert_eq!(decoded, change);
+    }
+
+    /// `allow` round-trip: Allowed/Rejected/Ignored -> ok/error/ignored
+    /// Term -> parse -> same.
+    #[test]
+    fn roundtrip_allow_outcome(outcome in arb_allow_outcome()) {
+        let term = build_allow_outcome_term(&outcome);
+        let decoded = parse_allow_reply(term, ALLOW)
+            .unwrap_or_else(|e| panic!("decode failed for {:?}: {e}", outcome));
+        prop_assert_eq!(decoded, outcome);
     }
 }

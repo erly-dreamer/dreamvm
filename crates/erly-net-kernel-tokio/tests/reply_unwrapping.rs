@@ -14,9 +14,10 @@ use erly_etf::Term;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 
 use erly_net_kernel_tokio::{
-    AllowedNodes, ClosedReason, DistState, NetKernelClient, NetKernelClientError, NetTicktime,
-    NodeName, StartedKind,
+    AllowOutcome, AllowedNodes, ClosedReason, DistState, NetKernelClient, NetKernelClientError,
+    NetTicktime, NetTicktimeChange, NodeName, StartedKind,
 };
+use erly_symbols::Atom;
 
 fn atom_term(s: &str) -> Term {
     use erly_symbols::Atom;
@@ -165,6 +166,72 @@ async fn allowed_ignored_returns_ignored() {
     );
 }
 
+/// `set_net_ticktime` with `unchanged` returns `Unchanged`.
+#[tokio::test]
+async fn set_net_ticktime_unchanged_returns_unchanged() {
+    let reply = atom_term("unchanged");
+    let live = build_live(vec![reply]);
+    let result = live
+        .set_net_ticktime(60, 60)
+        .await
+        .expect("set_net_ticktime");
+    assert_eq!(result, NetTicktimeChange::Unchanged);
+}
+
+/// `set_net_ticktime` with `change_initiated` returns `ChangeInitiated`.
+#[tokio::test]
+async fn set_net_ticktime_change_initiated_returns_change_initiated() {
+    let reply = atom_term("change_initiated");
+    let live = build_live(vec![reply]);
+    let result = live
+        .set_net_ticktime(65, 5)
+        .await
+        .expect("set_net_ticktime");
+    assert_eq!(result, NetTicktimeChange::ChangeInitiated);
+}
+
+/// `set_net_ticktime` with `{ongoing_change_to, 65}` returns `OngoingChangeTo(65)`.
+#[tokio::test]
+async fn set_net_ticktime_ongoing_change_returns_ongoing_change_to() {
+    let reply = Term::Tuple(vec![atom_term("ongoing_change_to"), Term::SmallInteger(65)]);
+    let live = build_live(vec![reply]);
+    let result = live
+        .set_net_ticktime(70, 5)
+        .await
+        .expect("set_net_ticktime");
+    assert_eq!(result, NetTicktimeChange::OngoingChangeTo(65));
+}
+
+/// `allow` with `ok` returns `Allowed`.
+#[tokio::test]
+async fn allow_ok_returns_allowed() {
+    let reply = atom_term("ok");
+    let live = build_live(vec![reply]);
+    let result = live.allow(vec![]).await.expect("allow");
+    assert_eq!(result, AllowOutcome::Allowed);
+}
+
+/// `allow` with `error` returns `Rejected`.
+#[tokio::test]
+async fn allow_error_returns_rejected() {
+    let reply = atom_term("error");
+    let live = build_live(vec![reply]);
+    let result = live
+        .allow(vec![Atom::known("a@host")])
+        .await
+        .expect("allow");
+    assert_eq!(result, AllowOutcome::Rejected);
+}
+
+/// `allow` with `ignored` returns `Ignored`.
+#[tokio::test]
+async fn allow_ignored_returns_ignored() {
+    let reply = atom_term("ignored");
+    let live = build_live(vec![reply]);
+    let result = live.allow(vec![]).await.expect("allow");
+    assert_eq!(result, AllowOutcome::Ignored);
+}
+
 // ---------------------------------------------------------------------------
 // Malformed reply paths
 // ---------------------------------------------------------------------------
@@ -211,6 +278,30 @@ async fn allowed_bad_reply_is_unexpected_reply() {
     let reply = Term::SmallInteger(42);
     let live = build_live(vec![reply]);
     let err = live.allowed().await.unwrap_err();
+    assert!(
+        matches!(err, NetKernelClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `set_net_ticktime` with a malformed reply surfaces as `UnexpectedReply`.
+#[tokio::test]
+async fn set_net_ticktime_bad_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(1);
+    let live = build_live(vec![reply]);
+    let err = live.set_net_ticktime(60, 60).await.unwrap_err();
+    assert!(
+        matches!(err, NetKernelClientError::UnexpectedReply { .. }),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+/// `allow` with a malformed reply surfaces as `UnexpectedReply`.
+#[tokio::test]
+async fn allow_bad_reply_is_unexpected_reply() {
+    let reply = Term::SmallInteger(1);
+    let live = build_live(vec![reply]);
+    let err = live.allow(vec![]).await.unwrap_err();
     assert!(
         matches!(err, NetKernelClientError::UnexpectedReply { .. }),
         "expected UnexpectedReply, got {err:?}"

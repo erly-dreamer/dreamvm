@@ -1,7 +1,8 @@
 # net_kernel_oracle.toml -- committed differential oracle for
 # erly-net-kernel's BIF decoders
 # (parse_nodename_reply / parse_get_state_reply /
-#  parse_get_net_ticktime_reply / parse_allowed_reply).
+#  parse_get_net_ticktime_reply / parse_allowed_reply /
+#  parse_set_net_ticktime_reply / parse_allow_reply).
 #
 # DO NOT HAND-EDIT. Regenerate with:
 #   cargo xtask gen-net-kernel-oracle
@@ -77,6 +78,55 @@ reply_hex = "83680277026f6b6c00000001770c66616b65406578616d706c656a"
 [[entry]]
 description = "allowed returns Ignored when net_kernel not running"
 bif = "allowed"
+peer = "nodist_peer"
+extra = "-"
+reply_hex = "83770769676e6f726564"
+
+[[entry]]
+description = "set_net_ticktime returns Unchanged for the current value"
+bif = "set_net_ticktime"
+peer = "dist_peer"
+extra = "60:60"
+reply_hex = "837709756e6368616e676564"
+
+[[entry]]
+description = "set_net_ticktime returns ChangeInitiated for a higher value"
+bif = "set_net_ticktime"
+peer = "dist_peer"
+extra = "65:5"
+reply_hex = "8377106368616e67655f696e69746961746564"
+
+[[entry]]
+description = "set_net_ticktime returns OngoingChangeTo while a change is in progress"
+bif = "set_net_ticktime"
+peer = "dist_peer"
+extra = "70:5"
+reply_hex = "83680277116f6e676f696e675f6368616e67655f746f6141"
+
+[[entry]]
+description = "set_net_ticktime returns Ignored when net_kernel not running"
+bif = "set_net_ticktime"
+peer = "nodist_peer"
+extra = "-"
+reply_hex = "83770769676e6f726564"
+
+[[entry]]
+description = "allow returns Allowed for the empty-list no-op form"
+bif = "allow"
+peer = "dist_peer"
+extra = "-"
+reply_hex = "8377026f6b"
+
+[[entry]]
+description = "allow returns Rejected for a non-atom node list element"
+bif = "allow"
+peer = "dist_peer"
+extra = "invalid"
+reply_hex = "8377056572726f72"
+
+[[entry]]
+description = "allow returns Ignored when net_kernel not running"
+bif = "allow"
 peer = "nodist_peer"
 extra = "-"
 reply_hex = "83770769676e6f726564"

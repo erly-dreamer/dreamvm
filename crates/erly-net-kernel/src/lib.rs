@@ -1,10 +1,11 @@
 //! Typed request and reply shapes for the OTP `net_kernel` module.
 //!
-//! Encodes `net_kernel` query BIF calls as Erlang terms and decodes the
-//! typed replies. Pure functions over [`erly_etf::Term`]; no I/O, no
-//! connection management. If you want to query a live node from Rust, use
-//! `erly-net-kernel-blocking` or `erly-net-kernel-tokio` instead, which
-//! drive this codec over a dist connection.
+//! Encodes `net_kernel` BIF calls (both queries and mutations) as Erlang
+//! terms and decodes the typed replies. Pure functions over
+//! [`erly_etf::Term`]; no I/O, no connection management. If you want to
+//! query or mutate a live node from Rust, use `erly-net-kernel-blocking` or
+//! `erly-net-kernel-tokio` instead, which drive this codec over a dist
+//! connection.
 //!
 //! ## Quick start
 //!
@@ -36,6 +37,12 @@
 //! - `get_net_ticktime/0` returns the current net tick time in seconds.
 //! - `allowed/0` returns the list of explicitly allowed node names.
 //!
+//! Two mutation BIFs are also covered:
+//!
+//! - `set_net_ticktime/1,2` changes the net tick time, optionally over a
+//!   transition period.
+//! - `allow/1` extends the peer's allow-list (which nodes may connect).
+//!
 //! **Sans-io** means these are pure encode/decode functions. You call
 //! `encode_*` to build the wire term, send it through whatever transport
 //! you use, and pass the reply term to `parse_*` for a typed result. The
@@ -43,16 +50,20 @@
 //!
 //! ## Main entry points
 //!
-//! **Encoding** (build call terms, all zero-arity):
+//! **Encoding** (build call terms):
 //! - [`encode_nodename_call`], [`encode_get_state_call`],
-//!   [`encode_get_net_ticktime_call`], [`encode_allowed_call`].
+//!   [`encode_get_net_ticktime_call`], [`encode_allowed_call`] (all
+//!   zero-arity queries).
+//! - [`encode_set_net_ticktime_call`], [`encode_allow_call`] (mutations).
 //!
 //! **Decoding** (parse reply terms):
 //! - [`parse_nodename_reply`], [`parse_get_state_reply`],
 //!   [`parse_get_net_ticktime_reply`], [`parse_allowed_reply`].
+//! - [`parse_set_net_ticktime_reply`], [`parse_allow_reply`].
 //!
 //! **Types**: [`NodeName`], [`AllowedNodes`], [`DistState`], [`StartedKind`],
-//! [`NameType`], [`NameDomain`], [`NetTicktime`].
+//! [`NameType`], [`NameDomain`], [`NetTicktime`], [`NetTicktimeChange`],
+//! [`AllowOutcome`].
 //!
 //! **Errors**: [`NetKernelError`] carries typed failures including
 //! `BadRpc` (the peer's RPC layer returned an error), `UnexpectedReply`
@@ -81,13 +92,15 @@ mod error;
 mod types;
 
 pub use decoding::{
-    parse_allowed_reply, parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
+    parse_allow_reply, parse_allowed_reply, parse_get_net_ticktime_reply, parse_get_state_reply,
+    parse_nodename_reply, parse_set_net_ticktime_reply,
 };
 pub use encoding::{
-    RpcEnvelope, encode_allowed_call, encode_get_net_ticktime_call, encode_get_state_call,
-    encode_nodename_call,
+    RpcEnvelope, encode_allow_call, encode_allowed_call, encode_get_net_ticktime_call,
+    encode_get_state_call, encode_nodename_call, encode_set_net_ticktime_call,
 };
 pub use error::{NetKernelError, TermDescription};
 pub use types::{
-    AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NodeName, StartedKind,
+    AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NetTicktimeChange,
+    NodeName, StartedKind,
 };

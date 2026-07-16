@@ -8,9 +8,11 @@
 //! - `reply_hex` -- `term_to_binary` hex of the raw reply (rpc:call result
 //!   for the distributed peer; peer:call result for the non-distributed peer).
 //! - `bif`       -- which decoder to invoke: `nodename` | `get_state` |
-//!   `get_net_ticktime` | `allowed`.
+//!   `get_net_ticktime` | `allowed` | `set_net_ticktime` | `allow`.
 //! - `peer`      -- which peer was used: `dist_peer` | `nodist_peer`.
-//! - `extra`     -- optional setup descriptor: `allowed_restricted` | `-`.
+//! - `extra`     -- optional setup / argument descriptor: `allowed_restricted`
+//!   | `"T:TP"` (set_net_ticktime seconds:transition_period) | `invalid`
+//!   (allow) | `-`.
 //!
 //! The probe starts one distributed peer (longnames, 127.0.0.1) and one
 //! non-distributed peer (net_kernel not running). The non-distributed peer
@@ -35,8 +37,9 @@
 
 use erly_etf::{Term, decode_with_prefix};
 use erly_net_kernel::{
-    AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NodeName, StartedKind,
-    parse_allowed_reply, parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
+    AllowOutcome, AllowedNodes, DistState, NameDomain, NameType, NetTicktime, NetTicktimeChange,
+    NodeName, StartedKind, parse_allow_reply, parse_allowed_reply, parse_get_net_ticktime_reply,
+    parse_get_state_reply, parse_nodename_reply, parse_set_net_ticktime_reply,
 };
 
 const ORACLE_TOML: &str = include_str!("fixtures/net_kernel_oracle.toml");
@@ -99,6 +102,8 @@ fn net_kernel_decoders_match_otp() {
             "get_state" => assert_get_state(entry, reply),
             "get_net_ticktime" => assert_get_net_ticktime(entry, reply),
             "allowed" => assert_allowed(entry, reply),
+            "set_net_ticktime" => assert_set_net_ticktime(entry, reply),
+            "allow" => assert_allow(entry, reply),
             other => panic!("unknown bif in oracle entry: {other:?}"),
         }
     }
@@ -292,6 +297,100 @@ fn assert_allowed(entry: &Entry, reply: Term) {
         ("nodist_peer", _) => {
             assert!(
                 matches!(result, AllowedNodes::Ignored),
+                "{}: expected Ignored for non-distributed peer, got {result:?}",
+                entry.description
+            );
+        }
+        (peer, extra) => panic!(
+            "{}: unexpected (peer, extra) combination: ({peer:?}, {extra:?})",
+            entry.description
+        ),
+    }
+}
+
+/// `net_kernel:set_net_ticktime/2` -- Unchanged, ChangeInitiated, or
+/// OngoingChangeTo for the distributed peer (selected by `entry.extra`,
+/// which mirrors the probe's `T:TP` argument encoding); Ignored for the
+/// non-distributed peer.
+fn assert_set_net_ticktime(entry: &Entry, reply: Term) {
+    let result = parse_set_net_ticktime_reply(reply, "net_kernel:set_net_ticktime/2")
+        .unwrap_or_else(|e| {
+            panic!(
+                "{}: parse_set_net_ticktime_reply failed: {e:?}",
+                entry.description
+            )
+        });
+    match (entry.peer.as_str(), entry.extra.as_str()) {
+        ("dist_peer", "60:60") => {
+            // Requesting the peer's current (default) tick time.
+            assert!(
+                matches!(result, NetTicktimeChange::Unchanged),
+                "{}: expected Unchanged, got {result:?}",
+                entry.description
+            );
+        }
+        ("dist_peer", "65:5") => {
+            assert!(
+                matches!(result, NetTicktimeChange::ChangeInitiated),
+                "{}: expected ChangeInitiated, got {result:?}",
+                entry.description
+            );
+        }
+        ("dist_peer", "70:5") => {
+            // The requested T (70) is discarded by OTP while a change is
+            // already in progress; the reply carries the in-progress
+            // target (65) from the preceding scenario.
+            match result {
+                NetTicktimeChange::OngoingChangeTo(n) => {
+                    assert_eq!(
+                        n, 65,
+                        "{}: expected in-progress target 65, got {n}",
+                        entry.description
+                    );
+                }
+                other => panic!(
+                    "{}: expected OngoingChangeTo, got {other:?}",
+                    entry.description
+                ),
+            }
+        }
+        ("nodist_peer", _) => {
+            assert!(
+                matches!(result, NetTicktimeChange::Ignored),
+                "{}: expected Ignored for non-distributed peer, got {result:?}",
+                entry.description
+            );
+        }
+        (peer, extra) => panic!(
+            "{}: unexpected (peer, extra) combination: ({peer:?}, {extra:?})",
+            entry.description
+        ),
+    }
+}
+
+/// `net_kernel:allow/1` -- Allowed or Rejected for the distributed peer
+/// (selected by `entry.extra`); Ignored for the non-distributed peer.
+fn assert_allow(entry: &Entry, reply: Term) {
+    let result = parse_allow_reply(reply, "net_kernel:allow/1")
+        .unwrap_or_else(|e| panic!("{}: parse_allow_reply failed: {e:?}", entry.description));
+    match (entry.peer.as_str(), entry.extra.as_str()) {
+        ("dist_peer", "invalid") => {
+            assert!(
+                matches!(result, AllowOutcome::Rejected),
+                "{}: expected Rejected, got {result:?}",
+                entry.description
+            );
+        }
+        ("dist_peer", _) => {
+            assert!(
+                matches!(result, AllowOutcome::Allowed),
+                "{}: expected Allowed, got {result:?}",
+                entry.description
+            );
+        }
+        ("nodist_peer", _) => {
+            assert!(
+                matches!(result, AllowOutcome::Ignored),
                 "{}: expected Ignored for non-distributed peer, got {result:?}",
                 entry.description
             );

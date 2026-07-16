@@ -7,16 +7,23 @@
 //! - [`encode_get_net_ticktime_call`] -- `net_kernel:get_net_ticktime/0`
 //! - [`encode_allowed_call`] -- `net_kernel:allowed/0`
 //!
-//! All four BIFs take no arguments; each encoder produces an `RpcEnvelope`
-//! with an empty argument list (`Term::Nil`).
+//! All four query BIFs take no arguments; each encoder produces an
+//! `RpcEnvelope` with an empty argument list (`Term::Nil`).
+//!
+//! One entry point per mutation BIF:
+//!
+//! - [`encode_set_net_ticktime_call`] -- `net_kernel:set_net_ticktime/2`
+//! - [`encode_allow_call`] -- `net_kernel:allow/1`
 //!
 //! Reference: `lib/kernel/src/net_kernel.erl`.
 //! - `nodename/0` lines 281-282 (calls `request(nodename)` -> `gen_server:call`)
 //! - `get_state/0` lines 328-339 (spec lines 324-327)
 //! - `get_net_ticktime/0` lines 465-466 (spec lines 462-464)
 //! - `allowed/0` line 276 (spec lines 274-275; `handle_call(allowed)` lines 1222-1223)
+//! - `set_net_ticktime/1,2` lines 434-445 (spec lines 427-433, 438-443)
+//! - `allow/1` line 266 (spec lines 264-265)
 
-use erly_etf::Term;
+use erly_etf::{BigInt, Sign, Term};
 use erly_symbols::Atom;
 
 pub use erly_rpc::RpcEnvelope;
@@ -98,6 +105,109 @@ pub fn encode_allowed_call() -> RpcEnvelope {
     }
 }
 
+/// Encode a `net_kernel:set_net_ticktime/2` envelope.
+///
+/// `seconds` is the new net tick time (OTP's `pos_integer()` `NetTicktime`);
+/// `transition_period` is the transition window in seconds (OTP's
+/// `non_neg_integer()` `TransitionPeriod`, default `60` when called via
+/// `set_net_ticktime/1`). We always encode the explicit-arity-2 form over
+/// RPC; a caller wanting `set_net_ticktime/1` semantics passes `60` for
+/// `transition_period`.
+///
+/// Returns one of: `unchanged`, `change_initiated`,
+/// `{ongoing_change_to, NewNetTicktime}`, or `ignored`.
+///
+/// Reference: `lib/kernel/src/net_kernel.erl::set_net_ticktime/1,2`
+/// lines 434-445; spec lines 427-433, 438-443.
+pub fn encode_set_net_ticktime_call(seconds: u64, transition_period: u64) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("net_kernel"),
+        function: Atom::known("set_net_ticktime"),
+        args: list2(
+            u64_to_pos_integer_term(seconds),
+            u64_to_pos_integer_term(transition_period),
+        ),
+        label: "net_kernel:set_net_ticktime",
+    }
+}
+
+/// Encode a `net_kernel:allow/1` envelope.
+///
+/// `nodes` is the list of node-name atoms to add to the allow-list. Passing
+/// an empty list is a documented no-op on the OTP side ("\[p\]assing `Nodes`
+/// as an empty list has never any affect at all", doc lines 259) and is the
+/// safe way to observe the `ok` reply shape without mutating the peer's
+/// allow-list.
+///
+/// Returns `ok` (all elements were atoms), `error` (at least one element
+/// was not an atom), or `ignored` (gen_server unavailable).
+///
+/// **One-way mutation.** Per OTP doc lines 253-257: once the allow-list is
+/// non-empty, it is not possible to remove nodes from it, and any node not
+/// in the list will be rejected on future connection attempts. Callers
+/// should treat a non-empty `nodes` argument as a permanent restriction for
+/// the peer's lifetime.
+///
+/// Reference: `lib/kernel/src/net_kernel.erl::allow/1` line 266;
+/// spec lines 264-265; `handle_call({allow, Nodes}, ...)` lines 1212-1220.
+pub fn encode_allow_call(nodes: Vec<Atom>) -> RpcEnvelope {
+    RpcEnvelope {
+        module: Atom::known("net_kernel"),
+        function: Atom::known("allow"),
+        args: list1(atom_list(nodes)),
+        label: "net_kernel:allow",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Build a one-element proper list (for `allow([Nodes])`'s single argument).
+fn list1(elem: Term) -> Term {
+    Term::List {
+        elements: vec![elem],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Build a two-element proper list (for `set_net_ticktime`'s two arguments).
+fn list2(a: Term, b: Term) -> Term {
+    Term::List {
+        elements: vec![a, b],
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Build a proper list of `Term::Atom` from a `Vec<Atom>`.
+fn atom_list(atoms: Vec<Atom>) -> Term {
+    if atoms.is_empty() {
+        return Term::Nil;
+    }
+    Term::List {
+        elements: atoms.into_iter().map(Term::Atom).collect(),
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Encode a non-negative `u64` as the narrowest ETF integer term that holds
+/// it: `SmallInteger` (0..=255), `Integer` (fits `i32`), or `BigInt`
+/// (positive, trailing-zero-trimmed little-endian digits). Infallible --
+/// mirrors `erly-system-info`'s `u32_to_nonneg_integer_term` pattern, widened
+/// to `u64` for the `set_net_ticktime` seconds arguments.
+fn u64_to_pos_integer_term(n: u64) -> Term {
+    if let Ok(b) = u8::try_from(n) {
+        return Term::SmallInteger(b);
+    }
+    if let Ok(i) = i32::try_from(n) {
+        return Term::Integer(i);
+    }
+    let mut digits = n.to_le_bytes().to_vec();
+    while digits.len() > 1 && digits.last() == Some(&0) {
+        digits.pop();
+    }
+    Term::BigInt(BigInt {
+        sign: Sign::Positive,
+        digits,
+    })
+}

@@ -23,8 +23,9 @@ the async connection-driving wrapper:
   constructor for sharing an adapter across BIF families or wiring a
   non-default transport (TLS, bespoke); also backs `MockAsyncAdapter`
   unit tests.
-- One typed async method per BIF: `nodename`, `get_state`, `get_net_ticktime`,
-  and `allowed`. Each encodes via the sans-io sibling's encoder, drives the
+- One typed async method per BIF: four queries (`nodename`, `get_state`,
+  `get_net_ticktime`, `allowed`) and two mutations (`set_net_ticktime`,
+  `allow`). Each encodes via the sans-io sibling's encoder, drives the
   async RPC round trip via `AsyncClient::run_rpc`, and decodes the reply via
   the sibling's decoder.
 - `NetKernelClientError` -- the async error type, mirroring the blocking
@@ -40,7 +41,8 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 ## In scope
 
 - `NetKernelClient<A: AsyncAdapter>` with the same BIF surface as the
-  blocking sibling (`nodename`, `get_state`, `get_net_ticktime`, `allowed`).
+  blocking sibling (`nodename`, `get_state`, `get_net_ticktime`, `allowed`,
+  `set_net_ticktime`, `allow`).
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every async method).
 - Async connect via `erly-erldist-tokio`.
@@ -69,23 +71,17 @@ Reference: `lib/kernel/src/net_kernel.erl`.
 - **Blocking runtime** -- handled by the sibling crate
   `erly-net-kernel-blocking` per ADR 0028. This crate is async-only.
 
-### Known gaps (in-domain, inherited from the codec)
-
-Tracked in `docs/process/backlog.md` under "BIF codec mutation gap."
-These belong in the codec first; this wrapper inherits them when the
-codec adds them.
-
-- **Mutation BIFs.** `connect_node/1`, `disconnect/1`, `setopts/2`,
-  `set_net_ticktime/1,2`, `allow/1` are not yet implemented in the
-  codec (`erly-net-kernel`). See that crate's Known gaps section. A
-  tool builder managing a remote peer's distribution settings would
-  expect to call them via the same client. This wrapper will inherit
-  them when the codec adds them.
-- **Lifecycle BIFs.** `start/1,2`, `stop/0` belong in the codec first
-  for the same reason.
-
 ### Deferred (with engineering reason)
 
+- **Mutation BIFs the codec defers.** `connect_node/1`, `disconnect/1`,
+  `setopts/2`, `start/1,2`, `stop/0` are deferred in the codec
+  (`erly-net-kernel`) with concrete engineering blockers (needs-second-
+  node topology for `connect_node`/`disconnect`, no typed
+  `inet:socket_setopt()` surface for `setopts`, self-defeating-over-dist
+  / trivial-error-only oracle for `start`/`stop`). See that crate's
+  Deferred section for the full reasoning. This wrapper inherits the
+  deferral; a corresponding async method lands here when the codec
+  ships the BIF.
 - **`nodes_info/0` async method.** Inherits the codec's deferral:
   the codec cannot decode the opaque `#net_address{}` record without
   committed fixtures from a peer whose address shape has been
@@ -95,8 +91,9 @@ codec adds them.
 
 ## Definition of done for v0.1
 
-- All four async methods (`nodename`, `get_state`, `get_net_ticktime`,
-  `allowed`) round-trip end-to-end via `MockAsyncAdapter`.
+- All six async methods (`nodename`, `get_state`, `get_net_ticktime`,
+  `allowed`, `set_net_ticktime`, `allow`) round-trip end-to-end via
+  `MockAsyncAdapter`.
 - Reply-unwrapping tests cover the happy and malformed paths for each BIF
   (in `tests/reply_unwrapping.rs`).
 - Live-only error variants are exercised: adapter send error surfaces as
@@ -136,9 +133,13 @@ microseconds. Benchmarks not earned (deferred-with-trigger per ADR 0015).
   with canned replies. Pure decoder edge cases live in
   `erly-net-kernel::tests::decoding`; this crate covers the
   async-drive-loop surface:
-  - Happy-path "reply through async drive loop" sanity tests per BIF.
+  - Happy-path "reply through async drive loop" sanity tests per BIF,
+    including `set_net_ticktime`'s three success outcomes
+    (Unchanged/ChangeInitiated/OngoingChangeTo) and `allow`'s three
+    outcomes (Allowed/Rejected/Ignored).
   - Malformed reply paths (non-atom nodename, non-map get_state, bad
-    get_net_ticktime tuple, bad allowed reply).
+    get_net_ticktime tuple, bad allowed reply, bad set_net_ticktime
+    reply, bad allow reply).
   - Live-only failure variants: adapter send error (`build_failing_live`
     surfaces as `NodeDown` via waker drain), `BadRpc` envelope mapping,
     display assertions.

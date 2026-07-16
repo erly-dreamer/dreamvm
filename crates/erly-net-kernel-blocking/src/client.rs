@@ -6,23 +6,27 @@ use erly_erldist::HandshakeIdentity;
 use erly_erldist::PeerInfo;
 use erly_erldist_blocking::{Adapter, ConnectOptions, DistConnection};
 use erly_net_kernel::{
-    AllowedNodes, NodeName as NetKernelNodeName, encode_allowed_call, encode_get_net_ticktime_call,
-    encode_get_state_call, encode_nodename_call, parse_allowed_reply, parse_get_net_ticktime_reply,
-    parse_get_state_reply, parse_nodename_reply,
+    AllowOutcome, AllowedNodes, NetTicktimeChange, NodeName as NetKernelNodeName,
+    encode_allow_call, encode_allowed_call, encode_get_net_ticktime_call, encode_get_state_call,
+    encode_nodename_call, encode_set_net_ticktime_call, parse_allow_reply, parse_allowed_reply,
+    parse_get_net_ticktime_reply, parse_get_state_reply, parse_nodename_reply,
+    parse_set_net_ticktime_reply,
 };
 use erly_rpc::Rpc;
 use erly_rpc_blocking::BlockingClient;
-use erly_symbols::NodeName;
+use erly_symbols::{Atom, NodeName};
 
 use crate::error::NetKernelClientError;
 
 pub(crate) use erly_net_kernel::{DistState, NetTicktime};
 
-/// A live connection to a remote BEAM node for querying `net_kernel` state.
+/// A live connection to a remote BEAM node for querying and mutating
+/// `net_kernel` state.
 ///
 /// Wraps `net_kernel:nodename/0`, `net_kernel:get_state/0`,
-/// `net_kernel:get_net_ticktime/0`, and `net_kernel:allowed/0` via the
-/// BEAM distribution protocol.
+/// `net_kernel:get_net_ticktime/0`, `net_kernel:allowed/0` (queries),
+/// and `net_kernel:set_net_ticktime/1,2`, `net_kernel:allow/1`
+/// (mutations) via the BEAM distribution protocol.
 ///
 /// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
@@ -152,5 +156,62 @@ impl<A: Adapter> NetKernelClient<A> {
     pub fn allowed(&mut self) -> Result<AllowedNodes, NetKernelClientError> {
         let reply = self.0.run_rpc(encode_allowed_call())?;
         parse_allowed_reply(reply, "net_kernel:allowed").map_err(Into::into)
+    }
+
+    // ----- set_net_ticktime -----
+
+    /// Call `net_kernel:set_net_ticktime/2`.
+    ///
+    /// `seconds` is the new net tick time; `transition_period` is the
+    /// transition window in seconds (pass `60` for `set_net_ticktime/1`
+    /// semantics -- OTP's `?DEFAULT_TRANSITION_PERIOD`).
+    ///
+    /// Returns [`NetTicktimeChange::Unchanged`] when `seconds` already
+    /// matches the current tick time, [`NetTicktimeChange::ChangeInitiated`]
+    /// when a transition has begun, [`NetTicktimeChange::OngoingChangeTo`]
+    /// when a change was already in progress (the reply carries the
+    /// in-progress target, not the newly requested value -- OTP discards
+    /// the new request), or [`NetTicktimeChange::Ignored`] if distribution
+    /// is not running on the peer.
+    ///
+    /// Reference: `lib/kernel/src/net_kernel.erl::set_net_ticktime/1,2`
+    /// lines 434-445; spec lines 427-433, 438-443;
+    /// `handle_call({new_ticktime,...})` lines 1261-1312.
+    pub fn set_net_ticktime(
+        &mut self,
+        seconds: u64,
+        transition_period: u64,
+    ) -> Result<NetTicktimeChange, NetKernelClientError> {
+        let reply = self
+            .0
+            .run_rpc(encode_set_net_ticktime_call(seconds, transition_period))?;
+        parse_set_net_ticktime_reply(reply, "net_kernel:set_net_ticktime").map_err(Into::into)
+    }
+
+    // ----- allow -----
+
+    /// Call `net_kernel:allow/1`.
+    ///
+    /// `nodes` is the list of node-name atoms to add to the peer's
+    /// allow-list. Passing an empty list is a documented no-op on the OTP
+    /// side and is the safe way to observe the `ok` reply shape without
+    /// mutating the peer's allow-list.
+    ///
+    /// **One-way mutation.** Once the allow-list is non-empty, OTP does not
+    /// support removing nodes from it; any node not in the list will be
+    /// rejected on future connection attempts to the peer. Callers should
+    /// treat a non-empty `nodes` argument as a permanent restriction for
+    /// the peer's lifetime.
+    ///
+    /// Returns [`AllowOutcome::Allowed`] (`ok`; all elements were atoms),
+    /// [`AllowOutcome::Rejected`] (`error`; at least one element was not an
+    /// atom), or [`AllowOutcome::Ignored`] (gen_server unavailable).
+    ///
+    /// Reference: `lib/kernel/src/net_kernel.erl::allow/1` line 266;
+    /// spec lines 264-265; `handle_call({allow, Nodes}, ...)` lines
+    /// 1212-1220.
+    pub fn allow(&mut self, nodes: Vec<Atom>) -> Result<AllowOutcome, NetKernelClientError> {
+        let reply = self.0.run_rpc(encode_allow_call(nodes))?;
+        parse_allow_reply(reply, "net_kernel:allow").map_err(Into::into)
     }
 }

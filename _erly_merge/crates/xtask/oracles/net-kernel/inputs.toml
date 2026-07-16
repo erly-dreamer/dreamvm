@@ -1,8 +1,9 @@
 # inputs.toml -- curated oracle scenarios for erly-net-kernel.
 #
 # Each [[input]] covers one distinct reply-shape category (or
-# behavioural guarantee) from the four net_kernel query BIFs:
-# nodename/0, get_state/0, get_net_ticktime/0, allowed/0.
+# behavioural guarantee) from the four net_kernel query BIFs
+# (nodename/0, get_state/0, get_net_ticktime/0, allowed/0) or the
+# two mutation BIFs (set_net_ticktime/1,2, allow/1).
 #
 # The probe starts two kinds of OTP peers:
 #
@@ -30,12 +31,26 @@
 #                    get_state          net_kernel:get_state/0
 #                    get_net_ticktime   net_kernel:get_net_ticktime/0
 #                    allowed            net_kernel:allowed/0
+#                    set_net_ticktime   net_kernel:set_net_ticktime/2
+#                    allow              net_kernel:allow/1
 #   peer        -- one of:
 #                    dist_peer    fully distributed, longnames
 #                    nodist_peer  non-distributed, net_kernel not running
 #   extra       -- bif-specific:
-#                    allowed_restricted  set up via net_kernel:allow/1 before call
-#                    -                   (no extra setup)
+#                    allowed_restricted  (allowed) set up via net_kernel:allow/1 before call
+#                    "T:TP"              (set_net_ticktime) seconds:transition_period args
+#                    invalid             (allow) non-atom element triggers the `error` reply
+#                    -                   no extra setup / default args
+#
+# Mutation-scenario ordering: the set_net_ticktime block below only ever
+# requests a strictly higher tick time than the DistPeer's current value
+# (default OTP net_ticktime is 60s; no earlier scenario touches it), and
+# the two set_net_ticktime scenarios that exercise ChangeInitiated then
+# OngoingChangeTo run back-to-back so the second observes the first's
+# still-in-progress transition (TransitionPeriod=5s is ample margin for a
+# synchronous escript run). The allow block's `ok` scenario uses the
+# empty-list no-op form (order-independent; see net_kernel.erl doc lines
+# 259) so it is unaffected by the earlier allowed_restricted setup call.
 
 # ---------------------------------------------------------------------------
 # nodename/0
@@ -104,5 +119,63 @@ extra       = "allowed_restricted"
 [[input]]
 description = "allowed returns Ignored when net_kernel not running"
 bif         = "allowed"
+peer        = "nodist_peer"
+extra       = "-"
+
+# ---------------------------------------------------------------------------
+# set_net_ticktime/2 -- covers Unchanged, ChangeInitiated, OngoingChangeTo,
+# Ignored. Only ever increases the DistPeer's tick time (60 -> 65 -> 70);
+# decreasing net_ticktime risks tighter tick intervals disrupting the
+# probe's own connection to the peer, so this oracle never does it.
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "set_net_ticktime returns Unchanged for the current value"
+bif         = "set_net_ticktime"
+peer        = "dist_peer"
+extra       = "60:60"
+
+[[input]]
+description = "set_net_ticktime returns ChangeInitiated for a higher value"
+bif         = "set_net_ticktime"
+peer        = "dist_peer"
+extra       = "65:5"
+
+[[input]]
+description = "set_net_ticktime returns OngoingChangeTo while a change is in progress"
+# Runs immediately after the ChangeInitiated scenario above, while the
+# 65:5 transition (TransitionPeriod=5s) is still in progress. OTP's
+# handle_call({new_ticktime,...}) ignores the newly requested T/TP in this
+# state and replies with the already-in-progress target (65), so the
+# reply is {ongoing_change_to, 65} regardless of the 70 requested here.
+bif         = "set_net_ticktime"
+peer        = "dist_peer"
+extra       = "70:5"
+
+[[input]]
+description = "set_net_ticktime returns Ignored when net_kernel not running"
+bif         = "set_net_ticktime"
+peer        = "nodist_peer"
+extra       = "-"
+
+# ---------------------------------------------------------------------------
+# allow/1 -- covers Allowed (ok), Rejected (error), Ignored.
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "allow returns Allowed for the empty-list no-op form"
+bif         = "allow"
+peer        = "dist_peer"
+extra       = "-"
+
+[[input]]
+description = "allow returns Rejected for a non-atom node list element"
+bif         = "allow"
+peer        = "dist_peer"
+extra       = "invalid"
+
+[[input]]
+description = "allow returns Ignored when net_kernel not running"
+bif         = "allow"
 peer        = "nodist_peer"
 extra       = "-"

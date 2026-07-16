@@ -36,10 +36,11 @@ layer 4); this crate owns the connection-driving wrapper:
   client to the Node-owned adapter, and returns
   `(NetKernelClient, Pid)` so the caller can `recv` on the
   mailbox. See *Identity sources* below.
-- Four typed methods, one per BIF (`nodename`, `get_state`,
-  `get_net_ticktime`, `allowed`), each of which encodes its arguments
-  via the sans-io sibling's encoder, drives the RPC round trip, and
-  decodes the reply via the sibling's decoder.
+- Six typed methods, one per BIF -- four queries (`nodename`, `get_state`,
+  `get_net_ticktime`, `allowed`) and two mutations (`set_net_ticktime`,
+  `allow`) -- each of which encodes its arguments via the sans-io
+  sibling's encoder, drives the RPC round trip, and decodes the reply
+  via the sibling's decoder.
 - `NetKernelClientError` -- the blocking error type, with nine variants
   covering both codec-side failures (re-surfaced via
   `From<NetKernelError>`) and blocking-only failures (`Connect`, `Adapter`,
@@ -110,7 +111,7 @@ What this crate adds on top of the codec:
 - Per-client RPC timeout accessors: `rpc_timeout() -> Duration`
   and `set_rpc_timeout(Duration)` (default 5 s; applies to every
   blocking method).
-- The four blocking methods that drive each BIF round trip through an
+- The six blocking methods that drive each BIF round trip through an
   `Adapter`.
 - The five blocking-only `NetKernelClientError` variants (`Connect`,
   `Adapter`, `RpcTimeout`, `NodeDown`, `ZeroCreation`) plus `BadRpc`
@@ -134,23 +135,17 @@ What this crate adds on top of the codec:
 - **Tokio runtime -- handled by the sibling crate `erly-net-kernel-tokio`
   (shipped, Status: ready) per ADR 0028. This crate is blocking-only.**
 
-### Known gaps (in-domain, inherited from the codec)
-
-Tracked in `docs/process/backlog.md` under "BIF codec mutation gap."
-These belong in the codec first; this wrapper inherits them when the
-codec adds them.
-
-- **Mutation BIFs.** `connect_node/1`, `disconnect/1`, `setopts/2`,
-  `set_net_ticktime/1,2`, `allow/1` are not yet implemented in the
-  codec (`erly-net-kernel`). See that crate's Known gaps section. A
-  tool builder managing a remote peer's distribution settings would
-  expect to call them via the same client. This wrapper will inherit
-  them when the codec adds them.
-- **Lifecycle BIFs.** `start/1,2`, `stop/0` belong in the codec first
-  for the same reason.
-
 ### Deferred (with engineering reason)
 
+- **Mutation BIFs the codec defers.** `connect_node/1`, `disconnect/1`,
+  `setopts/2`, `start/1,2`, `stop/0` are deferred in the codec
+  (`erly-net-kernel`) with concrete engineering blockers (needs-second-
+  node topology for `connect_node`/`disconnect`, no typed
+  `inet:socket_setopt()` surface for `setopts`, self-defeating-over-dist
+  / trivial-error-only oracle for `start`/`stop`). See that crate's
+  Deferred section for the full reasoning. This wrapper inherits the
+  deferral; a corresponding blocking method lands here when the codec
+  ships the BIF.
 - **`nodes_info/0` blocking method.** Inherits the codec's deferral:
   the codec cannot decode the opaque `#net_address{}` record without
   committed fixtures from a peer whose address shape has been
@@ -160,8 +155,11 @@ codec adds them.
 
 ## Definition of done for v0.1
 
-- All four methods (`nodename`, `get_state`, `get_net_ticktime`, `allowed`)
-  work end-to-end against a real OTP node (realotp integration test).
+- All six methods (`nodename`, `get_state`, `get_net_ticktime`, `allowed`,
+  `set_net_ticktime`, `allow`) work end-to-end against a real OTP node
+  (realotp integration test). `set_net_ticktime` and `allow` use the
+  safe, non-disruptive round trips documented in the codec's Notes
+  section (increase-only ticktime; empty-list allow).
 - Mock-adapter lifecycle tests confirm: reentrant in sequence, no extra
   envelopes on drop, connection remains usable after a BadRpc decode-path
   error for every method, `MockAdapter::dropping_after_send` surfaces as
@@ -200,7 +198,7 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
 - **Real-OTP integration test** (`tests/realotp.rs`): self-skips when
   the OTP toolchain is absent (via `OtpFixture::start` returning `None
   => return`); runs by default when the toolchain is present. Exercises
-  all four BIFs end-to-end against an ephemeral `erl` node from
+  all six BIFs end-to-end against an ephemeral `erl` node from
   `erly-otp-harness::OtpFixture`. Assertions:
   - `nodename()` matches the fixture peer node name.
   - `get_state()` returns `started = Static` (fixture uses `-sname`,
@@ -209,6 +207,12 @@ Benchmarks not earned (deferred-with-trigger per ADR 0015).
   - `get_net_ticktime()` returns `Seconds(n)` with `n > 0`.
   - `allowed()` returns `Open` or `Restricted` (not `Ignored`,
     since distribution is running on the fixture node).
+  - `set_net_ticktime()` round-trips `Unchanged` (the current value,
+    from the preceding `get_net_ticktime()` reading) then
+    `ChangeInitiated` (a strictly higher value). Never decreases the
+    fixture's tick time.
+  - `allow(vec![])` returns `Allowed` via the documented empty-list
+    no-op form; does not permanently restrict the fixture's allow-list.
   Per ADR 0016 (adapter-crate oracle carve-out), no separate oracle
   file; the wire-format oracle lives in `erly-net-kernel` and `erly-etf`.
 

@@ -10,8 +10,10 @@ Deferred for `nodes_info/0`)
 
 ## What this crate is
 
-The sans-io codec for the query-only surface of the OTP `net_kernel`
-module:
+The sans-io codec for the OTP `net_kernel` module: the query surface plus
+the two mutation BIFs that are safely oracle-able on a single node.
+
+Query BIFs:
 
 - `net_kernel:nodename/0` -- returns the local node atom (`State#state.node`)
   via `gen_server:call`. Internal function (`-doc false`), present since
@@ -28,6 +30,14 @@ module:
 - `net_kernel:allowed/0` -- returns the list of explicitly allowed nodes,
   or `ignored` when the gen_server is unavailable. Available since OTP 26.0
   (exported; documented since OTP 28.0).
+
+Mutation BIFs:
+
+- `net_kernel:set_net_ticktime/1,2` -- changes the net tick time, optionally
+  over a transition period. Returns `unchanged`, `change_initiated`,
+  `{ongoing_change_to, NewNetTicktime}`, or `ignored`.
+- `net_kernel:allow/1` -- extends the peer's allow-list (which nodes may
+  connect). Returns `ok`, `error`, or `ignored`.
 
 This crate owns the wire encoders, the reply decoders, the typed reply
 shapes, and the codec error type. Pure functions over `erly_etf::Term`;
@@ -58,6 +68,11 @@ References:
     lines 1256-1259
   - `allowed/0` spec lines 274-275; declaration line 276;
     handler lines 1222-1223; `since => OTP 28.0` annotation line 273
+  - `set_net_ticktime/1,2` spec lines 427-433, 438-443; functions
+    lines 434-445; `handle_call({new_ticktime,...})` lines 1261-1312;
+    `ticktime_res/1` lines 680-682
+  - `allow/1` spec lines 264-265; declaration line 266;
+    `handle_call({allow, Nodes}, ...)` lines 1212-1220
   - `nodes_info/0` declaration lines 378-380; internal `get_nodes_info/0`
     lines 2779-2782 (`-doc false`, not included at v0.1; see Deferred)
 
@@ -66,16 +81,20 @@ References:
 ### Crate-wide shape
 
 ```text
-// Encoders -- one per BIF, all zero-argument.
+// Query encoders -- one per BIF, all zero-argument.
 pub fn encode_nodename_call() -> RpcEnvelope;
 pub fn encode_get_state_call() -> RpcEnvelope;
 pub fn encode_get_net_ticktime_call() -> RpcEnvelope;
 pub fn encode_allowed_call() -> RpcEnvelope;
 
+// Mutation encoders.
+pub fn encode_set_net_ticktime_call(seconds: u64, transition_period: u64) -> RpcEnvelope;
+pub fn encode_allow_call(nodes: Vec<Atom>) -> RpcEnvelope;
+
 pub struct RpcEnvelope {
     pub module: Atom,
     pub function: Atom,
-    pub args: Term,            // Term::Nil for all four (zero-arg BIFs)
+    pub args: Term,            // Term::Nil for the four zero-arg query BIFs
     pub label: &'static str,   // diagnostic; not on the wire
 }
 
@@ -104,7 +123,16 @@ pub enum AllowedNodes {
     Ignored,                // bare `ignored` atom -- gen_server unavailable
 }
 
-// Decoders -- one per BIF.
+pub enum NetTicktimeChange {
+    Unchanged,
+    ChangeInitiated,
+    OngoingChangeTo(u64),  // in-progress target; the newly requested value is discarded by OTP
+    Ignored,
+}
+
+pub enum AllowOutcome { Allowed, Rejected, Ignored }
+
+// Query decoders -- one per BIF.
 pub fn parse_nodename_reply(
     term: Term, call: &'static str,
 ) -> Result<NodeName, NetKernelError>;
@@ -120,6 +148,15 @@ pub fn parse_get_net_ticktime_reply(
 pub fn parse_allowed_reply(
     term: Term, call: &'static str,
 ) -> Result<AllowedNodes, NetKernelError>;
+
+// Mutation decoders.
+pub fn parse_set_net_ticktime_reply(
+    term: Term, call: &'static str,
+) -> Result<NetTicktimeChange, NetKernelError>;
+
+pub fn parse_allow_reply(
+    term: Term, call: &'static str,
+) -> Result<AllowOutcome, NetKernelError>;
 ```
 
 ### `nodename` reply shape
@@ -207,6 +244,65 @@ OTP spec: `-spec allowed() -> {ok, Nodes} | ignored when Nodes :: [node()].`
 documented with `since => OTP 28.0` annotation. The handler shape is
 identical across OTP 26.0-29.0.
 
+### `set_net_ticktime` reply shape
+
+OTP's `set_net_ticktime/2` sends `request({new_ticktime, T*1000, TP*1000})`
+(seconds converted to milliseconds) and the `handle_call({new_ticktime, T,
+TP}, ...)` handler (`net_kernel.erl` lines 1261-1312) replies with one of
+three documented forms, plus the general `ignored` sentinel any `request/1`
+call can produce:
+
+- `unchanged` -- the requested tick time already matches the current value
+  (lines 1261-1263).
+- `change_initiated` -- a transition to the new tick time has begun
+  (lines 1264-1300).
+- `{ongoing_change_to, NewNetTicktime}` -- a change is already in progress;
+  **the newly requested `T`/`TP` are discarded by OTP** and the reply
+  carries the in-progress target, not the caller's request (lines
+  1306-1311).
+- `ignored` (bare atom) -- gen_server unavailable; same
+  `retry_request_maybe/1` sentinel path as `nodename/0` and `allowed/0`.
+  `ticktime_res/1` (lines 680-682) passes any atom through unchanged, so
+  this sentinel survives the seconds conversion undisturbed.
+
+`encode_set_net_ticktime_call` always encodes the explicit-arity-2 form;
+a caller wanting `set_net_ticktime/1` semantics passes `60`
+(`?DEFAULT_TRANSITION_PERIOD`, `net_kernel.erl` line 98) for
+`transition_period`.
+
+Any other shape, or a non-positive integer inside the `ongoing_change_to`
+tuple, is `Err(UnexpectedReply)`.
+
+Reference: `lib/kernel/src/net_kernel.erl::set_net_ticktime/1,2` lines
+434-445; spec lines 427-433, 438-443; `handle_call({new_ticktime,...})`
+lines 1261-1312; `ticktime_res/1` lines 680-682.
+
+### `allow` reply shape
+
+OTP's `allow/1` sends `request({allow, Nodes})`; the handler
+(`net_kernel.erl` lines 1212-1220) checks `all_atoms(Nodes)`:
+
+- `ok` -- every element of `Nodes` was an atom; the allow-list is extended
+  (`lists:uniq(State#state.allowed ++ Nodes)`). Passing `Nodes = []` is a
+  documented no-op ("[p]assing `Nodes` as an empty list has never any
+  affect at all", doc lines 259) and is the safe way to observe the `ok`
+  reply without mutating the peer's allow-list.
+- `error` -- at least one element of `Nodes` was not an atom; no state
+  change.
+- `ignored` (bare atom) -- gen_server unavailable; same sentinel path as
+  `nodename/0` and `allowed/0`.
+
+**One-way mutation.** Per OTP doc lines 253-257: once the allow-list is
+non-empty, it is not possible to remove nodes from it, and any node not
+in the list will be rejected on future connection attempts. A caller
+passing a non-empty `nodes` list is making a permanent restriction for the
+peer's lifetime.
+
+Any other shape is `Err(UnexpectedReply)`.
+
+Reference: `lib/kernel/src/net_kernel.erl::allow/1` line 266; spec lines
+264-265; `handle_call({allow, Nodes}, ...)` lines 1212-1220.
+
 ### Error type
 
 ```text
@@ -245,25 +341,18 @@ cannot fail.
 5. **Ticktime reply is seconds.** The wire reply is in seconds (post-
    `ticktime_res/1` conversion from the raw millisecond gen_server reply).
    No client-side conversion is applied.
+6. **`set_net_ticktime` discards the requested value while a change is
+   in progress.** When a transition is already underway, OTP's handler
+   ignores the caller's `T`/`TP` and returns the in-progress target
+   unchanged (`net_kernel.erl` lines 1306-1311). The decoder surfaces
+   this faithfully via `NetTicktimeChange::OngoingChangeTo` rather than
+   echoing back the caller's request.
+7. **`allow` is a one-way mutation.** OTP does not support removing
+   nodes from the allow-list once non-empty. The codec does not attempt
+   to hide or soften this; it is documented on the encoder and the reply
+   type.
 
 ## Out of scope
-
-### Known gaps (in-domain, not yet implemented)
-
-Tracked in `docs/process/backlog.md` under "BIF codec mutation
-gap." The `Status: ready` claim is in tension with these gaps.
-
-- **Mutation BIFs.** `connect_node/1`, `disconnect/1`,
-  `setopts/2`, `set_net_ticktime/1,2`, `allow/1`. Same module,
-  same RPC codec shape as the shipped query BIFs. The
-  `erly-supervisor` codec ships mutation BIFs in its codec. A
-  tool builder managing a remote peer's distribution settings
-  would expect to call these via the same client. No engineering
-  blocker.
-- **Lifecycle BIFs.** `start/1,2`, `stop/0`. Server lifecycle
-  boot; on a standard OTP node `net_kernel` is already started.
-  Calling these via RPC is unusual but not unreasonable for
-  cluster management tooling. No engineering blocker.
 
 ### Out of domain
 
@@ -298,15 +387,66 @@ gap." The `Status: ready` claim is in tension with these gaps.
   `nodes_info` is misleading. Deferred until committed fixtures from
   real OTP verify the full `#net_address{}` on-wire encoding across
   multiple protocol backends (inet, inet6, etc.).
+- **`net_kernel:connect_node/1`, `net_kernel:disconnect/1`.** Both take a
+  target `node()` argument that must be a real, already-connected (or
+  connectable) peer distinct from the RPC caller and the RPC target for
+  the result to be meaningful (`connect_node/1` spec lines 716-717,
+  function clause line 719: `boolean() | ignored`; `disconnect/1` line
+  696: `request({disconnect, Node})`). *Engineering reason
+  (needs-second-node):*
+  a single-node oracle fixture cannot exercise these -- the codec would
+  either connect/disconnect the very peer carrying the RPC call (a
+  self-defeating shape: `disconnect/1` targeting the RPC caller's own node
+  tears down the channel the reply needs to travel back on) or require a
+  three-node topology (controller + RPC target + a distinct third peer)
+  that the oracle harness does not provision. Deferred until a multi-node
+  oracle fixture exists.
+- **`net_kernel:setopts/2`.** Sets inet socket options on a target `Node`
+  (or the atom `new`, which also persists the options into the
+  `inet_dist_listen_options` / `inet_dist_connect_options` kernel
+  configuration parameters for future connections -- doc lines 2994-2996;
+  spec lines 3001-3004). `Options :: [inet:socket_setopt()]` is an
+  open-ended, heterogeneous term list (atom flags, `{atom(), term()}`
+  tuples) with no bound on shape. *Engineering reason:* no typed
+  `inet:socket_setopt()`
+  surface exists anywhere in the workspace to encode this faithfully; a
+  raw `Vec<Term>` pass-through would provide no compile-time or
+  decode-time validation and would be the first codec in the workspace to
+  punt argument typing to the caller entirely. Additionally, both
+  reachable targets are sticky mutations unsuitable for a disposable oracle
+  probe: `Node = new` persists into kernel config for the peer's lifetime
+  (not reversible mid-run), and `Node = <peer>` mutates a live socket that
+  may be carrying the RPC reply itself. Deferred until a typed inet-option
+  surface exists (in this crate or a shared `erly-inet`-shaped dependency)
+  and a disposable-per-scenario probe topology is available.
+- **`net_kernel:start/1,2`, `net_kernel:stop/0`.** *Engineering reason
+  (self-defeating-over-dist / trivial-error-only oracle):* `start/1,2`
+  (spec lines 825-835; function clause line 837) calls
+  `erl_distribution:start/1`; called via RPC
+  the target node's distribution is by construction already running (the
+  RPC channel requires it), so the only reachable reply is
+  `{error, {already_started, Pid}}` -- an error-only oracle outcome, which
+  this arc's ship criteria explicitly excludes. `stop/0` (spec lines
+  349-350) calls `erl_distribution:stop/0`, which turns the target node
+  into a non-distributed node; invoked over RPC, this tears down the very
+  distribution channel carrying the call before (or while) the reply is
+  sent back -- self-defeating over the same transport this codec relies
+  on. Both remain out of scope for this codec pair; a tool builder with a
+  genuine need to bounce a peer's distribution layer should use a
+  peer-local mechanism (e.g. an `os_mon`-style local control channel or a
+  script invoked at deploy time), not an RPC-driven client that depends on
+  the channel it is about to sever.
 
 ## Definition of done for v0.1
 
-- All four encoders return correctly-shaped `RpcEnvelope`s per the
+- All six encoders return correctly-shaped `RpcEnvelope`s per the
   OTP source citations above.
-- All four decoders implemented: `nodename`, `get_state`,
-  `get_net_ticktime`, `allowed`.
+- All six decoders implemented: `nodename`, `get_state`,
+  `get_net_ticktime`, `allowed`, `set_net_ticktime`, `allow`.
 - Encoder unit tests pin the module / function / args shape
-  (`tests/encoding.rs`).
+  (`tests/encoding.rs`), including the `set_net_ticktime` two-argument
+  integer encoding (SmallInteger/Integer/BigInt tiers) and the `allow`
+  node-atom-list encoding.
 - Decoder unit tests cover:
   - `nodename` (bare atom -> Named, bare `ignored` -> Ignored, non-atom -> UnexpectedReply);
   - `get_state` (full static/shortnames, full dynamic/longnames,
@@ -319,16 +459,29 @@ gap." The `Status: ready` claim is in tension with these gaps.
     `{ok, [n1, n2]}` -> Restricted multi, `ignored` -> Ignored,
     non-ok tuple -> UnexpectedReply, bare integer -> UnexpectedReply,
     non-atom in node list -> UnexpectedReply).
+  - `set_net_ticktime` (`unchanged`, `change_initiated`, `ignored`,
+    `ongoing_change_to` tuple with SmallInteger/BigInt inner value, wrong
+    tuple tag, non-pos int in tuple, unknown atom, bare integer ->
+    UnexpectedReply).
+  - `allow` (`ok` -> Allowed, `error` -> Rejected, `ignored` -> Ignored,
+    unknown atom -> UnexpectedReply, non-atom reply -> UnexpectedReply,
+    tuple reply -> UnexpectedReply).
 - Differential oracle (ADR 0008 + ADR 0017): committed under
   `crates/erly-net-kernel/tests/fixtures/net_kernel_oracle.toml`.
-  9 scenarios covering all four BIF decoders: nodename Named/Ignored,
+  16 scenarios covering all six BIF decoders: nodename Named/Ignored,
   get_state Static-longnames/No, get_net_ticktime Seconds/Ignored,
-  allowed Open/Restricted/Ignored. Generated by
+  allowed Open/Restricted/Ignored, set_net_ticktime
+  Unchanged/ChangeInitiated/OngoingChangeTo/Ignored, allow
+  Allowed/Rejected/Ignored. Generated by
   `cargo xtask gen-net-kernel-oracle` against OTP 29.0.1.
   The shortnames NameDomain path is not covered by the oracle (the
   probe controller must use longnames to reach the distributed peer
   via rpc:call); the shortnames path is covered by the hand-built
-  decoding unit tests via constructed Term values.
+  decoding unit tests via constructed Term values. The `set_net_ticktime`
+  scenarios only ever increase the DistPeer's tick time (never decrease --
+  see the Notes section); the `allow` `ok` scenario uses the empty-list
+  no-op form so it does not permanently restrict the DistPeer's
+  allow-list.
 - Layer 4 entry in `crates/xtask/src/main.rs::layer_map`; same-layer
   DAG over `erly-rpc` per ADR 0009 (no `erly-erldist` dep).
 - All five workspace gates green.
@@ -359,19 +512,24 @@ not panics. No DoS hardening, no adversarial-input expectations.
 
 - **Unit tests of encoders** (`tests/encoding.rs`): call `encode_*_call`
   and assert the `(module, function, args)` shape directly. Sans-io.
+  `set_net_ticktime` additionally pins the three integer-width tiers
+  (SmallInteger/Integer/BigInt); `allow` pins the node-atom-list encoding
+  and the empty-list no-op form.
 - **Unit tests of decoders** (`tests/decoding.rs`): construct reply
   `Term` values directly and call `parse_*_reply` functions; assert typed
   results and per-error-variant shape. Sans-io; no `Adapter`, no
-  `NetKernelClient`. All four BIFs covered including `allowed/0`'s
+  `NetKernelClient`. All six BIFs covered including `allowed/0`'s
   three reply shapes (Open, Restricted, Ignored) and malformed inputs.
 - **Blocking-driven invariants** (in `erly-net-kernel-blocking::tests::
   lifecycle` / `reply_unwrapping`): mock-adapter tests cover lifecycle
   invariants and reply-shape envelopes for each BIF, including
-  `allowed()`.
+  `allowed()`, `set_net_ticktime()`, and `allow()`.
 - **Real-OTP integration** (in `erly-net-kernel-blocking::tests::realotp`):
-  end-to-end against an `OtpFixture` ephemeral node, covering all four
-  BIFs. The `-blocking` crate inherits oracle discipline per ADR 0016
-  (adapter-crate carve-out).
+  end-to-end against an `OtpFixture` ephemeral node, covering all six
+  BIFs. `set_net_ticktime` only ever increases the fixture's tick time
+  (Unchanged for the current value, then ChangeInitiated for a strictly
+  higher value); `allow` uses the empty-list no-op form. The `-blocking`
+  crate inherits oracle discipline per ADR 0016 (adapter-crate carve-out).
 - **Differential oracle** (`tests/oracle.rs`, ADR 0008 + ADR 0017):
   drives `cargo xtask gen-net-kernel-oracle` to regenerate
   `tests/fixtures/net_kernel_oracle.toml` from the real OTP runtime.
@@ -380,15 +538,21 @@ not panics. No DoS hardening, no adversarial-input expectations.
   against typed shape invariants (not exact byte values):
   nodename Named contains '@'; get_state dist peer has started=Static
   and name_domain=Longnames; get_net_ticktime Seconds > 0; allowed
-  Restricted list non-empty. The shortnames NameDomain path is covered
+  Restricted list non-empty; set_net_ticktime scenarios assert the
+  specific Unchanged/ChangeInitiated/OngoingChangeTo(65) outcome per
+  scenario; allow scenarios assert Allowed/Rejected/Ignored per scenario.
+  The shortnames NameDomain path is covered
   by the hand-built unit tests; see the oracle source for rationale.
-- **Round-trip property tests** (`tests/proptest_round_trip.rs`): 4
-  proptest cases (256 each) covering all four BIF decoders:
+- **Round-trip property tests** (`tests/proptest_round_trip.rs`): 6
+  proptest cases (256 each) covering all six BIF decoders:
   `nodename` (Named/Ignored), `get_net_ticktime` (Seconds/ChangingTo/
-  Ignored), `allowed` (Open/Restricted/Ignored), and `get_state`
+  Ignored), `allowed` (Open/Restricted/Ignored), `get_state`
   (both the `#{started => no}` single-key path and the full four-key
-  started map path). Exercises the map-key dispatch in `get_state` and
-  the `ongoing_change_to` tuple path in `get_net_ticktime`.
+  started map path), `set_net_ticktime` (Unchanged/ChangeInitiated/
+  OngoingChangeTo/Ignored), and `allow` (Allowed/Rejected/Ignored).
+  Exercises the map-key dispatch in `get_state` and the
+  `ongoing_change_to` tuple path in both `get_net_ticktime` and
+  `set_net_ticktime`.
 
 ## Runtime stance
 
@@ -406,13 +570,42 @@ the `net_kernel` codec.
 2. **Cluster delegation.** `erly-cluster` does not currently expose
    `net_kernel` verbs; the codec ships ready for that delegation when
    cluster's session surface widens.
+3. **`setopts/2` typed inet-option surface.** No crate in the workspace
+   currently types `inet:socket_setopt()`. If a future crate needs this
+   (e.g. an `erly-inet`-shaped dependency), `setopts/2` becomes
+   revisitable; see the Deferred entry above.
+4. **`connect_node/1` / `disconnect/1` multi-node oracle.** Both need a
+   three-node oracle topology (controller + RPC target + a distinct third
+   peer) that the current single/two-peer probe does not provision. If a
+   future arc adds multi-node oracle infrastructure (e.g. for
+   `erly-cluster`), these become revisitable; see the Deferred entry
+   above.
 
 ## Notes on design choices
 
-- **No zero-arg helpers.** All three BIFs are zero-argument; the
-  encoders take no parameters and directly return an `RpcEnvelope`. No
-  helper constructors are needed (contrast with `erly-supervisor`'s
-  `sup_local` / `sup_pid`).
+- **No zero-arg helpers for the query BIFs.** The four query BIFs are
+  zero-argument; their encoders take no parameters and directly return
+  an `RpcEnvelope`. No helper constructors are needed (contrast with
+  `erly-supervisor`'s `sup_local` / `sup_pid`). The two mutation
+  encoders (`encode_set_net_ticktime_call`, `encode_allow_call`) take
+  typed arguments since the underlying BIFs are not zero-arity.
+- **`set_net_ticktime` always encodes the arity-2 form.** OTP's
+  `set_net_ticktime/1` is a local-only convenience that expands to
+  `set_net_ticktime/2` with `?DEFAULT_TRANSITION_PERIOD` (60,
+  `net_kernel.erl` line 98) baked in at the *calling* node before the
+  RPC is made. Since this codec always drives the call over RPC, there is
+  no local-expansion point to replicate; the encoder takes both
+  arguments explicitly and a caller wanting `/1` semantics passes `60`.
+- **`allow` and `set_net_ticktime` oracle scenarios never risk breaking
+  the probe's own connection.** `set_net_ticktime` scenarios only ever
+  *increase* the tick time (60 -> 65 -> 70); OTP's own doc notes a
+  decrease is deferred to the end of the transition period specifically
+  to avoid premature disconnects, so an increase-only policy sidesteps
+  that risk category entirely for a short-lived probe. `allow` scenarios
+  that need the `ok` reply use the empty-list no-op form rather than a
+  real node atom, since a real allow-list entry is a one-way mutation for
+  the peer's lifetime (OTP doc lines 253-257) that could interfere with
+  later scenarios needing fresh connections to the same peer.
 - **`name = undefined` as `Some`.** When `name_type = dynamic` and no
   peer has connected, OTP puts the atom `undefined` in the map under
   the `name` key (lines 1330-1332). Mapping this to `None` would collapse
