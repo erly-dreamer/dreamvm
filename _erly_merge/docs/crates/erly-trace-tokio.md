@@ -98,13 +98,11 @@ pub enum StopReason {
 }
 ```
 
-Note: `TraceSummary` and `StopReason` are defined independently in this crate
-(not re-exported from `erly-trace-blocking`), because the blocking and tokio
-session lifecycles differ (`LimitTracker` enforcement is deferred here). Type
-identity is a pre-1.0 question; see *Out of scope*.
-
-Re-exported from `erly-trace-blocking`: `Recipe`, `Limits`, `Pattern`,
-`PatternScope`, `PatternAction`, `ProcessSelector`, `ProcessFlags`.
+Note: `TraceSummary` and `StopReason` are defined independently in
+this crate (not re-exported from `erly-trace-blocking`) because the
+tokio session lifecycle does not yet enforce `Limits` client-side.
+See *Out of scope* (`Deferred` and *Known gaps*) for the unification
+question.
 
 ### Error type
 
@@ -122,32 +120,83 @@ pub enum TraceTokioClientError {
     InvalidRecipe(&'static str),
     SpawnNotNegotiated(SpawnNotNegotiated),
     RpcTimeout { call: &'static str },
-    NodeDown { call: &'static str },
+    NodeDown { call: &'static str, reason: ClosedReason },
     ZeroCreation(ZeroCreation),
     DriverGone { call: &'static str },
 }
 ```
 
 `From<DriveError<E>>` is implemented so `AsyncClient<A, TraceTokioClientError>`
-can propagate async driver errors.
+can propagate async driver errors. The `NodeDown` variant carries a typed
+`ClosedReason` from `erly-rpc-tokio` (the drive loop captures the close
+reason).
+
+Re-exports from `erly-trace-blocking`: `Recipe`, `Limits`, `Pattern`,
+`PatternScope`, `PatternAction`, `ProcessSelector`, `ProcessFlags`.
+Re-export from `erly-trace-events`: `TraceEvent` (the typed event the
+session yields). Re-exports from `erly-erldist`: `AsyncAdapter`,
+`DFlags`, `HandshakeIdentity`, `HandshakeRole`, `PeerInfo`;
+`ConnectOptions` from `erly-erldist-tokio`; `ClosedReason` and
+`ShutdownResult` from `erly-rpc-tokio` so callers of `close()` /
+`NodeDown { reason, .. }` can name the types without a direct
+`erly-rpc-tokio` dep.
 
 ## Out of scope
 
-- **Node-bound construction** -- deferred to `erly-node-tokio` (Wave 6).
-- **Differential oracle** -- not applicable; this is an adapter-crate per ADR 0016 (adapter-crate oracle carve-out).
-- **Connection pooling** -- out of domain; compose with `erly-dist-pool-tokio`.
-- **TLS transport** -- out of domain.
-- **Async `Read` adapter for the tracer stream** -- deferred; `spawn_blocking`
-  is sufficient for v0.1 and avoids adding a new async I/O dependency.
-  Revisit when a caller's workload exposes a latency gap.
-- **`max_events` / `max_duration` enforcement client-side** -- the blocking
-  sibling enforces these via `LimitTracker`; porting that to async requires
-  tracking start time and tying it to the `spawn_blocking` future. Deferred
-  to a follow-up once a caller anchors the API shape.
-- **`TraceSummary` / `StopReason` type unification with blocking sibling** --
-  the two session types have different lifecycles (blocking has `LimitTracker`;
-  tokio does not yet), so independently-defined types are the honest shape
-  today. Pre-1.0 the shapes may merge; post-1.0 they are a semver concern.
+### Out of domain
+
+- **Node-bound construction** lives on the host crate
+  (`erly-node-tokio`) as `Node::start_trace_tokio` per ADR 0025,
+  not on this client. The layer rule prevents this crate (layer
+  5) from depending on the node crate (layer 7); the Node-bound
+  entry point cannot live here without violating that rule. The
+  host-crate binding is part of the host-tier buildout; the
+  standalone `connect` constructor above is the only entry point
+  this crate ships.
+- **Differential oracle.** Adapter-crate per ADR 0016
+  (adapter-crate oracle carve-out); the wire-format oracle lives
+  in `erly-trace-events` and `erly-etf`.
+- **Connection pooling.** Compose with `erly-dist-pool-tokio`.
+- **TLS transport.** Pass a TLS adapter via `with_adapter` or
+  compose at the pool tier.
+
+### Deferred (with engineering reason)
+
+- **Async `Read` adapter for the tracer stream.** The tracer
+  TCP stream is driven inside `tokio::task::spawn_blocking`
+  using the synchronous `erly-tracer-client::TracerClient`.
+  A native async-`Read` rewrite would duplicate the framing
+  logic `erly-tracer-client` owns and add an `AsyncRead`
+  dependency to this crate. *Engineering reason:* the
+  `spawn_blocking` path satisfies the public async contract
+  (`next_event().await` does not block the runtime); the
+  thread-pool hop is observable only under workloads that
+  saturate the blocking pool, which has not been demonstrated
+  on the realistic per-event workload (ETF decode dominates).
+- **`TraceSummary` / `StopReason` type unification with the
+  blocking sibling.** The two session types have different
+  lifecycles (the blocking sibling owns a `LimitTracker`; the
+  tokio session does not yet -- see Known gaps), so
+  independently-defined types are the honest shape today.
+  *Engineering reason:* pre-1.0 the shapes may merge once the
+  tokio side gains limit enforcement; until that lands, a
+  unifying alias would lie about structural equality.
+
+### Known gaps (status in tension with `ready`)
+
+- **`max_events` / `max_duration` / `read_timeout` are accepted
+  by the API surface (the `Limits` re-export is part of the
+  public `Recipe` shape) but not enforced client-side.** The
+  blocking sibling enforces them via `LimitTracker`; the tokio
+  session stores the `Limits` value (`#[allow(dead_code)]`) and
+  relies on the caller to drive `stop()`. The tool-builder test
+  fails: a service developer reading the public `Limits` fields
+  reasonably expects them to be honoured, matching the blocking
+  sibling's documented behaviour. Pre-1.0 the shape is
+  reversible (port `LimitTracker` to the tokio session, surface
+  `LimitDecision` through `next_event`); until that lands the
+  gap is documented here, not in *Out of scope*, because it is
+  in-domain without an honest engineering blocker.
 
 ## Definition of done for v0.1
 
@@ -180,9 +229,14 @@ framing; benchmarks deferred per ADR 0015.
 - **No oracle file.** Per ADR 0016 (adapter-crate oracle carve-out);
   inherits oracle from `erly-trace-events` and `erly-etf`.
 - **No real-OTP integration test at v0.1** for the tokio path; the TCP
-  stream runs inside `spawn_blocking` and is covered end-to-end by the
-  blocking sibling's integration suite. Deferred until a caller
-  surfaces the need for an async-specific integration scenario.
+  stream runs inside `spawn_blocking` over the synchronous
+  `erly-tracer-client::TracerClient`, and that exact code path is
+  exercised end-to-end by the blocking sibling's integration suite.
+  The tokio-only delta (the `spawn_blocking` orchestration and the
+  async control-plane RPCs) is covered by the mock-async-adapter
+  tests above. A tokio-path live-OTP integration test lands if the
+  spawn_blocking path ever surfaces an orchestration bug the
+  blocking suite cannot catch.
 
 ## Runtime stance
 
