@@ -8,19 +8,6 @@ in the [interop backlog](../process/backlog.md#1-the-interop-buildout).
 Delete an entry when it is fixed. Git history records the fix; this page does
 not keep resolved items.
 
-## Confirmed correctness defects
-
-### Raw stop replies can be lost when terminate panics
-
-The raw ETF driver and the public raw-service facade both run `terminate`
-before sending a stop-with-reply result, but do not yet guarantee the reply
-during unwinding. OTP's `{stop, Reason, Reply, State}` contract sends the reply
-from an `after` clause even when `terminate` raises. Apply the same
-catch/reply/resume boundary used by typed services to both raw paths, with a
-real gen-call regression.
-
-Owner: raw gen_server hosting in `dreamvm-host-runtime`.
-
 ## Missing runtime mechanisms
 
 ### Assembly is not hermetic; development coverage is incomplete
