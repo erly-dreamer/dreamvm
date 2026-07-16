@@ -1,32 +1,32 @@
-//! Async-completion inbox for `prim_inet:async_accept/2` (and `prim_tty`'s
-//! `enif_select` notifications).
+//! Native-to-BEAM message inbox.
 //!
 //! # What this is
 //!
-//! A per-VM MPSC buffer that async accept tasks push
-//! `{inet_async, ListenSocket, Ref, Result}` completions onto, and the
-//! scheduler drains at slot entry to deliver them to the waiting caller's
-//! mailbox.
+//! A per-VM MPSC buffer that native work pushes messages onto, and the
+//! scheduler drains at slot entry to deliver them to a process mailbox. Most
+//! messages target a pid directly (`prim_inet:async_accept/2` and `prim_tty`
+//! select notifications). Emulator services can also target a local registered
+//! name; the modern socket host uses that path for OTP's `socket_registry`
+//! add/delete protocol.
 //!
-//! The mechanism is shape-agnostic (a `(Pid, Term)` pair delivered
+//! The mechanism is shape-agnostic (a destination plus a term delivered
 //! verbatim), and `prim_tty`'s select watcher (`dreamvm-bif-erlang::
 //! prim_tty::arm_select_watcher`) rides the same channel for its
 //! `{select, TTY, Ref, ready_input}` notifications -- the `enif_select`
-//! equivalent. If a third non-inet producer appears, rename this module
-//! to reflect the generic task-to-mailbox delivery role.
+//! equivalent.
 //!
 //! # Ownership and routing
 //!
-//! Each VM environment owns one [`InetAsyncInbox`] shared by its scheduler
+//! Each VM environment owns one [`NativeMessageInbox`] shared by its scheduler
 //! siblings. A BIF captures that `Arc` before starting an asynchronous task;
 //! the completed task pushes to the captured inbox. Each scheduler drains only
 //! messages for pids it owns through [`drain_where`], leaving the rest for a
 //! sibling. Different VMs never share an inbox, even when their local pid
 //! numbers happen to match.
 //!
-//! The free-function compatibility surface resolves through a slot-local
+//! The free-function surface resolves through a slot-local
 //! installation. Off-slot callers use a per-thread fallback so isolated tests
-//! do not share completion state.
+//! do not share message state.
 //!
 //! # Why it lives here (layer placement)
 //!
@@ -57,53 +57,61 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_term::{OffHeapTerm, Pid};
+use erly_symbols::Atom;
 
-/// Soft-cap depth at which the inet-async inbox flags backlog on its
+/// Soft-cap depth at which the native-message inbox flags backlog on its
 /// `soft_cap_hits` counter.
 ///
-/// A *depth metric threshold*, not a hard bound. A completion here is a fully
-/// formed `{inet_async, LSock, Ref, Result}` reply owed to a specific waiting
-/// acceptor: dropping it hangs that acceptor forever, so the inbox never drops.
-/// Blocking the producer is not an option either -- the producer is a tokio
-/// accept-worker task, and a blocking park there stalls the shared reactor (the
-/// `Handle::block_on`-in-a-worker anti-pattern). In practice the depth is
-/// naturally bounded by the number of outstanding `prim_inet:async_accept/2`
-/// calls, which user code controls, so an observed high-water gauge plus this
-/// overflow counter is the proportionate resilience surface: it makes a backlog
-/// visible without changing the accept protocol.
-pub const INET_ASYNC_SOFT_CAP: usize = 4096;
+/// A *depth metric threshold*, not a hard bound. Messages here are owed replies
+/// or emulator lifecycle notifications; dropping one can hang a caller or make
+/// public state stale, so the inbox never drops. Blocking a Tokio producer
+/// would stall the shared reactor. The number of outstanding native operations
+/// and live resources naturally bounds ordinary depth, so a high-water gauge
+/// plus this overflow counter makes abnormal backlog visible without changing
+/// delivery semantics.
+pub const NATIVE_MESSAGE_SOFT_CAP: usize = 4096;
 
-/// One completed `async_accept` result pending delivery to the caller.
+/// One native message pending delivery to a pid.
 #[derive(Debug, Clone)]
-pub struct InetAsyncCompletion {
-    /// The process that called `prim_inet:async_accept/2` and awaits the
-    /// `{inet_async, ListenSocket, Ref, Result}` message.
+pub struct PidMessage {
+    /// The local destination process.
     pub to: Pid,
-    /// The fully-formed `{inet_async, ListenSocket, Ref, Result}` term ready
-    /// for insertion into the caller's mailbox.
+    /// The fully formed term ready for insertion into the process mailbox.
     pub msg: OffHeapTerm,
 }
 
-/// Per-VM async-completion inbox backed by a `Mutex<Vec>`.
+/// One native message pending delivery to a locally registered process.
+#[derive(Debug, Clone)]
+pub struct RegisteredMessage {
+    /// The local registered process name resolved by the scheduler at drain
+    /// time. Resolution at the consumer preserves per-VM name isolation.
+    pub to: Atom,
+    /// The fully formed message term ready for insertion into the mailbox.
+    pub msg: OffHeapTerm,
+}
+
+/// Per-VM native-message inbox backed by `Mutex<Vec>` queues.
 ///
 /// A VM environment owns one inside an `Arc`, shared by its scheduler siblings.
 /// Schedulers drain that same `Arc` directly at slot entry.
 #[derive(Default)]
-pub struct InetAsyncInbox {
-    buf: Mutex<Vec<InetAsyncCompletion>>,
-    /// Current queued completion count.
+pub struct NativeMessageInbox {
+    buf: Mutex<Vec<PidMessage>>,
+    registered: Mutex<Vec<RegisteredMessage>>,
+    /// Current queued pid-message count.
     ///
     /// Mirrors `buf.len()` so scheduler slot drains can skip the mutex on the
-    /// common no-completion path.
+    /// common empty path.
     queued: AtomicUsize,
+    registered_queued: AtomicUsize,
     /// Highest queued depth ever observed (monotonic gauge).
     high_water: AtomicUsize,
     /// Count of pushes that landed while the inbox was at or over
-    /// [`INET_ASYNC_SOFT_CAP`] (monotonic).
+    /// [`NATIVE_MESSAGE_SOFT_CAP`] (monotonic).
     soft_cap_hits: AtomicU64,
 }
 
-impl InetAsyncInbox {
+impl NativeMessageInbox {
     /// Create an empty per-VM inbox.
     pub fn new() -> Self {
         Self::default()
@@ -115,31 +123,53 @@ impl InetAsyncInbox {
     /// Never blocks beyond the time to acquire the mutex (no I/O, no `.await`).
     ///
     /// Records the resilience depth metrics (high-water gauge and the
-    /// [`INET_ASYNC_SOFT_CAP`] overflow counter). The completion is always
+    /// [`NATIVE_MESSAGE_SOFT_CAP`] overflow counter). The completion is always
     /// enqueued -- never dropped -- because it is a reply owed to a specific
-    /// waiting acceptor; see [`INET_ASYNC_SOFT_CAP`].
+    /// waiting acceptor; see [`NATIVE_MESSAGE_SOFT_CAP`].
     pub fn push(&self, to: Pid, msg: OffHeapTerm) {
         let depth = {
-            let mut buf = self.buf.lock().expect("inet_async_inbox poisoned");
-            buf.push(InetAsyncCompletion { to, msg });
+            let mut buf = self.buf.lock().expect("native_message_inbox poisoned");
+            buf.push(PidMessage { to, msg });
             buf.len()
         };
         self.queued.store(depth, Ordering::Relaxed);
         self.high_water.fetch_max(depth, Ordering::Relaxed);
-        if depth >= INET_ASYNC_SOFT_CAP {
+        if depth >= NATIVE_MESSAGE_SOFT_CAP {
             self.soft_cap_hits.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Current number of undrained completions -- the live inbox depth
-    /// (resilience metric).
-    pub fn len(&self) -> usize {
-        self.queued.load(Ordering::Relaxed)
+    /// Push one message addressed to a local registered process.
+    ///
+    /// The scheduler resolves `to` against its own VM's process table. This is
+    /// the native equivalent of an emulator service sending to a registered
+    /// system process; it never consults another VM's name table.
+    pub fn push_registered(&self, to: Atom, msg: OffHeapTerm) {
+        let depth = {
+            let mut buf = self
+                .registered
+                .lock()
+                .expect("native registered-message inbox poisoned");
+            buf.push(RegisteredMessage { to, msg });
+            buf.len()
+        };
+        self.registered_queued.store(depth, Ordering::Relaxed);
+        let total = self.queued.load(Ordering::Relaxed) + depth;
+        self.high_water.fetch_max(total, Ordering::Relaxed);
+        if total >= NATIVE_MESSAGE_SOFT_CAP {
+            self.soft_cap_hits.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    /// Whether the inbox currently holds no completions.
+    /// Current number of undrained messages -- the live inbox depth
+    /// (resilience metric).
+    pub fn len(&self) -> usize {
+        self.queued.load(Ordering::Relaxed) + self.registered_queued.load(Ordering::Relaxed)
+    }
+
+    /// Whether the inbox currently holds no messages.
     pub fn is_empty(&self) -> bool {
-        self.queued.load(Ordering::Relaxed) == 0
+        self.len() == 0
     }
 
     /// Highest depth ever observed on this inbox (monotonic gauge).
@@ -148,17 +178,17 @@ impl InetAsyncInbox {
     }
 
     /// Count of pushes that landed while the inbox was at or over
-    /// [`INET_ASYNC_SOFT_CAP`].
+    /// [`NATIVE_MESSAGE_SOFT_CAP`].
     pub fn soft_cap_hits(&self) -> u64 {
         self.soft_cap_hits.load(Ordering::Relaxed)
     }
 
     /// Drain all pending completions in one lock acquisition.
-    pub fn drain(&self) -> Vec<InetAsyncCompletion> {
+    pub fn drain(&self) -> Vec<PidMessage> {
         if self.queued.load(Ordering::Relaxed) == 0 {
             return Vec::new();
         }
-        let mut buf = self.buf.lock().expect("inet_async_inbox poisoned");
+        let mut buf = self.buf.lock().expect("native_message_inbox poisoned");
         let drained = std::mem::take(&mut *buf);
         self.queued.store(buf.len(), Ordering::Relaxed);
         drained
@@ -167,12 +197,12 @@ impl InetAsyncInbox {
     /// Drain only the completions whose destination satisfies `keep`, leaving
     /// the rest queued for another scheduler's slot. See the [`drain_where`]
     /// free function for the multi-scheduler rationale.
-    pub fn drain_where(&self, keep: impl Fn(&Pid) -> bool) -> Vec<InetAsyncCompletion> {
+    pub fn drain_where(&self, keep: impl Fn(&Pid) -> bool) -> Vec<PidMessage> {
         if self.queued.load(Ordering::Relaxed) == 0 {
             return Vec::new();
         }
 
-        let mut buf = self.buf.lock().expect("inet_async_inbox poisoned");
+        let mut buf = self.buf.lock().expect("native_message_inbox poisoned");
         // Partition in place: matching completions move to `taken`, the rest
         // stay (order-preserving for both, so per-destination FIFO holds).
         let mut taken = Vec::new();
@@ -188,6 +218,31 @@ impl InetAsyncInbox {
         self.queued.store(buf.len(), Ordering::Relaxed);
         taken
     }
+
+    /// Drain only registered-name messages whose destination satisfies
+    /// `keep`, leaving messages for names owned by sibling schedulers queued.
+    pub fn drain_registered_where(&self, keep: impl Fn(&Atom) -> bool) -> Vec<RegisteredMessage> {
+        if self.registered_queued.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+
+        let mut buf = self
+            .registered
+            .lock()
+            .expect("native registered-message inbox poisoned");
+        let mut taken = Vec::new();
+        let mut remain = Vec::with_capacity(buf.len());
+        for message in std::mem::take(&mut *buf) {
+            if keep(&message.to) {
+                taken.push(message);
+            } else {
+                remain.push(message);
+            }
+        }
+        *buf = remain;
+        self.registered_queued.store(buf.len(), Ordering::Relaxed);
+        taken
+    }
 }
 
 thread_local! {
@@ -195,14 +250,14 @@ thread_local! {
     /// `None` outside a slot (unit tests, daemon pre-slot wiring); the
     /// free-function shims fall back to [`fallback_inbox`] in that case so
     /// off-slot callers still see a functioning inbox.
-    static CURRENT_INBOX: RefCell<Option<Arc<InetAsyncInbox>>> = const { RefCell::new(None) };
+    static CURRENT_INBOX: RefCell<Option<Arc<NativeMessageInbox>>> = const { RefCell::new(None) };
 }
 
-/// Install `inbox` as the per-VM async-completion inbox for the running
+/// Install `inbox` as the per-VM native-message inbox for the running
 /// scheduler slot. Paired with [`clear_current_inbox`] at slot end. The `Arc`
 /// is cheap to clone; each Scheduler holds its own and installs the same `Arc`
 /// every slot.
-pub fn set_current_inbox(inbox: Arc<InetAsyncInbox>) {
+pub fn set_current_inbox(inbox: Arc<NativeMessageInbox>) {
     CURRENT_INBOX.with(|c| *c.borrow_mut() = Some(inbox));
 }
 
@@ -214,7 +269,7 @@ pub fn clear_current_inbox() {
 
 /// The slot-scoped per-VM inbox, if a scheduler slot is currently active on
 /// this thread.
-pub fn current_inbox() -> Option<Arc<InetAsyncInbox>> {
+pub fn current_inbox() -> Option<Arc<NativeMessageInbox>> {
     CURRENT_INBOX.with(|c| c.borrow().clone())
 }
 
@@ -222,20 +277,20 @@ pub fn current_inbox() -> Option<Arc<InetAsyncInbox>> {
 /// wiring).
 ///
 /// Cross-VM isolation still holds *between schedulers*: each Scheduler carries
-/// its own `Arc<InetAsyncInbox>` and installs it; only off-slot legacy paths
-/// land here. The fallback is **per OS thread** rather than process-wide so
+/// its own `Arc<NativeMessageInbox>` and installs it; only off-slot calls land
+/// here. The fallback is **per OS thread** rather than process-wide so
 /// parallel cargo-test threads don't share completion state -- preserving the
 /// implicit isolation `cargo test` parallelism requires. This mirrors
 /// [`crate::socket_delivery::fallback_registry`].
-pub fn fallback_inbox() -> Arc<InetAsyncInbox> {
+pub fn fallback_inbox() -> Arc<NativeMessageInbox> {
     thread_local! {
-        static THREAD_FALLBACK: Arc<InetAsyncInbox> = Arc::new(InetAsyncInbox::new());
+        static THREAD_FALLBACK: Arc<NativeMessageInbox> = Arc::new(NativeMessageInbox::new());
     }
     THREAD_FALLBACK.with(Arc::clone)
 }
 
 /// The slot-scoped current inbox, or the per-thread fallback when off-slot.
-pub fn current_or_fallback() -> Arc<InetAsyncInbox> {
+pub fn current_or_fallback() -> Arc<NativeMessageInbox> {
     current_inbox().unwrap_or_else(fallback_inbox)
 }
 
@@ -243,15 +298,20 @@ pub fn current_or_fallback() -> Arc<InetAsyncInbox> {
 /// per-VM inbox.
 ///
 /// Called from a tokio worker task after the accept future resolves.
-/// See [`InetAsyncInbox::push`].
+/// See [`NativeMessageInbox::push`].
 pub fn push(to: Pid, msg: OffHeapTerm) {
     current_or_fallback().push(to, msg);
 }
 
+/// Push a native message to a local registered process on the current VM.
+pub fn push_registered(to: Atom, msg: OffHeapTerm) {
+    current_or_fallback().push_registered(to, msg);
+}
+
 /// Drain all pending completions on the current per-VM inbox.
 ///
-/// See [`InetAsyncInbox::drain`].
-pub fn drain() -> Vec<InetAsyncCompletion> {
+/// See [`NativeMessageInbox::drain`].
+pub fn drain() -> Vec<PidMessage> {
     current_or_fallback().drain()
 }
 
@@ -272,9 +332,14 @@ pub fn drain() -> Vec<InetAsyncCompletion> {
 /// owning scheduler. At `N == 1` the call site passes `|_| true`, so the
 /// behaviour is byte-identical to [`drain`].
 ///
-/// See [`InetAsyncInbox::drain_where`].
-pub fn drain_where(keep: impl Fn(&Pid) -> bool) -> Vec<InetAsyncCompletion> {
+/// See [`NativeMessageInbox::drain_where`].
+pub fn drain_where(keep: impl Fn(&Pid) -> bool) -> Vec<PidMessage> {
     current_or_fallback().drain_where(keep)
+}
+
+/// Drain registered-name messages accepted by `keep` from the current VM.
+pub fn drain_registered_where(keep: impl Fn(&Atom) -> bool) -> Vec<RegisteredMessage> {
+    current_or_fallback().drain_registered_where(keep)
 }
 
 #[cfg(test)]
@@ -294,7 +359,7 @@ mod tests {
 
     #[test]
     fn push_then_drain_round_trips() {
-        let inbox = InetAsyncInbox::new();
+        let inbox = NativeMessageInbox::new();
         inbox.push(test_pid(1), dummy_msg("a"));
         inbox.push(test_pid(2), dummy_msg("b"));
         let drained = inbox.drain();
@@ -304,7 +369,7 @@ mod tests {
 
     #[test]
     fn drain_where_keeps_only_matching_and_requeues_rest() {
-        let inbox = InetAsyncInbox::new();
+        let inbox = NativeMessageInbox::new();
         inbox.push(test_pid(1), dummy_msg("mine"));
         inbox.push(test_pid(2), dummy_msg("theirs"));
         inbox.push(test_pid(1), dummy_msg("mine2"));
@@ -322,12 +387,12 @@ mod tests {
 
     #[test]
     fn two_inboxes_isolate() {
-        // Two independent InetAsyncInbox instances (the per-VM isolation
+        // Two independent NativeMessageInbox instances (the per-VM isolation
         // invariant) must never see each other's completions -- even when the
         // destination pids collide, which is exactly the multi-VM-in-one-OS-
         // process case that surfaced as `{error, closed}`.
-        let inbox_a = InetAsyncInbox::new();
-        let inbox_b = InetAsyncInbox::new();
+        let inbox_a = NativeMessageInbox::new();
+        let inbox_b = NativeMessageInbox::new();
 
         // Same pid number in both: pre-lift, a shared global + creation-
         // normalising lookup let one VM steal the other's like-numbered
@@ -350,14 +415,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn registered_messages_are_filtered_and_isolated() {
+        let inbox_a = NativeMessageInbox::new();
+        let inbox_b = NativeMessageInbox::new();
+        let registry = Atom::from_utf8(b"socket_registry").expect("atom");
+        let logger = Atom::from_utf8(b"logger").expect("atom");
+
+        inbox_a.push_registered(registry.clone(), dummy_msg("add"));
+        inbox_a.push_registered(logger.clone(), dummy_msg("log"));
+        inbox_b.push_registered(registry.clone(), dummy_msg("other_vm"));
+
+        let socket_messages = inbox_a.drain_registered_where(|name| name == &registry);
+        assert_eq!(socket_messages.len(), 1);
+        assert_eq!(socket_messages[0].to, registry);
+        assert_eq!(inbox_a.len(), 1, "unmatched local name stays queued");
+        assert_eq!(inbox_b.len(), 1, "another VM's inbox is untouched");
+        assert_eq!(
+            inbox_a.drain_registered_where(|name| name == &logger).len(),
+            1
+        );
+    }
+
     /// Flooding past the soft cap records the depth metrics without losing a
     /// single completion: the high-water gauge tracks the peak, the soft-cap
     /// counter fires, and a drain returns every acceptor reply (dropping one
     /// would hang its acceptor). Returning from the push loop proves no block.
     #[test]
     fn flood_past_soft_cap_records_metrics_without_dropping() {
-        let inbox = InetAsyncInbox::new();
-        let n = INET_ASYNC_SOFT_CAP + 128;
+        let inbox = NativeMessageInbox::new();
+        let n = NATIVE_MESSAGE_SOFT_CAP + 128;
         for i in 0..n {
             inbox.push(test_pid((i % 512) as u32 + 1), dummy_msg("done"));
         }
@@ -368,7 +455,7 @@ mod tests {
             "every completion is retained (nothing dropped)"
         );
         assert!(
-            inbox.high_water() >= INET_ASYNC_SOFT_CAP,
+            inbox.high_water() >= NATIVE_MESSAGE_SOFT_CAP,
             "high-water reached at least the soft cap: {}",
             inbox.high_water()
         );
@@ -381,7 +468,7 @@ mod tests {
         assert_eq!(drained.len(), n, "drain returns all flooded completions");
         assert!(inbox.is_empty(), "inbox empty after drain");
         assert!(
-            inbox.high_water() >= INET_ASYNC_SOFT_CAP,
+            inbox.high_water() >= NATIVE_MESSAGE_SOFT_CAP,
             "high-water is monotonic; drain does not reset it"
         );
     }
@@ -391,7 +478,7 @@ mod tests {
         // With an inbox installed for the slot, the push free function lands
         // in *that* inbox, not the per-thread fallback. Clearing the slot
         // reverts free-function pushes to the fallback.
-        let inbox = Arc::new(InetAsyncInbox::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
         set_current_inbox(Arc::clone(&inbox));
         push(test_pid(3), dummy_msg("slotted"));
         clear_current_inbox();

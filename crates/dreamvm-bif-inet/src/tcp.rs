@@ -1211,7 +1211,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
 /// starts an accept and later calls `async_reply` to synthesise the
 /// `{inet_async, ...}` message.  DREAM replaces the C driver with a tokio
 /// task that awaits `TcpListener::accept`, then pushes a completion onto
-/// `dreamvm_resources::inet_async_inbox`.  The scheduler drains the inbox
+/// `dreamvm_resources::native_message_inbox`.  The scheduler drains the inbox
 /// at slot entry and delivers the term to the caller's mailbox.
 ///
 /// The integer ref is minted on the scheduler thread (inside the BIF body) so
@@ -1300,7 +1300,7 @@ pub fn bif_prim_inet_async_accept_2(
     // scheduler's drain. Moving the `Arc` into the task is the same discipline
     // `spawn_socket_reader` uses for its `SocketDeliveryWaker` handle: capture
     // the per-VM handle on-slot, push to it off-slot.
-    let inbox = dreamvm_resources::inet_async_inbox::current_or_fallback();
+    let inbox = dreamvm_resources::native_message_inbox::current_or_fallback();
     let registry = current_or_standalone_tcp_registry();
 
     // The async ref was minted from this listener's own counter above (a u16
@@ -1322,7 +1322,7 @@ pub fn bif_prim_inet_async_accept_2(
     //   2. On success: registers the accepted socket, builds the
     //      {inet_async, L, Ref, {ok, Socket}} term.
     //   3. On failure: builds {inet_async, L, Ref, {error, Reason}}.
-    //   4. Pushes (caller_pid, msg) onto `inet_async_inbox`.
+    //   4. Pushes (caller_pid, msg) onto `native_message_inbox`.
     handle.spawn(async move {
         let accept_result = match timeout_ms {
             None => listener_accept(&cell).await,
@@ -4551,7 +4551,7 @@ pub fn bif_inet_monitor_1(socket_term: Term) -> Result<Term, Exception> {
             &socket_term,
             &mref,
             watcher,
-            dreamvm_resources::inet_async_inbox::current_or_fallback(),
+            dreamvm_resources::native_message_inbox::current_or_fallback(),
             socket_delivery::waker(),
         );
 
@@ -4863,8 +4863,8 @@ mod tests {
     /// Shared multi-threaded runtime for all tests.
     /// One process-wide inbox the off-slot async-accept tests share.
     ///
-    /// Production routes `inet_async_inbox` per-VM: the async-accept BIF
-    /// captures *this VM's* `Arc<InetAsyncInbox>` on the scheduler thread
+    /// Production routes `native_message_inbox` per-VM: the async-accept BIF
+    /// captures *this VM's* `Arc<NativeMessageInbox>` on the scheduler thread
     /// (`current_or_fallback`) and moves it into the accept task, which pushes
     /// to that captured `Arc`. The scheduler drains the same per-VM `Arc`.
     ///
@@ -4877,9 +4877,9 @@ mod tests {
     /// and the test's drain meet in one place. `drain_own` still filters by
     /// caller pid, so concurrent tests on this shared inbox never steal each
     /// other's completions -- exactly the isolation `drain_own` was built for.
-    fn shared_test_inbox() -> Arc<dreamvm_resources::InetAsyncInbox> {
-        static INBOX: OnceLock<Arc<dreamvm_resources::InetAsyncInbox>> = OnceLock::new();
-        Arc::clone(INBOX.get_or_init(|| Arc::new(dreamvm_resources::InetAsyncInbox::new())))
+    fn shared_test_inbox() -> Arc<dreamvm_resources::NativeMessageInbox> {
+        static INBOX: OnceLock<Arc<dreamvm_resources::NativeMessageInbox>> = OnceLock::new();
+        Arc::clone(INBOX.get_or_init(|| Arc::new(dreamvm_resources::NativeMessageInbox::new())))
     }
 
     fn rt() -> &'static tokio::runtime::Runtime {
@@ -4891,7 +4891,7 @@ mod tests {
         // BIF body's on-thread capture and the test's drain resolve to one
         // inbox. The accept task captures this same `Arc` before spawning, so
         // the worker thread it later runs on needs no installation.
-        dreamvm_resources::inet_async_inbox::set_current_inbox(shared_test_inbox());
+        dreamvm_resources::native_message_inbox::set_current_inbox(shared_test_inbox());
         rt
     }
 
@@ -5037,7 +5037,7 @@ mod tests {
         Term::resource(rref)
     }
 
-    /// Drain `inet_async_inbox` but keep only completions addressed to `caller`,
+    /// Drain `native_message_inbox` but keep only completions addressed to `caller`,
     /// re-pushing every foreign completion unchanged.
     ///
     /// The inbox is process-global and shared across all tests that run in
@@ -5046,13 +5046,13 @@ mod tests {
     /// async refs are no longer globally unique (two tests can both hold ref 0).
     /// This helper lets each test consume only its own completions and leaves
     /// the rest for their owners.
-    fn drain_own(caller: &dreamvm_term::Pid) -> Vec<dreamvm_resources::InetAsyncCompletion> {
+    fn drain_own(caller: &dreamvm_term::Pid) -> Vec<dreamvm_resources::PidMessage> {
         let mut ours = Vec::new();
-        for c in dreamvm_resources::inet_async_inbox::drain() {
+        for c in dreamvm_resources::native_message_inbox::drain() {
             if &c.to == caller {
                 ours.push(c);
             } else {
-                dreamvm_resources::inet_async_inbox::push(c.to, c.msg);
+                dreamvm_resources::native_message_inbox::push(c.to, c.msg);
             }
         }
         ours
@@ -8671,7 +8671,7 @@ mod tests {
     //
     // These tests invoke `bif_prim_inet_async_accept_2_inner` directly
     // (off-slot: no live scheduler). Because there is no scheduler draining
-    // `inet_async_inbox`, we drive the tokio task synchronously via
+    // `native_message_inbox`, we drive the tokio task synchronously via
     // `rt.block_on` after calling the BIF, then inspect the inbox directly.
 
     /// A non-resource first argument raises `badarg`.
@@ -8929,7 +8929,7 @@ mod tests {
     /// is pending.
     ///
     /// Since there is no live scheduler in unit tests, we read from the
-    /// `inet_async_inbox` directly after waiting for the tokio task.
+    /// `native_message_inbox` directly after waiting for the tokio task.
     #[test]
     fn async_accept_timeout_zero_delivers_timeout_to_inbox() {
         let rt = rt();
@@ -8979,7 +8979,7 @@ mod tests {
     /// `{inet_async, L, Ref, {ok, AcceptedSocket}}` to the inbox.
     ///
     /// This test simulates the scheduler's drain step by reading from
-    /// `inet_async_inbox` directly, using a real Pid to enable the push path.
+    /// `native_message_inbox` directly, using a real Pid to enable the push path.
     ///
     /// The caller pid must be set via `async_bif::set_current_pid` to simulate
     /// an on-slot invocation. After `set_current_pid`, the BIF captures it
@@ -9023,7 +9023,7 @@ mod tests {
         // may consume our completion before we see it. To avoid flakiness we
         // keep polling until the expected ref appears or 2 s have elapsed.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut ours: Vec<dreamvm_resources::InetAsyncCompletion> = Vec::new();
+        let mut ours: Vec<dreamvm_resources::PidMessage> = Vec::new();
         while ours.is_empty() && std::time::Instant::now() < deadline {
             rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(20)));
             // `drain_own` consumes only completions addressed to our caller and
@@ -9213,8 +9213,8 @@ mod tests {
         // addressed to our caller pid is re-pushed unchanged (we never consume
         // another test's completion).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut got_a: Option<dreamvm_resources::InetAsyncCompletion> = None;
-        let mut got_b: Option<dreamvm_resources::InetAsyncCompletion> = None;
+        let mut got_a: Option<dreamvm_resources::PidMessage> = None;
+        let mut got_b: Option<dreamvm_resources::PidMessage> = None;
         while (got_a.is_none() || got_b.is_none()) && std::time::Instant::now() < deadline {
             rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(20)));
             // `drain_own` consumes only our caller's completions and re-pushes

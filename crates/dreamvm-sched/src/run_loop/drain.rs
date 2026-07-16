@@ -5245,7 +5245,7 @@ impl Scheduler {
 
         // `prim_inet:async_accept/2` completions.
         //
-        // Each `InetAsyncCompletion` carries a fully-formed
+        // Each `PidMessage` carries a fully-formed
         // `{inet_async, ListenSocket, Ref, Result}` term and the destination
         // pid. Deliver it the same way as active-mode socket messages: push
         // into the mailbox and wake a parked owner. Dead-pid delivery is
@@ -5256,7 +5256,7 @@ impl Scheduler {
         let table = &self.kernel.table;
         let completions = self
             .env
-            .inet_async_inbox
+            .native_message_inbox
             .drain_where(|to| table.contains(to.inner()));
         for completion in completions {
             let owner: ErlPid = completion.to.into_inner();
@@ -5264,6 +5264,34 @@ impl Scheduler {
                 continue; // owner exited before completion; drop silently
             }
             self.deliver_to_mailbox(&owner, completion.msg.into_term());
+        }
+
+        // Emulator-service messages addressed to a local registered name.
+        //
+        // The producer cannot read the scheduler-owned process table, so name
+        // resolution happens here. Each sibling scheduler takes only messages
+        // whose current registered pid it owns; this preserves per-VM and
+        // multi-scheduler isolation while giving native BIFs the equivalent of
+        // `enif_send` to a system process. The modern socket host uses the
+        // exact OTP registry protocol (`{'$socket', add|del, Socket}`).
+        let table = &self.kernel.table;
+        let registered = self
+            .env
+            .native_message_inbox
+            .drain_registered_where(|name| {
+                matches!(
+                    table.whereis_name(&AtomIndex::pack(name.clone(), 0, 0)),
+                    Some(RegName::Pid(pid)) if table.contains(&pid)
+                )
+            });
+        for message in registered {
+            let name = AtomIndex::pack(message.to, 0, 0);
+            let Some(RegName::Pid(owner)) = self.kernel.table.whereis_name(&name) else {
+                continue;
+            };
+            if self.kernel.table.get(&owner).is_some() {
+                self.deliver_to_mailbox(&owner, message.msg.into_term());
+            }
         }
 
         // Port deliveries.

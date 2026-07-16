@@ -163,8 +163,9 @@ lower layer:
   reply cells between scheduler owners;
 - `decoupled_inbox` is the loom-modelled stable producer/owner handoff used by
   the process inbox design;
-- `socket_delivery`, `inet_async_inbox`, and `http_delivery` carry async I/O
-  completions into scheduler-owned delivery;
+- `socket_delivery`, `native_message_inbox`, and `http_delivery` carry native
+  messages into scheduler-owned delivery. `native_message_inbox` supports
+  direct pid delivery and scheduler-resolved local registered names;
 - `os_signal_inbox` owns one VM's subscriptions and pending OS-signal events;
   and
 - `alias_trace` and `fault_inject` provide explicitly gated diagnostics for

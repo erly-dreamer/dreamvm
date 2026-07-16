@@ -595,7 +595,7 @@ pub struct Scheduler {
     /// This is per scheduler because the currently running process is a
     /// scheduler-local fact. Sharing one cell would let sibling slot threads
     /// overwrite each other's attribution. Contrast the node-global registries
-    /// (`socket_delivery_registry`, `inet_async_inbox`): those route by a
+    /// (`socket_delivery_registry`, `native_message_inbox`): those route by a
     /// node-global id/pid and are correctly shared via `Environment`.
     async_bif_vm_state: Arc<dreamvm_resources::async_bif::AsyncBifVmState>,
 
@@ -1325,15 +1325,15 @@ impl Scheduler {
         self.env.vm_registries.install_run_queue_observer(observer);
     }
 
-    /// Per-VM `prim_inet:async_accept/2` completion inbox.
+    /// Per-VM native-to-BEAM message inbox.
     ///
     /// Exposed for tests that assert cross-VM isolation by constructing two
     /// Schedulers and verifying their inboxes are distinct allocations (so one
-    /// VM's like-numbered-pid completion can never be drained by the other).
-    /// Production callers (the async-accept BIF, `prim_tty`) capture this `Arc`
-    /// on-slot and push to it; the scheduler drains the same `Arc` each slot.
-    pub fn inet_async_inbox(&self) -> Arc<dreamvm_resources::InetAsyncInbox> {
-        Arc::clone(&self.env.inet_async_inbox)
+    /// VM's like-numbered-pid message can never be drained by the other).
+    /// Production callers capture this `Arc` on-slot and push to it; the
+    /// scheduler drains the same `Arc` each slot.
+    pub fn native_message_inbox(&self) -> Arc<dreamvm_resources::NativeMessageInbox> {
+        Arc::clone(&self.env.native_message_inbox)
     }
 
     /// Per-VM classic-inet monitor registry.

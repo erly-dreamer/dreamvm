@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use dreamvm_resources::inet_async_inbox::InetAsyncInbox;
+use dreamvm_resources::native_message_inbox::NativeMessageInbox;
 use dreamvm_resources::socket_delivery::SocketDeliveryWaker;
 use dreamvm_term::{OffHeapTerm, Pid, Term};
 
@@ -19,7 +19,7 @@ struct SocketMonitor {
     socket_key: usize,
     watcher: Pid,
     socket: OffHeapTerm,
-    inbox: Arc<InetAsyncInbox>,
+    inbox: Arc<NativeMessageInbox>,
     waker: SocketDeliveryWaker,
     cancelable: bool,
 }
@@ -56,7 +56,7 @@ impl InetMonitorRegistry {
         socket: &Term,
         mref: &Term,
         watcher: Pid,
-        inbox: Arc<InetAsyncInbox>,
+        inbox: Arc<NativeMessageInbox>,
         waker: SocketDeliveryWaker,
     ) {
         let mref = OffHeapTerm::detach(mref);
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn close_delivers_once_and_cancel_after_fire_is_false() {
         let registry = InetMonitorRegistry::new();
-        let inbox = Arc::new(InetAsyncInbox::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
         let socket_delivery = SocketDeliveryRegistry::new();
         let watcher = pid(1);
         let socket = Term::atom("socket_handle".parse().unwrap());
@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn cancel_is_owned_and_prevents_delivery() {
         let registry = InetMonitorRegistry::new();
-        let inbox = Arc::new(InetAsyncInbox::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
         let socket_delivery = SocketDeliveryRegistry::new();
         let watcher = pid(1);
         let mref = mref(11);
@@ -293,7 +293,7 @@ mod tests {
     #[test]
     fn foreign_cancel_consumes_lookup_but_keeps_delivery() {
         let registry = InetMonitorRegistry::new();
-        let inbox = Arc::new(InetAsyncInbox::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
         let socket_delivery = SocketDeliveryRegistry::new();
         let watcher = pid(1);
         let mref = mref(12);

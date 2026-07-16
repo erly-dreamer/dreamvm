@@ -13,7 +13,7 @@
 //! 3. The same property holds for `AsyncBifVmState`: stamping a pid on one
 //!    VM's state does not show up when reading the other's.
 //! 4. The same property holds for the `prim_inet:async_accept/2` completion
-//!    inbox (`InetAsyncInbox`): an async-accept completion pushed for one VM's
+//!    inbox (`NativeMessageInbox`): an async-accept completion pushed for one VM's
 //!    pid is never drained by the other VM -- *even when the two VMs' pids
 //!    collide on `(id, serial)`*, which is the precise condition that surfaced
 //!    as an intermittent `{error, closed}` on the eldap / ftp lanes when the
@@ -103,7 +103,7 @@ fn two_schedulers_have_disjoint_socket_registries() {
 #[test]
 fn two_schedulers_have_disjoint_async_inboxes_even_with_colliding_pids() {
     // The bug this guards: two Schedulers in one OS process used to share a
-    // process-wide `inet_async_inbox` static. Each mints pids from its own
+    // process-wide `native_message_inbox` static. Each mints pids from its own
     // generator under `nonode@nohost`, so their pid namespaces COLLIDE on
     // `(id, serial)`. A completion pushed for VM B's `<x.7.0>` could be drained
     // by VM A (whose `contains` normalises creation away and matches its own
@@ -112,13 +112,13 @@ fn two_schedulers_have_disjoint_async_inboxes_even_with_colliding_pids() {
     let sched_a = Scheduler::new(AtomTable::default(), BifTable::new());
     let sched_b = Scheduler::new(AtomTable::default(), BifTable::new());
 
-    let inbox_a = sched_a.inet_async_inbox();
-    let inbox_b = sched_b.inet_async_inbox();
+    let inbox_a = sched_a.native_message_inbox();
+    let inbox_b = sched_b.native_message_inbox();
 
     // Structural invariant: distinct allocations.
     assert!(
         !Arc::ptr_eq(&inbox_a, &inbox_b),
-        "two Schedulers must hold distinct InetAsyncInbox arcs"
+        "two Schedulers must hold distinct NativeMessageInbox arcs"
     );
 
     // Deliberately COLLIDING destination pid -- same number in both VMs.

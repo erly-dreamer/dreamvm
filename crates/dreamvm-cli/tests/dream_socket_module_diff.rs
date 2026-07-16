@@ -406,6 +406,161 @@ main(_) ->
     halt(0).
 "#;
 
+/// Public socket-registry enumeration and monitoring. References are reduced
+/// to predicates and matching `DOWN` reasons so the line remains stable across
+/// VMs while still exercising the real registry process and socket handles.
+const REGISTRY_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell +S 2
+main(_) ->
+    Catch = fun(F) ->
+        try F()
+        catch Class:Reason -> {caught, Class, Reason}
+        end
+    end,
+    Base = length(socket:which_sockets()),
+    DefaultRegistry = maps:get(use_registry, socket:info()),
+    ok = socket:use_registry(false),
+    DisabledRegistry = maps:get(use_registry, socket:info()),
+    {ok, GlobalHiddenSocket} = socket:open(inet, dgram, udp),
+    GlobalHidden =
+        lists:member(GlobalHiddenSocket, socket:which_sockets()),
+    ok = socket:close(GlobalHiddenSocket),
+    ok = socket:use_registry(true),
+    RestoredRegistry = maps:get(use_registry, socket:info()),
+    GlobalToggle =
+        {DefaultRegistry, DisabledRegistry, GlobalHidden, RestoredRegistry},
+
+    {ok, HiddenSocket} =
+        socket:open(inet, stream, tcp, #{use_registry => false}),
+    Hidden =
+        {length(socket:which_sockets()) - Base,
+         lists:member(HiddenSocket, socket:which_sockets()),
+         socket:getopt(HiddenSocket, {otp, use_registry})},
+    HiddenMonitor = socket:monitor(HiddenSocket),
+    Activated =
+        {is_reference(HiddenMonitor),
+         lists:member(HiddenSocket, socket:which_sockets()),
+         socket:getopt(HiddenSocket, {otp, use_registry}),
+         socket:cancel_monitor(HiddenMonitor)},
+    ok = socket:close(HiddenSocket),
+    CanceledDown =
+        receive
+            {'DOWN', HiddenMonitor, socket, HiddenSocket, _} -> unexpected
+        after 0 -> none
+        end,
+
+    {ok, Listener} =
+        socket:open(inet, stream, tcp, #{use_registry => false}),
+    ok = socket:bind(
+           Listener, #{family => inet, addr => loopback, port => 0}),
+    ok = socket:listen(Listener),
+    {ok, #{port := ListenerPort}} = socket:sockname(Listener),
+    {ok, Client} =
+        socket:open(inet, stream, tcp, #{use_registry => false}),
+    ok = socket:connect(
+           Client,
+           #{family => inet, addr => loopback, port => ListenerPort}),
+    {ok, Accepted} = socket:accept(Listener),
+    AcceptedHidden =
+        {socket:getopt(Accepted, {otp, use_registry}),
+         lists:member(Accepted, socket:which_sockets())},
+    AcceptedMonitor = socket:monitor(Accepted),
+    AcceptedActivated =
+        {lists:member(Accepted, socket:which_sockets()),
+         socket:cancel_monitor(AcceptedMonitor)},
+    ok = socket:close(Accepted),
+    ok = socket:close(Client),
+    ok = socket:close(Listener),
+
+    {ok, Socket} = socket:open(inet, dgram, udp),
+    Filters =
+        {lists:member(Socket, socket:which_sockets()),
+         lists:member(Socket, socket:which_sockets(inet)),
+         lists:member(Socket, socket:which_sockets(dgram)),
+         lists:member(Socket, socket:which_sockets(udp)),
+         lists:member(Socket, socket:which_sockets(self())),
+         lists:member(
+           Socket,
+           socket:which_sockets(
+             fun(Info) -> maps:get(protocol, Info) =:= udp end)),
+         lists:member(Socket, socket:which_sockets(fun(_) -> false end))},
+    Monitor = socket:monitor(Socket),
+    Parent0 = self(),
+    Watcher = spawn(
+                fun() ->
+                    WatcherMonitor = socket:monitor(Socket),
+                    Parent0 ! {watching, self(), WatcherMonitor},
+                    receive stop -> ok end
+                end),
+    receive {watching, Watcher, WatcherMonitor} -> ok end,
+    WatcherBefore =
+        {socket:cancel_monitor(WatcherMonitor),
+         socket_registry:number_of_monitors(),
+         length(socket_registry:which_monitors(Watcher))},
+    Watcher ! stop,
+    WaitForCleanup =
+        fun Wait(0) -> timeout;
+            Wait(N) ->
+                case socket_registry:number_of_monitors() of
+                    1 -> clean;
+                    _ -> receive after 10 -> Wait(N - 1) end
+                end
+        end,
+    WatcherAfter = WaitForCleanup(100),
+    ok = socket:close(Socket),
+    AfterClose =
+        {socket:cancel_monitor(Monitor),
+         lists:member(Socket, socket:which_sockets())},
+    Closed =
+        receive
+            {'DOWN', Monitor, socket, Socket, Reason} -> {'DOWN', Reason}
+        after 1000 -> timeout
+        end,
+    ClosedMonitor = socket:monitor(Socket),
+    ClosedAgain =
+        receive
+            {'DOWN', ClosedMonitor, socket, Socket, Reason2} ->
+                {'DOWN', Reason2}
+        after 1000 -> timeout
+        end,
+    Errors =
+        {Catch(fun() -> socket:which_sockets(bogus) end),
+         Catch(fun() -> socket:monitor(bogus) end),
+         socket:cancel_monitor(make_ref())},
+
+    Parent = self(),
+    Owner = spawn(
+              fun() ->
+                  {ok, Owned} = socket:open(inet, dgram, udp),
+                  Parent ! {owned, Owned, self()},
+                  receive stop -> ok end
+              end),
+    receive {owned, OwnedSocket, Owner} -> ok end,
+    OwnerMonitor = socket:monitor(OwnedSocket),
+    OwnerBefore =
+        lists:member(OwnedSocket, socket:which_sockets(Owner)),
+    Owner ! stop,
+    OwnerDown =
+        receive
+            {'DOWN', OwnerMonitor, socket, OwnedSocket, OwnerReason} ->
+                {'DOWN', OwnerReason}
+        after 1000 -> timeout
+        end,
+    OwnerAfter =
+        {lists:member(OwnedSocket, socket:which_sockets()),
+         socket:cancel_monitor(OwnerMonitor)},
+
+    io:format(
+      "socket_registry=~0p~n",
+      [{GlobalToggle, Hidden, Activated, CanceledDown,
+        {AcceptedHidden, AcceptedActivated}, Filters,
+        {WatcherBefore, WatcherAfter},
+        is_reference(Monitor), Closed, AfterClose,
+        is_reference(ClosedMonitor), ClosedAgain, Errors,
+        OwnerBefore, OwnerDown, OwnerAfter}]),
+    halt(0).
+"#;
+
 fn write_probe(name: &str, body: &str) -> TempFile {
     executable_tempfile(name, ".escript", body)
 }
@@ -651,5 +806,31 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
             "dream_contract={{true,false,false,false},[ip,tcp,udp],[{socket,broadcast},{socket,keepalive},{socket,protocol},{socket,reuseaddr},{socket,type},{tcp,nodelay}],[broadcast,keepalive,protocol,reuseaddr,type],[],[],[],false,true,false,false}"
         ),
         "DREAM must advertise only capabilities backed by its modern socket host"
+    );
+}
+
+/// Native sockets must participate in OTP's real `socket_registry` process so
+/// arbitrary filters, monitor cancellation, close notifications, and owner
+/// cleanup retain the public `socket` module's semantics.
+#[test]
+fn dream_socket_registry_filters_and_monitors_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-registry", REGISTRY_PROBE);
+    let otp = otp_line(&otp_root, &script, "socket_registry=");
+    let dream = dream_line(&script, "socket_registry=");
+
+    let expected = "socket_registry={{true,false,false,true},{0,false,{ok,false}},{true,true,{ok,true},true},none,{{{ok,false},false},{true,true}},{true,true,true,true,true,true,false},{{false,2,1},clean},true,{'DOWN',closed},{false,false},true,{'DOWN',closed},{{caught,error,badarg},{caught,error,badarg},false},true,{'DOWN',closed},{false,false}}";
+    assert_eq!(
+        otp.as_deref(),
+        Some(expected),
+        "sanity: OTP 29.0.1 socket registry contract changed"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM socket registry behavior diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
     );
 }

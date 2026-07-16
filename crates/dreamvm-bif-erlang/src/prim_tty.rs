@@ -18,7 +18,7 @@
 //! - `tty_select/2`        -- registers reader interest and arms a
 //!   one-shot readability watcher (tokio task awaiting
 //!   `AsyncFd::readable()`) that delivers `{select, TTY, Ref,
-//!   ready_input}` to the reader process via `inet_async_inbox` -- the
+//!   ready_input}` to the reader process via `native_message_inbox` -- the
 //!   `enif_select(ERL_NIF_SELECT_READ)` equivalent.
 //! - `write_nif/2`         -- iovec write to the TTY fd
 //! - `read_nif/3`          -- ONE synchronous non-blocking read,
@@ -740,7 +740,7 @@ pub fn bif_prim_tty_setlocale(_tty: Term) -> Result<Term, Exception> {
 ///
 /// DREAM's equivalent: record the ref, then arm a one-shot tokio
 /// watcher that awaits readability on the input fd and delivers the
-/// same message via `inet_async_inbox` (drained into process mailboxes
+/// same message via `native_message_inbox` (drained into process mailboxes
 /// by the scheduler at slot entry).
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_select", arity = 2, cost = 1)]
 pub fn bif_prim_tty_tty_select(tty: Term, reader_ref: Term) -> Result<Term, Exception> {
@@ -784,7 +784,7 @@ fn arm_select_watcher(tty: &Term, reader_ref: &Term) {
     // would land in the wrong fallback. Move the per-VM `Arc` into the task and
     // push to it (same discipline as the async_accept path in
     // `dreamvm-bif-inet::tcp`).
-    let inbox = dreamvm_resources::inet_async_inbox::current_or_fallback();
+    let inbox = dreamvm_resources::native_message_inbox::current_or_fallback();
     handle.spawn(async move {
         if await_readable(std_borrowed_fd(fd_in_raw)).await {
             let msg = Term::tuple(vec![

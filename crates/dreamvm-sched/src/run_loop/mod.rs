@@ -27,7 +27,7 @@ use dreamvm_interp::{
 };
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, PendingApplyFun, Process, ProcessStatus, SpawnOpts};
-use dreamvm_resources::{async_bif, inet_async_inbox, resource_registry, socket_delivery};
+use dreamvm_resources::{async_bif, native_message_inbox, resource_registry, socket_delivery};
 use dreamvm_term::{ReprView, Term};
 use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
 use erly_symbols::Pid as ErlPid;
@@ -117,7 +117,7 @@ impl Drop for VmGlobalGuard {
         dreamvm_node_substrate::clear_current_native_callback_handle();
         dreamvm_resources::blocking_pool::clear_current();
         async_bif::clear_current_vm_state();
-        inet_async_inbox::clear_current_inbox();
+        native_message_inbox::clear_current_inbox();
         dreamvm_bif_inet::clear_current_udp_registry();
         dreamvm_bif_inet::clear_current_tcp_registry();
         dreamvm_bif_inet::clear_current_monitor_registry();
@@ -148,7 +148,7 @@ fn fast_resume_env_quiet(env: &crate::Environment) -> bool {
     {
         return false;
     }
-    if env.socket_delivery_registry.has_registrations() || !env.inet_async_inbox.is_empty() {
+    if env.socket_delivery_registry.has_registrations() || !env.native_message_inbox.is_empty() {
         return false;
     }
     if env.vm_registries.os_signal_inbox.has_pending()
@@ -662,7 +662,7 @@ impl Scheduler {
             return false;
         }
         if self.env.socket_delivery_registry.has_registrations()
-            || !self.env.inet_async_inbox.is_empty()
+            || !self.env.native_message_inbox.is_empty()
             || self.io.port_table.has_pending_messages()
             || !self.io.port_table.is_empty()
             || self.io.port_table.has_ip_tracers()
@@ -772,7 +772,7 @@ impl Scheduler {
         dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
         socket_delivery::set_current_registry(Arc::clone(&self.env.socket_delivery_registry));
         resource_registry::set_current_registry(Arc::clone(&self.env.resource_owner_registry));
-        inet_async_inbox::set_current_inbox(Arc::clone(&self.env.inet_async_inbox));
+        native_message_inbox::set_current_inbox(Arc::clone(&self.env.native_message_inbox));
         dreamvm_bif_inet::set_current_udp_registry(Arc::clone(&self.env.udp_registry));
         dreamvm_bif_inet::set_current_tcp_registry(Arc::clone(&self.env.tcp_registry));
         dreamvm_bif_inet::set_current_monitor_registry(Arc::clone(

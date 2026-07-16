@@ -38,12 +38,15 @@
 //!   composes without a select message. They do not yet implement the complete
 //!   `nowait` select/completion contract.
 //!
-//! Non-waiting ops (`open`, `bind`, `listen`, `shutdown`, `close`, `setopt`,
-//! `getopt`, `sockname`, `peername`, `info`, and capability queries) stay
-//! synchronous.
+//! Host-side non-waiting ops (`bind`, `listen`, `shutdown`, `getopt`, endpoint
+//! queries, metadata, and capability queries) stay synchronous. An `open`,
+//! `accept`, `close`, or false-to-true `use_registry` transition yields one
+//! scheduler turn when it emits a registry lifecycle message. That ordering
+//! barrier makes the add/delete visible to the registry before the caller can
+//! issue a following enumeration or monitor request, matching the native NIF's
+//! send-before-return contract; it performs no blocking host work.
 //!
-//! This is a partial host. Registry-backed monitor and enumeration behavior,
-//! closed-handle metadata, most socket options,
+//! This is a partial host. Closed-handle metadata, most socket options,
 //! message-vector and ancillary I/O, local/raw/SCTP sockets, and several
 //! cancellation paths still differ from standard OTP. The crate scope document
 //! tracks the precise boundary.
@@ -70,7 +73,7 @@ use std::task::{Context, Poll, Waker};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
-use dreamvm_resources::inet_async_inbox::{self, InetAsyncInbox};
+use dreamvm_resources::native_message_inbox::{self, NativeMessageInbox};
 use dreamvm_resources::socket_delivery::{self, SocketDeliveryWaker};
 use dreamvm_term::{OffHeapTerm, Pid, ReprView, Term};
 use erly_symbols::Atom;
@@ -182,6 +185,18 @@ fn socket_async_msg(sref: &Term, tag: &str, info: Term) -> Term {
     Term::tuple(vec![atom("$socket"), socket_handle(sref), atom(tag), info])
 }
 
+/// Notify OTP's per-VM `socket_registry` process of a live-handle transition.
+///
+/// The pinned native implementation sends exactly
+/// `{'$socket', add|del, {'$socket', SockRef}}`. DREAM queues that term through
+/// the per-VM native-message inbox; the scheduler resolves the registered name
+/// against its own process table before mailbox delivery.
+fn notify_socket_registry(inbox: &NativeMessageInbox, tag: &str, sref: &Term) {
+    let registry = Atom::from_utf8(b"socket_registry").expect("valid registry atom");
+    let message = Term::tuple(vec![atom("$socket"), atom(tag), socket_handle(sref)]);
+    inbox.push_registered(registry, OffHeapTerm::detach(&message));
+}
+
 /// The async-mode select handle carried by a wait-bearing op, if this call is
 /// in select mode.
 ///
@@ -203,7 +218,7 @@ fn select_handle(arg: &Term) -> Option<Term> {
 /// inbox and the socket-delivery fan-out waker are captured on-slot (before the
 /// spawn) so the worker-thread task pushes to the *right* VM's inbox and wakes
 /// the parked scheduler. The scheduler's per-slot drain
-/// (`inet_async_inbox::drain_where`) then routes the message into the owner's
+/// (`native_message_inbox::drain_where`) then routes the message into the owner's
 /// mailbox. A `None` future output suppresses delivery.
 ///
 /// Off-slot (no caller pid) or without a tokio runtime this is a no-op: those
@@ -216,7 +231,7 @@ where
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let inbox: Arc<InetAsyncInbox> = inet_async_inbox::current_or_fallback();
+    let inbox: Arc<NativeMessageInbox> = native_message_inbox::current_or_fallback();
     let waker: SocketDeliveryWaker = socket_delivery::waker();
     handle.spawn(async move {
         if let Some(msg) = fut.await {
@@ -305,7 +320,33 @@ enum SockState {
     Closed,
 }
 
+struct SocketRegistryEntry {
+    /// The bare reference used to reconstruct this socket's public handle for
+    /// registry deletion during owner-exit cleanup.
+    socket_ref: OffHeapTerm,
+    /// Per-VM native ingress captured when the descriptor is created. Accepted
+    /// sockets can be registered from a Tokio worker, where no scheduler
+    /// thread-local is installed, so lifecycle delivery must not rediscover a
+    /// fallback inbox there.
+    registry_inbox: Arc<NativeMessageInbox>,
+    /// Whether this descriptor currently participates in OTP's public socket
+    /// registry. It can transition only from false to true via
+    /// `{otp,use_registry}`.
+    use_registry: AtomicBool,
+}
+
+impl SocketRegistryEntry {
+    fn new(socket_ref: &Term, inbox: Arc<NativeMessageInbox>, enabled: bool) -> Self {
+        Self {
+            socket_ref: OffHeapTerm::detach(socket_ref),
+            registry_inbox: inbox,
+            use_registry: AtomicBool::new(enabled),
+        }
+    }
+}
+
 struct Slot {
+    registry: SocketRegistryEntry,
     domain: SockDomain,
     typ: SockType,
     /// Effective host protocol (`IPPROTO_TCP`, `IPPROTO_UDP`, ...). A default
@@ -327,6 +368,7 @@ struct Slot {
 
 impl Slot {
     fn new(
+        registry: SocketRegistryEntry,
         domain: SockDomain,
         typ: SockType,
         protocol: i32,
@@ -334,6 +376,7 @@ impl Slot {
         state: SockState,
     ) -> Self {
         Slot {
+            registry,
             domain,
             typ,
             protocol,
@@ -389,6 +432,7 @@ impl SocketCounters {
 /// Live modern `socket` resources owned by one VM.
 pub struct PrimSocketRegistry {
     slots: Mutex<HashMap<RefKey, Arc<Slot>>>,
+    default_use_registry: AtomicBool,
 }
 
 #[derive(Default)]
@@ -409,6 +453,7 @@ impl PrimSocketRegistry {
     pub fn new() -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
+            default_use_registry: AtomicBool::new(true),
         }
     }
 
@@ -472,6 +517,13 @@ impl PrimSocketRegistry {
         for key in &victims {
             if let Some(slot) = self.remove(key) {
                 *slot.state.lock().expect("prim_socket slot poisoned") = SockState::Closed;
+                if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
+                    notify_socket_registry(
+                        &slot.registry.registry_inbox,
+                        "del",
+                        slot.registry.socket_ref.as_term(),
+                    );
+                }
                 closed += 1;
             }
         }
@@ -828,29 +880,29 @@ fn protocol_number(protocol: &Term) -> Result<i32, Term> {
 /// domain/type/protocol compatibility and its POSIX error result.
 ///
 /// OTP: `erts/preloaded/src/prim_socket.erl` `open/4` -> `nif_open/4`.
-#[dreamvm_bif_macro::bif(module = "prim_socket", name = "open", arity = 4, cost = 30)]
-pub fn bif_ps_open_4(
+fn ps_open_4(
     domain: Term,
     typ: Term,
     protocol: Term,
     opts: Term,
-) -> Result<Term, Exception> {
+) -> Result<(Term, bool), Exception> {
+    let returned = |term| Ok((term, false));
     if !matches!(opts.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
         return Err(Exception::function_clause_no_interner());
     }
     let domain = match atom_name(&domain) {
         Some("inet") => SockDomain::Inet,
         Some("inet6") => SockDomain::Inet6,
-        _ => return Ok(err_invalid(Term::tuple(vec![atom("domain"), domain]))),
+        _ => return returned(err_invalid(Term::tuple(vec![atom("domain"), domain]))),
     };
     let typ = match atom_name(&typ) {
         Some("stream") => SockType::Stream,
         Some("dgram") => SockType::Dgram,
-        _ => return Ok(err_invalid(Term::tuple(vec![atom("type"), typ]))),
+        _ => return returned(err_invalid(Term::tuple(vec![atom("type"), typ]))),
     };
     let protocol = match protocol_number(&protocol) {
         Ok(protocol) => protocol,
-        Err(error) => return Ok(error),
+        Err(error) => return returned(error),
     };
 
     let s2_type = match typ {
@@ -861,7 +913,7 @@ pub fn bif_ps_open_4(
 
     let sock = match socket2::Socket::new(s2_domain(domain), s2_type, s2_protocol) {
         Ok(s) => s,
-        Err(e) => return Ok(io_err(&e)),
+        Err(e) => return returned(io_err(&e)),
     };
 
     let (ref_term, key) = mint_ref();
@@ -874,15 +926,47 @@ pub fn bif_ps_open_4(
     } else {
         protocol
     };
+    let registry = current_or_standalone_registry();
+    let registry_inbox = native_message_inbox::current_or_fallback();
+    let use_registry = match map_get(&opts, "use_registry").as_ref().and_then(atom_name) {
+        Some("true") => true,
+        Some("false") => false,
+        // OTP's open helper falls back to the global value when this optional
+        // map entry is absent or is not a boolean.
+        _ => registry.default_use_registry.load(Ordering::Acquire),
+    };
     let slot = Arc::new(Slot::new(
+        SocketRegistryEntry::new(&ref_term, Arc::clone(&registry_inbox), use_registry),
         domain,
         typ,
         effective_protocol,
         owner,
         SockState::Raw(sock),
     ));
-    current_or_standalone_registry().insert(key, slot);
-    Ok(ok_tuple(ref_term))
+    registry.insert(key, slot);
+    if use_registry {
+        notify_socket_registry(&registry_inbox, "add", &ref_term);
+    }
+    Ok((ok_tuple(ref_term), use_registry))
+}
+
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "open", arity = 4, cost = 30)]
+pub fn bif_ps_open_4(
+    domain: Term,
+    typ: Term,
+    protocol: Term,
+    opts: Term,
+) -> Result<NativeOutcome, Exception> {
+    let (result, registered) = ps_open_4(domain, typ, protocol, opts)?;
+    if registered && async_bif::owning_pid_attribution().is_some() {
+        // Preserve the NIF's message-order guarantee: a following
+        // `socket:which_sockets/0,1` request must enter the registry mailbox
+        // after this add notification.
+        let result = OffHeapTerm::detach(&result);
+        trap_io(async move { result.into_term() })
+    } else {
+        Ok(NativeOutcome::Return(result))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,6 +1103,8 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
         }
     };
     let domain = slot.domain;
+    let use_registry = slot.registry.use_registry.load(Ordering::Acquire);
+    let registry_inbox = Arc::clone(&slot.registry.registry_inbox);
     let owner = async_bif::owning_pid_attribution();
     let registry = current_or_standalone_registry();
     slot.counters
@@ -1038,9 +1124,21 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
                 .lock()
                 .expect("socket counters poisoned")
                 .acc_success += 1;
-            Ok(NativeOutcome::Return(ok_tuple(register_accepted(
-                &registry, stream, domain, owner,
-            ))))
+            let accepted = register_accepted(
+                &registry,
+                &registry_inbox,
+                stream,
+                domain,
+                owner,
+                use_registry,
+            );
+            let result = ok_tuple(accepted);
+            if use_registry && async_bif::owning_pid_attribution().is_some() {
+                let result = OffHeapTerm::detach(&result);
+                trap_io(async move { result.into_term() })
+            } else {
+                Ok(NativeOutcome::Return(result))
+            }
         }
         AcceptNow::Error(e) => {
             slot.counters
@@ -1066,7 +1164,14 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
                             .lock()
                             .expect("socket counters poisoned")
                             .acc_success += 1;
-                        let ref_term = register_accepted(&registry, stream, domain, owner);
+                        let ref_term = register_accepted(
+                            &registry,
+                            &registry_inbox,
+                            stream,
+                            domain,
+                            owner,
+                            use_registry,
+                        );
                         slot_c
                             .pending_accepts
                             .lock()
@@ -1103,12 +1208,15 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
 /// reference term.
 fn register_accepted(
     registry: &PrimSocketRegistry,
+    registry_inbox: &Arc<NativeMessageInbox>,
     stream: TcpStream,
     domain: SockDomain,
     owner: Option<Pid>,
+    use_registry: bool,
 ) -> Term {
     let (ref_term, key) = mint_ref();
     let new_slot = Arc::new(Slot::new(
+        SocketRegistryEntry::new(&ref_term, Arc::clone(registry_inbox), use_registry),
         domain,
         SockType::Stream,
         libc::IPPROTO_TCP,
@@ -1116,6 +1224,9 @@ fn register_accepted(
         make_stream_state(stream),
     ));
     registry.insert(key, new_slot);
+    if use_registry {
+        notify_socket_registry(registry_inbox, "add", &ref_term);
+    }
     ref_term
 }
 
@@ -1645,13 +1756,25 @@ pub fn bif_ps_recvfrom_4(
 ///
 /// OTP: `prim_socket.erl` `close/1` -> `nif_close/1`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "close", arity = 1, cost = 5)]
-pub fn bif_ps_close_1(sref: Term) -> Result<Term, Exception> {
+pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
+    let mut notified = false;
     if let Some(key) = ref_key(&sref)
         && let Some(slot) = current_or_standalone_registry().remove(&key)
     {
         *slot.state.lock().expect("slot") = SockState::Closed;
+        if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
+            notify_socket_registry(&slot.registry.registry_inbox, "del", &sref);
+            notified = true;
+        }
     }
-    Ok(ok())
+    if notified && async_bif::owning_pid_attribution().is_some() {
+        // A following cancel-monitor or enumeration request must enter the
+        // registry mailbox after the delete, just as it does after OTP's NIF
+        // sends the delete synchronously from `close`.
+        trap_io(async { ok() })
+    } else {
+        Ok(NativeOutcome::Return(ok()))
+    }
 }
 
 /// `prim_socket:finalize_close(SockRef) -> ok`
@@ -1886,6 +2009,23 @@ pub fn bif_ps_is_supported_2(key: Term, capability_term: Term) -> Result<Term, E
 // prim_socket:info/0,1
 // ---------------------------------------------------------------------------
 
+/// `prim_socket:use_registry(Boolean) -> ok`
+///
+/// Set the per-VM default for future modern sockets. Existing descriptors keep
+/// their current participation state, matching OTP's global command.
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "use_registry", arity = 1, cost = 2)]
+pub fn bif_ps_use_registry_1(value: Term) -> Result<Term, Exception> {
+    let enabled = match atom_name(&value) {
+        Some("true") => true,
+        Some("false") => false,
+        _ => return Err(Exception::function_clause_no_interner()),
+    };
+    current_or_standalone_registry()
+        .default_use_registry
+        .store(enabled, Ordering::Release);
+    Ok(ok())
+}
+
 fn global_counters_info_term(counters: &GlobalSocketCounters) -> Term {
     let value = |n: u64| Term::from(n as i64);
     Term::map_from_pairs(vec![
@@ -1915,21 +2055,27 @@ fn host_iov_max() -> i64 {
 /// `prim_socket:info() -> info()`
 ///
 /// Report OTP's global host-information shape and a consistent snapshot of
-/// the current VM's live modern sockets. DREAM does not participate in OTP's
-/// `socket_registry`, expose extended-error payloads, or use separate I/O
-/// worker threads, so those implementation toggles are truthfully `false`.
-/// The I/O backend name identifies the Tokio reactor used by this host.
+/// the current VM's live modern sockets. The registry toggle is the per-VM
+/// default used by subsequent opens. DREAM does not expose extended-error
+/// payloads or use separate I/O worker threads, so those implementation
+/// toggles are truthfully `false`. The I/O backend name identifies the Tokio
+/// reactor used by this host.
 ///
 /// OTP: `erts/preloaded/src/prim_socket.erl` `info/0` and
 /// `erts/emulator/nifs/common/prim_socket_nif.c` `esock_global_info`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "info", arity = 0, cost = 5)]
 pub fn bif_ps_info_0() -> Result<Term, Exception> {
-    let counters = current_or_standalone_registry().global_counters();
+    let registry = current_or_standalone_registry();
+    let counters = registry.global_counters();
+    let use_registry = registry.default_use_registry.load(Ordering::Acquire);
     Ok(Term::map_from_pairs(vec![
         (atom("debug"), atom("false")),
         (atom("socket_debug"), atom("false")),
         (atom("eei"), atom("false")),
-        (atom("use_registry"), atom("false")),
+        (
+            atom("use_registry"),
+            atom(if use_registry { "true" } else { "false" }),
+        ),
         (atom("iow"), atom("false")),
         (atom("counters"), global_counters_info_term(&counters)),
         (atom("iov_max"), Term::from(host_iov_max())),
@@ -2075,10 +2221,11 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
 ///
 /// OTP: `prim_socket.erl` `setopt/3` (via `enc_sockopt` + `nif_setopt/5`).
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "setopt", arity = 3, cost = 5)]
-pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<Term, Exception> {
+pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOutcome, Exception> {
+    let returned = |term| Ok(NativeOutcome::Return(term));
     let slot = match get_slot(&sref) {
         Some(s) => s,
-        None => return Ok(err_atom("closed")),
+        None => return returned(err_atom("closed")),
     };
     let (level, name) = match option.view() {
         ReprView::Tuple(e) if e.len() == 2 => (
@@ -2086,7 +2233,7 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<Term, Ex
             atom_name(&e[1]).map(str::to_string),
         ),
         _ => {
-            return Ok(err_invalid(Term::tuple(vec![
+            return returned(err_invalid(Term::tuple(vec![
                 atom("socket_option"),
                 option,
             ])));
@@ -2100,12 +2247,31 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<Term, Ex
         ]))
     };
     match (level.as_deref(), name.as_deref()) {
+        (Some("otp"), Some("use_registry")) => {
+            if atom_name(&value) != Some("true") {
+                return returned(invalid_value());
+            }
+            let activated = !slot.registry.use_registry.swap(true, Ordering::AcqRel);
+            if activated {
+                notify_socket_registry(
+                    &slot.registry.registry_inbox,
+                    "add",
+                    slot.registry.socket_ref.as_term(),
+                );
+                // `socket:monitor/1` sends its registry request immediately
+                // after this call returns. Park for one scheduler turn so the
+                // preceding add message is physically in the registry mailbox
+                // first, preserving the NIF's send-order contract.
+                return trap_io(async { ok() });
+            }
+            returned(ok())
+        }
         (Some("socket"), Some("reuseaddr" | "keepalive" | "broadcast"))
         | (Some("tcp"), Some("nodelay")) => {
             let bool_value = match atom_name(&value) {
                 Some("true") => true,
                 Some("false") => false,
-                _ => return Ok(invalid_value()),
+                _ => return returned(invalid_value()),
             };
             let state = slot.state.lock().expect("slot");
             let result =
@@ -2116,16 +2282,16 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<Term, Ex
                     (Some("tcp"), Some("nodelay")) => socket.set_nodelay(bool_value),
                     _ => unreachable!("guarded by outer match"),
                 });
-            Ok(match result {
+            returned(match result {
                 Ok(()) => ok(),
                 Err(e) => io_err(&e),
             })
         }
-        (Some(_), Some(_)) => Ok(err_invalid(Term::tuple(vec![
+        (Some(_), Some(_)) => returned(err_invalid(Term::tuple(vec![
             atom("socket_option"),
             option,
         ]))),
-        _ => Ok(err_invalid(Term::tuple(vec![
+        _ => returned(err_invalid(Term::tuple(vec![
             atom("socket_option"),
             option,
         ]))),
@@ -2165,6 +2331,13 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
             };
             Ok(ok_tuple(atom(d)))
         }
+        (Some("otp"), Some("use_registry")) => Ok(ok_tuple(atom(
+            if slot.registry.use_registry.load(Ordering::Acquire) {
+                "true"
+            } else {
+                "false"
+            },
+        ))),
         (Some("socket"), Some("type")) => {
             let t = match slot.typ {
                 SockType::Stream => "stream",
@@ -2237,6 +2410,23 @@ mod tests {
             ReprView::Tuple(elements) if elements.len() == 2 => elements[1].clone(),
             _ => panic!("expected {{ok, Ref}}, got {result:?}"),
         }
+    }
+
+    fn returned_term(result: Result<NativeOutcome, Exception>) -> Term {
+        match result.expect("BIF outcome") {
+            NativeOutcome::Return(term) => term,
+            NativeOutcome::Trap(_) => panic!("off-slot option call unexpectedly trapped"),
+            other => panic!("off-slot option call returned {other:?}"),
+        }
+    }
+
+    fn open_for_test(
+        domain: Term,
+        typ: Term,
+        protocol: Term,
+        opts: Term,
+    ) -> Result<Term, Exception> {
+        ps_open_4(domain, typ, protocol, opts).map(|(result, _registered)| result)
     }
 
     #[test]
@@ -2337,7 +2527,7 @@ mod tests {
         set_current_prim_socket_registry(registry);
 
         let tcp = opened_ref(
-            &bif_ps_open_4_inner(
+            &open_for_test(
                 atom("inet"),
                 atom("stream"),
                 atom("tcp"),
@@ -2351,8 +2541,11 @@ mod tests {
             socket_option("tcp", "nodelay"),
         ] {
             assert_eq!(
-                bif_ps_setopt_3_inner(tcp.clone(), option.clone(), atom("true"))
-                    .expect("set option"),
+                returned_term(bif_ps_setopt_3_inner(
+                    tcp.clone(),
+                    option.clone(),
+                    atom("true"),
+                )),
                 ok()
             );
             assert_eq!(
@@ -2362,7 +2555,7 @@ mod tests {
         }
 
         let udp = opened_ref(
-            &bif_ps_open_4_inner(
+            &open_for_test(
                 atom("inet"),
                 atom("dgram"),
                 atom("udp"),
@@ -2372,8 +2565,11 @@ mod tests {
         );
         let broadcast = socket_option("socket", "broadcast");
         assert_eq!(
-            bif_ps_setopt_3_inner(udp.clone(), broadcast.clone(), atom("true"))
-                .expect("set broadcast"),
+            returned_term(bif_ps_setopt_3_inner(
+                udp.clone(),
+                broadcast.clone(),
+                atom("true"),
+            )),
             ok()
         );
         assert_eq!(
@@ -2385,8 +2581,11 @@ mod tests {
         // treating a supported option as applicable to every socket type.
         let nodelay = socket_option("tcp", "nodelay");
         assert_eq!(
-            bif_ps_setopt_3_inner(udp.clone(), nodelay.clone(), atom("true"))
-                .expect("reject TCP option on UDP"),
+            returned_term(bif_ps_setopt_3_inner(
+                udp.clone(),
+                nodelay.clone(),
+                atom("true"),
+            )),
             err_atom("enoprotoopt")
         );
         assert_eq!(
@@ -2406,7 +2605,7 @@ mod tests {
         let registry = Arc::new(PrimSocketRegistry::new());
         set_current_prim_socket_registry(registry);
         let socket = opened_ref(
-            &bif_ps_open_4_inner(
+            &open_for_test(
                 atom("inet"),
                 atom("stream"),
                 atom("tcp"),
@@ -2420,8 +2619,11 @@ mod tests {
             socket_option("socket", "dream_bogus"),
         ] {
             assert_eq!(
-                bif_ps_setopt_3_inner(socket.clone(), option.clone(), atom("true"))
-                    .expect("reject option"),
+                returned_term(bif_ps_setopt_3_inner(
+                    socket.clone(),
+                    option.clone(),
+                    atom("true"),
+                )),
                 err_invalid(Term::tuple(vec![atom("socket_option"), option]))
             );
         }
@@ -2429,12 +2631,61 @@ mod tests {
         let option = socket_option("socket", "reuseaddr");
         let value = atom("banana");
         assert_eq!(
-            bif_ps_setopt_3_inner(socket.clone(), option.clone(), value.clone())
-                .expect("reject value"),
+            returned_term(bif_ps_setopt_3_inner(
+                socket.clone(),
+                option.clone(),
+                value.clone(),
+            )),
             err_invalid(Term::tuple(vec![atom("socket_option"), option, value,]))
         );
 
         let _ = bif_ps_close_1_inner(socket);
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn use_registry_activation_is_idempotent_and_emits_one_lifecycle_pair() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        set_current_prim_socket_registry(registry);
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+
+        let opts = Term::map_from_pairs(vec![(atom("use_registry"), atom("false"))]);
+        let socket = opened_ref(
+            &open_for_test(atom("inet"), atom("stream"), atom("tcp"), opts)
+                .expect("open hidden socket"),
+        );
+        assert!(inbox.is_empty(), "disabled open is not registered");
+        assert_eq!(
+            bif_ps_getopt_2_inner(socket.clone(), socket_option("otp", "use_registry"))
+                .expect("get disabled state"),
+            ok_tuple(atom("false"))
+        );
+
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                socket.clone(),
+                socket_option("otp", "use_registry"),
+                atom("true"),
+            )),
+            ok()
+        );
+        assert_eq!(inbox.len(), 1, "activation emits one add");
+        assert_eq!(
+            returned_term(bif_ps_setopt_3_inner(
+                socket.clone(),
+                socket_option("otp", "use_registry"),
+                atom("true"),
+            )),
+            ok()
+        );
+        assert_eq!(inbox.len(), 1, "repeat activation emits no duplicate");
+
+        assert_eq!(returned_term(bif_ps_close_1_inner(socket)), ok());
+        assert_eq!(inbox.len(), 2, "close emits the matching delete");
+        native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
     }
 
@@ -2497,12 +2748,15 @@ mod tests {
     fn two_vm_prim_socket_registries_isolate_handles_and_recreation() {
         let vm_a = Arc::new(PrimSocketRegistry::new());
         let vm_b = Arc::new(PrimSocketRegistry::new());
+        let inbox_a = Arc::new(NativeMessageInbox::new());
+        let inbox_b = Arc::new(NativeMessageInbox::new());
         let node: Atom = "nonode@nohost".parse().expect("node atom");
         let owner = Pid::new(erly_symbols::Pid::new(node, 1, 0, 0));
         async_bif::set_current_pid(owner.clone());
 
         set_current_prim_socket_registry(Arc::clone(&vm_a));
-        let open_a = bif_ps_open_4_inner(
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox_a));
+        let open_a = open_for_test(
             atom("inet"),
             atom("stream"),
             atom("tcp"),
@@ -2511,10 +2765,13 @@ mod tests {
         .expect("VM A open");
         let socket_a = opened_ref(&open_a);
         assert!(get_slot(&socket_a).is_some());
+        assert_eq!(inbox_a.len(), 1, "VM A queued its registry add locally");
+        assert_eq!(inbox_b.len(), 0);
         assert_eq!(vm_a.global_counters().num_sockets, 1);
         assert_eq!(vm_b.global_counters().num_sockets, 0);
 
         set_current_prim_socket_registry(Arc::clone(&vm_b));
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox_b));
         assert!(get_slot(&socket_a).is_none());
         let closed = bif_ps_sockname_1_inner(socket_a.clone()).expect("cross-VM sockname");
         assert!(
@@ -2525,7 +2782,7 @@ mod tests {
         assert!(
             matches!(canceled.view(), ReprView::Tuple(elements) if atom_name(&elements[1]) == Some("closed"))
         );
-        let open_b = bif_ps_open_4_inner(
+        let open_b = open_for_test(
             atom("inet"),
             atom("stream"),
             atom("tcp"),
@@ -2533,6 +2790,8 @@ mod tests {
         )
         .expect("VM B open");
         let socket_b = opened_ref(&open_b);
+        assert_eq!(inbox_a.len(), 1);
+        assert_eq!(inbox_b.len(), 1, "VM B queued its registry add locally");
         assert_eq!(vm_a.global_counters().num_sockets, 1);
         assert_eq!(vm_b.global_counters().num_sockets, 1);
         assert_ne!(
@@ -2545,6 +2804,12 @@ mod tests {
         assert!(get_slot(&socket_a).is_some());
         assert!(get_slot(&socket_b).is_none());
         assert_eq!(vm_a.close_owned_by(&owner), 1);
+        assert_eq!(
+            inbox_a.len(),
+            2,
+            "owner cleanup uses the socket's captured VM A inbox"
+        );
+        assert_eq!(inbox_b.len(), 1);
         assert_eq!(vm_a.global_counters().num_sockets, 0);
         assert_eq!(vm_b.global_counters().num_sockets, 1);
 
@@ -2560,7 +2825,9 @@ mod tests {
         assert!(get_slot(&socket_b).is_none());
 
         assert_eq!(vm_b.close_owned_by(&owner), 1);
+        assert_eq!(inbox_b.len(), 2);
         async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
         clear_current_prim_socket_registry();
     }
 
@@ -2588,9 +2855,11 @@ mod tests {
                     tokio::task::yield_now().await;
                     OffHeapTerm::detach(&register_accepted(
                         &registry,
+                        &native_message_inbox::current_or_fallback(),
                         stream,
                         SockDomain::Inet,
                         None,
+                        true,
                     ))
                 })
                 .await

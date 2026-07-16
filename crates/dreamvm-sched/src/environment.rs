@@ -27,7 +27,7 @@ use dreamvm_nif::imports::NativeImportState;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_resources::ResourceOwnerRegistry;
 use dreamvm_resources::cross_sched::MigrationOverride;
-use dreamvm_resources::inet_async_inbox::InetAsyncInbox;
+use dreamvm_resources::native_message_inbox::NativeMessageInbox;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 
 use crate::module_registry::ModuleRegistry;
@@ -360,11 +360,12 @@ pub struct Environment {
     /// `socket_delivery_registry`.
     pub resource_owner_registry: Arc<ResourceOwnerRegistry>,
 
-    /// Per-VM `prim_inet:async_accept/2` completion inbox.
+    /// Per-VM native-to-BEAM message inbox.
     ///
-    /// The scheduler installs this handle in the slot context; async accept and
-    /// TTY-select producers capture it before leaving the slot.
-    pub inet_async_inbox: Arc<InetAsyncInbox>,
+    /// The scheduler installs this handle in the slot context. Async accept,
+    /// TTY-select, and emulator-service producers capture it before leaving the
+    /// slot or spawning worker tasks.
+    pub native_message_inbox: Arc<NativeMessageInbox>,
 
     /// Live UDP resources owned by this VM.
     pub udp_registry: Arc<dreamvm_bif_inet::UdpRegistry>,
@@ -569,7 +570,7 @@ impl Environment {
             logging_backend,
             socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),
             resource_owner_registry: Arc::new(ResourceOwnerRegistry::new()),
-            inet_async_inbox: Arc::new(InetAsyncInbox::new()),
+            native_message_inbox: Arc::new(NativeMessageInbox::new()),
             udp_registry: Arc::new(dreamvm_bif_inet::UdpRegistry::new()),
             tcp_registry: Arc::new(dreamvm_bif_inet::TcpRegistry::new()),
             inet_monitor_registry: Arc::new(dreamvm_bif_inet::InetMonitorRegistry::new()),

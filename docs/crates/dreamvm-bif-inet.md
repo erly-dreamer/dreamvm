@@ -130,10 +130,14 @@ shutdown, close, endpoint queries, live-socket metadata, and a small option
 surface. `socket:info/0` reports OTP's host-information shape and a consistent
 per-VM snapshot of live sockets by domain, type, and protocol. It names Tokio
 as the I/O backend and reports the host's I/O-vector limit; implementation
-toggles stay false because DREAM does not load the esock NIF, enable its
-extended-error payloads, use separate esock I/O workers, or participate in
-OTP's `socket_registry`. `socket:info/1` reports the socket's identity, owner,
-lifecycle state, and successful I/O counters. `socket:supports/0,1,2` and
+toggles for debugging, extended-error payloads, and separate esock I/O workers
+stay false because DREAM does not load the esock NIF. The `use_registry` toggle
+reports the current per-VM default. Native sockets send OTP's add/delete
+protocol to that VM's real `socket_registry` process, so
+`socket:which_sockets/0,1`, arbitrary function filters, `socket:monitor/1`, and
+`socket:cancel_monitor/1` retain their standard Erlang implementation.
+`socket:info/1` reports the socket's identity, owner, lifecycle state, and
+successful I/O counters. `socket:supports/0,1,2` and
 `socket:is_supported/1,2` use OTP's public shapes while reporting DREAM's
 actual smaller host surface: IPv6, IP/TCP/UDP, socket metadata, and the hosted
 boolean options `reuseaddr`, `keepalive`, `broadcast`, and `tcp:nodelay`.
@@ -192,8 +196,9 @@ claims that the behavior is permanently out of scope.
 
 - `socket:info/0` has OTP's map and counter shapes, the host I/O-vector limit,
   and exact per-VM counts for DREAM's supported domains, types, and protocols.
-  The `debug`, `socket_debug`, `eei`, `use_registry`, and `iow` fields remain
-  false; their corresponding esock controls are not hosted. The public
+  The `debug`, `socket_debug`, `eei`, and `iow` fields remain false; their
+  corresponding esock controls are not hosted. `use_registry` reports the
+  per-VM default changed by `socket:use_registry/1`. The public
   `load_nif_result` remains `{error, {load, not_supported}}`, truthfully
   describing DREAM's native host instead of pretending that OTP's C NIF was
   loaded. `socket:info/1` works for live DREAM sockets, including successful
@@ -202,13 +207,10 @@ claims that the behavior is permanently out of scope.
   `badarg` instead of returning OTP's final closed-state map. Async waiter
   counts, selected-state flags, and failure/partial-I/O counter details are not
   yet claimed to match under concurrent operations.
-- Native sockets are not registered with OTP's `socket_registry`. As a result,
-  `socket:which_sockets/0,1` omits live DREAM sockets. `socket:monitor/1` can
-  immediately deliver a `DOWN` message with reason `nosock`, before the socket
-  closes, and does not provide the expected close notification.
 - `prim_socket:open/4` validates the requested protocol through the host socket
   call, including named, numeric, and default protocols. Its option map is
-  still only accepted: `debug`, `use_registry`, and `netns` do not change
+  partially applied: `use_registry` selects registry participation and is
+  inherited by accepted sockets, while `debug` and `netns` do not change
   DREAM's behavior. In particular, a valid `netns` path does not move the open
   into that Linux network namespace.
 - `setopt` and `getopt` host `reuseaddr`, `keepalive`, `broadcast`, and

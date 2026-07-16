@@ -56,8 +56,8 @@ mod error;
 #[cfg(feature = "fault-inject")]
 pub mod fault_inject;
 pub mod http_delivery;
-pub mod inet_async_inbox;
 pub mod io_accounting;
+pub mod native_message_inbox;
 pub mod native_panic;
 #[doc(hidden)]
 pub mod native_trap;
@@ -85,7 +85,7 @@ pub use dist_inbox::{
     DistInboxSender, DistMonitorObject, DistMonitorRecipient,
 };
 pub use error::ResourceError;
-pub use inet_async_inbox::{InetAsyncCompletion, InetAsyncInbox};
+pub use native_message_inbox::{NativeMessageInbox, PidMessage};
 pub use native_panic::{
     CaughtDispatch, MAX_PANIC_MSG_BYTES, in_caught_dispatch, rust_panic_reason,
     truncate_panic_message,
