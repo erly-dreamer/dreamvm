@@ -117,7 +117,9 @@ consumer; it is not a requirement that every public item be glob-importable.
   Rust supervisors, and the async, thread, and fiber process homes.
 - `embed` owns `Vm`, `VmConfig`, runtime ownership, named-node and
   in-process full-mesh configuration, VM-local child commands, and shutdown.
-- `resources` exposes shared Rust state through resource terms.
+- `resources` exposes shared Rust state through resource terms. Registered
+  live-allocation counts are host-process-wide; owner-down capabilities remain
+  bound to one VM and process.
 - `introspection` provides async typed process and memory summaries, with
   explicit `_blocking` twins for synchronous hosts.
 - `bif`, `env`, `imports`, `config`, and `interception` are available only with

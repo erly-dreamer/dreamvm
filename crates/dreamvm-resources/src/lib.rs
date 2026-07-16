@@ -18,13 +18,13 @@
 //! typed and erased clones observe a closed tombstone; typed access through
 //! [`Resource::with_value`] returns [`ResourceError::AlreadyClosed`].
 //!
-//! [`NifResource`] adds registered per-type live counts. [`Resource::new`] is
-//! the ordinary constructor for a registered resource. [`OnOwnerDown`] is a
-//! separate opt-in lifecycle callback fired by the scheduler through
-//! [`ResourceOwner`]. The capability binds a pid to its VM registry and holds
-//! that registry weakly, so tracking never pins a resource against collection
-//! or retains its VM. Closing a resource or dropping its last handle removes
-//! the registration immediately.
+//! [`NifResource`] adds registered, host-process-wide per-type live counts.
+//! [`Resource::new`] is the ordinary constructor for a registered resource.
+//! [`OnOwnerDown`] is a separate opt-in lifecycle callback fired by the
+//! scheduler through [`ResourceOwner`]. The capability binds a pid to its VM
+//! registry and holds that registry weakly, so tracking never pins a resource
+//! against collection or retains its VM. Closing a resource or dropping its
+//! last handle removes the owner registration immediately.
 //!
 //! # Sans-IO
 //!

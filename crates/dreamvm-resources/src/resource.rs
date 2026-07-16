@@ -50,9 +50,9 @@ pub(crate) struct ResourceInner<T: ResourceState> {
     value: Mutex<Option<T>>,
     /// Rust type name of `T`, stored for `ResourceError::TypeMismatch` messages.
     type_name: &'static str,
-    /// Live-instance counter for `dreamvm:resource_info`, or `None` for a
-    /// internal resource created via [`Resource::new_unregistered`]. When
-    /// `Some`, it
+    /// Host-process-wide live-instance counter for `dreamvm:resource_info`, or
+    /// `None` for an internal resource created via
+    /// [`Resource::new_unregistered`]. When `Some`, it
     /// was incremented at construction and is decremented exactly once when this
     /// allocation is dropped -- so it tracks *live allocations*, not open-ness
     /// (a force-closed but still-referenced resource still counts until its last
@@ -389,9 +389,10 @@ impl<T: NifResource> Resource<T> {
     /// Create a registered resource without owner-down tracking.
     ///
     /// This is the ordinary constructor for a type that derives `#[resource]`.
-    /// The allocation participates in `dreamvm:resource_info` live counts. For
-    /// a resource that must run a hook when its owning process dies, implement
-    /// [`OnOwnerDown`] and use [`Resource::new_owned`].
+    /// The allocation participates in the host-process-wide
+    /// `dreamvm:resource_info` live counts. It is not bound to a VM; a resource
+    /// that must run a hook when its owning process dies implements
+    /// [`OnOwnerDown`] and uses [`Resource::new_owned`] with a VM-bound owner.
     pub fn new(value: T) -> Self {
         Self {
             inner: Arc::new(ResourceInner::new_counted(value, T::live_count())),

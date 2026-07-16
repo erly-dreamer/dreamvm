@@ -728,6 +728,7 @@ pub mod resources {
     //! A [`Resource`] wraps `Send + Sync + 'static` state. Add
     //! [`macro@resource`] to the state type, then construct it with
     //! [`Resource::new`]. The attribute implements [`NifResource`], and
+    //! its live-allocation count is host-process-wide rather than VM-bound.
     //! [`OnOwnerDown`] is the cleanup hook that fires when the owning process
     //! exits. A synchronous BIF or intercepted native call captures that
     //! process and its VM together with [`ResourceOwner::current`] before

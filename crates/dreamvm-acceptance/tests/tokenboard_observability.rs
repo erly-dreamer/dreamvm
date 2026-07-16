@@ -236,10 +236,10 @@ fn the_observability_panel_reports_live_native_state() {
             "panel: a healthy node has no dangling native imports; got {dangling:?}"
         );
 
-        // `resource_info/0`: live instance counts per registered NIF resource type,
-        // node-wide. The zstd streaming contexts are `#[resource]` types linked into
-        // every dreamvm binary, so the panel must know them by name -- a registry
-        // read, not a hardcoded list on the page.
+        // `resource_info/0`: host-process-wide live-allocation counts per registered
+        // NIF resource label. The zstd streaming contexts are `#[resource]` types
+        // linked into every dreamvm binary, so the panel must know them by name -- a
+        // registry read, not a hardcoded list on the page.
         let resource_types = scrape_div(&html, "tb-resource-types");
         assert!(
             resource_types.contains("zstd_compress_context="),

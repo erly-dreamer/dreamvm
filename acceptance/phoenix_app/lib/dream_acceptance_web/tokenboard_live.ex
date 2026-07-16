@@ -471,8 +471,8 @@ defmodule DreamAcceptanceWeb.TokenboardLive do
   #   * `native_info(Pid)` -- the per-process lens: home, crate, pending state,
   #     and the node-wide native-health aggregates (dangling imports, observed
   #     NIF interceptions).
-  #   * `resource_info/0` -- live instance counts per registered NIF resource
-  #     type, node-wide.
+  #   * `resource_info/0` -- host-process-wide live-allocation counts per
+  #     registered NIF resource label.
   #   * `build_info/0` -- what native crates this binary was assembled from.
   #
   # The panel also uses `blocking_pool_info/0`.

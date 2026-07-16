@@ -84,7 +84,7 @@ The fields are:
 | `crate` | The DREAM tier crate and version, or `unknown` when the type is not recognized. This is not the application crate that defined the service. |
 | `rust_memory` | `unknown`; DREAM does not attribute system-heap memory to individual processes yet. |
 | `pending` | `none`, `trap`, or `await`, derived from the current park state. |
-| `resources` | `unknown`; resources are counted by type at node scope, not attributed to a process. |
+| `resources` | `unknown`; registered resources have host-process-wide label counts, not per-process attribution. |
 | `dangling_imports` | Imports whose target disappeared after a module reload. This list is VM-wide. |
 | `nif_interceptions` | NIF packages whose `load_nif/2` call DREAM observed. This list is VM-wide. |
 
@@ -97,8 +97,8 @@ the small registered import and interception lists included in its result.
 
 ## Check resources, blocking work, and build provenance
 
-`dreamvm:resource_info/0` returns the current number of live resources for
-every registered resource type:
+`dreamvm:resource_info/0` returns the current number of live allocations for
+every registered resource type in the linked executable:
 
 ```erlang
 #{socket_handle := 12, parser_state := 0} = dreamvm:resource_info().
@@ -109,7 +109,15 @@ undefined = dreamvm:resource_info(unregistered_type).
 
 The type registry is fixed by the linked Rust binary. Types with no live
 instances remain in the map with a count of zero. `resource_info/1` expects an
-atom and raises `badarg` for other values.
+atom and raises `badarg` for other values. If separately linked Rust types use
+the same resource name, their counts are added under that name.
+
+The counts are shared by every DREAM VM in the host process. They are not
+node-, VM-, or process-scoped: `Resource::new` can run before a VM starts, and
+the same Rust handle can be retained independently of a VM or moved between
+VM-bound owner registries. A closed allocation remains counted until its last
+typed or erased handle is dropped. Use this surface to watch host-process-wide
+allocation leaks; it cannot attribute a resource to one VM or BEAM process.
 
 `dreamvm:blocking_pool_info/0` reports DREAM work currently executing on Tokio
 blocking-pool threads:

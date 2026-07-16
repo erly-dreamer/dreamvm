@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "VM-owned native resources and lifecycle coordination for DREAM"
+description = "Native resource lifecycles and VM-owned coordination for DREAM"
 
 # `ErasedResource` and `ResourceRef` live in dreamvm-term so
 # `Repr::Resource(ResourceRef)` does not invert the layer graph. This crate

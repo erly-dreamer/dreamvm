@@ -14,6 +14,7 @@
 //! Keeping the traits separate lets the derive handle type registration while
 //! owner cleanup remains an explicit, reviewable choice.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use erly_symbols::Pid;
@@ -30,10 +31,12 @@ use erly_symbols::Pid;
 /// decremented when the last handle drops, so it reads as *live allocations of
 /// this type*.
 pub trait NifResource: Send + Sync + 'static {
-    /// The name `dreamvm:resource_info` reports this type under (an Erlang atom).
+    /// The label `dreamvm:resource_info` reports this type under (an Erlang
+    /// atom). More than one linked Rust type may use a label; their counts are
+    /// added together.
     const RESOURCE_NAME: &'static str;
 
-    /// The process-wide live-instance counter for this type.
+    /// The host-process-wide live-instance counter for this Rust type.
     ///
     /// Must return the same `&'static AtomicUsize` on every call (a private
     /// module static). `#[resource]` generates a correct implementation.
@@ -74,7 +77,8 @@ pub trait OnOwnerDown: NifResource {
 /// zero live instances right now. Submitted by `#[resource]` (one per type).
 #[derive(Clone, Copy)]
 pub struct ResourceTypeInfo {
-    /// The reported type name (matches `NifResource::RESOURCE_NAME`).
+    /// The reported type label (matches `NifResource::RESOURCE_NAME`).
+    /// Registrations with the same label are summed by the readers.
     pub name: &'static str,
     /// Reads the type's current live-instance count. A `fn` (not a closure
     /// capture) so it is `const`-constructible in `inventory::submit!`.
@@ -83,22 +87,32 @@ pub struct ResourceTypeInfo {
 
 inventory::collect!(ResourceTypeInfo);
 
-/// Read a snapshot of every registered resource type and its current live
-/// count, sorted by name. Backs `dreamvm:resource_info/0`.
+/// Read a host-process-wide snapshot of every registered resource label and its
+/// combined live count, sorted by name. Backs `dreamvm:resource_info/0`.
+///
+/// Independent DREAM VMs in the same host process observe the same counts.
+/// Resource allocations are not bound to a VM by construction.
 pub fn resource_info_all() -> Vec<(&'static str, usize)> {
-    let mut out: Vec<(&'static str, usize)> = inventory::iter::<ResourceTypeInfo>()
-        .map(|t| (t.name, (t.live)()))
-        .collect();
-    out.sort_unstable_by_key(|(name, _)| *name);
-    out
+    let mut counts = BTreeMap::new();
+    for resource_type in inventory::iter::<ResourceTypeInfo>() {
+        let count = counts.entry(resource_type.name).or_insert(0usize);
+        *count = count.saturating_add((resource_type.live)());
+    }
+    counts.into_iter().collect()
 }
 
-/// Read the live count for a single registered type by name, or `None` if no
-/// type is registered under `name`. Backs `dreamvm:resource_info/1`.
+/// Read the host-process-wide live count for one registered label, or `None` if
+/// no type is registered under `name`. Backs `dreamvm:resource_info/1`.
 pub fn resource_info_one(name: &str) -> Option<usize> {
-    inventory::iter::<ResourceTypeInfo>()
-        .find(|t| t.name == name)
-        .map(|t| (t.live)())
+    let mut found = false;
+    let mut count = 0usize;
+    for resource_type in inventory::iter::<ResourceTypeInfo>() {
+        if resource_type.name == name {
+            found = true;
+            count = count.saturating_add((resource_type.live)());
+        }
+    }
+    found.then_some(count)
 }
 
 /// Helper for `#[resource]`-generated and hand-written `live_count` impls: the

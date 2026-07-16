@@ -52,6 +52,18 @@ the ordinary registered handle. The macro also submits
 `ResourceTypeInfo` through link-time inventory. `dreamvm:resource_info` reads
 the inventory, including registered types with zero live instances.
 
+Registration and live counts are host-process-wide. `Resource::new` does not
+select a VM: Rust can create a resource before a VM starts, retain it after a
+VM stops, or share the same handle with more than one VM. Every VM in the host
+process therefore sees the same `dreamvm:resource_info` snapshot. A future
+per-VM metric would need a separate VM-bound allocation contract; it cannot be
+inferred from these counters.
+
+The registered name is an observability label, not the resource's runtime type
+identity. If independently linked Rust types use the same label,
+`resource_info/0,1` add their live counts instead of dropping one registration.
+Typed decoding still requires the exact Rust type.
+
 `OnOwnerDown` is separate and opt-in. It is behavior, not registration
 boilerplate. `ResourceOwner` captures a pid together with a weak reference to
 its VM's `ResourceOwnerRegistry`. Pass that capability to
@@ -225,9 +237,10 @@ are investigation tools, not behavior switches.
 ## Verification
 
 Ordinary tests cover resource close/drop/downcast/poison behavior, per-VM state
-isolation, queue routing, active socket modes, owner-down hooks, metrics, and
-environment handling. `tests/nif_resource_lifecycle.rs` exercises counted and
-owner-tracked resource lifecycles, including immediate deregistration,
+isolation, host-process-wide resource counts, queue routing, active socket modes,
+owner-down hooks, metrics, and environment handling.
+`tests/nif_resource_lifecycle.rs` exercises counted and owner-tracked resource
+lifecycles, including immediate deregistration,
 concurrent owner changes, exit-versus-registration races, capability
 revocation, and transfers between VM registries.
 

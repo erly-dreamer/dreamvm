@@ -1611,14 +1611,18 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
 ///
 /// Generates the mechanical [`NifResource`] impl -- the reported name (default:
 /// canonical snake case of the type ident; override with `name = "..."`) and a
-/// private
-/// per-type live-instance counter -- and submits a `ResourceTypeInfo` so the
-/// type shows up in `dreamvm:resource_info/0` even at zero live instances. It does
-/// **not** touch the type definition and does **not** generate owner-down
+/// private host-process-wide, per-type live-instance counter -- and submits a
+/// `ResourceTypeInfo` so the type shows up in `dreamvm:resource_info/0` even at
+/// zero live instances. It does **not** touch the type definition and does
+/// **not** generate owner-down
 /// behaviour: a resource that must clean up when its owner exits implements the
 /// separate [`OnOwnerDown`] trait by hand (its body is application logic, not
 /// boilerplate), captures a `ResourceOwner` in its native call, and passes that
 /// capability to `Resource::new_owned`.
+///
+/// The resource name is an observability label, not Rust type identity. If
+/// separately linked types use the same label, `dreamvm:resource_info` adds
+/// their counts.
 ///
 /// Generated code resolves through `dreamvm-native` when the attribute comes
 /// from the SDK facade and through `dreamvm-nif` for component-crate users.

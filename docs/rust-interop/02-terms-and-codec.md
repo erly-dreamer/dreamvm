@@ -346,9 +346,14 @@ fn make_counter_term() -> OwnedTerm {
 }
 ```
 
-`#[resource]` implements the type registration and live-instance counter.
-Create a registered resource with `Resource::new`. A type that implements
-`OnOwnerDown` can bind its cleanup hook to the current BEAM process explicitly:
+`#[resource]` implements the type registration and host-process-wide
+live-instance counter. Create a registered resource with `Resource::new`. A
+type that implements `OnOwnerDown` can bind its cleanup hook to the current
+BEAM process explicitly.
+
+The resource name is a diagnostic label. If two linked Rust types choose the
+same name, their live counts are added; it does not make the types mutually
+decodable.
 
 ```rust
 use dreamvm_native::prelude::*;

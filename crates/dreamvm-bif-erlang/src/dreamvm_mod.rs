@@ -3,8 +3,8 @@
 //! The `dreamvm:` namespace is first-party (not an OTP module): it exposes
 //! DREAM's own runtime introspection. NIF-3 adds `dreamvm:resource_info/0,1`, a
 //! live view of the NIF resource types registered via `#[resource]` and their
-//! current live-instance counts (the count each type's allocations bumps at
-//! construction and decrements at drop -- see `dreamvm_resources`).
+//! host-process-wide live-instance counts (the count each type's allocations
+//! bumps at construction and decrements at drop -- see `dreamvm_resources`).
 //!
 //! This is a diagnostic surface, not a BEAM-compat one: there is no OTP
 //! `erlang:resource_info` to differentially match. It is a purely additive
@@ -125,13 +125,15 @@ fn get_state(
     )))
 }
 
-/// `dreamvm:resource_info/0` -- a map `#{TypeName => LiveCount}` over every
-/// registered NIF resource type.
+/// `dreamvm:resource_info/0` -- a map `#{ResourceName => LiveCount}` over every
+/// registered NIF resource label in this host process.
 ///
 /// Keys are the atoms each type declared as its `#[resource]` name; values are
-/// the current live-instance counts. Types with zero live instances still
+/// the host-process-wide live-allocation counts. Independent DREAM VMs in the
+/// same process see the same snapshot. Types with zero live instances still
 /// appear (they are registered at link time), so the key set is stable across
-/// calls -- useful for a leak watch (`dreamvm:resource_info()` before/after).
+/// calls -- useful for a leak watch (`dreamvm:resource_info()` before/after). If
+/// linked Rust types declare the same resource name, their counts are added.
 ///
 /// stability: candidate
 #[dreamvm_bif_macro::bif(module = "dreamvm", name = "resource_info", arity = 0, cost = 1)]
@@ -143,11 +145,12 @@ pub fn bif_dreamvm_resource_info_0() -> Result<Term, Exception> {
     Ok(Term::map_from_pairs(pairs))
 }
 
-/// `dreamvm:resource_info/1` -- the live-instance count for a single resource type
-/// named by an atom, or the atom `undefined` if no such type is registered.
+/// `dreamvm:resource_info/1` -- the host-process-wide live-instance count for a
+/// single resource label named by an atom, or the atom `undefined` if no such
+/// label is registered.
 ///
 /// A non-atom argument is `badarg` (a type error on the caller's part); an
-/// atom naming an unregistered type is a legitimate query that answers
+/// atom naming an unregistered label is a legitimate query that answers
 /// `undefined` rather than raising.
 ///
 /// stability: candidate

@@ -17,6 +17,14 @@ struct Ticket {
     seat: i64,
 }
 
+/// A distinct counter used only by the multi-VM scope proof below.
+#[resource(name = "multi_vm_resource_probe")]
+struct MultiVmResourceProbeA;
+
+/// A separately registered Rust type sharing the same observability label.
+#[resource(name = "multi_vm_resource_probe")]
+struct MultiVmResourceProbeB;
+
 fn loaded_vm() -> Vm {
     let mut vm = Vm::new();
     vm.load_beam(dreamvm_test_fixtures::fixture_bytes("nif_resource_fixture"))
@@ -130,4 +138,41 @@ fn dream_resource_info_by_name() {
             .is_err(),
         "a non-atom argument to resource_info/1 is badarg"
     );
+}
+
+/// Resource allocation counts belong to the host process, while owner
+/// cleanup belongs to an individual VM. Two live VMs therefore report the
+/// same allocations, and independently registered types sharing a diagnostic
+/// label contribute to one count.
+#[test]
+fn resource_info_is_host_process_wide_across_vms() {
+    let first = loaded_vm();
+    let second = loaded_vm();
+    let name = Term::atom(erly_symbols::Atom::known("multi_vm_resource_probe"));
+    let read = |vm: &Vm| {
+        let count = vm
+            .call(
+                "nif_resource_fixture",
+                "resource_info",
+                std::slice::from_ref(&name),
+            )
+            .expect("resource_info/1");
+        i64::decode(TermRef::new(&count)).expect("count is an integer")
+    };
+
+    assert_eq!(read(&first), 0);
+    assert_eq!(read(&second), 0);
+
+    let first_held = Resource::new(MultiVmResourceProbeA);
+    let second_held = Resource::new(MultiVmResourceProbeB);
+    assert_eq!(read(&first), 2);
+    assert_eq!(read(&second), 2);
+
+    drop(first_held);
+    assert_eq!(read(&first), 1);
+    assert_eq!(read(&second), 1);
+
+    drop(second_held);
+    assert_eq!(read(&first), 0);
+    assert_eq!(read(&second), 0);
 }
