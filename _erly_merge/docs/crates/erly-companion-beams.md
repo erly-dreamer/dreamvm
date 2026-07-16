@@ -181,7 +181,8 @@ relying on forward-compat fails on (e.g.) calls to BIFs
 introduced in newer OTPs. Shipping per-major .beams avoids the
 "compiles fine on dev but fails to load on customer prod
 running newer / older OTP" surprise. The cost is a small
-matrix; the alternative is brittleness we cannot guarantee.
+matrix; the alternative is brittleness the matrix approach
+avoids.
 
 ## Out of scope
 
@@ -193,6 +194,15 @@ matrix; the alternative is brittleness we cannot guarantee.
   bytes and an OTP-version selector; it does not document
   the `install_anchor/2` callback signature or the message
   protocol with peer-side processes.
+- **Companion install / upgrade lifecycle.** Loading the
+  bundled bytes onto a peer (`code:load_binary/3`, vsn check,
+  in-place upgrade via `code:purge` + reload) is the
+  consuming crate's job (erly-anchor's `Anchor::install`).
+  This crate ships bytes and metadata; it does not own the
+  install path or the upgrade lifecycle. The current install
+  path fails loudly (`AnchorError::CompanionVsnMismatch`)
+  when the peer has a stale companion loaded; in-place
+  upgrade is a consuming-crate concern.
 - **Generic Erlang code distribution.** This crate ships
   exactly one Erlang library (`erly_companion`). Tooling
   for shipping arbitrary Rust-generated Erlang code is the
@@ -203,21 +213,15 @@ matrix; the alternative is brittleness we cannot guarantee.
 
 - **Source-side `companion/` directory shipped to callers
   who want option (b).** The .erl source already lives in
-  this crate's tree (it's what xtask compiles). Publishing a
-  rebar3-installable package out of the same source is
-  additional work (a `rebar.config`, an OTP app file, a
-  release process for the standalone package) that earns its
-  place when a caller asks. Lower-cost path until then:
-  this crate's `companion/` directory is reachable via
-  `git` and a caller who wants rebar3 integration can
-  copy the source.
-- **Hot upgrade of the companion on a peer that already has
-  an older `vsn` loaded.** Initially, `Anchor::install`
-  fails with `CompanionVsnMismatch` when the peer has a
-  stale version; the operator manually purges it before
-  retry. Implementing in-place upgrade (`code:purge` +
-  `code:load_binary` chain) earns its place when an
-  operator reports the manual purge as friction.
+  this crate's tree (it's what xtask compiles). *Speculative
+  ergonomics:* publishing a polished rebar3-installable
+  package out of the same source (a `rebar.config`, an OTP
+  app file, a release process) is alternative packaging for
+  the BEAM-project audience, not additional functionality --
+  the bundled-bytes path (option (a)) is the complete surface.
+  The `companion/` directory is reachable via `git` for a
+  caller who wants rebar3 integration today; a managed
+  package earns its place when that audience surfaces.
 
 ## Definition of done for v0.1
 
@@ -344,11 +348,11 @@ Three load-bearing decisions:
 
 ## Notes on shape
 
-The `.beam` bytes are not a erly abstraction -- they are
-exactly what `erlc` produces, byte-for-byte. We do not
-post-process them, strip them, or annotate them. Whatever
-shape `erlc` emits is what we ship. This is deliberate: the
-audit trail is "rerun xtask gen-companion-beams against the
-committed source and the mise-pinned OTP; diff against the
+The `.beam` bytes are not an erly abstraction -- they are
+exactly what `erlc` produces, byte-for-byte. No
+post-processing, stripping, or annotation is applied.
+Whatever shape `erlc` emits is what ships. This is deliberate:
+the audit trail is "rerun xtask gen-companion-beams against
+the committed source and the mise-pinned OTP; diff against the
 committed .beams. Identical = no tampering." Any
 post-processing would break that audit shape.
