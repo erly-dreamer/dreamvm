@@ -100,11 +100,11 @@ pub use signals::{ExitDelivery, ExitReason, MonitorRef, SignalDispatch};
 pub use table::{
     DistExitTarget, DistSendTarget, DistSpawnCleanupRegistry, DistSpawnCleanupState,
     DistSpawnLinkOutcome, DistSpawnOutcome, DistSpawnReplyAction, DistSpawnReplyInput,
-    DistSpawnReplyOutcome, DistSpawnReplyState, FastSend, LocalPidKey, NameRegError,
-    OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit,
-    PendingDistLink, PendingDistLinkExit, PendingDistMonitor, PendingDistNameMonitorBind,
-    PendingDistRelationshipNoproc, PendingDistSend, PendingDistSpawnLink, PendingDistSpawnReply,
-    PendingDistSpawnRequest, PendingDistUnlink, PendingOffVmRemoteChannelDemonitor,
-    PendingOffVmRemoteChannelMonitor, ProcessSnapshot, ProcessTable, RegName, SendError,
-    SpawnLimitError,
+    DistSpawnReplyOutcome, DistSpawnReplyState, FastSend, LocalPidKey, MigratingProcess,
+    NameRegError, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor,
+    PendingDistExit, PendingDistLink, PendingDistLinkExit, PendingDistMonitor,
+    PendingDistNameMonitorBind, PendingDistRelationshipNoproc, PendingDistSend,
+    PendingDistSpawnLink, PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
+    PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, ProcessSnapshot,
+    ProcessTable, RegName, SendError, SpawnLimitError,
 };

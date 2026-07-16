@@ -329,7 +329,7 @@ enum DeviceLifecycle {
 /// `&mut ProcessTable` and:
 ///
 /// 1. Drains the lifecycle channel: each newly `spawn_local`'d device pid gets a
-///    real mailbox slot via [`ProcessTable::install_migrated`] (a bare
+///    real mailbox slot via [`ProcessTable::try_install_process`] (a bare
 ///    [`Process`]), so a caller's `{io_request, From, ReplyAs, Req}` to the
 ///    device pid is enqueued rather than dropped. A `Terminated` event removes
 ///    the pid from the tracked set.
@@ -384,7 +384,7 @@ impl FileDeviceDriver {
                     // Give the host-minted device pid a real mailbox slot so a
                     // caller's `{io_request, ...}` lands. The pid came from the
                     // same `PidGenerator` the table spawns from, so
-                    // it is unique and node-valid; `install_migrated` seats a
+                    // it is unique and node-valid; `try_install_process` seats a
                     // bare `Process` at exactly that pid.
                     if !table.owns(&pid) {
                         let defaults = table.spawn_defaults().get();
@@ -393,7 +393,12 @@ impl FileDeviceDriver {
                             SpawnOpts::default(),
                             &defaults,
                         );
-                        table.install_migrated(pid.clone(), process);
+                        if table.try_install_process(pid.clone(), process).is_err() {
+                            // The VM-wide process limit includes runtime helper
+                            // slots. Refuse to track a device which could not be
+                            // seated; subsequent sends observe the absent pid.
+                            continue;
+                        }
                     }
                     if !self.devices.contains(&pid) {
                         self.devices.push(pid);

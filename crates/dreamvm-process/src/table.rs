@@ -1945,6 +1945,49 @@ pub struct ProcessTable {
     receive_trace_hook: Option<ReceiveTraceHook>,
 }
 
+impl Drop for ProcessTable {
+    fn drop(&mut self) {
+        // A table owns one admission count for each resident record. Migration
+        // removes its record into an armed `MigratingProcess`, so in-transit
+        // processes are deliberately absent from this total.
+        let resident = u32::try_from(self.processes.len())
+            .expect("a process table cannot exceed the u32 admission count");
+        self.process_admission.release_many(resident);
+    }
+}
+
+/// A process record temporarily owned by a scheduler-to-scheduler handoff.
+///
+/// The envelope keeps the VM-wide admission count armed while the process is
+/// resident in neither table. Dropping an abandoned handoff releases the slot;
+/// installing it transfers responsibility to the destination table.
+#[doc(hidden)]
+pub struct MigratingProcess {
+    process: Process,
+    admission: crate::process_limit::ProcessAdmissionReservation,
+}
+
+impl MigratingProcess {
+    fn new(process: Process, admission: Arc<crate::process_limit::ProcessAdmission>) -> Self {
+        Self {
+            process,
+            admission: crate::process_limit::ProcessAdmissionReservation::existing(admission),
+        }
+    }
+
+    fn into_parts(self) -> (Process, crate::process_limit::ProcessAdmissionReservation) {
+        (self.process, self.admission)
+    }
+}
+
+impl std::ops::Deref for MigratingProcess {
+    type Target = Process;
+
+    fn deref(&self) -> &Self::Target {
+        &self.process
+    }
+}
+
 /// How this process table reaches sibling scheduler inboxes.
 ///
 /// A [`ProcessTable`] is per-scheduler. A send/signal whose target pid is owned
@@ -4920,7 +4963,7 @@ impl ProcessTable {
     /// the caller's responsibility -- this method moves only the `Process` record;
     /// the scheduler sequences the full handoff (pack task, pack process, publish
     /// override, route the `Migrate` signal) in one drain pass under its `&mut`.
-    pub fn pack_for_migration(&mut self, pid: &ErlPid) -> Option<Process> {
+    pub fn pack_for_migration(&mut self, pid: &ErlPid) -> Option<MigratingProcess> {
         match self.processes.get(pid) {
             Some(proc) if proc.is_migratable() => {}
             _ => return None,
@@ -4942,7 +4985,10 @@ impl ProcessTable {
         if let Some(timer_ref) = process.receive_timer.take() {
             self.timers.cancel(&timer_ref, 0);
         }
-        Some(process)
+        Some(MigratingProcess::new(
+            process,
+            Arc::clone(&self.process_admission),
+        ))
     }
 
     /// Install a migrated process into this table (multi-scheduler M1).
@@ -4952,7 +4998,16 @@ impl ProcessTable {
     /// links / monitors / mailbox / signal queue are valid as-is because they are
     /// identity sets (pids / refs), not pointers into any table -- identity is
     /// location-independent, so no rewriting is needed on the new home.
-    pub fn install_migrated(&mut self, pid: ErlPid, mut process: Process) {
+    pub fn install_migrated(&mut self, pid: ErlPid, migrating: MigratingProcess) {
+        let (mut process, admission) = migrating.into_parts();
+        assert!(
+            admission.belongs_to(&self.process_admission),
+            "a process can only migrate between tables in the same VM"
+        );
+        assert!(
+            !self.processes.contains_key(&pid),
+            "a migrated process cannot replace a resident process"
+        );
         if !process.pending_work_limits().is_empty() {
             self.pending_work_limited_processes
                 .insert(LocalPidMap::local_key(&pid));
@@ -4985,6 +5040,45 @@ impl ProcessTable {
             process.receive_timer = Some(timer_ref);
         }
         self.processes.insert(pid, process);
+        admission.commit();
+    }
+
+    /// Install a newly minted runtime-helper process at an existing pid.
+    ///
+    /// This is the non-migration counterpart to [`Self::install_migrated`]. It
+    /// acquires a fresh VM-wide admission slot and publishes the process only
+    /// after admission succeeds.
+    #[doc(hidden)]
+    pub fn try_install_process(
+        &mut self,
+        pid: ErlPid,
+        process: Process,
+    ) -> Result<(), SpawnLimitError> {
+        assert!(
+            !self.processes.contains_key(&pid),
+            "an installed process cannot replace a resident process"
+        );
+        assert_eq!(
+            process.pid.inner(),
+            &pid,
+            "the installed process record must carry the installation pid"
+        );
+        let admission = self
+            .process_admission
+            .try_reserve()
+            .ok_or(SpawnLimitError)?;
+        if !process.pending_work_limits().is_empty() {
+            self.pending_work_limited_processes
+                .insert(LocalPidMap::local_key(&pid));
+        }
+        let home = self.cross_sched_home();
+        if let (Some(dir), Some(home)) = (&self.inbox_directory, home) {
+            dir.set(pid.clone(), home, process.inbox.producer());
+        }
+        self.processes.insert(pid.clone(), process);
+        self.live_set.insert(pid);
+        admission.commit();
+        Ok(())
     }
 
     /// Whether `pid` has a live `Process` record in *this* table
@@ -5233,7 +5327,6 @@ impl ProcessTable {
         let pid = Pid::new(erl_pid.clone());
         let defaults = self.spawn_defaults.get();
         let mut process = Process::new_with_defaults(pid, opts, &defaults);
-        process.admission = Some(admission);
         process.parent = parent.clone();
         process.status = ProcessStatus::Runnable;
 
@@ -5257,6 +5350,7 @@ impl ProcessTable {
         }
 
         self.processes.insert(erl_pid.clone(), process);
+        admission.commit();
         if has_pending_work_limits {
             self.pending_work_limited_processes
                 .insert(LocalPidMap::local_key(&erl_pid));
@@ -7644,7 +7738,9 @@ impl ProcessTable {
         if let Some(proc) = self.processes.get_mut(pid) {
             proc.status = ProcessStatus::Exited;
         }
-        self.processes.remove(pid);
+        if self.processes.remove(pid).is_some() {
+            self.process_admission.release();
+        }
         self.pending_work_limited_processes
             .remove(&LocalPidMap::local_key(pid));
         // Decoupled-delivery (ADR 0022): scrub the dead pid's producer entry from
@@ -7769,7 +7865,9 @@ impl ProcessTable {
         if let Some(proc) = self.processes.get_mut(pid) {
             proc.status = ProcessStatus::Exited;
         }
-        self.processes.remove(pid);
+        if self.processes.remove(pid).is_some() {
+            self.process_admission.release();
+        }
         self.pending_work_limited_processes
             .remove(&LocalPidMap::local_key(pid));
         // Decoupled-delivery (ADR 0022): scrub the dead pid's producer entry from
@@ -13138,6 +13236,76 @@ mod tests {
         assert!(
             owner.try_spawn(SpawnOpts::default()).is_ok(),
             "a genuine exit must return one VM-wide admission slot"
+        );
+    }
+
+    #[test]
+    fn abandoned_migration_returns_its_process_admission_slot() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut owner = ProcessTable::new(Arc::clone(&atoms));
+        let mut sibling = ProcessTable::with_arc_pid_gen(owner.arc_pid_gen(), atoms);
+        sibling.share_process_admission_with(&owner);
+        owner.set_max_processes(1);
+
+        let pid = owner.try_spawn(SpawnOpts::default()).expect("only slot");
+        let migrating = owner
+            .pack_for_migration(&pid)
+            .expect("process enters transit");
+        drop(owner);
+        assert_eq!(
+            sibling.try_spawn(SpawnOpts::default()),
+            Err(SpawnLimitError),
+            "an in-transit process must retain its slot"
+        );
+
+        drop(migrating);
+        assert!(
+            sibling.try_spawn(SpawnOpts::default()).is_ok(),
+            "dropping an abandoned handoff must release its slot"
+        );
+    }
+
+    #[test]
+    fn dropping_a_table_releases_only_its_resident_processes() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut owner = ProcessTable::new(Arc::clone(&atoms));
+        let mut sibling = ProcessTable::with_arc_pid_gen(owner.arc_pid_gen(), atoms);
+        sibling.share_process_admission_with(&owner);
+        owner.set_max_processes(2);
+
+        owner.try_spawn(SpawnOpts::default()).expect("owner slot");
+        sibling
+            .try_spawn(SpawnOpts::default())
+            .expect("sibling slot");
+        assert_eq!(owner.try_spawn(SpawnOpts::default()), Err(SpawnLimitError));
+
+        drop(sibling);
+        assert!(
+            owner.try_spawn(SpawnOpts::default()).is_ok(),
+            "dropping a sibling must return its resident slots"
+        );
+    }
+
+    #[test]
+    fn installed_runtime_processes_participate_in_process_admission() {
+        let mut table = table();
+        table.set_max_processes(1);
+        let pid = table.pid_gen.next();
+        let process = Process::new_with_defaults(
+            Pid::new(pid.clone()),
+            SpawnOpts::default(),
+            &table.spawn_defaults().get(),
+        );
+
+        table
+            .try_install_process(pid.clone(), process)
+            .expect("runtime helper uses the only slot");
+        assert_eq!(table.try_spawn(SpawnOpts::default()), Err(SpawnLimitError));
+
+        table.exit_process(&pid, ExitReason::Normal);
+        assert!(
+            table.try_spawn(SpawnOpts::default()).is_ok(),
+            "exiting the runtime helper must return its slot"
         );
     }
 

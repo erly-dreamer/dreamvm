@@ -2685,10 +2685,6 @@ pub struct ProcessRareState {
 /// One entry per active monitor ref -- supports multiple monitors from
 /// the same observer (each with a distinct ref), matching BEAM semantics.
 pub struct Process {
-    /// VM-wide spawn-admission reservation. It moves with this lifecycle record
-    /// across schedulers and releases when the record is genuinely dropped.
-    pub(crate) admission: Option<crate::process_limit::ProcessAdmissionReservation>,
-
     /// This process's canonical PID (wraps `erly_symbols::Pid` per ADR 0004).
     pub pid: Pid,
 
@@ -3185,7 +3181,6 @@ impl Process {
             heap.set_max_minor_gcs(fsa.min(u16::MAX as u32) as u16);
         }
         Self {
-            admission: None,
             pid,
             parent: None,
             heap,

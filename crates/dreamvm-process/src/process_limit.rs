@@ -136,6 +136,7 @@ impl ProcessAdmission {
                 Ok(_) => {
                     return Some(ProcessAdmissionReservation {
                         admission: std::sync::Arc::clone(self),
+                        active: true,
                     });
                 }
                 Err(observed) => state = observed,
@@ -144,13 +145,20 @@ impl ProcessAdmission {
     }
 
     pub(crate) fn release(&self) {
+        self.release_many(1);
+    }
+
+    pub(crate) fn release_many(&self, released: u32) {
+        if released == 0 {
+            return;
+        }
         let mut state = self.state.load(Ordering::Acquire);
         loop {
             let (limit, count) = Self::unpack(state);
-            assert!(count > 0, "process admission count underflow");
+            assert!(count >= released, "process admission count underflow");
             match self.state.compare_exchange_weak(
                 state,
-                Self::pack(limit, count - 1),
+                Self::pack(limit, count - released),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
@@ -173,11 +181,36 @@ impl ProcessAdmission {
 /// the process after a genuine exit returns the slot to its VM.
 pub(crate) struct ProcessAdmissionReservation {
     admission: std::sync::Arc<ProcessAdmission>,
+    active: bool,
+}
+
+impl ProcessAdmissionReservation {
+    /// Guard a reservation which is already included in the shared count.
+    ///
+    /// Migration removes a process from one table before another table can seat
+    /// it. This guard owns that in-transit count without incrementing it again.
+    pub(crate) fn existing(admission: std::sync::Arc<ProcessAdmission>) -> Self {
+        Self {
+            admission,
+            active: true,
+        }
+    }
+
+    pub(crate) fn belongs_to(&self, admission: &std::sync::Arc<ProcessAdmission>) -> bool {
+        std::sync::Arc::ptr_eq(&self.admission, admission)
+    }
+
+    /// Transfer responsibility for the count to a resident process table.
+    pub(crate) fn commit(mut self) {
+        self.active = false;
+    }
 }
 
 impl Drop for ProcessAdmissionReservation {
     fn drop(&mut self) {
-        self.admission.release();
+        if self.active {
+            self.admission.release();
+        }
     }
 }
 

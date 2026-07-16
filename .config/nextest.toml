@@ -34,9 +34,28 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 [test-groups.cli-subprocesses]
 max-threads = 8
 
+# trybuild uses one target/tests/trybuild tree per Cargo target. Independent
+# test binaries pointed at that tree can otherwise race their cargo clean/check
+# phases: one suite may observe another suite's artifacts, or spend most of its
+# timeout waiting on the shared build lock. Keep ordinary tests parallel while
+# giving compile-contract suites one owner at a time.
+[test-groups.trybuild]
+max-threads = 1
+
 [[profile.default.overrides]]
 filter = 'package(dreamvm-cli)'
 test-group = 'cli-subprocesses'
+
+[[profile.default.overrides]]
+filter = '''
+binary(macro_tests)
+| binary(tribunal)
+| binary(process_spec_ui)
+| binary(supervisor_spec_ui)
+| binary(facade_boundary_ui)
+| binary(ui)
+'''
+test-group = 'trybuild'
 
 # These focused debug JIT regressions should stay compact enough for ordinary
 # developer feedback. Their former benchmark-sized inputs took 137-144 seconds

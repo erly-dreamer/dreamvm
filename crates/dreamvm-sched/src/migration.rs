@@ -30,7 +30,7 @@ use std::sync::Arc;
 use crossbeam_deque::Steal;
 use erly_symbols::Pid as ErlPid;
 
-use dreamvm_process::Process as LifecycleProcess;
+use dreamvm_process::MigratingProcess as LifecycleProcess;
 use dreamvm_resources::cross_sched::MigrationPayload;
 use dreamvm_term::Pid;
 
