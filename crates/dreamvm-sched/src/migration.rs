@@ -1,36 +1,29 @@
 //! Cross-table process migration and load-balancing policy.
 //!
-//! A migration moves one live process `P` from a victim scheduler `V`'s tables
-//! to a thief scheduler `T`'s tables. In DREAM a run-queue entry is only a pid;
-//! the data the entry refers to -- the [`Task`] (interp state: registers, call
-//! stack, IP, fcalls) in `V`'s [`Pool`](crate::Pool) and the
-//! [`dreamvm_process::Process`] (lifecycle: heap, mailbox, links, monitors,
-//! signal queue, flags, status) in `V`'s [`ProcessTable`](dreamvm_process::ProcessTable)
-//! -- live **by value** in `V`'s owned, lock-free structures (ADR 0014). So a
-//! coherent steal in DREAM is not a pointer swap (OTP's model) but a **physical
-//! cross-thread move of two owned records**.
+//! A migration moves one live process from a source scheduler to a destination
+//! scheduler. The source owns two records for a BEAM process: a [`Task`] with
+//! interpreter and scheduling state in its [`Pool`](crate::Pool), and a
+//! [`dreamvm_process::Process`] with lifecycle state in its
+//! [`ProcessTable`](dreamvm_process::ProcessTable). Both records must move
+//! together before the destination can run the process.
 //!
 //! The move travels over the same cross-scheduler inbox the
 //! [`CrossSchedSignal`](dreamvm_resources::cross_sched::CrossSchedSignal) surface
-//! already uses, as one heavier variant: the victim packs the two records into a
-//! [`MigratableProcess`], wraps it in the opaque
-//! [`MigrationPayload`] trait
-//! object the layer-5 transport carries without inspecting, and enqueues a
-//! `CrossSchedSignal::Migrate` onto the thief's inbox. The thief downcasts back
-//! to `MigratableProcess` at its drain and installs the records under its own
-//! `&mut`. See "Migration handoff" in `docs/design/scheduler-migration.md`.
+//! already uses. The source packs the records into a [`MigratableProcess`],
+//! wraps it in the opaque [`MigrationPayload`] carried by the lower transport
+//! layer, and enqueues `CrossSchedSignal::Migrate` for the destination. The
+//! destination downcasts the payload and installs both records while it has
+//! exclusive access to its scheduler state. See "Migration handoff" in
+//! `docs/design/scheduler-migration.md`.
 //!
 //! # Why a concrete payload behind a `dyn` trait object
 //!
 //! `Process` (layer 6) and `Task` (layer 7) cannot be named by
 //! `dreamvm-resources` (layer 5), where the inbox transport lives. The transport
-//! therefore carries `Box<dyn MigrationPayload + Send>` -- a marker trait defined
-//! at layer 5 and implemented here by the concrete `MigratableProcess` that owns
-//! both records. This reuses the one inbox notify/drain seam (the design's
-//! decided default over a dedicated typed migration channel, which would double
-//! the slot-boundary drain seams for a downcast performed only during migration).
-//! The `dyn`-to-concrete downcast at the drain is one
-//! `Box<dyn Any>::downcast` per handoff -- a rare event by construction.
+//! therefore carries `Box<dyn MigrationPayload + Send>`, a marker trait defined
+//! at layer 5 and implemented here by the concrete payload. The transport can
+//! route the target pid without depending on either owned record; the scheduler
+//! layer recovers the concrete type when it drains the handoff.
 
 use std::sync::Arc;
 
@@ -44,16 +37,14 @@ use dreamvm_term::Pid;
 use crate::Task;
 use crate::queue::StealHandles;
 
-/// The two owned records that travel in a [`CrossSchedSignal::Migrate`] handoff
-/// (multi-scheduler M1).
+/// The two owned records carried by a [`CrossSchedSignal::Migrate`] handoff.
 ///
-/// Packed by the victim under its `&mut` (removing the [`LifecycleProcess`] from
-/// its `ProcessTable` and the [`Task`] from its `Pool`), carried opaquely over
-/// the inbox, and installed by the thief under its `&mut`. Everything a process
-/// is -- mailbox, signal queue, links, monitors, flags, status, and its full
-/// interp execution state -- lives *in* these two records, so it all follows the
-/// process to its new home with zero rewriting (identities are
-/// location-independent: a link/monitor names a pid/ref, not a table slot).
+/// The source removes the [`LifecycleProcess`] from its `ProcessTable` and the
+/// [`Task`] from its `Pool`. The destination installs both under its own
+/// exclusive scheduler access. Process identities and process-local terms do
+/// not depend on a scheduler table slot, so pids, links, monitors, references,
+/// mailbox contents, signals, and interpreter state remain intact. The install
+/// path updates scheduler-local routing and timer state where needed.
 /// The envelope deliberately cannot be cloned: duplicating it would duplicate
 /// one live process identity and its arena ownership.
 ///
@@ -63,36 +54,35 @@ use crate::queue::StealHandles;
 ///
 /// [`CrossSchedSignal::Migrate`]: dreamvm_resources::cross_sched::CrossSchedSignal::Migrate
 pub(crate) struct MigratableProcess {
-    /// The pid being migrated -- the routing key and the override-directory key.
+    /// The pid used for routing and the residency override.
     pub(crate) pid: Pid,
-    /// The lifecycle record (heap, mailbox, signal queue, links, monitors,
-    /// flags, status). Boxed so the trait object stays a thin pointer and the
-    /// `CrossSchedSignal` enum's other (pid-sized) variants are not bloated by a
-    /// heavy inline `Process`.
+    /// The lifecycle record: heap, mailbox, signal queue, links, monitors,
+    /// flags, and status.
     pub(crate) process: Box<LifecycleProcess>,
-    /// The execution record (interp state + module + entry atom + priority). At
-    /// v0.6 only `Task<LatencyPolicy>` exists, so the handoff carries the
-    /// concrete `LatencyPolicy` task. The module is an `Arc<DreamModule>` --
-    /// shared immutable code, OTP's absolute-code-pointer analogue -- so the
-    /// `Task` move clones the `Arc` (cheap), not the module bytes.
+    /// The execution record: interpreter state, code generation, entry atom,
+    /// priority, and scheduler bookkeeping. Moving the task also moves its
+    /// `Arc<DreamModule>` handle; module bytes remain in shared immutable code.
     pub(crate) task: Box<Task<crate::LatencyPolicy>>,
-    /// Whether `P` was on `V`'s run queue (steal only ever migrates runnable
-    /// processes; a parked / `Waiting` / `TrapWaiting` process is never a steal
-    /// candidate). `T` enqueues `P` iff `runnable`.
+    /// Whether the destination should enqueue the process after installation.
+    ///
+    /// Pull and push balancing select runnable processes. Offline-scheduler
+    /// evacuation may also move an eligible parked process, which is installed
+    /// without a run-queue entry.
     pub(crate) runnable: bool,
 }
 
-// SAFETY: a migration handoff removes both records from the victim before the
-// channel can publish them, and the thief installs the moved records before
+// SAFETY: a migration handoff removes both records from the source before the
+// channel can publish them, and the destination installs the moved records before
 // making the process runnable. No process-local term is accessed concurrently;
 // its arena and every raw term that points into it move as one exclusive owner.
-// `pack_and_route_migration` rejects tasks with a non-Send yielding-BIF
+// `Process::is_migratable` excludes process state pinned to the source scheduler.
+// `pack_and_route_migration` also rejects a task with a non-Send yielding-BIF
 // continuation before packing either record, and `MigratableProcess::new`
-// asserts that invariant again at this unsafe boundary.
+// asserts that task invariant again at this unsafe boundary.
 // Shared module data is lowered into process-independent storage before it is
-// installed in an `Arc`. The payload cannot be cloned in production (see
-// `clone_box`), so this certification applies only to the single ownership
-// transfer represented by `MigratableProcess`.
+// installed in an `Arc`. Migration routing moves the payload; `clone_box`
+// panics rather than duplicating these records. This certification therefore
+// applies to the single ownership transfer represented by `MigratableProcess`.
 #[allow(unsafe_code)]
 unsafe impl Send for MigratableProcess {}
 
@@ -141,11 +131,9 @@ impl MigrationPayload for MigratableProcess {
     }
 
     fn clone_box(&self) -> Box<dyn MigrationPayload + Send> {
-        // Migration signals are never cloned in production (one handoff, moved
-        // once). `Process` / `Task` are deliberately not `Clone` (a process is a
-        // single-owner record; cloning one would duplicate identity). This impl
-        // exists solely so `CrossSchedSignal`'s `#[derive(Clone)]` type-checks;
-        // calling it is a contract violation, not a recoverable path.
+        // Process and Task are deliberately single-owner records. The transport
+        // derives Clone for its other signal variants, but cloning this variant
+        // would duplicate one live process identity and is an invariant failure.
         panic!(
             "MigratableProcess must never be cloned: a migration handoff moves \
              the single-owner records exactly once (clone would duplicate a \
@@ -155,146 +143,102 @@ impl MigrationPayload for MigratableProcess {
 }
 
 // ---------------------------------------------------------------------------
-// Steal-on-idle policy + anti-thrash guards (multi-scheduler M2).
+// Steal-on-idle policy
 // ---------------------------------------------------------------------------
 //
-// M1 landed the handoff MECHANISM (the record-move over the inbox + the override
-// directory + forward-on-miss). M2 FIRES it: at the `None`-from-dequeue arm in
-// `run_one`, before parking, an idle scheduler probes its siblings' R3 `Stealer`s
-// to find a victim with backlog, selects candidate pids from the victim's
-// LOWER-priority lane (so the victim keeps its urgent work), and issues a
-// `MigrateRequest` per candidate (the M1 grant consumes it). The three anti-thrash
-// guards (`STEAL_MIN_VICTIM_LEN`, `STEAL_COOLDOWN_SLOTS`, the bounded probe budget)
-// keep migration count bounded so a steal-only balancer cannot livelock.
-//
-// At N=1 there is no sibling to probe, so `StealState` is `None` and the trigger
-// is inert -- the suite stays byte-identical.
+// Before an idle scheduler parks, it samples sibling run queues through their
+// `Stealer` handles. It removes candidate queue tokens from the first qualifying
+// lower-priority lane and sends one `MigrateRequest` per pid. The source scheduler
+// still owns the records and either packs the handoff or restores a declined
+// candidate's queue token. A one-scheduler set installs no `StealState`.
 
-/// Minimum victim run-queue length below which a victim is not probed for steals
-/// (multi-scheduler M2 anti-thrash guard 1).
+/// Minimum lane length below which a source is not selected for an idle steal.
 ///
-/// A scheduler with only one runnable process keeps it: stealing the *last*
-/// runnable process off a barely-busy sibling is the classic ping-pong seed (it
-/// goes idle, steals one back, the original goes idle, ...). Requiring the
-/// victim's probed lane to hold more than this watermark before any steal means a
-/// near-empty victim is left alone. OTP's analogue is implicit in its balance
-/// cadence + bound flag; DREAM makes it an explicit lane-length watermark because
-/// pull-only stealing has no global rebalance pass to dampen it at v0.6.
+/// A lane must contain more than this many entries before selection. This leaves
+/// shallow lanes alone and reduces immediate back-and-forth movement between
+/// schedulers.
 pub(crate) const STEAL_MIN_VICTIM_LEN: usize = 2;
 
 /// The number of the owning scheduler's slots a freshly-migrated process is
-/// pinned-by-recency and cannot be re-stolen (multi-scheduler M2 anti-thrash
-/// guard 2).
+/// pinned by recency and cannot be migrated again.
 ///
 /// A just-migrated task carries a `migrated_at_slot` stamp (set by
-/// `Pool::install_migrated` from the thief's slot clock). The victim's grant
+/// `Pool::install_migrated` from the destination's slot clock). The source's grant
 /// predicate refuses a `MigrateRequest` for a task whose stamp is within this
-/// window of the current slot, so the A-steals-from-B-then-B-steals-back loop
-/// cannot churn the same process: once moved, it gets a few slots to make
-/// progress on its new home before it is eligible to move again.
+/// window of the current slot. Once moved, it gets a few slots to make progress
+/// on its new home before it is eligible to move again.
 pub(crate) const STEAL_COOLDOWN_SLOTS: u64 = 16;
 
-/// The maximum number of candidate pids a single idle steal attempt pulls from
-/// one victim in one pass (multi-scheduler M2 batch cap).
+/// The maximum number of candidate pids selected from one lane by an idle steal.
 ///
 /// OTP steals `ceil(victim_lane_len / 2)` capped at 100 (`erl_process.c:4528`).
 /// DREAM caps lower: its handoff is a record *move*, not a pointer swap, so a
-/// large batch is a large inbox payload (each candidate is a separate
-/// `MigrateRequest` the victim packs into the next handoff). Half-the-lane capped
-/// to this keeps both the victim's pack cost and the inbox payload bounded; tuned
-/// against the ring / spawn workloads (the design's open question 1, default 8).
+/// large batch is a large inbox payload because each candidate becomes a separate
+/// `MigrateRequest`. Half-the-lane capped to this bounds source-side packing work
+/// and migration traffic per attempt.
 pub(crate) const STEAL_BATCH_CAP: usize = 8;
 
 // ---------------------------------------------------------------------------
-// Periodic push-rebalance (multi-scheduler M5) -- the complement to M2's pull.
+// Periodic push rebalancing
 // ---------------------------------------------------------------------------
 //
-// M2's steal-on-idle is a PULL: an idle scheduler reaches across to a busy
-// sibling and takes work. It fires only from the `None`-from-dequeue arm, so a
-// scheduler that NEVER idles never pulls -- and a never-idle fast consumer leaves
-// an over-full producer's backlog stuck (the M4 `fairness_producer_consumer`
-// trigger). M5 closes that gap with OTP's `check_balance` PUSH (erl_process.c:4894):
-// periodically, an OVER-FULL scheduler proactively shoves its tail toward the
-// shortest sibling, so a backlog drains even when no sibling ever idles to steal.
-//
-// The push reuses the M1 handoff in the PUSH direction: the over-full scheduler
-// is BOTH the selector (it picks its own tail) and the packer (it owns the
-// records), so -- unlike pull, which needs a `MigrateRequest` round-trip to ask
-// the victim to pack -- it packs directly under its own `&mut` and routes one
-// `Migrate` handoff to the target. Same record-move, same override publish (the
-// pushed pid moves AWAY from its pure-resolver home), different initiator.
-//
-// Three anti-thrash guards keep it from over-correcting:
-//   1. REBALANCE_INTERVAL_SLOTS -- the balance cadence (don't rebalance every slot).
-//   2. PUSH_IMBALANCE_WATERMARK -- only push when own_depth exceeds the shortest
-//      sibling by this margin (a small imbalance is left for steal-on-idle).
-//   3. The STEAL_COOLDOWN_SLOTS recency pin (shared with M2) -- a just-arrived
-//      process is not immediately pushed back out -- plus the PUSH_BATCH_CAP on
-//      how many move per pass, and the migration_count ceiling the oracle asserts.
-//
-// At N=1 there is no sibling, so `StealState` is `None` and the trigger is inert.
+// Idle stealing cannot initiate a pull while every sibling remains busy. At a
+// fixed slot cadence, a scheduler therefore compares its sampled queue depth
+// with the shortest sampled sibling and may push a bounded batch toward it. The
+// source owns the records, so this path can pack and route each handoff directly.
+// Cadence, a depth watermark, the migration cooldown, and a batch cap limit how
+// aggressively one snapshot can redistribute work.
 
 /// The push-rebalance cadence: a scheduler attempts a push-rebalance once every
-/// this many of its own slots (multi-scheduler M5 anti-thrash guard 1).
+/// this many of its own slots.
 ///
 /// OTP runs `check_balance` every `2000 * CONTEXT_REDS` reductions
 /// (`ERTS_RUNQ_CHECK_BALANCE_REDS_PER_SCHED`, `erl_process.c:63`). DREAM counts in
-/// SLOTS rather than reductions (its deterministic per-scheduler tick): each slot
+/// slots rather than reductions (its deterministic per-scheduler tick): each slot
 /// is one process run for up to `SLOT_BUDGET` reductions, so a slot-count cadence
 /// is the natural DREAM analogue of OTP's reduction cadence. Rebalancing on a
-/// cadence (not every slot) is the primary anti-thrash bound: an over-full
-/// scheduler gets many slots to drain naturally (via steal-on-idle siblings)
-/// between push passes, so the push only fires for a PERSISTENT imbalance no pull
-/// corrected. Small enough that a starving backlog drains promptly; large enough
-/// that the push is rare relative to ordinary scheduling.
+/// cadence rather than every slot bounds how often a scheduler can initiate a
+/// push. Each attempt still uses only the queue-depth snapshot observed at that
+/// boundary; the policy does not retain an imbalance history.
 pub(crate) const REBALANCE_INTERVAL_SLOTS: u64 = 512;
 
 /// The run-queue depth margin (own minus shortest-sibling) above which a
-/// push-rebalance fires (multi-scheduler M5 anti-thrash guard 2).
+/// push-rebalance fires.
 ///
-/// A push only fires when this scheduler's run-queue depth exceeds the SHORTEST
-/// sibling's by more than this watermark -- so a minor imbalance (which
-/// steal-on-idle handles when a sibling next idles) does not trigger a push, and
-/// a push never shoves work toward a sibling that is already nearly as loaded.
+/// A push only fires when this scheduler's run-queue depth exceeds the shortest
+/// sibling's by more than this watermark, so a minor sampled imbalance does not
+/// trigger a push.
 /// This is OTP's `check_balance` "migrate toward the run queue with the fewest"
-/// arithmetic reduced to a single watermark: DREAM pushes only when the gap is
-/// wide enough that the move is unambiguously corrective. Set above
+/// arithmetic reduced to a single watermark. Set above
 /// [`STEAL_MIN_VICTIM_LEN`] so the push and the pull policies do not fight over a
 /// shallow queue.
 pub(crate) const PUSH_IMBALANCE_WATERMARK: usize = 4;
 
 /// The maximum number of processes a single push-rebalance pass sheds toward the
-/// shortest sibling (multi-scheduler M5 batch cap).
+/// shortest sibling.
 ///
 /// Mirrors [`STEAL_BATCH_CAP`]'s role for the pull direction: each pushed process
 /// is a record-move handoff, so a bounded batch keeps the per-pass pack cost and
 /// the inbox payload bounded. A push pass moves at most this many, then waits for
-/// the next cadence tick -- so a large backlog drains over several passes rather
-/// than one big lurch, which (with the watermark re-checked each pass) settles
-/// toward balance without overshoot.
+/// the next cadence tick before sampling the queue depths again.
 pub(crate) const PUSH_BATCH_CAP: usize = 8;
 
-/// Per-scheduler steal-on-idle state (multi-scheduler M2).
+/// Per-scheduler load-balancing state.
 ///
 /// Installed by [`SchedulerSet`](crate::SchedulerSet) at N>1 alongside the
-/// cross-scheduler outbox: the sibling run-queue `Stealer` handles (the lock-free
-/// candidate selector), the sibling inbox notifies (the wakeup poke target), and
-/// this scheduler's own home index. `None` at N=1 -- no sibling, no steal.
+/// cross-scheduler outbox: sibling run-queue [`StealHandles`], inbox notifies,
+/// and this scheduler's home index. A one-scheduler set does not install it.
 ///
-/// The probe cursor is a per-scheduler round-robin offset advanced each probe so
-/// N idle schedulers do not all hammer scheduler 0 (the thundering-herd avoidance
-/// the design + ADR 0014's `wakeup_other` note flag). It is seeded from the home
-/// index so the N schedulers start their probes at different siblings.
+/// Each scheduler owns a rotating probe cursor. Seeding it from the home index
+/// staggers the initial probe positions across the set.
 pub struct StealState {
     /// This scheduler's own `0`-based home index (skipped when probing siblings).
     home: usize,
     /// One [`StealHandles`] per scheduler, index = home. `stealers[home]` is this
     /// scheduler's own (never probed). Cloned `Stealer`s are `Send + Sync`.
     stealers: Vec<StealHandles>,
-    /// One inbox notify per scheduler, index = home. After routing a
-    /// `MigrateRequest` to a victim (or a `Migrate` handoff to a thief), the
-    /// originator pokes the destination's notify so a parked destination wakes and
-    /// drains within one loop trip instead of the full park interval.
+    /// One inbox notify per scheduler, indexed by home. Migration paths use these
+    /// for an explicit wake after routing control traffic.
     notifies: Vec<Arc<tokio::sync::Notify>>,
     /// Round-robin probe offset, advanced per probe attempt. Seeded from `home`.
     probe_cursor: usize,
@@ -303,6 +247,9 @@ pub struct StealState {
 impl StealState {
     /// Build the per-scheduler steal state. `home` is this scheduler's index;
     /// `stealers` / `notifies` are the full per-scheduler vectors (index = home).
+    ///
+    /// Debug builds assert that both vectors have the same length and contain
+    /// `home`.
     pub fn new(
         home: usize,
         stealers: Vec<StealHandles>,
@@ -324,41 +271,32 @@ impl StealState {
         self.stealers.len()
     }
 
-    /// Poke a destination scheduler's inbox notify so a parked destination wakes
-    /// and drains a routed migration signal (the wakeup poke M1 left a stub).
+    /// Poke a destination scheduler's inbox notify after routing migration work.
+    /// An out-of-range home is ignored.
     pub fn notify_home(&self, home: usize) {
         if let Some(notify) = self.notifies.get(home) {
             notify.notify_one();
         }
     }
 
-    /// Probe siblings round-robin (from the rotating cursor) for a victim with
-    /// stealable backlog, and return the candidate pids to request plus the
-    /// victim's home index (multi-scheduler M2).
+    /// Probe sibling positions from the rotating cursor for stealable backlog.
     ///
-    /// Probe order is randomised-by-cursor so N idle schedulers do not all hammer
-    /// scheduler 0. The probe budget is bounded to `N - 1` siblings (one sweep),
-    /// stopping at the first sibling with a lane over the `STEAL_MIN_VICTIM_LEN`
-    /// watermark. Candidate selection prefers the victim's LOWER-priority lane
-    /// (`normal` before `high` before `max`) -- you take a busy sibling's
-    /// *background* work, not the foreground work it is about to run -- and pulls a
-    /// half-the-lane batch capped at `STEAL_BATCH_CAP`.
+    /// The method examines at most `N - 1` cursor positions and skips its own
+    /// home. It stops at the first sibling with a lane over
+    /// [`STEAL_MIN_VICTIM_LEN`]. Candidate selection checks `normal`, then
+    /// `high`, then `max`, and takes up to half of the first qualifying lane,
+    /// capped by [`STEAL_BATCH_CAP`]. Queue lengths are concurrent snapshots;
+    /// `Steal::Retry` or a lane that drains during selection ends that attempt.
     ///
-    /// The popped pids are the *candidates* only: the actual transfer is the
-    /// request/handoff exchange (only the victim can lawfully remove the records
-    /// from its `&mut` tables). A `Stealer::steal` here removes the run-queue
-    /// *token*, but the records live in the victim's `Pool.tasks` + `ProcessTable`,
-    /// not in the deque -- so the victim still packs them at grant time
-    /// (`pack_task` removes by pid from the task map; the scrubbed token is a
-    /// no-op). If the victim declines (ineligible / cooled-down / pinned), the
-    /// candidate is simply not migrated and the thief re-probes next idle tick;
-    /// the only consequence of a discarded token is the candidate runs one slot
-    /// later on the victim, which is benign.
+    /// Stealing here removes only run-queue tokens. The source scheduler still
+    /// owns the process and task records and decides each request at a slot
+    /// boundary. A declined request restores the candidate's source queue token
+    /// through `requeue_declined_steal`; a granted request moves both records.
     ///
-    /// Returns `None` when no sibling has stealable backlog (the thief parks).
+    /// Returns `None` when the inspected positions yield no candidates.
     pub fn probe_for_victim(&mut self) -> Option<(usize, Vec<ErlPid>)> {
         let n = self.n();
-        // Bounded probe budget: at most N-1 siblings, one sweep, then park.
+        // Bounded probe budget: inspect at most N-1 cursor positions, then park.
         for _ in 0..n.saturating_sub(1) {
             let victim = self.probe_cursor % n;
             // Advance the cursor every probe so the next idle tick starts at the
@@ -374,22 +312,20 @@ impl StealState {
         None
     }
 
-    /// Probe for a push-rebalance target (multi-scheduler M5): if THIS scheduler's
-    /// run queue is over-full relative to its shortest sibling, return the sibling
-    /// to push toward plus the candidate pids to shed from this scheduler's tail.
+    /// Select a push-rebalance target and candidate batch from current queue
+    /// snapshots.
     ///
-    /// This is the PUSH complement to [`Self::probe_for_victim`]'s pull. Where the
-    /// pull probe inspects SIBLING queues for backlog to steal, the push probe
-    /// inspects THIS scheduler's own queue (`stealers[home]`) for an over-full
-    /// condition and, when found, picks the LEAST-loaded sibling as the push
-    /// target. It fires only when `own_depth - shortest_sibling_depth` exceeds
-    /// `PUSH_IMBALANCE_WATERMARK` -- a persistent imbalance steal-on-idle did not
-    /// correct (because no sibling ever idled to steal).
+    /// The pull probe inspects sibling queues; this method compares this
+    /// scheduler's sampled depth with every sibling's sampled depth and picks the
+    /// first shortest sibling. It selects work only when the sampled gap exceeds
+    /// [`PUSH_IMBALANCE_WATERMARK`]. These observations are advisory: owners and
+    /// other stealers may change a queue between the length reads and candidate
+    /// selection.
     ///
-    /// The candidates are drawn from this scheduler's LOWER-priority lane first
+    /// The candidates are drawn from this scheduler's lower-priority lane first
     /// (`normal` -> `high` -> `max`), mirroring the steal policy: a scheduler sheds
     /// its background work, keeping its urgent lanes to run. They are selected by
-    /// popping this scheduler's OWN steal-end (the owner may use its `Stealer`; the
+    /// popping this scheduler's own steal end (the owner may use its `Stealer`; the
     /// caller packs each by pid via `pack_task`, which scrubs the deque, so the
     /// popped token and the record removal stay consistent -- a declined candidate
     /// is re-enqueued by `requeue_declined_steal`, exactly as on the pull path).
@@ -412,8 +348,8 @@ impl StealState {
             }
         }
         let (target, target_depth) = shortest?;
-        // Only push for a PERSISTENT imbalance wide enough that the move is
-        // unambiguously corrective (the anti-thrash watermark). A `saturating_sub`
+        // Only push for a sampled imbalance wider than the watermark. A
+        // `saturating_sub`
         // keeps it a no-op when the sibling is as loaded as us.
         if own_depth.saturating_sub(target_depth) <= PUSH_IMBALANCE_WATERMARK {
             return None;
@@ -425,15 +361,15 @@ impl StealState {
 }
 
 /// Total run-queue depth across all three priority lanes of one scheduler's
-/// [`StealHandles`] (multi-scheduler M5). The `Stealer::len` reads are a cheap
-/// atomic load each; the sum is the scheduler's run-queue depth for the
-/// imbalance comparison.
+/// [`StealHandles`]. Each `Stealer::len` reads concurrent front and back indices;
+/// the sum is a point-in-time heuristic for balancing, not a stable ownership
+/// count.
 fn lane_depth(handles: &StealHandles) -> usize {
     handles.normal.len() + handles.high.len() + handles.max.len()
 }
 
-/// Select push-rebalance candidates from THIS scheduler's own lanes, shedding the
-/// lower-priority tail first and capping at [`PUSH_BATCH_CAP`] (multi-scheduler M5).
+/// Select push-rebalance candidates from this scheduler's own lanes, preferring
+/// lower priority and capping the batch at [`PUSH_BATCH_CAP`].
 ///
 /// Identical lane-preference to [`select_candidates`] (the pull selector) -- a
 /// scheduler sheds its background work, keeping its urgent lanes -- but capped at
@@ -451,8 +387,8 @@ fn select_push_candidates(handles: &StealHandles) -> Option<Vec<ErlPid>> {
     take_push_batch(&handles.max, |pid| pid.clone())
 }
 
-/// Pop up to [`PUSH_BATCH_CAP`] candidate pids off one lane's
-/// [`Stealer`](crossbeam_deque::Stealer) for a push-rebalance (multi-scheduler M5).
+/// Pop up to [`PUSH_BATCH_CAP`] candidate pids from one lane's
+/// [`Stealer`](crossbeam_deque::Stealer) for push rebalancing.
 ///
 /// `extract` maps the lane's item to the pid (the normal lane carries
 /// `(ErlPid, schedule_count)`, the strict lanes a bare `ErlPid`). Returns `None`
@@ -478,13 +414,11 @@ where
 
 /// Select steal candidates from one victim's [`StealHandles`], preferring the
 /// lower-priority lane and pulling a half-the-lane batch capped at
-/// [`STEAL_BATCH_CAP`] (multi-scheduler M2).
+/// [`STEAL_BATCH_CAP`].
 ///
-/// Lane preference is `normal` -> `high` -> `max` (lowest priority first): the
-/// victim keeps its urgent work. A lane qualifies only if its length exceeds the
-/// [`STEAL_MIN_VICTIM_LEN`] watermark (the anti-thrash min-backlog guard), so the
-/// last runnable process on a barely-busy sibling is never taken. Returns `None`
-/// when no lane has stealable backlog.
+/// Lane preference is `normal` -> `high` -> `max` (lowest priority first). A
+/// lane qualifies only if its sampled length exceeds
+/// [`STEAL_MIN_VICTIM_LEN`]. Returns `None` when no lane yields candidates.
 fn select_candidates(handles: &StealHandles) -> Option<Vec<ErlPid>> {
     // Lower-priority-first: normal, then high, then max.
     if let Some(c) = steal_from_lane(&handles.normal, |item| item.0.clone()) {
@@ -502,8 +436,8 @@ fn select_candidates(handles: &StealHandles) -> Option<Vec<ErlPid>> {
 /// `extract` maps the lane's item type to the pid (the normal lane carries
 /// `(ErlPid, schedule_count)`, the strict lanes carry a bare `ErlPid`). Returns
 /// `None` if the lane is at or below the min-backlog watermark; otherwise pops up
-/// to `min(ceil(len/2), STEAL_BATCH_CAP)` items, discarding the run-queue token
-/// (the records are requested via the M1 handoff, not installed from the steal).
+/// to `min(ceil(len/2), STEAL_BATCH_CAP)` items. This removes only run-queue
+/// tokens; the source scheduler still owns the process and task records.
 fn steal_from_lane<T, F>(stealer: &crossbeam_deque::Stealer<T>, extract: F) -> Option<Vec<ErlPid>>
 where
     F: Fn(&T) -> ErlPid,
