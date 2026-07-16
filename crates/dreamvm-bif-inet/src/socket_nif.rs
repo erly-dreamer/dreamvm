@@ -337,42 +337,22 @@ struct SocketRegistryEntry {
     use_registry: AtomicBool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RecvfromSelectState {
-    Armed,
-    SelectQueued,
-    Cancelled,
-}
-
-/// One outstanding Unix-select-style `recvfrom` readiness registration.
-///
-/// The readiness task never consumes a datagram. It only queues the select
-/// notification; the caller's retry performs the receive. Keeping the task and
-/// its ingress state here lets `socket:cancel/2` stop both sides of the race.
-struct RecvfromSelect {
-    handle: OffHeapTerm,
-    owner: Pid,
-    inbox: Arc<NativeMessageInbox>,
-    state: Mutex<RecvfromSelectState>,
-    abort: Mutex<Option<AbortHandle>>,
-}
-
-enum SendSelectState {
+enum SelectRegistrationState {
     Armed,
     NotificationQueued(OffHeapTerm),
     Cancelled,
 }
 
-/// One outstanding stream-send writability registration.
+/// One outstanding Unix-select-style readiness registration.
 ///
-/// The caller retains the unsent binary in `socket.erl`; this registration
-/// owns only readiness and notification lifecycle, so cancellation never
-/// writes bytes that the caller has abandoned.
-struct SendSelect {
+/// Readiness tasks never perform the operation itself. They only queue a
+/// select notification; the caller's retry does the I/O. Keeping the task and
+/// its ingress state here lets `socket:cancel/2` stop both sides of the race.
+struct SelectRegistration {
     handle: OffHeapTerm,
     owner: Pid,
     inbox: Arc<NativeMessageInbox>,
-    state: Mutex<SendSelectState>,
+    state: Mutex<SelectRegistrationState>,
     abort: Mutex<Option<AbortHandle>>,
 }
 
@@ -405,11 +385,12 @@ struct Slot {
     /// the real `accept(2)` and stashes the accepted socket here; the retry pops
     /// it. Empty for non-listeners.
     pending_accepts: Mutex<std::collections::VecDeque<OffHeapTerm>>,
+    /// Stream-receive readiness registrations keyed by their select handle.
+    pending_recv: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
     /// UDP `recvfrom` readiness registrations keyed by their select handle.
-    /// The table is per socket, inside the per-VM socket registry.
-    pending_recvfrom: Mutex<HashMap<RefKey, Arc<RecvfromSelect>>>,
+    pending_recvfrom: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
     /// Stream-send writability registrations keyed by their select handle.
-    pending_send: Mutex<HashMap<RefKey, Arc<SendSelect>>>,
+    pending_send: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
 }
 
 impl Slot {
@@ -431,6 +412,7 @@ impl Slot {
             bound: AtomicBool::new(false),
             counters: Mutex::new(SocketCounters::default()),
             pending_accepts: Mutex::new(std::collections::VecDeque::new()),
+            pending_recv: Mutex::new(HashMap::new()),
             pending_recvfrom: Mutex::new(HashMap::new()),
             pending_send: Mutex::new(HashMap::new()),
         }
@@ -564,8 +546,21 @@ impl PrimSocketRegistry {
         let mut closed = 0;
         for key in &victims {
             if let Some(slot) = self.remove(key) {
-                stop_all_recvfrom(&slot, slot.registry.socket_ref.as_term(), false);
-                stop_all_send(&slot, slot.registry.socket_ref.as_term(), false);
+                stop_all_select(
+                    &slot.pending_recv,
+                    slot.registry.socket_ref.as_term(),
+                    false,
+                );
+                stop_all_select(
+                    &slot.pending_recvfrom,
+                    slot.registry.socket_ref.as_term(),
+                    false,
+                );
+                stop_all_select(
+                    &slot.pending_send,
+                    slot.registry.socket_ref.as_term(),
+                    false,
+                );
                 *slot.state.lock().expect("prim_socket slot poisoned") = SockState::Closed;
                 if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
                     notify_socket_registry(
@@ -616,195 +611,100 @@ fn get_slot(t: &Term) -> Option<Arc<Slot>> {
     current_or_standalone_registry().get(&key)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CancelSelectResult {
     Ok,
     SelectSent,
     NotFound,
 }
 
-fn remove_queued_recvfrom_select(registration: &RecvfromSelect, socket_ref: &Term) -> usize {
-    let expected = socket_async_msg(socket_ref, "select", registration.handle.as_term().clone());
-    registration.inbox.remove_where(|message| {
-        message.to == registration.owner && message.msg.as_term() == &expected
-    })
-}
-
 /// Stop one readiness task and remove a select notification that has reached
 /// native ingress but not yet the BEAM mailbox.
-fn cancel_recvfrom_registration(
-    registration: &RecvfromSelect,
-    socket_ref: &Term,
-) -> CancelSelectResult {
-    let result = {
+fn cancel_select_registration(registration: &SelectRegistration) -> CancelSelectResult {
+    let (result, abort) = {
         let mut state = registration
             .state
             .lock()
-            .expect("recvfrom registration poisoned");
-        match *state {
-            RecvfromSelectState::Armed => {
-                *state = RecvfromSelectState::Cancelled;
-                CancelSelectResult::Ok
-            }
-            RecvfromSelectState::SelectQueued => {
-                remove_queued_recvfrom_select(registration, socket_ref);
-                *state = RecvfromSelectState::Cancelled;
-                CancelSelectResult::SelectSent
-            }
-            RecvfromSelectState::Cancelled => CancelSelectResult::NotFound,
-        }
-    };
-    if let Some(abort) = registration
-        .abort
-        .lock()
-        .expect("recvfrom abort handle poisoned")
-        .take()
-    {
-        abort.abort();
-    }
-    result
-}
-
-/// Repeating a receive from the same process replaces its previous select
-/// registration, matching the Unix socket implementation's current-reader
-/// rule. The public wrapper has already consumed a select message on an
-/// ordinary retry; removing native-ingress copies also closes the early-retry
-/// race.
-fn retire_owner_recvfrom(slot: &Slot, socket_ref: &Term, owner: Option<&Pid>) {
-    let Some(owner) = owner else { return };
-    let registrations: Vec<Arc<RecvfromSelect>> = {
-        let mut pending = slot
-            .pending_recvfrom
-            .lock()
-            .expect("pending recvfrom poisoned");
-        let keys: Vec<RefKey> = pending
-            .iter()
-            .filter_map(|(key, registration)| (&registration.owner == owner).then_some(*key))
-            .collect();
-        keys.into_iter()
-            .filter_map(|key| pending.remove(&key))
-            .collect()
-    };
-    for registration in registrations {
-        cancel_recvfrom_registration(&registration, socket_ref);
-    }
-}
-
-fn stop_all_recvfrom(slot: &Slot, socket_ref: &Term, notify_abort: bool) {
-    let registrations: Vec<Arc<RecvfromSelect>> = slot
-        .pending_recvfrom
-        .lock()
-        .expect("pending recvfrom poisoned")
-        .drain()
-        .map(|(_, registration)| registration)
-        .collect();
-    for registration in registrations {
-        let result = cancel_recvfrom_registration(&registration, socket_ref);
-        if notify_abort && result != CancelSelectResult::NotFound {
-            let message = socket_async_msg(
-                socket_ref,
-                "abort",
-                Term::tuple(vec![registration.handle.as_term().clone(), atom("closed")]),
-            );
-            registration
-                .inbox
-                .push(registration.owner.clone(), OffHeapTerm::detach(&message));
-            socket_delivery::waker().wake();
-        }
-    }
-}
-
-fn arm_recvfrom_ready(
-    slot: &Arc<Slot>,
-    socket_ref: &Term,
-    handle: &Term,
-    owner: Pid,
-    udp: Arc<UdpSocket>,
-) {
-    let Some(key) = ref_key(handle) else { return };
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let inbox = native_message_inbox::current_or_fallback();
-    let registration = Arc::new(RecvfromSelect {
-        handle: OffHeapTerm::detach(handle),
-        owner: owner.clone(),
-        inbox: Arc::clone(&inbox),
-        state: Mutex::new(RecvfromSelectState::Armed),
-        abort: Mutex::new(None),
-    });
-    if let Some(previous) = slot
-        .pending_recvfrom
-        .lock()
-        .expect("pending recvfrom poisoned")
-        .insert(key, Arc::clone(&registration))
-    {
-        cancel_recvfrom_registration(&previous, socket_ref);
-    }
-
-    let socket_ref = OffHeapTerm::detach(socket_ref);
-    let registration_task = Arc::clone(&registration);
-    let waker = socket_delivery::waker();
-    let task = runtime.spawn(async move {
-        if udp.readable().await.is_err() {
-            return;
-        }
-        let mut state = registration_task
-            .state
-            .lock()
-            .expect("recvfrom registration poisoned");
-        if *state == RecvfromSelectState::Armed {
-            let message = socket_async_msg(
-                socket_ref.as_term(),
-                "select",
-                registration_task.handle.as_term().clone(),
-            );
-            registration_task.inbox.push(
-                registration_task.owner.clone(),
-                OffHeapTerm::detach(&message),
-            );
-            *state = RecvfromSelectState::SelectQueued;
-            waker.wake();
-        }
-    });
-    *registration
-        .abort
-        .lock()
-        .expect("recvfrom abort handle poisoned") = Some(task.abort_handle());
-}
-
-fn cancel_send_registration(registration: &SendSelect) -> CancelSelectResult {
-    let result = {
-        let mut state = registration
-            .state
-            .lock()
-            .expect("send registration poisoned");
-        match std::mem::replace(&mut *state, SendSelectState::Cancelled) {
-            SendSelectState::Armed => CancelSelectResult::Ok,
-            SendSelectState::NotificationQueued(queued) => {
+            .expect("select registration poisoned");
+        let result = match std::mem::replace(&mut *state, SelectRegistrationState::Cancelled) {
+            SelectRegistrationState::Armed => CancelSelectResult::Ok,
+            SelectRegistrationState::NotificationQueued(queued) => {
                 registration.inbox.remove_where(|message| {
                     message.to == registration.owner && message.msg == queued
                 });
                 CancelSelectResult::SelectSent
             }
-            SendSelectState::Cancelled => CancelSelectResult::NotFound,
-        }
+            SelectRegistrationState::Cancelled => CancelSelectResult::NotFound,
+        };
+        let abort = registration
+            .abort
+            .lock()
+            .expect("select abort handle poisoned")
+            .take();
+        (result, abort)
     };
-    if let Some(abort) = registration
-        .abort
-        .lock()
-        .expect("send abort handle poisoned")
-        .take()
-    {
+    if let Some(abort) = abort {
         abort.abort();
     }
     result
 }
 
-fn retire_owner_send(slot: &Slot, owner: Option<&Pid>) {
+/// Install a spawned readiness task's abort handle without leaving a window in
+/// which cancellation can miss it. Both this function and cancellation hold
+/// the state lock while touching the handle. If cancellation won the race, the
+/// newly-installed task is aborted immediately instead of leaking until the fd
+/// happens to become ready.
+fn install_select_abort(registration: &SelectRegistration, abort: AbortHandle) {
+    let state = registration
+        .state
+        .lock()
+        .expect("select registration poisoned");
+    if matches!(&*state, SelectRegistrationState::Cancelled) {
+        abort.abort();
+    } else {
+        *registration
+            .abort
+            .lock()
+            .expect("select abort handle poisoned") = Some(abort);
+    }
+}
+
+fn new_select_registration(handle: &Term, owner: Pid) -> Arc<SelectRegistration> {
+    Arc::new(SelectRegistration {
+        handle: OffHeapTerm::detach(handle),
+        owner,
+        inbox: native_message_inbox::current_or_fallback(),
+        state: Mutex::new(SelectRegistrationState::Armed),
+        abort: Mutex::new(None),
+    })
+}
+
+fn queue_select_notification(registration: &SelectRegistration, message: Term) {
+    let detached = OffHeapTerm::detach(&message);
+    let mut state = registration
+        .state
+        .lock()
+        .expect("select registration poisoned");
+    if matches!(&*state, SelectRegistrationState::Armed) {
+        registration
+            .inbox
+            .push(registration.owner.clone(), detached.clone());
+        *state = SelectRegistrationState::NotificationQueued(detached);
+        socket_delivery::waker().wake();
+    }
+}
+
+/// Repeating an operation from the same process replaces its previous select
+/// registration. The public wrapper has consumed the prior select message on
+/// an ordinary retry; removing native-ingress copies also closes the
+/// early-retry race.
+fn retire_owner_select(
+    pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    owner: Option<&Pid>,
+) {
     let Some(owner) = owner else { return };
-    let registrations: Vec<Arc<SendSelect>> = {
-        let mut pending = slot.pending_send.lock().expect("pending send poisoned");
+    let registrations: Vec<Arc<SelectRegistration>> = {
+        let mut pending = pending.lock().expect("pending select poisoned");
         let keys: Vec<RefKey> = pending
             .iter()
             .filter_map(|(key, registration)| (&registration.owner == owner).then_some(*key))
@@ -814,20 +714,37 @@ fn retire_owner_send(slot: &Slot, owner: Option<&Pid>) {
             .collect()
     };
     for registration in registrations {
-        cancel_send_registration(&registration);
+        cancel_select_registration(&registration);
     }
 }
 
-fn stop_all_send(slot: &Slot, socket_ref: &Term, notify_abort: bool) {
-    let registrations: Vec<Arc<SendSelect>> = slot
-        .pending_send
+fn take_owned_select(
+    pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    key: &RefKey,
+    owner: Option<&Pid>,
+) -> Option<Arc<SelectRegistration>> {
+    let mut pending = pending.lock().expect("pending select poisoned");
+    match pending.get(key) {
+        Some(registration) if owner.is_some_and(|owner| owner == &registration.owner) => {
+            pending.remove(key)
+        }
+        _ => None,
+    }
+}
+
+fn stop_all_select(
+    pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    socket_ref: &Term,
+    notify_abort: bool,
+) {
+    let registrations: Vec<Arc<SelectRegistration>> = pending
         .lock()
-        .expect("pending send poisoned")
+        .expect("pending select poisoned")
         .drain()
         .map(|(_, registration)| registration)
         .collect();
     for registration in registrations {
-        let result = cancel_send_registration(&registration);
+        let result = cancel_select_registration(&registration);
         if notify_abort && result != CancelSelectResult::NotFound {
             let message = socket_async_msg(
                 socket_ref,
@@ -840,6 +757,64 @@ fn stop_all_send(slot: &Slot, socket_ref: &Term, notify_abort: bool) {
             socket_delivery::waker().wake();
         }
     }
+}
+
+fn insert_select_registration(
+    pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    handle: &Term,
+    owner: Pid,
+) -> Option<Arc<SelectRegistration>> {
+    let key = ref_key(handle)?;
+    let registration = new_select_registration(handle, owner);
+    if let Some(previous) = pending
+        .lock()
+        .expect("pending select poisoned")
+        .insert(key, Arc::clone(&registration))
+    {
+        cancel_select_registration(&previous);
+    }
+    Some(registration)
+}
+
+fn arm_recv_ready(
+    slot: &Arc<Slot>,
+    socket_ref: &Term,
+    handle: &Term,
+    owner: Pid,
+    rd: Arc<tokio::sync::Mutex<OwnedReadHalf>>,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Some(registration) = insert_select_registration(&slot.pending_recv, handle, owner) else {
+        return;
+    };
+
+    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let registration_task = Arc::clone(&registration);
+    let task = runtime.spawn(async move {
+        let readiness = {
+            let read = rd.lock().await;
+            read.readable().await
+        };
+        let message = match readiness {
+            Ok(()) => socket_async_msg(
+                socket_ref.as_term(),
+                "select",
+                registration_task.handle.as_term().clone(),
+            ),
+            Err(error) => socket_async_msg(
+                socket_ref.as_term(),
+                "abort",
+                Term::tuple(vec![
+                    registration_task.handle.as_term().clone(),
+                    atom(io_reason(&error)),
+                ]),
+            ),
+        };
+        queue_select_notification(&registration_task, message);
+    });
+    install_select_abort(&registration, task.abort_handle());
 }
 
 fn arm_send_ready(
@@ -849,30 +824,15 @@ fn arm_send_ready(
     owner: Pid,
     wr: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
 ) {
-    let Some(key) = ref_key(handle) else { return };
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let inbox = native_message_inbox::current_or_fallback();
-    let registration = Arc::new(SendSelect {
-        handle: OffHeapTerm::detach(handle),
-        owner,
-        inbox,
-        state: Mutex::new(SendSelectState::Armed),
-        abort: Mutex::new(None),
-    });
-    if let Some(previous) = slot
-        .pending_send
-        .lock()
-        .expect("pending send poisoned")
-        .insert(key, Arc::clone(&registration))
-    {
-        cancel_send_registration(&previous);
-    }
+    let Some(registration) = insert_select_registration(&slot.pending_send, handle, owner) else {
+        return;
+    };
 
     let socket_ref = OffHeapTerm::detach(socket_ref);
     let registration_task = Arc::clone(&registration);
-    let waker = socket_delivery::waker();
     let task = runtime.spawn(async move {
         let readiness = {
             let write = wr.lock().await;
@@ -893,23 +853,47 @@ fn arm_send_ready(
                 ]),
             ),
         };
-        let detached = OffHeapTerm::detach(&message);
-        let mut state = registration_task
-            .state
-            .lock()
-            .expect("send registration poisoned");
-        if matches!(*state, SendSelectState::Armed) {
-            registration_task
-                .inbox
-                .push(registration_task.owner.clone(), detached.clone());
-            *state = SendSelectState::NotificationQueued(detached);
-            waker.wake();
-        }
+        queue_select_notification(&registration_task, message);
     });
-    *registration
-        .abort
-        .lock()
-        .expect("send abort handle poisoned") = Some(task.abort_handle());
+    install_select_abort(&registration, task.abort_handle());
+}
+
+fn arm_recvfrom_ready(
+    slot: &Arc<Slot>,
+    socket_ref: &Term,
+    handle: &Term,
+    owner: Pid,
+    udp: Arc<UdpSocket>,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Some(registration) = insert_select_registration(&slot.pending_recvfrom, handle, owner)
+    else {
+        return;
+    };
+
+    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let registration_task = Arc::clone(&registration);
+    let task = runtime.spawn(async move {
+        let message = match udp.readable().await {
+            Ok(()) => socket_async_msg(
+                socket_ref.as_term(),
+                "select",
+                registration_task.handle.as_term().clone(),
+            ),
+            Err(error) => socket_async_msg(
+                socket_ref.as_term(),
+                "abort",
+                Term::tuple(vec![
+                    registration_task.handle.as_term().clone(),
+                    atom(io_reason(&error)),
+                ]),
+            ),
+        };
+        queue_select_notification(&registration_task, message);
+    });
+    install_select_abort(&registration, task.abort_handle());
 }
 
 // ---------------------------------------------------------------------------
@@ -1782,7 +1766,7 @@ pub fn bif_ps_send_4(
         return Err(Exception::badarg());
     };
     let owner = async_bif::owning_pid_attribution();
-    retire_owner_send(&slot, owner.as_ref());
+    retire_owner_select(&slot.pending_send, owner.as_ref());
     // `prim_socket.erl` uses the encoded flag integer as opaque continuation
     // data. Preserve it on retries; the supported empty-flag path encodes to 0.
     let continuation = match flags_or_cont.view() {
@@ -1895,6 +1879,8 @@ pub fn bif_ps_recv_4(
         ReprView::Int(n) if n >= 0 => n as usize,
         _ => 0,
     };
+    let owner = async_bif::owning_pid_attribution();
+    retire_owner_select(&slot.pending_recv, owner.as_ref());
     slot.counters
         .lock()
         .expect("socket counters poisoned")
@@ -1917,24 +1903,13 @@ pub fn bif_ps_recv_4(
         ReadNow::WouldBlock(partial) => match select_handle(&recvref) {
             // Async/select mode: arm readiness, return `select` / `{select, Bin}`.
             Some(handle) => {
-                let to = async_bif::owning_pid_attribution();
-                let sref_c = OffHeapTerm::detach(&sref);
-                let handle = OffHeapTerm::detach(&handle);
-                let rd_c = Arc::clone(&rd);
-                arm_ready(to, async move {
-                    // Await readability without consuming: the caller's retry
-                    // performs the real read. The lock is released before the
-                    // select message is delivered, so the retry can acquire it.
-                    {
-                        let g = rd_c.lock().await;
-                        let _ = g.readable().await;
-                    }
-                    Some(socket_async_msg(
-                        sref_c.as_term(),
-                        "select",
-                        handle.as_term().clone(),
-                    ))
-                });
+                slot.counters
+                    .lock()
+                    .expect("socket counters poisoned")
+                    .read_waits += 1;
+                if let Some(owner) = owner {
+                    arm_recv_ready(&slot, &sref, &handle, owner, rd);
+                }
                 Ok(NativeOutcome::Return(select_or_partial("select", partial)))
             }
             // Poll-only (`zero` handle, Timeout == 0): no select machinery.
@@ -2118,7 +2093,7 @@ pub fn bif_ps_recvfrom_4(
         _ => 65536,
     };
     let owner = async_bif::owning_pid_attribution();
-    retire_owner_recvfrom(&slot, &sref, owner.as_ref());
+    retire_owner_select(&slot.pending_recvfrom, owner.as_ref());
     slot.counters
         .lock()
         .expect("socket counters poisoned")
@@ -2177,8 +2152,9 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
     if let Some(key) = ref_key(&sref)
         && let Some(slot) = current_or_standalone_registry().remove(&key)
     {
-        stop_all_recvfrom(&slot, &sref, true);
-        stop_all_send(&slot, &sref, true);
+        stop_all_select(&slot.pending_recv, &sref, true);
+        stop_all_select(&slot.pending_recvfrom, &sref, true);
+        stop_all_select(&slot.pending_send, &sref, true);
         *slot.state.lock().expect("slot") = SockState::Closed;
         if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
             notify_socket_registry(&slot.registry.registry_inbox, "del", &sref);
@@ -2800,10 +2776,10 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
 /// `prim_socket:cancel(SockRef, Op, Ref) ->
 ///      ok | select_sent | not_found | {error, closed}`
 ///
-/// `send` and `recvfrom` registrations are cancellable through both the Tokio
-/// readiness task and the per-VM native-message ingress. `socket.erl` flushes
-/// an already delivered mailbox message after `select_sent`, completing OTP's
-/// guarantee that no select/completion/abort notification remains when
+/// `send`, `recv`, and `recvfrom` registrations are cancellable through both
+/// the Tokio readiness task and the per-VM native-message ingress. `socket.erl`
+/// flushes an already delivered mailbox message after `select_sent`, completing
+/// OTP's guarantee that no select/completion/abort notification remains when
 /// `socket:cancel/2` returns. Other operation classes retain their existing
 /// compatibility shim until their select registrations move onto the same
 /// tracked substrate.
@@ -2815,7 +2791,7 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
         return Ok(err_atom("closed"));
     };
     let operation = atom_name(&op);
-    if !matches!(operation, Some("recvfrom" | "send")) {
+    if !matches!(operation, Some("recv" | "recvfrom" | "send")) {
         return Ok(ok());
     }
     let Some(key) = ref_key(&op_ref) else {
@@ -2823,43 +2799,12 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
     };
     let owner = async_bif::owning_pid_attribution();
     let result = match operation {
-        Some("recvfrom") => {
-            let registration = {
-                let mut pending = slot
-                    .pending_recvfrom
-                    .lock()
-                    .expect("pending recvfrom poisoned");
-                match pending.get(&key) {
-                    Some(registration)
-                        if owner
-                            .as_ref()
-                            .is_some_and(|owner| owner == &registration.owner) =>
-                    {
-                        pending.remove(&key)
-                    }
-                    _ => None,
-                }
-            };
-            registration.map(|registration| cancel_recvfrom_registration(&registration, &sref))
-        }
-        Some("send") => {
-            let registration = {
-                let mut pending = slot.pending_send.lock().expect("pending send poisoned");
-                match pending.get(&key) {
-                    Some(registration)
-                        if owner
-                            .as_ref()
-                            .is_some_and(|owner| owner == &registration.owner) =>
-                    {
-                        pending.remove(&key)
-                    }
-                    _ => None,
-                }
-            };
-            registration.map(|registration| cancel_send_registration(&registration))
-        }
+        Some("recv") => take_owned_select(&slot.pending_recv, &key, owner.as_ref()),
+        Some("recvfrom") => take_owned_select(&slot.pending_recvfrom, &key, owner.as_ref()),
+        Some("send") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
         _ => unreachable!("operation filtered above"),
-    };
+    }
+    .map(|registration| cancel_select_registration(&registration));
     Ok(match result.unwrap_or(CancelSelectResult::NotFound) {
         CancelSelectResult::Ok => ok(),
         CancelSelectResult::SelectSent => atom("select_sent"),
@@ -2870,7 +2815,7 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{Read, Write};
 
     fn opened_ref(result: &Term) -> Term {
         match result.view() {
@@ -2923,7 +2868,7 @@ mod tests {
         ))
     }
 
-    fn connected_stream_for_send_test(
+    fn connected_stream_for_select_test(
         registry: &Arc<PrimSocketRegistry>,
         inbox: &Arc<NativeMessageInbox>,
         owner: &Pid,
@@ -2981,6 +2926,25 @@ mod tests {
             Term::nil(),
             handle,
         ))
+    }
+
+    fn recv_return(socket: Term, length: usize, handle: Term) -> Term {
+        returned_term(bif_ps_recv_4_inner(
+            socket,
+            Term::from(length as i64),
+            Term::nil(),
+            handle,
+        ))
+    }
+
+    fn assert_recv_data(result: &Term, expected: &[u8]) {
+        assert!(
+            matches!(result.view(), ReprView::Tuple(elements)
+                if elements.len() == 2
+                    && atom_name(&elements[0]) == Some("ok")
+                    && matches!(elements[1].view(), ReprView::Binary(data) if data == expected)),
+            "expected receive data {expected:?}, got {result:?}"
+        );
     }
 
     fn assert_blocked_send(result: &Term) {
@@ -3162,7 +3126,10 @@ mod tests {
             .expect("send datagram");
         runtime.block_on(async {
             for _ in 0..100 {
-                if *registration.state.lock().expect("state") == RecvfromSelectState::SelectQueued {
+                if matches!(
+                    &*registration.state.lock().expect("state"),
+                    SelectRegistrationState::NotificationQueued(_)
+                ) {
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -3226,6 +3193,212 @@ mod tests {
     }
 
     #[test]
+    fn recv_cancel_stops_armed_readiness_without_consuming_stream_data() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 48, 0, 0));
+        set_current_prim_socket_registry(Arc::clone(&registry));
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner.clone());
+
+        let (socket, mut peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
+        let (handle, _) = mint_ref();
+        assert_eq!(
+            recv_return(socket.clone(), 4, handle.clone()),
+            atom("select")
+        );
+        assert_eq!(
+            bif_ps_cancel_3_inner(socket.clone(), atom("recv"), handle.clone())
+                .expect("cancel recv"),
+            ok()
+        );
+        assert_eq!(
+            bif_ps_cancel_3_inner(socket.clone(), atom("recv"), handle).expect("repeat cancel"),
+            atom("not_found")
+        );
+
+        peer.write_all(b"data").expect("send stream data");
+        runtime.block_on(async { tokio::task::yield_now().await });
+        assert!(
+            inbox.drain().is_empty(),
+            "cancel left a receive readiness notification"
+        );
+        assert_recv_data(&recv_return(socket.clone(), 4, atom("zero")), b"data");
+
+        let _ = bif_ps_close_1_inner(socket);
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn recv_cancel_removes_select_already_queued_in_native_ingress() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 49, 0, 0));
+        set_current_prim_socket_registry(Arc::clone(&registry));
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner.clone());
+
+        let (socket, mut peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
+        let (handle, key) = mint_ref();
+        assert_eq!(
+            recv_return(socket.clone(), 4, handle.clone()),
+            atom("select")
+        );
+        let registration = get_slot(&socket)
+            .expect("slot")
+            .pending_recv
+            .lock()
+            .expect("pending recv")
+            .get(&key)
+            .cloned()
+            .expect("recv registration");
+        peer.write_all(b"data").expect("send stream data");
+        runtime.block_on(async {
+            for _ in 0..100 {
+                if matches!(
+                    &*registration.state.lock().expect("recv state"),
+                    SelectRegistrationState::NotificationQueued(_)
+                ) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            panic!("readiness task did not queue select");
+        });
+
+        assert_eq!(
+            bif_ps_cancel_3_inner(socket.clone(), atom("recv"), handle)
+                .expect("cancel queued recv"),
+            atom("select_sent")
+        );
+        assert!(
+            inbox.drain().is_empty(),
+            "queued receive select survived cancellation"
+        );
+        assert_recv_data(&recv_return(socket.clone(), 4, atom("zero")), b"data");
+
+        let _ = bif_ps_close_1_inner(socket);
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn closing_socket_aborts_pending_recv_and_stops_readiness() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 50, 0, 0));
+        set_current_prim_socket_registry(Arc::clone(&registry));
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner.clone());
+
+        let (socket, _peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
+        let (handle, _) = mint_ref();
+        assert_eq!(
+            recv_return(socket.clone(), 4, handle.clone()),
+            atom("select")
+        );
+        assert_eq!(returned_term(bif_ps_close_1_inner(socket.clone())), ok());
+
+        let messages = inbox.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].to, owner);
+        assert_eq!(
+            messages[0].msg.as_term(),
+            &socket_async_msg(&socket, "abort", Term::tuple(vec![handle, atom("closed")]))
+        );
+
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn owner_cleanup_silently_retires_pending_recv() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 51, 0, 0));
+        set_current_prim_socket_registry(Arc::clone(&registry));
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner.clone());
+
+        let (socket, mut peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
+        let (handle, _) = mint_ref();
+        assert_eq!(recv_return(socket.clone(), 4, handle), atom("select"));
+        assert_eq!(registry.close_owned_by(&owner), 1);
+        assert!(get_slot(&socket).is_none());
+
+        peer.write_all(b"data").expect("send stream data");
+        runtime.block_on(async { tokio::task::yield_now().await });
+        assert!(
+            inbox.drain().is_empty(),
+            "owner cleanup emitted a receive lifecycle notification"
+        );
+
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn abort_handle_installation_reaps_a_task_cancelled_before_install() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let inbox = Arc::new(NativeMessageInbox::new());
+        native_message_inbox::set_current_inbox(inbox);
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 52, 0, 0));
+        let (handle, _) = mint_ref();
+        let registration = new_select_registration(&handle, owner);
+        let task = runtime.spawn(std::future::pending::<()>());
+
+        assert_eq!(
+            cancel_select_registration(&registration),
+            CancelSelectResult::Ok
+        );
+        install_select_abort(&registration, task.abort_handle());
+        runtime.block_on(async {
+            assert!(
+                task.await
+                    .expect_err("cancelled task completed")
+                    .is_cancelled(),
+                "late-installed task was not reaped"
+            );
+        });
+
+        native_message_inbox::clear_current_inbox();
+    }
+
+    #[test]
     fn send_cancel_stops_armed_writability_without_writing_abandoned_data() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3240,7 +3413,7 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let (socket, mut peer) = connected_stream_for_send_test(&registry, &inbox, &owner);
+        let (socket, mut peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
         let queued_bytes = fill_stream_send_buffer(&socket);
         let (handle, _) = mint_ref();
         assert_blocked_send(&send_return(socket.clone(), handle.clone()));
@@ -3283,7 +3456,7 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let (socket, mut peer) = connected_stream_for_send_test(&registry, &inbox, &owner);
+        let (socket, mut peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
         let queued_bytes = fill_stream_send_buffer(&socket);
         let (handle, key) = mint_ref();
         assert_blocked_send(&send_return(socket.clone(), handle.clone()));
@@ -3301,7 +3474,7 @@ mod tests {
             for _ in 0..100 {
                 if matches!(
                     *registration.state.lock().expect("send state"),
-                    SendSelectState::NotificationQueued(_)
+                    SelectRegistrationState::NotificationQueued(_)
                 ) {
                     return;
                 }
@@ -3341,7 +3514,7 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let (socket, _peer) = connected_stream_for_send_test(&registry, &inbox, &owner);
+        let (socket, _peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
         fill_stream_send_buffer(&socket);
         let (handle, _) = mint_ref();
         assert_blocked_send(&send_return(socket.clone(), handle.clone()));
@@ -3375,7 +3548,7 @@ mod tests {
         native_message_inbox::set_current_inbox(Arc::clone(&inbox));
         async_bif::set_current_pid(owner.clone());
 
-        let (socket, mut peer) = connected_stream_for_send_test(&registry, &inbox, &owner);
+        let (socket, mut peer) = connected_stream_for_select_test(&registry, &inbox, &owner);
         let queued_bytes = fill_stream_send_buffer(&socket);
         let (handle, _) = mint_ref();
         assert_blocked_send(&send_return(socket.clone(), handle));

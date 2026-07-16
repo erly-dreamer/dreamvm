@@ -153,6 +153,114 @@ main(_) ->
     halt(0).
 "#;
 
+/// The Unix select-mode state machine for stream `socket:recv/4`, including
+/// partial reads. References and socket handles are normalized so only the
+/// public data, timeout, cancellation, and close lifecycle remains.
+const RECV_MODES_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Pair = fun() ->
+        {ok, L} = socket:open(inet, stream, tcp),
+        ok = socket:bind(L, #{family => inet, addr => loopback, port => 0}),
+        ok = socket:listen(L),
+        {ok, #{port := Port}} = socket:sockname(L),
+        {ok, W} = socket:open(inet, stream, tcp),
+        ok = socket:connect(W, #{family => inet, addr => loopback, port => Port}),
+        {ok, R} = socket:accept(L),
+        ok = socket:close(L),
+        {R, W}
+    end,
+    ClosePair = fun(R, W) ->
+        ok = socket:close(R),
+        ok = socket:close(W)
+    end,
+
+    {CancelR, CancelW} = Pair(),
+    Zero = socket:recv(CancelR, 4, [], 0),
+    {select, {select_info, recv, CancelHandle} = CancelInfo} =
+        socket:recv(CancelR, 4, [], nowait),
+    Cancel = socket:cancel(CancelR, CancelInfo),
+    CancelMailbox = receive _ -> message after 0 -> empty end,
+    ok = socket:send(CancelW, <<"data">>),
+    {ok, CancelData} = socket:recv(CancelR, 4, [], infinity),
+    ClosePair(CancelR, CancelW),
+
+    {DeadlineR, DeadlineW} = Pair(),
+    Deadline = socket:recv(DeadlineR, 4, [], 10),
+    DeadlineMailbox = receive _ -> message after 0 -> empty end,
+    ClosePair(DeadlineR, DeadlineW),
+
+    {HandleR, HandleW} = Pair(),
+    Handle = make_ref(),
+    {select, {select_info, recv, Handle}} =
+        socket:recv(HandleR, 4, [], Handle),
+    ok = socket:send(HandleW, <<"live">>),
+    SelectReceived =
+        receive
+            {'$socket', HandleR, select, Handle} -> true
+        after 1000 -> false
+        end,
+    {ok, HandleData} = socket:recv(HandleR, 4, [], Handle),
+    ClosePair(HandleR, HandleW),
+
+    {BlockingR, BlockingW} = Pair(),
+    spawn(fun() ->
+        timer:sleep(10),
+        ok = socket:send(BlockingW, <<"wait">>)
+    end),
+    {ok, BlockingData} = socket:recv(BlockingR, 4, [], infinity),
+    ClosePair(BlockingR, BlockingW),
+
+    {QueuedR, QueuedW} = Pair(),
+    {select, QueuedInfo} = socket:recv(QueuedR, 4, [], nowait),
+    ok = socket:send(QueuedW, <<"race">>),
+    timer:sleep(20),
+    QueuedCancel = socket:cancel(QueuedR, QueuedInfo),
+    QueuedMailbox = receive _ -> message after 0 -> empty end,
+    {ok, QueuedData} = socket:recv(QueuedR, 4, [], 0),
+    ClosePair(QueuedR, QueuedW),
+
+    {PartialR, PartialW} = Pair(),
+    ok = socket:send(PartialW, <<"ab">>),
+    timer:sleep(20),
+    {select, {{select_info, recv, _PartialHandle} = PartialInfo,
+              PartialData}} = socket:recv(PartialR, 4, [], nowait),
+    PartialCancel = socket:cancel(PartialR, PartialInfo),
+    PartialMailbox = receive _ -> message after 0 -> empty end,
+    ok = socket:send(PartialW, <<"cd">>),
+    {ok, PartialRemainder} = socket:recv(PartialR, 2, [], infinity),
+    ClosePair(PartialR, PartialW),
+
+    {PartialDeadlineR, PartialDeadlineW} = Pair(),
+    ok = socket:send(PartialDeadlineW, <<"ab">>),
+    timer:sleep(20),
+    PartialDeadline = socket:recv(PartialDeadlineR, 4, [], 10),
+    PartialDeadlineMailbox = receive _ -> message after 0 -> empty end,
+    ClosePair(PartialDeadlineR, PartialDeadlineW),
+
+    {CloseR, CloseW} = Pair(),
+    {select, {select_info, recv, CloseHandle}} =
+        socket:recv(CloseR, 4, [], nowait),
+    ok = socket:close(CloseR),
+    CloseAbort =
+        receive
+            {'$socket', CloseR, abort, {CloseHandle, closed}} -> true
+        after 1000 -> false
+        end,
+    ok = socket:close(CloseW),
+
+    io:format("recv_modes=~0p~n",
+              [{Zero,
+                is_reference(CancelHandle), Cancel, CancelMailbox, CancelData,
+                Deadline, DeadlineMailbox,
+                SelectReceived, HandleData, BlockingData,
+                QueuedCancel, QueuedMailbox, QueuedData,
+                PartialData, PartialCancel, PartialMailbox, PartialRemainder,
+                PartialDeadline, PartialDeadlineMailbox,
+                CloseAbort}]),
+    halt(0).
+"#;
+
 /// The Unix select-mode state machine for stream `socket:send/4`. Large writes
 /// make partial progress before blocking on loopback; exact byte counts are
 /// host-dependent, so the probe compares continuation shapes and lifecycle
@@ -837,6 +945,32 @@ fn dream_socket_recvfrom_modes_and_cancellation_match_otp() {
     assert_eq!(
         dream, otp,
         "DREAM socket:recvfrom/4 modes diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
+/// Stream receives must retain OTP's select lifecycle across every public
+/// timeout/handle mode, including partial data and cancellation after a select
+/// notification has raced into the mailbox.
+#[test]
+fn dream_socket_recv_modes_and_cancellation_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-recv-modes", RECV_MODES_PROBE);
+    let otp = otp_line(&otp_root, &script, "recv_modes=");
+    let dream = dream_line(&script, "recv_modes=");
+
+    let expected = "recv_modes={{error,timeout},true,ok,empty,<<\"data\">>,{error,timeout},empty,true,<<\"live\">>,<<\"wait\">>,ok,empty,<<\"race\">>,<<\"ab\">>,ok,empty,<<\"cd\">>,{error,{timeout,<<\"ab\">>}},empty,true}";
+    assert_eq!(
+        otp.as_deref(),
+        Some(expected),
+        "sanity: OTP 29.0.1 stream-recv select contract changed"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM socket:recv/4 modes diverged from OTP 29.0.1:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
