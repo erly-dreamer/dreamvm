@@ -131,12 +131,11 @@ documented):
 - `FullsweepAfter(u32)` -- `fullsweep_after`
 - `AsyncDist(bool)` -- `async_dist`
 
-`ErrorHandler(Atom)` (the `error_handler` flag) is deferred --
-it redirects undefined-function calls and auto-loading; misuse
-cascades across the node in non-obvious ways. Tool-builder
-test: a cluster operations tool almost never touches this flag;
-a node-configuration tool that does needs its own documented
-safety story. See Deferred.
+`ErrorHandler(Atom)` (the `error_handler` flag) is a known
+in-domain gap -- see the Deferred section. The previous
+framing ("misuse cascades") is inconsistent with `exit/2` and
+`code:purge` shipping in the same crate; the flag needs to
+join the enum before the surface is complete.
 
 The `{monitor_nodes, _}` form of `process_flag` is out of
 domain: it is `net_kernel`'s mechanism, not a general-purpose
@@ -410,10 +409,11 @@ atom reserved by the system). The parsers surface:
 (pid not alive), `MutateError::BadArg` for system-reserved
 names.
 
-`global` and `pg` registries are separate concerns (`erly-global`
-ships the read side; the mutation side earns a sibling when a
-caller surfaces the need). This submodule is the local
-`erlang:register/2` surface only.
+`global` and `pg` registries are separate codec families
+(`erly-global` ships the read side; the mutation BIFs
+`re_register_name/3`, `unregister_name/1` belong in that codec
+per the BIF-completeness rule, not in a sibling crate). This
+submodule is the local `erlang:register/2` surface only.
 
 ### `flag` submodule
 
@@ -579,7 +579,7 @@ impl<'a, A: Adapter> MutateSession<'a, A> {
         -> Result<(), SessionError<A::Error>>;
 
     // flag submodule methods
-    pub fn set_flag(&mut self, pid: Pid, flag: ProcessFlag, timeout: Duration)
+    pub fn set_flag(&mut self, flag: ProcessFlag, timeout: Duration)
         -> Result<ProcessFlag, SessionError<A::Error>>;
     pub fn set_save_calls(&mut self, pid: Pid, n: u32, timeout: Duration)
         -> Result<u32, SessionError<A::Error>>;
@@ -677,20 +677,26 @@ canonical type per the AGENTS.md pitfall; no local copy).
   single-peer primitives; multi-peer fan-out with caller-
   supplied coordination lives in `erly-cluster-fanout`.
 - **`net_kernel` mutation verbs** (`set_net_ticktime/1,2`,
-  `connect_node/1`, `disconnect_node/1`). These operate on the
-  distribution layer, not on application or process state.
-  A `erly-net-kernel-mutate` crate (or extension of
-  `erly-net-kernel`) is the right home; see Deferred.
+  `connect_node/1`, `disconnect_node/1`, `monitor_nodes/1,2`).
+  These operate on the distribution layer, not on application
+  or process state. `erly-net-kernel` (the read-side codec) is
+  the right home for the mutation verbs per the BIF-completeness
+  rule; they share the same codec shape as the read verbs that
+  already live there.
 - **`global` and `pg` registry mutations.**
   `global:re_register_name/3`, `global:unregister_name/1`,
-  `pg:join/2,3`, `pg:leave/2,3`. The global/pg read sides live
-  in `erly-global`; the mutation sides earn sibling crates when
-  a caller profile surfaces the need.
+  `pg:join/2,3`, `pg:leave/2,3`. These belong in their
+  respective codecs (`erly-global`, `erly-pg`) per the BIF-
+  completeness rule: the mutation verbs share the same codec
+  shape as the read verbs that already ship there. This crate
+  composes codecs; it does not own them.
 - **`erlang:system_flag/2`.** Mutates node-wide settings
   (scheduler count, allocation strategy, max processes, etc.).
   Out of domain: the blast radius is the whole node, not a
-  process or application. A dedicated `erly-system-mutate`
-  crate is the right home when the tool-builder test is met.
+  process or application. Already shipped in `erly-system-info`
+  (the layer-4 codec that owns both `system_info/1` and
+  `system_flag/2`); callers reaching for node-wide flags
+  reach for that crate.
 - **Application lifecycle on a Rust-side host node.**
   `erly-app-control` (layer 8, anticipated) owns the local
   application-controller logic. This crate's `app` submodule
@@ -701,30 +707,21 @@ canonical type per the AGENTS.md pitfall; no local copy).
 ### Deferred (with engineering reason)
 
 - **`process_flag(error_handler, module())`.** In domain (it is
-  a documented `process_flag/2` variant; `erlang.erl:8314-8316`).
-  Engineering reason: setting `error_handler` redirects
-  undefined-function dispatch and auto-loading for the target
-  process; misuse causes subtle node-wide cascades
-  (`erlang.erl:8080-8082`: "use this flag with substantial
-  caution, as code auto-loading depends on the correct operation
-  of the error handling module"). A production tool almost never
-  sets this remotely. This is the only flag deferred; the other
-  nine are shipped. **Trigger:** a caller profile surfaces that
-  needs it (a remote process's error-handler needs replacing as
-  part of a surgical debugging workflow).
-- **`net_kernel` mutation verbs** (`set_net_ticktime/1,2`,
-  `connect_node/1`, `disconnect_node/1`, `monitor_nodes/1,2`).
-  In domain for a cluster-mutation crate in the broad sense, but
-  these operate at the distribution layer, not the
-  process/application/module layer this crate covers. Engineering
-  reason: the surface is small but cohesive with `erly-net-kernel`
-  (the read-side codec), not with the verbs here. Keeping them
-  co-located with their read-side codec (or in a thin sibling)
-  avoids split doc ownership. **Trigger:** a caller profile
-  surfaces the need for remote ticktime control or forced
-  connect/disconnect; at that point `erly-net-kernel` grows a
-  mutate surface or a thin `erly-net-kernel-mutate` crate is
-  added.
+  a documented `process_flag/2` variant; `erlang.erl:8076-8082`).
+  This is a known gap: the other nine documented flags ship;
+  `error_handler` is omitted. The previous deferral reasoning
+  ("misuse cascades across the node") is inconsistent with this
+  crate shipping `exit/2` (kills any process), `code:purge`
+  (kills processes running old code), and `application:stop`
+  (takes down subtrees) -- all of which have equal or greater
+  blast radius. The trust-model section is explicit that the
+  caller owns the authorization decision; the same applies
+  here. Per the tool-builder test, a cluster operations tool
+  that reaches for the documented process-flag surface expects
+  all ten flags, not nine. **Status:** the `ProcessFlag` enum
+  needs an `ErrorHandler(Atom)` variant and matching encode /
+  decode paths. Ships when the gap is closed; the deferral is
+  acknowledged as incompleteness, not a principled cut.
 - **`exit_opts` OTP-28+ guard.** The `erlang:exit/3` form was
   added in OTP 28 (`erlang.erl:2647`, `-doc #{since =>
   <<"OTP 28.0">>}`). `exit_opts` ships in v0.1 but callers on
