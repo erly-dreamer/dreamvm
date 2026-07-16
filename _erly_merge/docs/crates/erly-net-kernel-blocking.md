@@ -52,8 +52,8 @@ against that crate directly.
 
 This crate is the blocking client half of the `erly-net-kernel` capability
 triplet (ADR 0029). The sans-io codec is `erly-net-kernel`; the tokio sibling
-is `erly-net-kernel-tokio` (Wave 4 work). All three share the same wire shape
-and method names.
+is `erly-net-kernel-tokio` (shipped, Status: ready). All three share the
+same wire shape and method names.
 
 See `docs/stewardship/capability-family-shape.md` for the cross-crate shape
 conventions (entry points, BadRpc lifting, group-leader handling, test strategy).
@@ -74,8 +74,10 @@ for the **Node-bound** shape (a hosting `erly-node-blocking`'s
   peer, serves only as the originator-slot value the wire
   format demands, and inherits the `block_call` Gleader
   divergence (see `docs/by-design.md`). Mode-A initiator-only
-  callers with no `erly-node-blocking` use this path. This is the
-  only constructor shipping today.
+  callers with no `erly-node-blocking` use this path. The
+  `with_adapter` constructor on this same type covers the
+  pre-authenticated-adapter case (ADR 0024); the Node-bound
+  counterpart below covers the hosted-Node case.
 
 - **Node-bound** (`Node::start_net_kernel_blocking`, **shipped**;
   hosted on `erly-node-blocking` per ADR 0025).
@@ -129,14 +131,32 @@ What this crate adds on top of the codec:
 - **Subscription / monitoring.** `monitor_nodes/1,2` push events require
   a different abstraction (event loop or async receive). Out of domain
   for this synchronous RPC wrapper.
-- **Tokio runtime -- handled by the sibling crate `erly-net-kernel-tokio` per
-  ADR 0028. This crate is blocking-only.**
+- **Tokio runtime -- handled by the sibling crate `erly-net-kernel-tokio`
+  (shipped, Status: ready) per ADR 0028. This crate is blocking-only.**
+
+### Known gaps (in-domain, inherited from the codec)
+
+Tracked in `docs/process/backlog.md` under "BIF codec mutation gap."
+These belong in the codec first; this wrapper inherits them when the
+codec adds them.
+
+- **Mutation BIFs.** `connect_node/1`, `disconnect/1`, `setopts/2`,
+  `set_net_ticktime/1,2`, `allow/1` are not yet implemented in the
+  codec (`erly-net-kernel`). See that crate's Known gaps section. A
+  tool builder managing a remote peer's distribution settings would
+  expect to call them via the same client. This wrapper will inherit
+  them when the codec adds them.
+- **Lifecycle BIFs.** `start/1,2`, `stop/0` belong in the codec first
+  for the same reason.
 
 ### Deferred (with engineering reason)
 
-- **`erly-net-kernel-tokio`.** Async sibling. Planned Wave 4
-  work per ADR 0028 / ADR 0029 (the capability triplet); not
-  deferred.
+- **`nodes_info/0` blocking method.** Inherits the codec's deferral:
+  the codec cannot decode the opaque `#net_address{}` record without
+  committed fixtures from a peer whose address shape has been
+  observed (see `erly-net-kernel`'s Deferred section). A
+  corresponding blocking method lands here when the codec ships
+  `nodes_info`.
 
 ## Definition of done for v0.1
 
@@ -207,10 +227,6 @@ rest of the live-node live family.
    currently builds one `XLive` per family. A shared-connection
    abstraction earns its place when a caller surfaces multi-wrapper
    composition; not earned at v0.1.
-2. **`nodes_info/0` blocking method.** If the codec crate adds
-   `nodes_info` support (see the codec's Deferred section), a
-   corresponding blocking method would land here. The codec defers first;
-   this crate inherits the deferral.
 
 ## Notes on design choices
 
