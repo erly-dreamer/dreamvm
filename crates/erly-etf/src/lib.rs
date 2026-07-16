@@ -106,6 +106,7 @@
 mod decode;
 mod encode;
 mod error;
+mod order;
 mod probe;
 mod term;
 mod term_shape;
@@ -116,6 +117,7 @@ pub use encode::{
     encode_with_prefix_opts,
 };
 pub use error::DecodeError;
+pub use order::compare_terms;
 pub use probe::probe;
 pub use term::{
     BigInt, BitBinary, EtfFloat, Export, InvalidBitCountError, NativeRecord, NewFun,

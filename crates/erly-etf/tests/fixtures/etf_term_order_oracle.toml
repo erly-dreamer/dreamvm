@@ -1,0 +1,305 @@
+# etf_term_order_oracle.toml -- committed differential oracle for
+# erly_etf::compare_terms (Erlang standard term order).
+#
+# DO NOT HAND-EDIT. Regenerate with:
+#   cargo xtask gen-etf-term-order-oracle
+#
+# OTP release: 29
+# Probe:       crates/xtask/oracles/etf-term-order/probe.erl
+# Inputs:      crates/xtask/oracles/etf-term-order/inputs.toml
+#
+# Schema:
+#   [[entry]]
+#   description  -- human-readable label for the term pair
+#   left         -- Erlang source for the left term
+#   right        -- Erlang source for the right term
+#   ordering     -- OTP standard order of left vs right: lt | eq | gt
+#
+# `eq` is standard-order equality (neither `<` nor `>`), NOT `=:=`:
+# an integer and a float of equal value compare `eq`.
+#
+# NOTE: Pid/Port/Reference/fun/native-record are absent -- not
+# expressible as stable source; their ordering is covered by the
+# in-crate unit tests in src/order.rs.
+
+[[entry]]
+description = "cross: number < atom"
+left = "1"
+right = "a"
+ordering = "lt"
+
+[[entry]]
+description = "cross: float < atom"
+left = "2.5"
+right = "a"
+ordering = "lt"
+
+[[entry]]
+description = "cross: atom < tuple"
+left = "zzz"
+right = "{1}"
+ordering = "lt"
+
+[[entry]]
+description = "cross: tuple < map"
+left = "{a, b, c}"
+right = "#{}"
+ordering = "lt"
+
+[[entry]]
+description = "cross: map < nil"
+left = "#{a => 1}"
+right = "[]"
+ordering = "lt"
+
+[[entry]]
+description = "cross: nil < list"
+left = "[]"
+right = "[1]"
+ordering = "lt"
+
+[[entry]]
+description = "cross: list < binary"
+left = "[1, 2, 3]"
+right = "<<1, 2, 3>>"
+ordering = "lt"
+
+[[entry]]
+description = "cross: number < binary (span the whole range)"
+left = "42"
+right = "<<0>>"
+ordering = "lt"
+
+[[entry]]
+description = "cross: atom < nil"
+left = "a"
+right = "[]"
+ordering = "lt"
+
+[[entry]]
+description = "cross: tuple > atom (gt direction)"
+left = "{1}"
+right = "zzz"
+ordering = "gt"
+
+[[entry]]
+description = "number: 1 < 2.0"
+left = "1"
+right = "2.0"
+ordering = "lt"
+
+[[entry]]
+description = "number: 2.0 < 3"
+left = "2.0"
+right = "3"
+ordering = "lt"
+
+[[entry]]
+description = "number: integer and float of equal value are eq in standard order"
+left = "1"
+right = "1.0"
+ordering = "eq"
+
+[[entry]]
+description = "number: negative integer and float of equal value are eq"
+left = "-5"
+right = "-5.0"
+ordering = "eq"
+
+[[entry]]
+description = "number: negative < positive"
+left = "-1"
+right = "0"
+ordering = "lt"
+
+[[entry]]
+description = "number: float negative < integer positive"
+left = "-0.5"
+right = "0"
+ordering = "lt"
+
+[[entry]]
+description = "number: large equal integers"
+left = "1000000000000"
+right = "1000000000000"
+ordering = "eq"
+
+[[entry]]
+description = "number: bignum by value (2^100 > small)"
+left = "5"
+right = "1267650600228229401496703205376"
+ordering = "lt"
+
+[[entry]]
+description = "number: negative bignum < positive bignum"
+left = "-1267650600228229401496703205376"
+right = "1267650600228229401496703205376"
+ordering = "lt"
+
+[[entry]]
+description = "number: bignum vs float, exact (2^64 > 1.0e19)"
+left = "1.0e19"
+right = "18446744073709551616"
+ordering = "lt"
+
+[[entry]]
+description = "number: float fractional between integers"
+left = "2"
+right = "2.5"
+ordering = "lt"
+
+[[entry]]
+description = "atom: abc < abd"
+left = "abc"
+right = "abd"
+ordering = "lt"
+
+[[entry]]
+description = "atom: prefix a < ab"
+left = "a"
+right = "ab"
+ordering = "lt"
+
+[[entry]]
+description = "atom: quoted uppercase Z < lowercase a"
+left = "'Z'"
+right = "a"
+ordering = "lt"
+
+[[entry]]
+description = "atom: equal atoms"
+left = "ok"
+right = "ok"
+ordering = "eq"
+
+[[entry]]
+description = "tuple: smaller arity < larger arity even with larger first element"
+left = "{9}"
+right = "{1, 1}"
+ordering = "lt"
+
+[[entry]]
+description = "tuple: same arity, second element differs"
+left = "{1, 1}"
+right = "{1, 2}"
+ordering = "lt"
+
+[[entry]]
+description = "tuple: empty tuple < singleton"
+left = "{}"
+right = "{0}"
+ordering = "lt"
+
+[[entry]]
+description = "tuple: equal tuples"
+left = "{ok, 42}"
+right = "{ok, 42}"
+ordering = "eq"
+
+[[entry]]
+description = "list: shorter proper prefix is less"
+left = "[1]"
+right = "[1, 2]"
+ordering = "lt"
+
+[[entry]]
+description = "list: first element differs"
+left = "[1]"
+right = "[2]"
+ordering = "lt"
+
+[[entry]]
+description = "list: improper [1|2] < proper [1] (number tail < nil tail)"
+left = "[1 | 2]"
+right = "[1]"
+ordering = "lt"
+
+[[entry]]
+description = "list: improper tails compared"
+left = "[1 | 2]"
+right = "[1 | 3]"
+ordering = "lt"
+
+[[entry]]
+description = "list: nested lists"
+left = "[[1], [2]]"
+right = "[[1], [3]]"
+ordering = "lt"
+
+[[entry]]
+description = "list: equal lists"
+left = "[1, 2, 3]"
+right = "[1, 2, 3]"
+ordering = "eq"
+
+[[entry]]
+description = "map: smaller size < larger size"
+left = "#{1 => 1}"
+right = "#{1 => 1, 2 => 1}"
+ordering = "lt"
+
+[[entry]]
+description = "map: same size, differ by key (key order beats value)"
+left = "#{1 => 9}"
+right = "#{2 => 0}"
+ordering = "lt"
+
+[[entry]]
+description = "map: same size and keys, differ by value"
+left = "#{1 => 1}"
+right = "#{1 => 2}"
+ordering = "lt"
+
+[[entry]]
+description = "map: empty maps equal"
+left = "#{}"
+right = "#{}"
+ordering = "eq"
+
+[[entry]]
+description = "map: insertion order irrelevant (literals normalize)"
+left = "#{1 => a, 2 => b}"
+right = "#{2 => b, 1 => a}"
+ordering = "eq"
+
+[[entry]]
+description = "map: exact key order -- integer key < float key of equal value"
+left = "#{1 => a}"
+right = "#{1.0 => a}"
+ordering = "lt"
+
+[[entry]]
+description = "binary: byte order"
+left = "<<1, 2>>"
+right = "<<1, 3>>"
+ordering = "lt"
+
+[[entry]]
+description = "binary: shorter prefix is less"
+left = "<<1>>"
+right = "<<1, 0>>"
+ordering = "lt"
+
+[[entry]]
+description = "bitstring: 8 bits < 9 bits (same leading byte)"
+left = "<<1:8>>"
+right = "<<1:8, 1:1>>"
+ordering = "lt"
+
+[[entry]]
+description = "bitstring: trailing bit 0 < 1"
+left = "<<0:1>>"
+right = "<<1:1>>"
+ordering = "lt"
+
+[[entry]]
+description = "binary: equal binaries"
+left = '<<"abc">>'
+right = '<<"abc">>'
+ordering = "eq"
+
+[[entry]]
+description = "binary: empty binary < non-empty"
+left = "<<>>"
+right = "<<0>>"
+ordering = "lt"

@@ -144,6 +144,11 @@
 //!                              `oracles/etf/probe.erl` against the curated Erlang term
 //!                              sources in `oracles/etf/inputs.toml`. Requires OTP on
 //!                              PATH (pinned via `mise.toml`).
+//!   gen-etf-term-order-oracle  Regenerate the erly-etf term-order oracle by driving
+//!                              `oracles/etf-term-order/probe.erl` (OTP standard term
+//!                              order via `<` / `>`) over the curated term pairs in
+//!                              `oracles/etf-term-order/inputs.toml`. Requires OTP on
+//!                              PATH (pinned via `mise.toml`).
 //!   gen-beam-format-oracle     Regenerate the erly-beam-format structural oracle by
 //!                              driving `oracles/beam-format/probe.erl` against the
 //!                              curated BEAM fixtures in
@@ -696,6 +701,7 @@ fn main() {
         Some("gen-elixir-module-oracle") => exit_on_err(oracle::gen_elixir_module_oracle()),
         Some("gen-elixir-dbgi-oracle") => exit_on_err(oracle::gen_elixir_dbgi_oracle()),
         Some("gen-etf-oracle") => exit_on_err(oracle::gen_etf_oracle()),
+        Some("gen-etf-term-order-oracle") => exit_on_err(oracle::gen_etf_term_order_oracle()),
         Some("gen-beam-format-oracle") => exit_on_err(oracle::gen_beam_format_oracle()),
         Some("gen-beam-disasm-oracle") => exit_on_err(oracle::gen_beam_disasm_oracle()),
         Some("gen-cookie-oracle") => exit_on_err(oracle::gen_cookie_oracle()),
@@ -796,7 +802,8 @@ fn usage() {
          sync-fixture-cache, \
          gen-app-runtime-oracle, \
          gen-atom-oracle, gen-elixir-module-oracle, gen-elixir-dbgi-oracle, \
-         gen-etf-oracle, gen-beam-format-oracle, gen-beam-disasm-oracle, gen-cookie-oracle, \
+         gen-etf-oracle, gen-etf-term-order-oracle, gen-beam-format-oracle, \
+         gen-beam-disasm-oracle, gen-cookie-oracle, \
          gen-code-oracle, \
          gen-companion-beams, \
          check-companion-beams, test-companion-beams, gen-erl-ast-oracle, \

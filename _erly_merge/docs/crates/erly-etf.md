@@ -211,6 +211,36 @@ sites `.map_err` to their own error type. Helpers:
   This is the canonical string decoder for BIF replies; `Nil` as the
   empty charlist is explicitly handled.
 
+### Term ordering
+
+- `compare_terms(&Term, &Term) -> core::cmp::Ordering` -- the canonical
+  Erlang standard term order (the order used by `erlang:'<'/2`,
+  `lists:sort/1`, and `ordered_set` ETS / Mnesia tables). This is the
+  workspace comparator: consumers needing Erlang-order sorting
+  (`erly-io-lib`'s `~k` / `~K` map printing, `erly-mnesia`'s
+  `ordered_set` key order) call it rather than re-deriving the rules.
+  Deliberately a free function, not `impl Ord for Term`: `Term` carries
+  an `f64`, so committing `Term: Ord` is a pre-1.0 public-API decision
+  (ADR 0007) reserved for the 1.0 review; the free function gives the
+  order without freezing a blanket `Ord` whose NaN / int-float-equality
+  semantics would surprise a general `Ord` consumer. Cross-type order
+  (ascending): `number < atom < reference < fun < port < pid < tuple <
+  record < map < nil < list < bitstring`, matching OTP
+  `erts/emulator/beam/utils.c` `erts_cmp_compound` and the `*_DEF`
+  constants in `erl_term.h`. Within-type: numbers by value across
+  integer/float types (an integer and a float of equal value compare
+  `Equal` in standard order, matching OTP's non-exact `erts_float_comp`;
+  bignums compared exactly, no precision loss); atoms by code-point
+  name; tuples by arity then elements; lists head-then-tail with a
+  shorter proper prefix less; maps by size, then keys in *exact* term
+  order (an integer key sorts before a float key of equal value), then
+  values; bitstrings bit-by-bit then bit-length. Pid / Port / Reference
+  / fun / native-record ordering is implemented structurally from the
+  `utils.c` field order (total, never panics) but is not source-
+  expressible and so is unit-tested rather than oracle-verified. See
+  the module docs in `src/order.rs` for the exact-mode mechanism and
+  the oracle in `tests/order_oracle.rs`.
+
 ## Out of scope
 
 ### Out of domain
@@ -359,6 +389,21 @@ higher since it skips atom allocation entirely.
   the oracle inputs. Pid/Port/Ref/NewFun/Compressed omitted from
   oracle (runtime state or non-expressible in stable source;
   covered by decode unit tests and round-trip property tests).
+- **Term-order oracle (ADR 0008).** `tests/order_oracle.rs`. A
+  curated set of Erlang term *pairs* run through OTP's standard term
+  order (`<` / `>`) via `cargo xtask gen-etf-term-order-oracle`
+  driving `oracles/etf-term-order/probe.erl`; oracle committed at
+  `tests/fixtures/etf_term_order_oracle.toml`. Each entry pins
+  `(left-source, right-source, lt|eq|gt)`. The test reconstructs the
+  equivalent `Term` values in Rust and asserts `compare_terms` agrees
+  with OTP, plus antisymmetry. Covers every cross-type boundary and
+  the subtle within-type cases (int/float equal value, bignum vs
+  float, tuple arity, proper vs improper lists, nil-vs-cons, map size
+  / key / value order, exact-mode map keys, binary bit-length tails).
+  Pid/Port/Ref/fun/native-record pairs are omitted (not source-
+  expressible; covered by `src/order.rs` unit tests). The oracle test
+  skips cleanly when the fixture is absent (regenerated serially by
+  the orchestrator's single BEAM-backed `gen-*-oracle` run).
 - **Fuzz target.** Deferred; see Out of scope.
 
 ## Runtime stance

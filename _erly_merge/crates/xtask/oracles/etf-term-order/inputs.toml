@@ -1,0 +1,285 @@
+# inputs.toml -- curated erly-etf term-order oracle inputs.
+#
+# Each entry is a PAIR of Erlang term sources (`left`, `right`). The
+# probe (`probe.erl`) parses both, computes their standard term order
+# via `<` / `>`, and records `lt` | `eq` | `gt` (the OTP-observed
+# ordering of `left` relative to `right`).
+#
+# NOTE: Pid, Port, Reference, fun, and native-record terms cannot be
+# expressed as stable Erlang source (they encode runtime state), so
+# they are absent here -- mirroring the encode oracle. Their ordering
+# is covered by the in-crate unit tests in `src/order.rs`.
+#
+# Map ordering cases use INTEGER keys wherever key/value order affects
+# the result: OTP flatmaps store atom keys by atom-table index (a
+# runtime value), so atom-keyed maps that differ by key or by multiple
+# values are not reproducible from the term alone. Integer keys are
+# stored in term order, so those cases are fully reproducible. The
+# `#{1 => ...}` vs `#{1.0 => ...}` case exercises exact-mode key order
+# (an integer key sorts before a float key of equal value).
+#
+# Adding an input here, then running `cargo xtask gen-etf-term-order-oracle`,
+# is the only sanctioned way to grow the committed oracle. See ADR 0008.
+
+# ---------------------------------------------------------------------------
+# Cross-type order: number < atom < tuple < map < nil < list < bitstring
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "cross: number < atom"
+left = "1"
+right = "a"
+
+[[input]]
+description = "cross: float < atom"
+left = "2.5"
+right = "a"
+
+[[input]]
+description = "cross: atom < tuple"
+left = "zzz"
+right = "{1}"
+
+[[input]]
+description = "cross: tuple < map"
+left = "{a, b, c}"
+right = "#{}"
+
+[[input]]
+description = "cross: map < nil"
+left = "#{a => 1}"
+right = "[]"
+
+[[input]]
+description = "cross: nil < list"
+left = "[]"
+right = "[1]"
+
+[[input]]
+description = "cross: list < binary"
+left = "[1, 2, 3]"
+right = "<<1, 2, 3>>"
+
+[[input]]
+description = "cross: number < binary (span the whole range)"
+left = "42"
+right = "<<0>>"
+
+[[input]]
+description = "cross: atom < nil"
+left = "a"
+right = "[]"
+
+[[input]]
+description = "cross: tuple > atom (gt direction)"
+left = "{1}"
+right = "zzz"
+
+# ---------------------------------------------------------------------------
+# Numbers: value order across integer / float types, equal-value tiebreak
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "number: 1 < 2.0"
+left = "1"
+right = "2.0"
+
+[[input]]
+description = "number: 2.0 < 3"
+left = "2.0"
+right = "3"
+
+[[input]]
+description = "number: integer and float of equal value are eq in standard order"
+left = "1"
+right = "1.0"
+
+[[input]]
+description = "number: negative integer and float of equal value are eq"
+left = "-5"
+right = "-5.0"
+
+[[input]]
+description = "number: negative < positive"
+left = "-1"
+right = "0"
+
+[[input]]
+description = "number: float negative < integer positive"
+left = "-0.5"
+right = "0"
+
+[[input]]
+description = "number: large equal integers"
+left = "1000000000000"
+right = "1000000000000"
+
+[[input]]
+description = "number: bignum by value (2^100 > small)"
+left = "5"
+right = "1267650600228229401496703205376"
+
+[[input]]
+description = "number: negative bignum < positive bignum"
+left = "-1267650600228229401496703205376"
+right = "1267650600228229401496703205376"
+
+[[input]]
+description = "number: bignum vs float, exact (2^64 > 1.0e19)"
+left = "1.0e19"
+right = "18446744073709551616"
+
+[[input]]
+description = "number: float fractional between integers"
+left = "2"
+right = "2.5"
+
+# ---------------------------------------------------------------------------
+# Atoms: Unicode code-point order of the name
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "atom: abc < abd"
+left = "abc"
+right = "abd"
+
+[[input]]
+description = "atom: prefix a < ab"
+left = "a"
+right = "ab"
+
+[[input]]
+description = "atom: quoted uppercase Z < lowercase a"
+left = "'Z'"
+right = "a"
+
+[[input]]
+description = "atom: equal atoms"
+left = "ok"
+right = "ok"
+
+# ---------------------------------------------------------------------------
+# Tuples: arity first, then element-by-element
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "tuple: smaller arity < larger arity even with larger first element"
+left = "{9}"
+right = "{1, 1}"
+
+[[input]]
+description = "tuple: same arity, second element differs"
+left = "{1, 1}"
+right = "{1, 2}"
+
+[[input]]
+description = "tuple: empty tuple < singleton"
+left = "{}"
+right = "{0}"
+
+[[input]]
+description = "tuple: equal tuples"
+left = "{ok, 42}"
+right = "{ok, 42}"
+
+# ---------------------------------------------------------------------------
+# Lists: element-by-element, prefix, improper tail
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "list: shorter proper prefix is less"
+left = "[1]"
+right = "[1, 2]"
+
+[[input]]
+description = "list: first element differs"
+left = "[1]"
+right = "[2]"
+
+[[input]]
+description = "list: improper [1|2] < proper [1] (number tail < nil tail)"
+left = "[1 | 2]"
+right = "[1]"
+
+[[input]]
+description = "list: improper tails compared"
+left = "[1 | 2]"
+right = "[1 | 3]"
+
+[[input]]
+description = "list: nested lists"
+left = "[[1], [2]]"
+right = "[[1], [3]]"
+
+[[input]]
+description = "list: equal lists"
+left = "[1, 2, 3]"
+right = "[1, 2, 3]"
+
+# ---------------------------------------------------------------------------
+# Maps: size, then keys in term order, then values (integer keys)
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "map: smaller size < larger size"
+left = "#{1 => 1}"
+right = "#{1 => 1, 2 => 1}"
+
+[[input]]
+description = "map: same size, differ by key (key order beats value)"
+left = "#{1 => 9}"
+right = "#{2 => 0}"
+
+[[input]]
+description = "map: same size and keys, differ by value"
+left = "#{1 => 1}"
+right = "#{1 => 2}"
+
+[[input]]
+description = "map: empty maps equal"
+left = "#{}"
+right = "#{}"
+
+[[input]]
+description = "map: insertion order irrelevant (literals normalize)"
+left = "#{1 => a, 2 => b}"
+right = "#{2 => b, 1 => a}"
+
+[[input]]
+description = "map: exact key order -- integer key < float key of equal value"
+left = "#{1 => a}"
+right = "#{1.0 => a}"
+
+# ---------------------------------------------------------------------------
+# Bitstrings / binaries: byte-by-byte, then bit length
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "binary: byte order"
+left = "<<1, 2>>"
+right = "<<1, 3>>"
+
+[[input]]
+description = "binary: shorter prefix is less"
+left = "<<1>>"
+right = "<<1, 0>>"
+
+[[input]]
+description = "bitstring: 8 bits < 9 bits (same leading byte)"
+left = "<<1:8>>"
+right = "<<1:8, 1:1>>"
+
+[[input]]
+description = "bitstring: trailing bit 0 < 1"
+left = "<<0:1>>"
+right = "<<1:1>>"
+
+[[input]]
+description = "binary: equal binaries"
+left = "<<\"abc\">>"
+right = "<<\"abc\">>"
+
+[[input]]
+description = "binary: empty binary < non-empty"
+left = "<<>>"
+right = "<<0>>"
