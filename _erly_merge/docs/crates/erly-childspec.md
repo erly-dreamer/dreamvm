@@ -251,11 +251,11 @@ matched as a child list).
   only single-var `c_let` bindings (the form `init/1` uses); a multi-var
   let leaves the bound vars unresolved (`Resolved::Unknown` for the
   matched field, `Completeness::Partial` for the branch). The fallback is
-  safe (no fabrication, no panic) but the walker is incomplete for the
-  shape. In-domain for a cerl walker with no engineering blocker; the
-  low frequency in supervisor `init/1` is why the single-var path came
-  first. The fix is an `env` extension loop over the var list paired
-  with destructuring the arg shape.
+  safe (no fabrication, no panic). Multi-var lets are outside the
+  supervisor `init/1` input shape, so the gap does not affect this
+  crate's domain. The fix (an `env` extension loop over the var list
+  paired with destructuring the arg shape) is straightforward if a
+  module ever surfaces the shape.
 
 ## Definition of done for v0.1
 
@@ -313,8 +313,7 @@ total over the typed tree.
   environment at each level. In practice sub-microsecond per module.
 - Benchmarks: not earned (cold path). Extraction is one-shot per module
   and structural; the dominant cost is `erly-core-erlang` decode upstream,
-  not the walker. If a workload surfaces where per-module extraction
-  becomes hot, reconsider.
+  not the walker.
 
 ## Test strategy
 
