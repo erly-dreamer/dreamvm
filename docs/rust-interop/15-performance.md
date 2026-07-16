@@ -203,10 +203,12 @@ application semantics, and neither measures a typed native service. See
 ## Offload work that cannot stay on a scheduler
 
 A dirty BIF created with `schedule = "dirty_cpu"` or `"dirty_io"` uses owned
-arguments and accepts a `CancelToken`. In the normal multi-threaded runtime it
-hands work to Tokio's blocking pool and returns a trap so the BEAM process can
-yield. The handoff has a fixed cost, so it is a poor trade for tiny work even
-when it is required for responsiveness at larger sizes.
+arguments and accepts a `CancelToken`. Under a scheduler slot it always hands
+work to another thread and returns a trap so the BEAM process can yield. Tokio
+runtimes use their blocking pool; a scheduler without a Tokio handle uses a
+standard worker and pollable result channel. The handoff has a fixed cost, so
+it is a poor trade for tiny work even when it is required for responsiveness at
+larger sizes.
 
 Check cancellation at natural chunk boundaries. Checking on every primitive
 operation may cost more than the useful work; checking only after a multi-second
@@ -223,12 +225,12 @@ Its crossover is a property of that machine, Tokio runtime, and synthetic loop.
 Use it to detect regressions and to shape an application benchmark, not to set a
 universal byte or iteration threshold.
 
-Dirty scheduling has a synchronous fallback when no Tokio runtime is available,
-when DREAM is driven by its current-thread embedded mode, or when the wrapper is
-called outside a scheduler slot. A dirty annotation therefore does not make an
-unbounded synchronous implementation safe. For long-lived async or blocking
-work, an async or thread process home is often clearer than repeated dirty BIF
-calls.
+Only a direct wrapper call outside a scheduler slot runs the dirty body
+synchronously; that path has no scheduler that could resume a trap. Attributed
+calls trap in current-thread and no-runtime VM drives as well as in the
+multithreaded runtime. Dirty work still consumes a worker until it completes or
+cooperatively observes cancellation. For long-lived async or blocking work, an
+async or thread process home is often clearer than repeated dirty BIF calls.
 
 See [Environment and suspension](03-env-and-suspend.md) for traps, cancellation,
 and the scheduler-safety rules.

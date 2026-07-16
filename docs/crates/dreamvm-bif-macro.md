@@ -141,13 +141,20 @@ protocol type. Borrowed returns are rejected for the same reason. A typed
 result is encoded on the blocking worker, then its term is detached before the
 scheduler receives it. This preserves the owned buffer handoff and keeps VM
 heap borrows out of the cross-thread path.
-On a multithreaded Tokio runtime under an attributed scheduler slot, the shim
-runs the body with `spawn_blocking` and returns `NativeOutcome::Trap`. Dropping
-the trap cancels the token. In drive modes without a usable blocking pool, the
-shim runs the body inline with a never-cancelled token.
+Under an attributed scheduler slot, the shim always returns
+`NativeOutcome::Trap` before the body runs. A Tokio-backed scheduler uses
+`spawn_blocking` for both multithreaded and current-thread runtimes. A scheduler
+without a Tokio handle uses a named standard worker thread and a pollable
+oneshot result. Dropping either trap cancels the token. If the fallback worker
+cannot be created, the BIF raises `error:system_limit`.
 
-`dirty_cpu` and `dirty_io` currently use the same tracked blocking pool. Their
-different names do not select different executors today.
+A direct shim call outside a scheduler slot remains synchronous because there
+is no scheduler to retain and resume a trap. It receives a never-cancelled
+token. This form is useful for focused unit tests, but does not weaken the
+attributed scheduler contract.
+
+`dirty_cpu` and `dirty_io` currently use the same tracked worker mechanism.
+Their different names do not select different executors today.
 
 ### Trapping and higher-order BIFs
 
@@ -213,10 +220,10 @@ After charging, a decode failure records `error:badarg` and returns
 path. A panic caught by a fast wrapper becomes `error:rust_panic`; the payload
 is not included in the exception reason.
 
-Registry shims do not themselves charge reductions or catch panics. Their
-registry and dispatch layer owns accounting around the full call. An offloaded
-dirty body reports a task panic as `error:rust_panic`; the inline dirty fallback
-invokes the body directly.
+Registry shims do not themselves charge reductions. Their registry and
+dispatch layer owns accounting around the full call. A dirty worker reports a
+panic as `error:rust_panic`; a direct off-slot dirty call invokes the body
+synchronously like an ordinary Rust call.
 
 The cost expression language accepts `len(argN)`, `+`, `-`, `*`, `/`, and
 parentheses. Arguments are one-indexed. `len` counts list cells, binary bytes,

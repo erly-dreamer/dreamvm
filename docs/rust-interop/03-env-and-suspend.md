@@ -114,10 +114,12 @@ before handing the detached term back to the scheduler. Cancellation is
 cooperative: long operations should check the supplied `CancelToken` at useful
 boundaries.
 
-Dirty scheduling is not a promise that another thread always exists. Without a
-Tokio runtime, under DREAM's current-thread embedded driver, or outside a
-scheduler slot, the generated wrapper runs the body inline. Code still needs a
-bounded synchronous path in those modes.
+An attributed scheduler call always hands the body to another thread and
+returns a cancellable trap. Tokio-backed schedulers use their blocking pool for
+both runtime flavors. A scheduler without a Tokio handle uses a standard worker
+thread and a pollable result channel; failure to create that worker raises
+`error:system_limit`. A direct shim call outside a scheduler slot remains
+synchronous because no scheduler can resume a trap.
 
 First-party BIF code can also produce a trap with the lower-level helpers. The
 future must be `Send + 'static`, and polling it must not block. Move blocking
