@@ -10,6 +10,26 @@ not keep resolved items.
 
 ## Missing runtime mechanisms
 
+### Minimal multi-scheduler shutdown cannot signal a migrated master
+
+The embedded shutdown liveness check observes application masters through the
+VM-wide live-pid set, so a master on a sibling scheduler keeps the bounded
+drain open. The deliberately minimal fallback used when no OTP application
+controller is running still delivers `exit(Master, shutdown)` by mutating the
+driving scheduler's local process table. A fallback master that has migrated to
+a sibling therefore remains live but never receives that signal.
+
+The ordinary OTP boot does not use this fallback: its system-process
+application controller is migration-pinned and performs the ordered master
+shutdown itself. Before a controller-free BEAM runtime can combine managed
+application rows with more than one embedded scheduler, the fallback must
+either route the exit through the cross-scheduler signal path or make its
+managed masters explicitly scheduler-bound. Close this issue with a committed
+BEAM fixture whose parked fallback master migrates, receives the shutdown exit,
+and is reaped by the bounded drain.
+
+Owner: embedded scheduler topology and graceful shutdown.
+
 ### `os_mon` needs its observable services
 
 DREAM currently starts `os_mon_sup` with no children and intercepts supported

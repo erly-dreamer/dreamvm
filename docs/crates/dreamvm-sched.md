@@ -486,7 +486,9 @@ stop signals and replies flow, and joins scheduler threads only after the
 managed application tree exits or the bounded drain reaches its deadline. The
 scheduler reports `NodeTerminated` when application-controller policy takes the
 node down. A direct hook and master-signal path remains only for deliberately
-minimal runtimes without an application controller.
+minimal runtimes without an application controller. The primary shutdown
+driver checks application-master liveness through the VM-wide live-pid set, so
+a master migrating to a sibling cannot make an idle primary look finished.
 
 Process exit cleanup is not optional, including during shutdown. It propagates
 links and monitors, unregisters names, clears migration state, cancels traps and

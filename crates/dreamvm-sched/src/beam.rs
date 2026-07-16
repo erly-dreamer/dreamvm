@@ -2623,7 +2623,10 @@ impl Scheduler {
             || self
                 .running_application_masters()
                 .iter()
-                .any(|pid| self.kernel.table.contains(pid))
+                .any(|pid| {
+                    self.kernel.table.contains(pid)
+                        || self.kernel.table.is_alive_observed(pid)
+                })
     }
 
     /// Snapshot application master pids from OTP's live `ac_tab`.
