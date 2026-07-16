@@ -43,8 +43,10 @@ differential-oracle discipline applies. The oracle compares our
 parsed output against fields extracted from
 `crashdump_viewer:start_link/1` for a corpus of real crash dumps
 generated with `mise.toml`-pinned OTP. Round-trip is *not* a
-property: this is a read-only crate (rendering crash dumps is
-out of domain).
+property of this crate alone: text-format rendering is out of
+domain (lives in `erly-crashdump-encode`), though the
+`CrashDumpBuilder` producer-side door lets a live VM assemble the
+value model the encoder consumes.
 
 ## Scope
 
@@ -680,10 +682,13 @@ the header.
 
 ### Out of domain
 
-- **Writing crash dumps.** This is a read-only crate. The
-  emulator emits dumps; we read them. Synthetic dump generation
-  for testing lives in the test fixtures, not the crate's
-  public surface.
+- **Text-format rendering of crash dumps.** The crate reads
+  the OTP text format and ships a `CrashDumpBuilder` for
+  constructing `CrashDump` values in memory (the producer-side
+  door for `erly-crashdump-encode`). It does not render the
+  text format itself; that is `erly-crashdump-encode`'s domain.
+  The split keeps the reader's parsing surface separate from
+  the encoder's rendering surface while sharing the value model.
 - **Live runtime introspection.** The crate parses files;
   it does not connect to live nodes. Runtime introspection
   is `erly-cluster`'s domain.
@@ -692,7 +697,10 @@ the header.
   render their own.
 - **Crashdump diff.** A `diff_dumps(left, right)` analogue to
   `erly-beam-diff` is plausible but lives in a future separate
-  crate. Lands when a real diff-caller surfaces the need.
+  crate. Out-of-domain: diff is a comparison concern built on
+  top of two parsed values, not a parsing concern; a focused
+  `erly-crashdump-diff` sibling is the right shape if the need
+  arises.
 - **Salsa, async runtimes, logging.** Sans-io per ADR 0002.
 
 ### Deferred (with engineering reason)
@@ -700,11 +708,13 @@ the header.
 - **Hash-table / index-table internal counts.** `=hash_table:Name`
   and `=index_table:Name` carry emulator-internal hash bucket
   fill rates. v0.1 surfaces them via the section index; typed
-  projection is deferred. *Engineering reason:* the bucket-fill
-  semantics are emulator-internal implementation details with
-  no OTP-side accessor to differential-test against; modelling
-  the fields without a caller to validate the shape risks
-  encoding the emulator's private invariants incorrectly.
+  projection is deferred. *Engineering reason:* `crashdump_viewer`
+  has no accessor that extracts these fields, so there is no
+  OTP-side oracle to differential-test a typed projection
+  against. Modelling the bucket-fill semantics from the text
+  alone risks encoding the emulator's private invariants
+  incorrectly with no oracle to catch the drift; the section
+  index gives callers the raw bytes to post-process.
 - **Per-term differential oracle.** The differential oracle
   validates section counts (heap entries, message counts,
   dictionary counts, etc.) but not the per-term decoded shape.
@@ -713,8 +723,8 @@ the header.
   fuller per-value differential against `crashdump_viewer.erl`'s
   `expand_proc_heap_dump` paths is engineering-bounded: it
   needs a probe that emits stable resolved-value digests, which
-  is its own focused chunk. Lands when a caller surfaces a
-  case the constructed-input tests miss.
+  is its own focused chunk. Lands when the constructed-input
+  tests are shown to miss a shape that reaches production.
 - **Older-than-OTP-26 dumps.** v0.1 targets OTP 26+ crash dump
   format. Older OTP versions emit subtly different fields;
   back-compat is deferred. *Engineering reason:* multi-toolchain
