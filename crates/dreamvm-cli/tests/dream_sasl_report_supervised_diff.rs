@@ -1,71 +1,31 @@
-//! Keystone K-B / KA-2 differential test: SASL reports + the legacy
-//! `error_logger` report shapes route through the SUPERVISED logger.
+//! Differential coverage for SASL and legacy `error_logger` reports.
 //!
-//! ## What this pins
+//! `dreamvm daemon --start sasl` starts the kernel logger before SASL. OTP's
+//! `proc_lib`, `supervisor`, and `error_logger` code then sends reports through
+//! that supervised logger to `logger_std_h`. These tests compare DREAM with the
+//! pinned OTP runtime at three boundaries:
 //!
-//! KA-1 made the supervised logger tree live on the AC-driven daemon boot
-//! (`logger` / `logger_sup` / `logger_std_h` are real `kernel_sup`-rooted
-//! pids). KA-2 is the activation proof: when the `sasl` application is started
-//! through the daemon's `run_start_apps` path (`dreamvm daemon --start sasl`,
-//! which `application:ensure_all_started(sasl)`s and brings kernel up first),
-//! the SASL report family and the legacy `error_logger` reports flow through
-//! that live, supervised mechanism and render OTP-faithfully.
+//! - legacy error, process crash, and supervisor report markers;
+//! - the SASL handler installed by `logger_sasl_compatible`; and
+//! - the complete `started` field set in a supervisor progress report.
 //!
-//! In OTP these reports are NOT a BIF surface: `proc_lib`'s crash report and
-//! `supervisor`'s child-terminated report (and `error_logger:error_report/1`)
-//! call `logger:log/3`, which the `logger` server (the supervised event
-//! mechanism, `logger_sup` + `logger_handler_watcher`) routes to the default
-//! `logger_std_h` handler. The handler renders the `legacy_header` shapes
-//! `=CRASH REPORT==`, `=SUPERVISOR REPORT==`, `=ERROR REPORT==`. DREAM runs
-//! OTP's own `proc_lib` / `supervisor` / `logger` / `logger_std_h` `.beam`
-//! code, so the rendering is byte-faithful by construction; this test guards
-//! the *wiring* -- that `--start sasl` on the daemon boot path activates it.
+//! The first comparison uses stable headers and reason lines rather than the
+//! complete output because pids, timestamps, heap sizes, stack sizes, and
+//! reduction counts differ between runs. The probes also avoid multi-key map
+//! rendering, whose iteration order is not stable enough for this assertion.
 //!
-//! ## The genuinely SASL-gated facet
+//! Handler installation is separate from report rendering. A plain kernel's
+//! default handler can render reports in the `[otp, sasl]` domain. With
+//! `-kernel logger_sasl_compatible true`, `sasl:start/2` additionally calls
+//! `sasl:add_sasl_logger/2` and registers a `logger_std_h` handler named
+//! `sasl`. The handler comparison checks its id, module, and sorted filter
+//! names while excluding functions and configuration maps.
 //!
-//! The report *rendering* above routes through the supervised DEFAULT handler
-//! even on a plain kernel (proc_lib/supervisor reports carry
-//! `domain => [otp,sasl]`, which the default handler logs). The behaviour that
-//! is genuinely SASL-specific is `sasl:start/2` installing its OWN supervised
-//! handler: under `-kernel logger_sasl_compatible true`,
-//! `sasl:add_sasl_logger/2` (`lib/sasl/src/sasl.erl:141`) calls
-//! `logger:add_handler(sasl, logger_std_h, #{... filters => [remote_gl,
-//! sasl_domain] ...})`, attaching a handler to the live supervised `logger`
-//! mechanism. The second assertion below proves DREAM's `--start sasl` daemon
-//! path runs that attach faithfully (`sasl` is a handler id; module is
-//! `logger_std_h`; the order-stable single-name filter set matches OTP). Pids,
-//! formatter config maps, and the `config => #{type => _}` map are excluded --
-//! the map-order landmine -- so only the order-stable filter NAMES are diffed.
-//!
-//! ## Why a daemon boot (not the harness / escript)
-//!
-//! KA-2's contract is specifically the daemon `run_start_apps` path: the
-//! `sasl` app `ensure_all_started`s and its reports attach to the supervised
-//! `logger` event manager brought up by the AC-driven kernel boot. The
-//! `dreamvm-test-harness` does not boot that tree; an inline-`ensure_all_started`
-//! escript does not exercise the daemon's app-start path. So both reference and
-//! candidate boot the full VM: OTP via `erl -boot start_sasl`, DREAM via
-//! `dreamvm daemon --start sasl`.
-//!
-//! ## Single-key reports (LANDMINE)
-//!
-//! Map-iteration order in report formatting is a known non-chaseable
-//! divergence, so every report probe here is SINGLE-KEY: the legacy
-//! `error_report` carries one tuple, and the crash/supervisor reports are
-//! matched on load-bearing, order-stable lines (the report header + the crash
-//! reason atom), never on a multi-key map render.
-//!
-//! ## Differential, not golden
-//!
-//! Pids, timestamps, `heap_size` / `stack_size` / `reductions` are
-//! non-deterministic per VM, so we assert the structural, order-stable report
-//! markers both VMs emit, not a byte diff of the whole stream.
-//!
-//! ## Skipped when the pinned toolchain is absent
-//!
-//! `mise install` provisions OTP 29.0.1 (kernel/sasl `.beam` on the code path
-//! and `erlc` to compile the supervisor probe). When either is missing the
-//! test prints a skip notice and returns cleanly.
+//! The full daemon boot matters: the test harness and an inline
+//! `ensure_all_started` call do not exercise the CLI's application-start path.
+//! The reference uses `erl -boot start_sasl`; DREAM uses
+//! `dreamvm daemon --start sasl`. Run `mise install` to provide the pinned OTP
+//! runtime and `erlc` used by the probes.
 
 mod support;
 
@@ -117,12 +77,12 @@ fn compile_probe(erlc: &Path, dir: &Path) {
         .arg(dir)
         .arg(&src)
         .status()
-        .expect("spawn erlc for the KA-2 supervisor probe");
+        .expect("spawn erlc for the supervisor report probe");
     assert!(status.success(), "erlc failed for ka2_sup_probe");
 }
 
 /// The supervisor probe. `go/0`:
-///  1. emits a SINGLE-KEY legacy `error_logger:error_report/1`,
+///  1. emits a single-key legacy `error_logger:error_report/1`,
 ///  2. starts a one-for-one supervisor whose only child crashes with
 ///     `error(ka2_boom)` straight after `init_ack` -- producing the SASL
 ///     `=CRASH REPORT==` (proc_lib) + `=SUPERVISOR REPORT==` (supervisor)
@@ -154,8 +114,7 @@ child_start() ->
         [fun() -> proc_lib:init_ack({ok, self()}), error(ka2_boom) end, []]).
 "#;
 
-/// The OTP-faithful report markers a correct SASL+logger wiring must emit, in
-/// terms of order-stable, single-key, non-pid lines.
+/// Stable report markers emitted by the SASL and logger path.
 struct ReportMarkers {
     /// `=ERROR REPORT==` rendered by the default handler from the legacy
     /// `error_logger:error_report/1`, carrying the single key/value tuple.
@@ -169,9 +128,7 @@ struct ReportMarkers {
     supervisor_context: bool,
 }
 
-/// Scan combined VM output for the order-stable report markers. We match
-/// load-bearing header + reason lines, never a multi-key map render (the
-/// map-order landmine).
+/// Scan combined VM output for order-stable header and reason lines.
 fn scan_markers(out: &str) -> ReportMarkers {
     ReportMarkers {
         legacy_error_report: out.contains("=ERROR REPORT===="),
@@ -192,8 +149,7 @@ fn combine(out: &std::process::Output) -> String {
     )
 }
 
-/// KA-2: SASL + legacy error_logger reports route through the supervised
-/// logger on the daemon boot path, OTP-faithfully.
+/// SASL and legacy reports use the same supervised logger path as OTP.
 #[test]
 fn dream_sasl_reports_route_through_supervised_logger_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
@@ -204,7 +160,7 @@ fn dream_sasl_reports_route_through_supervised_logger_like_otp() {
         return;
     };
     let Some(erlc) = erlc_path(&otp_root) else {
-        eprintln!("skip: KA-2 SASL report diff requires erlc from the pinned OTP install");
+        eprintln!("skip: SASL report differential requires erlc from the pinned OTP install");
         return;
     };
     let ebins = collect_otp_ebin_dirs(&otp_root);
@@ -219,8 +175,7 @@ fn dream_sasl_reports_route_through_supervised_logger_like_otp() {
 
     let probe_eval = "ka2_sup_probe:go(), halt().";
 
-    // --- OTP reference: erl -boot start_sasl (starts sasl through the real
-    //     boot script, which brings kernel + the supervised logger up first).
+    // OTP starts SASL through the boot script, after the kernel logger.
     let mut otp_cmd = Command::new(otp_root.join("bin/erl"));
     otp_cmd.arg("-boot").arg("start_sasl");
     for ebin in &ebins {
@@ -252,9 +207,8 @@ fn dream_sasl_reports_route_through_supervised_logger_like_otp() {
         "OTP oracle drifted: no =SUPERVISOR REPORT== with errorContext: child_terminated\n{otp_text}"
     );
 
-    // --- DREAM: dreamvm daemon --start sasl (run_start_apps ->
-    //     ensure_all_started(sasl) brings kernel + the supervised logger up,
-    //     then sasl). The trailing erl-flags carry the code path + the probe.
+    // DREAM follows the CLI application-start path. The trailing Erlang flags
+    // add the OTP code path and the compiled probe.
     let mut dream_cmd = Command::new(dream_bin());
     dream_cmd
         .arg("daemon")
@@ -280,9 +234,7 @@ fn dream_sasl_reports_route_through_supervised_logger_like_otp() {
     let dream_text = combine(&dream_out);
     let dream = scan_markers(&dream_text);
 
-    let _ = std::fs::remove_dir_all(&probe_dir);
-
-    // --- Diff the load-bearing report markers --------------------------------
+    // Compare stable report markers rather than nondeterministic full output.
     assert!(
         dream.legacy_error_report && dream.legacy_single_key,
         "DREAM did not route error_logger:error_report/1 through the supervised \
@@ -311,13 +263,7 @@ fn line_value<'a>(out: &'a str, key: &str) -> Option<&'a str> {
         .map(str::trim)
 }
 
-/// KA-2 (genuinely SASL-gated facet): under `-kernel logger_sasl_compatible
-/// true`, starting `sasl` on the daemon path attaches SASL's own handler to
-/// the live supervised `logger` mechanism, faithfully to OTP.
-///
-/// This is the assertion that distinguishes "the supervised logger renders
-/// otp/sasl-domain reports" (true on a plain kernel too) from "the `sasl` app
-/// installed its handler on the supervised logger" -- the activation KA-2 owns.
+/// Compatibility mode installs the same supervised SASL handler as OTP.
 #[test]
 fn dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
@@ -334,10 +280,8 @@ fn dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp() {
         otp_root.display()
     );
 
-    // The probe reads the supervised `sasl` handler's load-bearing, order-stable
-    // observables -- handler-id membership, module, and the SORTED filter NAMES
-    // (never the filter funs or the type/formatter maps -- the map-order
-    // landmine). Each on its own `KEY=...` line for a robust line scan.
+    // Compare stable handler properties. Functions and configuration maps are
+    // deliberately excluded, and filter names are sorted before printing.
     let probe_eval = "\
         io:format(\"SASL_HID=~p~n\",[lists:member(sasl,logger:get_handler_ids())]), \
         {ok,C}=logger:get_handler_config(sasl), \
@@ -345,7 +289,7 @@ fn dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp() {
         io:format(\"SASL_FILTNAMES=~p~n\",[lists:sort([Id||{Id,_}<-maps:get(filters,C)])]), \
         halt().";
 
-    // --- OTP reference: erl -boot start_sasl -kernel logger_sasl_compatible true
+    // OTP reference.
     let mut otp_cmd = Command::new(otp_root.join("bin/erl"));
     otp_cmd
         .arg("-boot")
@@ -382,7 +326,7 @@ fn dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp() {
         "OTP oracle drifted: sasl handler module must be logger_std_h\n{otp_text}"
     );
 
-    // --- DREAM: dreamvm daemon --start sasl -kernel logger_sasl_compatible true
+    // DREAM candidate.
     let mut dream_cmd = Command::new(dream_bin());
     dream_cmd
         .arg("daemon")
@@ -433,11 +377,11 @@ fn dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp() {
     );
 }
 
-/// A second supervisor probe that produces a CLEAN `=PROGRESS REPORT==` (no
-/// crash): a permanent child that starts and stays alive. `supervisor:report_progress/2`
-/// renders the full `started: [...]` field set the SASL handler must match
-/// byte-for-byte (pid, id, mfargs, restart_type, significant, shutdown,
-/// child_type). The child sleeps then halts the node so the test does not hang.
+/// A supervisor probe that produces a progress report without crashing.
+///
+/// `supervisor:report_progress/2` renders the complete `started: [...]` field
+/// set. The child sleeps and then halts the node so the test cannot wait
+/// indefinitely.
 const PROGRESS_PROBE_SRC: &str = r#"-module(ka2_progress_probe).
 -behaviour(supervisor).
 -export([go/0, init/1, child_start/0]).
@@ -538,17 +482,11 @@ fn extract_started_block(text: &str, sup: &str) -> Option<String> {
     None
 }
 
-/// KA-2 (formatting fidelity): the `=PROGRESS REPORT==` `started:` child report
-/// the SASL/supervised-logger handler renders on a supervisor child start must
-/// match OTP's field set byte-for-byte (order included), not just emit the
-/// header marker. This pins the "exact sasl-handler formatting across report
-/// types" facet for the progress-report shape -- the richest field set
-/// (pid/id/mfargs/restart_type/significant/shutdown/child_type).
+/// A supervisor progress report matches OTP's complete ordered field set.
 ///
 /// Progress reports are `info`-level; the default handler logs `notice`+ unless
 /// the primary level is lowered, so both VMs boot with `-kernel logger_level
-/// info` to surface them (the load-bearing knob a SASL user sets to see
-/// progress).
+/// info` to surface them.
 #[test]
 fn dream_supervisor_progress_report_field_set_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
@@ -559,7 +497,7 @@ fn dream_supervisor_progress_report_field_set_matches_otp() {
         return;
     };
     let Some(erlc) = erlc_path(&otp_root) else {
-        eprintln!("skip: KA-2 progress-report diff requires erlc from the pinned OTP install");
+        eprintln!("skip: progress-report differential requires erlc from the pinned OTP install");
         return;
     };
     let ebins = collect_otp_ebin_dirs(&otp_root);
@@ -573,7 +511,7 @@ fn dream_supervisor_progress_report_field_set_matches_otp() {
     compile_module(&erlc, &probe_dir, "ka2_progress_probe", PROGRESS_PROBE_SRC);
     let probe_eval = "ka2_progress_probe:go().";
 
-    // --- OTP reference: erl -boot start_sasl -kernel logger_level info -------
+    // OTP reference.
     let mut otp_cmd = Command::new(otp_root.join("bin/erl"));
     otp_cmd
         .arg("-boot")
@@ -614,7 +552,7 @@ fn dream_supervisor_progress_report_field_set_matches_otp() {
         );
     }
 
-    // --- DREAM: dreamvm daemon --start sasl -kernel logger_level info ----------
+    // DREAM candidate.
     let mut dream_cmd = Command::new(dream_bin());
     dream_cmd
         .arg("daemon")
@@ -635,8 +573,7 @@ fn dream_supervisor_progress_report_field_set_matches_otp() {
         .arg("-noshell")
         .arg("-eval")
         .arg(probe_eval)
-        // Quiet DREAM's own tracing-subscriber diagnostic mirror so the
-        // OTP-faithful report stream stands alone.
+        // Keep DREAM's diagnostic mirror out of the report stream.
         .env("DREAM_LOG", "error")
         .output()
         .expect("spawn dreamvm daemon --start sasl (logger_level info)");
@@ -648,11 +585,9 @@ fn dream_supervisor_progress_report_field_set_matches_otp() {
         )
     });
 
-    let _ = std::fs::remove_dir_all(&probe_dir);
-
     assert_eq!(
         dream_block, otp_block,
         "DREAM's =PROGRESS REPORT== `started:` field set diverges from OTP \
-         (byte-faithful field set + order).\nDREAM block:\n{dream_block}\n---\nOTP block:\n{otp_block}"
+         (field set or order).\nDREAM block:\n{dream_block}\n---\nOTP block:\n{otp_block}"
     );
 }
