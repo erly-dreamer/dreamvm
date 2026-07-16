@@ -53,15 +53,24 @@ and `BranchKind` are `Clone + Copy` in `erly-erl-rewrite`).
 
 ## Out of scope
 
+### Out of domain
+
 - **Session configuration** (`CoverConfig`, `AnchorPolicy`, `ModuleFilter`).
   Those are live-session construction concerns and stay in
   `erly-cover-blocking`. Only the *output* model lives here.
 - **The on-disk `.coverdata` shape** (`CoverData`, `Bump`). That is
   `erly-cover`'s domain: a different representation of coverage (file
   bumps, with source paths) that renderers normalise alongside the snapshot.
-- **Serialization.** No `serde` derive at v0.1; no caller needs to
-  serialize the snapshot model yet (the renderers consume it in-process).
-  Add behind an optional feature per ADR 0014 when a caller surfaces.
+
+### Deferred (speculative ergonomics)
+
+- **Serialization.** No `serde` derive at v0.1. Speculative ergonomics
+  per the scope-and-completeness framework: a serde feature on a pure
+  data-model crate is sugar layered on an already-complete surface, not
+  a domain-completeness gap. The current live producers and test
+  consumers work with the model in-process. An optional `serde` feature
+  per ADR 0014 lands when a renderer or analyzer needs to persist or
+  transmit the model across a process boundary.
 
 ## Definition of done for v0.1
 
