@@ -209,19 +209,23 @@ Notes:
 ### Deferred (with engineering reason)
 
 - **Gleam primitive rendering specialisation** (Pid, Port, Ref, atom, map,
-  list, tuple). Gleam has no widely-established runtime shell convention for
-  these types at time of writing; no Gleam-focused caller has surfaced a
-  requirement. Deferred until a Gleam-focused tool caller surfaces; at that
-  point the enum is amended and the rendering matrix updated. v0.1 ships
-  Erlang-form fallbacks for Gleam primitives rather than returning `None` /
-  an error, which would impose an unnecessary match on all callers.
+  list, tuple). Gleam has no widely-established runtime shell convention
+  for these types at time of writing. *Engineering reason:* the blocker
+  is the absence of a Gleam convention to render against, not the
+  absence of a caller. If Gleam establishes primitive-rendering
+  conventions (via a REPL, a debugger, or a tooling standard), the
+  `Gleam` variant is amended and the rendering matrix updated. v0.1
+  ships Erlang-form fallbacks for Gleam primitives rather than returning
+  `None` / an error, which would impose an unnecessary match on all
+  callers.
 - **Differential oracle** (`cargo xtask gen-dialect-oracle`). The Erlang and
   Elixir dialects' pid and MFA renderings can be oracle-tested against OTP-
   shell output and `iex inspect/1` respectively, following ADR 0008 /
-  ADR 0021. Deferred to v0.2: at v0.1 hand-curated test cases against known
-  OTP shell and iex output are the test discipline. The oracle defers on an
-  engineering reason (xtask subcommand + probe escript for dialect output not
-  yet authored), not a coverage gap in the rendering spec.
+  ADR 0021. *Engineering reason:* the xtask subcommand + probe escript for
+  dialect output are not yet authored. The hand-curated test cases against
+  known OTP shell and iex output are the v0.1 test discipline; the oracle
+  is a test-discipline enhancement (automated regression coverage against
+  live OTP output), not a coverage gap in the rendering spec.
 
 ## Definition of done for v0.1
 
