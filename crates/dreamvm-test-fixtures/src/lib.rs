@@ -1086,7 +1086,8 @@ static GE_SUP_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/ge_sup_driver.bea
 // and that Phoenix LiveDashboard's os_mon_callback/0 MFA sequence
 // (cpu_sup:util/1, disksup:get_disk_data/0, cpu_sup:avg1..15/0, nprocs/0,
 // memsup:get_system_memory_data/0) returns the expected data shapes through the
-// `try_intercept_os_mon` dispatch intercept.
+// registered native services. It also checks public/direct cache identity and
+// per-caller CPU monitor cleanup.
 //
 // Used by crates/dreamvm/tests/os_mon_callback_probe.rs.
 // Source: sources/os_mon_callback_probe.erl.

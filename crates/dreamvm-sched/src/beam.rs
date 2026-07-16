@@ -2525,6 +2525,14 @@ impl Scheduler {
         self.park_for_io(max_wait_ms);
     }
 
+    /// Whether a host-effect sender can still wake this scheduler.
+    ///
+    /// Boot-time controllers use this to distinguish a drained local run queue
+    /// from quiescence while a hosted service may still be preparing a reply.
+    pub(crate) fn hosted_ingress_may_complete(&self) -> bool {
+        self.kernel.external_ingress_is_active() && !self.kernel.rust_hosts_is_empty()
+    }
+
     /// Read the runtime scheduler count (`+S`) -- the value
     /// `erlang:system_info(schedulers)` reports. Source of truth for tests that
     /// assert the R6 flip set the count.

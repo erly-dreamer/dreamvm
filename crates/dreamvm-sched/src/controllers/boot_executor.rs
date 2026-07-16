@@ -902,6 +902,21 @@ fn drive_until_exit(
                     retry_sleep_ms_total += park_idle(1);
                     continue;
                 }
+                // A hosted Rust service receives its mailbox message on a
+                // Tokio task and queues the reply through host ingress. The
+                // local run queue can therefore drain while the boot driver is
+                // legitimately waiting for that callback. Park on the same
+                // ingress notify as the main run loop, then poll `run_one`
+                // again so the queued reply is applied before timers or wedge
+                // detection take over.
+                if scheduler.hosted_ingress_may_complete() {
+                    if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
+                        return DriveOutcome::Wedged(scheduler.render_process_snapshot());
+                    }
+                    scheduler.park_for_io_public(1);
+                    retry_sleep_ms_total += 1;
+                    continue;
+                }
                 // A sibling scheduler may still be computing while this run
                 // queue is empty and the target waits for its result. Wait on
                 // the cross-scheduler path before considering local traps,

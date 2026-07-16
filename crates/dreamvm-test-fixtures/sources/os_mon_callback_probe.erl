@@ -84,11 +84,14 @@ run() ->
     ok = check_child(Children, memsup),
     ok = check_child(Children, disksup),
 
-    %% The worker protocols are useful to OTP tooling beyond the public wrapper
-    %% modules. Disk and memory reads are cached between collection ticks.
+    %% The public OTP modules are ordinary clients of the registered workers.
+    %% Direct and public reads therefore observe the same cached sample between
+    %% collection ticks.
     DirectDisk = gen_server:call(disksup, get_disk_data),
     DirectDisk = gen_server:call(disksup, get_disk_data),
-    {_, _, _} = gen_server:call(memsup, get_memory_data),
+    DirectDisk = disksup:get_disk_data(),
+    DirectMem = gen_server:call(memsup, get_memory_data),
+    DirectMem = memsup:get_memory_data(),
     180000 = gen_server:call(memsup, get_check_interval),
     9000 = gen_server:call(disksup, get_check_interval),
     DirectAvg1 = gen_server:call(cpu_sup, "1"),
@@ -104,6 +107,32 @@ run() ->
     true = is_list(CpuPerCore),
     true = (length(CpuPerCore) >= 1),
     ok = check_per_core(CpuPerCore),
+
+    %% cpu_sup keeps a utilization baseline per caller and monitors that caller
+    %% so the baseline is removed when it exits. This uses the ordinary BEAM
+    %% monitor protocol, including when caller and worker live on different
+    %% local schedulers.
+    Parent = self(),
+    CpuCaller = spawn(fun() ->
+        _ = cpu_sup:util(),
+        Parent ! {cpu_sampled, self()},
+        receive stop -> ok end
+    end),
+    receive
+        {cpu_sampled, CpuCaller} -> ok
+    after 1000 ->
+        exit(cpu_sample_timeout)
+    end,
+    {monitors, CpuMonitors} = process_info(CpuSup, monitors),
+    true = lists:member({process, CpuCaller}, CpuMonitors),
+    CpuCallerMonitor = monitor(process, CpuCaller),
+    CpuCaller ! stop,
+    receive
+        {'DOWN', CpuCallerMonitor, process, CpuCaller, normal} -> ok
+    after 1000 ->
+        exit(cpu_caller_down_timeout)
+    end,
+    ok = wait_for_no_process_monitor(CpuSup, CpuCaller, 100),
 
     %% disksup:get_disk_data() -- non-empty list of {Id, KiBTotal, Capacity}.
     Disk = disksup:get_disk_data(),
@@ -133,18 +162,15 @@ run() ->
 
     %% ----- Step 3: the remaining public-API getters PromEx / monitoring -----
     %% These are not on the LiveDashboard hot path but are part of the os_mon
-    %% public surface; they go through the SAME dispatch intercept and must
-    %% return OTP-faithful shapes (verified against the live OTP 29.0.1 oracle).
+    %% public surface; they call the same workers as the direct protocol and
+    %% must return OTP-faithful shapes (verified against the live OTP oracle).
 
     %% memsup:get_memory_data/0 -> {Total, Allocated, {WorstPid, Bytes}}. On the
-    %% real interp path DREAM runs the scheduler's process-table scan for the
-    %% largest-memory process (matching OTP's memsup.erl get_worst_memory_user/0
-    %% -> process_info(Pid, memory)), so Worst is the {Pid, Bytes} pair -- the
-    %% same shape OTP's default config returns. (The bare BifTable-dispatch path,
-    %% which has no process table, still yields the atom `undefined`; that
-    %% fallback is pinned by the os_mon_dispatch unit test.) Exact WorstPid/Bytes
-    %% are nondeterministic, so we pin SHAPE + invariant ranges.
-    {MemTotal, MemAlloc, {WorstPid, WorstBytes}} = memsup:get_memory_data(),
+    %% native worker asks its scheduler for the largest-memory process (matching
+    %% OTP's memsup.erl get_worst_memory_user/0 -> process_info(Pid, memory)), so
+    %% Worst is the {Pid, Bytes} pair. Exact values are nondeterministic, so we
+    %% pin shape and invariant ranges.
+    {MemTotal, MemAlloc, {WorstPid, WorstBytes}} = DirectMem,
     true = (is_integer(MemTotal) andalso MemTotal > 0),
     true = (is_integer(MemAlloc) andalso MemAlloc >= 0 andalso MemAlloc =< MemTotal),
     true = is_pid(WorstPid),
@@ -259,6 +285,19 @@ wait_for_restart(Name, OldPid, Attempts) ->
         _ ->
             receive after 5 -> ok end,
             wait_for_restart(Name, OldPid, Attempts - 1)
+    end.
+
+wait_for_no_process_monitor(_Service, _Caller, 0) ->
+    timeout;
+wait_for_no_process_monitor(Service, Caller, Attempts) ->
+    case process_info(Service, monitors) of
+        {monitors, Monitors} ->
+            case lists:member({process, Caller}, Monitors) of
+                false -> ok;
+                true ->
+                    receive after 5 -> ok end,
+                    wait_for_no_process_monitor(Service, Caller, Attempts - 1)
+            end
     end.
 
 wait_for_alarm(_Id, 0) ->

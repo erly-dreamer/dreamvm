@@ -1,9 +1,10 @@
-//! The os_mon public-API BIFs, authored with `#[bif]` (ADR 0003).
+//! Native `os_mon` readers, term builders, and application callbacks.
 //!
-//! These reproduce the term the corresponding `:os_mon` gen_server would have
-//! returned on Linux, reading the host `/proc` directly instead of driving the
-//! os_mon C port program (which DREAM does not ship). Each return-shape claim
-//! is cited to OTP source inline.
+//! The registered native workers use these helpers to reproduce the terms the
+//! corresponding OTP gen_servers return on Linux. DREAM reads `/proc` directly
+//! instead of driving private os_mon port programs. Only `os_mon:init/1` and
+//! `os_mon:stop/1` below are registered BIFs; public metric functions remain
+//! ordinary OTP bytecode.
 //!
 //! Sources read (OTP 29.0.1, `~/github/erlang/otp/lib/os_mon/`):
 //!
@@ -269,19 +270,16 @@ fn loadavg() -> Option<proc::LoadAvg> {
 /// `cpu_sup:avg1() -> integer()` = `round(Load1 * 256)`
 /// (`cpu_sup.erl::sunify/1` + `get_uint32_measurement/2`). On a read failure
 /// returns the `dummy_reply(?avg1)` value `0` (`cpu_sup.erl::dummy_reply/1`).
-#[dreamvm_bif_macro::bif(module = "cpu_sup", name = "avg1", arity = 0, cost = 5)]
 pub fn bif_cpu_sup_avg1_0() -> Result<Term, Exception> {
     Ok(Term::int(loadavg().map_or(0, |la| proc::sunify(la.load1))))
 }
 
 /// `cpu_sup:avg5() -> integer()` = `round(Load5 * 256)`.
-#[dreamvm_bif_macro::bif(module = "cpu_sup", name = "avg5", arity = 0, cost = 5)]
 pub fn bif_cpu_sup_avg5_0() -> Result<Term, Exception> {
     Ok(Term::int(loadavg().map_or(0, |la| proc::sunify(la.load5))))
 }
 
 /// `cpu_sup:avg15() -> integer()` = `round(Load15 * 256)`.
-#[dreamvm_bif_macro::bif(module = "cpu_sup", name = "avg15", arity = 0, cost = 5)]
 pub fn bif_cpu_sup_avg15_0() -> Result<Term, Exception> {
     Ok(Term::int(loadavg().map_or(0, |la| proc::sunify(la.load15))))
 }
@@ -289,7 +287,6 @@ pub fn bif_cpu_sup_avg15_0() -> Result<Term, Exception> {
 /// `cpu_sup:nprocs() -> integer()` = the `/`-denominator field of
 /// `/proc/loadavg` (`cpu_sup.erl`, `?nprocs -> PTotal`). On a read failure
 /// returns the `dummy_reply(?nprocs)` value `0`.
-#[dreamvm_bif_macro::bif(module = "cpu_sup", name = "nprocs", arity = 0, cost = 5)]
 pub fn bif_cpu_sup_nprocs_0() -> Result<Term, Exception> {
     Ok(Term::int(loadavg().map_or(0, |la| la.total as i64)))
 }
@@ -312,12 +309,6 @@ pub fn bif_cpu_sup_nprocs_0() -> Result<Term, Exception> {
 /// nor a fixed key set, so DREAM emits a stable order (total, free, available,
 /// buffered, cached, total_swap, free_swap, system_total) -- callers
 /// pattern-match by key, not position.
-#[dreamvm_bif_macro::bif(
-    module = "memsup",
-    name = "get_system_memory_data",
-    arity = 0,
-    cost = 10
-)]
 pub fn bif_memsup_get_system_memory_data_0() -> Result<Term, Exception> {
     Ok(memsup_system_memory_data())
 }
@@ -380,13 +371,13 @@ pub fn memory_total_alloc_bytes() -> Option<(i64, i64)> {
 
 /// Build the `memsup:get_memory_data/0` result `{Total, Allocated, Worst}` with
 /// a caller-supplied `Worst` element (`memsup.c::get_basic_mem` totals; the
-/// `Worst` scan lives outside this helper and is supplied by the interpreter's
-/// `memsup:get_memory_data/0` intercept). On a `/proc` read failure returns
+/// `Worst` scan lives outside this helper and is supplied by the native memsup
+/// worker). On a `/proc` read failure returns
 /// `{0, 0, undefined}` regardless of `worst`.
 ///
 /// OTP's `Worst` is `{WorstPid, Bytes}` -- the live process holding the most
 /// memory -- unless `memsup_system_only=true`, when it is the atom `undefined`.
-/// The interpreter supplies either value after consulting this VM's config and
+/// The worker supplies either value after consulting this VM's config and
 /// scheduler process table.
 pub fn memsup_memory_data_tuple(worst: Term) -> Term {
     match memory_total_alloc_bytes() {
@@ -397,13 +388,9 @@ pub fn memsup_memory_data_tuple(worst: Term) -> Term {
 
 /// `memsup:get_memory_data() -> {Total, Allocated, Worst}`.
 ///
-/// The bare BIF-table entry point yields `Worst = undefined`: it has no access
-/// to the scheduler's process table, so it cannot run the largest-process scan.
-/// On the real execution path the interp's `try_intercept_os_mon` runs the scan
-/// and calls [`memsup_memory_data_tuple`] with the `{WorstPid, Bytes}` tuple;
-/// this bare form is the fallback for the direct-dispatch path (unit tests /
-/// non-daemon callers).
-#[dreamvm_bif_macro::bif(module = "memsup", name = "get_memory_data", arity = 0, cost = 10)]
+/// This standalone helper yields `Worst = undefined` because it has no access
+/// to a scheduler process table. The native memsup worker calls
+/// [`memsup_memory_data_tuple`] with its asynchronous largest-process result.
 pub fn bif_memsup_get_memory_data_0() -> Result<Term, Exception> {
     Ok(memsup_memory_data_tuple(atom("undefined")))
 }
@@ -412,7 +399,6 @@ pub fn bif_memsup_get_memory_data_0() -> Result<Term, Exception> {
 /// (`memsup.erl::get_os_wordsize_with_uname/0` maps `x86_64`/`aarch64`/... ->
 /// 64). DREAM targets 64-bit headless Linux, so this returns the host pointer
 /// width directly rather than shelling out to `uname -m`.
-#[dreamvm_bif_macro::bif(module = "memsup", name = "get_os_wordsize", arity = 0, cost = 1)]
 pub fn bif_memsup_get_os_wordsize_0() -> Result<Term, Exception> {
     Ok(Term::int((usize::BITS) as i64))
 }
@@ -424,7 +410,6 @@ pub fn bif_memsup_get_os_wordsize_0() -> Result<Term, Exception> {
 /// The value lives in the per-VM state shared with the native memsup worker.
 /// Public wrappers and direct `gen_server` clients therefore agree while the
 /// wrapper calls are being converged onto OTP's ordinary client path.
-#[dreamvm_bif_macro::bif(module = "memsup", name = "get_check_interval", arity = 0, cost = 1)]
 pub fn bif_memsup_get_check_interval_0() -> Result<Term, Exception> {
     Ok(Term::bigint_or_int(
         dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
@@ -434,7 +419,6 @@ pub fn bif_memsup_get_check_interval_0() -> Result<Term, Exception> {
 }
 
 /// `memsup:set_check_interval(Minutes) -> ok`.
-#[dreamvm_bif_macro::bif(module = "memsup", name = "set_check_interval", arity = 1, cost = 1)]
 pub fn bif_memsup_set_check_interval_1(minutes: Term) -> Result<Term, Exception> {
     let milliseconds =
         positive_integer_scaled(&minutes, 60_000).ok_or_else(Exception::badarg_no_interner)?;
@@ -454,12 +438,6 @@ pub fn bif_memsup_set_check_interval_1(minutes: Term) -> Result<Term, Exception>
 /// (`memsup:get_sysmem_high_watermark => 80`).
 ///
 /// The per-VM value is shared with the registered native memsup worker.
-#[dreamvm_bif_macro::bif(
-    module = "memsup",
-    name = "get_sysmem_high_watermark",
-    arity = 0,
-    cost = 1
-)]
 pub fn bif_memsup_get_sysmem_high_watermark_0() -> Result<Term, Exception> {
     Ok(Term::int(
         dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
@@ -469,12 +447,6 @@ pub fn bif_memsup_get_sysmem_high_watermark_0() -> Result<Term, Exception> {
 }
 
 /// `memsup:set_sysmem_high_watermark(Ratio) -> ok`.
-#[dreamvm_bif_macro::bif(
-    module = "memsup",
-    name = "set_sysmem_high_watermark",
-    arity = 1,
-    cost = 1
-)]
 pub fn bif_memsup_set_sysmem_high_watermark_1(value: Term) -> Result<Term, Exception> {
     let value = ratio(&value).ok_or_else(Exception::badarg_no_interner)?;
     dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
@@ -490,12 +462,6 @@ pub fn bif_memsup_set_sysmem_high_watermark_1(value: Term) -> Result<Term, Excep
 /// (`memsup.erl::param_default/1`). Verified against the live OTP 29.0.1 oracle
 /// (`memsup:get_procmem_high_watermark => 5`). Intercepted for the same
 /// `start_memsup = true` re-raise reason as `get_sysmem_high_watermark/0`.
-#[dreamvm_bif_macro::bif(
-    module = "memsup",
-    name = "get_procmem_high_watermark",
-    arity = 0,
-    cost = 1
-)]
 pub fn bif_memsup_get_procmem_high_watermark_0() -> Result<Term, Exception> {
     Ok(Term::int(
         dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
@@ -505,12 +471,6 @@ pub fn bif_memsup_get_procmem_high_watermark_0() -> Result<Term, Exception> {
 }
 
 /// `memsup:set_procmem_high_watermark(Ratio) -> ok`.
-#[dreamvm_bif_macro::bif(
-    module = "memsup",
-    name = "set_procmem_high_watermark",
-    arity = 1,
-    cost = 1
-)]
 pub fn bif_memsup_set_procmem_high_watermark_1(value: Term) -> Result<Term, Exception> {
     let value = ratio(&value).ok_or_else(Exception::badarg_no_interner)?;
     dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
@@ -525,7 +485,6 @@ pub fn bif_memsup_set_procmem_high_watermark_1(value: Term) -> Result<Term, Exce
 /// against the live OTP 29.0.1 oracle (`memsup:get_helper_timeout => 30`).
 /// Intercepted for the same `start_memsup = true` re-raise reason as
 /// `get_sysmem_high_watermark/0`.
-#[dreamvm_bif_macro::bif(module = "memsup", name = "get_helper_timeout", arity = 0, cost = 1)]
 pub fn bif_memsup_get_helper_timeout_0() -> Result<Term, Exception> {
     Ok(Term::bigint_or_int(
         dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
@@ -535,7 +494,6 @@ pub fn bif_memsup_get_helper_timeout_0() -> Result<Term, Exception> {
 }
 
 /// `memsup:set_helper_timeout(Seconds) -> ok`.
-#[dreamvm_bif_macro::bif(module = "memsup", name = "set_helper_timeout", arity = 1, cost = 1)]
 pub fn bif_memsup_set_helper_timeout_1(seconds: Term) -> Result<Term, Exception> {
     let seconds = positive_integer_scaled(&seconds, 1).ok_or_else(Exception::badarg_no_interner)?;
     dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
@@ -699,10 +657,8 @@ fn util_result_term(r: &UtilResult) -> Term {
 
 /// Run `cpu_sup:util/0,1` against a calling process's previous sample.
 ///
-/// The ordinary registered BIF remains useful for direct, off-interpreter
-/// dispatch. Runtime calls enter through the interpreter, which owns the
-/// caller's sample and uses this helper to match OTP's per-calling-process
-/// delta window.
+/// The native `cpu_sup` worker keeps the caller's sample and uses this helper
+/// to match OTP's per-calling-process delta window.
 #[doc(hidden)]
 pub fn cpu_sup_util_for_process(
     opts: Option<&Term>,
@@ -724,7 +680,6 @@ pub fn cpu_sup_util_for_process(
 /// descriptor `util([])` returns (`cpu_sup.erl::util/0`). On a read failure
 /// returns `0` (the `Busy` of `dummy_reply`). Delta since the previous `util`
 /// call within the current VM (see `crate::util`).
-#[dreamvm_bif_macro::bif(module = "cpu_sup", name = "util", arity = 0, cost = 20)]
 pub fn bif_cpu_sup_util_0() -> Result<Term, Exception> {
     match util::sample(false, false) {
         Some(UtilResult::One(d)) => Ok(util_value_term(&d.busy)),
@@ -739,7 +694,6 @@ pub fn bif_cpu_sup_util_0() -> Result<Term, Exception> {
 /// unrecognised option is `badarg`. Percentages are the delta since the
 /// previous `util` call. On a `/proc/stat` read failure returns
 /// `dummy_reply({?util,_,_}) = {all, 0, 0, []}`.
-#[dreamvm_bif_macro::bif(module = "cpu_sup", name = "util", arity = 1, cost = 20)]
 pub fn bif_cpu_sup_util_1(opts: Term) -> Result<Term, Exception> {
     let (detailed, per_cpu) = parse_util_opts(&opts)?;
     match util::sample(detailed, per_cpu) {
@@ -778,7 +732,6 @@ fn disk_info_tuple(u: &DiskUsage) -> Term {
 /// local mount; sizes in KiB; `Capacity` integer percent used. On a read
 /// failure / non-Linux host returns `dummy_reply(get_disk_data) =
 /// [{"none", 0, 0}]`.
-#[dreamvm_bif_macro::bif(module = "disksup", name = "get_disk_data", arity = 0, cost = 50)]
 pub fn bif_disksup_get_disk_data_0() -> Result<Term, Exception> {
     Ok(disksup_disk_data())
 }
@@ -805,7 +758,6 @@ pub fn disksup_disk_data_from(disks: &[DiskUsage]) -> Term {
 /// `disksup:get_disk_info() -> [{Id, KiBTotal, KiBAvailable, Capacity}]`
 /// (OTP 26+, `disksup.erl::disk_info_solaris/1`). On a read failure returns
 /// `dummy_reply(get_disk_info) = [{"none", 0, 0, 0}]`.
-#[dreamvm_bif_macro::bif(module = "disksup", name = "get_disk_info", arity = 0, cost = 50)]
 pub fn bif_disksup_get_disk_info_0() -> Result<Term, Exception> {
     Ok(disksup_disk_info())
 }
@@ -829,7 +781,6 @@ pub fn disksup_disk_info() -> Term {
 /// single given path. On an invalid path / read failure returns
 /// `dummy_reply({get_disk_info, Path}) = [{Path, 0, 0, 0}]`. A non-string Path
 /// is `badarg`.
-#[dreamvm_bif_macro::bif(module = "disksup", name = "get_disk_info", arity = 1, cost = 50)]
 pub fn bif_disksup_get_disk_info_1(path: Term) -> Result<Term, Exception> {
     let path_str = string_from_term(&path).ok_or_else(Exception::badarg_no_interner)?;
     Ok(disksup_disk_info_path(&path_str))
@@ -853,7 +804,6 @@ pub fn disksup_disk_info_path(path: &str) -> Term {
 /// `disk_space_check_interval = 30` minutes -> `minutes_to_ms(30)` =
 /// `30 * 60000` = `1_800_000` ms (`disksup.erl::param_default/1` +
 /// `minutes_to_ms/1`).
-#[dreamvm_bif_macro::bif(module = "disksup", name = "get_check_interval", arity = 0, cost = 1)]
 pub fn bif_disksup_get_check_interval_0() -> Result<Term, Exception> {
     Ok(Term::bigint_or_int(
         dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
@@ -863,7 +813,6 @@ pub fn bif_disksup_get_check_interval_0() -> Result<Term, Exception> {
 }
 
 /// `disksup:set_check_interval(Minutes | {TimeUnit, Time}) -> ok`.
-#[dreamvm_bif_macro::bif(module = "disksup", name = "set_check_interval", arity = 1, cost = 1)]
 pub fn bif_disksup_set_check_interval_1(value: Term) -> Result<Term, Exception> {
     let milliseconds = disksup_interval_ms(&value).ok_or_else(Exception::badarg_no_interner)?;
     dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
@@ -876,12 +825,6 @@ pub fn bif_disksup_set_check_interval_1(value: Term) -> Result<Term, Exception> 
 /// (`disksup.erl::dummy_reply(get_almost_full_threshold)`). Default
 /// `disk_almost_full_threshold = 0.80` -> `round(0.80 * 100)` = `80`
 /// (`disksup.erl::param_default/1`).
-#[dreamvm_bif_macro::bif(
-    module = "disksup",
-    name = "get_almost_full_threshold",
-    arity = 0,
-    cost = 1
-)]
 pub fn bif_disksup_get_almost_full_threshold_0() -> Result<Term, Exception> {
     Ok(Term::int(
         dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
@@ -891,12 +834,6 @@ pub fn bif_disksup_get_almost_full_threshold_0() -> Result<Term, Exception> {
 }
 
 /// `disksup:set_almost_full_threshold(Ratio) -> ok`.
-#[dreamvm_bif_macro::bif(
-    module = "disksup",
-    name = "set_almost_full_threshold",
-    arity = 1,
-    cost = 1
-)]
 pub fn bif_disksup_set_almost_full_threshold_1(value: Term) -> Result<Term, Exception> {
     let value = ratio(&value).ok_or_else(Exception::badarg_no_interner)?;
     dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
@@ -946,9 +883,9 @@ mod tests {
         // These read the live host; pin the SHAPE + invariant (non-negative
         // integer), not an exact load value.
         for v in [
-            bif_cpu_sup_avg1_0_inner(),
-            bif_cpu_sup_avg5_0_inner(),
-            bif_cpu_sup_avg15_0_inner(),
+            bif_cpu_sup_avg1_0(),
+            bif_cpu_sup_avg5_0(),
+            bif_cpu_sup_avg15_0(),
         ] {
             match v.unwrap().view() {
                 ReprView::Int(n) => assert!(n >= 0, "avg must be non-negative, got {n}"),
@@ -959,7 +896,7 @@ mod tests {
 
     #[test]
     fn nprocs_returns_a_positive_integer_on_linux() {
-        match bif_cpu_sup_nprocs_0_inner().unwrap().view() {
+        match bif_cpu_sup_nprocs_0().unwrap().view() {
             ReprView::Int(n) => {
                 if cfg!(target_os = "linux") {
                     assert!(n >= 1, "a live system has at least one process, got {n}");
@@ -973,7 +910,7 @@ mod tests {
 
     #[test]
     fn get_system_memory_data_is_a_byte_proplist_with_required_keys() {
-        let term = bif_memsup_get_system_memory_data_0_inner().unwrap();
+        let term = bif_memsup_get_system_memory_data_0().unwrap();
         let pairs = proplist_pairs(&term);
         if !cfg!(target_os = "linux") {
             assert!(pairs.is_empty(), "non-Linux dummy_reply is []");
@@ -999,7 +936,7 @@ mod tests {
 
     #[test]
     fn get_memory_data_is_a_triple() {
-        let term = bif_memsup_get_memory_data_0_inner().unwrap();
+        let term = bif_memsup_get_memory_data_0().unwrap();
         match term.view() {
             ReprView::Tuple(elems) if elems.len() == 3 => {
                 let total = match elems[0].view() {
@@ -1026,7 +963,7 @@ mod tests {
 
     #[test]
     fn get_os_wordsize_is_64_on_a_64bit_host() {
-        match bif_memsup_get_os_wordsize_0_inner().unwrap().view() {
+        match bif_memsup_get_os_wordsize_0().unwrap().view() {
             ReprView::Int(n) => assert!(n == 64 || n == 32, "wordsize is 32 or 64, got {n}"),
             o => panic!("wordsize must be an integer, got {o:?}"),
         }

@@ -15,7 +15,8 @@
 //!      `cpu_sup:avg1/avg5/avg15/nprocs`, `memsup:get_system_memory_data/0`.
 //!
 //!   3. Public and service protocols share application configuration, while
-//!      setters validate bad arguments and preserve OTP's pre-start behavior.
+//!      cached public/direct reads agree, CPU caller state is cleaned up by
+//!      monitors, and setters preserve OTP's pre-start behavior.
 //!
 //! The Erlang driver (`os_mon_callback_probe:run/0`) is the definitive
 //! expression of the chain; every step is a pattern match / guard that crashes
@@ -103,8 +104,9 @@ fn os_mon_app_starts_and_livedashboard_callback_returns_real_data() {
     // gen_server, cpu_sup, memsup, disksup, ...) are loadable.
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    // The full BIF table includes the os_mon /proc backend, so
-    // `try_intercept_os_mon` resolves the cpu_sup / memsup / disksup MFAs.
+    // The full BIF table includes os_mon's application callbacks. The public
+    // cpu_sup / memsup / disksup modules remain ordinary OTP bytecode and call
+    // the registered native services started below.
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in &otp_ebins {
         sched.code_path_mut().add_pathz(ebin.clone());

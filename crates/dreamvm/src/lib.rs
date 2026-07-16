@@ -206,10 +206,10 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
-    // --- cpu_sup:* + memsup:* ---
-    // The native Rust /proc readers are registered here so the interpreter's
-    // `try_intercept_os_mon` routes the os_mon public-API MFAs to them; the
-    // os_mon gen_servers need not boot. LiveDashboard + Prometheus unblock. ---
+    // --- os_mon:init/1 + stop/1 ---
+    // These application callbacks install native cpu_sup, memsup, and disksup
+    // child specs. Public metric functions stay as OTP bytecode and call the
+    // registered services through os_mon:call/3. ---
     table.extend(dreamvm_bif_os_mon::BIF_REGISTRY.iter().map(|e| {
         (
             e.module,
@@ -1582,6 +1582,22 @@ mod tests {
             table.lookup("gen_tcp", "listen", 2).is_some(),
             "gen_tcp:listen/2 must resolve in the merged BIF table"
         );
+    }
+
+    #[test]
+    fn merged_table_keeps_os_mon_public_modules_in_bytecode() {
+        let table = build_bif_table();
+        assert!(table.lookup("os_mon", "init", 1).is_some());
+        for (module, function, arity) in [
+            ("cpu_sup", "util", 1),
+            ("memsup", "get_memory_data", 0),
+            ("disksup", "get_disk_data", 0),
+        ] {
+            assert!(
+                table.lookup(module, function, arity).is_none(),
+                "{module}:{function}/{arity} must run as OTP bytecode"
+            );
+        }
     }
 
     #[test]

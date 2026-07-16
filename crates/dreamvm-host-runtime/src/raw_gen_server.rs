@@ -14,6 +14,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(feature = "beam")]
+use dreamvm_node_substrate::HostMonitorTarget;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender, SendDest, SubstrateError};
 use dreamvm_process::PidGenerator;
 use dreamvm_term::{OffHeapTerm, Term as DreamTerm, next_ref_counter, ref_counter_words};
@@ -200,6 +202,28 @@ impl<'a> Context<'a> {
             requester: self.service_pid.clone(),
             tag: OffHeapTerm::detach(&tag),
         })
+    }
+
+    /// Monitor a BEAM process from this service.
+    ///
+    /// The monitor is queued on the same ordered lane as replies, so a service
+    /// can install it before returning a reply that makes the tracked state
+    /// observable. The scheduler delivers the ordinary five-element `DOWN`
+    /// tuple when the process exits, including when it lives on another local
+    /// scheduler or a connected node.
+    #[cfg(feature = "beam")]
+    pub(crate) fn monitor_pid(&mut self, target: &Pid) -> Result<Ref, EffectError> {
+        let (low, high) = ref_counter_words(next_ref_counter());
+        let reference = Ref::new(self.service_pid.node().clone(), 0, &[low, high, 0])
+            .expect("fresh callback monitor ref uses valid words");
+        self.queue(HostOp::Monitor {
+            from: self.service_pid.clone(),
+            target: HostMonitorTarget::Pid(target.clone()),
+            ref_: reference.clone(),
+            deferred: false,
+            ack: None,
+        })?;
+        Ok(reference)
     }
 
     fn arm_timer(
@@ -679,12 +703,26 @@ mod context_tests {
         context
             .send_self(EtfTerm::Atom(atom("first")))
             .expect("send queues");
+        #[cfg(feature = "beam")]
+        let monitor = context
+            .monitor_pid(&Pid::new(atom(NODE), 9, 0, 0))
+            .expect("monitor queues");
         let timer = context
             .send_after(destination, 5, EtfTerm::Atom(atom("second")))
             .expect("timer queues");
         context.cancel_timer(&timer).expect("cancel queues");
 
         assert!(matches!(rx.recv().expect("send"), HostOp::Send { .. }));
+        #[cfg(feature = "beam")]
+        assert!(matches!(
+            rx.recv().expect("monitor"),
+            HostOp::Monitor {
+                ref_,
+                deferred: false,
+                ack: None,
+                ..
+            } if ref_ == monitor
+        ));
         assert!(matches!(
             rx.recv().expect("arm"),
             HostOp::ArmNativeTimer {

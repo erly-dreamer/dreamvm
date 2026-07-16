@@ -198,8 +198,13 @@ fn mem_config(monitor: &OsMonitorState) -> (bool, u64, u64, f64, f64) {
 
 pub(crate) struct CpuSup;
 
+struct CpuClient {
+    previous: Arc<[CpuStat]>,
+    monitor_ref: Ref,
+}
+
 pub(crate) struct CpuState {
-    previous: HashMap<Pid, Arc<[CpuStat]>>,
+    clients: HashMap<Pid, CpuClient>,
 }
 
 impl GenServer for CpuSup {
@@ -207,14 +212,14 @@ impl GenServer for CpuSup {
 
     fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
         Ok(CpuState {
-            previous: HashMap::new(),
+            clients: HashMap::new(),
         })
     }
 
     fn handle_call(
         mut state: Self::State,
         call: Call,
-        _context: &mut Context<'_>,
+        context: &mut Context<'_>,
     ) -> CallReply<Self::State> {
         let request = call.request.clone();
         if let Ok(command) = erly_etf::decode_string(&request) {
@@ -255,7 +260,23 @@ impl GenServer for CpuSup {
         .into_iter()
         .rev()
         .fold(DreamTerm::nil(), |tail, head| DreamTerm::cons(head, tail));
-        let previous = state.previous.entry(call.caller.clone()).or_default();
+        if !state.clients.contains_key(&call.caller) {
+            let Ok(monitor_ref) = context.monitor_pid(&call.caller) else {
+                return call.stop(atom_term("ok"), atom_term("vm_stopped"), state);
+            };
+            state.clients.insert(
+                call.caller.clone(),
+                CpuClient {
+                    previous: Arc::from([]),
+                    monitor_ref,
+                },
+            );
+        }
+        let previous = &mut state
+            .clients
+            .get_mut(&call.caller)
+            .expect("caller was inserted above")
+            .previous;
         let reply = cpu_sup_util_for_process(Some(&options), previous)
             .map(dream_to_etf)
             .unwrap_or_else(|_| {
@@ -278,12 +299,37 @@ impl GenServer for CpuSup {
     }
 
     fn handle_info(
-        state: Self::State,
-        _msg: EtfTerm,
+        mut state: Self::State,
+        msg: EtfTerm,
         _context: &mut Context<'_>,
     ) -> InfoReply<Self::State> {
+        if let Some((reference, pid)) = down_process(&msg)
+            && state
+                .clients
+                .get(pid)
+                .is_some_and(|client| &client.monitor_ref == reference)
+        {
+            state.clients.remove(pid);
+        }
         InfoReply::Continue { state }
     }
+}
+
+fn down_process(message: &EtfTerm) -> Option<(&Ref, &Pid)> {
+    let EtfTerm::Tuple(parts) = message else {
+        return None;
+    };
+    let [
+        EtfTerm::Atom(tag),
+        EtfTerm::Reference(reference),
+        EtfTerm::Atom(kind),
+        EtfTerm::Pid(pid),
+        _reason,
+    ] = parts.as_slice()
+    else {
+        return None;
+    };
+    (tag.as_str() == "DOWN" && kind.as_str() == "process").then_some((reference, pid))
 }
 
 // -------------------------------------------------------------------------
@@ -772,6 +818,23 @@ mod tests {
                 command
             );
         }
+    }
+
+    #[test]
+    fn cpu_sup_recognizes_process_down_messages() {
+        let node = atom("nonode@nohost");
+        let reference = Ref::new(node.clone(), 0, &[7, 0, 0]).unwrap();
+        let pid = Pid::new(node, 42, 0, 0);
+        let message = tuple(vec![
+            atom_term("DOWN"),
+            EtfTerm::Reference(reference.clone()),
+            atom_term("process"),
+            EtfTerm::Pid(pid.clone()),
+            atom_term("normal"),
+        ]);
+
+        assert_eq!(down_process(&message), Some((&reference, &pid)));
+        assert_eq!(down_process(&atom_term("DOWN")), None);
     }
 
     #[test]

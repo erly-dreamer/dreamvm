@@ -2574,16 +2574,6 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// OTP: `erts/emulator/beam/bif.c` -- `put_2`, `get_1`, `erase_1`,
     /// `get_keys_0`, `get_keys_1`.
     pub pdict: Vec<(Term, Term)>,
-    /// Previous CPU-counter sample for this process's `cpu_sup:util/0,1` calls.
-    ///
-    /// OTP keys this state by the calling pid and removes it when that process
-    /// exits (`cpu_sup.erl::measurement_server_loop/1`). Keeping it directly on
-    /// the interpreter process gives DREAM the same ownership and cleanup: the
-    /// sample follows scheduler migration, survives hibernation (which retains
-    /// this process record), and drops with the process.
-    cpu_util_previous: Arc<[dreamvm_bif_os_mon::CpuStat]>,
-    /// `os_mon` service generation associated with [`Self::cpu_util_previous`].
-    cpu_util_generation: u64,
     /// Current cross-module dispatch module.
     ///
     /// Tracks the module that `cur_module` was set to during cross-module
@@ -8312,8 +8302,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             code_load_epoch: None,
             dispatch_module: None,
             pdict: Vec::new(),
-            cpu_util_previous: Arc::from(Vec::<dreamvm_bif_os_mon::CpuStat>::new()),
-            cpu_util_generation: u64::MAX,
             apply_fun_depth: 0,
             fr_regs: Vec::new(),
             failed_autoload: None,
@@ -11789,21 +11777,6 @@ pub fn clear_fast_resume_probe() {
 #[cfg(feature = "unsafe-jit")]
 pub fn fast_resume_scheduler_quiet() -> bool {
     FAST_RESUME_PROBE.with(|cell| cell.get().is_some_and(|p| p.scheduler_quiet()))
-}
-
-/// Whether an intercepted MFA needs the native config cache refreshed while
-/// the `os_mon` application is stopped.
-fn is_os_mon_config_getter(module: &str, function: &str, arity: u32) -> bool {
-    arity == 0
-        && matches!(
-            (module, function),
-            ("memsup", "get_check_interval")
-                | ("memsup", "get_sysmem_high_watermark")
-                | ("memsup", "get_procmem_high_watermark")
-                | ("memsup", "get_helper_timeout")
-                | ("disksup", "get_check_interval")
-                | ("disksup", "get_almost_full_threshold")
-        )
 }
 
 /// One scheduler slot's worth of bytecode dispatch over a single process.
@@ -17081,7 +17054,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         // Recognised module, unrecognised function: fall through to the normal
-        // bytecode path (return `None`), mirroring `try_intercept_os_mon`.
+        // bytecode path (return `None`).
         //
         // These wrapper modules are NOT pure NIF-stub modules: `Bcrypt.Base`,
         // `Argon2.Base`, and (all-bytecode) `Pbkdf2.Base` also carry ordinary
@@ -17104,21 +17077,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         None
     }
 
-    /// Intercept the OTP os_mon public-API MFAs (`cpu_sup:*` / `memsup:*`) and
-    /// route them to the native-Rust `/proc` backend (`dreamvm-bif-os-mon`),
-    /// ahead of the generic BIF-table path -- the same posture as
-    /// `try_intercept_password_nif`.
-    ///
-    /// DREAM ships no os_mon port executables, so the os_mon gen_servers cannot
-    /// collect OS facts the OTP way; this serves the public API natively from
-    /// the host `/proc`. The readers are fast, bounded kernel reads
-    /// (synchronous `std::fs`, never a Trap).
-    ///
-    /// A recognised module with an unrecognised function returns `None` so the
-    /// generic dispatch path continues (e.g. `cpu_sup:util/1` before O-4 lands
-    /// reaches the normal `.beam`/`undef` path). Unlike the password intercept
-    /// there is no fail-loud branch: os_mon's modules are pure Erlang and the
-    /// remaining MFAs are backed by later chunks.
+    /// Intercept the two native callbacks used by OTP's `os_mon` application
+    /// module. Public `cpu_sup`, `memsup`, and `disksup` functions remain
+    /// ordinary Erlang bytecode and call their registered native workers.
     fn try_intercept_os_mon(
         &mut self,
         module_name: &str,
@@ -17131,96 +17092,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
 
-        // The native service owns the same application-config lifecycle as
-        // OTP's memsup/disksup gen_servers. `init/1` snapshots validated app
-        // env into this VM. Before startup, getters read current app env while
-        // setters validate and return `ok` without retaining their value.
+        // `init/1` snapshots validated application environment into this VM
+        // before OTP's supervisor starts the native workers.
         if module_name == "os_mon" && func_name == "init" && dest_arity == 1 {
             self.refresh_os_mon_config(true);
-        } else if is_os_mon_config_getter(module_name, func_name, dest_arity)
-            && !dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-                state.config_is_running()
-            })
-        {
-            self.refresh_os_mon_config(false);
         }
 
         let bif_table = self.bif_table;
-        // Recognised native MFA -> route to the /proc backend (synchronous;
-        // /proc reads never Trap). Unrecognised function -> fall through.
+        // Only registered callbacks resolve here. Public OTP module functions
+        // are deliberately absent and therefore fall through to bytecode.
         let bif_ref = bif_table.lookup(module_name, func_name, dest_arity)?;
         let args: Vec<Term> = (0..arity as usize)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-
-        // OTP's measurement server keeps one previous CPU snapshot per calling
-        // pid and drops it when that process dies. The registered BIF's VM-owned
-        // fallback cannot express that ownership, so runtime calls use the
-        // sample stored on this interpreter process. This path still charges the
-        // registered BIF cost and uses the same term-shaping helper as the BIF.
-        //
-        // OTP: lib/os_mon/src/cpu_sup.erl:332-345, 671-692.
-        if module_name == "cpu_sup" && func_name == "util" {
-            let generation = dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-                state.cpu_sample_generation()
-            });
-            if self.process.cpu_util_generation != generation {
-                self.process.cpu_util_previous =
-                    Arc::from(Vec::<dreamvm_bif_os_mon::CpuStat>::new());
-                self.process.cpu_util_generation = generation;
-            }
-            self.process
-                .charge_raw_reductions(bif_table.reduction_cost(bif_ref, &args));
-            let opts = (dest_arity == 1).then(|| &args[0]);
-            let outcome =
-                with_caught_dispatch(|| {
-                    match dreamvm_bif_os_mon::cpu_sup_util_for_process(
-                        opts,
-                        &mut self.process.cpu_util_previous,
-                    ) {
-                        Ok(value) => NativeOutcome::Return(value),
-                        Err(exception) => NativeOutcome::Except(exception),
-                    }
-                });
-            self.process
-                .charge_raw_reductions(dreamvm_error::extra_reductions::take_extra_reductions());
-            return Some(match outcome {
-                NativeOutcome::Return(value) => self.finish_intercept_value(value, is_tail),
-                NativeOutcome::Except(exception) => Err(InterpError::Exception(exception)),
-                _ => unreachable!("cpu_sup utilization sampling is synchronous"),
-            });
-        }
-
-        // `memsup:get_memory_data/0`'s `Worst` element is the live process
-        // holding the most memory (`{WorstPid, Bytes}`) -- a process-table scan
-        // the bare BIF cannot perform. When we have a process table (the daemon
-        // path), run the scan here and hand the worst tuple to the os_mon
-        // backend, which owns the `{Total, Alloc, Worst}` shape. Without a table
-        // (direct-dispatch tests) fall through: the bare BIF yields `undefined`.
-        // OTP source: `memsup.erl::get_worst_memory_user/0`.
-        if module_name == "memsup" && func_name == "get_memory_data" && dest_arity == 0 {
-            let system_only = dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-                state.memsup_system_only()
-            });
-            let worst = if system_only {
-                Term::atom(
-                    erly_symbols::Atom::from_utf8(b"undefined")
-                        .expect("static os_mon atom is valid"),
-                )
-            } else if let Some(worst) = self.memsup_worst_process_term() {
-                worst
-            } else {
-                // The bare BIF owns the no-process-table fallback.
-                return Some(match self.dispatch_bif(bif_ref, &args) {
-                    NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
-                    NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
-                    _ => unreachable!("os_mon memory-data BIF is synchronous"),
-                });
-            };
-            let result = dreamvm_bif_os_mon::memsup_memory_data_tuple(worst);
-            return Some(self.finish_intercept_value(result, is_tail));
-        }
 
         Some(match self.dispatch_bif(bif_ref, &args) {
             NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
@@ -17275,31 +17160,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 state.cache_stopped_config(config);
             }
         });
-    }
-
-    /// The `{WorstPid, Bytes}` tuple for `memsup:get_memory_data/0` -- the live
-    /// process holding the most memory across the scheduler's process table, per
-    /// `memsup.erl::get_worst_memory_user/0`. `None` when no process table is
-    /// reachable (off the daemon path) or the table is empty. Memory per process
-    /// uses the same `Process::memory_bytes` approximation as
-    /// `process_info(Pid, memory)`.
-    fn memsup_worst_process_term(&self) -> Option<Term> {
-        let ctx = self.proc_ctx.as_ref()?;
-        let pids: Vec<_> = ctx.table.iter_pids().collect();
-        let mut worst: Option<(erly_symbols::Pid, usize)> = None;
-        for pid in pids {
-            if let Some(proc) = ctx.table.get(&pid) {
-                let mem = proc.memory_bytes();
-                if worst.as_ref().is_none_or(|(_, m)| mem > *m) {
-                    worst = Some((pid, mem));
-                }
-            }
-        }
-        let (pid, mem) = worst?;
-        Some(Term::tuple(vec![
-            Term::from(dreamvm_term::Pid::new(pid)),
-            Term::int(mem as i64),
-        ]))
     }
 
     fn try_intercept_file(
@@ -30795,99 +30655,6 @@ mod tests {
                 &connected,
             ),
             20,
-        );
-    }
-
-    #[test]
-    fn cpu_util_samples_belong_to_the_calling_process() {
-        fn cpu(user: u64, idle: u64) -> dreamvm_bif_os_mon::CpuStat {
-            dreamvm_bif_os_mon::CpuStat {
-                id: 0,
-                user,
-                idle,
-                ..dreamvm_bif_os_mon::CpuStat::default()
-            }
-        }
-
-        fn busy(result: dreamvm_bif_os_mon::UtilResult) -> f64 {
-            let dreamvm_bif_os_mon::UtilResult::One(desc) = result else {
-                panic!("aggregate sample must return one descriptor");
-            };
-            let dreamvm_bif_os_mon::UtilValue::Summed(value) = desc.busy else {
-                panic!("plain aggregate must return a summed busy value");
-            };
-            value
-        }
-
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom");
-        let mut caller_a = Process::new(Pid::new(erly_symbols::Pid::new(node.clone(), 1, 0, 0)));
-        let mut caller_b = Process::new(Pid::new(erly_symbols::Pid::new(node, 2, 0, 0)));
-
-        let first_a = dreamvm_bif_os_mon::sample_util_snapshot_with_previous(
-            vec![cpu(100, 900)],
-            &mut caller_a.cpu_util_previous,
-            false,
-            false,
-        );
-        let first_b = dreamvm_bif_os_mon::sample_util_snapshot_with_previous(
-            vec![cpu(800, 200)],
-            &mut caller_b.cpu_util_previous,
-            false,
-            false,
-        );
-        assert!((busy(first_a) - 10.0).abs() < 1e-9);
-        assert!((busy(first_b) - 80.0).abs() < 1e-9);
-
-        let second_a = dreamvm_bif_os_mon::sample_util_snapshot_with_previous(
-            vec![cpu(200, 1_800)],
-            &mut caller_a.cpu_util_previous,
-            false,
-            false,
-        );
-        let second_b = dreamvm_bif_os_mon::sample_util_snapshot_with_previous(
-            vec![cpu(1_600, 400)],
-            &mut caller_b.cpu_util_previous,
-            false,
-            false,
-        );
-        assert!((busy(second_a) - 10.0).abs() < 1e-9);
-        assert!((busy(second_b) - 80.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn cpu_util_dispatch_keeps_each_process_baseline_on_its_process() {
-        let atom_table = make_atom_table();
-        let cpu_sup = atom_table.intern("cpu_sup").unwrap();
-        let util = atom_table.intern("util").unwrap();
-        let module = minimal_module(vec![
-            Instruction::CallExt {
-                arity: 0,
-                dest: dreamvm_ir::ExtFunc {
-                    module: cpu_sup,
-                    function: util,
-                    arity: 0,
-                    bif_slot: None,
-                },
-            },
-            Instruction::Return,
-        ]);
-        let bif_table = BifTable::new();
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom");
-        let mut caller_a = Process::new(Pid::new(erly_symbols::Pid::new(node.clone(), 1, 0, 0)));
-        let mut caller_b = Process::new(Pid::new(erly_symbols::Pid::new(node, 2, 0, 0)));
-
-        run(&mut caller_a, &module, &bif_table, None).expect("caller A cpu_sup:util/0");
-        run(&mut caller_b, &module, &bif_table, None).expect("caller B cpu_sup:util/0");
-        assert!(!caller_a.cpu_util_previous.is_empty());
-        assert!(!caller_b.cpu_util_previous.is_empty());
-
-        let caller_b_baseline = Arc::clone(&caller_b.cpu_util_previous);
-        caller_a.ip = 0;
-        run(&mut caller_a, &module, &bif_table, None).expect("caller A second cpu_sup:util/0");
-
-        assert!(
-            Arc::ptr_eq(&caller_b.cpu_util_previous, &caller_b_baseline),
-            "dispatch for one caller must not replace another caller's baseline"
         );
     }
 
