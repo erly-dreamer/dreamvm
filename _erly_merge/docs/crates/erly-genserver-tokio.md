@@ -59,8 +59,33 @@ All other public items are re-exported from `erly-genserver-core`.
 ### In scope
 
 - `AsyncGenServer` trait with `fn init`, `fn handle_call`, `fn handle_cast`,
-  `fn handle_info`, `fn handle_sys` (default: ignore), `fn terminate`,
-  all returning `impl Future + Send`.
+  `fn handle_info`, `fn handle_continue` (default: stop loud with
+  `{bad_continue, Msg}`), `fn handle_sys` (default: ignore), `fn terminate`,
+  all returning `impl Future + Send`; plus the pure (non-async) decision
+  methods `fn init_timeout` (default `Infinity`), `fn init_continue`
+  (default `None`), and `fn trap_exit` (default `false`). These mirror the
+  sync `GenServer` trait method-for-method.
+- **`trap_exit` wiring**: `spawn_genserver` reads `AsyncGenServer::trap_exit`
+  at spawn time and sets the hosted mailbox's `trap_exit` flag via
+  `SpawnOptions`. With `trap_exit() == true`, a linked-process EXIT is
+  delivered as `{'EXIT', From, Reason}` to `handle_info` and the server
+  survives; with the default `false`, an abnormal EXIT stops the server
+  (the Killed-mailbox interception below). Mirrors the sync
+  `spawn_genserver`, which reads `GenServer::trap_exit()`.
+- **Init-continue chain**: before the first mailbox receive,
+  `run_drive_loop` dispatches `AsyncGenServer::init_continue` (OTP's
+  `{ok, State, {continue, Continue}}`) through `AsyncGenServer::handle_continue`
+  via a crate-local async `dispatch_continue_async` that awaits the callback
+  and reuses core's pure `continue_apply_from_reply` mapper, chaining on
+  `ContinueApply::Chain` until the state settles (gen_server.erl:2290-2298
+  runs the `{continue, _}` step ahead of the receive; `handle_action`
+  decodes the continue action at gen_server.erl:2597). A continue leg
+  returning a receive-timeout / hibernate owns the post-init disposition
+  (so `init_timeout` is not additionally armed); a continue leg that stops
+  runs `terminate` and returns. Callback-triggered continue (from
+  `handle_call` / `handle_cast` / `handle_info`) remains unreachable pending
+  the core "callback reply types cannot request a continue" gap; see
+  `docs/crates/erly-genserver-core.md`.
 - Reply types re-exported from core: `CallReply<S>` (`Reply`,
   `ReplyTimeout`, `ReplyHibernate`, `Defer`, `DeferTimeout`,
   `DeferHibernate`, `Stop`, `StopNoReply`), `CastReply<S>` (`Continue`,
@@ -106,23 +131,15 @@ and `supervisor` behaviour belongs to `erly-supervisor-host-*`.
 
 ### Known gaps (in-domain, not yet implemented)
 
-- **`trap_exit` not wired from the async trait.** The sync `GenServer`
-  trait in core has a `trap_exit()` class method that `spawn_genserver`
-  reads at spawn time; `AsyncGenServer` has no equivalent, and this
-  crate's `spawn_genserver` hardcodes `trap_exit: false`. A tool builder
-  whose Erlang/Elixir gen_server sets `process_flag(trap_exit, true)`
-  (required for graceful shutdown) would expect the typed override. No
-  engineering blocker; adding a `trap_exit()` method to the async trait
-  and reading it in `spawn_genserver` mirrors the sync path. In tension
-  with `Status: ready`.
-- **Continue path absent from the async trait.** The sync `GenServer`
-  trait in core has `handle_continue`, `init_continue`, and
-  `ContinueReply`; `AsyncGenServer` has none of these. The continue
-  machinery (`dispatch_continue`, `ContinueApply`) is also not
-  re-exported. This crate inherits the gap from core (see
-  `docs/crates/erly-genserver-core.md` Known gaps) and adds its own:
-  the async trait does not expose the continue surface at all. In
-  tension with `Status: ready`.
+None. `trap_exit` is now wired from `AsyncGenServer::trap_exit` through
+`spawn_genserver` (see the `trap_exit` wiring scope bullet), and the
+continue surface is present on the async trait (`init_continue`,
+`handle_continue`) and dispatched by `run_drive_loop` (see the
+Init-continue chain scope bullet); `ContinueReply`, `ContinueApply`, and
+`continue_apply_from_reply` are re-exported. The only continue path still
+unreachable is callback-triggered continue (from `handle_call` /
+`handle_cast` / `handle_info`), blocked on the core "callback reply types
+cannot request a continue" gap and tracked there, not here.
 
 ### Deferred (with engineering reason)
 
@@ -143,7 +160,8 @@ callback futures. The N/A posture mirrors `erly-genserver-core`'s
 reasoning: the callback-dispatch state machine has no remote OTP
 `gen_server` component to differential against at this tier. Coverage is
 the bridge integration tests (`tests/callback_dispatch.rs`,
-`tests/handle_node_event.rs`) against a real `erly-node-tokio` node.
+`tests/handle_node_event.rs`, `tests/init_continue.rs`,
+`tests/trap_exit.rs`) against a real `erly-node-tokio` node.
 
 ## Dependencies
 
@@ -193,8 +211,14 @@ Deferred benchmarks per ADR 0015.
       stringified).
 - [x] `handle_node_event` free-function helper, with 3 tests in
       `tests/handle_node_event.rs`.
-- [x] `just gate` and `cargo test -p erly-genserver-tokio` green (22
-      callback_dispatch tests + 3 handle_node_event tests).
+- [x] `trap_exit` wired from `AsyncGenServer::trap_exit` through
+      `spawn_genserver` (covered by `tests/trap_exit.rs`: a trapped EXIT
+      reaches `handle_info` and the server survives; the default kills it).
+- [x] Init-continue chain dispatched by `run_drive_loop` before the first
+      mailbox receive (covered by `tests/init_continue.rs`: the chain runs
+      in order, to completion, ahead of a mailbox message; the no-continue
+      default dispatches no `handle_continue`).
+- [x] `just gate` and `cargo test -p erly-genserver-tokio` green.
 - [x] `cargo build --workspace` clean (no downstream breakage).
 
 ## Open questions

@@ -353,6 +353,26 @@ pub enum ContinueApply<S> {
     },
 }
 
+/// Map a [`ContinueReply`] into a [`ContinueApply`] verdict.
+///
+/// The pure continue-reply-to-verdict translation, factored out of
+/// [`dispatch_continue`] so the async sibling in `erly-genserver-tokio` reuses
+/// the exact mapping after awaiting its own `handle_continue` future -- the same
+/// shared-routing discipline as the `outcome_from_*` mappers keep the sync and
+/// async continue paths on one classification. Pure: no I/O, no callback
+/// invocation.
+pub fn continue_apply_from_reply<S>(reply: ContinueReply<S>) -> ContinueApply<S> {
+    match reply {
+        ContinueReply::NoReply { state } => ContinueApply::Done { state },
+        ContinueReply::NoReplyTimeout { state, after_ms } => {
+            ContinueApply::Timeout { state, after_ms }
+        }
+        ContinueReply::Hibernate { state } => ContinueApply::Hibernate { state },
+        ContinueReply::Continue { state, cont } => ContinueApply::Chain { state, cont },
+        ContinueReply::Stop { reason, state } => ContinueApply::Stop { reason, state },
+    }
+}
+
 /// Dispatch one continue instruction through [`GenServer::handle_continue`] and
 /// classify the result into a [`ContinueApply`].
 ///
@@ -363,15 +383,7 @@ pub enum ContinueApply<S> {
 /// continue, and loops on [`ContinueApply::Chain`] before returning to the
 /// mailbox. Pure: performs no I/O, touches no substrate.
 pub fn dispatch_continue<G: GenServer>(state: G::State, cont: Term) -> ContinueApply<G::State> {
-    match G::handle_continue(state, cont) {
-        ContinueReply::NoReply { state } => ContinueApply::Done { state },
-        ContinueReply::NoReplyTimeout { state, after_ms } => {
-            ContinueApply::Timeout { state, after_ms }
-        }
-        ContinueReply::Hibernate { state } => ContinueApply::Hibernate { state },
-        ContinueReply::Continue { state, cont } => ContinueApply::Chain { state, cont },
-        ContinueReply::Stop { reason, state } => ContinueApply::Stop { reason, state },
-    }
+    continue_apply_from_reply(G::handle_continue(state, cont))
 }
 
 /// Spawn a hosted gen_server process, generic over the substrate.

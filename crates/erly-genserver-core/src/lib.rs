@@ -136,9 +136,9 @@ mod timeout;
 
 pub use callback::{CallReply, CastReply, ContinueReply, GenServer, InfoReply, SysReply};
 pub use dispatch::{
-    ApplyResult, ContinueApply, Dispatch, Outcome, apply_outcome, classify, dispatch_continue,
-    dispatch_event, outcome_from_call_reply, outcome_from_cast_reply, outcome_from_info_reply,
-    outcome_from_sys_reply, spawn_genserver,
+    ApplyResult, ContinueApply, Dispatch, Outcome, apply_outcome, classify,
+    continue_apply_from_reply, dispatch_continue, dispatch_event, outcome_from_call_reply,
+    outcome_from_cast_reply, outcome_from_info_reply, outcome_from_sys_reply, spawn_genserver,
 };
 pub use error::GenServerError;
 pub use timeout::{Timeout, TimeoutTimer, TimerVerdict};

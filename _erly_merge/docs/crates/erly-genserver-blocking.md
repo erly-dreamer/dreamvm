@@ -89,6 +89,21 @@ The substrate-generic gen_server model (the `GenServer` trait, reply enums,
   (`shutdown`,
   `killed`, or a crash term) verbatim, matching OTP's gen_server passing the
   parent EXIT's reason through (gen_server.erl:2377-2379).
+- **Init-continue chain (`run_drive_loop`).** Before the first mailbox
+  receive, `run_drive_loop` dispatches `GenServer::init_continue` (OTP's
+  `{ok, State, {continue, Continue}}`) through `GenServer::handle_continue`
+  via `dispatch_continue`, chaining on `ContinueApply::Chain` until the
+  state settles. This is the init-returns-fast contract: heavy warm-up runs
+  after the pid is live and callable but before any inbound message is
+  handled (gen_server.erl:2290-2298 runs the `{continue, _}` step ahead of
+  the receive; `handle_action` decodes the continue action at
+  gen_server.erl:2597). A continue leg returning a receive-timeout /
+  hibernate owns the post-init disposition (so `init_timeout` is not
+  additionally armed); a continue leg that stops runs `terminate` and
+  returns. Callback-triggered continue (from `handle_call` /
+  `handle_cast` / `handle_info`) remains unreachable pending the core
+  "callback reply types cannot request a continue" gap; see
+  `docs/crates/erly-genserver-core.md`.
 - `SubstrateEvent` routing (in `dispatch_event`):
   - `GenCall { envelope }` routes to `handle_call`; reply via
     `apply_outcome` -> `reply_gen_call` (fire-and-forget; a disconnected peer
@@ -159,17 +174,15 @@ The substrate-generic gen_server model (the `GenServer` trait, reply enums,
 
 ### Known gaps (in-domain, not yet implemented)
 
-- **Continue path not wired through the blocking bridge.**
-  `erly-genserver-core` has `handle_continue`, `init_continue`,
-  `ContinueReply`, and `dispatch_continue` (the OTP 21+
-  `{noreply, State, {continue, Term}}` mechanism), but this crate does
-  not re-export `ContinueReply`, `ContinueApply`, or
-  `dispatch_continue`, and `run_drive_loop` never calls
-  `dispatch_continue`. `spawn_genserver` threads `init_timeout` but not
-  `init_continue`, so the init-returns-continue path is also unreachable.
-  A tool builder porting an Erlang or Elixir gen_server that uses
-  `handle_continue` would expect the mechanism to work. In tension with
-  `Status: ready`.
+None. The init-continue path is now wired through `run_drive_loop`
+(see the Init-continue chain scope bullet) and the continue surface
+(`ContinueReply`, `ContinueApply`, `continue_apply_from_reply`,
+`dispatch_continue`) is re-exported. The only continue path still
+unreachable is callback-triggered continue (from `handle_call` /
+`handle_cast` / `handle_info`), which is blocked on the core
+"callback reply types cannot request a continue" gap and tracked
+there, not here (this crate cannot resolve it without a core reply-enum
+change).
 
 ### Deferred (with engineering reason)
 
@@ -269,12 +282,17 @@ v0.1 ships:
 - `handle_node_event` free-function BYO-loop helper.
 - Re-exports of the full `erly-genserver-core` public surface: `GenServer`,
   `Dispatch`, `ApplyResult`, `Outcome`, `CallReply`, `CastReply`, `InfoReply`,
-  `SysReply`, `GenServerError`, `apply_outcome`, `classify`, `dispatch_event`,
-  `outcome_from_call_reply`, `outcome_from_cast_reply`, `outcome_from_info_reply`,
-  `outcome_from_sys_reply`, `spawn_genserver`.
+  `SysReply`, `ContinueReply`, `ContinueApply`, `GenServerError`,
+  `apply_outcome`, `classify`, `dispatch_event`, `dispatch_continue`,
+  `continue_apply_from_reply`, `outcome_from_call_reply`,
+  `outcome_from_cast_reply`, `outcome_from_info_reply`, `outcome_from_sys_reply`,
+  `spawn_genserver`.
 - Integration tests in `tests/drive_loop.rs` against a real
   `erly-node-blocking` `Node` covering the killed-mailbox path, sys reply
-  shapes, init-failure teardown, and `handle_node_event` routing.
+  shapes, init-failure teardown, and `handle_node_event` routing; and
+  `tests/init_continue.rs` covering the init-continue chain running (in
+  order, to completion) before any mailbox message, plus the no-continue
+  default.
 
 ---
 
@@ -322,6 +340,17 @@ genuine Node + mailbox + dist connection):
   surfaces as `{nodedown, NodeAtom}` in `handle_info`.
 - `handle_node_event_other_variants_are_silently_ignored`: all other
   `NodeEvent` variants produce `ApplyResult::Continue` with state unchanged.
+
+`tests/init_continue.rs`: the init-continue chain wired through
+`run_drive_loop` against a real `Node`:
+
+- `init_continue_chain_runs_before_mailbox_messages`: `init_continue`
+  returns a `warmup` continue that chains `finalize`; both `handle_continue`
+  legs run, in order, to completion before either pre-queued mailbox message
+  reaches `handle_info`.
+- `no_init_continue_dispatches_no_handle_continue`: a `None` `init_continue`
+  (the default) dispatches no `handle_continue`; the first event handled is
+  the mailbox message.
 
 Callback-level unit tests and the cross-substrate seam payoff tests live in
 `erly-genserver-core/tests/`.

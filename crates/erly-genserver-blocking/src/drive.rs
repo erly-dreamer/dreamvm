@@ -21,7 +21,8 @@ use erly_node_substrate::SubstrateEvent;
 use erly_symbols::Pid;
 
 use erly_genserver_core::{
-    ApplyResult, GenServer, Timeout, TimeoutTimer, TimerVerdict, apply_outcome, dispatch_event,
+    ApplyResult, ContinueApply, GenServer, Timeout, TimeoutTimer, TimerVerdict, apply_outcome,
+    dispatch_continue, dispatch_event,
 };
 
 /// How long each poll+recv slice runs in the drive loop.
@@ -60,6 +61,18 @@ const POLL_SLICE: Duration = Duration::from_millis(10);
 /// - `init_timeout`: the timeout from [`GenServer::init_timeout`] (OTP's
 ///   `{ok, State, Timeout}`), armed before the first mailbox wait.
 ///
+/// # Init continue
+///
+/// Before the first mailbox wait, [`GenServer::init_continue`] (OTP's
+/// `{ok, State, {continue, Continue}}`) is dispatched through
+/// [`GenServer::handle_continue`], chaining on
+/// [`ContinueApply::Chain`](erly_genserver_core::ContinueApply) until the state
+/// settles -- so a hosted process's heavy warm-up runs after the pid is live
+/// and callable but before any inbound message is handled, matching OTP's
+/// ordering. A continue leg that itself returns a receive-timeout or hibernate
+/// owns the post-init disposition (the `init_timeout` is then not additionally
+/// armed). A continue leg that stops runs `terminate` and returns.
+///
 /// # Receive-timeout
 ///
 /// Each inbound mailbox event is threaded through
@@ -86,7 +99,63 @@ pub fn run_drive_loop<G: GenServer>(
     init_timeout: Timeout,
 ) {
     let mut timer = TimeoutTimer::new();
-    if let Timeout::After { after_ms } = init_timeout {
+
+    // OTP `{ok, State, {continue, Continue}}`: dispatch the init continue chain
+    // before the first mailbox receive (gen_server.erl:2290-2298 runs the
+    // `{continue, _}` step ahead of the receive; `handle_action` decodes the
+    // continue action at gen_server.erl:2597). The chain settles the state and,
+    // when a `handle_continue` leg returns a receive-timeout or hibernate, owns
+    // the post-init disposition -- so `init_timeout` is armed only when the
+    // chain settled plainly (or there was no continue), matching OTP's single
+    // (exclusive) init action.
+    let mut pending_init_timeout = match init_timeout {
+        Timeout::After { after_ms } => Some(after_ms),
+        _ => None,
+    };
+    if let Some(mut cont) = G::init_continue(&state) {
+        loop {
+            match dispatch_continue::<G>(state, cont) {
+                ContinueApply::Done { state: next } => {
+                    state = next;
+                    break;
+                }
+                ContinueApply::Timeout {
+                    state: next,
+                    after_ms,
+                } => {
+                    // The continue's own receive-timeout. On `Node` (no wheel)
+                    // this arm panics loud, same as the mailbox path.
+                    timer.arm(node, &pid, after_ms);
+                    state = next;
+                    pending_init_timeout = None;
+                    break;
+                }
+                ContinueApply::Hibernate { state: next } => {
+                    // This Rust bridge blocks in mailbox.recv and has no
+                    // compactable BEAM heap; hibernate is the disposition, so
+                    // suppress the init receive-timeout.
+                    state = next;
+                    pending_init_timeout = None;
+                    break;
+                }
+                ContinueApply::Chain {
+                    state: next,
+                    cont: next_cont,
+                } => {
+                    state = next;
+                    cont = next_cont;
+                }
+                ContinueApply::Stop {
+                    reason,
+                    state: next,
+                } => {
+                    G::terminate(reason, next);
+                    return;
+                }
+            }
+        }
+    }
+    if let Some(after_ms) = pending_init_timeout {
         timer.arm(node, &pid, after_ms);
     }
     loop {

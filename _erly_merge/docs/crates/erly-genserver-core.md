@@ -149,6 +149,7 @@ enum ApplyResult<S> {
                     reason: Term, state: S },
 }
 enum ContinueApply<S> { Done, Timeout, Hibernate, Chain, Stop }
+fn continue_apply_from_reply<S>(ContinueReply<S>) -> ContinueApply<S>
 fn dispatch_continue<G: GenServer>(state: G::State, cont: Term)
     -> ContinueApply<G::State>
 fn outcome_from_call_reply<St>(CallReply<St>, GenCallEnvelope) -> Outcome<St>
@@ -183,17 +184,21 @@ pub use erly_node_substrate::SystemMessage;
 ### Known gaps (in-domain, not yet implemented)
 
 - **Callback reply types cannot request a continue.** The core ships
-  `handle_continue`, `init_continue`, `ContinueReply`, and
-  `dispatch_continue`, but none of `CallReply`, `CastReply`, or
-  `InfoReply` have a `{noreply, State, {continue, _}}` variant. In OTP,
-  every callback can return the continue action
-  (`gen_server.erl` action type, lines 738-744). Without these variants,
-  the only continue entry point is `init_continue`, which
-  `spawn_genserver` does not compute or thread to the caller's
-  `thread_fn` (it passes `init_timeout` only). A tool builder porting a
-  gen_server that uses `handle_continue` from any callback other than
-  init will find the mechanism unreachable. In tension with
-  `Status: ready`.
+  `handle_continue`, `init_continue`, `ContinueReply`,
+  `continue_apply_from_reply`, and `dispatch_continue`, but none of
+  `CallReply`, `CastReply`, or `InfoReply` have a
+  `{noreply, State, {continue, _}}` variant. In OTP, every callback can
+  return the continue action (`gen_server.erl` action type, lines
+  738-744). Without these variants, the only continue entry point is
+  `init_continue` (the init-returns-fast contract). The `-blocking` and
+  `-tokio` bridge drive loops now dispatch the `init_continue` chain
+  before the first mailbox receive (each is generic over `G`, so it calls
+  `G::init_continue` / `handle_continue` directly); core's substrate-generic
+  `spawn_genserver` still threads only `init_timeout` to the caller's
+  `thread_fn`, so a bring-your-own drive loop calls `G::init_continue`
+  itself. A tool builder porting a gen_server that uses `handle_continue`
+  from any callback *other than init* will still find that entry point
+  unreachable. In tension with `Status: ready`.
 - **Extended `init` return shapes (stop vs error).** OTP's
   `gen_server:init/1` can return `{ok, State}`, `{ok, State, Action}`,
   `{stop, Reason}`, `ignore`, or `{error, Reason}`

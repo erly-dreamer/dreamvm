@@ -18,9 +18,10 @@ use std::future::Future;
 
 use erly_etf::Term;
 use erly_genserver_core::{
-    ApplyResult, CallReply, CastReply, Dispatch, GenServerError, InfoReply, Outcome, SysReply,
-    Timeout, TimeoutTimer, TimerVerdict, apply_outcome, classify, outcome_from_call_reply,
-    outcome_from_cast_reply, outcome_from_info_reply, outcome_from_sys_reply,
+    ApplyResult, CallReply, CastReply, ContinueApply, ContinueReply, Dispatch, GenServerError,
+    InfoReply, Outcome, SysReply, Timeout, TimeoutTimer, TimerVerdict, apply_outcome, classify,
+    continue_apply_from_reply, outcome_from_call_reply, outcome_from_cast_reply,
+    outcome_from_info_reply, outcome_from_sys_reply,
 };
 use erly_node_substrate::{GenCallEnvelope, NodeSubstrate, SubstrateEvent, SystemMessage};
 use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeEvent, node_down_reason_term};
@@ -65,10 +66,11 @@ fn normal_atom() -> Term {
 /// # EXIT signals
 ///
 /// When the mailbox has `trap_exit = true`, `MailboxEvent::Exit { from, reason }`
-/// is surfaced as `{'EXIT', from_pid, reason}` to `handle_info`. The mailbox
-/// option is not set by default in `spawn_genserver`; callers that want to
-/// trap exits should use a custom `MailboxOptions` and wire the drive loop
-/// manually.
+/// is surfaced as `{'EXIT', from_pid, reason}` to `handle_info`.
+/// [`spawn_genserver`] sets the hosted mailbox's `trap_exit` flag from
+/// [`AsyncGenServer::trap_exit`] (default `false`), so a server that overrides
+/// `trap_exit` to return `true` traps linked-process EXITs without any custom
+/// mailbox wiring.
 ///
 /// # Error handling
 ///
@@ -99,6 +101,57 @@ pub trait AsyncGenServer: Send + 'static {
         Self: Sized,
     {
         Timeout::Infinity
+    }
+
+    /// The continue instruction to dispatch immediately after a successful
+    /// [`init`](Self::init), OTP's `init` return
+    /// `{ok, State, {continue, Continue}}` (`gen_server.erl:2597`).
+    ///
+    /// This is the **init-returns-fast** contract: `init` establishes identity
+    /// and registers the name, returns quickly, and any heavy start-up work runs
+    /// in [`handle_continue`](Self::handle_continue) *after* the pid is live and
+    /// callable, so a supervisor's synchronous start is not blocked on the heavy
+    /// work. Mirrors `erly_genserver_core::GenServer::init_continue`; like
+    /// [`init_timeout`](Self::init_timeout) it is a pure decision from the
+    /// initialised state, so it is **not** async.
+    ///
+    /// Default: `None` (the `{ok, State}` shape, no init-time continue).
+    fn init_continue(_state: &Self::State) -> Option<Term>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Handle a continue instruction (OTP's `handle_continue/2`, OTP 21+,
+    /// `gen_server.erl:439-442`).
+    ///
+    /// Invoked when [`init_continue`](Self::init_continue) returned `Some`, or a
+    /// previous `handle_continue` chained a
+    /// [`ContinueReply::Continue`](erly_genserver_core::ContinueReply::Continue).
+    /// It runs before the process handles its next mailbox message, so a
+    /// `gen_server:call` that arrives during start-up waits in the mailbox until
+    /// the continue chain settles, matching OTP's ordering.
+    ///
+    /// Default: **stop loud**. OTP crashes a process that returns a continue but
+    /// does not export `handle_continue/2` (an `undef`); this default is the
+    /// typed analogue -- a server that returns a continue shape MUST override
+    /// this, and until it does the server stops with an explicit
+    /// `{bad_continue, Msg}` reason rather than silently dropping the deferred
+    /// work. Mirrors `erly_genserver_core::GenServer::handle_continue`.
+    fn handle_continue(
+        state: Self::State,
+        msg: Term,
+    ) -> impl Future<Output = ContinueReply<Self::State>> + Send
+    where
+        Self: Sized,
+    {
+        async {
+            ContinueReply::Stop {
+                reason: Term::Tuple(vec![Term::Atom(Atom::known("bad_continue")), msg]),
+                state,
+            }
+        }
     }
 
     /// Handle an inbound `gen_server:call` request.
@@ -142,6 +195,25 @@ pub trait AsyncGenServer: Send + 'static {
         Self: Sized,
     {
         async { SysReply::Ignore { state } }
+    }
+
+    /// Whether the process should trap EXIT signals.
+    ///
+    /// When `true`, EXIT signals from linked processes are converted to
+    /// `{'EXIT', From, Reason}` messages and delivered via
+    /// [`handle_info`](Self::handle_info); when `false` (the default), an
+    /// abnormal EXIT from a linked process stops the server. [`spawn_genserver`]
+    /// reads this at spawn time to set the hosted mailbox's `trap_exit` flag,
+    /// mirroring `erly_genserver_core::GenServer::trap_exit` on the sync side.
+    ///
+    /// The default is `false`, matching OTP's ordinary process default
+    /// (`proc_lib` links a `gen_server` to its parent but does not enable
+    /// `trap_exit`).
+    fn trap_exit() -> bool
+    where
+        Self: Sized,
+    {
+        false
     }
 
     /// Called when the server is stopping. `reason` is the stop reason
@@ -190,7 +262,13 @@ pub async fn spawn_genserver<G: AsyncGenServer>(
 ) -> Result<Pid, GenServerError<erly_node_tokio::NodeError>> {
     use erly_node_substrate::{NodeSubstrate, SpawnOptions};
 
-    let options = SpawnOptions { trap_exit: false };
+    // Read the callback's trap_exit policy at spawn time so the hosted mailbox
+    // delivers a linked-process EXIT as an `{'EXIT', From, Reason}` message to
+    // handle_info (trap_exit = true) rather than killing the process. Mirrors
+    // the sync `spawn_genserver`, which reads `GenServer::trap_exit()`.
+    let options = SpawnOptions {
+        trap_exit: G::trap_exit(),
+    };
     let (pid, mailbox) = {
         let mut sub = node.substrate().await;
         sub.spawn_local_named(name, options)
@@ -255,6 +333,21 @@ pub(crate) async fn dispatch_async<G: AsyncGenServer>(
     }
 }
 
+/// Async continue dispatch: await one [`AsyncGenServer::handle_continue`] and
+/// classify its [`ContinueReply`] into a [`ContinueApply`] verdict.
+///
+/// The async counterpart of core's `dispatch_continue`: `handle_continue` is a
+/// future here, so this awaits it and reuses core's pure
+/// [`continue_apply_from_reply`] mapper -- the same shared-mapping discipline as
+/// [`dispatch_async`] uses the `outcome_from_*` helpers, so the sync and async
+/// continue paths classify identically.
+pub(crate) async fn dispatch_continue_async<G: AsyncGenServer>(
+    state: G::State,
+    cont: Term,
+) -> ContinueApply<G::State> {
+    continue_apply_from_reply(G::handle_continue(state, cont).await)
+}
+
 /// Feed one [`NodeEvent`] (from [`Node::pending_events_notified`] + drain)
 /// through the gen_server callbacks, routing peer lifecycle onto
 /// `SubstrateEvent::NodeUp` / `NodeDown`.
@@ -317,7 +410,65 @@ async fn run_drive_loop<G: AsyncGenServer>(
     // drives its own loop over the same core primitives. See
     // `erly-genserver-blocking::run_drive_loop`.
     let mut timer = TimeoutTimer::new();
-    if let Timeout::After { after_ms } = init_timeout {
+
+    // OTP `{ok, State, {continue, Continue}}`: dispatch the init continue chain
+    // before the first mailbox receive (gen_server.erl:2290-2298 runs the
+    // `{continue, _}` step ahead of the receive; `handle_action` decodes the
+    // continue action at gen_server.erl:2597). The chain settles the state and,
+    // when a `handle_continue` leg returns a receive-timeout or hibernate, owns
+    // the post-init disposition -- so `init_timeout` is armed only when the
+    // chain settled plainly (or there was no continue), matching OTP's single
+    // (exclusive) init action.
+    let mut pending_init_timeout = match init_timeout {
+        Timeout::After { after_ms } => Some(after_ms),
+        _ => None,
+    };
+    if let Some(mut cont) = G::init_continue(&state) {
+        loop {
+            match dispatch_continue_async::<G>(state, cont).await {
+                ContinueApply::Done { state: next } => {
+                    state = next;
+                    break;
+                }
+                ContinueApply::Timeout {
+                    state: next,
+                    after_ms,
+                } => {
+                    // The continue's own receive-timeout. On `Node` (no wheel)
+                    // this arm panics loud, same as the mailbox path.
+                    let mut sub = node.substrate().await;
+                    timer.arm(&mut sub, &pid, after_ms);
+                    drop(sub);
+                    state = next;
+                    pending_init_timeout = None;
+                    break;
+                }
+                ContinueApply::Hibernate { state: next } => {
+                    // The task parks on mailbox.recv and this bridge has no
+                    // compactable BEAM heap; hibernate is the disposition, so
+                    // suppress the init receive-timeout.
+                    state = next;
+                    pending_init_timeout = None;
+                    break;
+                }
+                ContinueApply::Chain {
+                    state: next,
+                    cont: next_cont,
+                } => {
+                    state = next;
+                    cont = next_cont;
+                }
+                ContinueApply::Stop {
+                    reason,
+                    state: next,
+                } => {
+                    G::terminate(reason, next).await;
+                    return;
+                }
+            }
+        }
+    }
+    if let Some(after_ms) = pending_init_timeout {
         let mut sub = node.substrate().await;
         timer.arm(&mut sub, &pid, after_ms);
     }
