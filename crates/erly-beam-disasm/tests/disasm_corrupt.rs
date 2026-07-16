@@ -467,6 +467,29 @@ fn corrupt_impt_chunk_surfaces_chunk_decode_error() {
 }
 
 #[test]
+fn chunk_decode_preserves_typed_beam_error_source() {
+    use std::error::Error;
+
+    // A 1-byte ImpT payload cannot hold the 4-byte count word, so
+    // erly-beam-format's index-table decoder returns
+    // BeamError::IndexTableMalformed. disassemble wraps it as
+    // ChunkDecode with the typed BeamError as the error source; the
+    // source chain must survive (not be flattened into a String) so a
+    // caller can downcast to the underlying BeamError.
+    let bytes = with_named_chunk_payload(SMOKE, b"ImpT", &[0x00]);
+    let err = disasm_bytes(&bytes).expect_err("corrupt ImpT should fail");
+
+    let source = err.source().expect("ChunkDecode carries a typed source");
+    let beam_err = source
+        .downcast_ref::<erly_beam_format::BeamError>()
+        .expect("source downcasts to BeamError");
+    assert!(matches!(
+        beam_err,
+        erly_beam_format::BeamError::IndexTableMalformed
+    ));
+}
+
+#[test]
 fn corrupt_line_chunk_surfaces_chunk_decode_error() {
     // A 1-byte Line payload cannot hold the Line chunk header;
     // erly-beam-format's line decoder returns Err, wrapped as

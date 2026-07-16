@@ -4,7 +4,7 @@
 //! Mirrors `beam_disasm.erl`'s `beam_disasm_code` / `disasm_code` /
 //! `get_function_chunks` / `resolve_names` pipeline.
 
-use erly_beam_format::{LineTable, ParsedBeam};
+use erly_beam_format::{BeamError, LineTable, ParsedBeam};
 use erly_etf::Term;
 use erly_symbols::Atom;
 
@@ -97,13 +97,12 @@ pub(crate) struct RawInstruction {
 pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
     let code = beam
         .chunk(b"Code")
-        .ok_or(DisasmError::ChunkDecode {
+        .ok_or_else(|| {
             // `Code` is a mandatory chunk in erly-beam-format's parse
             // gate, so a real ParsedBeam always has it; surface a typed
             // error rather than panicking if a future caller hands us a
             // hand-built value without one.
-            table: "Code",
-            detail: "Code chunk absent".to_string(),
+            DisasmError::chunk_decode("Code", BeamError::MandatoryChunkMissing { id: *b"Code" })
         })?
         .data;
 

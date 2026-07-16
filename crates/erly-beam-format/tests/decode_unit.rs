@@ -760,8 +760,11 @@ fn parse_exports_truncated() {
     ]);
     let parsed = ParsedBeam::parse(&beam).expect("should parse");
     assert!(
-        matches!(parsed.exports().unwrap_err(), BeamError::AtomTableMalformed),
-        "expected AtomTableMalformed for truncated ExpT"
+        matches!(
+            parsed.exports().unwrap_err(),
+            BeamError::IndexTableMalformed
+        ),
+        "expected IndexTableMalformed for truncated ExpT"
     );
 }
 

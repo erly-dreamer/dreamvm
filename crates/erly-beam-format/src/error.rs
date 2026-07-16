@@ -62,6 +62,13 @@ pub enum BeamError {
     /// structurally invalid (truncated payload, bad atom-name length,
     /// bounds overflow in entry walk, etc.).
     AtomTableMalformed,
+    /// An index-table chunk (`ExpT`, `ImpT`, or `LocT`) was present but
+    /// its byte layout was structurally invalid: the count word was
+    /// missing, or the declared entry count ran past the payload end
+    /// (each entry is a fixed 12-byte `<<I1:32, I2:32, I3:32>>` triple).
+    /// Distinct from [`Self::AtomTableMalformed`], which covers the atom
+    /// table proper and out-of-range atom-index resolution.
+    IndexTableMalformed,
     /// An atom name in the table failed construction: invalid
     /// UTF-8 for an `AtU8` chunk, or a name that exceeds the
     /// atom-length cap imposed by `erly-symbols`.
@@ -191,6 +198,9 @@ impl fmt::Display for BeamError {
             Self::AtomTableMissing => f.write_str("BEAM has neither an AtU8 nor an Atom chunk"),
             Self::AtomTableMalformed => {
                 f.write_str("atom table payload was structurally malformed")
+            }
+            Self::IndexTableMalformed => {
+                f.write_str("index table (ExpT/ImpT/LocT) payload was structurally malformed")
             }
             Self::BadAtomConstruction { chunk, source } => {
                 write!(

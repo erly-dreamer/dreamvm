@@ -2,7 +2,10 @@
 //!
 //! Index-table wire format (ExpT / ImpT / LocT):
 //!   <<NumEntries:32, [<<I1:32, I2:32, I3:32>> || _ <- 1..NumEntries]>>
-//! Atom indices are 1-based; index 0 and out-of-range -> AtomTableMalformed.
+//! A structurally malformed index table (missing count word, entry
+//! count running past the payload) surfaces as IndexTableMalformed.
+//! Atom indices within an entry are 1-based; index 0 and out-of-range
+//! atom references resolve to AtomTableMalformed.
 
 use crate::error::BeamError;
 use erly_etf::Term;
@@ -180,7 +183,9 @@ pub enum DebugInfo {
 /// triples, then resolve atoms.
 ///
 /// Wire format: `<<Count:32, [<<I1:32, I2:32, I3:32>>]>>`.
-/// Atom indices are 1-based; 0 or out-of-range -> `AtomTableMalformed`.
+/// A structurally malformed table surfaces as `IndexTableMalformed`;
+/// an entry's atom index that is 0 or out-of-range surfaces as
+/// `AtomTableMalformed`.
 pub(crate) fn decode_expt(data: &[u8], atoms: &[Atom]) -> Result<Vec<Export>, BeamError> {
     let (count, entries) = read_index_table(data)?;
     let mut out = Vec::with_capacity(count);
@@ -230,11 +235,12 @@ pub(crate) fn decode_loct(data: &[u8], atoms: &[Atom]) -> Result<Vec<Local>, Bea
 ///
 /// Returns `(count, vec_of_triples)`. Uses a pre-allocation cap so a
 /// hostile count word cannot force a huge allocation before we detect
-/// truncation in the per-entry loop.
+/// truncation in the per-entry loop. A missing count word or an entry
+/// count that runs past the payload surfaces as `IndexTableMalformed`.
 #[allow(clippy::type_complexity)]
 fn read_index_table(data: &[u8]) -> Result<(usize, Vec<(u32, u32, u32)>), BeamError> {
     if data.len() < 4 {
-        return Err(BeamError::AtomTableMalformed);
+        return Err(BeamError::IndexTableMalformed);
     }
     let count = be_u32(data, 0) as usize;
     // Each entry is 12 bytes; cap pre-alloc defensively.
@@ -243,9 +249,9 @@ fn read_index_table(data: &[u8]) -> Result<(usize, Vec<(u32, u32, u32)>), BeamEr
     for i in 0..count {
         let base = 4 + i * 12;
         // Each entry is 3 × u32 = 12 bytes.
-        let end = base.checked_add(12).ok_or(BeamError::AtomTableMalformed)?;
+        let end = base.checked_add(12).ok_or(BeamError::IndexTableMalformed)?;
         if end > data.len() {
-            return Err(BeamError::AtomTableMalformed);
+            return Err(BeamError::IndexTableMalformed);
         }
         let i1 = be_u32(data, base);
         let i2 = be_u32(data, base + 4);

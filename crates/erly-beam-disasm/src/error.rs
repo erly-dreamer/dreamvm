@@ -10,7 +10,12 @@ use std::fmt;
 use erly_beam_format::BeamError;
 
 /// Errors returned by [`crate::disassemble`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Not `PartialEq` / `Eq`: the [`DisasmError::ChunkDecode`] variant
+/// carries a typed [`BeamError`] source, which is not itself
+/// comparable (its `Decompress` variant wraps a non-`Eq`
+/// `io::Error`). Match variants with `matches!` rather than `==`.
+#[derive(Debug, Clone)]
 pub enum DisasmError {
     /// The `Code` chunk was shorter than the 20-byte sub-header.
     CodeHeaderTruncated {
@@ -146,24 +151,21 @@ pub enum DisasmError {
         what: &'static str,
     },
     /// A sibling-chunk decoder in `erly-beam-format` failed (atom,
-    /// import, literal, or line table). The underlying error is
-    /// preserved as a string for diagnostic; the typed source lives in
-    /// `erly-beam-format` and the resolution step here cannot proceed
-    /// without it.
+    /// import, literal, or line table). The underlying typed
+    /// [`BeamError`] is preserved as the error source so callers can
+    /// inspect or downcast it; the resolution step here cannot proceed
+    /// without the sibling table.
     ChunkDecode {
         /// Which sibling table failed to decode.
         table: &'static str,
-        /// Display of the underlying `BeamError`.
-        detail: String,
+        /// The underlying typed `erly-beam-format` decode error.
+        source: BeamError,
     },
 }
 
 impl DisasmError {
     pub(crate) fn chunk_decode(table: &'static str, err: BeamError) -> Self {
-        DisasmError::ChunkDecode {
-            table,
-            detail: err.to_string(),
-        }
+        DisasmError::ChunkDecode { table, source: err }
     }
 }
 
@@ -232,11 +234,18 @@ impl fmt::Display for DisasmError {
             DisasmError::MalformedTypeChunk { what } => {
                 write!(f, "malformed Type chunk: {what}")
             }
-            DisasmError::ChunkDecode { table, detail } => {
-                write!(f, "{table} chunk decode failed: {detail}")
+            DisasmError::ChunkDecode { table, source } => {
+                write!(f, "{table} chunk decode failed: {source}")
             }
         }
     }
 }
 
-impl std::error::Error for DisasmError {}
+impl std::error::Error for DisasmError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            DisasmError::ChunkDecode { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}

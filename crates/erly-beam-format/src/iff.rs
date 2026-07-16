@@ -253,7 +253,7 @@ impl<'a> ParsedBeam<'a> {
             // reaching `None` here would mean the gate was bypassed.
             Some(c) => decode_expt(c.data, &self.atoms),
             None => unreachable!(
-                "ExpT is a mandatory chunk per the parse-time gate — \
+                "ExpT is a mandatory chunk per the parse-time gate -- \
                  None here is an invariant violation in the gate"
             ),
         }
@@ -272,7 +272,7 @@ impl<'a> ParsedBeam<'a> {
             // reaching `None` here would mean the gate was bypassed.
             Some(c) => decode_impt(c.data, &self.atoms),
             None => unreachable!(
-                "ImpT is a mandatory chunk per the parse-time gate — \
+                "ImpT is a mandatory chunk per the parse-time gate -- \
                  None here is an invariant violation in the gate"
             ),
         }

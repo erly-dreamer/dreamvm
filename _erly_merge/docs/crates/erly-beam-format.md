@@ -186,7 +186,9 @@ reuses the same two-field guard as `ParsedBeam::parse` step 1.
 - **Errors.** `BeamError` covers truncation, bad magic, bad form
   size, non-ASCII chunk id, chunk size exceeding form size, atom
   table missing or structurally malformed (`AtomTableMalformed`),
-  atom name encoding or length failure (`BadAtomConstruction` with
+  index table (`ExpT` / `ImpT` / `LocT`) structurally malformed
+  (`IndexTableMalformed`), atom name encoding or length failure
+  (`BadAtomConstruction` with
   typed `AtomError` source from `erly-symbols`), mandatory chunk
   missing, unsupported Line chunk version, ETF decode failure inside
   an ETF-bearing chunk, and `flate2` errors during `LitT`
