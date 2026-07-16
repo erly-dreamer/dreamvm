@@ -16,7 +16,7 @@ use dreamvm_host_runtime::{CompileError, Node, ServiceSpec, ShutdownOutcome, Vm,
 use dreamvm_nif::{ImportError, OwnedTerm, beam_module};
 use dreamvm_term::Term;
 use erly_etf::Term as EtfTerm;
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Mfa};
 
 #[beam_module("strict_config_import_probe")]
 mod strict_import {
@@ -352,14 +352,20 @@ fn compile_and_load_async_runs_the_complete_pipeline() {
     let module = runtime
         .block_on(compile)
         .expect("DREAM compiles and loads Erlang it was handed at runtime");
-    assert_eq!(module, "bridge");
+    assert_eq!(module.as_str(), "bridge");
 
+    let target = Mfa::new(module, Atom::known("add"), 2);
     let sum: i64 = node
-        .eval_blocking("bridge", "add", &[2i64, 40i64], Duration::from_secs(2))
+        .eval_blocking_mfa(&target, &[2i64, 40i64], Duration::from_secs(2))
         .expect("the freshly-compiled Erlang calls the Rust server");
     assert_eq!(sum, 42);
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    assert_eq!(
+        target.module.as_str(),
+        "bridge",
+        "the canonical module identity is independent of VM lifetime"
+    );
 }
 
 /// Compiler diagnostics retain OTP's structured error and warning terms.
@@ -457,10 +463,11 @@ fn vm_config_controls_breaking_import_reloads() {
             .strict_imports(true),
     )
     .expect("strict embedded DREAM boots");
-    strict
+    let strict_module = strict
         .node()
         .compile_and_load_blocking(good, Duration::from_secs(10))
         .expect("initial import target loads");
+    assert_eq!(strict_module.as_str(), "strict_config_import_probe");
     assert_eq!(
         strict_import::value_blocking(strict.node(), Duration::from_secs(2))
             .expect("initial import works"),

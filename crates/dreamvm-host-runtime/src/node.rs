@@ -1699,14 +1699,16 @@ impl Node {
     }
 
     /// Compile Erlang source with the compiler modules loaded in this VM, load
-    /// the result, and return its module name.
+    /// the result, and return its canonical module [`Atom`].
     ///
     /// The pipeline is `erl_scan:string/1` -> `erl_parse:parse_form/1` per
     /// form -> `compile:forms/2` -> `erlang:load_module/2`. The VM's code path
     /// must include the OTP `compiler` and `stdlib` modules. `timeout` covers the
     /// complete scan, parse, compile, and load pipeline, including waits for VM
     /// ingress. Once this returns, the module is available to [`Self::eval`] and
-    /// BEAM processes.
+    /// BEAM processes. The returned identity comes from the compiler result and
+    /// can be moved directly into [`Mfa::new`]; use [`Atom::as_str`] when an
+    /// ordinary Rust string slice is needed.
     ///
     /// # Errors
     ///
@@ -1730,7 +1732,7 @@ impl Node {
         &self,
         src: &str,
         timeout: Duration,
-    ) -> Result<String, CompileError> {
+    ) -> Result<Atom, CompileError> {
         let started = tokio::time::Instant::now();
         let chars = OffHeapTerm::detach(&compile_source_chars(src));
         let scanned = self
@@ -1797,7 +1799,7 @@ impl Node {
         &self,
         src: &str,
         timeout: Duration,
-    ) -> Result<String, CompileError> {
+    ) -> Result<Atom, CompileError> {
         crate::blocking::run(|| {
             let deadline = BlockingDeadline::new(timeout);
             let eval = |stage: CompileStage, args: Vec<Term>| {
@@ -3739,7 +3741,7 @@ fn compile_forms_args(forms: Vec<Term>) -> Vec<Term> {
 }
 
 #[cfg(feature = "beam")]
-fn compile_result(reply: &Term) -> Result<(Term, Term, String), CompileError> {
+fn compile_result(reply: &Term) -> Result<(Term, Term, Atom), CompileError> {
     if let (Some(module), Some(beam)) = (
         compile_tagged_value(reply, "ok", 1),
         compile_tagged_value(reply, "ok", 2),
@@ -3747,7 +3749,7 @@ fn compile_result(reply: &Term) -> Result<(Term, Term, String), CompileError> {
         let ReprView::Atom(atom) = module.view() else {
             return Err(compile_protocol_error("compile:forms/2", reply));
         };
-        let name = atom.atom().as_str().to_owned();
+        let name = atom.atom().clone();
         return Ok((module, beam, name));
     }
 
@@ -3765,9 +3767,9 @@ fn compile_result(reply: &Term) -> Result<(Term, Term, String), CompileError> {
 }
 
 #[cfg(feature = "beam")]
-fn validate_loaded_module(reply: &Term, expected: &str) -> Result<(), CompileError> {
+fn validate_loaded_module(reply: &Term, expected: &Atom) -> Result<(), CompileError> {
     if let Some(module) = compile_tagged_value(reply, "module", 1) {
-        if matches!(module.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected) {
+        if matches!(module.view(), ReprView::Atom(atom) if atom.atom() == expected) {
             return Ok(());
         }
         return Err(compile_protocol_error("erlang:load_module/2", reply));

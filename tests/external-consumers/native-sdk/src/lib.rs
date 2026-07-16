@@ -956,6 +956,27 @@ pub fn compile_error_terms(error: &CompileError) -> Vec<&OwnedTerm> {
     }
 }
 
+/// Compile a module and compose its canonical identity into an MFA using only
+/// the renamed public facade.
+pub async fn compile_target(
+    node: &Node,
+    source: &str,
+    timeout: std::time::Duration,
+) -> Result<Mfa, CompileError> {
+    let module: Atom = node.compile_and_load(source, timeout).await?;
+    Ok(Mfa::new(module, atom("run"), 0))
+}
+
+/// Prove the blocking compiler returns the same composable identity.
+pub fn compile_target_blocking(
+    node: &Node,
+    source: &str,
+    timeout: std::time::Duration,
+) -> Result<Mfa, CompileError> {
+    let module: Atom = node.compile_and_load_blocking(source, timeout)?;
+    Ok(Mfa::new(module, atom("run"), 0))
+}
+
 /// Prove the facade's node handle exposes ordinary Rust identity traits.
 pub fn assert_node_identity_contract() {
     fn assert_identity<T: Clone + std::fmt::Debug + Eq + std::hash::Hash>() {}

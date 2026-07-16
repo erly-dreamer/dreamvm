@@ -176,7 +176,7 @@ async fn install_rules(node: &Node) -> Result<(), CompileError> {
     let module = node
         .compile_and_load(SOURCE, Duration::from_secs(5))
         .await?;
-    assert_eq!(module, "example_rules");
+    assert_eq!(module, atom("example_rules"));
     Ok(())
 }
 ```
@@ -184,9 +184,11 @@ async fn install_rules(node: &Node) -> Result<(), CompileError> {
 The timeout covers scanning, parsing, compilation, and loading. Cancelling the
 future stops the active compiler runner, but it cannot undo stages that already
 completed. If cancellation races with the final load, the module may already be
-installed. Source is parsed as Erlang forms, so every form must end with a dot;
-an incomplete trailing form is returned as `CompileError::Parse` instead of
-being ignored. `CompileError::Compiler` retains OTP's error and warning terms.
+installed. The returned `Atom` is the module's canonical BEAM identity, ready
+to use in an `Mfa`; call `module.as_str()` when ordinary text is more useful.
+Source is parsed as Erlang forms, so every form must end with a dot; an
+incomplete trailing form is returned as `CompileError::Parse` instead of being
+ignored. `CompileError::Compiler` retains OTP's error and warning terms.
 
 On an ordinary OS thread, use `compile_and_load_blocking` with the same explicit
 pipeline timeout. In async code, prefer `compile_and_load`; use

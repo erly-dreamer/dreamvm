@@ -59,8 +59,8 @@ fn run(bundle: RuntimeBundle) -> Result<(), Box<dyn std::error::Error>> {
     let second_module = second
         .node()
         .compile_and_load_blocking(PROBE, Duration::from_secs(10))?;
-    assert_eq!(first_module, "child_tool_probe");
-    assert_eq!(second_module, "child_tool_probe");
+    assert_eq!(first_module.as_str(), "child_tool_probe");
+    assert_eq!(second_module.as_str(), "child_tool_probe");
 
     let (first_mix, first_rebar): (CommandResult, CommandResult) =
         first.node().eval_blocking(
