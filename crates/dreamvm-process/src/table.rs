@@ -102,7 +102,8 @@ use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
 use crate::live_set::SharedLiveSet;
 use crate::name_registry::SharedNameRegistry;
 use crate::pending_work_limits::{
-    PendingWorkDefaultsStore, PendingWorkKind, PendingWorkLimit, PendingWorkLimits,
+    PendingWorkDefaultsCache, PendingWorkDefaultsStore, PendingWorkKind, PendingWorkLimit,
+    PendingWorkLimits,
 };
 use crate::pid_gen::PidGenerator;
 use crate::process::{
@@ -1582,6 +1583,8 @@ pub struct ProcessTable {
     spawn_defaults: Arc<SpawnDefaultsStore>,
     /// Pending-work defaults shared by every table shard in this VM.
     pending_work_defaults: Arc<PendingWorkDefaultsStore>,
+    /// Scheduler-local read cache for the rarely changed pending-work defaults.
+    pending_work_defaults_cache: PendingWorkDefaultsCache,
     /// Pending wakeups accumulated by process BIF shims and monitor notifications.
     ///
     /// Signal-triggered and message-arrival wakeups share this buffer.
@@ -2104,6 +2107,7 @@ impl ProcessTable {
             atom_table,
             spawn_defaults,
             pending_work_defaults,
+            pending_work_defaults_cache: PendingWorkDefaultsCache::default(),
             pending_wakeups: Vec::new(),
             pending_fiber_apply_cancels: Vec::new(),
             os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new()),
@@ -2218,6 +2222,7 @@ impl ProcessTable {
             atom_table,
             spawn_defaults,
             pending_work_defaults,
+            pending_work_defaults_cache: PendingWorkDefaultsCache::default(),
             pending_wakeups: Vec::new(),
             pending_fiber_apply_cancels: Vec::new(),
             os_signal_inbox: Arc::new(dreamvm_resources::os_signal_inbox::OsSignalInbox::new()),
@@ -3171,11 +3176,13 @@ impl ProcessTable {
     /// lookup is needed only when this pid actually carries local constraints.
     #[must_use]
     pub fn effective_pending_work_limit(
-        &self,
+        &mut self,
         pid: &ErlPid,
         kind: PendingWorkKind,
     ) -> Option<PendingWorkLimit> {
-        let defaults = self.pending_work_defaults.get();
+        let defaults = self
+            .pending_work_defaults
+            .get_cached(&mut self.pending_work_defaults_cache);
         let inherited = match kind {
             PendingWorkKind::PendingMessages => defaults.pending_messages(),
             PendingWorkKind::PendingSignals => defaults.pending_signals(),
@@ -12796,19 +12803,29 @@ mod tests {
             Arc::clone(&spawn_defaults),
             Arc::clone(&pending_work_defaults),
         );
-        let sibling = ProcessTable::with_arc_pid_gen_and_defaults(
+        let mut sibling = ProcessTable::with_arc_pid_gen_and_defaults(
             pid_gen,
             Arc::clone(&atoms),
             spawn_defaults,
             pending_work_defaults,
         );
         let separate_vm = ProcessTable::new(atoms);
+        let sibling_pid = sibling.try_spawn(SpawnOpts::default()).unwrap();
+
+        assert_eq!(
+            sibling.effective_pending_work_limit(&sibling_pid, PendingWorkKind::PendingSignals),
+            None
+        );
 
         first
             .pending_work_defaults()
             .set(PendingWorkLimits::new().with_pending_signals(pending_work_limit(7)));
         assert_eq!(
             sibling.pending_work_defaults().get().pending_signals(),
+            Some(pending_work_limit(7))
+        );
+        assert_eq!(
+            sibling.effective_pending_work_limit(&sibling_pid, PendingWorkKind::PendingSignals),
             Some(pending_work_limit(7))
         );
         assert!(separate_vm.pending_work_defaults().get().is_empty());

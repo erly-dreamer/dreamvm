@@ -3,6 +3,7 @@
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 
@@ -206,7 +207,28 @@ fn tighter(
 /// coherent two-limit snapshot.
 pub struct PendingWorkDefaultsStore {
     current: ArcSwap<PendingWorkLimits>,
+    generation: AtomicU64,
     writer: Mutex<()>,
+}
+
+/// One process-table shard's cached view of the VM-wide defaults.
+///
+/// A table is scheduler-owned, so this cache needs no synchronization of its
+/// own. The shared store's generation tells the table when it must refresh the
+/// `ArcSwap` snapshot.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingWorkDefaultsCache {
+    generation: u64,
+    limits: PendingWorkLimits,
+}
+
+impl Default for PendingWorkDefaultsCache {
+    fn default() -> Self {
+        Self {
+            generation: u64::MAX,
+            limits: PendingWorkLimits::new(),
+        }
+    }
 }
 
 impl PendingWorkDefaultsStore {
@@ -215,6 +237,7 @@ impl PendingWorkDefaultsStore {
     pub fn new() -> Self {
         Self {
             current: ArcSwap::from_pointee(PendingWorkLimits::new()),
+            generation: AtomicU64::new(0),
             writer: Mutex::new(()),
         }
     }
@@ -225,6 +248,30 @@ impl PendingWorkDefaultsStore {
         **self.current.load()
     }
 
+    /// Read through a scheduler-owned process-table cache.
+    ///
+    /// Pending-work defaults are consulted at both ends of every process slot
+    /// but change only through rare configuration writes. The generation load
+    /// keeps that common read to one atomic and a copied 16-byte value; an
+    /// `ArcSwap` guard is acquired only after a write invalidates the cache.
+    pub(crate) fn get_cached(&self, cache: &mut PendingWorkDefaultsCache) -> PendingWorkLimits {
+        let generation = self.generation.load(Ordering::Acquire);
+        if cache.generation == generation {
+            return cache.limits;
+        }
+
+        loop {
+            let before = self.generation.load(Ordering::Acquire);
+            let limits = **self.current.load();
+            let after = self.generation.load(Ordering::Acquire);
+            if before == after {
+                cache.generation = after;
+                cache.limits = limits;
+                return limits;
+            }
+        }
+    }
+
     /// Replace both defaults as one snapshot.
     pub fn set(&self, limits: PendingWorkLimits) {
         let _guard = self
@@ -232,6 +279,7 @@ impl PendingWorkDefaultsStore {
             .lock()
             .expect("pending-work defaults writer poisoned");
         self.current.store(std::sync::Arc::new(limits));
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     /// Set or clear one VM-wide default.
@@ -253,6 +301,7 @@ impl PendingWorkDefaultsStore {
         let mut next = **self.current.load();
         let result = update(&mut next);
         self.current.store(std::sync::Arc::new(next));
+        self.generation.fetch_add(1, Ordering::Release);
         result
     }
 
@@ -311,6 +360,30 @@ mod tests {
                 .value(),
             0
         );
+    }
+
+    #[test]
+    fn table_cache_refreshes_after_each_defaults_write() {
+        let store = PendingWorkDefaultsStore::new();
+        let mut cache = PendingWorkDefaultsCache::default();
+
+        assert!(store.get_cached(&mut cache).is_empty());
+
+        let message_limit = limit(10);
+        let signal_limit = limit(20);
+        store.set(
+            PendingWorkLimits::new()
+                .with_pending_messages(message_limit)
+                .with_pending_signals(signal_limit),
+        );
+        let after_set = store.get_cached(&mut cache);
+        assert_eq!(after_set.pending_messages(), Some(message_limit));
+        assert_eq!(after_set.pending_signals(), Some(signal_limit));
+
+        store.set_limit(PendingWorkKind::PendingMessages, None);
+        let after_update = store.get_cached(&mut cache);
+        assert_eq!(after_update.pending_messages(), None);
+        assert_eq!(after_update.pending_signals(), Some(signal_limit));
     }
 
     #[test]

@@ -192,6 +192,12 @@ lazy rare state, so the ordinary unconstrained process pays no allocation.
 Limits are numerically checked when constructed. Spawn admission remains
 independent of the current VM defaults.
 
+Each table caches the store's copied two-limit snapshot and compares a shared
+generation at every effective-policy read. Configuration writes publish a new
+snapshot and advance that generation, so the next read in every table refreshes
+its cache. The ordinary scheduler path therefore avoids an `ArcSwap` guard
+without weakening live configuration semantics.
+
 VM defaults remain live, preserving the existing runtime configuration
 semantics. Effective policy is the tighter of the current VM default and the
 stored process constraints. A later VM-wide tightening therefore applies to

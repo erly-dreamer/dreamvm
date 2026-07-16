@@ -22,6 +22,8 @@ The current measurements and rejected local experiments are kept under
 
 - [`current-process-slot-2026-07-09.md`](../perf/runs/current-process-slot-2026-07-09.md)
   records the existing identity-only slot;
+- [`process-row-pending-work-cache-2026-07-16.md`](../perf/runs/process-row-pending-work-cache-2026-07-16.md)
+  records the accepted scheduler-local cache for live pending-work defaults;
 - [`process-row-negative-probes-2026-07-08.md`](../perf/runs/process-row-negative-probes-2026-07-08.md)
   records the local changes that did not help; and
 - [`jit-process-receive-loop-gated-2026-07-08.md`](../perf/runs/jit-process-receive-loop-gated-2026-07-08.md)
@@ -106,6 +108,9 @@ The near-term path is smaller and safer:
 - extend `RunningSlotContext` only with state already read at the slot boundary;
 - combine repeated table mutations into one borrow where the API stays clear;
 - retain the packed local key across process operations;
+- cache rarely changed VM policy values behind an explicit generation, as the
+  pending-work defaults now do, while checking the generation at each policy
+  read; this is a copied small value, not a lifecycle-state mirror;
 - avoid mirroring authoritative lifecycle state; and
 - re-profile after JIT or interpreter changes alter the cost balance.
 
