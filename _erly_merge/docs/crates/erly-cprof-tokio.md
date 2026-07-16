@@ -40,7 +40,9 @@ References:
 
 - `~/github/erlang/otp/lib/tools/src/cprof.erl`:
   `start/0` (line 72), `start/1` (line 90), `start/2` (line 102),
-  `start/3` (line 119), `stop/0` (line 133), `restart/0` (line 187),
+  `start/3` (line 119), `stop/0` (line 133), `stop/1` (line 150),
+  `stop/2` (line 162), `stop/3` (line 180), `restart/0` (line 187),
+  `restart/1` (line 205), `restart/2` (line 217), `restart/3` (line 236),
   `pause/0` (line 249), `pause/1` (line 266), `pause/2` (line 278),
   `pause/3` (line 296), `analyse/0` (line 310), `analyse/1` (line 333),
   `analyse/2` (line 373).
@@ -97,7 +99,9 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
         limit: u32,
     ) -> Result<CprofAnalysis, CprofTokioClientError>;
     pub async fn stop(&self) -> Result<u64, CprofTokioClientError>;
+    pub async fn stop_scoped(&self, scope: &CprofScope) -> Result<u64, CprofTokioClientError>;
     pub async fn restart(&self) -> Result<u64, CprofTokioClientError>;
+    pub async fn restart_scoped(&self, scope: &CprofScope) -> Result<u64, CprofTokioClientError>;
 }
 ```
 
@@ -203,15 +207,6 @@ itself exits unexpectedly mid-call.
 
 ## Out of scope
 
-### Known gaps (in-domain, not yet implemented)
-
-- **Scoped `stop` / `restart` wrappers.** `stop/1,2,3` and
-  `restart/1,2,3` (cprof.erl:150-181, 205-237) mirror the
-  `start/*` arity table. The crate supports scoped `start` via
-  `CprofScope` but only unscoped `stop` / `restart`. A tool
-  builder running multiple scoped profiles simultaneously would
-  expect scoped teardown for symmetry. No engineering blocker.
-
 ### Out of domain
 
 - **Node-bound construction.** Lives on `erly-node-tokio`
@@ -260,9 +255,9 @@ itself exits unexpectedly mid-call.
 ## Definition of done for v0.1
 
 - `CprofTokioClient::connect`, `with_adapter`, `start`, `pause`,
-  `analyse`, `analyse_limit`, `analyse_module`, `stop`, `restart`,
-  `sample`, `rpc_timeout`, `set_rpc_timeout`, `peer`, `close`
-  implemented and documented.
+  `analyse`, `analyse_limit`, `analyse_module`, `stop`, `stop_scoped`,
+  `restart`, `restart_scoped`, `sample`, `rpc_timeout`,
+  `set_rpc_timeout`, `peer`, `close` implemented and documented.
 - `CprofTokioClientError` defined with all variants listed in this doc,
   including `WireEncode`, `ZeroCreation`, and `DriverGone`.
 - `From<DriveError<E>>` implemented for `CprofTokioClientError`.
@@ -277,8 +272,9 @@ itself exits unexpectedly mid-call.
     and wire-encode variant coverage.
   - `tests/reply_unwrapping.rs`: `start` SmallInteger / Integer /
     atom / tuple / badrpc paths; `pause` count / atom / scope-label
-    (pause/0 vs pause/1) / badrpc / wire-target paths; `stop` and
-    `restart` count paths;
+    (pause/0 vs pause/1) / badrpc / wire-target paths; `stop_scoped`
+    and `restart_scoped` count / scope-label / badrpc / wire-target
+    paths; `stop` and `restart` count paths;
     `stop` atom path; `analyse`, `analyse_limit`, and
     `analyse_module` happy, BadRpc, UnexpectedReply, and Decode paths;
     BigInt count paths; decode-error connection recovery; `sample`
@@ -333,11 +329,6 @@ the hot path.
    `analyse`) or very tight latency budgets may want separate control
    over these values. Speculative ergonomics: no caller has hit the
    default yet. Same posture as the blocking sibling.
-2. **Scoped `stop/restart`.** Known gap (see above). The
-   `CprofScope` enum is already in place; encoding scoped
-   stop/restart is mechanical. The open question is whether a
-   multi-scope profiling harness shape emerges that needs scoped
-   teardown, at which point the gap closes.
 
 ## Notes on design choices
 

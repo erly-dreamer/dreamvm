@@ -157,6 +157,114 @@ async fn start_badrpc_surfaces_as_badrpc() {
 }
 
 // ---------------------------------------------------------------------------
+// scoped stop/* and restart/* -- same integer-count shape as start/*
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stop_scoped_integer_reply_returns_count() {
+    let live = build_live(vec![Term::SmallInteger(7)]);
+    let result = live
+        .stop_scoped(&CprofScope::Module(Atom::known("lists")))
+        .await;
+    assert!(matches!(result, Ok(7)), "expected Ok(7), got {result:?}");
+}
+
+#[tokio::test]
+async fn stop_scoped_module_scope_label_is_stop_arity_1() {
+    let live = build_live(vec![atom_term("error")]);
+    let err = live
+        .stop_scoped(&CprofScope::Module(Atom::known("lists")))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::UnexpectedReply {
+                call: "cprof:stop/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for cprof:stop/1, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn stop_scoped_badrpc_surfaces_as_badrpc() {
+    let live = build_live(vec![badrpc(atom_term("nonode@nohost"))]);
+    let err = live
+        .stop_scoped(&CprofScope::Function(
+            Atom::known("lists"),
+            Atom::known("sort"),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::BadRpc {
+                call: "cprof:stop/2",
+                ..
+            }
+        ),
+        "expected BadRpc for cprof:stop/2, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn restart_scoped_integer_reply_returns_count() {
+    let live = build_live(vec![Term::SmallInteger(5)]);
+    let result = live
+        .restart_scoped(&CprofScope::Module(Atom::known("lists")))
+        .await;
+    assert!(matches!(result, Ok(5)), "expected Ok(5), got {result:?}");
+}
+
+#[tokio::test]
+async fn restart_scoped_mfa_scope_label_is_restart_arity_3() {
+    let live = build_live(vec![atom_term("error")]);
+    let err = live
+        .restart_scoped(&CprofScope::Mfa(
+            Atom::known("lists"),
+            Atom::known("sort"),
+            2,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::UnexpectedReply {
+                call: "cprof:restart/3",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for cprof:restart/3, got {err:?}"
+    );
+}
+
+/// Scoped stop/restart envelopes target the correct BIF on the wire.
+#[tokio::test]
+async fn scoped_stop_restart_target_cprof_on_the_wire() {
+    let (live, sent) = build_live_with_sent(vec![Term::SmallInteger(0), Term::SmallInteger(0)]);
+    live.stop_scoped(&CprofScope::Module(Atom::known("lists")))
+        .await
+        .expect("stop_scoped");
+    live.restart_scoped(&CprofScope::Module(Atom::known("lists")))
+        .await
+        .expect("restart_scoped");
+    let msgs = sent.lock().unwrap();
+    assert_eq!(msgs.len(), 2, "two envelopes should be sent");
+    assert_eq!(
+        extract_call_target(&msgs[0]),
+        ("cprof".into(), "stop".into())
+    );
+    assert_eq!(
+        extract_call_target(&msgs[1]),
+        ("cprof".into(), "restart".into())
+    );
+}
+
+// ---------------------------------------------------------------------------
 // pause/* -- same integer-count shape as start/*
 // ---------------------------------------------------------------------------
 

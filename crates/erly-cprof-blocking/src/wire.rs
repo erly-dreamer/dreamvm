@@ -10,7 +10,13 @@
 //! - `start/2`    (line 102): two args, `Mod :: module()`, `Func :: atom()`.
 //! - `start/3`    (line 119): three args, `Mod`, `Func`, `Arity`.
 //! - `stop/0`     (line 133): no args.
+//! - `stop/1`     (line 150): one arg, `module()` atom (or `{on_load}`).
+//! - `stop/2`     (line 162): two args, `Mod :: module()`, `Func :: atom()`.
+//! - `stop/3`     (line 180): three args, `Mod`, `Func`, `Arity`.
 //! - `restart/0`  (line 187): no args; zero-resets running counters.
+//! - `restart/1`  (line 205): one arg, `module()` atom (or `{on_load}`).
+//! - `restart/2`  (line 217): two args, `Mod :: module()`, `Func :: atom()`.
+//! - `restart/3`  (line 236): three args, `Mod`, `Func`, `Arity`.
 //! - `pause/0`    (line 249): no args; pauses all modules + on_load.
 //! - `pause/1`    (line 266): one arg, `module()` atom (or `{on_load}`).
 //! - `pause/2`    (line 278): two args, `Mod :: module()`, `Func :: atom()`.
@@ -196,6 +202,77 @@ pub fn encode_stop_call() -> RpcEnvelope {
     }
 }
 
+/// Encode a scoped `cprof:stop(scope)` RPC envelope.
+///
+/// `stop` shares `start`'s scope-argument shape exactly (OTP `cprof.erl`
+/// `stop/0` line 133, `stop/1` line 150, `stop/2` line 162, `stop/3` line
+/// 180): the only difference from `start` is the third argument to the
+/// internal `tr/2` (`false` instead of `true`), which is not visible on
+/// the RPC wire. Stopping removes the call-count breakpoints for the
+/// matching functions and returns the count of functions that can have
+/// breakpoints -- the same integer shape `start` returns.
+///
+/// `CprofScope::All` maps to `cprof:stop/0` (no args), identical to the
+/// unscoped [`encode_stop_call`], mirroring how `CprofScope::All` maps to
+/// `start/0` in [`encode_start_call`].
+///
+/// Maps `CprofScope` to the appropriate arity:
+/// - `All`              -> `cprof:stop/0`  (no args)
+/// - `OnLoad`           -> `cprof:stop/1`  (`[{on_load}]`)
+/// - `Module(m)`        -> `cprof:stop/1`  (`[m]`)
+/// - `Function(m, f)`   -> `cprof:stop/2`  (`[m, f]`)
+/// - `Mfa(m, f, a)`     -> `cprof:stop/3`  (`[m, f, a]`)
+pub fn encode_stop_scoped_call(scope: &CprofScope) -> Result<RpcEnvelope, WireEncodeError> {
+    Ok(match scope {
+        CprofScope::All => RpcEnvelope {
+            module: Atom::known("cprof"),
+            function: Atom::known("stop"),
+            args: Term::Nil,
+            label: "cprof:stop/0",
+        },
+        // OTP `cprof.erl:152-153`: `stop({FuncSpec}) -> tr(FuncSpec, false)`.
+        // The `{on_load}` singleton tuple is passed as-is: the arg list
+        // is `[{on_load}]`, i.e. a 1-element list whose element is a
+        // 1-tuple containing the atom `on_load`.
+        CprofScope::OnLoad => RpcEnvelope {
+            module: Atom::known("cprof"),
+            function: Atom::known("stop"),
+            args: one_arg(Term::Tuple(vec![Term::Atom(Atom::known("on_load"))])),
+            label: "cprof:stop/1",
+        },
+        CprofScope::Module(m) => RpcEnvelope {
+            module: Atom::known("cprof"),
+            function: Atom::known("stop"),
+            args: one_arg(Term::Atom(m.clone())),
+            label: "cprof:stop/1",
+        },
+        CprofScope::Function(m, f) => RpcEnvelope {
+            module: Atom::known("cprof"),
+            function: Atom::known("stop"),
+            args: two_args(Term::Atom(m.clone()), Term::Atom(f.clone())),
+            label: "cprof:stop/2",
+        },
+        CprofScope::Mfa(m, f, a) => {
+            // `cprof:stop/3` carries the arity as a `SMALL_INTEGER` on the
+            // wire (0..=255), identical to `start/3`. Fail loud rather than
+            // silently truncate via `as u8`; surfacing a typed error keeps
+            // the "wire truncates means the call is wrong" contract.
+            let arity_u8: u8 =
+                u8::try_from(*a).map_err(|_| WireEncodeError::ArityOutOfRange { arity: *a })?;
+            RpcEnvelope {
+                module: Atom::known("cprof"),
+                function: Atom::known("stop"),
+                args: three_args(
+                    Term::Atom(m.clone()),
+                    Term::Atom(f.clone()),
+                    Term::SmallInteger(arity_u8),
+                ),
+                label: "cprof:stop/3",
+            }
+        }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // restart/0
 // ---------------------------------------------------------------------------
@@ -210,6 +287,78 @@ pub fn encode_restart_call() -> RpcEnvelope {
         args: Term::Nil,
         label: "cprof:restart/0",
     }
+}
+
+/// Encode a scoped `cprof:restart(scope)` RPC envelope.
+///
+/// `restart` shares `start`'s scope-argument shape exactly (OTP `cprof.erl`
+/// `restart/0` line 187, `restart/1` line 205, `restart/2` line 217,
+/// `restart/3` line 236): the only difference from `start` is the third
+/// argument to the internal `tr/2` (the atom `restart` instead of `true`),
+/// which is not visible on the RPC wire. Restarting zeroes the running
+/// counters for the matching functions without removing breakpoints and
+/// returns the count of functions that can have breakpoints -- the same
+/// integer shape `start` returns.
+///
+/// `CprofScope::All` maps to `cprof:restart/0` (no args), identical to the
+/// unscoped [`encode_restart_call`], mirroring how `CprofScope::All` maps
+/// to `start/0` in [`encode_start_call`].
+///
+/// Maps `CprofScope` to the appropriate arity:
+/// - `All`              -> `cprof:restart/0`  (no args)
+/// - `OnLoad`           -> `cprof:restart/1`  (`[{on_load}]`)
+/// - `Module(m)`        -> `cprof:restart/1`  (`[m]`)
+/// - `Function(m, f)`   -> `cprof:restart/2`  (`[m, f]`)
+/// - `Mfa(m, f, a)`     -> `cprof:restart/3`  (`[m, f, a]`)
+pub fn encode_restart_scoped_call(scope: &CprofScope) -> Result<RpcEnvelope, WireEncodeError> {
+    Ok(match scope {
+        CprofScope::All => RpcEnvelope {
+            module: Atom::known("cprof"),
+            function: Atom::known("restart"),
+            args: Term::Nil,
+            label: "cprof:restart/0",
+        },
+        // OTP `cprof.erl:207-208`: `restart({FuncSpec}) -> tr(FuncSpec, restart)`.
+        // The `{on_load}` singleton tuple is passed as-is: the arg list
+        // is `[{on_load}]`, i.e. a 1-element list whose element is a
+        // 1-tuple containing the atom `on_load`.
+        CprofScope::OnLoad => RpcEnvelope {
+            module: Atom::known("cprof"),
+            function: Atom::known("restart"),
+            args: one_arg(Term::Tuple(vec![Term::Atom(Atom::known("on_load"))])),
+            label: "cprof:restart/1",
+        },
+        CprofScope::Module(m) => RpcEnvelope {
+            module: Atom::known("cprof"),
+            function: Atom::known("restart"),
+            args: one_arg(Term::Atom(m.clone())),
+            label: "cprof:restart/1",
+        },
+        CprofScope::Function(m, f) => RpcEnvelope {
+            module: Atom::known("cprof"),
+            function: Atom::known("restart"),
+            args: two_args(Term::Atom(m.clone()), Term::Atom(f.clone())),
+            label: "cprof:restart/2",
+        },
+        CprofScope::Mfa(m, f, a) => {
+            // `cprof:restart/3` carries the arity as a `SMALL_INTEGER` on the
+            // wire (0..=255), identical to `start/3`. Fail loud rather than
+            // silently truncate via `as u8`; surfacing a typed error keeps
+            // the "wire truncates means the call is wrong" contract.
+            let arity_u8: u8 =
+                u8::try_from(*a).map_err(|_| WireEncodeError::ArityOutOfRange { arity: *a })?;
+            RpcEnvelope {
+                module: Atom::known("cprof"),
+                function: Atom::known("restart"),
+                args: three_args(
+                    Term::Atom(m.clone()),
+                    Term::Atom(f.clone()),
+                    Term::SmallInteger(arity_u8),
+                ),
+                label: "cprof:restart/3",
+            }
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------

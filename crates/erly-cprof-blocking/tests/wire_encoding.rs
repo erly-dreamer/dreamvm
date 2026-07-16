@@ -9,7 +9,8 @@
 
 use erly_cprof_blocking::_internals::{
     encode_analyse0_call, encode_analyse1_call, encode_analyse2_call, encode_pause_call,
-    encode_restart_call, encode_sleep_call, encode_start_call, encode_stop_call,
+    encode_restart_call, encode_restart_scoped_call, encode_sleep_call, encode_start_call,
+    encode_stop_call, encode_stop_scoped_call,
 };
 use erly_cprof_blocking::CprofScope;
 use erly_etf::Term;
@@ -296,6 +297,197 @@ fn restart_encodes_cprof_restart_no_args() {
     assert_eq!(env.function.as_str(), "restart");
     assert_eq!(env.args, Term::Nil);
     assert_eq!(env.label, "cprof:restart/0");
+}
+
+// ---------------------------------------------------------------------------
+// scoped stop/* -- shares CprofScope's arity mapping with start/*
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stop_scoped_all_encodes_cprof_stop_no_args() {
+    // All -> stop/0, identical to the unscoped encode_stop_call (mirrors
+    // how CprofScope::All maps to start/0).
+    let env = encode_stop_scoped_call(&CprofScope::All).unwrap();
+    assert_eq!(env.module.as_str(), "cprof");
+    assert_eq!(env.function.as_str(), "stop");
+    assert_eq!(env.args, Term::Nil, "stop/0 args must be Nil");
+    assert_eq!(env.label, "cprof:stop/0");
+}
+
+#[test]
+fn stop_scoped_module_encodes_single_atom_arg() {
+    let m = Atom::known("lists");
+    let env = encode_stop_scoped_call(&CprofScope::Module(m.clone())).unwrap();
+    assert_eq!(env.function.as_str(), "stop");
+    assert_eq!(env.label, "cprof:stop/1");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 1);
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            assert_eq!(elements[0], Term::Atom(m));
+        }
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+#[test]
+fn stop_scoped_function_encodes_two_atom_args() {
+    let m = Atom::known("lists");
+    let f = Atom::known("sort");
+    let env = encode_stop_scoped_call(&CprofScope::Function(m.clone(), f.clone())).unwrap();
+    assert_eq!(env.label, "cprof:stop/2");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 2);
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            assert_eq!(elements[0], Term::Atom(m));
+            assert_eq!(elements[1], Term::Atom(f));
+        }
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+#[test]
+fn stop_scoped_mfa_encodes_module_function_arity() {
+    let m = Atom::known("lists");
+    let f = Atom::known("sort");
+    let env = encode_stop_scoped_call(&CprofScope::Mfa(m.clone(), f.clone(), 1)).unwrap();
+    assert_eq!(env.label, "cprof:stop/3");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 3);
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            assert_eq!(elements[0], Term::Atom(m));
+            assert_eq!(elements[1], Term::Atom(f));
+            assert_eq!(elements[2], Term::SmallInteger(1));
+        }
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+#[test]
+fn stop_scoped_on_load_encodes_singleton_on_load_tuple() {
+    // OTP `cprof.erl:152-153`: `stop({FuncSpec}) -> tr(FuncSpec, false)`.
+    let env = encode_stop_scoped_call(&CprofScope::OnLoad).unwrap();
+    assert_eq!(env.function.as_str(), "stop");
+    assert_eq!(env.label, "cprof:stop/1");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 1);
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            match &elements[0] {
+                Term::Tuple(fields) => {
+                    assert_eq!(fields.len(), 1);
+                    assert_eq!(fields[0], atom_term("on_load"));
+                }
+                other => panic!("expected 1-tuple {{on_load}}, got {other:?}"),
+            }
+        }
+        other => panic!("expected List arg, got {other:?}"),
+    }
+}
+
+#[test]
+fn stop_scoped_mfa_arity_over_255_returns_typed_error() {
+    use erly_cprof_blocking::WireEncodeError;
+    let err = encode_stop_scoped_call(&CprofScope::Mfa(Atom::known("m"), Atom::known("f"), 256))
+        .expect_err("arity 256 must error");
+    assert_eq!(err, WireEncodeError::ArityOutOfRange { arity: 256 });
+}
+
+// ---------------------------------------------------------------------------
+// scoped restart/* -- shares CprofScope's arity mapping with start/*
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restart_scoped_all_encodes_cprof_restart_no_args() {
+    // All -> restart/0, identical to the unscoped encode_restart_call.
+    let env = encode_restart_scoped_call(&CprofScope::All).unwrap();
+    assert_eq!(env.module.as_str(), "cprof");
+    assert_eq!(env.function.as_str(), "restart");
+    assert_eq!(env.args, Term::Nil, "restart/0 args must be Nil");
+    assert_eq!(env.label, "cprof:restart/0");
+}
+
+#[test]
+fn restart_scoped_module_encodes_single_atom_arg() {
+    let m = Atom::known("lists");
+    let env = encode_restart_scoped_call(&CprofScope::Module(m.clone())).unwrap();
+    assert_eq!(env.function.as_str(), "restart");
+    assert_eq!(env.label, "cprof:restart/1");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 1);
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            assert_eq!(elements[0], Term::Atom(m));
+        }
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+#[test]
+fn restart_scoped_function_encodes_two_atom_args() {
+    let m = Atom::known("lists");
+    let f = Atom::known("sort");
+    let env = encode_restart_scoped_call(&CprofScope::Function(m.clone(), f.clone())).unwrap();
+    assert_eq!(env.label, "cprof:restart/2");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 2);
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            assert_eq!(elements[0], Term::Atom(m));
+            assert_eq!(elements[1], Term::Atom(f));
+        }
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+#[test]
+fn restart_scoped_mfa_encodes_module_function_arity() {
+    let m = Atom::known("lists");
+    let f = Atom::known("sort");
+    let env = encode_restart_scoped_call(&CprofScope::Mfa(m.clone(), f.clone(), 1)).unwrap();
+    assert_eq!(env.label, "cprof:restart/3");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 3);
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            assert_eq!(elements[0], Term::Atom(m));
+            assert_eq!(elements[1], Term::Atom(f));
+            assert_eq!(elements[2], Term::SmallInteger(1));
+        }
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+#[test]
+fn restart_scoped_on_load_encodes_singleton_on_load_tuple() {
+    // OTP `cprof.erl:207-208`: `restart({FuncSpec}) -> tr(FuncSpec, restart)`.
+    let env = encode_restart_scoped_call(&CprofScope::OnLoad).unwrap();
+    assert_eq!(env.function.as_str(), "restart");
+    assert_eq!(env.label, "cprof:restart/1");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 1);
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            match &elements[0] {
+                Term::Tuple(fields) => {
+                    assert_eq!(fields.len(), 1);
+                    assert_eq!(fields[0], atom_term("on_load"));
+                }
+                other => panic!("expected 1-tuple {{on_load}}, got {other:?}"),
+            }
+        }
+        other => panic!("expected List arg, got {other:?}"),
+    }
+}
+
+#[test]
+fn restart_scoped_mfa_arity_over_255_returns_typed_error() {
+    use erly_cprof_blocking::WireEncodeError;
+    let err = encode_restart_scoped_call(&CprofScope::Mfa(Atom::known("m"), Atom::known("f"), 256))
+        .expect_err("arity 256 must error");
+    assert_eq!(err, WireEncodeError::ArityOutOfRange { arity: 256 });
 }
 
 // ---------------------------------------------------------------------------

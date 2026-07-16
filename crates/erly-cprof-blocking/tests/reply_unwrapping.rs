@@ -180,6 +180,122 @@ fn restart_atom_reply_is_unexpected() {
 }
 
 // ---------------------------------------------------------------------------
+// scoped stop/* and restart/* reply paths -- same integer-count shape
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stop_scoped_integer_reply_returns_count() {
+    let (mut live, _sent) = build_live(vec![Term::SmallInteger(7)]);
+    let result = live.stop_scoped(&CprofScope::Module(Atom::known("lists")));
+    assert!(matches!(result, Ok(7)), "expected Ok(7), got {result:?}");
+}
+
+#[test]
+fn stop_scoped_module_scope_label_is_stop_arity_1() {
+    // A Module-scoped stop maps to cprof:stop/1; All maps to cprof:stop/0.
+    let (mut live, _sent) = build_live(vec![atom_term("error")]);
+    let err = live
+        .stop_scoped(&CprofScope::Module(Atom::known("lists")))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::UnexpectedReply {
+                call: "cprof:stop/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for cprof:stop/1, got {err:?}"
+    );
+}
+
+#[test]
+fn stop_scoped_all_label_is_stop_arity_0() {
+    let (mut live, _sent) = build_live(vec![atom_term("error")]);
+    let err = live.stop_scoped(&CprofScope::All).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::UnexpectedReply {
+                call: "cprof:stop/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for cprof:stop/0, got {err:?}"
+    );
+}
+
+#[test]
+fn stop_scoped_badrpc_surfaces_typed_error() {
+    let reply = badrpc(atom_term("nodedown"));
+    let (mut live, _sent) = build_live(vec![reply]);
+    let err = live
+        .stop_scoped(&CprofScope::Function(
+            Atom::known("lists"),
+            Atom::known("sort"),
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::BadRpc {
+                call: "cprof:stop/2",
+                ..
+            }
+        ),
+        "expected BadRpc for cprof:stop/2, got {err:?}"
+    );
+}
+
+#[test]
+fn restart_scoped_integer_reply_returns_count() {
+    let (mut live, _sent) = build_live(vec![Term::SmallInteger(5)]);
+    let result = live.restart_scoped(&CprofScope::Module(Atom::known("lists")));
+    assert!(matches!(result, Ok(5)), "expected Ok(5), got {result:?}");
+}
+
+#[test]
+fn restart_scoped_module_scope_label_is_restart_arity_1() {
+    let (mut live, _sent) = build_live(vec![atom_term("error")]);
+    let err = live
+        .restart_scoped(&CprofScope::Module(Atom::known("lists")))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::UnexpectedReply {
+                call: "cprof:restart/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for cprof:restart/1, got {err:?}"
+    );
+}
+
+#[test]
+fn restart_scoped_mfa_badrpc_surfaces_typed_error() {
+    let reply = badrpc(atom_term("nodedown"));
+    let (mut live, _sent) = build_live(vec![reply]);
+    let err = live
+        .restart_scoped(&CprofScope::Mfa(
+            Atom::known("lists"),
+            Atom::known("sort"),
+            2,
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::BadRpc {
+                call: "cprof:restart/3",
+                ..
+            }
+        ),
+        "expected BadRpc for cprof:restart/3, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // pause/* reply paths -- same integer-count shape as start/*
 // ---------------------------------------------------------------------------
 

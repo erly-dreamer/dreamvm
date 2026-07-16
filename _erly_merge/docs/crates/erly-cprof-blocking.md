@@ -59,8 +59,16 @@ References:
   - `start/2` (line 102): module + function atoms.
   - `start/3` (line 119): module + function + arity.
   - `stop/0` (line 133): removes all breakpoints.
+  - `stop/1` (line 150): single module atom, MFA tuple, or
+    trace-pattern spec.
+  - `stop/2` (line 162): module + function atoms.
+  - `stop/3` (line 180): module + function + arity.
   - `restart/0` (line 187): zeroes counters without removing
     breakpoints.
+  - `restart/1` (line 205): single module atom, MFA tuple, or
+    trace-pattern spec.
+  - `restart/2` (line 217): module + function atoms.
+  - `restart/3` (line 236): module + function + arity.
   - `pause/0` (line 249): all modules + on_load; freezes counters.
   - `pause/1` (line 266): single module atom, MFA tuple, or
     trace-pattern spec.
@@ -83,13 +91,14 @@ Tool builders reach for this crate when they need:
 
 ## Scope
 
-A single connection type with seven BIF wrapper methods covering
-thirteen OTP BIF arities (`start` and `pause` each collapse four
-`start/*` / `pause/*` arities into one method via `CprofScope`;
+A single connection type with nine BIF wrapper methods covering
+nineteen OTP BIF arities (`start`, `pause`, `stop_scoped`, and
+`restart_scoped` each collapse the four `start/*` / `pause/*` /
+`stop/*` / `restart/*` arities into one method via `CprofScope`;
 `analyse`, `analyse_limit`, and `analyse_module` cover the three
-`analyse/*` arities; `stop` and `restart` map onto the single-
-arity BIFs `stop/0` and `restart/0`), a `CprofScope` enum, one
-`sample` sugar method, and a typed error.
+`analyse/*` arities; the unscoped `stop` and `restart` map onto
+the single-arity BIFs `stop/0` and `restart/0`), a `CprofScope`
+enum, one `sample` sugar method, and a typed error.
 
 ### Crate-wide shape
 
@@ -147,7 +156,9 @@ impl<A: Adapter> CprofClient<A> {
         limit: u32,
     ) -> Result<CprofAnalysis, CprofClientError>;
     pub fn stop(&mut self) -> Result<u64, CprofClientError>;
+    pub fn stop_scoped(&mut self, scope: &CprofScope) -> Result<u64, CprofClientError>;
     pub fn restart(&mut self) -> Result<u64, CprofClientError>;
+    pub fn restart_scoped(&mut self, scope: &CprofScope) -> Result<u64, CprofClientError>;
 
     // Per-client RPC timeout (default 5 s). Applies to every BIF method
     // and the non-sleep legs of sample.
@@ -286,15 +297,6 @@ pub enum CprofClientError {
 
 ## Out of scope
 
-### Known gaps (in-domain, not yet implemented)
-
-- **Scoped `stop` / `restart` wrappers.** `stop/1,2,3` and
-  `restart/1,2,3` (cprof.erl:150-181, 205-237) mirror the
-  `start/*` arity table. The crate supports scoped `start` via
-  `CprofScope` but only unscoped `stop` / `restart`. A tool
-  builder running multiple scoped profiles simultaneously would
-  expect scoped teardown for symmetry. No engineering blocker.
-
 ### Out of domain
 
 - **`to_file` / output formatting.** I/O and presentation;
@@ -328,8 +330,9 @@ pub enum CprofClientError {
 - `CprofClient::connect`, `CprofClient::start`, `CprofClient::pause`,
   `CprofClient::analyse`, `CprofClient::analyse_limit`,
   `CprofClient::analyse_module`, `CprofClient::stop`,
-  `CprofClient::restart`, `CprofClient::sample`, `CprofClient::peer`,
-  `CprofClient::close` implemented as documented.
+  `CprofClient::stop_scoped`, `CprofClient::restart`,
+  `CprofClient::restart_scoped`, `CprofClient::sample`,
+  `CprofClient::peer`, `CprofClient::close` implemented as documented.
 - `CprofScope` enum with `All`, `OnLoad`, `Module`, `Function`, `Mfa` variants.
 - `CprofClientError` defined with all listed variants.
 - `From<CprofError>` and `From<SpawnNotNegotiated>` implemented.
@@ -340,8 +343,10 @@ pub enum CprofClientError {
     encoders (start/0 All; start/1 OnLoad singleton-tuple; start/1
     Module; start/2 Function; start/3 Mfa; pause/0,1,2,3 mirroring
     start's arity table including OnLoad singleton-tuple and the
-    arity-over-255 typed error; stop; restart; analyse/0,1,2;
-    sleep). Small/Integer boundary verified for limit and sleep args.
+    arity-over-255 typed error; stop; restart; scoped stop/0,1,2,3 and
+    restart/0,1,2,3 (All->arity-0, OnLoad singleton-tuple,
+    arity-over-255 typed error); analyse/0,1,2; sleep). Small/Integer
+    boundary verified for limit and sleep args.
   - `tests/lifecycle.rs`: mock-adapter sequencing: start/analyse/stop
     records three envelopes; sample records four (start, sleep,
     analyse, stop); drop sends nothing; decode error leaves connection
@@ -351,8 +356,10 @@ pub enum CprofClientError {
     Adapter after start send attempts cleanup stop; NodeDown on sleep
     does not run analyse.
   - `tests/reply_unwrapping.rs`: start/pause/stop/restart integer/atom
-    paths; pause scope-label (pause/0 vs pause/1) and badrpc; analyse
-    all-form/mod-form; analyse non-tuple/malformed-tuple;
+    paths; pause scope-label (pause/0 vs pause/1) and badrpc; scoped
+    stop/restart count / scope-label (stop/0 vs stop/1, restart/1,
+    restart/3) / badrpc paths; analyse all-form/mod-form; analyse
+    non-tuple/malformed-tuple;
     analyse_limit/analyse_module happy paths; sample happy flow;
     zero-duration InvalidWindow; start/sleep badrpc cleanup;
     decode-then-start sequence.
@@ -419,12 +426,7 @@ no async-std, no salsa, no logging. `Send`; not `Sync`.
    over these values. Speculative ergonomics: no caller has hit the
    default yet. Same posture as msacc-blocking and
    instrument-blocking.
-2. **Scoped `stop/restart`.** `cprof:stop/1,2,3` and `restart/1,2,3`
-   are known gaps (see above). The `CprofScope` enum is already in
-   place; encoding scoped stop/restart is mechanical. The open
-   question is whether a multi-scope profiling harness shape
-   emerges that needs scoped teardown, at which point the gap
-   closes.
+
 ## Notes on design choices
 
 - **`sample(scope, duration)` calls `timer:sleep/1` remotely.**

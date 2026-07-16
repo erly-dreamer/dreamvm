@@ -6,8 +6,8 @@ use erly_cprof::{CprofAnalysis, bigint_to_u64, parse_term};
 use erly_cprof_blocking::{
     _internals::{
         duration_to_ms, encode_analyse0_call, encode_analyse1_call, encode_analyse2_call,
-        encode_pause_call, encode_restart_call, encode_sleep_call, encode_start_call,
-        encode_stop_call, sample_sleep_timeout,
+        encode_pause_call, encode_restart_call, encode_restart_scoped_call, encode_sleep_call,
+        encode_start_call, encode_stop_call, encode_stop_scoped_call, sample_sleep_timeout,
     },
     CprofScope,
 };
@@ -235,6 +235,69 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
     /// [`restart`]: CprofTokioClient::restart
     pub async fn pause(&self, scope: &CprofScope) -> Result<u64, CprofTokioClientError> {
         let env = encode_pause_call(scope).map_err(CprofTokioClientError::WireEncode)?;
+        let label = env.label;
+        let reply = self.0.run_rpc(env).await?;
+        extract_count(reply, label)
+    }
+
+    /// Remove call-count breakpoints for a specific scope via
+    /// `cprof:stop/1,2,3` (or `cprof:stop/0` for [`CprofScope::All`]).
+    ///
+    /// The scoped counterpart of [`stop`], which is `cprof:stop/0` only.
+    /// Use this to tear down a single module or function's breakpoints
+    /// while leaving other instrumented scopes running -- the teardown
+    /// symmetry to scoped [`start`].
+    ///
+    /// The scope maps to the appropriate arity, exactly as [`start`]:
+    /// - `All`              -> `cprof:stop/0`: all modules + on_load.
+    /// - `OnLoad`           -> `cprof:stop/1`: only modules loaded after this call.
+    /// - `Module(m)`        -> `cprof:stop/1`: all functions in `m`.
+    /// - `Function(m, f)`   -> `cprof:stop/2`: all arities of `m:f`.
+    /// - `Mfa(m, f, a)`     -> `cprof:stop/3`: exact `m:f/a`.
+    ///
+    /// Returns the number of matching functions that can have call-count
+    /// breakpoints (same semantics as OTP's return value, identical to the
+    /// count `start/*` returns for the same scope).
+    ///
+    /// Reference: `cprof.erl` `stop/0` (line 133), `stop/1` (line 150),
+    /// `stop/2` (line 162), `stop/3` (line 180).
+    ///
+    /// [`start`]: CprofTokioClient::start
+    /// [`stop`]: CprofTokioClient::stop
+    pub async fn stop_scoped(&self, scope: &CprofScope) -> Result<u64, CprofTokioClientError> {
+        let env = encode_stop_scoped_call(scope).map_err(CprofTokioClientError::WireEncode)?;
+        let label = env.label;
+        let reply = self.0.run_rpc(env).await?;
+        extract_count(reply, label)
+    }
+
+    /// Zero the running counters for a specific scope via
+    /// `cprof:restart/1,2,3` (or `cprof:restart/0` for [`CprofScope::All`]).
+    ///
+    /// The scoped counterpart of [`restart`], which is `cprof:restart/0`
+    /// only. Zeroes and keeps running the counters for the matching
+    /// functions without removing their breakpoints -- the scoped
+    /// re-baseline to pair with scoped [`start`] / [`pause`].
+    ///
+    /// The scope maps to the appropriate arity, exactly as [`start`]:
+    /// - `All`              -> `cprof:restart/0`: all loaded modules.
+    /// - `OnLoad`           -> `cprof:restart/1`: only modules loaded after this call.
+    /// - `Module(m)`        -> `cprof:restart/1`: all functions in `m`.
+    /// - `Function(m, f)`   -> `cprof:restart/2`: all arities of `m:f`.
+    /// - `Mfa(m, f, a)`     -> `cprof:restart/3`: exact `m:f/a`.
+    ///
+    /// Returns the number of matching functions that can have call-count
+    /// breakpoints (same semantics as OTP's return value, identical to the
+    /// count `start/*` returns for the same scope).
+    ///
+    /// Reference: `cprof.erl` `restart/0` (line 187), `restart/1` (line 205),
+    /// `restart/2` (line 217), `restart/3` (line 236).
+    ///
+    /// [`start`]: CprofTokioClient::start
+    /// [`pause`]: CprofTokioClient::pause
+    /// [`restart`]: CprofTokioClient::restart
+    pub async fn restart_scoped(&self, scope: &CprofScope) -> Result<u64, CprofTokioClientError> {
+        let env = encode_restart_scoped_call(scope).map_err(CprofTokioClientError::WireEncode)?;
         let label = env.label;
         let reply = self.0.run_rpc(env).await?;
         extract_count(reply, label)
