@@ -344,7 +344,7 @@ The variants are:
 - `Unavailable`: the selected process context has no BEAM engine;
 - `Decode`: the success term did not decode as the declared Rust type;
 - `Dispatch`: the call could not be submitted to the VM;
-- `Closed`: the VM stopped before replying; and
+- `VmStopped`: the VM stopped before replying; and
 - `InvalidReply`: the runtime returned an invalid transport envelope and the
   variant retains that complete reply as an `OwnedTerm`.
 

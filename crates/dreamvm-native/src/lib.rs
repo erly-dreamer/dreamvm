@@ -664,9 +664,11 @@ pub mod imports {
     //! body's `&mut dyn `[`EnvOps`](crate::env::EnvOps). Every wrapper returns
     //! `Result<T, `[`ImportError`]`>` because the boundary can fail.
     //!
-    //! Import targets are checked when the VM starts. A missing target fails
-    //! boot in strict mode; otherwise the generated wrapper reports
-    //! [`ImportError`] when called.
+    //! Import targets are checked when the VM starts. A loaded module that is
+    //! missing an imported export fails boot. A module that is not loaded yet
+    //! is checked when it loads, and the generated wrapper reports
+    //! [`ImportError`] if the target is unavailable when called. Strict mode
+    //! additionally rejects a reload that would remove an imported export.
     pub use dreamvm_messaging::EnvImportHost;
     pub use dreamvm_nif::ImportError;
     pub use dreamvm_nif_derive::native_beam_module as beam_module;

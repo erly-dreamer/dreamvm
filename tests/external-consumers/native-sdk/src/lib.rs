@@ -985,6 +985,22 @@ pub fn invalid_import_reply(error: &ImportError) -> Option<&OwnedTerm> {
     }
 }
 
+/// Keep the generated import's public failure vocabulary explicit and
+/// exhaustive in a one-dependency consumer.
+pub fn classify_import_error(error: &ImportError) -> &'static str {
+    match error {
+        ImportError::Undef { .. } => "undef",
+        ImportError::Raised(_) => "raised",
+        ImportError::InlineSuspended { .. } => "inline_suspended",
+        ImportError::Timeout => "timeout",
+        ImportError::Unavailable => "unavailable",
+        ImportError::Decode(_) => "decode",
+        ImportError::Dispatch { .. } => "dispatch",
+        ImportError::VmStopped => "vm_stopped",
+        ImportError::InvalidReply(_) => "invalid_reply",
+    }
+}
+
 pub fn non_pid_resolver_reply(error: &ResolveError) -> Option<&OwnedTerm> {
     match error {
         ResolveError::NotPid { returned, .. } => Some(returned),
@@ -1464,6 +1480,18 @@ mod tests {
             })
         ));
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
+    #[test]
+    fn typed_import_reports_vm_shutdown_in_public_lifecycle_terms() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start external consumer VM");
+        let node = vm.node().clone();
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+
+        let error = crate::beam_length_blocking(&node, vec![1], Duration::from_secs(1))
+            .expect_err("a stopped VM cannot run an import");
+        assert!(matches!(error, ImportError::VmStopped));
+        assert_eq!(crate::classify_import_error(&error), "vm_stopped");
     }
 
     #[test]

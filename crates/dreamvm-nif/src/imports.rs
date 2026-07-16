@@ -70,8 +70,8 @@ pub enum ImportError {
         /// The runtime's dispatch error.
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    /// The reply channel closed with no value because the VM stopped mid-call.
-    Closed,
+    /// The VM stopped before the imported call completed.
+    VmStopped,
     /// The runtime returned a reply with an invalid transport shape. The
     /// complete unexpected reply is retained for inspection.
     InvalidReply(OwnedTerm),
@@ -99,7 +99,7 @@ impl std::fmt::Display for ImportError {
             Self::Unavailable => f.write_str("import requires a BEAM-enabled runtime"),
             Self::Decode(e) => write!(f, "import reply decode failed: {e}"),
             Self::Dispatch { source } => write!(f, "import dispatch failed: {source}"),
-            Self::Closed => f.write_str("import reply channel closed with no value"),
+            Self::VmStopped => f.write_str("VM stopped before import completed"),
             Self::InvalidReply(reply) => write!(f, "invalid import reply: {reply:?}"),
         }
     }

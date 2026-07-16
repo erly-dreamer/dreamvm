@@ -3833,7 +3833,7 @@ fn eval_error_to_import(e: EvalError, reg: &BeamImportRegistration) -> ImportErr
         | EvalError::ArityMismatch { .. }) => ImportError::Dispatch {
             source: Box::new(error),
         },
-        EvalError::VmStopped => ImportError::Closed,
+        EvalError::VmStopped => ImportError::VmStopped,
         EvalError::Decode(error) => ImportError::Decode(error),
         EvalError::InvalidReply(reply) => ImportError::InvalidReply(reply),
     }
@@ -3972,6 +3972,11 @@ mod error_contract_tests {
             panic!("expected an invalid import reply");
         };
         assert_eq!(import_reply, returned);
+
+        assert!(matches!(
+            eval_error_to_import(EvalError::VmStopped, &registration),
+            ImportError::VmStopped
+        ));
     }
 }
 
