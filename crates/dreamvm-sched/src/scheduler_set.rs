@@ -467,6 +467,12 @@ fn wire_scheduler_refs(
     // table, and the producer remains stable when the process migrates.
     // Scheduler-control traffic continues to use the per-scheduler inboxes.
     let inbox_directory = Arc::new(InboxDirectory::new());
+    let dist_spawn_cleanup = Arc::new(dreamvm_process::DistSpawnCleanupRegistry::default());
+    for scheduler in scheds.iter_mut() {
+        scheduler
+            .process_table_mut()
+            .install_dist_spawn_cleanup_registry(Arc::clone(&dist_spawn_cleanup));
+    }
     if scheds.len() > 1 {
         let dist_routes = Arc::new(dist_routes);
         for (i, sched) in scheds.iter_mut().enumerate() {

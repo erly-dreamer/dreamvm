@@ -30,8 +30,9 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{
-    DistSpawnOutcome, ExitReason, MonitorNodesOpts, MonitorObject, PendingDistRelationshipNoproc,
-    ProcessTable, RegName, SeqTraceToken, signal_queue::Signal,
+    DistSpawnLinkOutcome, DistSpawnOutcome, ExitReason, MonitorNodesOpts, MonitorObject,
+    PendingDistDemonitor, PendingDistRelationshipNoproc, PendingDistSpawnLink, ProcessTable,
+    RegName, SeqTraceToken, signal_queue::Signal,
 };
 use dreamvm_resources::{
     DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject, DistMonitorRecipient,
@@ -1307,15 +1308,22 @@ pub fn collect_dist_events_for_recipient(
             let Some(normalized_to) = normalize_inbound_pid(to.clone(), local_creation) else {
                 return Ok(false); // stale pid: drop silently
             };
+            let link = flags.link_setup;
             let monitor = flags.monitor_setup;
             match result {
                 SpawnResult::Spawned(pid) => {
                     inbox.push(DistEvent::SpawnReply {
                         to: normalized_to.into(),
-                        request_id: request_id.clone().into(),
+                        request_id: normalize_inbound_ref(
+                            request_id.clone(),
+                            local_node,
+                            local_creation,
+                        )
+                        .into(),
                         ok: true,
                         pid: pid.clone().into(),
                         error_reason: String::new(),
+                        link,
                         monitor,
                     });
                     Ok(true)
@@ -1325,10 +1333,16 @@ pub fn collect_dist_events_for_recipient(
                     let to_clone = normalized_to.clone();
                     inbox.push(DistEvent::SpawnReply {
                         to: normalized_to.into(),
-                        request_id: request_id.clone().into(),
+                        request_id: normalize_inbound_ref(
+                            request_id.clone(),
+                            local_node,
+                            local_creation,
+                        )
+                        .into(),
                         ok: false,
                         pid: to_clone.into(),
                         error_reason: reason_atom.as_str().to_owned(),
+                        link: false,
                         monitor: false,
                     });
                     Ok(true)
@@ -1553,6 +1567,22 @@ pub struct ApplyOutcome {
     /// later demonitor operations remain tied to that process even if the name
     /// is unregistered or registered to somebody else.
     pub name_monitor_binds: Vec<(String, erly_symbols::Ref, erly_symbols::Pid)>,
+    /// Initiator-side connection work confirmed by a `SPAWN_REPLY`.
+    ///
+    /// `apply_events_to_table` owns process state but has no connection handle,
+    /// so its direct caller must execute these actions on the peer that supplied
+    /// the reply. The scheduler-facing event path queues the equivalent process
+    /// intents instead.
+    pub spawn_reply_actions: Vec<DistSpawnReplyAction>,
+}
+
+/// Connection work produced while applying an initiator-side spawn reply.
+#[derive(Debug)]
+pub enum DistSpawnReplyAction {
+    /// Tear down a monitor confirmed after its requester abandoned or exited.
+    Demonitor(PendingDistDemonitor),
+    /// Bind or reject a link confirmed by the reply.
+    Link(PendingDistSpawnLink),
 }
 
 /// Apply a batch of [`DistEvent`]s to the local `ProcessTable`.
@@ -1577,9 +1607,12 @@ pub struct ApplyOutcome {
 ///   unregistered name) do NOT contribute. This is what `route_events` adds
 ///   to its `routed` metric so the metric mirrors the legacy `route_message`
 ///   accounting (which only counted delivered / signal-pushed / reply-only).
+/// - `spawn_reply_actions`: connection work confirmed by an initiator-side
+///   distributed-spawn reply. Actions preserve monitor-cleanup-before-link-exit
+///   ordering for late successful replies.
 ///
-/// The caller (`PeerConnection::route_events`) is responsible for flushing
-/// the `replies` back over the wire.
+/// The caller is responsible for flushing replies and executing connection
+/// actions. [`crate::PeerConnection::route_events`] does both automatically.
 ///
 /// # Layer note
 ///
@@ -2118,25 +2151,77 @@ pub fn apply_events_to_table(
                 ok,
                 pid,
                 error_reason,
+                link,
                 monitor,
             } => {
-                let key = to.into_inner();
+                let wire_key = to.into_inner();
+                let key = table
+                    .canonical_local_pid(&wire_key)
+                    .map(std::borrow::Cow::into_owned)
+                    .unwrap_or(wire_key);
+                let request_id = table
+                    .localize_ref_for_lookup(request_id.inner())
+                    .into_owned();
 
-                // Abandoned request (`erlang:spawn_request_abandon/1`): drop the
-                // reply with NO side effect -- no message, no origin monitor, no
-                // custom DOWN tag. The `rpc`/`erpc` timeout path abandons the
-                // request so the timed-out reply never reaches the caller.
-                // Mirrors the live `apply_dist_events` path in `dreamvm-sched`.
-                if table.take_dist_spawn_abandoned(&key, request_id.inner()) {
-                    table.take_dist_spawn_reply_state(&key, request_id.inner());
+                let reply_state = table.take_dist_spawn_reply_state(&key, &request_id);
+                if reply_state.is_none() {
+                    let Some(cleanup) = table.take_dist_spawn_cleanup(&key, &request_id) else {
+                        continue;
+                    };
+                    if ok && monitor && cleanup.monitor {
+                        outcome
+                            .spawn_reply_actions
+                            .push(DistSpawnReplyAction::Demonitor(PendingDistDemonitor {
+                                target_node: cleanup.peer_node.clone(),
+                                watcher: key.clone(),
+                                target: pid.inner().clone(),
+                                ref_: request_id.clone(),
+                                watched_name: None,
+                            }));
+                    }
+                    if ok && link && cleanup.link {
+                        let reason = if cleanup.abandoned {
+                            Term::atom(
+                                ErlAtom::from_utf8(b"abandoned")
+                                    .expect("abandoned is a valid atom"),
+                            )
+                        } else {
+                            cleanup
+                                .exit_reason
+                                .expect("requester-exit cleanup carries its exit reason")
+                                .into_term()
+                        };
+                        outcome.spawn_reply_actions.push(DistSpawnReplyAction::Link(
+                            PendingDistSpawnLink {
+                                peer_node: cleanup.peer_node,
+                                requester: key,
+                                child: pid.into_inner(),
+                                outcome: DistSpawnLinkOutcome::Exit(reason),
+                            },
+                        ));
+                    }
                     continue;
                 }
+                let reply_state = reply_state.expect("checked above");
 
-                // Look up the initiator-side reply state the BIF recorded (reply
-                // tag + reply-mode flags + monitor DOWN tag), keyed by the spawn
-                // ref. Absent -> OTP defaults. Mirrors the live `apply_dist_events`
-                // path in `dreamvm-sched`.
-                let reply_state = table.take_dist_spawn_reply_state(&key, request_id.inner());
+                // Install the confirmed local link half before the reply
+                // message. The daemon consumes the queued outcome to bind the
+                // connection-side half.
+                if ok
+                    && link
+                    && reply_state.link
+                    && let Some(proc) = table.get_mut(&key)
+                {
+                    proc.rare_mut().links.insert(pid.inner().clone());
+                    outcome.spawn_reply_actions.push(DistSpawnReplyAction::Link(
+                        PendingDistSpawnLink {
+                            peer_node: reply_state.peer_node.clone(),
+                            requester: key.clone(),
+                            child: pid.inner().clone(),
+                            outcome: DistSpawnLinkOutcome::Bind,
+                        },
+                    ));
+                }
 
                 // Install the initiator's local origin monitor on a successful
                 // spawn whose reply confirmed the monitor (mirrors the live
@@ -2147,11 +2232,12 @@ pub fn apply_events_to_table(
                 // DREAM installs it on the confirming reply. See the sched path.
                 if ok
                     && monitor
+                    && reply_state.monitor
                     && let Some(proc) = table.get_mut(&key)
                 {
                     proc.rare_mut()
                         .monitors_out
-                        .insert(request_id.inner().clone(), pid.inner().clone());
+                        .insert(request_id.clone(), pid.inner().clone());
                 }
 
                 // `{monitor, [{tag, T}]}` custom DOWN tag: record it keyed by the
@@ -2159,34 +2245,27 @@ pub fn apply_events_to_table(
                 // `'DOWN'` -> `T`. Only on a confirmed monitored success.
                 if ok
                     && monitor
-                    && let Some(tag) = reply_state.as_ref().and_then(|s| s.monitor_tag.clone())
+                    && reply_state.monitor
+                    && let Some(tag) = reply_state.monitor_tag.clone()
                 {
-                    table.monitor_tags.insert(request_id.inner().clone(), tag);
+                    table.monitor_tags.insert(request_id.clone(), tag);
                 }
 
                 // Honour `{reply, Mode}`: suppress the success message under
                 // `SPAWN_NO_SMSG` (error_only/no), the error message under
                 // `SPAWN_NO_EMSG` (success_only/no).
-                let suppressed = match &reply_state {
-                    Some(s) if ok => s.no_smsg,
-                    Some(s) => s.no_emsg,
-                    None => false,
+                let suppressed = if ok {
+                    reply_state.no_smsg
+                } else {
+                    reply_state.no_emsg
                 };
                 if suppressed {
                     continue;
                 }
 
-                // Build {Tag, Ref, ok|error, Pid|Reason} with the recorded tag
-                // (default `spawn_reply`).
-                let reply_tag = match reply_state.as_ref().map(|s| s.reply_tag.clone()) {
-                    Some(t) => t.into_term(),
-                    None => {
-                        let Ok(idx) = atom_table.intern("spawn_reply") else {
-                            continue; // atom table full -- drop (shouldn't happen)
-                        };
-                        Term::atom_indexed(idx)
-                    }
-                };
+                // Build {Tag, Ref, ok|error, Pid|Reason} with the tag recorded by
+                // the initiating BIF.
+                let reply_tag = reply_state.reply_tag.into_term();
                 let (Ok(ok_idx), Ok(error_idx)) =
                     (atom_table.intern("ok"), atom_table.intern("error"))
                 else {
@@ -2197,7 +2276,7 @@ pub fn apply_events_to_table(
                     // {Tag, Ref, ok, Pid}
                     Term::tuple(vec![
                         reply_tag,
-                        Term::reference(DreamRef::new(request_id.into_inner())),
+                        Term::reference(DreamRef::new(request_id)),
                         Term::atom_indexed(ok_idx),
                         Term::pid(DreamPid::new(pid.into_inner())),
                     ])
@@ -2209,7 +2288,7 @@ pub fn apply_events_to_table(
                     // {Tag, Ref, error, Reason}
                     Term::tuple(vec![
                         reply_tag,
-                        Term::reference(DreamRef::new(request_id.into_inner())),
+                        Term::reference(DreamRef::new(request_id)),
                         Term::atom_indexed(error_idx),
                         reason,
                     ])
@@ -2551,17 +2630,25 @@ fn deliver_nodedown(
     table: &mut ProcessTable,
     atom_table: &Arc<AtomTable>,
 ) {
+    table.drop_dist_spawn_cleanup_for_node(node);
+    table.resolve_dist_spawn_nodedown(node);
     let reason_atom_name = cause.exit_reason_atom();
     let Ok(reason_idx) = atom_table.intern(reason_atom_name) else {
         return;
     };
     let reason_atom = Term::atom_indexed(reason_idx);
 
-    // 1. Links -> Signal::Exit { reason: noconnection, link_exit: true }
-    for (local_pid, remote_pid) in link_pairs {
-        let key = local_pid.into_inner();
+    // 1. Links -> Signal::Exit { reason: noconnection, link_exit: true }.
+    // The process-owned scan covers a spawn-reply link confirmed in the same
+    // event batch before daemon-side connection bookkeeping could observe it.
+    let mut links: std::collections::HashSet<_> = link_pairs
+        .into_iter()
+        .map(|(local, remote)| (local.into_inner(), remote.into_inner()))
+        .collect();
+    links.extend(table.remote_link_pairs(node));
+    for (key, remote_pid) in links {
         let signal = Signal::Exit {
-            from: remote_pid,
+            from: DreamPid::new(remote_pid),
             reason: ExitReason::Abnormal(reason_atom.clone()),
             link_exit: true,
             normal_kills: false,
@@ -7003,11 +7090,13 @@ mod tests {
             &initiator,
             spawn_ref.clone(),
             DistSpawnReplyState {
+                peer_node: "peer@host".to_owned(),
                 reply_tag: off(dreamvm_term::Term::atom_indexed(
                     at.intern("spawn_reply").unwrap(),
                 )),
                 no_smsg: true,
                 no_emsg: false,
+                link: false,
                 monitor: true,
                 monitor_tag: None,
             },
@@ -7020,6 +7109,7 @@ mod tests {
             ok: true,
             pid: DreamPid::new(child),
             error_reason: String::new(),
+            link: false,
             monitor: true,
         };
 
@@ -7059,9 +7149,11 @@ mod tests {
             &initiator,
             spawn_ref.clone(),
             DistSpawnReplyState {
+                peer_node: "peer@host".to_owned(),
                 reply_tag: off(mytag.clone()),
                 no_smsg: true, // error_only
                 no_emsg: false,
+                link: false,
                 monitor: true,
                 monitor_tag: Some(off(mytag.clone())),
             },
@@ -7074,6 +7166,7 @@ mod tests {
             ok: true,
             pid: DreamPid::new(child.clone()),
             error_reason: String::new(),
+            link: false,
             monitor: true,
         };
 
@@ -7102,10 +7195,66 @@ mod tests {
         );
     }
 
-    /// A SPAWN_REPLY with no recorded state falls back to the OTP default:
-    /// a `{spawn_reply, Ref, ok, Pid}` success message is delivered.
+    /// Reply flags confirm only relationships that the requester asked for.
+    /// A peer cannot create an initiator-side link or monitor by setting extra
+    /// bits on an otherwise valid spawn reply.
     #[test]
-    fn spawn_reply_without_state_uses_default_tag_and_delivers() {
+    fn spawn_reply_cannot_add_unrequested_link_or_monitor() {
+        use dreamvm_process::DistSpawnReplyState;
+        use dreamvm_resources::DistEvent;
+        use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let initiator = spawn_pid(&mut table);
+        let spawn_ref = make_erl_ref(28);
+        table.record_dist_spawn_reply_state(
+            &initiator,
+            spawn_ref.clone(),
+            DistSpawnReplyState {
+                peer_node: "peer@host".to_owned(),
+                reply_tag: off(Term::atom_indexed(at.intern("spawn_reply").unwrap())),
+                no_smsg: false,
+                no_emsg: false,
+                link: false,
+                monitor: false,
+                monitor_tag: None,
+            },
+        );
+
+        let child = make_erl_pid("peer@host");
+        let outcome = apply_events_to_table(
+            vec![DistEvent::SpawnReply {
+                to: DreamPid::new(initiator.clone()),
+                request_id: DreamRef::new(spawn_ref.clone()),
+                ok: true,
+                pid: DreamPid::new(child.clone()),
+                error_reason: String::new(),
+                link: true,
+                monitor: true,
+            }],
+            &mut table,
+            &at,
+        );
+
+        let process = table.get(&initiator).expect("initiator present");
+        assert_eq!(process.inbox.message_len(), 1, "the spawn still succeeded");
+        assert!(
+            process
+                .rare_opt()
+                .is_none_or(|rare| !rare.links.contains(&child))
+        );
+        assert!(
+            process
+                .rare_opt()
+                .is_none_or(|rare| !rare.monitors_out.contains_key(&spawn_ref))
+        );
+        assert!(outcome.spawn_reply_actions.is_empty());
+    }
+
+    /// A SPAWN_REPLY with no recorded pending state is stale and is dropped.
+    #[test]
+    fn spawn_reply_without_state_is_dropped() {
         use dreamvm_resources::DistEvent;
         use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 
@@ -7121,29 +7270,194 @@ mod tests {
             ok: true,
             pid: DreamPid::new(child.clone()),
             error_reason: String::new(),
+            link: false,
             monitor: false,
         };
 
         apply_events_to_table(vec![event], &mut table, &at);
 
-        let proc = table.get(&initiator).expect("initiator present");
-        let msg = proc
-            .inbox
-            .message_iter()
-            .next()
-            .expect("a default spawn_reply");
-        let ReprView::Tuple(elems) = msg.view() else {
-            panic!("spawn_reply must be a tuple, got {msg:?}");
+        assert!(
+            table
+                .get(&initiator)
+                .expect("initiator present")
+                .inbox
+                .message_is_empty(),
+            "a reply without pending request state must not reach the process"
+        );
+    }
+
+    #[test]
+    fn collect_spawn_reply_preserves_link_and_monitor_flags() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let to = make_erl_pid("dream@host");
+        let child = make_erl_pid("peer@host");
+        let request_id = make_erl_ref(24);
+        let message = DistMessage::SpawnReply {
+            request_id,
+            to,
+            flags: SpawnReplyFlags::from_raw(3),
+            result: SpawnResult::Spawned(child),
+            trace_token: None,
         };
-        assert_eq!(elems.len(), 4);
-        assert!(
-            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "spawn_reply"),
-            "default reply tag is `spawn_reply`"
+        let (tx, rx) = DistInbox::new();
+        assert!(collect_dist_events(&message, &at, &tx, None, 0).unwrap());
+        assert!(matches!(
+            rx.drain().as_slice(),
+            [DistEvent::SpawnReply {
+                link: true,
+                monitor: true,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn requester_exit_monitor_only_reply_queues_remote_demonitor() {
+        use dreamvm_process::DistSpawnReplyState;
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let requester = spawn_pid(&mut table);
+        let request_ref = make_erl_ref(25);
+        let reply_tag = Term::atom_indexed(at.intern("spawn_reply").unwrap());
+        table.record_dist_spawn_reply_state(
+            &requester,
+            request_ref.clone(),
+            DistSpawnReplyState {
+                peer_node: "peer@host".to_owned(),
+                reply_tag: off(reply_tag),
+                no_smsg: false,
+                no_emsg: false,
+                link: false,
+                monitor: true,
+                monitor_tag: None,
+            },
         );
-        assert!(
-            matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-            "success reply"
+        table.exit_process(
+            &requester,
+            ExitReason::Abnormal(Term::atom_indexed(at.intern("shutdown").unwrap())),
         );
+        assert!(table.has_dist_spawn_cleanup(&requester, &request_ref));
+
+        let child = make_erl_pid("peer@host");
+        let outcome = apply_events_to_table(
+            vec![DistEvent::SpawnReply {
+                to: DreamPid::new(requester.clone()),
+                request_id: DreamRef::new(request_ref.clone()),
+                ok: true,
+                pid: DreamPid::new(child.clone()),
+                error_reason: String::new(),
+                link: false,
+                monitor: true,
+            }],
+            &mut table,
+            &at,
+        );
+        assert!(!table.has_dist_spawn_cleanup(&requester, &request_ref));
+        assert!(table.pending_dist_demonitors.is_empty());
+        assert!(matches!(
+            outcome.spawn_reply_actions.as_slice(),
+            [DistSpawnReplyAction::Demonitor(entry)]
+                if entry.target == child && entry.ref_ == request_ref
+        ));
+    }
+
+    #[test]
+    fn abandoned_monitor_only_reply_queues_remote_demonitor() {
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let requester = spawn_pid(&mut table);
+        let request_ref = make_erl_ref(27);
+        table.record_dist_spawn_cleanup(
+            requester.clone(),
+            request_ref.clone(),
+            dreamvm_process::DistSpawnCleanupState {
+                peer_node: "peer@host".to_owned(),
+                link: false,
+                monitor: true,
+                abandoned: true,
+                exit_reason: None,
+            },
+        );
+        let child = make_erl_pid("peer@host");
+        let outcome = apply_events_to_table(
+            vec![DistEvent::SpawnReply {
+                to: DreamPid::new(requester.clone()),
+                request_id: DreamRef::new(request_ref.clone()),
+                ok: true,
+                pid: DreamPid::new(child.clone()),
+                error_reason: String::new(),
+                link: false,
+                monitor: true,
+            }],
+            &mut table,
+            &at,
+        );
+        assert!(table.get(&requester).unwrap().inbox.message_is_empty());
+        assert!(table.pending_dist_demonitors.is_empty());
+        assert!(matches!(
+            outcome.spawn_reply_actions.as_slice(),
+            [DistSpawnReplyAction::Demonitor(entry)]
+                if entry.target == child && entry.ref_ == request_ref
+        ));
+    }
+
+    #[test]
+    fn spawn_reply_link_before_nodedown_uses_process_owned_backstop() {
+        use dreamvm_process::DistSpawnReplyState;
+
+        let at = atom_table();
+        let mut table = process_table(&at);
+        let requester = spawn_pid(&mut table);
+        let request_ref = make_erl_ref(26);
+        table.record_dist_spawn_reply_state(
+            &requester,
+            request_ref.clone(),
+            DistSpawnReplyState {
+                peer_node: "peer@host".to_owned(),
+                reply_tag: off(Term::atom_indexed(at.intern("spawn_reply").unwrap())),
+                no_smsg: false,
+                no_emsg: false,
+                link: true,
+                monitor: false,
+                monitor_tag: None,
+            },
+        );
+        let child = make_erl_pid("peer@host");
+        apply_events_to_table(
+            vec![
+                DistEvent::SpawnReply {
+                    to: DreamPid::new(requester.clone()),
+                    request_id: DreamRef::new(request_ref),
+                    ok: true,
+                    pid: DreamPid::new(child.clone()),
+                    error_reason: String::new(),
+                    link: true,
+                    monitor: false,
+                },
+                DistEvent::NodeDown {
+                    node: "peer@host".to_owned(),
+                    cause: DistInboxNodeDownCause::ConnectionClosed,
+                    is_hidden: false,
+                    notify_node_observers: false,
+                    link_pairs: Vec::new(),
+                    local_monitors: Vec::new(),
+                },
+            ],
+            &mut table,
+            &at,
+        );
+        let signal = table
+            .get_mut(&requester)
+            .expect("requester alive")
+            .next_signal()
+            .expect("nodedown link exit");
+        assert!(matches!(
+            signal,
+            Signal::Exit { from, link_exit: true, .. } if from.inner() == &child
+        ));
     }
 
     /// `MONITOR_P` for a stale pid is forwarded to the apply path (not dropped)

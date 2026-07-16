@@ -7854,9 +7854,11 @@ fn bif_erts_internal_dist_spawn_request_4(
         &caller_erl,
         request_ref.clone(),
         dreamvm_process::DistSpawnReplyState {
+            peer_node: node_str.clone(),
             reply_tag: dreamvm_term::OffHeapTerm::detach(&reply_tag),
             no_smsg,
             no_emsg,
+            link: has_link,
             monitor: has_monitor,
             monitor_tag: monitor_tag.as_ref().map(dreamvm_term::OffHeapTerm::detach),
         },
@@ -7966,17 +7968,12 @@ fn bif_spawn_request_abandon_1(
 
     let caller_erl = caller.inner().clone();
 
-    // An outstanding request from this caller is evidenced by ANY of:
-    //   * the process-owned initiator-side reply state keyed on the ref;
-    //   * an unflushed `pending_dist_spawn_requests` entry this caller queued
-    //     (abandon arrived before the daemon drained the queue);
-    //   * the origin monitor `monitors_out[ref]` (installed by the confirming
-    //     reply for the `monitor` option) -- present means a reply already
-    //     landed, so NOT outstanding for the message-suppression sense, but the
-    //     caller still owns the monitor and OTP removes it on abandon.
-    let had_reply_state = table
-        .take_dist_spawn_reply_state(&caller_erl, &req_ref)
-        .is_some();
+    // OTP accepts only its process-owned monitor while SPAWN_PENDING remains
+    // set. Once a reply consumed that state, even an established origin monitor
+    // with the same ref is no longer abandonable.
+    let Some(reply_state) = table.take_dist_spawn_reply_state(&caller_erl, &req_ref) else {
+        return Ok(cached_atom!("false"));
+    };
 
     let had_pending = {
         let before = table.pending_dist_spawn_requests.len();
@@ -7986,45 +7983,24 @@ fn bif_spawn_request_abandon_1(
         table.pending_dist_spawn_requests.len() != before
     };
 
-    // Remove any origin monitor the caller holds keyed on the spawn ref (the
-    // confirming-reply monitor) and queue a DOP_DEMONITOR_P for a remote child,
-    // mirroring `demonitor/1`. Also drop the custom DOWN tag.
-    let had_monitor = {
-        let target = table.get(&caller_erl).and_then(|p| {
-            p.rare_opt()
-                .and_then(|r| r.monitors_out.get(&req_ref).cloned())
-        });
-        if let Some(tgt) = target {
-            if !table.is_local_node(tgt.node()) {
-                table
-                    .pending_dist_demonitors
-                    .push(dreamvm_process::PendingDistDemonitor {
-                        target_node: tgt.node().as_str().to_string(),
-                        watcher: caller_erl.clone(),
-                        target: tgt.clone(),
-                        ref_: req_ref.clone(),
-                        watched_name: None,
-                    });
-            }
-            let mref = MonitorRef(req_ref.clone());
-            table.demonitor(&caller_erl, &tgt, &mref, false);
-            true
-        } else {
-            false
-        }
-    };
-    table.monitor_tags.remove(&req_ref);
-
-    let outstanding = had_reply_state || had_pending || had_monitor;
-    if outstanding {
-        // Mark the ref so a late `DOP_SPAWN_REPLY` is dropped with no message /
-        // monitor side effect on the caller. Harmless if no reply ever arrives
-        // (the set entry simply persists; the ref is unique and never reused).
-        table.mark_dist_spawn_abandoned(&caller_erl, req_ref);
-        Ok(cached_atom!("true"))
-    } else {
-        Ok(cached_atom!("false"))
+    // If the request never left the scheduler queue, removing it guarantees no
+    // reply. Once sent, successful link/monitor setup needs a transport cleanup
+    // even though a second abandon call must now return false. Move that cold
+    // state out of the live process and into the VM-shared cleanup registry.
+    if !had_pending && (reply_state.link || reply_state.monitor) {
+        table.record_dist_spawn_cleanup(
+            caller_erl,
+            req_ref,
+            dreamvm_process::DistSpawnCleanupState {
+                peer_node: reply_state.peer_node,
+                link: reply_state.link,
+                monitor: reply_state.monitor,
+                abandoned: true,
+                exit_reason: None,
+            },
+        );
     }
+    Ok(cached_atom!("true"))
 }
 
 // ---------------------------------------------------------------------------
@@ -12735,11 +12711,11 @@ mod tests {
     }
 
     #[test]
-    fn spawn_request_abandon_outstanding_reply_state_is_true_and_marks_abandoned() {
+    fn spawn_request_abandon_outstanding_nonlink_state_is_true_and_drops_state() {
         // An outstanding request is evidenced by the initiator-side reply state
         // the dist_spawn_request BIF records (the `{reply, error_only}` erpc/rpc
-        // path always records it). Abandon must return `true`, drop the reply
-        // state, and mark the ref so a late SPAWN_REPLY is dropped.
+        // path always records it). Abandon returns `true` and drops non-linked
+        // state; an unknown late SPAWN_REPLY is stale and is dropped.
         let at = Arc::new(AtomTable::default());
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller_erl = pt.spawn(SpawnOpts::default());
@@ -12752,9 +12728,11 @@ mod tests {
             caller.inner(),
             r.clone(),
             dreamvm_process::DistSpawnReplyState {
+                peer_node: "peer@host".to_owned(),
                 reply_tag: dreamvm_term::OffHeapTerm::detach(&cached_atom!("spawn_reply")),
                 no_smsg: true,
                 no_emsg: false,
+                link: false,
                 monitor: true,
                 monitor_tag: None,
             },
@@ -12770,9 +12748,79 @@ mod tests {
             "abandon must drop the initiator reply state"
         );
         assert!(
-            pt.has_dist_spawn_abandoned(caller.inner(), &r),
-            "abandon must mark the ref so a late SPAWN_REPLY is suppressed"
+            pt.has_dist_spawn_cleanup(caller.inner(), &r),
+            "a sent monitor request retains target-side cleanup without remaining abandonable"
         );
+    }
+
+    #[test]
+    fn spawn_request_abandon_link_state_moves_to_transport_cleanup() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let r = ErlRef::new(nonode_atom().clone(), 0, &[8, 0, 0]).unwrap();
+
+        pt.record_dist_spawn_reply_state(
+            caller.inner(),
+            r.clone(),
+            dreamvm_process::DistSpawnReplyState {
+                peer_node: "peer@host".to_owned(),
+                reply_tag: dreamvm_term::OffHeapTerm::detach(&cached_atom!("spawn_reply")),
+                no_smsg: false,
+                no_emsg: false,
+                link: true,
+                monitor: false,
+                monitor_tag: None,
+            },
+        );
+
+        let result = bif_spawn_request_abandon_1_inner(
+            &caller,
+            Term::reference(Ref::new(r.clone())),
+            &mut pt,
+        )
+        .unwrap();
+        assert!(is_atom_named(&result, "true"));
+        assert!(!pt.has_dist_spawn_reply_state(caller.inner(), &r));
+        assert!(
+            pt.has_dist_spawn_cleanup(caller.inner(), &r),
+            "linked abandonment moves transport cleanup out of live reply state"
+        );
+    }
+
+    #[test]
+    fn spawn_request_abandon_after_success_is_false_and_keeps_monitor() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+        let child = ErlPid::new("peer@host".parse().unwrap(), 17, 0, 0);
+        let r = ErlRef::new(nonode_atom().clone(), 0, &[9, 0, 0]).unwrap();
+
+        // A successful reply has already consumed the SPAWN_PENDING state and
+        // confirmed the origin monitor under the same ref.
+        pt.get_mut(&caller_erl)
+            .unwrap()
+            .rare_mut()
+            .monitors_out
+            .insert(r.clone(), child.clone());
+
+        let result = bif_spawn_request_abandon_1_inner(
+            &caller,
+            Term::reference(Ref::new(r.clone())),
+            &mut pt,
+        )
+        .unwrap();
+        assert!(is_atom_named(&result, "false"));
+        assert_eq!(
+            pt.get(&caller_erl)
+                .and_then(|p| p.rare_opt())
+                .and_then(|rare| rare.monitors_out.get(&r)),
+            Some(&child),
+            "an established monitor is not pending spawn state"
+        );
+        assert!(pt.pending_dist_demonitors.is_empty());
     }
 
     // -----------------------------------------------------------------------

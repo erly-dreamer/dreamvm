@@ -96,11 +96,12 @@ pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 pub use signals::{ExitDelivery, ExitReason, MonitorRef, SignalDispatch};
 pub use table::{
-    DistExitTarget, DistSendTarget, DistSpawnOutcome, DistSpawnReplyState, FastSend, LocalPidKey,
+    DistExitTarget, DistSendTarget, DistSpawnCleanupRegistry, DistSpawnCleanupState,
+    DistSpawnLinkOutcome, DistSpawnOutcome, DistSpawnReplyState, FastSend, LocalPidKey,
     NameRegError, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor,
     PendingDistExit, PendingDistLink, PendingDistLinkExit, PendingDistMonitor,
     PendingDistNameMonitorBind, PendingDistRelationshipNoproc, PendingDistSend,
-    PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
+    PendingDistSpawnLink, PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
     PendingOffVmRemoteChannelDemonitor, PendingOffVmRemoteChannelMonitor, ProcessSnapshot,
     ProcessTable, RegName, SendError, SpawnLimitError,
 };

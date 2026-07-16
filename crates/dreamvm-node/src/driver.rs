@@ -56,6 +56,7 @@ impl DreamNode {
         flush_pending_dist_exits(self, scheduler).await;
         flush_pending_dist_spawn_requests(self, scheduler).await;
         flush_pending_dist_spawn_req_replies(self, scheduler).await;
+        flush_pending_dist_spawn_links(self, scheduler).await;
         flush_pending_dist_name_monitor_binds(self, scheduler);
         flush_pending_dist_relationship_noprocs(self, scheduler).await;
         flush_pending_dist_link_exits(self, scheduler).await;
@@ -588,10 +589,6 @@ async fn flush_pending_dist_demonitors(node: &mut DreamNode, scheduler: &mut Sch
 /// `erts_proc_sig_send_link_exit_noconnection` path. The stale local link half
 /// is inert and is cleared by a later relink or process exit.
 async fn flush_pending_dist_links(node: &mut DreamNode, scheduler: &mut Scheduler) {
-    use dreamvm_process::signal_queue::Signal;
-    use dreamvm_process::{ExitReason, ProcessStatus};
-    use dreamvm_term::Pid as DreamPid;
-
     let pending = scheduler.process_table_mut().take_pending_dist_links();
     if pending.is_empty() {
         return;
@@ -610,29 +607,38 @@ async fn flush_pending_dist_links(node: &mut DreamNode, scheduler: &mut Schedule
             Ok(true)
         );
         if !delivered {
-            // Peer unreachable: synthesise a local noconnection link-exit to
-            // the linker. `link_exit: true` routes it through the trap_exit /
-            // link-propagation path.
-            let noconnection = dreamvm_term::Term::atom(
-                erly_symbols::Atom::from_utf8(b"noconnection")
-                    .expect("noconnection is a valid atom"),
-            );
-            let table = scheduler.process_table_mut();
-            if let Some(linker) = table.get_mut(&entry.local) {
-                linker.push_signal(Signal::Exit {
-                    from: DreamPid::new(entry.remote.clone()),
-                    reason: ExitReason::Abnormal(noconnection),
-                    link_exit: true,
-                    normal_kills: false,
-                    trace_token: None,
-                    // Link-exit priority is re-derived at the receiver from its
-                    // own priority_links, not carried on a nodedown teardown.
-                    priority: false,
-                });
-                if linker.status == ProcessStatus::Waiting {
-                    table.pending_wakeups.push(entry.local.clone());
-                }
-            }
+            deliver_noconnection_link_exit(&entry.local, &entry.remote, scheduler);
+        }
+    }
+}
+
+/// Queue the local half of a failed remote-link establishment.
+fn deliver_noconnection_link_exit(
+    local: &erly_symbols::Pid,
+    remote: &erly_symbols::Pid,
+    scheduler: &mut Scheduler,
+) {
+    use dreamvm_process::signal_queue::Signal;
+    use dreamvm_process::{ExitReason, ProcessStatus};
+    use dreamvm_term::Pid as DreamPid;
+
+    let noconnection = dreamvm_term::Term::atom(
+        erly_symbols::Atom::from_utf8(b"noconnection").expect("noconnection is a valid atom"),
+    );
+    let table = scheduler.process_table_mut();
+    if let Some(linker) = table.get_mut(local) {
+        linker.push_signal(Signal::Exit {
+            from: DreamPid::new(remote.clone()),
+            reason: ExitReason::Abnormal(noconnection),
+            link_exit: true,
+            normal_kills: false,
+            trace_token: None,
+            // Link-exit priority is re-derived at the receiver from its own
+            // priority_links, not carried on a nodedown teardown.
+            priority: false,
+        });
+        if linker.status == ProcessStatus::Waiting {
+            table.pending_wakeups.push(local.clone());
         }
     }
 }
@@ -892,8 +898,8 @@ async fn flush_pending_dist_spawn_requests(node: &mut DreamNode, scheduler: &mut
 /// `erts_send_local_spawn_reply(..., tag, ref, am_noconnection, am_undefined)`
 /// (`erl_process.c:13146`, which builds `TUPLE4(tag, ref, am_error, result)`),
 /// gated by `!(monitor_oflags & ERTS_ML_FLG_SPAWN_NO_EMSG)`. Crucially it uses
-/// the request's `tag` (the `{reply_tag, T}` value, default `spawn_reply`), NOT
-/// a hard-coded `spawn_reply` atom, and NO origin monitor / DOWN is created on
+/// the request's `tag` (the `{reply_tag, T}` value, default `spawn_reply`), and
+/// NO origin monitor / DOWN is created on
 /// this path (the monitor is only created in the `CONNECTED`/`PENDING` arm).
 ///
 /// The bug this closes: `erpc:multicall([Up, Down], M, F, A)` to a
@@ -908,9 +914,8 @@ async fn flush_pending_dist_spawn_requests(node: &mut DreamNode, scheduler: &mut
 /// inbound `DistEvent::SpawnReply` handler (`run_loop/drain.rs`): look up +
 /// REMOVE the requester's pending reply state keyed by the spawn ref, honour `no_emsg`
 /// (suppress the error reply under `success_only` / `no`), and use the recorded
-/// `reply_tag`. Absent state -> OTP defaults (tag `spawn_reply`, error reply
-/// enabled). Abandoned requests (`spawn_request_abandon/1`) never reach here --
-/// the abandon BIF removes the pending request before the flush.
+/// `reply_tag`. Absent state is stale and is dropped. Abandoned requests never
+/// reach here: the abandon BIF removes an unflushed request first.
 fn deliver_noconnection_spawn_reply(
     to: erly_symbols::Pid,
     request_ref: erly_symbols::Ref,
@@ -929,6 +934,7 @@ fn deliver_noconnection_spawn_reply(
         ok: false,
         pid: DreamPid::new(to),
         error_reason: "noconnection".to_owned(),
+        link: false,
         monitor: false,
     });
     scheduler.dist_inbox_notify().notify_one();
@@ -982,6 +988,45 @@ async fn flush_pending_dist_spawn_req_replies(node: &mut DreamNode, scheduler: &
     }
 }
 
+/// Reconcile successful distributed-spawn link replies with the connection.
+/// This runs before local link exits so a requester that exits in the same
+/// scheduler batch first binds the confirmed child and then sends it the
+/// requester's actual exit reason. Abandoned requests instead send the child an
+/// immediate `DOP_EXIT` with reason `abandoned` and retain no connection link.
+async fn flush_pending_dist_spawn_links(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    let pending = scheduler
+        .process_table_mut()
+        .take_pending_dist_spawn_links();
+    for entry in pending {
+        match entry.outcome {
+            dreamvm_process::DistSpawnLinkOutcome::Exit(reason) => {
+                match node
+                    .send_spawn_link_exit(&entry.peer_node, &entry.requester, &entry.child, &reason)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error) => tracing::debug!(
+                        target: "dreamvm_node::dist_spawn_link",
+                        peer_node = %entry.peer_node,
+                        %error,
+                        "spawn link cleanup exit could not be sent"
+                    ),
+                }
+            }
+            dreamvm_process::DistSpawnLinkOutcome::Bind => {
+                if !node.bind_spawn_reply_link(&entry.peer_node, &entry.requester, &entry.child) {
+                    deliver_noconnection_link_exit(&entry.requester, &entry.child, scheduler);
+                    tracing::trace!(
+                        target: "dreamvm_node::dist_spawn_link",
+                        peer_node = %entry.peer_node,
+                        "spawn reply link arrived after disconnect; queued local noconnection exit"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1025,9 +1070,11 @@ mod tests {
             &requester,
             spawn_ref.clone(),
             DistSpawnReplyState {
+                peer_node: "peer@host".to_owned(),
                 reply_tag: dreamvm_term::OffHeapTerm::detach(&custom_tag),
                 no_smsg: true,
                 no_emsg: false,
+                link: false,
                 monitor: true,
                 monitor_tag: Some(dreamvm_term::OffHeapTerm::detach(&custom_tag)),
             },
@@ -1091,14 +1138,10 @@ mod tests {
         );
     }
 
-    /// With NO recorded reply state (a bare `spawn_request` / default reply
-    /// config), the synthesis falls back to the default `spawn_reply` tag --
-    /// the shape the single-node `erpc:call(Down, ...)` path (and any plain
-    /// `spawn_request`) matches.
+    /// Every sent request has process-owned state. Without it a synthesized
+    /// reply is stale and must be dropped.
     #[test]
-    fn noconnection_spawn_reply_defaults_to_spawn_reply_tag() {
-        use dreamvm_term::ReprView;
-
+    fn noconnection_spawn_reply_without_state_is_dropped() {
         let mut scheduler = new_test_scheduler();
         let requester = scheduler.process_table_mut().spawn(Default::default());
         let spawn_ref = test_ref(11);
@@ -1110,19 +1153,7 @@ mod tests {
             .process_table()
             .get(&requester)
             .expect("requester alive");
-        let msgs = proc.inbox.peek_all();
-        assert_eq!(msgs.len(), 1, "one default spawn-reply must be delivered");
-        let ReprView::Tuple(elems) = msgs[0].view() else {
-            panic!("expected a 4-tuple spawn reply");
-        };
-        assert!(
-            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "spawn_reply"),
-            "absent reply state -> default `spawn_reply` tag"
-        );
-        assert!(
-            matches!(elems[3].view(), ReprView::Atom(a) if a.atom().as_str() == "noconnection"),
-            "element 3 is `noconnection`"
-        );
+        assert!(proc.inbox.message_is_empty());
     }
 
     /// `SPAWN_NO_EMSG` (`{reply, success_only}` / `{reply, no}`) suppresses the
@@ -1142,9 +1173,11 @@ mod tests {
             &requester,
             spawn_ref.clone(),
             DistSpawnReplyState {
+                peer_node: "peer@host".to_owned(),
                 reply_tag: dreamvm_term::OffHeapTerm::detach(&tag),
                 no_smsg: false,
                 no_emsg: true, // success_only: suppress the error reply
+                link: false,
                 monitor: false,
                 monitor_tag: None,
             },
@@ -1168,5 +1201,56 @@ mod tests {
                 .has_dist_spawn_reply_state(&requester, &spawn_ref),
             "reply state consumed even when the reply is suppressed"
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_reply_bind_after_disconnect_queues_local_noconnection_exit() {
+        use std::sync::Arc;
+
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_process::{DistSpawnLinkOutcome, PendingDistSpawnLink};
+        use dreamvm_process::{ExitReason, signal_queue::Signal};
+
+        let mut scheduler = new_test_scheduler();
+        let requester = scheduler.process_table_mut().spawn(Default::default());
+        let child = erly_symbols::Pid::new("peer@host".parse().unwrap(), 90, 0, 0);
+        scheduler
+            .process_table_mut()
+            .get_mut(&requester)
+            .unwrap()
+            .rare_mut()
+            .links
+            .insert(child.clone());
+        scheduler
+            .process_table_mut()
+            .pending_dist_spawn_links
+            .push(PendingDistSpawnLink {
+                peer_node: "peer@host".to_owned(),
+                requester: requester.clone(),
+                child: child.clone(),
+                outcome: DistSpawnLinkOutcome::Bind,
+            });
+        let mut node =
+            DreamNode::start("dream@host", "cookie", Arc::new(AtomTable::default())).unwrap();
+
+        flush_pending_dist_spawn_links(&mut node, &mut scheduler).await;
+
+        let signal = scheduler
+            .process_table_mut()
+            .get_mut(&requester)
+            .unwrap()
+            .next_signal()
+            .expect("bind failure must resolve the local link");
+        assert!(matches!(
+            signal,
+            Signal::Exit {
+                from,
+                reason: ExitReason::Abnormal(reason),
+                link_exit: true,
+                ..
+            } if from.inner() == &child
+                && matches!(reason.view(), dreamvm_term::ReprView::Atom(atom)
+                    if atom.atom().as_str() == "noconnection")
+        ));
     }
 }

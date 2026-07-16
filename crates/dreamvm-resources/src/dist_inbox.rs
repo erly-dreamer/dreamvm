@@ -588,6 +588,9 @@ pub enum DistEvent {
         pid: ErlPid,
         /// On error: the error reason atom name. Empty on success.
         error_reason: String,
+        /// Whether the reply's `ERTS_DIST_SPAWN_FLAG_LINK` bit is set: the
+        /// target established the requested link to the new child.
+        link: bool,
         /// Whether the reply's `ERTS_DIST_SPAWN_FLAG_MONITOR` bit is set: the
         /// target node established the requested monitor on the new child.
         ///

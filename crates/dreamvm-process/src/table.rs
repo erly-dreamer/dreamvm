@@ -94,7 +94,7 @@ fn is_cross_sched_delivery(signal: &CrossSchedSignal) -> bool {
             | CrossSchedSignal::SystemTask { .. }
     )
 }
-use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, ReprView, Term};
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Ref as DreamRef, ReprView, Term};
 use dreamvm_timer::TimerWheel;
 use erly_symbols::{Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
@@ -1153,6 +1153,77 @@ impl PendingDistSpawnRequest {
     }
 }
 
+/// Scheduler-resolved local half of a successful distributed spawn link.
+///
+/// A normal reply establishes the connection-side `(requester, child)` link.
+/// An abandoned link request instead sends the newly-created child a link exit
+/// with reason `abandoned`, matching OTP's delayed abandoned-link cleanup.
+#[derive(Debug, Clone)]
+pub struct PendingDistSpawnLink {
+    /// Remote peer that owns the spawned child.
+    pub peer_node: String,
+    /// Local process that issued the spawn request.
+    pub requester: ErlPid,
+    /// Remote child returned by the successful spawn reply.
+    pub child: ErlPid,
+    /// Connection action required after the scheduler resolves the reply.
+    pub outcome: DistSpawnLinkOutcome,
+}
+
+/// Connection action for a successful distributed-spawn link reply.
+#[derive(Debug, Clone)]
+pub enum DistSpawnLinkOutcome {
+    /// Retain the confirmed initiator-side link.
+    Bind,
+    /// Reject the confirmed link with an ordinary link exit carrying this
+    /// reason (`abandoned`, or the requester's actual process-exit reason).
+    Exit(Term),
+}
+
+impl PendingDistSpawnLink {
+    /// This transport intent contains identities only and has no term roots.
+    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
+        let Self {
+            peer_node: _peer_node,
+            requester: _requester,
+            child: _child,
+            outcome,
+        } = self;
+        match outcome {
+            DistSpawnLinkOutcome::Bind => None,
+            DistSpawnLinkOutcome::Exit(reason) => Some(reason),
+        }
+        .into_iter()
+    }
+}
+
+/// Cleanup retained after a spawn requester abandons or exits while its wire
+/// request can still produce a successful linked/monitored child.
+#[derive(Debug, Clone)]
+pub struct DistSpawnCleanupState {
+    /// Peer that owns the possible child and pending relationship.
+    pub peer_node: String,
+    /// Whether a successful reply confirms a target-side link.
+    pub link: bool,
+    /// Whether a successful reply confirms a target-side monitor.
+    pub monitor: bool,
+    /// Explicit `spawn_request_abandon/1`; link cleanup uses `abandoned`.
+    pub abandoned: bool,
+    /// Requester process-exit reason. `None` while the requester remains alive
+    /// after explicit abandonment.
+    pub exit_reason: Option<dreamvm_term::OffHeapTerm>,
+}
+
+/// VM-shared cold registry for post-requester distributed-spawn cleanup.
+///
+/// A dead pid has no ordinary scheduler owner. Sharing this rare-path map lets
+/// whichever scheduler receives the late reply atomically claim its cleanup
+/// without keeping a false liveness entry in the process inbox directory.
+#[derive(Debug, Default)]
+pub struct DistSpawnCleanupRegistry {
+    inner: std::sync::Mutex<HashMap<(ErlPid, ErlRef), DistSpawnCleanupState>>,
+}
+
 /// Initiator-side per-request reply state for a distributed `spawn_request`.
 ///
 /// OTP records the reply tag, the reply-mode flags (`SPAWN_NO_SMSG` /
@@ -1170,8 +1241,9 @@ impl PendingDistSpawnRequest {
 /// The initiating BIF (`erts_internal:dist_spawn_request/4`) records an entry;
 /// the inbound-reply handlers (`dreamvm-distribution` router + `dreamvm-sched`
 /// `apply_dist_events`) consume it to honour the reply mode + custom tags. This
-/// matches OTP's process-owned pending monitor and makes migration and requester
-/// teardown carry or drop the state automatically.
+/// matches OTP's process-owned pending monitor. Migration carries the state with
+/// the process; requester teardown transfers sent link/monitor cleanup to the
+/// VM-shared [`DistSpawnCleanupRegistry`].
 ///
 /// The `reply_tag` / `monitor_tag` `Term`s are detached off-heap on insert (the
 /// same C4 ownership-boundary discipline as [`ProcessTable::monitor_tags`]): they
@@ -1180,6 +1252,8 @@ impl PendingDistSpawnRequest {
 /// therefore need no rootset entry.
 #[derive(Debug, Clone)]
 pub struct DistSpawnReplyState {
+    /// Peer node the request was sent to; retained for exit/disconnect cleanup.
+    pub peer_node: String,
     /// The reply message tag (`{Tag, Ref, ok|error, Pid|Reason}`). Default
     /// `spawn_reply`; overridden by `{reply_tag, T}`. Detached off-heap.
     pub reply_tag: dreamvm_term::OffHeapTerm,
@@ -1189,6 +1263,9 @@ pub struct DistSpawnReplyState {
     /// `SPAWN_NO_EMSG`: suppress the ERROR reply (`{reply, success_only}` /
     /// `{reply, no}`).
     pub no_emsg: bool,
+    /// The request included `link`; requester exit or explicit abandonment may
+    /// need to reject a successful late link setup.
+    pub link: bool,
     /// The `monitor` option was requested -- install the origin monitor on a
     /// confirming reply.
     pub monitor: bool,
@@ -1645,6 +1722,13 @@ pub struct ProcessTable {
     /// node. Mirrors the `pending_dist_monitors` queue pattern.
     pub pending_dist_spawn_requests: Vec<PendingDistSpawnRequest>,
 
+    /// Successful distributed-spawn links awaiting connection-side bind or an
+    /// abandoned-link cleanup exit.
+    pub pending_dist_spawn_links: Vec<PendingDistSpawnLink>,
+
+    /// VM-shared post-requester cleanup for late distributed-spawn replies.
+    dist_spawn_cleanup: Arc<DistSpawnCleanupRegistry>,
+
     /// Pending outbound `DOP_SPAWN_REPLY` messages produced by the scheduler
     /// when it handles incoming `DistEvent::SpawnRequest` events via the
     /// inbox-drain path. The daemon drains this and sends each reply over the
@@ -1958,6 +2042,8 @@ impl ProcessTable {
             pending_dist_relationship_noprocs: Vec::new(),
             pending_dist_unlinks: Vec::new(),
             pending_dist_spawn_requests: Vec::new(),
+            pending_dist_spawn_links: Vec::new(),
+            dist_spawn_cleanup: Arc::new(DistSpawnCleanupRegistry::default()),
             pending_dist_spawn_req_replies: Vec::new(),
             alias_table: crate::alias_registry::new_shared(),
             monitor_tags: HashMap::new(),
@@ -2068,6 +2154,8 @@ impl ProcessTable {
             pending_dist_relationship_noprocs: Vec::new(),
             pending_dist_unlinks: Vec::new(),
             pending_dist_spawn_requests: Vec::new(),
+            pending_dist_spawn_links: Vec::new(),
+            dist_spawn_cleanup: Arc::new(DistSpawnCleanupRegistry::default()),
             pending_dist_spawn_req_replies: Vec::new(),
             alias_table: crate::alias_registry::new_shared(),
             monitor_tags: HashMap::new(),
@@ -2295,6 +2383,11 @@ impl ProcessTable {
                     .flat_map(PendingDistSpawnRequest::term_roots_mut),
             )
             .chain(
+                self.pending_dist_spawn_links
+                    .iter_mut()
+                    .flat_map(PendingDistSpawnLink::term_roots_mut),
+            )
+            .chain(
                 self.pending_dist_spawn_req_replies
                     .iter_mut()
                     .flat_map(PendingDistSpawnReply::term_roots_mut),
@@ -2369,6 +2462,11 @@ impl ProcessTable {
                 self.pending_dist_spawn_requests
                     .iter_mut()
                     .flat_map(PendingDistSpawnRequest::term_roots_mut),
+            )
+            .chain(
+                self.pending_dist_spawn_links
+                    .iter_mut()
+                    .flat_map(PendingDistSpawnLink::term_roots_mut),
             )
             .chain(
                 self.pending_dist_spawn_req_replies
@@ -2576,6 +2674,33 @@ impl ProcessTable {
         std::mem::take(&mut self.pending_dist_spawn_requests)
     }
 
+    /// Drain successful distributed-spawn link outcomes awaiting daemon-side
+    /// connection bookkeeping or abandoned-link cleanup.
+    pub fn take_pending_dist_spawn_links(&mut self) -> Vec<PendingDistSpawnLink> {
+        std::mem::take(&mut self.pending_dist_spawn_links)
+    }
+
+    /// Snapshot resident process links whose remote half belongs to `node`.
+    ///
+    /// A distributed-spawn reply installs its process-owned link before the
+    /// daemon can bind the connection record. A same-cycle nodedown therefore
+    /// uses this snapshot as a backstop so that confirmed links still receive
+    /// `noconnection` even when the connection snapshot was taken first.
+    pub fn remote_link_pairs(&self, node: &str) -> Vec<(ErlPid, ErlPid)> {
+        let mut pairs = Vec::new();
+        for (local, process) in self.processes.iter() {
+            let Some(rare) = process.rare_opt() else {
+                continue;
+            };
+            for remote in &rare.links {
+                if remote.node().as_str() == node {
+                    pairs.push((local.clone(), remote.clone()));
+                }
+            }
+        }
+        pairs
+    }
+
     /// Drain accumulated `PendingDistSpawnReply` entries produced by the
     /// scheduler when it handles incoming `DistEvent::SpawnRequest` events.
     /// The daemon flushes these as `DOP_SPAWN_REPLY` frames to the appropriate
@@ -2586,9 +2711,9 @@ impl ProcessTable {
 
     /// Record one pending distributed-spawn reply on its requesting process.
     ///
-    /// The state follows process migration and is dropped with process
-    /// teardown, matching OTP's pending monitor-tree entry. Returns `false`
-    /// when the requester is no longer resident.
+    /// The state follows process migration. Process teardown transfers any
+    /// sent link/monitor cleanup into the VM-shared cold registry. Returns
+    /// `false` when the requester is no longer resident.
     pub fn record_dist_spawn_reply_state(
         &mut self,
         requester: &ErlPid,
@@ -2617,23 +2742,6 @@ impl ProcessTable {
             .remove(request_ref)
     }
 
-    /// Mark one outstanding distributed-spawn request as abandoned by its
-    /// requester. The marker follows migration and is consumed by a late reply.
-    pub fn mark_dist_spawn_abandoned(&mut self, requester: &ErlPid, request_ref: ErlRef) -> bool {
-        let Some(process) = self.get_mut(requester) else {
-            return false;
-        };
-        process.rare_mut().dist_spawn_abandoned.insert(request_ref);
-        true
-    }
-
-    /// Consume a requester's late-reply abandonment marker.
-    pub fn take_dist_spawn_abandoned(&mut self, requester: &ErlPid, request_ref: &ErlRef) -> bool {
-        self.get_mut(requester)
-            .and_then(Process::rare_opt_mut)
-            .is_some_and(|rare| rare.dist_spawn_abandoned.remove(request_ref))
-    }
-
     /// Whether the requester still owns pending reply state for this ref.
     #[must_use]
     pub fn has_dist_spawn_reply_state(&self, requester: &ErlPid, request_ref: &ErlRef) -> bool {
@@ -2642,12 +2750,96 @@ impl ProcessTable {
             .is_some_and(|rare| rare.dist_spawn_reply_state.contains_key(request_ref))
     }
 
-    /// Whether the requester has abandoned this still-in-flight spawn ref.
+    /// Install the VM-shared late-spawn cleanup registry on a scheduler table.
+    pub fn install_dist_spawn_cleanup_registry(&mut self, registry: Arc<DistSpawnCleanupRegistry>) {
+        self.dist_spawn_cleanup = registry;
+    }
+
+    /// Retain cleanup for a request that no longer has live process-owned state.
+    pub fn record_dist_spawn_cleanup(
+        &self,
+        requester: ErlPid,
+        request_ref: ErlRef,
+        state: DistSpawnCleanupState,
+    ) {
+        self.dist_spawn_cleanup
+            .inner
+            .lock()
+            .expect("distributed-spawn cleanup registry poisoned")
+            .insert((requester, request_ref), state);
+    }
+
+    /// Atomically claim retained cleanup for a late reply.
+    pub fn take_dist_spawn_cleanup(
+        &self,
+        requester: &ErlPid,
+        request_ref: &ErlRef,
+    ) -> Option<DistSpawnCleanupState> {
+        self.dist_spawn_cleanup
+            .inner
+            .lock()
+            .expect("distributed-spawn cleanup registry poisoned")
+            .remove(&(requester.clone(), request_ref.clone()))
+    }
+
+    /// Retire cleanup owned by a connection that went down before replying.
+    pub fn drop_dist_spawn_cleanup_for_node(&self, node: &str) {
+        self.dist_spawn_cleanup
+            .inner
+            .lock()
+            .expect("distributed-spawn cleanup registry poisoned")
+            .retain(|_, state| state.peer_node != node);
+    }
+
+    /// Resolve every live request pending on a disconnected peer as
+    /// `{Tag, Ref, error, noconnection}` and retire its reply state.
+    pub fn resolve_dist_spawn_nodedown(&mut self, node: &str) {
+        self.pending_dist_spawn_requests
+            .retain(|request| request.target_node != node);
+        let mut pending = Vec::new();
+        for (_, process) in self.processes.iter() {
+            let Some(rare) = process.rare_opt() else {
+                continue;
+            };
+            for (request_ref, state) in &rare.dist_spawn_reply_state {
+                if state.peer_node == node {
+                    pending.push((process.pid.inner().clone(), request_ref.clone()));
+                }
+            }
+        }
+        let (Ok(error), Ok(noconnection)) = (
+            self.atom_table.intern("error"),
+            self.atom_table.intern("noconnection"),
+        ) else {
+            return;
+        };
+        for (requester, request_ref) in pending {
+            let Some(state) = self.take_dist_spawn_reply_state(&requester, &request_ref) else {
+                continue;
+            };
+            if state.no_emsg {
+                continue;
+            }
+            let message = Term::tuple(vec![
+                state.reply_tag.into_term(),
+                Term::reference(DreamRef::new(request_ref)),
+                Term::atom_indexed(error.clone()),
+                Term::atom_indexed(noconnection.clone()),
+            ]);
+            if self.deliver_external(&requester, message) {
+                self.pending_wakeups.push(requester);
+            }
+        }
+    }
+
+    /// Whether retained post-requester cleanup exists (tests/diagnostics).
     #[must_use]
-    pub fn has_dist_spawn_abandoned(&self, requester: &ErlPid, request_ref: &ErlRef) -> bool {
-        self.get(requester)
-            .and_then(Process::rare_opt)
-            .is_some_and(|rare| rare.dist_spawn_abandoned.contains(request_ref))
+    pub fn has_dist_spawn_cleanup(&self, requester: &ErlPid, request_ref: &ErlRef) -> bool {
+        self.dist_spawn_cleanup
+            .inner
+            .lock()
+            .expect("distributed-spawn cleanup registry poisoned")
+            .contains_key(&(requester.clone(), request_ref.clone()))
     }
 
     /// The atom name a pid is registered under, if any.
@@ -6522,6 +6714,45 @@ impl ProcessTable {
                 ref_: reply_ref,
                 watched_name: server.watched_name().cloned(),
             });
+        }
+
+        // Cancel spawn requests that never left this scheduler. Sent requests
+        // with link/monitor setup transfer to a VM-shared cold registry: a late
+        // successful reply must still reject the target-side link with this
+        // process's actual exit reason and/or remove the target-side monitor.
+        // OTP moves the same pending monitors into `pend_spawn_monitors` for
+        // `handle_dist_spawn_reply_exiting`.
+        let mut unsent_spawn_refs = HashSet::new();
+        self.pending_dist_spawn_requests.retain(|request| {
+            if &request.from == pid {
+                unsent_spawn_refs.insert(request.request_ref.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let pending_spawn_state = self
+            .processes
+            .get_mut(pid)
+            .and_then(Process::rare_opt_mut)
+            .map(|rare| std::mem::take(&mut rare.dist_spawn_reply_state))
+            .unwrap_or_default();
+        let exit_reason = dreamvm_term::OffHeapTerm::detach(&reason.term_clone(&self.atom_table));
+        for (request_ref, state) in pending_spawn_state {
+            if unsent_spawn_refs.contains(&request_ref) || !(state.link || state.monitor) {
+                continue;
+            }
+            self.record_dist_spawn_cleanup(
+                pid.clone(),
+                request_ref,
+                DistSpawnCleanupState {
+                    peer_node: state.peer_node,
+                    link: state.link,
+                    monitor: state.monitor,
+                    abandoned: false,
+                    exit_reason: Some(exit_reason.clone()),
+                },
+            );
         }
 
         // Collect links and monitors before mutating other processes.

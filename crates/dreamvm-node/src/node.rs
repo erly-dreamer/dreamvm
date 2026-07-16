@@ -2565,6 +2565,42 @@ impl DreamNode {
         }
     }
 
+    /// Bind the initiator-side connection half of a link confirmed by a
+    /// successful distributed-spawn reply.
+    pub fn bind_spawn_reply_link(
+        &mut self,
+        peer_node: &str,
+        requester: &ErlPid,
+        child: &ErlPid,
+    ) -> bool {
+        let Some(peer) = self.pool.get_mut(peer_node) else {
+            return false;
+        };
+        peer.conn.bind_spawn_reply_link(requester, child);
+        true
+    }
+
+    /// Send the target-side link cleanup for a successful reply after the
+    /// requester abandoned or exited while the request was pending.
+    pub async fn send_spawn_link_exit(
+        &mut self,
+        peer_node: &str,
+        requester: &ErlPid,
+        child: &ErlPid,
+        reason: &Term,
+    ) -> Result<bool, NodeCoordError> {
+        let local_id = self.local_identity();
+        let atom_table = Arc::clone(&self.atom_table);
+        let Some(peer) = self.pool.get_mut(peer_node) else {
+            return Ok(false);
+        };
+        peer.conn
+            .send_spawn_link_exit(requester, child, reason, local_id.as_ref(), &atom_table)
+            .await
+            .map_err(NodeCoordError::Transport)?;
+        Ok(true)
+    }
+
     /// Send `DOP_EXIT2` to the peer owning `target_node` (a remote
     /// `erlang:exit/2`). Returns `false` when the peer is not connected -- the
     /// signal is then silently dropped (OTP `exit/2` always returns `true`;

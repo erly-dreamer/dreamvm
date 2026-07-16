@@ -19,9 +19,9 @@ use dreamvm_process::signal_queue::{MonitorObject, Signal, SystemTaskKind};
 use dreamvm_process::{
     ExitReason, FiberCallTarget, FiberDeliver, FiberPark, MailboxAwaitResolution, MailboxAwaitState,
     MonitorRef, MsgToken, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor,
-    PendingDistLink, PendingDistMonitor, PendingDistRelationshipNoproc, PendingDistSpawnReply,
-    PendingDistUnlink, PendingOffVmRemoteChannelMonitor, ProcessStatus, RegName, SeqTraceToken,
-    SpawnOpts,
+    DistSpawnLinkOutcome, PendingDistLink, PendingDistMonitor, PendingDistRelationshipNoproc,
+    PendingDistSpawnLink, PendingDistSpawnReply, PendingDistUnlink,
+    PendingOffVmRemoteChannelMonitor, ProcessStatus, RegName, SeqTraceToken, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{
@@ -4946,39 +4946,93 @@ impl Scheduler {
                     ok,
                     pid,
                     error_reason,
+                    link,
                     monitor,
                 } => {
-                    let key = to.into_inner();
+                    let wire_key = to.into_inner();
+                    let key = self
+                        .kernel
+                        .table
+                        .canonical_local_pid(&wire_key)
+                        .map(std::borrow::Cow::into_owned)
+                        .unwrap_or(wire_key);
                     let request_id = self
                         .kernel
                         .table
                         .localize_ref_for_lookup(request_id.inner())
                         .into_owned();
 
-                    // Abandoned request (`erlang:spawn_request_abandon/1`): drop
-                    // the reply with NO side effect -- no message, no origin
-                    // monitor, no custom DOWN tag. The `rpc`/`erpc` timeout path
-                    // abandons the request so the timed-out reply never reaches
-                    // the caller (OTP `spawn_request_abandon/1` semantics).
-                    if self
-                        .kernel
-                        .table
-                        .take_dist_spawn_abandoned(&key, &request_id)
-                    {
-                        self.kernel
-                            .table
-                            .take_dist_spawn_reply_state(&key, &request_id);
-                        continue;
-                    }
-
-                    // Look up the initiator-side reply state the BIF recorded
-                    // (reply tag + reply-mode flags + monitor DOWN tag), keyed by
-                    // the spawn ref. Absent -> OTP defaults (tag `spawn_reply`,
-                    // both messages enabled, no custom DOWN tag).
+                    // Unknown ref means the pending request was already
+                    // resolved or abandoned without link. OTP treats this as a
+                    // stale reply and performs no direct caller effect.
                     let reply_state = self
                         .kernel
                         .table
                         .take_dist_spawn_reply_state(&key, &request_id);
+                    if reply_state.is_none() {
+                        let Some(cleanup) = self
+                            .kernel
+                            .table
+                            .take_dist_spawn_cleanup(&key, &request_id)
+                        else {
+                            continue;
+                        };
+                        if ok && monitor && cleanup.monitor {
+                            self.kernel.table.pending_dist_demonitors.push(
+                                PendingDistDemonitor {
+                                    target_node: cleanup.peer_node.clone(),
+                                    watcher: key.clone(),
+                                    target: pid.inner().clone(),
+                                    ref_: request_id.clone(),
+                                    watched_name: None,
+                                },
+                            );
+                        }
+                        if ok && link && cleanup.link {
+                            let reason = if cleanup.abandoned {
+                                Term::atom(
+                                    erly_symbols::Atom::from_utf8(b"abandoned")
+                                        .expect("abandoned is a valid atom"),
+                                )
+                            } else {
+                                cleanup
+                                    .exit_reason
+                                    .expect("requester-exit cleanup carries its exit reason")
+                                    .into_term()
+                            };
+                            self.kernel.table.pending_dist_spawn_links.push(
+                                PendingDistSpawnLink {
+                                    peer_node: cleanup.peer_node,
+                                    requester: key,
+                                    child: pid.into_inner(),
+                                    outcome: DistSpawnLinkOutcome::Exit(reason),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+
+                    let reply_state = reply_state.expect("checked above");
+
+                    // Install the confirmed local link half before the reply
+                    // message. The daemon binds the connection half before it
+                    // flushes any same-batch requester exit.
+                    if ok
+                        && link
+                        && reply_state.link
+                        && let Some(proc) = self.kernel.table.get_mut(&key)
+                    {
+                        proc.rare_mut().links.insert(pid.inner().clone());
+                        self.kernel
+                            .table
+                            .pending_dist_spawn_links
+                            .push(PendingDistSpawnLink {
+                                peer_node: reply_state.peer_node.clone(),
+                                requester: key.clone(),
+                                child: pid.inner().clone(),
+                                outcome: DistSpawnLinkOutcome::Bind,
+                            });
+                    }
 
                     // Install the initiator's local origin monitor. With the
                     // `monitor` spawn option the requester watches the new child
@@ -4997,6 +5051,7 @@ impl Scheduler {
                     // reply set `ERTS_DIST_SPAWN_FLAG_MONITOR`.
                     if ok
                         && monitor
+                        && reply_state.monitor
                         && let Some(proc) = self.kernel.table.get_mut(&key)
                     {
                         proc.rare_mut()
@@ -5010,7 +5065,8 @@ impl Scheduler {
                     // success (the monitor that will fire the DOWN).
                     if ok
                         && monitor
-                        && let Some(tag) = reply_state.as_ref().and_then(|s| s.monitor_tag.clone())
+                        && reply_state.monitor
+                        && let Some(tag) = reply_state.monitor_tag.clone()
                     {
                         self.kernel.table
                             .monitor_tags
@@ -5021,25 +5077,17 @@ impl Scheduler {
                     // message under `SPAWN_NO_SMSG` (error_only/no), the error
                     // message under `SPAWN_NO_EMSG` (success_only/no). OTP
                     // `erl_proc_sig_queue.c:5784,5849` (`handle_dist_spawn_reply`).
-                    let suppressed = match &reply_state {
-                        Some(s) if ok => s.no_smsg,
-                        Some(s) => s.no_emsg,
-                        None => false,
+                    let suppressed = if ok {
+                        reply_state.no_smsg
+                    } else {
+                        reply_state.no_emsg
                     };
                     if suppressed {
                         continue;
                     }
 
                     // Build the reply with the recorded tag (default `spawn_reply`).
-                    let reply_tag = match reply_state.as_ref().map(|s| s.reply_tag.clone()) {
-                        Some(t) => t.into_term(),
-                        None => {
-                            let Ok(idx) = self.env.atom_table.intern("spawn_reply") else {
-                                continue;
-                            };
-                            Term::atom_indexed(idx)
-                        }
-                    };
+                    let reply_tag = reply_state.reply_tag.into_term();
                     let (Ok(ok_idx), Ok(error_idx)) = (
                         self.env.atom_table.intern("ok"),
                         self.env.atom_table.intern("error"),

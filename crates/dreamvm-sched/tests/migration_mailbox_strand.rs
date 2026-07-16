@@ -683,9 +683,11 @@ fn distributed_spawn_reply_state_follows_requester_migration() {
             &requester,
             request_ref.clone(),
             DistSpawnReplyState {
+                peer_node: "connection-key@host".to_owned(),
                 reply_tag: off(custom_tag),
                 no_smsg: false,
                 no_emsg: false,
+                link: true,
                 monitor: false,
                 monitor_tag: None,
             },
@@ -713,6 +715,7 @@ fn distributed_spawn_reply_state_follows_requester_migration() {
             ok: true,
             pid: DreamPid::new(child.clone()),
             error_reason: String::new(),
+            link: true,
             monitor: false,
         });
     let _ = scheds[VICTIM].run_one();
@@ -735,10 +738,100 @@ fn distributed_spawn_reply_state_follows_requester_migration() {
     assert!(matches!(parts[1].view(), ReprView::Ref(r) if r.inner() == &request_ref));
     assert!(matches!(parts[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"));
     assert!(matches!(parts[3].view(), ReprView::Pid(pid) if pid.inner() == &child));
+    let process = scheds[THIEF]
+        .process_table()
+        .get(&requester)
+        .expect("migrated requester remains resident");
+    assert!(
+        process
+            .rare_opt()
+            .is_some_and(|rare| rare.links.contains(&child))
+    );
+    let pending = &scheds[THIEF].process_table().pending_dist_spawn_links;
+    assert_eq!(pending.len(), 1);
+    assert!(matches!(
+        pending[0].outcome,
+        dreamvm_process::DistSpawnLinkOutcome::Bind
+    ));
+    assert_eq!(
+        pending[0].peer_node, "connection-key@host",
+        "connection binding uses the request's peer key, not the child pid's node"
+    );
 }
 
-/// Abandonment is also requester-owned. A reply that arrives after the caller
-/// migrated must remain a silent stale reply: no message and no monitor setup.
+/// The wire reply flags are confirmations, not new relationship requests.
+/// Scheduler routing must intersect them with the process-owned request state.
+#[test]
+fn distributed_spawn_reply_cannot_add_unrequested_relationships() {
+    let (mut scheds, _) = two_schedulers();
+    let requester = spawn_parked_receiver(&mut scheds[VICTIM], "dist_spawn_flags");
+    let request_ref =
+        ErlRef::new(requester.node().clone(), 0, &[804, 0, 0]).expect("valid spawn request ref");
+    let reply_tag = Term::atom_indexed(
+        scheds[VICTIM]
+            .atom_table()
+            .intern("spawn_reply")
+            .expect("intern spawn_reply"),
+    );
+    scheds[VICTIM]
+        .process_table_mut()
+        .record_dist_spawn_reply_state(
+            &requester,
+            request_ref.clone(),
+            DistSpawnReplyState {
+                peer_node: "peer@host".to_owned(),
+                reply_tag: off(reply_tag),
+                no_smsg: false,
+                no_emsg: false,
+                link: false,
+                monitor: false,
+                monitor_tag: None,
+            },
+        );
+
+    let child = ErlPid::new("peer@host".parse().expect("valid peer node"), 44, 0, 0);
+    scheds[VICTIM]
+        .dist_inbox_sender()
+        .push(DistEvent::SpawnReply {
+            to: DreamPid::new(requester.clone()),
+            request_id: DreamRef::new(request_ref.clone()),
+            ok: true,
+            pid: DreamPid::new(child.clone()),
+            error_reason: String::new(),
+            link: true,
+            monitor: true,
+        });
+    let _ = scheds[VICTIM].run_one();
+
+    let process = scheds[VICTIM]
+        .process_table()
+        .get(&requester)
+        .expect("requester remains resident");
+    assert_eq!(
+        process.inbox.message_len(),
+        1,
+        "the spawn reply is delivered"
+    );
+    assert!(
+        process
+            .rare_opt()
+            .is_none_or(|rare| !rare.links.contains(&child))
+    );
+    assert!(
+        process
+            .rare_opt()
+            .is_none_or(|rare| !rare.monitors_out.contains_key(&request_ref))
+    );
+    assert!(
+        scheds[VICTIM]
+            .process_table()
+            .pending_dist_spawn_links
+            .is_empty()
+    );
+}
+
+/// Linked abandonment is also requester-owned. A successful reply that arrives
+/// after migration remains silent and queues the target-side `abandoned` exit.
 #[test]
 fn distributed_spawn_abandonment_follows_requester_migration() {
     let (mut scheds, placement) = two_schedulers();
@@ -756,22 +849,18 @@ fn distributed_spawn_abandonment_follows_requester_migration() {
             .intern("spawn_reply")
             .expect("intern spawn_reply"),
     );
-    scheds[VICTIM]
-        .process_table_mut()
-        .record_dist_spawn_reply_state(
-            &requester,
-            request_ref.clone(),
-            DistSpawnReplyState {
-                reply_tag: off(reply_tag),
-                no_smsg: false,
-                no_emsg: false,
-                monitor: true,
-                monitor_tag: None,
-            },
-        );
-    scheds[VICTIM]
-        .process_table_mut()
-        .mark_dist_spawn_abandoned(&requester, request_ref.clone());
+    let _ = reply_tag;
+    scheds[VICTIM].process_table().record_dist_spawn_cleanup(
+        requester.clone(),
+        request_ref.clone(),
+        dreamvm_process::DistSpawnCleanupState {
+            peer_node: "peer@host".to_owned(),
+            link: true,
+            monitor: true,
+            abandoned: true,
+            exit_reason: None,
+        },
+    );
 
     scheds[VICTIM]
         .cross_sched_inbox_sender()
@@ -791,8 +880,9 @@ fn distributed_spawn_abandonment_follows_requester_migration() {
             to: DreamPid::new(requester.clone()),
             request_id: DreamRef::new(request_ref.clone()),
             ok: true,
-            pid: DreamPid::new(child),
+            pid: DreamPid::new(child.clone()),
             error_reason: String::new(),
+            link: true,
             monitor: true,
         });
     let _ = scheds[THIEF].run_one();
@@ -808,13 +898,29 @@ fn distributed_spawn_abandonment_follows_requester_migration() {
             .is_none_or(|rare| !rare.monitors_out.contains_key(&request_ref)),
         "late reply cannot install the abandoned monitor"
     );
+    assert!(
+        process
+            .rare_opt()
+            .is_none_or(|rare| !rare.links.contains(&child)),
+        "an abandoned reply cannot install the local link"
+    );
+    let pending = &scheds[THIEF].process_table().pending_dist_spawn_links;
+    assert_eq!(pending.len(), 1, "one abandoned-link cleanup is queued");
+    assert!(matches!(
+        &pending[0].outcome,
+        dreamvm_process::DistSpawnLinkOutcome::Exit(reason)
+            if matches!(reason.view(), ReprView::Atom(atom) if atom.atom().as_str() == "abandoned")
+    ));
+    assert_eq!(pending[0].requester, requester);
+    assert_eq!(pending[0].child, child);
 }
 
-/// Request state cannot remain on a former scheduler after its owner migrates
-/// and exits. OTP stores pending distributed-spawn state in the process monitor
-/// tree, so process teardown drops it with the requester.
+/// A migrated requester that exits transfers pending link/monitor cleanup into
+/// VM-shared cold state. A late reply may land on either scheduler after the
+/// dead pid loses its ordinary owner route; it must still send the child the
+/// requester's exit reason and remove the target-side monitor.
 #[test]
-fn distributed_spawn_state_drops_with_migrated_requester_exit() {
+fn distributed_spawn_cleanup_survives_migrated_requester_exit() {
     let (mut scheds, placement) = two_schedulers();
     let requester = spawn_parked_receiver(&mut scheds[VICTIM], "dist_spawn_exit");
     placement
@@ -836,10 +942,12 @@ fn distributed_spawn_state_drops_with_migrated_requester_exit() {
             &requester,
             request_ref.clone(),
             DistSpawnReplyState {
+                peer_node: "peer@host".to_owned(),
                 reply_tag: off(reply_tag),
                 no_smsg: false,
                 no_emsg: false,
-                monitor: false,
+                link: true,
+                monitor: true,
                 monitor_tag: None,
             },
         );
@@ -854,9 +962,15 @@ fn distributed_spawn_state_drops_with_migrated_requester_exit() {
     for _ in 0..8 {
         let _ = scheds[THIEF].run_one();
     }
+    let shutdown = Term::atom_indexed(
+        scheds[THIEF]
+            .atom_table()
+            .intern("shutdown")
+            .expect("intern shutdown"),
+    );
     scheds[THIEF]
         .process_table_mut()
-        .exit_process(&requester, ExitReason::Normal);
+        .exit_process(&requester, ExitReason::Abnormal(shutdown.clone()));
 
     assert!(
         !scheds[VICTIM]
@@ -868,8 +982,47 @@ fn distributed_spawn_state_drops_with_migrated_requester_exit() {
         !scheds[THIEF]
             .process_table()
             .has_dist_spawn_reply_state(&requester, &request_ref),
-        "requester exit drops its pending distributed-spawn state"
+        "requester exit removes live process-owned reply state"
     );
+    assert!(
+        scheds[VICTIM]
+            .process_table()
+            .has_dist_spawn_cleanup(&requester, &request_ref),
+        "post-exit cleanup is VM-shared, not tied to the former owner"
+    );
+
+    let child = ErlPid::new("peer@host".parse().expect("valid peer node"), 43, 0, 0);
+    // Deliberately deliver to the former owner after the pid's live-directory
+    // entry disappeared. The shared cleanup registry makes either shard exact.
+    scheds[VICTIM]
+        .dist_inbox_sender()
+        .push(DistEvent::SpawnReply {
+            to: DreamPid::new(requester.clone()),
+            request_id: DreamRef::new(request_ref.clone()),
+            ok: true,
+            pid: DreamPid::new(child.clone()),
+            error_reason: String::new(),
+            link: true,
+            monitor: true,
+        });
+    let _ = scheds[VICTIM].run_one();
+
+    assert!(
+        !scheds[THIEF]
+            .process_table()
+            .has_dist_spawn_cleanup(&requester, &request_ref),
+        "the late reply atomically consumes shared cleanup"
+    );
+    let links = &scheds[VICTIM].process_table().pending_dist_spawn_links;
+    assert_eq!(links.len(), 1);
+    assert!(matches!(
+        &links[0].outcome,
+        dreamvm_process::DistSpawnLinkOutcome::Exit(reason) if reason == &shutdown
+    ));
+    let demonitors = &scheds[VICTIM].process_table().pending_dist_demonitors;
+    assert_eq!(demonitors.len(), 1);
+    assert_eq!(demonitors[0].target, child);
+    assert_eq!(demonitors[0].ref_, request_ref);
 }
 
 /// #168 HOP 6 -- the stale-home wake targets a home the owner has since LEFT

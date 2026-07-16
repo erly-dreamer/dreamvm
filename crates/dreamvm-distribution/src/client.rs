@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_process::ProcessTable;
+use dreamvm_process::{DistSpawnLinkOutcome, ProcessTable};
 // `DreamDistEvent` = the DREAM-internal event type from `dreamvm-resources`.
 // `DistEvent` from `erly_erldist_tokio` is the wire-level event (Message / Closed / Tick).
 use dreamvm_resources::{
@@ -44,8 +44,8 @@ use crate::dist_out_queue::DistOutQueue;
 use crate::error::DistError;
 use crate::local_identity::LocalNodeIdentity;
 use crate::router::{
-    RouteOutcome, apply_events_to_table, collect_dist_events_for_recipient, normalize_inbound_pid,
-    normalize_inbound_ref, route_message,
+    DistSpawnReplyAction, RouteOutcome, apply_events_to_table, collect_dist_events_for_recipient,
+    normalize_inbound_pid, normalize_inbound_ref, route_message,
 };
 use crate::term_conv::dream_to_etf;
 use crate::tls_config::DistTlsConfig;
@@ -744,6 +744,44 @@ impl PeerConnection {
                             self.dist_monitors.bind_named(&ref_, target);
                         }
 
+                        // Apply initiator-side relationships confirmed by a
+                        // spawn reply. The compatibility router cannot touch
+                        // connection-owned state, so the action travels in its
+                        // outcome rather than lingering in a ProcessTable queue
+                        // that this direct path never drains.
+                        let local_id = self.local_node.as_ref().and_then(|node| {
+                            LocalNodeIdentity::new(node.as_str(), self.local_creation)
+                        });
+                        for action in outcome.spawn_reply_actions {
+                            match action {
+                                DistSpawnReplyAction::Demonitor(entry) => {
+                                    self.send_demonitor_p_named(
+                                        &entry.watcher,
+                                        &entry.target,
+                                        &entry.ref_,
+                                        entry.watched_name.as_ref(),
+                                        local_id.as_ref(),
+                                    )
+                                    .await?;
+                                }
+                                DistSpawnReplyAction::Link(entry) => match entry.outcome {
+                                    DistSpawnLinkOutcome::Bind => {
+                                        self.bind_spawn_reply_link(&entry.requester, &entry.child)
+                                    }
+                                    DistSpawnLinkOutcome::Exit(reason) => {
+                                        self.send_spawn_link_exit(
+                                            &entry.requester,
+                                            &entry.child,
+                                            &reason,
+                                            local_id.as_ref(),
+                                            atom_table,
+                                        )
+                                        .await?;
+                                    }
+                                },
+                            }
+                        }
+
                         // Flush any wire-level replies (UNLINK_ID_ACK, noproc
                         // MONITOR_P_EXIT) back to the peer.
                         //
@@ -1345,6 +1383,40 @@ impl PeerConnection {
         // Record after a successful send so a send failure leaves no stale entry.
         self.dist_links.insert(local.clone(), remote.clone());
         Ok(())
+    }
+
+    /// Record a link confirmed by a successful distributed-spawn reply.
+    ///
+    /// The target node has already installed its half before sending the reply,
+    /// so this is connection bookkeeping only: no second `DOP_LINK` is sent.
+    pub fn bind_spawn_reply_link(&mut self, local: &ErlPid, remote: &ErlPid) {
+        self.dist_links.insert(local.clone(), remote.clone());
+    }
+
+    /// Reject the link created by a successful reply after abandon/requester exit.
+    ///
+    /// OTP sends an ordinary link exit from the requester to the new child with
+    /// reason `abandoned` after explicit abandon, or with the requester's actual
+    /// exit reason when the requester died while the request was pending. The
+    /// initiator retains no connection link.
+    pub async fn send_spawn_link_exit(
+        &mut self,
+        requester: &ErlPid,
+        child: &ErlPid,
+        reason: &Term,
+        local_id: Option<&LocalNodeIdentity>,
+        atom_table: &Arc<AtomTable>,
+    ) -> Result<(), DistError> {
+        let reason = resolve_local(dream_to_etf(reason, atom_table)?, local_id);
+        self.dist_links.remove(requester, child);
+        self.conn
+            .send(DistMessage::Exit {
+                from: resolve_local_pid(requester.clone(), local_id),
+                to: child.clone(),
+                reason,
+                trace_token: None,
+            })
+            .await
     }
 
     /// Send `DOP_EXIT2` to the peer (a direct `erlang:exit/2` to a remote pid).
@@ -2691,6 +2763,166 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_route_binds_a_confirmed_spawn_reply_link() {
+        use dreamvm_process::{DistSpawnReplyState, SpawnOpts};
+        use dreamvm_term::OffHeapTerm;
+        use erly_erldist::{SpawnReplyFlags, SpawnResult};
+
+        let (mut peer, _server_connection) = connected_test_peer().await;
+        let atom_table = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(Arc::clone(&atom_table));
+        let requester = table.spawn(SpawnOpts::default());
+        let client_node: Atom = "client@127.0.0.1".parse().unwrap();
+        let server_node: Atom = "server@127.0.0.1".parse().unwrap();
+        table.set_wire_node_alias(client_node.clone());
+        let request_ref = ErlRef::new(requester.node().clone(), 0, &[81]).unwrap();
+        table.record_dist_spawn_reply_state(
+            &requester,
+            request_ref.clone(),
+            DistSpawnReplyState {
+                peer_node: "server@127.0.0.1".to_owned(),
+                reply_tag: OffHeapTerm::detach(&Term::atom("spawn_reply".parse().unwrap())),
+                no_smsg: false,
+                no_emsg: false,
+                link: true,
+                monitor: false,
+                monitor_tag: None,
+            },
+        );
+        let requester_wire = ErlPid::new(
+            client_node,
+            requester.id(),
+            requester.serial(),
+            peer.local_creation,
+        );
+        let child = ErlPid::new(server_node, 82, 0, 2);
+        let request_ref_wire = ErlRef::new(
+            "client@127.0.0.1".parse().unwrap(),
+            peer.local_creation,
+            request_ref.ids(),
+        )
+        .unwrap();
+
+        let outcome = peer
+            .route_events(
+                vec![DistEvent::Message(Box::new(DistMessage::SpawnReply {
+                    request_id: request_ref_wire,
+                    to: requester_wire,
+                    flags: SpawnReplyFlags::from_raw(1),
+                    result: SpawnResult::Spawned(child.clone()),
+                    trace_token: None,
+                }))],
+                &mut table,
+                &atom_table,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.routed, 1);
+        assert!(peer.dist_links.contains(&requester, &child));
+        assert!(
+            table
+                .get(&requester)
+                .and_then(|process| process.rare_opt())
+                .is_some_and(|rare| rare.links.contains(&child))
+        );
+        assert!(table.pending_dist_spawn_links.is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_route_flushes_late_spawn_reply_cleanup() {
+        use std::time::Duration;
+
+        use dreamvm_process::DistSpawnCleanupState;
+        use erly_erldist::{SpawnReplyFlags, SpawnResult};
+
+        let (mut peer, mut server_connection) = connected_test_peer().await;
+        let atom_table = Arc::new(AtomTable::default());
+        let table_node: Atom = "client@127.0.0.1".parse().unwrap();
+        let server_node: Atom = "server@127.0.0.1".parse().unwrap();
+        let mut table = ProcessTable::new(Arc::clone(&atom_table));
+        table.set_wire_node_alias(table_node.clone());
+        let requester = ErlPid::new(table.local_node().clone(), 83, 0, 0);
+        let request_ref = ErlRef::new(table.local_node().clone(), 0, &[84]).unwrap();
+        table.record_dist_spawn_cleanup(
+            requester.clone(),
+            request_ref.clone(),
+            DistSpawnCleanupState {
+                peer_node: "server@127.0.0.1".to_owned(),
+                link: true,
+                monitor: true,
+                abandoned: true,
+                exit_reason: None,
+            },
+        );
+        let requester_wire = ErlPid::new(
+            table_node,
+            requester.id(),
+            requester.serial(),
+            peer.local_creation,
+        );
+        let request_ref_wire = ErlRef::new(
+            "client@127.0.0.1".parse().unwrap(),
+            peer.local_creation,
+            request_ref.ids(),
+        )
+        .unwrap();
+        let child = ErlPid::new(server_node, 85, 0, 2);
+
+        peer.route_events(
+            vec![DistEvent::Message(Box::new(DistMessage::SpawnReply {
+                request_id: request_ref_wire,
+                to: requester_wire,
+                flags: SpawnReplyFlags::from_raw(3),
+                result: SpawnResult::Spawned(child.clone()),
+                trace_token: None,
+            }))],
+            &mut table,
+            &atom_table,
+        )
+        .await
+        .unwrap();
+
+        assert!(!table.has_dist_spawn_cleanup(&requester, &request_ref));
+        assert!(table.pending_dist_demonitors.is_empty());
+        assert!(table.pending_dist_spawn_links.is_empty());
+
+        let mut messages = Vec::new();
+        for _ in 0..8 {
+            for event in server_connection
+                .poll_with_timeout(Duration::from_millis(250))
+                .await
+                .expect("poll direct spawn-reply cleanup")
+            {
+                if let DistEvent::Message(message) = event {
+                    messages.push(*message);
+                }
+            }
+            if messages.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(
+            &messages[0],
+            DistMessage::DemonitorP {
+                from,
+                to: MonitorTarget::Pid(target),
+                ref_,
+            } if from.id() == requester.id()
+                && target == &child
+                && ref_.ids() == request_ref.ids()
+        ));
+        assert!(matches!(
+            &messages[1],
+            DistMessage::Exit { from, to, reason, .. }
+                if from.id() == requester.id()
+                    && to == &child
+                    && matches!(reason, EtfTerm::Atom(atom) if atom.as_str() == "abandoned")
+        ));
+    }
+
+    #[tokio::test]
     async fn queued_remote_relationships_receive_noproc_before_established_exit_fanout() {
         use std::time::Duration;
 
@@ -2794,6 +3026,67 @@ mod tests {
         )));
         assert!(peer.dist_links.is_empty());
         assert!(peer.dist_monitors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn spawn_reply_links_bind_before_exit_and_abandon_with_exact_reason() {
+        use std::time::Duration;
+
+        let (mut peer, mut server_connection) = connected_test_peer().await;
+        let local_node: Atom = "client@127.0.0.1".parse().unwrap();
+        let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
+        let requester = ErlPid::new(local_node, 70, 0, 0);
+        let linked_child = ErlPid::new(remote_node.clone(), 71, 0, 2);
+        let abandoned_child = ErlPid::new(remote_node, 72, 0, 2);
+        let local_id = LocalNodeIdentity::new("client@127.0.0.1", 1).unwrap();
+
+        peer.bind_spawn_reply_link(&requester, &linked_child);
+        peer.notify_local_exit(
+            &requester,
+            &EtfTerm::Atom("shutdown".parse().unwrap()),
+            Some(&local_id),
+        )
+        .await
+        .unwrap();
+        let atom_table = Arc::new(AtomTable::default());
+        let abandoned = Term::atom("abandoned".parse().unwrap());
+        peer.send_spawn_link_exit(
+            &requester,
+            &abandoned_child,
+            &abandoned,
+            Some(&local_id),
+            &atom_table,
+        )
+        .await
+        .unwrap();
+
+        let mut messages = Vec::new();
+        for _ in 0..8 {
+            for event in server_connection
+                .poll_with_timeout(Duration::from_millis(250))
+                .await
+                .expect("poll spawn-link exits")
+            {
+                if let DistEvent::Message(message) = event {
+                    messages.push(*message);
+                }
+            }
+            if messages.len() == 2 {
+                break;
+            }
+        }
+        let is_atom = |term: &EtfTerm, expected: &str| matches!(term, EtfTerm::Atom(atom) if atom.as_str() == expected);
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            DistMessage::Exit { to, reason, .. }
+                if to == &linked_child && is_atom(reason, "shutdown")
+        )));
+        assert!(messages.iter().any(|message| matches!(
+            message,
+            DistMessage::Exit { to, reason, .. }
+                if to == &abandoned_child && is_atom(reason, "abandoned")
+        )));
+        assert!(peer.dist_links.is_empty());
     }
 
     #[test]

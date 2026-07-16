@@ -708,6 +708,11 @@ pub(super) fn apply_nodedown_to_table(
 ) {
     use dreamvm_process::signal_queue::Signal;
 
+    // The connection cannot produce a later reply; retire abandoned/exiting
+    // request cleanup owned by this peer.
+    table.drop_dist_spawn_cleanup_for_node(node);
+    table.resolve_dist_spawn_nodedown(node);
+
     // Build the exit-reason term for link/monitor signals.
     let reason_atom_name = cause.exit_reason_atom();
     let Ok(reason_idx) = atom_table.intern(reason_atom_name) else {
@@ -715,13 +720,20 @@ pub(super) fn apply_nodedown_to_table(
     };
     let reason_atom = Term::atom_indexed(reason_idx);
 
-    // 1. Links -> Signal::Exit { reason: noconnection, link_exit: true }
-    for (local_pid, remote_pid) in link_pairs {
+    // 1. Links -> Signal::Exit { reason: noconnection, link_exit: true }.
+    // Include process-owned links that were confirmed by a spawn reply in this
+    // same inbox batch but had not yet reached connection bookkeeping when the
+    // nodedown snapshot was taken.
+    let mut links: std::collections::HashSet<_> = link_pairs
+        .into_iter()
+        .map(|(local, remote)| (local.into_inner(), remote.into_inner()))
+        .collect();
+    links.extend(table.remote_link_pairs(node));
+    for (key, remote_pid) in links {
         // `local_pid` / `remote_pid` are `dreamvm_term::Pid` wrappers; `.into_inner()`
         // unwraps to `erly_symbols::Pid` which is the ProcessTable key type.
-        let key = local_pid.into_inner();
         let signal = Signal::Exit {
-            from: remote_pid,
+            from: dreamvm_term::Pid::new(remote_pid),
             reason: ExitReason::Abnormal(reason_atom.clone()),
             link_exit: true,
             normal_kills: false,
