@@ -371,7 +371,7 @@ async fn drive(
 /// -> `request/1`). Returns `None` for any other request shape -- the read-only
 /// state queries and the other connection-control calls, which are not outbound
 /// dials.
-fn connect_request_node(request: &EtfTerm) -> Option<String> {
+fn connect_request_node(request: &EtfTerm) -> Option<NodeName> {
     let EtfTerm::Tuple(elems) = request else {
         return None;
     };
@@ -384,7 +384,7 @@ fn connect_request_node(request: &EtfTerm) -> Option<String> {
     let EtfTerm::Atom(node) = &elems[2] else {
         return None;
     };
-    Some(node.as_str().to_owned())
+    NodeName::parse(node.as_str()).ok()
 }
 
 /// Park a `{connect, _, Node}` dial on this VM's connect queue and spawn a task
@@ -406,7 +406,7 @@ fn spawn_connect_reply(
     pid_gen: &Arc<PidGenerator>,
     atom_table: &Arc<AtomTable>,
     envelope: &GenCallEnvelope,
-    node: String,
+    node: NodeName,
 ) {
     let (otx, orx) = tokio::sync::oneshot::channel::<bool>();
     connect_state.push(ConnectReq {

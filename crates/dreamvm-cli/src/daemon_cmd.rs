@@ -65,6 +65,7 @@ use dreamvm_node::{
     DistributionRuntime, DreamNode, EpmdLease, EpmdOwnership, EpmdStrategy, InboundListenerEvent,
 };
 use dreamvm_sched::Scheduler;
+use erly_symbols::NodeName;
 
 use crate::health_probe::{ReadyFlag, serve as serve_health_probe};
 use crate::{EXIT_EXCEPTION, EXIT_LOAD_ERROR, EXIT_SUCCESS, EXIT_USAGE};
@@ -3732,18 +3733,24 @@ async fn run_node(
             .with_io_accounting(scheduler.io_accounting())
             .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
     } else {
-        DreamNode::with_epmd(&node_name, &cookie, scheduler.arc_atom_table(), epmd_addr)
-            .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?
-            .with_io_accounting(scheduler.io_accounting())
-            .with_visibility(true)
-            .with_erl_dist_port(config.dist.erl_dist_port)
-            // Single source of truth for register / port_please routing: the
-            // resolved `epmd_module` (`net_kernel:epmd_module/0`; default
-            // `erl_epmd`). A custom module routes `listen` / `connect` through
-            // its BEAM callbacks via the native-callback handle below.
-            .with_epmd_module(Some(config.dist.effective_epmd_module()))
-            .with_native_callback_handle(scheduler.native_callback_handle())
-            .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
+        DreamNode::with_epmd(
+            NodeName::parse(&node_name)
+                .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?,
+            &cookie,
+            scheduler.arc_atom_table(),
+            epmd_addr,
+        )
+        .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?
+        .with_io_accounting(scheduler.io_accounting())
+        .with_visibility(true)
+        .with_erl_dist_port(config.dist.erl_dist_port)
+        // Single source of truth for register / port_please routing: the
+        // resolved `epmd_module` (`net_kernel:epmd_module/0`; default
+        // `erl_epmd`). A custom module routes `listen` / `connect` through
+        // its BEAM callbacks via the native-callback handle below.
+        .with_epmd_module(Some(config.dist.effective_epmd_module()))
+        .with_native_callback_handle(scheduler.native_callback_handle())
+        .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
     };
 
     // C5: enable TLS distribution when dream.toml [dist] carried TLS material.
@@ -3756,7 +3763,10 @@ async fn run_node(
     // seeded with the assigned name before user_drv starts. Static nodes keep
     // the ordinary listener/registration path.
     if let Some(target) = dynamic_target.as_deref() {
-        node.connect(target).await.map_err(|e| {
+        let target_name = NodeName::parse(target).map_err(|e| {
+            DaemonError::usage(format!("invalid remote-shell target {target:?}: {e}"))
+        })?;
+        node.connect(&target_name).await.map_err(|e| {
             DaemonError::load(format!("remote-shell connection to {target} failed: {e}"))
         })?;
         node_name = node.local_name().as_str().to_owned();
@@ -3838,7 +3848,15 @@ async fn run_node(
     }
 
     // C9: the seed nodes the daemon dials on boot + reconnects to on drop.
-    let seeds = config.cluster.seed_nodes.clone();
+    let seeds = config
+        .cluster
+        .seed_nodes
+        .iter()
+        .map(|name| {
+            NodeName::parse(name)
+                .map_err(|e| DaemonError::usage(format!("invalid cluster seed node {name:?}: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if !seeds.is_empty() {
         daemon_note!("dreamvm daemon: cluster seeds {seeds:?} (dial-on-boot + periodic reconnect)");
     }
@@ -3888,8 +3906,14 @@ async fn run_node(
     if !deferred_distributed_apps.is_empty() {
         dreamvm_bif_erlang::lifecycle::update_node_pool_on(
             &scheduler.vm_registries(),
-            node.nodes_with_ids(),
-            node.nodes_hidden_with_ids(),
+            node.nodes_with_ids()
+                .into_iter()
+                .map(|(name, id)| (name.to_string(), id))
+                .collect(),
+            node.nodes_hidden_with_ids()
+                .into_iter()
+                .map(|(name, id)| (name.to_string(), id))
+                .collect(),
         );
     }
     run_deferred_distributed_apps(&mut scheduler, &deferred_distributed_apps)?;
@@ -8588,6 +8612,23 @@ async fn wait_sync_nodes(
         return Ok(());
     }
 
+    let mandatory = sync
+        .mandatory
+        .iter()
+        .map(|name| {
+            NodeName::parse(name)
+                .map_err(|e| DaemonError::usage(format!("invalid mandatory node {name:?}: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let optional = sync
+        .optional
+        .iter()
+        .map(|name| {
+            NodeName::parse(name)
+                .map_err(|e| DaemonError::usage(format!("invalid optional node {name:?}: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
     let timeout = sync.timeout_ms.map(Duration::from_millis);
 
     // Log the wait so operators know why the node is not entering the
@@ -8619,7 +8660,7 @@ async fn wait_sync_nodes(
     // OTP's `wait_nodes` calls `net_adm:ping` for each; failures are expected
     // at this point (the peer may not be up yet). We ignore errors here and
     // rely on the poll loop to observe when connections succeed.
-    for peer in sync.mandatory.iter().chain(sync.optional.iter()) {
+    for peer in mandatory.iter().chain(optional.iter()) {
         // A custom-`epmd_module` node resolves the peer's port through BEAM
         // callbacks; pump the scheduler around the dial so those applies resolve
         // (the barrier runs before the serve loop, so nothing else drives them).
@@ -8658,21 +8699,15 @@ async fn wait_sync_nodes(
 
         // Check which mandatory nodes are now in the pool.
         let connected = node.nodes_connected();
-        let missing_mandatory: Vec<&str> = sync
-            .mandatory
+        let missing_mandatory: Vec<&NodeName> = mandatory
             .iter()
             .filter(|m| !connected.contains(m))
-            .map(|m| m.as_str())
             .collect();
 
         if missing_mandatory.is_empty() {
             // All mandatory nodes are visible -- report optionals and return.
-            let missing_optional: Vec<&str> = sync
-                .optional
-                .iter()
-                .filter(|o| !connected.contains(o))
-                .map(|o| o.as_str())
-                .collect();
+            let missing_optional: Vec<&NodeName> =
+                optional.iter().filter(|o| !connected.contains(o)).collect();
             if !missing_optional.is_empty() {
                 tracing::info!(
                     missing = ?missing_optional,
@@ -9427,7 +9462,7 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
 async fn run_until_signal(
     distribution: &mut DistributionRuntime,
     scheduler: &mut Scheduler,
-    seeds: &[String],
+    seeds: &[NodeName],
     shutdown_time_ms: Option<u64>,
     mut shutdown_signals: ShutdownSignals,
 ) -> u8 {
@@ -9878,13 +9913,18 @@ async fn bring_up_on_demand_dist(
         .map_err(|e| format!("epmd bring-up failed: {e:?}"))?;
     let epmd_addr = epmd.address();
 
-    let mut node = DreamNode::with_epmd(&node_name, &cookie, scheduler.arc_atom_table(), epmd_addr)
-        .map_err(|e| format!("invalid node configuration: {e}"))?
-        .with_io_accounting(scheduler.io_accounting())
-        .with_visibility(true)
-        // Honour the resolved `+zdbbl` limit on the on-demand distribution
-        // bring-up path too (task #105).
-        .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit());
+    let mut node = DreamNode::with_epmd(
+        NodeName::parse(&node_name).map_err(|e| format!("invalid node configuration: {e}"))?,
+        &cookie,
+        scheduler.arc_atom_table(),
+        epmd_addr,
+    )
+    .map_err(|e| format!("invalid node configuration: {e}"))?
+    .with_io_accounting(scheduler.io_accounting())
+    .with_visibility(true)
+    // Honour the resolved `+zdbbl` limit on the on-demand distribution
+    // bring-up path too (task #105).
+    .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit());
 
     // Re-stamp the BIF-observable identity in the daemon's order: cookie +
     // alive + live-node BEFORE listen; creation AFTER (node_creation() is 0
@@ -15164,8 +15204,12 @@ mod tests {
     async fn wait_sync_nodes_noop_when_both_lists_empty() {
         use std::sync::Arc;
         let at = Arc::new(dreamvm_atom_table::AtomTable::default());
-        let mut node = dreamvm_node::DreamNode::start("test@localhost", "cookie", at)
-            .expect("DreamNode::start");
+        let mut node = dreamvm_node::DreamNode::start(
+            NodeName::parse("test@localhost").unwrap(),
+            "cookie",
+            at,
+        )
+        .expect("DreamNode::start");
         let mut scheduler = dreamvm_sched::Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
@@ -15187,8 +15231,12 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let at = Arc::new(dreamvm_atom_table::AtomTable::default());
-        let mut node = dreamvm_node::DreamNode::start("test2@localhost", "cookie", at)
-            .expect("DreamNode::start");
+        let mut node = dreamvm_node::DreamNode::start(
+            NodeName::parse("test2@localhost").unwrap(),
+            "cookie",
+            at,
+        )
+        .expect("DreamNode::start");
         let mut scheduler = dreamvm_sched::Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
@@ -15303,11 +15351,16 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
         };
 
         let build_node = |name: &str, sched: &Scheduler| -> DreamNode {
-            DreamNode::with_epmd(name, COOKIE, sched.arc_atom_table(), BOGUS_EPMD)
-                .expect("valid node")
-                .with_visibility(true)
-                .with_epmd_module(Some("my_epmd"))
-                .with_native_callback_handle(sched.native_callback_handle())
+            DreamNode::with_epmd(
+                NodeName::parse(name).unwrap(),
+                COOKIE,
+                sched.arc_atom_table(),
+                BOGUS_EPMD,
+            )
+            .expect("valid node")
+            .with_visibility(true)
+            .with_epmd_module(Some("my_epmd"))
+            .with_native_callback_handle(sched.native_callback_handle())
         };
 
         let mut sched_a = build_scheduler(&beam);
@@ -15342,13 +15395,13 @@ port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
         let accepted = a_acc.expect("A.accept_loop");
         assert_eq!(
             accepted,
-            vec!["sb3@127.0.0.1".to_owned()],
+            vec![NodeName::parse("sb3@127.0.0.1").unwrap()],
             "A must accept B's inbound dial routed through the barrier"
         );
         assert!(
             node_b
                 .nodes_connected()
-                .contains(&"sa3@127.0.0.1".to_owned()),
+                .contains(&NodeName::parse("sa3@127.0.0.1").unwrap()),
             "B's pool must hold the mandatory peer after the barrier returns"
         );
     }

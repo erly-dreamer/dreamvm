@@ -72,9 +72,9 @@ this coordinator crate to inspect those results.
 ### Construction and configuration
 
 Application embedders use `VmConfig::named_node` after importing
-`VmConfigNodeExt`. `NamedNodeConfig::new` takes a `name@host` identity and
-cookie; startup rejects an invalid name or empty cookie with a typed
-`NamedNodeBootError`. Its defaults are visible distribution, an ephemeral
+`VmConfigNodeExt`. `NamedNodeConfig::new` takes a validated `NodeName` and a
+cookie. Constructing the identity is the only fallible name boundary; startup
+rejects an empty cookie with a typed `NamedNodeBootError`. Its defaults are visible distribution, an ephemeral
 listener, a 60-second tick time, and `EpmdStrategy::Auto` at `127.0.0.1:4369`.
 Builders select a different EPMD strategy/address, listener address,
 visibility, long-name mode, or tick time. The tick time controls both inbound
@@ -96,8 +96,9 @@ compatibility battery remain before the public guard can be removed.
 `NamedNodeConfig` is deliberately an infallible value builder. Validation and
 resource acquisition happen together at `Vm::start`, so embedders have one
 typed boot-error path rather than a mix of constructor and startup errors.
-Invalid names, empty cookies, and unsupported tick times are still rejected
-before the service opens a listener or installs `net_kernel`.
+Empty cookies and unsupported tick times are rejected before the service opens
+a listener or installs `net_kernel`. Invalid text cannot enter the config until
+the caller successfully constructs a `NodeName`.
 
 The service factory validates configuration, acquires EPMD, listens, seeds the
 VM-local name/cookie/creation registries, and installs `net_kernel` before OTP
@@ -117,8 +118,8 @@ The implementation attaches this service through host-runtime's doc-hidden
 assembly seam. That seam is not re-exported by `dreamvm-native`; application
 code sees only `VmConfigNodeExt::named_node` and its typed configuration.
 
-`LocalClusterConfig::new(cookie).node(name, vm_config)` declares a full
-mesh. The cluster root acquires one EPMD lease, lends its actual address and one
+`LocalClusterConfig::new(cookie).node(node_name, vm_config)` declares a full
+mesh using validated `NodeName` identities. The cluster root acquires one EPMD lease, lends its actual address and one
 Tokio runtime to every member, boots members in declaration order, and dials
 each pair once in deterministic order. Startup returns only after each
 coordinator and the BEAM-visible node registry observe every other member.
@@ -131,7 +132,7 @@ process limits, shutdown deadline, and any previously attached VM-local
 services. The cluster supplies the runtime handle and appends its named-node
 service without replacing those services.
 
-`DreamNode::start` validates the local node name and constructs an idle
+`DreamNode::start` takes a validated `NodeName` and constructs an idle
 coordinator. It performs no network I/O. `with_epmd` selects a non-default EPMD
 address, primarily for a private EPMD instance or test environment.
 

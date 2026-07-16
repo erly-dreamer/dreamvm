@@ -123,8 +123,8 @@ only the cast's standard `'$gen_cast'` envelope differs.
 `Node` itself has the same value-like identity contract for its VM scope.
 Clones compare and hash equally; handles into independent VMs remain distinct,
 including when both VMs use the same BEAM node name. `Node::name` returns the
-VM's live canonical name: `nonode@nohost` for an ordinary local runtime, or the
-name established by its distribution service before embedded startup returns.
+VM's live canonical `NodeName`: `nonode@nohost` for an ordinary local runtime,
+or the name established by its distribution service before embedded startup returns.
 Its debug output shows that same name without exposing the private ingress
 identity.
 

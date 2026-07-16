@@ -549,7 +549,7 @@ pub(super) fn collect_list_terms(term: &Term) -> Vec<Term> {
 /// (`ERTS_NODES_MON_OPT_INFO_MAP` / `ERTS_NODES_MON_OPT_CONN_ID` / the
 /// `ERTS_NODES_MON_OPT_TYPE_*` key-inclusion conditions).
 pub(super) fn apply_nodeup_to_subscribers(
-    node: &str,
+    node: &erly_symbols::NodeName,
     connection_id: Option<u64>,
     is_hidden: bool,
     table: &mut ProcessTable,
@@ -575,7 +575,7 @@ pub(super) fn apply_nodeup_to_subscribers(
     let Ok(undefined_atom_idx) = atom_table.intern("undefined") else {
         return;
     };
-    let Ok(node_atom_idx) = atom_table.intern(node) else {
+    let Ok(node_atom_idx) = atom_table.intern(node.as_str()) else {
         return;
     };
 
@@ -602,7 +602,7 @@ pub(super) fn apply_nodeup_to_subscribers(
     if trace {
         tracing::trace!(
             target: "dreamvm_node::nodeup",
-            node,
+            node = node.as_str(),
             connection_id,
             subscriber_count = subscribers.len(),
             "nodeup (scheduler-drain)",
@@ -697,7 +697,7 @@ pub(super) fn apply_nodeup_to_subscribers(
 // a tuple merely to shorten this internal compatibility signature.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_nodedown_to_table(
-    node: &str,
+    node: &erly_symbols::NodeName,
     cause: dreamvm_resources::DistInboxNodeDownCause,
     is_hidden: bool,
     notify_node_observers: bool,
@@ -728,7 +728,7 @@ pub(super) fn apply_nodedown_to_table(
         .into_iter()
         .map(|(local, remote)| (local.into_inner(), remote.into_inner()))
         .collect();
-    links.extend(table.remote_link_pairs(node));
+    links.extend(table.remote_link_pairs(node.as_str()));
     for (key, remote_pid) in links {
         // `local_pid` / `remote_pid` are `dreamvm_term::Pid` wrappers; `.into_inner()`
         // unwraps to `erly_symbols::Pid` which is the ProcessTable key type.
@@ -758,7 +758,8 @@ pub(super) fn apply_nodedown_to_table(
         let object = match remote_target {
             DistMonitorObject::Pid(pid) => MonitorObject::Pid(pid),
             DistMonitorObject::Name(name) => {
-                let (Ok(name), Ok(node)) = (atom_table.intern(&name), atom_table.intern(node))
+                let (Ok(name), Ok(node)) =
+                    (atom_table.intern(&name), atom_table.intern(node.as_str()))
                 else {
                     continue;
                 };
@@ -804,7 +805,7 @@ pub(super) fn apply_nodedown_to_table(
     // to a wire connection.
     let (stale_pending, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut table.pending_dist_monitors)
         .into_iter()
-        .partition(|e| e.target_node == node);
+        .partition(|e| &e.target_node == node);
     table.pending_dist_monitors = keep;
     for entry in stale_pending {
         let key = entry.watcher.clone();
@@ -812,7 +813,7 @@ pub(super) fn apply_nodedown_to_table(
             Some(name) => {
                 let (Ok(name), Ok(node)) = (
                     atom_table.intern(name.as_str()),
-                    atom_table.intern(&entry.target_node),
+                    atom_table.intern(entry.target_node.as_str()),
                 ) else {
                     continue;
                 };
@@ -837,7 +838,7 @@ pub(super) fn apply_nodedown_to_table(
     let (stale_monitors, keep): (Vec<_>, Vec<_>) =
         std::mem::take(&mut table.pending_off_vm_remote_channel_monitors)
             .into_iter()
-            .partition(|monitor| monitor.target.node_name() == node);
+            .partition(|monitor| monitor.target.node_name() == node.as_str());
     table.pending_off_vm_remote_channel_monitors = keep;
     for monitor in stale_monitors {
         table.complete_channel_alias_server_down(&monitor.ref_, reason_atom.clone());
@@ -868,7 +869,7 @@ pub(super) fn apply_nodedown_to_table(
 /// OTP citation: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`;
 /// `erts/emulator/beam/dist.c::send_nodes_mon_msgs` (the nodedown arm).
 pub(super) fn apply_nodedown_subscriber_messages(
-    node: &str,
+    node: &erly_symbols::NodeName,
     cause: dreamvm_resources::DistInboxNodeDownCause,
     is_hidden: bool,
     table: &mut ProcessTable,
@@ -877,7 +878,7 @@ pub(super) fn apply_nodedown_subscriber_messages(
     let Ok(nodedown_atom_idx) = atom_table.intern("nodedown") else {
         return;
     };
-    let Ok(node_atom_idx) = atom_table.intern(node) else {
+    let Ok(node_atom_idx) = atom_table.intern(node.as_str()) else {
         return;
     };
     let Ok(nodedown_reason_atom_idx) = atom_table.intern("nodedown_reason") else {
@@ -1047,7 +1048,7 @@ pub(super) fn apply_nodedown_subscriber_messages(
 /// cause atom name (ignored for nodeup), matching the `nodedown_reason` the
 /// emulator subscriber fan-out uses.
 pub(super) fn forward_node_event_to_net_kernel(
-    node: &str,
+    node: &erly_symbols::NodeName,
     up: bool,
     reason: &str,
     table: &mut ProcessTable,
@@ -1066,7 +1067,7 @@ pub(super) fn forward_node_event_to_net_kernel(
         return;
     };
 
-    let Ok(node_atom_idx) = atom_table.intern(node) else {
+    let Ok(node_atom_idx) = atom_table.intern(node.as_str()) else {
         return;
     };
 

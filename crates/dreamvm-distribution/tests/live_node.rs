@@ -61,6 +61,7 @@ async fn dream_connects_to_live_otp_node() {
     let host = std::env::var("TEST_ERL_HOST").unwrap_or_else(|_| "localhost".to_string());
     let cookie = std::env::var("TEST_ERL_COOKIE").unwrap_or_else(|_| "dreamcookie".to_string());
     let peer_node = format!("{sname}@{host}");
+    let peer_name = erly_symbols::NodeName::parse(&peer_node).expect("valid peer node name");
 
     let atom_table = Arc::new(AtomTable::default());
 
@@ -73,12 +74,12 @@ async fn dream_connects_to_live_otp_node() {
     // mandatory OTP-26 flags (incl. DFLAG_V4_NC) advertised, an OTP 26+ peer
     // accepts the connection; without them it replies `not_allowed`.
     client
-        .connect(&peer_node)
+        .connect(&peer_name)
         .await
         .unwrap_or_else(|e| panic!("handshake to {peer_node} must complete: {e}"));
 
     assert!(
-        client.is_connected(&peer_node),
+        client.is_connected(&peer_name),
         "client must hold a live connection after a successful handshake"
     );
 
@@ -98,9 +99,9 @@ async fn dream_connects_to_live_otp_node() {
         );
     }
 
-    client.disconnect(&peer_node).await;
+    client.disconnect(&peer_name).await;
     assert!(
-        !client.is_connected(&peer_node),
+        !client.is_connected(&peer_name),
         "disconnect must drop the connection"
     );
 }

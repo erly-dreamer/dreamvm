@@ -260,7 +260,7 @@ pub enum RunResult {
 #[derive(Debug, Clone)]
 pub struct NoprocReply {
     /// The node name to route the reply to (extracted from `watcher.node()`).
-    pub peer_node: String,
+    pub peer_node: erly_symbols::NodeName,
     /// The remote watcher pid (the `to` in `DOP_MONITOR_P_EXIT`).
     pub watcher: ErlPid,
     /// The non-existent local target pid (the `from` in `DOP_MONITOR_P_EXIT`)
@@ -1987,7 +1987,7 @@ impl Scheduler {
 
     /// Publish the public node name selected by this VM's distribution layer.
     #[doc(hidden)]
-    pub fn assign_live_node(&self, name: erly_symbols::Atom) {
+    pub fn assign_live_node(&self, name: erly_symbols::NodeName) {
         self.kernel.assign_live_node(name);
     }
 
@@ -5043,7 +5043,7 @@ mod tests {
         let reply = &replies[0];
         assert_eq!(
             reply.peer_node,
-            watcher.node().as_str(),
+            erly_symbols::NodeName::parse(watcher.node().as_str()).expect("valid watcher node"),
             "NoprocReply::peer_node must be extracted from the watcher pid's node"
         );
         assert_eq!(
@@ -5375,7 +5375,7 @@ mod tests {
                 .process_table_mut()
                 .take_pending_off_vm_remote_channel_demonitors(),
             vec![PendingOffVmRemoteChannelDemonitor {
-                target_node: "remote@host".to_string(),
+                target_node: erly_symbols::NodeName::parse("remote@host").unwrap(),
                 ref_: alias,
             }],
             "reply consumption queues exactly one connection cleanup"
@@ -5405,7 +5405,7 @@ mod tests {
         let ref_ = make_erl_ref_sched(83);
 
         sched.process_table_mut().bind_inbound_dist_name_monitor(
-            "watcher@host".to_owned(),
+            erly_symbols::NodeName::parse("watcher@host").unwrap(),
             ref_.clone(),
             target.clone(),
         );
@@ -5671,7 +5671,7 @@ mod tests {
             });
 
         sched.apply_dist_events(vec![DistEvent::NodeDown {
-            node: "remote@host".to_string(),
+            node: erly_symbols::NodeName::parse("remote@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
             notify_node_observers: true,
@@ -5842,7 +5842,7 @@ mod tests {
 
         sched.apply_dist_events(vec![DistEvent::NodeUp {
             is_hidden: false,
-            node: "peer@host".to_string(),
+            node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             connection_id: None,
         }]);
 
@@ -6155,7 +6155,7 @@ mod tests {
 
         sched.apply_dist_events(vec![DistEvent::NodeUp {
             is_hidden: false,
-            node: "peer@host".to_string(),
+            node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             connection_id: Some(42),
         }]);
 
@@ -6352,7 +6352,7 @@ mod tests {
         // A HIDDEN peer joins.
         sched.apply_dist_events(vec![DistEvent::NodeUp {
             is_hidden: true,
-            node: "hidden@host".to_string(),
+            node: erly_symbols::NodeName::parse("hidden@host").unwrap(),
             connection_id: Some(7),
         }]);
 
@@ -6416,7 +6416,7 @@ mod tests {
         // Now the hidden peer goes down. Same filtering applies.
         sched.apply_dist_events(vec![DistEvent::NodeDown {
             is_hidden: true,
-            node: "hidden@host".to_string(),
+            node: erly_symbols::NodeName::parse("hidden@host").unwrap(),
             cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
             notify_node_observers: true,
             link_pairs: vec![],
@@ -6518,7 +6518,7 @@ mod tests {
         sched.apply_dist_events(vec![
             DistEvent::NodeDown {
                 is_hidden: false,
-                node: "forced@host".to_string(),
+                node: erly_symbols::NodeName::parse("forced@host").unwrap(),
                 cause: dreamvm_resources::DistInboxNodeDownCause::Disconnect,
                 notify_node_observers: true,
                 link_pairs: vec![],
@@ -6526,7 +6526,7 @@ mod tests {
             },
             DistEvent::NodeDown {
                 is_hidden: false,
-                node: "dropped@host".to_string(),
+                node: erly_symbols::NodeName::parse("dropped@host").unwrap(),
                 cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
                 notify_node_observers: true,
                 link_pairs: vec![],
@@ -6627,7 +6627,7 @@ mod tests {
         sched.process_table_mut().take_pending_wakeups();
         sched.apply_dist_events(vec![DistEvent::NodeUp {
             is_hidden: false,
-            node: "peer@host".to_string(),
+            node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             connection_id: Some(42),
         }]);
 
@@ -6736,7 +6736,7 @@ mod tests {
         // -> remote via monitor_ref).
         sched.apply_dist_events(vec![DistEvent::NodeDown {
             is_hidden: false,
-            node: "gone@host".to_string(),
+            node: erly_symbols::NodeName::parse("gone@host").unwrap(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
             notify_node_observers: true,
             link_pairs: vec![(DreamPid::new(linker.clone()), DreamPid::new(remote.clone()))],
@@ -6863,7 +6863,7 @@ mod tests {
             });
 
         sched.apply_dist_events(vec![DistEvent::NodeDown {
-            node: "peer@host".to_string(),
+            node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
             notify_node_observers: false,

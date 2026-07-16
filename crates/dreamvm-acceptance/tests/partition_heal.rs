@@ -48,7 +48,7 @@ use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_term::ReprView;
-use erly_symbols::Pid as ErlPid;
+use erly_symbols::{NodeName, Pid as ErlPid};
 
 use harness::{EpmdGuard, epmd_available};
 
@@ -63,7 +63,7 @@ struct MeshNode {
     node: DreamNode,
     proc_table: ProcessTable,
     atoms: Arc<AtomTable>,
-    name: String,
+    name: NodeName,
     dist_tx: DistInboxSender,
     dist_rx: DistInboxReceiver,
 }
@@ -73,7 +73,8 @@ impl MeshNode {
         let atoms = Arc::new(AtomTable::default());
         let proc_table = ProcessTable::new(Arc::clone(&atoms));
         let tls = DistTlsConfig::mutual_auth(cert, key, ca);
-        let mut node = DreamNode::with_epmd(name, COOKIE, Arc::clone(&atoms), epmd_addr)
+        let name = NodeName::parse(name).expect("valid node name");
+        let mut node = DreamNode::with_epmd(name.clone(), COOKIE, Arc::clone(&atoms), epmd_addr)
             .expect("valid node name")
             .with_visibility(true)
             .with_tls(tls);
@@ -85,7 +86,7 @@ impl MeshNode {
             node,
             proc_table,
             atoms,
-            name: name.to_string(),
+            name,
             dist_tx,
             dist_rx,
         }
@@ -275,9 +276,9 @@ async fn partition_and_heal_delivers_nodedown_then_nodeup() {
     {
         let mut n1_visible = n1.node.nodes();
         n1_visible.sort();
-        let mut expected: Vec<String> = [NODE_NAMES[1], NODE_NAMES[2]]
+        let mut expected: Vec<NodeName> = [NODE_NAMES[1], NODE_NAMES[2]]
             .iter()
-            .map(|s| s.to_string())
+            .map(|name| NodeName::parse(name).unwrap())
             .collect();
         expected.sort();
         assert_eq!(
@@ -311,7 +312,9 @@ async fn partition_and_heal_delivers_nodedown_then_nodeup() {
     //
     // Calling `n1.node.disconnect(n2)` would remove n2 from n1's pool
     // immediately (bypassing nodedown_fanout), which is the wrong direction.
-    n2.node.disconnect(NODE_NAMES[0]).await;
+    n2.node
+        .disconnect(&NodeName::parse(NODE_NAMES[0]).unwrap())
+        .await;
 
     // --- Step 4: Assert n1 receives {nodedown, ph2@127.0.0.1} within 2s. ---
     // The smoke plan specifies <=2s at 50ms poll interval. We poll at 20ms
@@ -331,12 +334,16 @@ async fn partition_and_heal_delivers_nodedown_then_nodeup() {
 
     // --- Step 5: Assert n3 is still in n1's nodes() list. ---
     assert!(
-        n1.node.nodes().contains(&NODE_NAMES[2].to_string()),
+        n1.node
+            .nodes()
+            .contains(&NodeName::parse(NODE_NAMES[2]).unwrap()),
         "n3 must still be in n1's nodes() list after the n1-n2 partition"
     );
     // And n2 is gone from n1's nodes().
     assert!(
-        !n1.node.nodes().contains(&NODE_NAMES[1].to_string()),
+        !n1.node
+            .nodes()
+            .contains(&NodeName::parse(NODE_NAMES[1]).unwrap()),
         "n2 must no longer be in n1's nodes() list during the partition"
     );
 
@@ -350,8 +357,11 @@ async fn partition_and_heal_delivers_nodedown_then_nodeup() {
     assert!(
         n2.node
             .nodes_connected()
-            .contains(&NODE_NAMES[2].to_string())
-            || n2.node.nodes().contains(&NODE_NAMES[2].to_string()),
+            .contains(&NodeName::parse(NODE_NAMES[2]).unwrap())
+            || n2
+                .node
+                .nodes()
+                .contains(&NodeName::parse(NODE_NAMES[2]).unwrap()),
         "n2 must still be alive and connected to n3 during the n1-n2 partition"
     );
 
@@ -386,7 +396,9 @@ async fn partition_and_heal_delivers_nodedown_then_nodeup() {
 
     // --- Step 9: Assert n2 reappears in n1's nodes() list. ---
     assert!(
-        n1.node.nodes().contains(&NODE_NAMES[1].to_string()),
+        n1.node
+            .nodes()
+            .contains(&NodeName::parse(NODE_NAMES[1]).unwrap()),
         "n2 must reappear in n1's nodes() list after the heal"
     );
 

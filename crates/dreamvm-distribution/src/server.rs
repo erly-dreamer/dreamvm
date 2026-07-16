@@ -134,11 +134,11 @@ pub struct DistServer {
     epmd_addr: SocketAddr,
     /// How long an accepted peer may remain silent before the connection times out.
     net_ticktime: std::time::Duration,
-    /// Connections accepted by this server, keyed by peer node name string.
+    /// Connections accepted by this server, keyed by peer node identity.
     ///
     /// Keyed the same way as `DistClient::connections` so a future unified pool
     /// can merge inbound and outbound peers without a key-type mismatch.
-    accepted: std::collections::HashMap<String, PeerConnection>,
+    accepted: std::collections::HashMap<NodeName, PeerConnection>,
     /// TLS material for the acceptor side. `None` selects plaintext;
     /// `Some` makes `bind` produce a TLS listener that requires the
     /// TLS handshake (mutual-TLS node auth) before the dist acceptor handshake.
@@ -412,7 +412,7 @@ impl DistServer {
     pub async fn accept_one(
         &mut self,
         listener: &mut DistListenerHandle,
-    ) -> Result<String, DistError> {
+    ) -> Result<NodeName, DistError> {
         let local_creation = listener.creation();
         let conn = listener
             .accept_with_io_accounting(Arc::clone(&self.io_accounting))
@@ -427,7 +427,7 @@ impl DistServer {
         &mut self,
         listener: &mut DistListenerHandle,
         timeout: Duration,
-    ) -> Result<Option<String>, DistError> {
+    ) -> Result<Option<NodeName>, DistError> {
         let local_creation = listener.creation();
         match listener
             .accept_with_timeout_and_io_accounting(timeout, Arc::clone(&self.io_accounting))
@@ -453,7 +453,7 @@ impl DistServer {
     pub async fn accept_peer(
         &mut self,
         listener: &mut DistListenerHandle,
-    ) -> Result<(String, PeerConnection), DistError> {
+    ) -> Result<(NodeName, PeerConnection), DistError> {
         // Use the listener's EPMD-assigned creation, not `self.identity.creation()`.
         // `bind` updates the creation inside erly's `HandshakeIdentity` but not the
         // `DistServer.identity` field (which retains the pre-registration placeholder
@@ -475,7 +475,7 @@ impl DistServer {
         &mut self,
         listener: &mut DistListenerHandle,
         timeout: Duration,
-    ) -> Result<Option<(String, PeerConnection)>, DistError> {
+    ) -> Result<Option<(NodeName, PeerConnection)>, DistError> {
         // Same rationale as `accept_peer`: listener.creation() is authoritative.
         let local_creation = listener.creation();
         match listener
@@ -495,7 +495,7 @@ impl DistServer {
     /// current incarnation (from `HandshakeIdentity::creation`); passed
     /// through to `PeerConnection` for stale-pid detection in
     /// `route_events_to_inbox`.
-    fn build_peer(&self, conn: DistTransport, local_creation: u32) -> (String, PeerConnection) {
+    fn build_peer(&self, conn: DistTransport, local_creation: u32) -> (NodeName, PeerConnection) {
         let peer_creation = conn.peer_creation();
         let negotiated_flags = conn.negotiated_flags();
         let node_str = conn.peer_name();
@@ -522,7 +522,7 @@ impl DistServer {
     /// `local_creation` must be sourced from `DistListenerHandle::creation()` (the
     /// EPMD-assigned creation for this incarnation), not from `self.identity.creation()`
     /// (which retains the pre-registration placeholder until the server is rebuilt).
-    fn register_with_creation(&mut self, conn: DistTransport, local_creation: u32) -> String {
+    fn register_with_creation(&mut self, conn: DistTransport, local_creation: u32) -> NodeName {
         let (node_str, peer) = self.build_peer(conn, local_creation);
         self.accepted.insert(node_str.clone(), peer);
         node_str
@@ -535,9 +535,9 @@ impl DistServer {
     /// the shared polling helper. Returns the number of messages routed.
     pub async fn poll_all(&mut self, proc_table: &mut ProcessTable) -> Result<usize, DistError> {
         let mut routed = 0usize;
-        let mut closed_nodes: Vec<String> = Vec::new();
+        let mut closed_nodes: Vec<NodeName> = Vec::new();
 
-        let node_names: Vec<String> = self.accepted.keys().cloned().collect();
+        let node_names: Vec<NodeName> = self.accepted.keys().cloned().collect();
         for node in node_names {
             if let Some(peer) = self.accepted.get_mut(&node) {
                 match poll_peer(peer, proc_table, &self.atom_table).await? {
@@ -555,7 +555,7 @@ impl DistServer {
     }
 
     /// Returns `true` if a connection has been accepted from the given node.
-    pub fn is_connected(&self, node: &str) -> bool {
+    pub fn is_connected(&self, node: &NodeName) -> bool {
         self.accepted.contains_key(node)
     }
 

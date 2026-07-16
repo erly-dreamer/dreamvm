@@ -308,10 +308,7 @@ impl DreamSubstrateTx {
             let dest = if alias_ref.node() == self.pid_gen.node() {
                 SendDest::LocalAliasRef { alias_ref }
             } else {
-                SendDest::AliasRef {
-                    peer_node: alias_ref.node().clone(),
-                    alias_ref,
-                }
+                SendDest::AliasRef { alias_ref }
             };
             return self.push(HostOp::Send {
                 from: self.send_from(),
@@ -561,17 +558,11 @@ impl NodeSubstrate for DreamSubstrateTx {
             SendTarget::LocalPid(pid) => SendDest::LocalPid(pid),
             SendTarget::LocalName(name) => SendDest::LocalName(name),
             SendTarget::RemotePid(pid) => SendDest::RemotePid(pid),
-            SendTarget::RemoteName { node, name } => SendDest::RemoteName {
-                node: node_atom(&node),
-                name,
-            },
+            SendTarget::RemoteName { node, name } => SendDest::RemoteName { node, name },
             SendTarget::AliasRef {
-                peer_node,
+                peer_node: _,
                 alias_ref,
-            } => SendDest::AliasRef {
-                peer_node: node_atom(&peer_node),
-                alias_ref,
-            },
+            } => SendDest::AliasRef { alias_ref },
         };
         // Carry the host's own pid as the distribution `From`
         // (the drain uses it for the remote send arms; local delivery ignores
@@ -764,7 +755,6 @@ impl NodeSubstrate for DreamSubstrateTx {
                     // caller's node. `alias_ref.node()` names the peer the daemon
                     // dials.
                     SendDest::AliasRef {
-                        peer_node: alias_ref.node().clone(),
                         alias_ref: alias_ref.clone(),
                     }
                 };
@@ -899,14 +889,6 @@ impl NodeSubstrate for DreamSubstrateTx {
             }
         }
     }
-}
-
-/// Re-stamp a `NodeName` as the canonical node `Atom` the `HostOp` dist-routing
-/// variants carry. `NodeName` is always a valid atom, so this never fails.
-fn node_atom(node: &erly_symbols::NodeName) -> Atom {
-    node.as_str()
-        .parse::<Atom>()
-        .expect("node name is always a valid atom")
 }
 
 #[cfg(test)]

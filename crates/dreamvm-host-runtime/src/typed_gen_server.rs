@@ -186,7 +186,11 @@ impl<'a> ServiceContext<'a> {
         message: impl Encode,
         wrapped: bool,
     ) -> Result<ErlRef, ProcessEffectError> {
-        let destination = crate::process_tier::timer_dest_to_term(self.service_pid, destination)?;
+        let destination = crate::process_tier::timer_dest_to_term(
+            self.service_pid,
+            &self.host_op_tx.live_node(),
+            destination,
+        )?;
         let reference = crate::process_tier::fresh_process_ref(self.service_pid.node());
         self.host_op_tx
             .send(HostOp::ArmNativeTimer {

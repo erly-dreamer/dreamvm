@@ -25,7 +25,7 @@ use dreamvm_nif::{Decode, Encode, OwnedTerm, TermBuilder};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, Term};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Port};
+use erly_symbols::{Atom, NodeName, Port};
 use tokio::runtime::Runtime;
 
 const NODE: &str = "dream@127.0.0.1";
@@ -65,7 +65,7 @@ fn int_of(t: &EtfTerm) -> i64 {
 #[test]
 fn borrowed_destinations_convert_without_manual_cloning() {
     let name = atom("service");
-    let node_name = atom("dream@host");
+    let node_name = NodeName::parse("dream@host").unwrap();
 
     assert_eq!((&name).into_node_dest().as_local_name(), Some(&name));
     let borrowed_pair = (&name, &node_name).into_node_dest();

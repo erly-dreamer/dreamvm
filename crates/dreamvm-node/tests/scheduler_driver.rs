@@ -19,7 +19,7 @@ async fn scheduler_drive_resolves_a_beam_connect_request() {
     .expect("start private EPMD");
     let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
     let mut node = DreamNode::with_epmd(
-        "driver@localhost",
+        erly_symbols::NodeName::parse("driver@localhost").unwrap(),
         "driver-cookie",
         scheduler.arc_atom_table(),
         epmd.address(),
@@ -28,7 +28,7 @@ async fn scheduler_drive_resolves_a_beam_connect_request() {
 
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     scheduler.connect_state().push(ConnectReq {
-        node: "missing@localhost".to_owned(),
+        node: erly_symbols::NodeName::parse("missing@localhost").unwrap(),
         reply: Some(Box::new(move |connected| {
             reply_tx.send(connected).expect("receive connect result");
         })),

@@ -48,9 +48,14 @@ async fn accept_one_initiator(
     atom_table: Arc<AtomTable>,
     busy_limit: Option<u64>,
 ) -> (DreamNode, DistConnection) {
-    let mut node = DreamNode::with_epmd(node_name, COOKIE, atom_table, epmd_addr)
-        .expect("valid node name")
-        .with_visibility(true);
+    let mut node = DreamNode::with_epmd(
+        NodeName::parse(node_name).unwrap(),
+        COOKIE,
+        atom_table,
+        epmd_addr,
+    )
+    .expect("valid node name")
+    .with_visibility(true);
     if let Some(limit) = busy_limit {
         node = node.with_dist_buf_busy_limit(limit);
     }
@@ -249,7 +254,7 @@ async fn slow_peer_parks_then_resumes_end_to_end() {
     }
     println!(
         "slow-path: queue drained below +zdbbl/2 and resumed after {rounds} read/backstop rounds (final qsize={:?})",
-        node.dist_peer_queue_size(peer_node)
+        node.dist_peer_queue_size(&NodeName::parse(peer_node).unwrap())
     );
 
     assert_eq!(

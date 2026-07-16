@@ -233,14 +233,28 @@ async fn dial(args: &ProbeArgs) -> Result<(DreamNode, ProcessTable), u8> {
     let atoms = Arc::new(AtomTable::default());
     let proc_table = ProcessTable::new(Arc::clone(&atoms));
     let epmd_addr = parse_epmd_address(args.epmd_address.as_deref())?;
-    let mut node = match DreamNode::with_epmd(&args.name, &args.cookie, atoms, epmd_addr) {
+    let local_name = match NodeName::parse(&args.name) {
+        Ok(name) => name,
+        Err(e) => {
+            eprintln!("error: invalid prober node name {:?}: {e}", args.name);
+            return Err(EXIT_USAGE);
+        }
+    };
+    let peer_name = match NodeName::parse(&args.peer) {
+        Ok(name) => name,
+        Err(e) => {
+            eprintln!("error: invalid peer node name {:?}: {e}", args.peer);
+            return Err(EXIT_USAGE);
+        }
+    };
+    let mut node = match DreamNode::with_epmd(local_name, &args.cookie, atoms, epmd_addr) {
         Ok(n) => n,
         Err(e) => {
             eprintln!("error: invalid prober node name {:?}: {e}", args.name);
             return Err(EXIT_USAGE);
         }
     };
-    match node.connect(&args.peer).await {
+    match node.connect(&peer_name).await {
         Ok(()) => Ok((node, proc_table)),
         Err(e) => {
             eprintln!("error: could not reach {}: {e}", args.peer);
@@ -254,7 +268,8 @@ async fn probe_ping(args: ProbeArgs) -> u8 {
     match dial(&args).await {
         Ok((mut node, _)) => {
             println!("pong");
-            node.disconnect(&args.peer).await;
+            node.disconnect(&NodeName::parse(&args.peer).expect("dial validated peer name"))
+                .await;
             EXIT_SUCCESS
         }
         // `pang` is the expected "unreachable" answer, not an internal fault;
@@ -278,7 +293,8 @@ async fn probe_nodes(args: ProbeArgs) -> u8 {
             for name in node.nodes_connected() {
                 println!("{name}");
             }
-            node.disconnect(&args.peer).await;
+            node.disconnect(&NodeName::parse(&args.peer).expect("dial validated peer name"))
+                .await;
             EXIT_SUCCESS
         }
         Err(code) => code,

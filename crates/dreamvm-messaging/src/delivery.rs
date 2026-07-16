@@ -3,7 +3,7 @@
 use dreamvm_bif_traits::{KernelMask, Sig};
 use dreamvm_nif::{Decode, OwnedTerm, TermRef};
 use dreamvm_term::{ReprView, Term};
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::{NodeName, Pid, Ref};
 
 use crate::kernel::NodeInfo;
 use crate::reply::{ReplyScope, ReplyTo};
@@ -59,7 +59,7 @@ pub enum Delivery<T> {
     /// Only produced under [`KernelMask::NODES`].
     NodeUp {
         /// The node that came up.
-        node: Atom,
+        node: NodeName,
         /// The decoded topology info (all-`None` for a bare `{nodeup, Node}`).
         info: NodeInfo,
     },
@@ -67,7 +67,7 @@ pub enum Delivery<T> {
     /// Info}`). Only produced under [`KernelMask::NODES`].
     NodeDown {
         /// The node that went down.
-        node: Atom,
+        node: NodeName,
         /// The decoded topology info, including `reason` when present.
         info: NodeInfo,
     },
@@ -210,7 +210,10 @@ fn decide_kernel<T>(term: &Term, mask: KernelMask) -> Option<Delivery<T>> {
             Some("nodedown") => true,
             _ => return None,
         };
-        let node = elems[1].as_atom()?.atom().clone();
+        // Node-event tuples are an open BEAM protocol boundary. Only classify
+        // structurally valid node identities; a node-like atom without the
+        // `name@host` invariant remains available through `Foreign`.
+        let node = NodeName::parse(elems[1].as_atom()?.atom().as_str()).ok()?;
         let info = if elems.len() == 3 {
             NodeInfo::decode(&elems[2])?
         } else {

@@ -67,9 +67,14 @@ async fn accept_one_initiator(
     epmd_addr: SocketAddr,
     atom_table: Arc<AtomTable>,
 ) -> (DreamNode, DistConnection) {
-    let mut node = DreamNode::with_epmd(node_name, COOKIE, atom_table, epmd_addr)
-        .expect("valid node name")
-        .with_visibility(true);
+    let mut node = DreamNode::with_epmd(
+        NodeName::parse(node_name).unwrap(),
+        COOKIE,
+        atom_table,
+        epmd_addr,
+    )
+    .expect("valid node name")
+    .with_visibility(true);
 
     node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
@@ -188,7 +193,7 @@ async fn daemon_spawn_reply_monitor_flags_and_child_exit_notifies_watcher() {
     // [monitor]-option spawn request). Bit 1 set, bit 0 clear.
     let sent = node
         .send_spawn_reply(
-            peer_node,
+            &NodeName::parse(peer_node).unwrap(),
             &requester,
             request_ref.clone(),
             Some(child.clone()),
@@ -245,7 +250,7 @@ async fn daemon_spawn_reply_link_and_monitor_sets_both_flags() {
 
     let sent = node
         .send_spawn_reply(
-            peer_node,
+            &NodeName::parse(peer_node).unwrap(),
             &requester,
             request_ref.clone(),
             Some(child.clone()),

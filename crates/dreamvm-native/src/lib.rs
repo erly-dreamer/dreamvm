@@ -858,8 +858,8 @@ pub mod prelude {
     pub use crate::embed::{AtomLimit, ShutdownError, ShutdownOutcome, Vm, VmConfig};
     pub use crate::messaging::{Delivery, Request};
     pub use crate::process::{
-        Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, PendingWorkLimits, Pid,
-        ProcessHandle, ProcessLimit, ProcessSpec, ServiceContext, ServiceSpec, TypedAction,
+        Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, NodeName, PendingWorkLimits,
+        Pid, ProcessHandle, ProcessLimit, ProcessSpec, ServiceContext, ServiceSpec, TypedAction,
         TypedCallReply, TypedGenServer, atom, calls,
     };
 }

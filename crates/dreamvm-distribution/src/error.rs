@@ -1,5 +1,6 @@
 //! Error types for the distribution client layer.
 
+use erly_symbols::NodeName;
 use thiserror::Error;
 
 /// Distribution-layer error.
@@ -60,7 +61,7 @@ pub enum DistError {
     #[error("no connection to node '{node}' and auto-connect not available")]
     NoConnection {
         /// The target node name.
-        node: String,
+        node: NodeName,
     },
 
     /// The decoded control message carries a `to` pid that references a
@@ -71,7 +72,7 @@ pub enum DistError {
     #[error("cannot route message to remote pid on node '{node}'")]
     RemoteRoutingNotSupported {
         /// The node the pid belongs to.
-        node: String,
+        node: NodeName,
     },
 
     /// An ETF term could not be converted to a DREAM `Term`.

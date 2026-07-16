@@ -2181,7 +2181,7 @@ pub fn apply_events_to_table(
                 local_monitors,
             } => {
                 deliver_nodedown(
-                    node.as_str(),
+                    &node,
                     cause,
                     is_hidden,
                     notify_node_observers,
@@ -2482,7 +2482,7 @@ fn deliver_nodeup(
 // event contract.
 #[allow(clippy::too_many_arguments)]
 fn deliver_nodedown(
-    node: &str,
+    node: &erly_symbols::NodeName,
     cause: DistInboxNodeDownCause,
     is_hidden: bool,
     notify_node_observers: bool,
@@ -2506,7 +2506,7 @@ fn deliver_nodedown(
         .into_iter()
         .map(|(local, remote)| (local.into_inner(), remote.into_inner()))
         .collect();
-    links.extend(table.remote_link_pairs(node));
+    links.extend(table.remote_link_pairs(node.as_str()));
     for (key, remote_pid) in links {
         let signal = Signal::Exit {
             from: DreamPid::new(remote_pid),
@@ -2535,7 +2535,8 @@ fn deliver_nodedown(
         let object = match remote_target {
             DistMonitorObject::Pid(pid) => MonitorObject::Pid(pid),
             DistMonitorObject::Name(name) => {
-                let (Ok(name), Ok(node)) = (atom_table.intern(&name), atom_table.intern(node))
+                let (Ok(name), Ok(node)) =
+                    (atom_table.intern(&name), atom_table.intern(node.as_str()))
                 else {
                     continue;
                 };
@@ -2564,7 +2565,7 @@ fn deliver_nodedown(
     // DOWN instead.
     let (stale_pending, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut table.pending_dist_monitors)
         .into_iter()
-        .partition(|e| e.target_node == node);
+        .partition(|e| &e.target_node == node);
     table.pending_dist_monitors = keep;
     for entry in stale_pending {
         let key = entry.watcher.clone();
@@ -2572,7 +2573,7 @@ fn deliver_nodedown(
             Some(name) => {
                 let (Ok(name), Ok(node)) = (
                     atom_table.intern(name.as_str()),
-                    atom_table.intern(&entry.target_node),
+                    atom_table.intern(entry.target_node.as_str()),
                 ) else {
                     continue;
                 };
@@ -2593,7 +2594,7 @@ fn deliver_nodedown(
 
     // 3. monitor_nodes subscribers -> {nodedown, Node[, Info]}
     if notify_node_observers {
-        deliver_nodedown_subscribers(node, cause, is_hidden, table, atom_table);
+        deliver_nodedown_subscribers(node.as_str(), cause, is_hidden, table, atom_table);
     }
 }
 
@@ -3110,8 +3111,15 @@ pub fn route_message(
                                     reply: noproc_reply(),
                                 },
                                 other => {
+                                    let Ok(peer_node) =
+                                        erly_symbols::NodeName::parse(from.node().as_str())
+                                    else {
+                                        return RouteOutcome::ReplyOnly {
+                                            reply: noproc_reply(),
+                                        };
+                                    };
                                     table.bind_inbound_dist_name_monitor(
-                                        from.node().as_str().to_owned(),
+                                        peer_node,
                                         ref_.clone(),
                                         target,
                                     );
@@ -6951,7 +6959,7 @@ mod tests {
             &initiator,
             spawn_ref.clone(),
             DistSpawnReplyState {
-                peer_node: "peer@host".to_owned(),
+                peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
                 reply_tag: off(dreamvm_term::Term::atom_indexed(
                     at.intern("spawn_reply").unwrap(),
                 )),
@@ -7010,7 +7018,7 @@ mod tests {
             &initiator,
             spawn_ref.clone(),
             DistSpawnReplyState {
-                peer_node: "peer@host".to_owned(),
+                peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
                 reply_tag: off(mytag.clone()),
                 no_smsg: true, // error_only
                 no_emsg: false,
@@ -7073,7 +7081,7 @@ mod tests {
             &initiator,
             spawn_ref.clone(),
             DistSpawnReplyState {
-                peer_node: "peer@host".to_owned(),
+                peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
                 reply_tag: off(Term::atom_indexed(at.intern("spawn_reply").unwrap())),
                 no_smsg: false,
                 no_emsg: false,
@@ -7187,7 +7195,7 @@ mod tests {
             &requester,
             request_ref.clone(),
             DistSpawnReplyState {
-                peer_node: "peer@host".to_owned(),
+                peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
                 reply_tag: off(reply_tag),
                 no_smsg: false,
                 no_emsg: false,
@@ -7235,7 +7243,7 @@ mod tests {
             requester.clone(),
             request_ref.clone(),
             dreamvm_process::DistSpawnCleanupState {
-                peer_node: "peer@host".to_owned(),
+                peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
                 link: false,
                 monitor: true,
                 abandoned: true,
@@ -7277,7 +7285,7 @@ mod tests {
             &requester,
             request_ref.clone(),
             DistSpawnReplyState {
-                peer_node: "peer@host".to_owned(),
+                peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
                 reply_tag: off(Term::atom_indexed(at.intern("spawn_reply").unwrap())),
                 no_smsg: false,
                 no_emsg: false,
@@ -7299,7 +7307,7 @@ mod tests {
                     monitor: false,
                 },
                 DistEvent::NodeDown {
-                    node: "peer@host".to_owned(),
+                    node: erly_symbols::NodeName::parse("peer@host").unwrap(),
                     cause: DistInboxNodeDownCause::ConnectionClosed,
                     is_hidden: false,
                     notify_node_observers: false,

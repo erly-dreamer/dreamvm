@@ -22,7 +22,7 @@ const TOPOLOGY_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
 const TOPOLOGY_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 struct MemberConfig {
-    name: String,
+    name: NodeName,
     config: VmConfig,
 }
 
@@ -66,7 +66,7 @@ impl fmt::Debug for LocalClusterConfig {
                 &self
                     .members
                     .iter()
-                    .map(|member| member.name.as_str())
+                    .map(|member| &member.name)
                     .collect::<Vec<_>>(),
             )
             .finish()
@@ -124,11 +124,8 @@ impl LocalClusterConfig {
     /// distribution service. VM-local services already attached to `config`
     /// remain attached and start before the distribution service.
     #[must_use]
-    pub fn node(mut self, name: impl Into<String>, config: VmConfig) -> Self {
-        self.members.push(MemberConfig {
-            name: name.into(),
-            config,
-        });
+    pub fn node(mut self, name: NodeName, config: VmConfig) -> Self {
+        self.members.push(MemberConfig { name, config });
         self
     }
 }
@@ -142,19 +139,11 @@ pub enum LocalClusterStartError {
     /// Distribution authentication does not admit an empty cookie.
     #[error("a local cluster cookie must not be empty")]
     EmptyCookie,
-    /// One member name was not a valid `name@host` identity.
-    #[error("invalid local-cluster member name {name:?}: {reason}")]
-    InvalidNodeName {
-        /// The rejected member name.
-        name: String,
-        /// The parser's reason.
-        reason: String,
-    },
     /// Full-mesh membership is keyed by unique node names.
     #[error("duplicate local-cluster member {node:?}")]
     DuplicateNode {
         /// The repeated name.
-        node: String,
+        node: NodeName,
     },
     /// The cluster-owned Tokio runtime could not be constructed.
     #[error("could not build the local-cluster Tokio runtime: {source}")]
@@ -188,7 +177,7 @@ pub enum LocalClusterStartError {
     #[error("local-cluster member {node:?} could not boot: {source}")]
     NodeBoot {
         /// The member which failed.
-        node: String,
+        node: NodeName,
         /// Its typed embedded boot error.
         #[source]
         source: BootError,
@@ -197,15 +186,15 @@ pub enum LocalClusterStartError {
     #[error("local-cluster member {node:?} did not publish distribution control")]
     DistributionControlUnavailable {
         /// The affected member.
-        node: String,
+        node: NodeName,
     },
     /// The initiating distribution runtime could not establish the connection.
     #[error("local-cluster connection {from:?} -> {to:?} failed: {source}")]
     Connect {
         /// The dialing member.
-        from: String,
+        from: NodeName,
         /// The target member.
-        to: String,
+        to: NodeName,
         /// The coordinator or transport failure.
         #[source]
         source: crate::NodeCoordError,
@@ -214,7 +203,7 @@ pub enum LocalClusterStartError {
     #[error("local-cluster distribution control stopped for {node:?} during {operation}")]
     DistributionControlStopped {
         /// The affected member.
-        node: String,
+        node: NodeName,
         /// The startup operation which lost its owner.
         operation: &'static str,
     },
@@ -222,7 +211,7 @@ pub enum LocalClusterStartError {
     #[error("local-cluster distribution control timed out for {node:?} during {operation}")]
     DistributionControlTimeout {
         /// The affected member.
-        node: String,
+        node: NodeName,
         /// The startup operation which exceeded its deadline.
         operation: &'static str,
     },
@@ -232,11 +221,11 @@ pub enum LocalClusterStartError {
     )]
     TopologyTimeout {
         /// The member whose view remained incomplete.
-        node: String,
+        node: NodeName,
         /// The other declared members.
-        expected: Vec<String>,
+        expected: Vec<NodeName>,
         /// The last BEAM-visible peer view.
-        observed: Vec<String>,
+        observed: Vec<NodeName>,
     },
 }
 
@@ -248,7 +237,7 @@ pub enum LocalClusterStartError {
 /// the shared EPMD; call [`Self::stop`] for bounded application drains and
 /// deterministic network teardown.
 pub struct LocalCluster {
-    members: Vec<(String, Vm)>,
+    members: Vec<(NodeName, Vm)>,
     controls: Vec<DistributionControl>,
     epmd: Option<EpmdLease>,
     runtime_handle: tokio::runtime::Handle,
@@ -343,7 +332,7 @@ impl LocalCluster {
 
         for member in config.members {
             let (control_publisher, control_receiver) = std::sync::mpsc::sync_channel(1);
-            let named = NamedNodeConfig::new(&member.name, &config.cookie)
+            let named = NamedNodeConfig::new(member.name.clone(), &config.cookie)
                 .epmd(EpmdStrategy::External, epmd_address)
                 .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
                 .publish_control(control_publisher);
@@ -386,7 +375,7 @@ impl LocalCluster {
 
     /// Borrow the host-facing handle for one named member.
     #[must_use]
-    pub fn node(&self, name: &str) -> Option<&Node> {
+    pub fn node(&self, name: &NodeName) -> Option<&Node> {
         self.members
             .iter()
             .find(|(member, _)| member == name)
@@ -394,8 +383,8 @@ impl LocalCluster {
     }
 
     /// Iterate member names in declaration order.
-    pub fn member_names(&self) -> impl ExactSizeIterator<Item = &str> {
-        self.members.iter().map(|(name, _)| name.as_str())
+    pub fn member_names(&self) -> impl ExactSizeIterator<Item = &NodeName> {
+        self.members.iter().map(|(name, _)| name)
     }
 
     /// The shared EPMD address used by every member.
@@ -426,7 +415,7 @@ impl LocalCluster {
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
     /// Multi-thread Tokio tasks hand their worker off while shutdown runs.
-    pub fn stop_blocking(mut self) -> Vec<(String, ShutdownOutcome)> {
+    pub fn stop_blocking(mut self) -> Vec<(NodeName, ShutdownOutcome)> {
         dreamvm_host_runtime::blocking::run(|| {
             let outcomes = self.stop_members();
             self.stop_epmd();
@@ -437,7 +426,7 @@ impl LocalCluster {
 
     /// Async twin of [`Self::stop_blocking`]. Each member retains a Tokio task
     /// failure separately from its scheduler shutdown outcome.
-    pub async fn stop(mut self) -> Vec<(String, Result<ShutdownOutcome, ShutdownError>)> {
+    pub async fn stop(mut self) -> Vec<(NodeName, Result<ShutdownOutcome, ShutdownError>)> {
         let mut outcomes = Vec::with_capacity(self.members.len());
         while let Some((name, vm)) = self.members.pop() {
             self.controls.pop();
@@ -539,7 +528,7 @@ impl LocalCluster {
         self.release_runtime();
     }
 
-    fn stop_members(&mut self) -> Vec<(String, ShutdownOutcome)> {
+    fn stop_members(&mut self) -> Vec<(NodeName, ShutdownOutcome)> {
         let mut outcomes = Vec::with_capacity(self.members.len());
         while let Some((name, vm)) = self.members.pop() {
             self.controls.pop();
@@ -580,10 +569,6 @@ fn validate_config(config: &LocalClusterConfig) -> Result<(), LocalClusterStartE
     }
     let mut names = HashSet::with_capacity(config.members.len());
     for member in &config.members {
-        NodeName::parse(&member.name).map_err(|error| LocalClusterStartError::InvalidNodeName {
-            name: member.name.clone(),
-            reason: error.to_string(),
-        })?;
         if !names.insert(member.name.clone()) {
             return Err(LocalClusterStartError::DuplicateNode {
                 node: member.name.clone(),

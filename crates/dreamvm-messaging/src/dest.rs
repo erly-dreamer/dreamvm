@@ -2,7 +2,7 @@
 
 use dreamvm_bif_traits::EnvOps;
 use dreamvm_nif::{Encode, OwnedTerm};
-use erly_symbols::{Atom, Pid};
+use erly_symbols::{Atom, NodeName, Pid};
 
 /// An OTP process destination.
 ///
@@ -20,7 +20,7 @@ pub enum Dest {
     /// A locally registered name (`erlang:whereis/1`).
     Name(Atom),
     /// A name registered on a specific node (`{Name, Node}`).
-    NameOnNode(Atom, Atom),
+    NameOnNode(Atom, NodeName),
     /// A `global`-registered name. A global name may be any BEAM value.
     Global(OwnedTerm),
     /// A `{via, Module, Name}` destination: `Module:whereis_name(Name)`
@@ -29,7 +29,7 @@ pub enum Dest {
 }
 
 /// Convert a value into a [`Dest`]. Implemented for the unambiguous shapes
-/// (`Pid`, `Atom`, `(Atom, Atom)`, and borrowed versions of those values or a
+/// (`Pid`, `Atom`, `(Atom, NodeName)`, and borrowed versions of those values or a
 /// `Dest`). Construct `{global, _}` and `{via, _, _}` with [`Dest::global`]
 /// and [`Dest::via`]; the conversion does not guess from tuple contents.
 pub trait IntoDest {
@@ -79,14 +79,14 @@ impl IntoDest for &Atom {
     }
 }
 
-impl IntoDest for (Atom, Atom) {
+impl IntoDest for (Atom, NodeName) {
     #[inline]
     fn into_dest(self) -> Dest {
         Dest::NameOnNode(self.0, self.1)
     }
 }
 
-impl IntoDest for (&Atom, &Atom) {
+impl IntoDest for (&Atom, &NodeName) {
     #[inline]
     fn into_dest(self) -> Dest {
         Dest::NameOnNode(self.0.clone(), self.1.clone())

@@ -70,9 +70,14 @@ async fn accept_one_initiator(
     atom_table: Arc<AtomTable>,
     busy_limit: Option<u64>,
 ) -> (DreamNode, DistConnection) {
-    let mut node = DreamNode::with_epmd(node_name, COOKIE, atom_table, epmd_addr)
-        .expect("valid node name")
-        .with_visibility(true);
+    let mut node = DreamNode::with_epmd(
+        NodeName::parse(node_name).unwrap(),
+        COOKIE,
+        atom_table,
+        epmd_addr,
+    )
+    .expect("valid node name")
+    .with_visibility(true);
     // A configured `+zdbbl` limit (bytes) is stamped BEFORE `listen` so the
     // acceptor -- and thus every accepted peer's `DistOutQueue` -- uses it
     // rather than the 1 MiB default.

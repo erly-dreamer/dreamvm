@@ -71,7 +71,7 @@ use dreamvm_sched::{
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_genserver_core::GenServerError;
 use erly_supervisor_host_core::{ChildStatus, ChildType, Modules};
-use erly_symbols::{Atom, AtomError, Mfa, Pid, Ref};
+use erly_symbols::{Atom, AtomError, Mfa, NodeName, Pid, Ref};
 
 use crate::gen_supervisor_host::{
     ChildFactory, StartedChild, StartedSupervisor, SupervisorControl,
@@ -932,7 +932,7 @@ enum NodeDestRepr {
     Process(ProcessHandle),
     LocalName(Atom),
     #[cfg(feature = "beam")]
-    NameOnNode(Atom, Atom),
+    NameOnNode(Atom, NodeName),
     #[cfg(feature = "beam")]
     Global(OwnedTerm),
     #[cfg(feature = "beam")]
@@ -955,7 +955,7 @@ impl NodeDest {
     /// Address a registered name on one named node.
     #[cfg(feature = "beam")]
     #[must_use]
-    pub fn name_on_node(name: Atom, node: Atom) -> Self {
+    pub fn name_on_node(name: Atom, node: NodeName) -> Self {
         Self(NodeDestRepr::NameOnNode(name, node))
     }
 
@@ -994,7 +994,7 @@ impl NodeDest {
     /// Borrow the registered name and node, when this is a named-node address.
     #[cfg(feature = "beam")]
     #[must_use]
-    pub fn as_name_on_node(&self) -> Option<(&Atom, &Atom)> {
+    pub fn as_name_on_node(&self) -> Option<(&Atom, &NodeName)> {
         match &self.0 {
             NodeDestRepr::NameOnNode(name, node) => Some((name, node)),
             _ => None,
@@ -1118,14 +1118,14 @@ where
 }
 
 #[cfg(feature = "beam")]
-impl IntoNodeDest for (Atom, Atom) {
+impl IntoNodeDest for (Atom, NodeName) {
     fn into_node_dest(self) -> NodeDest {
         NodeDest::name_on_node(self.0, self.1)
     }
 }
 
 #[cfg(feature = "beam")]
-impl IntoNodeDest for (&Atom, &Atom) {
+impl IntoNodeDest for (&Atom, &NodeName) {
     fn into_node_dest(self) -> NodeDest {
         NodeDest::name_on_node(self.0.clone(), self.1.clone())
     }
@@ -1230,10 +1230,10 @@ impl Node {
     ///
     /// An ordinary local VM reports `nonode@nohost`. When embedded
     /// distribution is configured, the handle reports the canonical name as
-    /// soon as startup completes. The returned [`Atom`] is an inexpensive,
+    /// soon as startup completes. The returned [`NodeName`] is an inexpensive,
     /// owned clone and remains valid after the VM stops.
     #[must_use]
-    pub fn name(&self) -> Atom {
+    pub fn name(&self) -> NodeName {
         self.eval.live_node()
     }
 
@@ -1332,7 +1332,7 @@ impl Node {
     ) -> Result<(), DetachedReplyError> {
         let (target, msg) = into_scoped_reply_parts(reply_to, self.eval.reply_scope(), value)
             .map_err(DetachedReplyError::Scope)?;
-        let dest = reply_target_to_send_dest(target, self.eval.node());
+        let dest = reply_target_to_send_dest(target, &self.name());
         self.eval
             .send(dest, OffHeapTerm::detach(&msg))
             .await
@@ -1354,7 +1354,7 @@ impl Node {
         crate::blocking::run(|| {
             let (target, msg) = into_scoped_reply_parts(reply_to, self.eval.reply_scope(), value)
                 .map_err(DetachedReplyError::Scope)?;
-            let dest = reply_target_to_send_dest(target, self.eval.node());
+            let dest = reply_target_to_send_dest(target, &self.name());
             self.eval
                 .send_blocking(dest, msg)
                 .map_err(|_| DetachedReplyError::VmStopped)
@@ -2357,13 +2357,11 @@ impl Node {
                         },
                     ));
                 }
-                Ok(pid_to_send_dest(handle.into_pid(), self.eval.node()))
+                Ok(pid_to_send_dest(handle.into_pid(), &self.name()))
             }
             NodeDestRepr::LocalName(name) => Ok(SendDest::LocalName(name)),
             #[cfg(feature = "beam")]
-            NodeDestRepr::NameOnNode(name, node) => {
-                Ok(name_to_send_dest(name, node, self.eval.node()))
-            }
+            NodeDestRepr::NameOnNode(name, node) => Ok(name_to_send_dest(name, node, &self.name())),
             #[cfg(feature = "beam")]
             NodeDestRepr::Global(name) => {
                 self.resolve_whereis(Atom::known("global"), &name, timeout)
@@ -2388,13 +2386,11 @@ impl Node {
                         },
                     ));
                 }
-                Ok(pid_to_send_dest(handle.into_pid(), self.eval.node()))
+                Ok(pid_to_send_dest(handle.into_pid(), &self.name()))
             }
             NodeDestRepr::LocalName(name) => Ok(SendDest::LocalName(name)),
             #[cfg(feature = "beam")]
-            NodeDestRepr::NameOnNode(name, node) => {
-                Ok(name_to_send_dest(name, node, self.eval.node()))
-            }
+            NodeDestRepr::NameOnNode(name, node) => Ok(name_to_send_dest(name, node, &self.name())),
             #[cfg(feature = "beam")]
             NodeDestRepr::Global(name) => {
                 self.resolve_whereis_blocking(Atom::known("global"), &name, _deadline)
@@ -2434,7 +2430,7 @@ impl Node {
                 }
             })?;
         match outcome.view() {
-            ReprView::Pid(pid) => Ok(pid_to_send_dest(pid.inner().clone(), self.eval.node())),
+            ReprView::Pid(pid) => Ok(pid_to_send_dest(pid.inner().clone(), &self.name())),
             _ => Err(ResolveDestError::Resolve(ResolveError::NotPid {
                 module: registry,
                 returned: OwnedTerm::from_raw(&outcome),
@@ -2470,7 +2466,7 @@ impl Node {
                 }
             })?;
         match outcome.view() {
-            ReprView::Pid(pid) => Ok(pid_to_send_dest(pid.inner().clone(), self.eval.node())),
+            ReprView::Pid(pid) => Ok(pid_to_send_dest(pid.inner().clone(), &self.name())),
             _ => Err(ResolveDestError::Resolve(ResolveError::NotPid {
                 module: registry,
                 returned: OwnedTerm::from_raw(&outcome),
@@ -3132,17 +3128,14 @@ impl ProcessHome for home::Fiber {
 }
 
 /// Lower the two reply-capability target forms to the scheduler's routing type.
-fn reply_target_to_send_dest(target: ReplyTarget, local_node: &Atom) -> SendDest {
+fn reply_target_to_send_dest(target: ReplyTarget, local_node: &NodeName) -> SendDest {
     match target {
         ReplyTarget::Pid(pid) => pid_to_send_dest(pid, local_node),
         ReplyTarget::Alias(alias) => {
-            if alias.node() == local_node {
+            if alias.node().as_str() == local_node.as_str() {
                 SendDest::LocalAliasRef { alias_ref: alias }
             } else {
-                SendDest::AliasRef {
-                    peer_node: alias.node().clone(),
-                    alias_ref: alias,
-                }
+                SendDest::AliasRef { alias_ref: alias }
             }
         }
     }
@@ -3579,8 +3572,8 @@ impl std::error::Error for SendError {
 }
 
 /// Classify a pid for the local mailbox or distribution path.
-fn pid_to_send_dest(pid: Pid, local_node: &Atom) -> SendDest {
-    if pid.node() == local_node {
+fn pid_to_send_dest(pid: Pid, local_node: &NodeName) -> SendDest {
+    if pid.node().as_str() == local_node.as_str() {
         SendDest::LocalPid(pid)
     } else {
         SendDest::RemotePid(pid)
@@ -3589,7 +3582,7 @@ fn pid_to_send_dest(pid: Pid, local_node: &Atom) -> SendDest {
 
 /// Classify a registered name for the local registry or distribution path.
 #[cfg(feature = "beam")]
-fn name_to_send_dest(name: Atom, node: Atom, local_node: &Atom) -> SendDest {
+fn name_to_send_dest(name: Atom, node: NodeName, local_node: &NodeName) -> SendDest {
     if &node == local_node {
         SendDest::LocalName(name)
     } else {
@@ -4064,7 +4057,7 @@ mod destination_tests {
 
     #[test]
     fn pid_destination_uses_locality() {
-        let local_node = atom("dream@127.0.0.1");
+        let local_node = NodeName::parse("dream@127.0.0.1").expect("valid local node");
         let local = pid(local_node.as_str(), 1);
         let remote = pid("peer@127.0.0.1", 2);
 
@@ -4081,9 +4074,9 @@ mod destination_tests {
     #[test]
     #[cfg(feature = "beam")]
     fn named_destination_uses_locality() {
-        let local_node = atom("dream@127.0.0.1");
+        let local_node = NodeName::parse("dream@127.0.0.1").expect("valid local node");
         let service = atom("service");
-        let remote_node = atom("peer@127.0.0.1");
+        let remote_node = NodeName::parse("peer@127.0.0.1").expect("valid remote node");
 
         assert_eq!(
             name_to_send_dest(service.clone(), local_node.clone(), &local_node),

@@ -79,11 +79,16 @@ async fn dream_node_connects_and_routes_reg_send() {
         .register_name(echo_name, echo_pid.clone())
         .expect("register echo name");
 
-    let mut node = DreamNode::start(&local_node, &cookie, Arc::clone(&atom_table))
-        .expect("local node name must parse");
+    let mut node = DreamNode::start(
+        erly_symbols::NodeName::parse(&local_node).unwrap(),
+        &cookie,
+        Arc::clone(&atom_table),
+    )
+    .expect("local node name must parse");
 
     // Connecting drives the full EPMD port_please + dist handshake through the
     // coordinator's pool.
+    let peer_node = erly_symbols::NodeName::parse(&peer_node).unwrap();
     node.connect(&peer_node)
         .await
         .unwrap_or_else(|e| panic!("handshake to {peer_node} must complete: {e}"));

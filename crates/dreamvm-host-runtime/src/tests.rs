@@ -27,7 +27,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_rust_process::spawn_rust_process;
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 use tokio::runtime::Runtime;
 
 use crate::{HostEvent, HostRuntimeError, PgHostEvents, PgHostHandle, SupervisedPgHost};
@@ -581,10 +581,10 @@ fn peer_connect_disconnect_are_wired_and_keep_the_host_live() {
     let (handle, _events) = spawn_host(&rt);
 
     handle
-        .peer_connected("dream2@127.0.0.1")
+        .peer_connected(&NodeName::parse("dream2@127.0.0.1").unwrap())
         .expect("peer_connected accepted");
     handle
-        .peer_disconnected("dream2@127.0.0.1")
+        .peer_disconnected(&NodeName::parse("dream2@127.0.0.1").unwrap())
         .expect("peer_disconnected accepted");
 
     // The host is still alive and serving queries after the peer events: a

@@ -51,14 +51,14 @@ async fn shutdown_keeps_peers_for_the_drain_then_closes_peers_before_epmd() {
     assert!(matches!(
         runtime.service_listener().await,
         Some(InboundListenerEvent::Accepted(ref name))
-            if name == "runtime_peer@127.0.0.1"
+            if name.as_str() == "runtime_peer@127.0.0.1"
     ));
     let mut peer = peer.await.expect("peer task does not panic");
 
     runtime.begin_shutdown().await;
     assert_eq!(
         runtime.node().nodes_connected(),
-        vec!["runtime_peer@127.0.0.1"],
+        vec![erly_symbols::NodeName::parse("runtime_peer@127.0.0.1").unwrap()],
         "the scheduler drain retains existing peers"
     );
     assert!(
@@ -159,14 +159,19 @@ async fn shutting_down_one_runtime_does_not_disturb_an_isolated_sibling() {
     assert!(matches!(
         runtime_b.service_listener().await,
         Some(InboundListenerEvent::Accepted(ref name))
-            if name == "isolated_peer@127.0.0.1"
+            if name.as_str() == "isolated_peer@127.0.0.1"
     ));
     let _peer = peer.await.expect("peer task does not panic");
     runtime_b.finish_shutdown().await;
 }
 
 fn configured_node(name: &str, epmd_address: SocketAddr) -> DreamNode {
-    DreamNode::with_epmd(name, COOKIE, Arc::new(AtomTable::default()), epmd_address)
-        .expect("valid node configuration")
-        .with_visibility(true)
+    DreamNode::with_epmd(
+        erly_symbols::NodeName::parse(name).unwrap(),
+        COOKIE,
+        Arc::new(AtomTable::default()),
+        epmd_address,
+    )
+    .expect("valid node configuration")
+    .with_visibility(true)
 }

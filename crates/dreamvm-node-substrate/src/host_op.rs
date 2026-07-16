@@ -13,6 +13,8 @@ use dreamvm_messaging::{ProcessEffectError, ReplyScope};
 use dreamvm_term::OffHeapTerm;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
+use crate::LiveNodeIdentity;
+
 /// A trusted host-effect sender that wakes the scheduler after queueing work.
 ///
 /// The underlying channel remains the unbounded `std::sync::mpsc` lane used by
@@ -24,6 +26,7 @@ pub struct HostOpSender {
     tx: std::sync::mpsc::Sender<HostOp>,
     notify: Option<std::sync::Arc<tokio::sync::Notify>>,
     reply_scope: ReplyScope,
+    live_node: LiveNodeIdentity,
 }
 
 /// The scheduler dropped its trusted host-effect receiver.
@@ -44,11 +47,13 @@ impl HostOpSender {
         tx: std::sync::mpsc::Sender<HostOp>,
         notify: std::sync::Arc<tokio::sync::Notify>,
         reply_scope: ReplyScope,
+        live_node: LiveNodeIdentity,
     ) -> Self {
         Self {
             tx,
             notify: Some(notify),
             reply_scope,
+            live_node,
         }
     }
 
@@ -57,10 +62,22 @@ impl HostOpSender {
     /// Background schedulers must use [`Self::new`] so work queued after an
     /// idle transition cannot wait for a polling backstop.
     pub fn without_wake(tx: std::sync::mpsc::Sender<HostOp>) -> Self {
+        Self::without_wake_on_node(
+            tx,
+            NodeName::parse("nonode@nohost").expect("the default node name is valid"),
+        )
+    }
+
+    /// Wrap a channel for a synchronous driver with an explicit node name.
+    ///
+    /// Background schedulers must use [`Self::new`] so work queued after an
+    /// idle transition cannot wait for a polling backstop.
+    pub fn without_wake_on_node(tx: std::sync::mpsc::Sender<HostOp>, live_node: NodeName) -> Self {
         Self {
             tx,
             notify: None,
             reply_scope: ReplyScope::new(),
+            live_node: LiveNodeIdentity::new(live_node),
         }
     }
 
@@ -68,6 +85,12 @@ impl HostOpSender {
     #[doc(hidden)]
     pub fn reply_scope(&self) -> &ReplyScope {
         &self.reply_scope
+    }
+
+    /// The VM's live public node identity.
+    #[doc(hidden)]
+    pub fn live_node(&self) -> NodeName {
+        self.live_node.name()
     }
 
     /// Queue one effect and wake the scheduler when the queue accepted it.
@@ -404,15 +427,13 @@ pub enum SendDest {
     RemotePid(Pid),
     /// A remote registered name.
     RemoteName {
-        /// The remote node name (as the canonical node atom).
-        node: Atom,
+        /// The remote node identity.
+        node: NodeName,
         /// The registered name on that node.
         name: Atom,
     },
     /// A peer process alias (OTP 24+).
     AliasRef {
-        /// The peer node that owns the alias.
-        peer_node: Atom,
         /// The alias reference.
         alias_ref: Ref,
     },

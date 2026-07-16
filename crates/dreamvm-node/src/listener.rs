@@ -1,18 +1,19 @@
 //! Runtime ownership for one inbound distribution handshake task.
 
 use dreamvm_distribution::PeerConnection;
+use erly_symbols::NodeName;
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::{DreamNode, InboundAcceptor, NodeCoordError};
 
-type AcceptResult = Result<(String, PeerConnection), NodeCoordError>;
+type AcceptResult = Result<(NodeName, PeerConnection), NodeCoordError>;
 type AcceptJoin = Result<(InboundAcceptor, AcceptResult), JoinError>;
 
 /// The result of settling a completed inbound handshake task.
 #[derive(Debug)]
 pub enum InboundListenerEvent {
     /// A peer completed the distribution handshake and entered the node's pool.
-    Accepted(String),
+    Accepted(NodeName),
     /// The peer or node operation failed without stopping the listener.
     Rejected(NodeCoordError),
     /// The task panicked or was cancelled outside [`InboundListenerTask`].

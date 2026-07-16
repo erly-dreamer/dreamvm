@@ -81,7 +81,7 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     // Literal IPv4 host so initiator `@host` resolution matches the 127.0.0.1
     // bind (the IPv6 gotcha documented in the C2 acceptor test).
     let mut node = DreamNode::with_epmd(
-        "dream_hub@127.0.0.1",
+        NodeName::parse("dream_hub@127.0.0.1").unwrap(),
         COOKIE,
         Arc::clone(&atom_table),
         epmd_addr,
@@ -117,11 +117,11 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
 
     // Both are in the pool, tagged Inbound.
     assert_eq!(
-        node.peer_direction("peer_in_pub@127.0.0.1"),
+        node.peer_direction(&NodeName::parse("peer_in_pub@127.0.0.1").unwrap()),
         Some(PeerDirection::Inbound)
     );
     assert_eq!(
-        node.peer_direction("peer_in_hidden@127.0.0.1"),
+        node.peer_direction(&NodeName::parse("peer_in_hidden@127.0.0.1").unwrap()),
         Some(PeerDirection::Inbound)
     );
 
@@ -152,13 +152,13 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
             .await
             .expect("erly outbound peer must accept DREAM's dial")
     });
-    node.connect("peer_out@127.0.0.1")
+    node.connect(&NodeName::parse("peer_out@127.0.0.1").unwrap())
         .await
         .expect("DREAM must dial the outbound peer via EPMD");
     let mut peer_out_conn = out_accept.await.expect("outbound accept task");
 
     assert_eq!(
-        node.peer_direction("peer_out@127.0.0.1"),
+        node.peer_direction(&NodeName::parse("peer_out@127.0.0.1").unwrap()),
         Some(PeerDirection::Outbound)
     );
 
@@ -169,9 +169,9 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     assert_eq!(
         all,
         vec![
-            "peer_in_hidden@127.0.0.1".to_string(),
-            "peer_in_pub@127.0.0.1".to_string(),
-            "peer_out@127.0.0.1".to_string(),
+            NodeName::parse("peer_in_hidden@127.0.0.1").unwrap(),
+            NodeName::parse("peer_in_pub@127.0.0.1").unwrap(),
+            NodeName::parse("peer_out@127.0.0.1").unwrap(),
         ],
         "nodes(connected) must list all three peers regardless of direction/visibility"
     );
@@ -182,8 +182,8 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     assert_eq!(
         visible,
         vec![
-            "peer_in_pub@127.0.0.1".to_string(),
-            "peer_out@127.0.0.1".to_string(),
+            NodeName::parse("peer_in_pub@127.0.0.1").unwrap(),
+            NodeName::parse("peer_out@127.0.0.1").unwrap(),
         ],
         "nodes/0 must list exactly the peers that negotiated DFLAG_PUBLISHED"
     );
@@ -258,9 +258,12 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     let _ = peer_in_pub.close().await;
     let _ = peer_in_hidden.close().await;
     let _ = peer_out_conn.close().await;
-    node.disconnect("peer_in_pub@127.0.0.1").await;
-    node.disconnect("peer_in_hidden@127.0.0.1").await;
-    node.disconnect("peer_out@127.0.0.1").await;
+    node.disconnect(&NodeName::parse("peer_in_pub@127.0.0.1").unwrap())
+        .await;
+    node.disconnect(&NodeName::parse("peer_in_hidden@127.0.0.1").unwrap())
+        .await;
+    node.disconnect(&NodeName::parse("peer_out@127.0.0.1").unwrap())
+        .await;
     node.stop_listening();
 }
 

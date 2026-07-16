@@ -91,12 +91,16 @@ use dreamvm_process::{
 };
 use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
 use dreamvm_term::{Pid as DvmPid, ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 
 use harness::{EpmdGuard, epmd_available};
 
 const COOKIE: &str = "monitorteststcookie";
 const NODE_NAMES: [&str; 2] = ["mon1@127.0.0.1", "mon2@127.0.0.1"];
+
+fn node_name(name: &str) -> NodeName {
+    NodeName::parse(name).expect("valid node name")
+}
 
 // ---------------------------------------------------------------------------
 // Shared infrastructure (mirrors tls_mesh.rs's MeshNode pattern)
@@ -106,7 +110,7 @@ struct MonitorNode {
     node: DreamNode,
     proc_table: ProcessTable,
     atoms: Arc<AtomTable>,
-    name: String,
+    name: NodeName,
     // Chunk-3b: inbox sender/receiver for poll_all -> apply_events_to_table pattern.
     dist_tx: dreamvm_resources::DistInboxSender,
     dist_rx: dreamvm_resources::DistInboxReceiver,
@@ -126,7 +130,8 @@ impl MonitorNode {
         let pid_gen = PidGenerator::new(node_atom);
         let proc_table = ProcessTable::with_pid_gen(pid_gen, Arc::clone(&atoms));
         let tls = DistTlsConfig::mutual_auth(cert, key, ca);
-        let mut node = DreamNode::with_epmd(name, COOKIE, Arc::clone(&atoms), epmd_addr)
+        let name = node_name(name);
+        let mut node = DreamNode::with_epmd(name.clone(), COOKIE, Arc::clone(&atoms), epmd_addr)
             .expect("valid node name")
             .with_visibility(true)
             .with_tls(tls);
@@ -138,7 +143,7 @@ impl MonitorNode {
             node,
             proc_table,
             atoms,
-            name: name.to_string(),
+            name,
             dist_tx,
             dist_rx,
         }
@@ -197,7 +202,7 @@ impl MonitorNode {
             apply_events_to_table(self.dist_rx.drain(), &mut self.proc_table, &self.atoms);
         for (peer_node, ref_, target) in outcome.name_monitor_binds {
             self.node
-                .bind_inbound_name_monitor(&peer_node, &ref_, target);
+                .bind_inbound_name_monitor(&node_name(&peer_node), &ref_, target);
         }
     }
 
@@ -266,6 +271,7 @@ async fn send_name_monitor(
     ref_: erly_symbols::Ref,
 ) -> ErlPid {
     let remote_atom: Atom = remote_node.parse().expect("valid remote node atom");
+    let remote_node_name = node_name(remote_node);
     let watched_name: Atom = name.parse().expect("valid registered name atom");
     let placeholder = ErlPid::new(remote_atom, 0, 0, 0);
     let name_idx = origin.atoms.intern(name).expect("intern monitor name");
@@ -286,7 +292,7 @@ async fn send_name_monitor(
         origin
             .node
             .send_monitor_p_named(
-                remote_node,
+                &remote_node_name,
                 watcher,
                 &placeholder,
                 ref_,
@@ -357,7 +363,7 @@ async fn remote_process_exit_delivers_down() {
     // This is what `flush_pending_dist_monitors` calls in the daemon run-loop.
     let sent = n1
         .node
-        .send_monitor_p(NODE_NAMES[1], &watcher, &target, ref_.clone())
+        .send_monitor_p(&node_name(NODE_NAMES[1]), &watcher, &target, ref_.clone())
         .await
         .expect("send_monitor_p must not error");
     assert!(
@@ -454,7 +460,7 @@ async fn demonitor_with_flush_suppresses_down() {
     // Set up the monitor.
     let sent = n1
         .node
-        .send_monitor_p(NODE_NAMES[1], &watcher, &target, ref_.clone())
+        .send_monitor_p(&node_name(NODE_NAMES[1]), &watcher, &target, ref_.clone())
         .await
         .expect("send_monitor_p must not error");
     assert!(
@@ -473,7 +479,7 @@ async fn demonitor_with_flush_suppresses_down() {
     // This sends DOP_DEMONITOR_P to n2 and removes the local_monitors entry on n1.
     let cancelled = n1
         .node
-        .send_demonitor_p(NODE_NAMES[1], &watcher, &target, &ref_)
+        .send_demonitor_p(&node_name(NODE_NAMES[1]), &watcher, &target, &ref_)
         .await
         .expect("send_demonitor_p must not error");
     assert!(
@@ -600,7 +606,7 @@ async fn demonitor_flush_scrubs_already_delivered_remote_down() {
     // so without this mapping the dead-target scrub arm would never run.
     let sent = n1
         .node
-        .send_monitor_p(NODE_NAMES[1], &watcher, &target, ref_.clone())
+        .send_monitor_p(&node_name(NODE_NAMES[1]), &watcher, &target, ref_.clone())
         .await
         .expect("send_monitor_p must not error");
     assert!(
@@ -737,7 +743,7 @@ async fn nodedown_delivers_noconnection_down() {
     // `nodedown_fanout` path reads it from there).
     let sent = n1
         .node
-        .send_monitor_p(NODE_NAMES[1], &watcher, &target, ref_.clone())
+        .send_monitor_p(&node_name(NODE_NAMES[1]), &watcher, &target, ref_.clone())
         .await
         .expect("send_monitor_p must not error");
     assert!(
@@ -1099,7 +1105,12 @@ async fn monitor_nonexistent_pid_delivers_noproc_down() {
     // n2 sends DOP_MONITOR_P to n1 targeting the non-existent pid.
     let sent = n2
         .node
-        .send_monitor_p(NODE_NAMES[0], &watcher, &dead_on_n1, ref_.clone())
+        .send_monitor_p(
+            &node_name(NODE_NAMES[0]),
+            &watcher,
+            &dead_on_n1,
+            ref_.clone(),
+        )
         .await
         .expect("send_monitor_p must not error");
     assert!(
@@ -1122,7 +1133,13 @@ async fn monitor_nonexistent_pid_delivers_noproc_down() {
     let replied = n1
         .node
         // Pid-target monitor: watched_name = None (the watched slot is the pid).
-        .send_monitor_p_exit_noproc(NODE_NAMES[1], &dead_on_n1, &watcher, &ref_, None)
+        .send_monitor_p_exit_noproc(
+            &node_name(NODE_NAMES[1]),
+            &dead_on_n1,
+            &watcher,
+            &ref_,
+            None,
+        )
         .await
         .expect("send_monitor_p_exit_noproc must not error");
     assert!(
@@ -1238,7 +1255,7 @@ async fn pending_dist_monitor_reconnect_race_no_phantom() {
     n1.proc_table
         .pending_dist_monitors
         .push(PendingDistMonitor {
-            target_node: NODE_NAMES[1].to_owned(),
+            target_node: node_name(NODE_NAMES[1]),
             watcher: watcher.clone(),
             target: target.clone(),
             ref_: ref_.clone(),
@@ -1271,7 +1288,7 @@ async fn pending_dist_monitor_reconnect_race_no_phantom() {
     // -----------------------------------------------------------------------
     n1.dist_tx.push(DistEvent::NodeDown {
         is_hidden: false,
-        node: NODE_NAMES[1].to_owned(),
+        node: node_name(NODE_NAMES[1]),
         cause: DistInboxNodeDownCause::ConnectionClosed,
         notify_node_observers: true,
         link_pairs: vec![],
@@ -1391,7 +1408,7 @@ async fn registered_name_monitor_lifecycle_is_ref_owned() {
     assert!(
         n2.node
             .send_monitor_p_exit_noproc(
-                NODE_NAMES[0],
+                &node_name(NODE_NAMES[0]),
                 &absent_placeholder,
                 &absent_watcher,
                 &absent_ref,
@@ -1486,7 +1503,7 @@ async fn registered_name_monitor_lifecycle_is_ref_owned() {
     assert!(
         n1.node
             .send_demonitor_p_named(
-                NODE_NAMES[1],
+                &node_name(NODE_NAMES[1]),
                 &moving_watcher,
                 &moving_placeholder,
                 &moving_ref,

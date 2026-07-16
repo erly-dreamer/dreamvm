@@ -65,6 +65,13 @@ pub async fn dist_tls_handshake_ok(
             return false;
         }
     };
+    let peer_name = match erly_symbols::NodeName::parse(peer_node) {
+        Ok(name) => name,
+        Err(e) => {
+            eprintln!("dist_tls_handshake_ok: invalid peer node {peer_node:?}: {e}");
+            return false;
+        }
+    };
 
     // The daemon's accept loop budgets a short window per tick for the whole
     // handshake, so a single dial may race the window. Retry a few times before
@@ -73,7 +80,7 @@ pub async fn dist_tls_handshake_ok(
     // genuine crash.
     let attempt = async {
         for i in 0..8u32 {
-            match client.connect_peer(peer_node).await {
+            match client.connect_peer(&peer_name).await {
                 Ok(peer) => {
                     let _ = peer.conn.close().await;
                     return true;

@@ -928,7 +928,7 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
     let peer = "n2@127.0.0.1";
     subject.sched.apply_dist_events(vec![DistEvent::NodeUp {
         is_hidden: false,
-        node: peer.to_string(),
+        node: erly_symbols::NodeName::parse(peer).unwrap(),
         connection_id: None,
     }]);
     // Fold the delivered mailbox message into the dist_ac sink (the harness's
@@ -970,7 +970,7 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
     // is the `{nodedown, Node}` subscriber message alone.
     subject.sched.apply_dist_events(vec![DistEvent::NodeDown {
         is_hidden: false,
-        node: peer.to_string(),
+        node: erly_symbols::NodeName::parse(peer).unwrap(),
         cause: DistInboxNodeDownCause::ConnectionClosed,
         notify_node_observers: true,
         link_pairs: Vec::new(),

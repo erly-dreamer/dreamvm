@@ -34,24 +34,24 @@ pub struct DistributionRuntime {
     worker_ops_tx: mpsc::Sender<WorkerDistOp>,
     worker_ops_rx: mpsc::Receiver<WorkerDistOp>,
     coordinator_notify: Option<Arc<tokio::sync::Notify>>,
-    worker_node_alias: Option<erly_symbols::Atom>,
+    worker_node_name: Option<erly_symbols::NodeName>,
 }
 
 struct DistributionWorkerRuntime {
     ops: mpsc::Sender<WorkerDistOp>,
     coordinator_notify: Option<Arc<tokio::sync::Notify>>,
-    node_alias: Option<erly_symbols::Atom>,
+    node_name: Option<erly_symbols::NodeName>,
     identity_installed: bool,
 }
 
 enum DistributionControlRequest {
     Connect {
-        peer: String,
+        peer: erly_symbols::NodeName,
         timeout: Duration,
         reply: std::sync::mpsc::SyncSender<Result<(), DistributionControlError>>,
     },
     ConnectedNodes {
-        reply: std::sync::mpsc::SyncSender<Vec<String>>,
+        reply: std::sync::mpsc::SyncSender<Vec<erly_symbols::NodeName>>,
     },
 }
 
@@ -69,13 +69,13 @@ pub(crate) enum DistributionControlError {
 impl DistributionControl {
     pub(crate) fn connect(
         &self,
-        peer: &str,
+        peer: &erly_symbols::NodeName,
         timeout: Duration,
     ) -> Result<(), DistributionControlError> {
         let (reply, result) = std::sync::mpsc::sync_channel(1);
         self.sender
             .send(DistributionControlRequest::Connect {
-                peer: peer.to_owned(),
+                peer: peer.clone(),
                 timeout,
                 reply,
             })
@@ -93,7 +93,7 @@ impl DistributionControl {
     pub(crate) fn connected_nodes(
         &self,
         timeout: Duration,
-    ) -> Result<Vec<String>, DistributionControlError> {
+    ) -> Result<Vec<erly_symbols::NodeName>, DistributionControlError> {
         let (reply, result) = std::sync::mpsc::sync_channel(1);
         self.sender
             .send(DistributionControlRequest::ConnectedNodes { reply })
@@ -123,7 +123,7 @@ impl DistributionRuntime {
             worker_ops_tx,
             worker_ops_rx,
             coordinator_notify: None,
-            worker_node_alias: None,
+            worker_node_name: None,
         }
     }
 
@@ -138,8 +138,8 @@ impl DistributionRuntime {
 
     /// Publish the static node identity which sibling process tables inherit
     /// when their service instances begin driving.
-    pub(crate) fn set_worker_node_alias(&mut self, node: erly_symbols::Atom) {
-        self.worker_node_alias = Some(node);
+    pub(crate) fn set_worker_node_name(&mut self, node: erly_symbols::NodeName) {
+        self.worker_node_name = Some(node);
     }
 
     pub(crate) fn enable_control(&mut self) -> DistributionControl {
@@ -239,7 +239,7 @@ impl SchedulerRuntimeService for DistributionRuntime {
         Some(Box::new(DistributionWorkerRuntime {
             ops: self.worker_ops_tx.clone(),
             coordinator_notify: self.coordinator_notify.clone(),
-            node_alias: self.worker_node_alias.clone(),
+            node_name: self.worker_node_name.clone(),
             identity_installed: false,
         }))
     }
@@ -307,7 +307,9 @@ impl DistributionRuntime {
         }
     }
 
-    async fn drive_control(&mut self) -> Vec<std::sync::mpsc::SyncSender<Vec<String>>> {
+    async fn drive_control(
+        &mut self,
+    ) -> Vec<std::sync::mpsc::SyncSender<Vec<erly_symbols::NodeName>>> {
         let mut peer_queries = Vec::new();
         let Some(control) = self.control.as_mut() else {
             return peer_queries;
@@ -337,11 +339,11 @@ impl DistributionRuntime {
 impl DistributionWorkerRuntime {
     fn publish_ops(&mut self, scheduler: &mut Scheduler) {
         if !self.identity_installed {
-            if let Some(node) = &self.node_alias {
+            if let Some(node) = &self.node_name {
                 scheduler.assign_live_node(node.clone());
-                scheduler
-                    .process_table_mut()
-                    .set_wire_node_alias(node.clone());
+                let node_atom = erly_symbols::Atom::from_utf8(node.as_str().as_bytes())
+                    .expect("a validated node name always fits in a BEAM atom");
+                scheduler.process_table_mut().set_wire_node_alias(node_atom);
             }
             self.identity_installed = true;
         }
@@ -416,7 +418,7 @@ mod tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_process::{ExitReason, PendingDistMonitor, SpawnOpts};
     use dreamvm_sched::Scheduler;
-    use erly_symbols::{Atom, Pid, Ref};
+    use erly_symbols::{Atom, NodeName, Pid, Ref};
 
     use super::DistributionWorkerRuntime;
     use crate::driver::WorkerDistOp;
@@ -442,7 +444,7 @@ mod tests {
             .process_table_mut()
             .pending_dist_monitors
             .push(PendingDistMonitor {
-                target_node: target.node().as_str().to_owned(),
+                target_node: NodeName::parse(target.node().as_str()).unwrap(),
                 watcher: watcher.clone(),
                 target: target.clone(),
                 ref_: ref_.clone(),
@@ -453,7 +455,7 @@ mod tests {
         let mut worker = DistributionWorkerRuntime {
             ops,
             coordinator_notify: None,
-            node_alias: Some(Atom::known("dream@host")),
+            node_name: Some(NodeName::parse("dream@host").unwrap()),
             identity_installed: true,
         };
         worker.publish_ops(&mut scheduler);

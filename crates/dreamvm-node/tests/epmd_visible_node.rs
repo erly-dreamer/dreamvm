@@ -52,9 +52,14 @@ async fn listen_registers_visible_node_and_stop_deregisters() {
     let node_name = "dream_node_c2@localhost";
     let short_name = "dream_node_c2";
 
-    let mut node = DreamNode::with_epmd(node_name, COOKIE, atom_table, daemon.addr())
-        .expect("valid node name")
-        .with_visibility(true);
+    let mut node = DreamNode::with_epmd(
+        NodeName::parse(node_name).unwrap(),
+        COOKIE,
+        atom_table,
+        daemon.addr(),
+    )
+    .expect("valid node name")
+    .with_visibility(true);
     assert!(
         node.is_published(),
         "with_visibility(true) must set published"
@@ -111,9 +116,14 @@ async fn peer_discovers_and_node_accepts() {
     // acceptor's `127.0.0.1` bind (see the distribution test for the IPv6 gotcha).
     let node_name = "dream_node_acc@127.0.0.1";
 
-    let mut node = DreamNode::with_epmd(node_name, COOKIE, atom_table, daemon.addr())
-        .expect("valid node name")
-        .with_visibility(true);
+    let mut node = DreamNode::with_epmd(
+        NodeName::parse(node_name).unwrap(),
+        COOKIE,
+        atom_table,
+        daemon.addr(),
+    )
+    .expect("valid node name")
+    .with_visibility(true);
     node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
         .expect("listen must succeed");
@@ -135,7 +145,7 @@ async fn peer_discovers_and_node_accepts() {
         .accept_one()
         .await
         .expect("coordinator accept_one must complete the handshake");
-    assert_eq!(node_key, "peer_node_c2@127.0.0.1");
+    assert_eq!(node_key.as_str(), "peer_node_c2@127.0.0.1");
 
     let peer_conn = initiator.await.expect("initiator task must not panic");
     let _ = peer_conn.close().await;
@@ -161,9 +171,14 @@ async fn listen_adopts_epmd_creation_observed_by_peer() {
     let atom_table = Arc::new(AtomTable::default());
     let node_name = "dream_node_c4b@127.0.0.1";
 
-    let mut node = DreamNode::with_epmd(node_name, COOKIE, atom_table, daemon.addr())
-        .expect("valid node name")
-        .with_visibility(true);
+    let mut node = DreamNode::with_epmd(
+        NodeName::parse(node_name).unwrap(),
+        COOKIE,
+        atom_table,
+        daemon.addr(),
+    )
+    .expect("valid node name")
+    .with_visibility(true);
 
     // Before listen: a non-distributed node reports creation 0 (OTP's
     // nonode@nohost convention).
@@ -207,7 +222,7 @@ async fn listen_adopts_epmd_creation_observed_by_peer() {
         .accept_one()
         .await
         .expect("coordinator accept_one must complete the handshake");
-    assert_eq!(node_key, "peer_node_c4b@127.0.0.1");
+    assert_eq!(node_key.as_str(), "peer_node_c4b@127.0.0.1");
 
     let peer_conn = initiator.await.expect("initiator task must not panic");
     assert_eq!(

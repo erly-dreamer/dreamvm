@@ -683,7 +683,7 @@ fn distributed_spawn_reply_state_follows_requester_migration() {
             &requester,
             request_ref.clone(),
             DistSpawnReplyState {
-                peer_node: "connection-key@host".to_owned(),
+                peer_node: erly_symbols::NodeName::parse("connection-key@host").unwrap(),
                 reply_tag: off(custom_tag),
                 no_smsg: false,
                 no_emsg: false,
@@ -754,7 +754,8 @@ fn distributed_spawn_reply_state_follows_requester_migration() {
         dreamvm_process::DistSpawnLinkOutcome::Bind
     ));
     assert_eq!(
-        pending[0].peer_node, "connection-key@host",
+        pending[0].peer_node.as_str(),
+        "connection-key@host",
         "connection binding uses the request's peer key, not the child pid's node"
     );
 }
@@ -779,7 +780,7 @@ fn distributed_spawn_reply_cannot_add_unrequested_relationships() {
             &requester,
             request_ref.clone(),
             DistSpawnReplyState {
-                peer_node: "peer@host".to_owned(),
+                peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
                 reply_tag: off(reply_tag),
                 no_smsg: false,
                 no_emsg: false,
@@ -854,7 +855,7 @@ fn distributed_spawn_abandonment_follows_requester_migration() {
         requester.clone(),
         request_ref.clone(),
         dreamvm_process::DistSpawnCleanupState {
-            peer_node: "peer@host".to_owned(),
+            peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
             link: true,
             monitor: true,
             abandoned: true,
@@ -942,7 +943,7 @@ fn distributed_spawn_cleanup_survives_migrated_requester_exit() {
             &requester,
             request_ref.clone(),
             DistSpawnReplyState {
-                peer_node: "peer@host".to_owned(),
+                peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
                 reply_tag: off(reply_tag),
                 no_smsg: false,
                 no_emsg: false,

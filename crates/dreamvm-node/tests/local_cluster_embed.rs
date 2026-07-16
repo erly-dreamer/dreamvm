@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use dreamvm_host_runtime::{BeamBootStage, BootError, ShutdownOutcome, VmConfig};
 use dreamvm_node::{EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterStartError};
-use erly_symbols::Atom;
+use erly_symbols::{Atom, NodeName};
 
 const COOKIE: &str = "local_cluster_embed_cookie";
 
@@ -26,14 +26,18 @@ fn member_config(fixture: &FixtureLibrary) -> VmConfig {
     VmConfig::new().library_dir(fixture.root())
 }
 
+fn node_name(name: &str) -> NodeName {
+    NodeName::parse(name).expect("valid node name")
+}
+
 #[test]
 fn local_cluster_config_debug_redacts_cookie() {
     let secret = "cluster-debug-output-must-not-contain-this-cookie";
     let debug = format!(
         "{:?}",
         LocalClusterConfig::new(secret)
-            .node("debug_alpha@127.0.0.1", VmConfig::new())
-            .node("debug_beta@127.0.0.1", VmConfig::new())
+            .node(node_name("debug_alpha@127.0.0.1"), VmConfig::new())
+            .node(node_name("debug_beta@127.0.0.1"), VmConfig::new())
     );
 
     assert!(
@@ -48,7 +52,7 @@ fn local_cluster_config_debug_redacts_cookie() {
 
 fn connected_nodes(cluster: &LocalCluster, member: &str) -> Vec<String> {
     let mut nodes = cluster
-        .node(member)
+        .node(&node_name(member))
         .expect("cluster member exists")
         .eval_blocking::<Vec<Atom>, i64>(
             "named_boot_probe",
@@ -70,9 +74,9 @@ fn owned_three_node_cluster_is_a_full_mesh_with_isolated_vm_state() -> Result<()
     let fixture = FixtureLibrary::named_boot_probe();
     let cluster = LocalCluster::start_blocking(
         LocalClusterConfig::new(COOKIE)
-            .node("alpha@127.0.0.1", member_config(&fixture))
-            .node("beta@127.0.0.1", member_config(&fixture))
-            .node("gamma@127.0.0.1", member_config(&fixture)),
+            .node(node_name("alpha@127.0.0.1"), member_config(&fixture))
+            .node(node_name("beta@127.0.0.1"), member_config(&fixture))
+            .node(node_name("gamma@127.0.0.1"), member_config(&fixture)),
     )?;
     assert_eq!(
         cluster.epmd_ownership(),
@@ -95,7 +99,7 @@ fn owned_three_node_cluster_is_a_full_mesh_with_isolated_vm_state() -> Result<()
     for name in ["alpha@127.0.0.1", "beta@127.0.0.1", "gamma@127.0.0.1"] {
         assert_eq!(
             cluster
-                .node(name)
+                .node(&node_name(name))
                 .expect("cluster member exists")
                 .name()
                 .as_str(),
@@ -103,7 +107,7 @@ fn owned_three_node_cluster_is_a_full_mesh_with_isolated_vm_state() -> Result<()
         );
         let (observed, alive, cookie, creation, net_kernel): (Atom, bool, Atom, i64, bool) =
             cluster
-                .node(name)
+                .node(&node_name(name))
                 .expect("cluster member exists")
                 .eval_blocking(
                     "named_boot_probe",
@@ -118,8 +122,12 @@ fn owned_three_node_cluster_is_a_full_mesh_with_isolated_vm_state() -> Result<()
         assert!(net_kernel);
     }
 
-    let alpha = cluster.node("alpha@127.0.0.1").expect("alpha exists");
-    let beta = cluster.node("beta@127.0.0.1").expect("beta exists");
+    let alpha = cluster
+        .node(&node_name("alpha@127.0.0.1"))
+        .expect("alpha exists");
+    let beta = cluster
+        .node(&node_name("beta@127.0.0.1"))
+        .expect("beta exists");
     let _: Atom = alpha.eval_blocking(
         "named_boot_probe",
         "put_state",
@@ -156,9 +164,9 @@ fn owned_three_node_cluster_is_a_full_mesh_with_isolated_vm_state() -> Result<()
     assert_eq!(
         outcomes,
         vec![
-            ("alpha@127.0.0.1".to_owned(), ShutdownOutcome::Drained),
-            ("beta@127.0.0.1".to_owned(), ShutdownOutcome::Drained),
-            ("gamma@127.0.0.1".to_owned(), ShutdownOutcome::Drained),
+            (node_name("alpha@127.0.0.1"), ShutdownOutcome::Drained),
+            (node_name("beta@127.0.0.1"), ShutdownOutcome::Drained),
+            (node_name("gamma@127.0.0.1"), ShutdownOutcome::Drained),
         ]
     );
     TcpListener::bind(epmd).expect("cluster shutdown released its private EPMD");
@@ -176,8 +184,8 @@ fn cluster_can_borrow_a_runtime_without_owning_its_shutdown() -> Result<(), Box<
     let cluster = runtime.block_on(LocalCluster::start(
         LocalClusterConfig::new(COOKIE)
             .tokio_handle(runtime.handle().clone())
-            .node("lent_alpha@127.0.0.1", member_config(&fixture))
-            .node("lent_beta@127.0.0.1", member_config(&fixture)),
+            .node(node_name("lent_alpha@127.0.0.1"), member_config(&fixture))
+            .node(node_name("lent_beta@127.0.0.1"), member_config(&fixture)),
     ))?;
 
     assert_eq!(
@@ -205,9 +213,9 @@ fn partial_node_boot_failure_rolls_back_vms_and_shared_epmd() {
     let error = LocalCluster::start_blocking(
         LocalClusterConfig::new(COOKIE)
             .epmd(EpmdStrategy::Embedded, epmd)
-            .node("rollback_alpha@127.0.0.1", VmConfig::new())
+            .node(node_name("rollback_alpha@127.0.0.1"), VmConfig::new())
             .node(
-                "rollback_beta@127.0.0.1",
+                node_name("rollback_beta@127.0.0.1"),
                 VmConfig::new().start_application("missing_application"),
             ),
     )
@@ -218,7 +226,7 @@ fn partial_node_boot_failure_rolls_back_vms_and_shared_epmd() {
         LocalClusterStartError::NodeBoot {
             node,
             source: BootError::Beam(source),
-        } if node == "rollback_beta@127.0.0.1"
+        } if node == node_name("rollback_beta@127.0.0.1")
             && source.stage() == BeamBootStage::KernelApplication
     ));
     TcpListener::bind(epmd).expect("rollback released the cluster-owned EPMD");
@@ -234,17 +242,11 @@ fn membership_validation_fails_before_runtime_acquisition() {
     assert!(matches!(
         LocalCluster::start_blocking(
             LocalClusterConfig::new(COOKIE)
-                .node("duplicate@127.0.0.1", VmConfig::new())
-                .node("duplicate@127.0.0.1", VmConfig::new())
+                .node(node_name("duplicate@127.0.0.1"), VmConfig::new())
+                .node(node_name("duplicate@127.0.0.1"), VmConfig::new())
         ),
         Err(LocalClusterStartError::DuplicateNode { node })
-            if node == "duplicate@127.0.0.1"
-    ));
-    assert!(matches!(
-        LocalCluster::start_blocking(
-            LocalClusterConfig::new(COOKIE).node("missing-host", VmConfig::new())
-        ),
-        Err(LocalClusterStartError::InvalidNodeName { name, .. }) if name == "missing-host"
+            if node == node_name("duplicate@127.0.0.1")
     ));
 }
 

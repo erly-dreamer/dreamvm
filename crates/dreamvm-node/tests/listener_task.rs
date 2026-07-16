@@ -48,9 +48,12 @@ async fn listener_task_accepts_and_registers_a_real_peer() {
     assert!(matches!(
         event,
         InboundListenerEvent::Accepted(ref name)
-            if name == "listener_peer@127.0.0.1"
+            if name.as_str() == "listener_peer@127.0.0.1"
     ));
-    assert_eq!(node.nodes_connected(), vec!["listener_peer@127.0.0.1"]);
+    assert_eq!(
+        node.nodes_connected(),
+        vec![erly_symbols::NodeName::parse("listener_peer@127.0.0.1").unwrap()]
+    );
 
     let _peer = peer.await.expect("peer task does not panic");
     assert!(
@@ -107,7 +110,7 @@ async fn stopping_the_node_while_accepting_does_not_restore_the_listener() {
 
 fn fixed_port_node(name: &str, port: u16) -> DreamNode {
     DreamNode::with_epmd(
-        name,
+        erly_symbols::NodeName::parse(name).unwrap(),
         COOKIE,
         Arc::new(AtomTable::default()),
         SocketAddr::from((Ipv4Addr::LOCALHOST, 9)),

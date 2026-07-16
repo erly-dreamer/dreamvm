@@ -26,7 +26,7 @@ use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_sched::Scheduler;
 #[cfg(feature = "beam")]
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Term};
-use erly_symbols::Atom;
+use erly_symbols::{Atom, NodeName};
 
 #[cfg(feature = "beam")]
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
@@ -244,9 +244,14 @@ fn fiber_name_on_node_send_and_call_use_the_registered_process() {
     let caller = ProcessSpec::fiber(move |fib| {
         // Acknowledge startup before the body parks in its outbound call.
         let _ = fib.try_recv::<u8>();
-        let destination = (atom("named_fiber_server"), atom(NODE));
+        let destination = (
+            atom("named_fiber_server"),
+            NodeName::parse(NODE).expect("valid node name"),
+        );
         fib.send(destination.clone(), AddReq { a: 10, b: 11 })
             .expect("the local {Name, Node} send routes");
+        fib.send_after(destination.clone(), Duration::ZERO, AddReq { a: 14, b: 16 })
+            .expect("the local {Name, Node} timer routes through the live node identity");
         let reply = fib
             .call(
                 destination,
@@ -261,11 +266,16 @@ fn fiber_name_on_node_send_and_call_use_the_registered_process() {
     node.spawn_process_blocking(caller)
         .expect("spawn tuple-address caller");
 
-    assert_eq!(
-        info_rx.recv_timeout(Duration::from_secs(5)),
-        Ok(21),
-        "the tuple-addressed send reaches the registered process"
-    );
+    let mut infos = vec![
+        info_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("tuple-addressed send reaches the registered process"),
+        info_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("tuple-addressed timer reaches the registered process"),
+    ];
+    infos.sort_unstable();
+    assert_eq!(infos, vec![21, 30]);
     assert_eq!(
         reply_rx.recv_timeout(Duration::from_secs(5)),
         Ok(42),

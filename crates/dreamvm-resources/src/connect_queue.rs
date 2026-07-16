@@ -29,6 +29,7 @@
 //! crate `tokio`-free (the deliberate layer-5 discipline -- see `dist_inbox`),
 //! while letting each producer correlate the result however it must.
 
+use erly_symbols::NodeName;
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,7 +65,7 @@ pub type ConnectReply = Box<dyn FnOnce(bool) + Send>;
 /// reply (the monitor/send it rides reports the result), so `reply` is `None`.
 pub struct ConnectReq {
     /// The peer node name to dial (`name@host`).
-    pub node: String,
+    pub node: NodeName,
     /// The reply callback for `net_kernel:connect_node/1`, or `None` for an
     /// auto-connect (no synchronous caller waiting on the bool).
     pub reply: Option<ConnectReply>,
@@ -79,7 +80,7 @@ pub struct ConnectReq {
 /// VM's requests.
 pub struct ConnectState {
     queue: Mutex<Vec<ConnectReq>>,
-    pending_nodes: Mutex<HashSet<String>>,
+    pending_nodes: Mutex<HashSet<NodeName>>,
     dropped: AtomicU64,
 }
 
@@ -174,9 +175,9 @@ impl ConnectState {
     /// Mark an auto-connect to `node` pending. Returns `true` if it was newly
     /// inserted (the caller should enqueue the dial), `false` if one is already in
     /// flight (dedupe) or the lock is poisoned.
-    pub fn mark_pending(&self, node: &str) -> bool {
+    pub fn mark_pending(&self, node: &NodeName) -> bool {
         if let Ok(mut pending) = self.pending_nodes.lock() {
-            pending.insert(node.to_owned())
+            pending.insert(node.clone())
         } else {
             false
         }
@@ -184,7 +185,7 @@ impl ConnectState {
 
     /// Whether an auto-connect to `node` is currently in flight (the node is in the
     /// pending set). Drives `erlang:send/3 [noconnect]`'s buffer-vs-drop decision.
-    pub fn is_pending(&self, node: &str) -> bool {
+    pub fn is_pending(&self, node: &NodeName) -> bool {
         self.pending_nodes
             .lock()
             .map(|s| s.contains(node))
@@ -193,7 +194,7 @@ impl ConnectState {
 
     /// Clear `node` from the pending-auto-connect set (the daemon calls this once a
     /// dial resolves, success or failure).
-    pub fn clear_pending(&self, node: &str) {
+    pub fn clear_pending(&self, node: &NodeName) {
         if let Ok(mut pending) = self.pending_nodes.lock() {
             pending.remove(node);
         }
@@ -206,20 +207,24 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    fn node_name(name: &str) -> NodeName {
+        NodeName::parse(name).unwrap()
+    }
+
     #[test]
     fn independent_states_can_queue_the_same_peer_without_cross_drain() {
         let a = ConnectState::new();
         let b = ConnectState::new();
-        let peer = "same-peer@host";
+        let peer = node_name("same-peer@host");
 
-        assert!(a.mark_pending(peer));
-        assert!(b.mark_pending(peer));
+        assert!(a.mark_pending(&peer));
+        assert!(b.mark_pending(&peer));
         a.push(ConnectReq {
-            node: peer.to_owned(),
+            node: peer.clone(),
             reply: None,
         });
         b.push(ConnectReq {
-            node: peer.to_owned(),
+            node: peer.clone(),
             reply: None,
         });
 
@@ -228,7 +233,7 @@ mod tests {
         assert_eq!(drained_a[0].node, peer);
         assert_eq!(a.depth(), 0);
         assert_eq!(b.depth(), 1, "draining A must not consume B's request");
-        assert!(b.is_pending(peer), "A's drain must not resolve B's peer");
+        assert!(b.is_pending(&peer), "A's drain must not resolve B's peer");
     }
 
     #[test]
@@ -241,7 +246,7 @@ mod tests {
         for (state, fired) in [(&a, &fired_a), (&b, &fired_b)] {
             let fired = Arc::clone(fired);
             state.push(ConnectReq {
-                node: "same-peer@host".to_owned(),
+                node: node_name("same-peer@host"),
                 reply: Some(Box::new(move |_| fired.store(true, Ordering::SeqCst))),
             });
         }
@@ -259,7 +264,7 @@ mod tests {
         let answered = Arc::new(AtomicBool::new(false));
         let a = Arc::clone(&answered);
         state.push(ConnectReq {
-            node: "drainme@host".to_owned(),
+            node: node_name("drainme@host"),
             reply: Some(Box::new(move |connected| {
                 a.store(connected, Ordering::SeqCst)
             })),
@@ -268,12 +273,15 @@ mod tests {
         let drained = state.drain();
         let mine: Vec<_> = drained
             .into_iter()
-            .filter(|r| r.node == "drainme@host")
+            .filter(|r| r.node.as_str() == "drainme@host")
             .collect();
         assert_eq!(mine.len(), 1, "the pushed request must drain exactly once");
         // A second drain is empty for our node (mem::take cleared it).
         assert!(
-            !state.drain().iter().any(|r| r.node == "drainme@host"),
+            !state
+                .drain()
+                .iter()
+                .any(|r| r.node.as_str() == "drainme@host"),
             "drain must consume the queue"
         );
 
@@ -288,20 +296,23 @@ mod tests {
     #[test]
     fn mark_pending_dedupes_until_cleared() {
         let state = ConnectState::new();
-        let node = "dedupe_unique_node@host";
-        assert!(state.mark_pending(node), "first mark is newly inserted");
-        assert!(state.is_pending(node), "node is now pending");
+        let node = node_name("dedupe_unique_node@host");
+        assert!(state.mark_pending(&node), "first mark is newly inserted");
+        assert!(state.is_pending(&node), "node is now pending");
         assert!(
-            !state.mark_pending(node),
+            !state.mark_pending(&node),
             "second mark while pending dedupes to false"
         );
-        state.clear_pending(node);
-        assert!(!state.is_pending(node), "cleared node is no longer pending");
+        state.clear_pending(&node);
         assert!(
-            state.mark_pending(node),
+            !state.is_pending(&node),
+            "cleared node is no longer pending"
+        );
+        assert!(
+            state.mark_pending(&node),
             "after clear, a fresh mark inserts again"
         );
-        state.clear_pending(node);
+        state.clear_pending(&node);
     }
 
     /// A reply closure captures this guard; its `Drop` counts how many reply
@@ -331,7 +342,7 @@ mod tests {
         for i in 0..(CONNECT_QUEUE_CAP + OVERFLOW) {
             let guard = DropCounter(Arc::clone(&released));
             state.push(ConnectReq {
-                node: format!("flood-{i}@host"),
+                node: node_name(&format!("flood-{i}@host")),
                 // The closure captures `guard`; dropping the closure drops it.
                 reply: Some(Box::new(move |_connected| {
                     let _keep = &guard;
@@ -386,28 +397,28 @@ mod tests {
         // Fill the queue to the cap with reply-bearing fillers.
         for i in 0..CONNECT_QUEUE_CAP {
             state.push(ConnectReq {
-                node: format!("filler-{i}@host"),
+                node: node_name(&format!("filler-{i}@host")),
                 reply: Some(Box::new(|_| {})),
             });
         }
 
         // Mirror `enqueue_auto_connect`: mark pending, then enqueue a reply-less
         // request. It is rejected (queue full) and must clear its own mark.
-        let node = "auto_drop_unique@host";
+        let node = node_name("auto_drop_unique@host");
         assert!(
-            state.mark_pending(node),
+            state.mark_pending(&node),
             "auto-connect marks the node pending"
         );
         state.push(ConnectReq {
-            node: node.to_owned(),
+            node: node.clone(),
             reply: None,
         });
         assert!(
-            !state.is_pending(node),
+            !state.is_pending(&node),
             "a dropped auto-connect must clear its pending mark so it can re-trigger"
         );
 
         let _ = state.drain();
-        state.clear_pending(node);
+        state.clear_pending(&node);
     }
 }

@@ -237,12 +237,13 @@ pub(crate) fn fresh_process_ref(node: &Atom) -> ErlRef {
 
 pub(crate) fn timer_dest_to_term(
     from: &ErlPid,
+    live_node: &NodeName,
     dest: impl IntoDest,
 ) -> Result<Term, ProcessEffectError> {
     match dest.into_dest() {
         Dest::Pid(pid) if pid.node() == from.node() => Ok(Term::pid(DreamPid::new(pid))),
         Dest::Name(name) => Ok(Term::atom(name)),
-        Dest::NameOnNode(name, node) if &node == from.node() => Ok(Term::atom(name)),
+        Dest::NameOnNode(name, node) if &node == live_node => Ok(Term::atom(name)),
         Dest::Pid(_) | Dest::NameOnNode(..) => Err(ProcessEffectError::RemoteUnsupported),
         Dest::Global(_) | Dest::Via(..) => Err(ProcessEffectError::UnroutableDestination),
     }
@@ -802,7 +803,7 @@ pub(crate) fn send_from_process_home(
         Dest::Pid(pid) if pid.node() == from.node() => SendDest::LocalPid(pid),
         Dest::Pid(pid) => SendDest::RemotePid(pid),
         Dest::Name(name) => SendDest::LocalName(name),
-        Dest::NameOnNode(name, node) if &node == from.node() => SendDest::LocalName(name),
+        Dest::NameOnNode(name, node) if node == host_op_tx.live_node() => SendDest::LocalName(name),
         Dest::NameOnNode(name, node) => SendDest::RemoteName { node, name },
         Dest::Global(_) | Dest::Via(..) => {
             return Err(ProcessEffectError::UnroutableDestination);
@@ -837,10 +838,7 @@ fn reply_from_process_home(
             if alias_ref.node() == from.node() {
                 SendDest::LocalAliasRef { alias_ref }
             } else {
-                SendDest::AliasRef {
-                    peer_node: alias_ref.node().clone(),
-                    alias_ref,
-                }
+                SendDest::AliasRef { alias_ref }
             }
         }
     };
@@ -955,7 +953,11 @@ impl AsyncCtx {
         msg: impl Encode,
         wrapped: bool,
     ) -> Result<ErlRef, ProcessEffectError> {
-        let dest = OffHeapTerm::detach(&timer_dest_to_term(&self.pid, dest)?);
+        let dest = OffHeapTerm::detach(&timer_dest_to_term(
+            &self.pid,
+            &self.host_op_tx.live_node(),
+            dest,
+        )?);
         let reference = fresh_process_ref(self.pid.node());
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
@@ -1354,7 +1356,7 @@ impl ThreadCtx {
         msg: impl Encode,
         wrapped: bool,
     ) -> Result<ErlRef, ProcessEffectError> {
-        let dest = timer_dest_to_term(&self.pid, dest)?;
+        let dest = timer_dest_to_term(&self.pid, &self.host_op_tx.live_node(), dest)?;
         let reference = fresh_process_ref(self.pid.node());
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx

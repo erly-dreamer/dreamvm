@@ -20,7 +20,7 @@ use dreamvm_node_substrate::{DreamSubstrateTx, HostOp, HostOpSender, SendDest, S
 use dreamvm_process::PidGenerator;
 use dreamvm_term::{OffHeapTerm, Term as DreamTerm, next_ref_counter, ref_counter_words};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Pid, Pid as ErlPid, Ref};
+use erly_symbols::{Pid, Pid as ErlPid, Ref};
 
 pub use erly_genserver_core::{
     CastReply, ContinueReply, InfoReply, SysReply, SystemMessage, Timeout,
@@ -117,7 +117,7 @@ impl<'a> Context<'a> {
     /// the message cannot be represented by DREAM, or
     /// [`EffectError::VmStopped`] after the VM closes its effect lane.
     pub fn send(&mut self, destination: EtfTerm, message: EtfTerm) -> Result<(), EffectError> {
-        let dest = send_destination(&destination, self.service_pid.node())
+        let dest = send_destination(&destination, &self.host_op_tx.live_node())
             .ok_or_else(|| EffectError::InvalidDestination(destination.clone()))?;
         let message = dreamvm_etf::etf_to_dream(&message, self.atom_table)
             .map_err(|error| EffectError::TermConversion(error.into()))?;
@@ -233,7 +233,7 @@ impl<'a> Context<'a> {
         message: EtfTerm,
         wrapped: bool,
     ) -> Result<Ref, EffectError> {
-        let dest = timer_destination(&destination, self.service_pid.node())
+        let dest = timer_destination(&destination, &self.host_op_tx.live_node())
             .ok_or_else(|| EffectError::InvalidTimerDestination(destination.clone()))?;
         let message = dreamvm_etf::etf_to_dream(&message, self.atom_table)
             .map_err(|error| EffectError::TermConversion(error.into()))?;
@@ -279,16 +279,22 @@ pub enum EffectError {
     VmStopped,
 }
 
-fn send_destination(destination: &EtfTerm, local_node: &Atom) -> Option<SendDest> {
+fn send_destination(
+    destination: &EtfTerm,
+    local_node: &erly_symbols::NodeName,
+) -> Option<SendDest> {
     match destination {
-        EtfTerm::Pid(pid) if pid.node() == local_node => Some(SendDest::LocalPid(pid.clone())),
+        EtfTerm::Pid(pid) if pid.node().as_str() == local_node.as_str() => {
+            Some(SendDest::LocalPid(pid.clone()))
+        }
         EtfTerm::Pid(pid) => Some(SendDest::RemotePid(pid.clone())),
         EtfTerm::Atom(name) => Some(SendDest::LocalName(name.clone())),
         EtfTerm::Tuple(elements) if elements.len() == 2 => {
             let (EtfTerm::Atom(name), EtfTerm::Atom(node)) = (&elements[0], &elements[1]) else {
                 return None;
             };
-            if node == local_node {
+            let node = erly_symbols::NodeName::parse(node.as_str()).ok()?;
+            if &node == local_node {
                 Some(SendDest::LocalName(name.clone()))
             } else {
                 Some(SendDest::RemoteName {
@@ -301,9 +307,12 @@ fn send_destination(destination: &EtfTerm, local_node: &Atom) -> Option<SendDest
     }
 }
 
-fn timer_destination(destination: &EtfTerm, local_node: &Atom) -> Option<DreamTerm> {
+fn timer_destination(
+    destination: &EtfTerm,
+    local_node: &erly_symbols::NodeName,
+) -> Option<DreamTerm> {
     match destination {
-        EtfTerm::Pid(pid) if pid.node() == local_node => {
+        EtfTerm::Pid(pid) if pid.node().as_str() == local_node.as_str() => {
             Some(DreamTerm::pid(dreamvm_term::Pid::new(pid.clone())))
         }
         EtfTerm::Atom(name) => Some(DreamTerm::atom(name.clone())),
@@ -672,6 +681,7 @@ impl ReplyRouter {
 #[cfg(test)]
 mod context_tests {
     use super::*;
+    use erly_symbols::Atom;
     use std::sync::mpsc;
 
     const NODE: &str = "callback@host";
@@ -682,8 +692,9 @@ mod context_tests {
 
     fn router() -> (ReplyRouter, mpsc::Receiver<HostOp>) {
         let (tx, rx) = mpsc::channel();
+        let live_node = erly_symbols::NodeName::parse(NODE).expect("valid node name");
         let mut router = ReplyRouter {
-            host_op_tx: HostOpSender::without_wake(tx),
+            host_op_tx: HostOpSender::without_wake_on_node(tx, live_node),
             pid_gen: Arc::new(PidGenerator::new(atom(NODE))),
             atom_table: Arc::new(AtomTable::new(1_024)),
             #[cfg(feature = "beam")]

@@ -16,6 +16,7 @@ use dreamvm_process::{
 use dreamvm_resources::{DistEvent, DistMonitorObject, DistMonitorRecipient};
 use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Term};
+use erly_symbols::NodeName;
 
 use crate::{DreamNode, NodeCoordError};
 
@@ -121,13 +122,21 @@ impl DreamNode {
         for peer_name in
             dreamvm_bif_erlang::lifecycle::drain_disconnect_requests_on(&scheduler.vm_registries())
         {
-            self.disconnect_and_fanout(&peer_name, &inbox).await;
+            if let Ok(peer_name) = NodeName::parse(&peer_name) {
+                self.disconnect_and_fanout(&peer_name, &inbox).await;
+            }
         }
 
         dreamvm_bif_erlang::lifecycle::update_node_pool_on(
             &scheduler.vm_registries(),
-            self.nodes_with_ids(),
-            self.nodes_hidden_with_ids(),
+            self.nodes_with_ids()
+                .into_iter()
+                .map(|(node, connection_id)| (node.to_string(), connection_id))
+                .collect(),
+            self.nodes_hidden_with_ids()
+                .into_iter()
+                .map(|(node, connection_id)| (node.to_string(), connection_id))
+                .collect(),
         );
 
         for change in
@@ -184,7 +193,8 @@ async fn maybe_pump_dial<F: Future>(pump: bool, scheduler: &mut Scheduler, fut: 
 async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler: &mut Scheduler) {
     let connect_state = scheduler.connect_state();
     for req in dreamvm_bif_erlang::lifecycle::drain_connect_requests_on(&connect_state) {
-        let connected = if node.is_connected(&req.node) {
+        let peer_node = req.node.clone();
+        let connected = if node.is_connected(&peer_node) {
             true
         } else {
             // A custom-`epmd_module` dial resolves the peer via BEAM callbacks;
@@ -193,14 +203,14 @@ async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler: &mut Sched
             // scheduler during this await. A bare custom-epmd `.await` would
             // therefore deadlock.
             let pump = node.dials_via_epmd_module();
-            match maybe_pump_dial(pump, scheduler, node.connect(&req.node)).await {
+            match maybe_pump_dial(pump, scheduler, node.connect(&peer_node)).await {
                 Ok(()) => {
-                    tracing::info!(peer = %req.node, "BEAM-triggered distribution connection established");
+                    tracing::info!(peer = %peer_node, "BEAM-triggered distribution connection established");
                     true
                 }
                 Err(e) => {
                     tracing::debug!(
-                        peer = %req.node,
+                        peer = %peer_node,
                         err = %e,
                         "BEAM-triggered distribution connect failed"
                     );
@@ -236,7 +246,15 @@ async fn flush_pending_off_vm_remote_channel_monitors(
             continue;
         }
 
-        let target_node = pending_monitor.target.node_name().to_owned();
+        let Ok(target_node) = NodeName::parse(pending_monitor.target.node_name()) else {
+            scheduler
+                .process_table_mut()
+                .complete_channel_alias_server_down(
+                    &pending_monitor.ref_,
+                    Term::atom(erly_symbols::Atom::known("noconnection")),
+                );
+            continue;
+        };
         let monitor = node
             .send_channel_monitor_p(
                 &pending_monitor.wire_watcher,
@@ -285,8 +303,16 @@ async fn flush_pending_off_vm_remote_channel_monitors(
         let sent = match &pending_monitor.target {
             OffVmRemoteChannelTarget::Pid(pid) => node.send(pid, envelope, Some(&from), None).await,
             OffVmRemoteChannelTarget::Name { node: peer, name } => {
-                node.send_reg(peer.as_str(), name.as_str(), envelope, &from)
-                    .await
+                let peer = NodeName::parse(peer.as_str()).map_err(|error| {
+                    NodeCoordError::InvalidNodeName {
+                        name: peer.as_str().to_owned(),
+                        reason: error.to_string(),
+                    }
+                });
+                match peer {
+                    Ok(peer) => node.send_reg(&peer, name.as_str(), envelope, &from).await,
+                    Err(error) => Err(error),
+                }
             }
         };
         if sent.is_ok() {
@@ -423,6 +449,14 @@ pub(crate) async fn flush_dist_sends(
                         target: "dreamvm_distribution::dist_send",
                         kind = "reg_name",
                         "dist_send node atom not interned, drop",
+                    );
+                    continue;
+                };
+                let Ok(peer_node) = NodeName::parse(&peer_node) else {
+                    tracing::trace!(
+                        target: "dreamvm_distribution::dist_send",
+                        kind = "reg_name",
+                        "dist_send node atom is not a valid node name, drop",
                     );
                     continue;
                 };
@@ -1208,8 +1242,12 @@ mod tests {
             "monitor/3 alias must be live before the DOWN"
         );
 
-        let mut node = DreamNode::start("dream@host", "cookie", scheduler.arc_atom_table())
-            .expect("construct disconnected node");
+        let mut node = DreamNode::start(
+            NodeName::parse("dream@host").unwrap(),
+            "cookie",
+            scheduler.arc_atom_table(),
+        )
+        .expect("construct disconnected node");
         flush_pending_dist_monitors(&mut node, &mut scheduler).await;
         flush_pending_dist_monitors(&mut node, &mut scheduler).await;
 
@@ -1320,7 +1358,7 @@ mod tests {
             &requester,
             spawn_ref.clone(),
             DistSpawnReplyState {
-                peer_node: "peer@host".to_owned(),
+                peer_node: NodeName::parse("peer@host").unwrap(),
                 reply_tag: dreamvm_term::OffHeapTerm::detach(&custom_tag),
                 no_smsg: true,
                 no_emsg: false,
@@ -1423,7 +1461,7 @@ mod tests {
             &requester,
             spawn_ref.clone(),
             DistSpawnReplyState {
-                peer_node: "peer@host".to_owned(),
+                peer_node: NodeName::parse("peer@host").unwrap(),
                 reply_tag: dreamvm_term::OffHeapTerm::detach(&tag),
                 no_smsg: false,
                 no_emsg: true, // success_only: suppress the error reply
@@ -1475,13 +1513,17 @@ mod tests {
             .process_table_mut()
             .pending_dist_spawn_links
             .push(PendingDistSpawnLink {
-                peer_node: "peer@host".to_owned(),
+                peer_node: NodeName::parse("peer@host").unwrap(),
                 requester: requester.clone(),
                 child: child.clone(),
                 outcome: DistSpawnLinkOutcome::Bind,
             });
-        let mut node =
-            DreamNode::start("dream@host", "cookie", Arc::new(AtomTable::default())).unwrap();
+        let mut node = DreamNode::start(
+            NodeName::parse("dream@host").unwrap(),
+            "cookie",
+            Arc::new(AtomTable::default()),
+        )
+        .unwrap();
 
         flush_pending_dist_spawn_links(&mut node, &mut scheduler).await;
 

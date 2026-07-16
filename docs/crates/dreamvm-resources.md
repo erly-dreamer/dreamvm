@@ -129,6 +129,11 @@ Independent or recreated VMs receive independent instances:
   scheduler layer; and
 - `build_info`: immutable assembled-executable provenance.
 
+The shared outbound-connect queue stores validated `NodeName` values. BEAM
+atoms and configuration text are parsed by their producers before entering the
+queue, so the daemon consumer never has to rediscover whether a queued peer is
+a valid node identity.
+
 Production code reaches these stores through an explicitly installed current-VM
 context or a captured `Arc`. Some stores retain thread-local fallbacks for
 focused BIF tests that do not construct a scheduler; they are not a

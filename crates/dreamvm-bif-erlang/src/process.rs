@@ -50,7 +50,7 @@ use dreamvm_process::{
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{Arena, OffHeapTerm, Pid, Port, Ref, ReprOwned, ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 use rustc_hash::FxHashMap as HashMap;
 
 // ---------------------------------------------------------------------------
@@ -2488,7 +2488,8 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
         table
             .pending_dist_links
             .push(dreamvm_process::PendingDistLink {
-                target_node: target_erl.node().as_str().to_string(),
+                target_node: NodeName::parse(target_erl.node().as_str())
+                    .map_err(|_| Exception::badarg_no_interner())?,
                 local: caller_erl.clone(),
                 remote: target_erl.clone(),
             });
@@ -2842,7 +2843,8 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
         table
             .pending_dist_unlinks
             .push(dreamvm_process::PendingDistUnlink {
-                target_node: target_erl.node().as_str().to_string(),
+                target_node: NodeName::parse(target_erl.node().as_str())
+                    .map_err(|_| Exception::badarg_no_interner())?,
                 id,
                 local: caller_erl.clone(),
                 remote: target_erl.clone(),
@@ -3042,7 +3044,8 @@ pub fn do_exit_2(
         table
             .pending_dist_exits
             .push(dreamvm_process::PendingDistExit {
-                target_node: target.node().as_str().to_string(),
+                target_node: NodeName::parse(target.node().as_str())
+                    .map_err(|_| Exception::badarg_no_interner())?,
                 from: caller.inner().clone(),
                 to: dreamvm_process::DistExitTarget::Pid(target.clone()),
                 reason: dreamvm_term::OffHeapTerm::detach(&reason_term),
@@ -3242,7 +3245,8 @@ fn route_exit_to_alias(
     table
         .pending_dist_exits
         .push(dreamvm_process::PendingDistExit {
-            target_node: alias.node().as_str().to_string(),
+            target_node: NodeName::parse(alias.node().as_str())
+                .map_err(|_| Exception::badarg_no_interner())?,
             from: caller.inner().clone(),
             to: dreamvm_process::DistExitTarget::Alias(alias.clone()),
             reason: dreamvm_term::OffHeapTerm::detach(&reason),
@@ -3364,7 +3368,8 @@ pub fn setup_remote_name_monitor(
     // out[ref] = (Name, Node)` drives the `{Name, Node}` DOWN object.
     let node_atom = node_idx.atom().clone();
     let name_atom = name_idx.atom().clone();
-    let target_node = node_atom.as_str().to_string();
+    let target_node =
+        NodeName::parse(node_atom.as_str()).map_err(|_| Exception::badarg_no_interner())?;
     let placeholder_target = ErlPid::new(node_atom.clone(), 0, 0, 0);
     table
         .pending_dist_monitors
@@ -3600,7 +3605,8 @@ pub(crate) fn monitor_setup(
                 //
                 // OTP source: `erts/emulator/beam/dist.c::erts_dsig_send_
                 // monitor` (`{DOP_MONITOR_P, Local pid, Remote pid, Ref}`).
-                let target_node = target_erl.node().as_str().to_string();
+                let target_node = NodeName::parse(target_erl.node().as_str())
+                    .map_err(|_| Exception::badarg_no_interner())?;
                 table
                     .pending_dist_monitors
                     .push(dreamvm_process::PendingDistMonitor {
@@ -3790,15 +3796,17 @@ pub fn cleanup_mailbox_await(
     let monitor = &cleanup.monitor;
     let target = &cleanup.target;
     if !table.is_local_node(target.node()) {
-        table
-            .pending_dist_demonitors
-            .push(dreamvm_process::PendingDistDemonitor {
-                target_node: target.node().as_str().to_owned(),
-                watcher: caller.clone(),
-                target: target.clone(),
-                ref_: monitor.clone(),
-                watched_name: None,
-            });
+        if let Ok(target_node) = NodeName::parse(target.node().as_str()) {
+            table
+                .pending_dist_demonitors
+                .push(dreamvm_process::PendingDistDemonitor {
+                    target_node,
+                    watcher: caller.clone(),
+                    target: target.clone(),
+                    ref_: monitor.clone(),
+                    watched_name: None,
+                });
+        }
     } else {
         table.try_route_cross_sched(CrossSchedSignal::Demonitor {
             target: Pid::new(target.clone()),
@@ -4180,7 +4188,8 @@ pub fn demonitor_impl(
         // (b4a05ea closed that path); `flush` scrubs any
         // already-delivered DOWN.
         if !table.is_local_node(tgt.node()) {
-            let target_node = tgt.node().as_str().to_string();
+            let target_node = NodeName::parse(tgt.node().as_str())
+                .map_err(|_| Exception::badarg_no_interner())?;
             table
                 .pending_dist_demonitors
                 .push(dreamvm_process::PendingDistDemonitor {
@@ -7688,7 +7697,10 @@ fn bif_erts_internal_dist_spawn_request_4(
     // OTP `erts_internal:dist_spawn_request` which returns `badarg` atom, not a
     // throw, so the caller's catch block in erlang.erl can detect it.
     let node_str = match node_term.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_owned(),
+        ReprView::Atom(a) => match NodeName::parse(a.atom().as_str()) {
+            Ok(node) => node,
+            Err(_) => return Ok(cached_atom!("badarg")),
+        },
         _ => return Ok(cached_atom!("badarg")),
     };
 
@@ -7814,7 +7826,7 @@ fn bif_erts_internal_dist_spawn_request_4(
     // OTP source: `erts/emulator/beam/dist.c:6195` (`noconnection:` ->
     // `send_error:`) + `erts/emulator/beam/erl_process.c:13146`
     // (`erts_send_local_spawn_reply(..., tag, ref, am_noconnection, ...)`).
-    if !crate::lifecycle::is_node_connected_bif(&node_str) {
+    if !crate::lifecycle::is_node_connected_bif(node_str.as_str()) {
         // Honour `{reply, success_only | no}` -> SPAWN_NO_EMSG: suppress the
         // error reply entirely (the requester relies on the monitor DOWN / never
         // expects an error message).
@@ -10786,7 +10798,7 @@ mod tests {
             "one outbound monitor queued"
         );
         let pm = &pt.pending_dist_monitors[0];
-        assert_eq!(pm.target_node, "worker@host");
+        assert_eq!(pm.target_node.as_str(), "worker@host");
         assert_eq!(pm.ref_, mref);
         assert_eq!(
             pm.watched_name.as_ref().map(|a| a.as_str()),
@@ -11579,7 +11591,7 @@ mod tests {
         assert_eq!(pending.len(), 1, "one PendingDistLink must be queued");
         assert_eq!(pending[0].local, a_erl);
         assert_eq!(pending[0].remote, remote);
-        assert_eq!(pending[0].target_node, "n2@host");
+        assert_eq!(pending[0].target_node.as_str(), "n2@host");
 
         // No local Signal::Link / wakeup -- the link half is on the wire.
         assert_eq!(
@@ -11621,7 +11633,7 @@ mod tests {
             pending[0].to,
             dreamvm_process::DistExitTarget::Pid(remote.clone())
         );
-        assert_eq!(pending[0].target_node, "n2@host");
+        assert_eq!(pending[0].target_node.as_str(), "n2@host");
         assert!(
             is_atom_named(&pending[0].reason, "kill"),
             "the exit reason must be carried verbatim for the wire"
@@ -11665,7 +11677,7 @@ mod tests {
         assert_eq!(pending.len(), 1, "one PendingDistUnlink must be queued");
         assert_eq!(pending[0].local, a_erl);
         assert_eq!(pending[0].remote, remote);
-        assert_eq!(pending[0].target_node, "n2@host");
+        assert_eq!(pending[0].target_node.as_str(), "n2@host");
         assert_eq!(
             Some(pending[0].id),
             pending_id,
@@ -12409,7 +12421,7 @@ mod tests {
             1,
             "a remote {{Name, Node}} monitor must queue exactly one PendingDistMonitor"
         );
-        assert_eq!(pending[0].target_node, "n2@127.0.0.1");
+        assert_eq!(pending[0].target_node.as_str(), "n2@127.0.0.1");
         assert_eq!(
             pending[0].watched_name.as_ref().map(|a| a.as_str()),
             Some("some_server"),
@@ -12728,7 +12740,7 @@ mod tests {
             caller.inner(),
             r.clone(),
             dreamvm_process::DistSpawnReplyState {
-                peer_node: "peer@host".to_owned(),
+                peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
                 reply_tag: dreamvm_term::OffHeapTerm::detach(&cached_atom!("spawn_reply")),
                 no_smsg: true,
                 no_emsg: false,
@@ -12765,7 +12777,7 @@ mod tests {
             caller.inner(),
             r.clone(),
             dreamvm_process::DistSpawnReplyState {
-                peer_node: "peer@host".to_owned(),
+                peer_node: erly_symbols::NodeName::parse("peer@host").unwrap(),
                 reply_tag: dreamvm_term::OffHeapTerm::detach(&cached_atom!("spawn_reply")),
                 no_smsg: false,
                 no_emsg: false,

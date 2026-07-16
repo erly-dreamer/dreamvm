@@ -17,7 +17,7 @@ use dreamvm_host_runtime::{
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{Bytes, Decode, Encode};
 use dreamvm_sched::Scheduler;
-use erly_symbols::Atom;
+use erly_symbols::{Atom, NodeName};
 
 #[cfg(feature = "beam")]
 const NODE: &str = "dream@127.0.0.1";
@@ -141,8 +141,14 @@ fn thread_context_sends_a_typed_message() {
 
     node.spawn_process_blocking(
         ProcessSpec::thread(move |ctx| {
-            ctx.send((atom("thread_send_target"), atom(NODE)), 42_u64)
-                .expect("send from thread body");
+            ctx.send(
+                (
+                    atom("thread_send_target"),
+                    NodeName::parse(NODE).expect("valid node name"),
+                ),
+                42_u64,
+            )
+            .expect("send from thread body");
             Ok(())
         })
         .registered(atom("thread_sender")),

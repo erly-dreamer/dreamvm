@@ -115,6 +115,12 @@ fn resolve_local(term: EtfTerm, local_id: Option<&LocalNodeIdentity>) -> EtfTerm
     }
 }
 
+fn local_identity_from_atom(node: &Atom, creation: u32) -> LocalNodeIdentity {
+    let name =
+        NodeName::parse(node.as_str()).expect("a handshaked local node atom is a valid node name");
+    LocalNodeIdentity::new(&name, creation)
+}
+
 /// Resolve a bare local sender pid (a control-tuple `From`) to the registered
 /// node + creation, when the node has registered.
 fn resolve_local_pid(pid: ErlPid, local_id: Option<&LocalNodeIdentity>) -> ErlPid {
@@ -558,7 +564,7 @@ impl PeerConnection {
         let local_identity = self
             .local_node
             .as_ref()
-            .and_then(|node| LocalNodeIdentity::new(node.as_str(), self.local_creation))?;
+            .map(|node| local_identity_from_atom(node, self.local_creation))?;
         self.local_monitors
             .refs()
             .find(|canonical| local_identity.resolve_ref((*canonical).clone()) == *wire_ref)
@@ -749,9 +755,10 @@ impl PeerConnection {
                         // connection-owned state, so the action travels in its
                         // outcome rather than lingering in a ProcessTable queue
                         // that this direct path never drains.
-                        let local_id = self.local_node.as_ref().and_then(|node| {
-                            LocalNodeIdentity::new(node.as_str(), self.local_creation)
-                        });
+                        let local_id = self
+                            .local_node
+                            .as_ref()
+                            .map(|node| local_identity_from_atom(node, self.local_creation));
                         for action in outcome.spawn_reply_actions {
                             match action {
                                 DistSpawnReplyAction::Demonitor(entry) => {
@@ -1331,7 +1338,7 @@ impl PeerConnection {
         let local_id = self
             .local_node
             .as_ref()
-            .and_then(|node| LocalNodeIdentity::new(node.as_str(), self.local_creation));
+            .map(|node| local_identity_from_atom(node, self.local_creation));
         let wire_ref = resolve_local_ref(entry.ref_.clone(), local_id.as_ref());
 
         let result = self
@@ -2124,6 +2131,7 @@ fn choose_alias_send_form(priority: bool, flags: DFlags) -> AliasSendForm {
 /// use dreamvm_atom_table::AtomTable;
 /// use dreamvm_process::ProcessTable;
 /// use dreamvm_distribution::client::DistClient;
+/// use erly_symbols::NodeName;
 ///
 /// # async fn example() {
 /// let atom_table = Arc::new(AtomTable::default());
@@ -2135,7 +2143,8 @@ fn choose_alias_send_form(priority: bool, flags: DFlags) -> AliasSendForm {
 /// ).expect("valid node name");
 ///
 /// // Connect to a peer C BEAM node.
-/// client.connect("peer@localhost").await.unwrap();
+/// let peer = NodeName::parse("peer@localhost").unwrap();
+/// client.connect(&peer).await.unwrap();
 /// # }
 /// ```
 pub struct DistClient {
@@ -2143,12 +2152,8 @@ pub struct DistClient {
     identity: HandshakeIdentity,
     /// The shared cookie for authentication.
     cookie: String,
-    /// Active connections, keyed by peer node name string.
-    ///
-    /// Keyed by the string form of the node name rather than `NodeName` because
-    /// the lookup in `send` and `poll_all` uses a `String` obtained from
-    /// `ErlPid::node().as_str()`.
-    connections: HashMap<String, PeerConnection>,
+    /// Active connections, keyed by canonical peer node identity.
+    connections: HashMap<NodeName, PeerConnection>,
     /// Shared atom table for ETF <-> DREAM term conversion.
     atom_table: Arc<AtomTable>,
     /// EPMD daemon address (default: 127.0.0.1:4369).
@@ -2392,9 +2397,9 @@ impl DistClient {
     /// # OTP citation
     ///
     /// The connect flow follows `lib/kernel/src/dist_util.erl:handshake_we_started/1`.
-    pub async fn connect(&mut self, peer_node: &str) -> Result<(), DistError> {
+    pub async fn connect(&mut self, peer_node: &NodeName) -> Result<(), DistError> {
         let peer = self.connect_peer(peer_node).await?;
-        self.connections.insert(peer_node.to_owned(), peer);
+        self.connections.insert(peer_node.clone(), peer);
         Ok(())
     }
 
@@ -2416,13 +2421,7 @@ impl DistClient {
     /// `lib/kernel/src/dist_util.erl:handshake_we_started/1` (plaintext);
     /// `lib/ssl/src/inet_tls_dist.erl:do_setup/7` (the TLS variant: `ssl:connect`
     /// then the same `dist_util` initiator handshake over the TLS socket).
-    pub async fn connect_peer(&self, peer_node: &str) -> Result<PeerConnection, DistError> {
-        let peer_name = NodeName::parse(peer_node).map_err(|_| {
-            DistError::Connection(erly_erldist_tokio::DistTokioError::PeerNotRegistered {
-                name: peer_node.to_string(),
-            })
-        })?;
-
+    pub async fn connect_peer(&self, peer_node: &NodeName) -> Result<PeerConnection, DistError> {
         let conn: DistTransport = match &self.tls {
             None => {
                 let options = ConnectOptions {
@@ -2431,7 +2430,7 @@ impl DistClient {
                     ..ConnectOptions::default()
                 };
                 DistTransport::plain(
-                    connect(&self.identity, &peer_name, &self.cookie, &options).await?,
+                    connect(&self.identity, peer_node, &self.cookie, &options).await?,
                     Arc::clone(&self.io_accounting),
                 )
             }
@@ -2443,7 +2442,7 @@ impl DistClient {
                     ..TlsConnectOptions::default()
                 };
                 DistTransport::tls(
-                    tls_connect(&self.identity, &peer_name, &self.cookie, &options).await?,
+                    tls_connect(&self.identity, peer_node, &self.cookie, &options).await?,
                     Arc::clone(&self.io_accounting),
                 )
             }
@@ -2487,15 +2486,9 @@ impl DistClient {
     /// equivalent.
     pub async fn connect_peer_at(
         &self,
-        peer_node: &str,
+        peer_node: &NodeName,
         peer_addr: SocketAddr,
     ) -> Result<PeerConnection, DistError> {
-        let peer_name = NodeName::parse(peer_node).map_err(|_| {
-            DistError::Connection(erly_erldist_tokio::DistTokioError::PeerNotRegistered {
-                name: peer_node.to_string(),
-            })
-        })?;
-
         let options_no_epmd = ConnectOptions {
             epmd_address: self.epmd_addr,
             net_ticktime: self.net_ticktime,
@@ -2507,7 +2500,7 @@ impl DistClient {
                 connect_at(
                     peer_addr,
                     &self.identity,
-                    &peer_name,
+                    peer_node,
                     &self.cookie,
                     &options_no_epmd,
                 )
@@ -2525,7 +2518,7 @@ impl DistClient {
                     tls_connect_at(
                         peer_addr,
                         &self.identity,
-                        &peer_name,
+                        peer_node,
                         &self.cookie,
                         &tls_options,
                     )
@@ -2578,15 +2571,17 @@ impl DistClient {
         msg: &OffHeapTerm,
         from: Option<&DreamPid>,
     ) -> Result<(), DistError> {
-        let node_str = to.node().as_str().to_owned();
+        let node = NodeName::parse(to.node().as_str()).map_err(|_| {
+            DistError::Connection(erly_erldist_tokio::DistTokioError::PeerNotRegistered {
+                name: to.node().as_str().to_owned(),
+            })
+        })?;
         let atom_table = Arc::clone(&self.atom_table);
 
         let peer = self
             .connections
-            .get_mut(&node_str)
-            .ok_or_else(|| DistError::NoConnection {
-                node: node_str.clone(),
-            })?;
+            .get_mut(&node)
+            .ok_or_else(|| DistError::NoConnection { node: node.clone() })?;
 
         peer.send_term(to, msg, from, None, &atom_table, None).await
     }
@@ -2604,10 +2599,10 @@ impl DistClient {
     /// the registry. Reconnect policy belongs to the node coordinator.
     pub async fn poll_all(&mut self, proc_table: &mut ProcessTable) -> Result<usize, DistError> {
         let mut routed = 0usize;
-        let mut closed_nodes: Vec<String> = Vec::new();
+        let mut closed_nodes: Vec<NodeName> = Vec::new();
 
         // Collect node names first to avoid borrowing issues.
-        let node_names: Vec<String> = self.connections.keys().cloned().collect();
+        let node_names: Vec<NodeName> = self.connections.keys().cloned().collect();
 
         for node in node_names {
             if let Some(peer) = self.connections.get_mut(&node) {
@@ -2626,7 +2621,7 @@ impl DistClient {
     }
 
     /// Returns `true` if there is an active connection to the given node.
-    pub fn is_connected(&self, node: &str) -> bool {
+    pub fn is_connected(&self, node: &NodeName) -> bool {
         self.connections.contains_key(node)
     }
 
@@ -2648,7 +2643,7 @@ impl DistClient {
     /// Gracefully close the connection to the named peer.
     ///
     /// If no connection exists, this is a no-op.
-    pub async fn disconnect(&mut self, peer_node: &str) {
+    pub async fn disconnect(&mut self, peer_node: &NodeName) {
         if let Some(peer) = self.connections.remove(peer_node) {
             let _ = peer.conn.close().await;
         }
@@ -2780,7 +2775,7 @@ mod tests {
             &requester,
             request_ref.clone(),
             DistSpawnReplyState {
-                peer_node: "server@127.0.0.1".to_owned(),
+                peer_node: erly_symbols::NodeName::parse("server@127.0.0.1").unwrap(),
                 reply_tag: OffHeapTerm::detach(&Term::atom("spawn_reply".parse().unwrap())),
                 no_smsg: false,
                 no_emsg: false,
@@ -2848,7 +2843,7 @@ mod tests {
             requester.clone(),
             request_ref.clone(),
             DistSpawnCleanupState {
-                peer_node: "server@127.0.0.1".to_owned(),
+                peer_node: erly_symbols::NodeName::parse("server@127.0.0.1").unwrap(),
                 link: true,
                 monitor: true,
                 abandoned: true,
@@ -2937,7 +2932,7 @@ mod tests {
         let queued_ref = ErlRef::new(remote_node.clone(), 2, &[61]).unwrap();
         let established_ref = ErlRef::new(remote_node, 2, &[62]).unwrap();
         let watched_name: Atom = "queued_name".parse().unwrap();
-        let local_id = LocalNodeIdentity::new("client@127.0.0.1", 1).unwrap();
+        let local_id = LocalNodeIdentity::new(&NodeName::parse("client@127.0.0.1").unwrap(), 1);
 
         peer.dist_links.insert(local.clone(), queued_linker.clone());
         peer.dist_links
@@ -3038,7 +3033,7 @@ mod tests {
         let requester = ErlPid::new(local_node, 70, 0, 0);
         let linked_child = ErlPid::new(remote_node.clone(), 71, 0, 2);
         let abandoned_child = ErlPid::new(remote_node, 72, 0, 2);
-        let local_id = LocalNodeIdentity::new("client@127.0.0.1", 1).unwrap();
+        let local_id = LocalNodeIdentity::new(&NodeName::parse("client@127.0.0.1").unwrap(), 1);
 
         peer.bind_spawn_reply_link(&requester, &linked_child);
         peer.notify_local_exit(
@@ -3172,7 +3167,7 @@ mod tests {
     async fn monitor_exit_maps_dynamic_sentinel_ref_back_to_canonical_key() {
         let (mut peer, _server_connection) = connected_test_peer().await;
         let atom_table = Arc::new(AtomTable::default());
-        let identity = LocalNodeIdentity::new("client@127.0.0.1", 1).unwrap();
+        let identity = LocalNodeIdentity::new(&NodeName::parse("client@127.0.0.1").unwrap(), 1);
         let sentinel: Atom = "nonode@nohost".parse().unwrap();
         let live_node: Atom = "client@127.0.0.1".parse().unwrap();
         let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
@@ -3222,7 +3217,8 @@ mod tests {
 
         let (mut peer, mut server_connection) = connected_test_peer().await;
         let atoms = Arc::new(AtomTable::default());
-        let local_identity = LocalNodeIdentity::new("client@127.0.0.1", 1).expect("local identity");
+        let local_identity =
+            LocalNodeIdentity::new(&NodeName::parse("client@127.0.0.1").unwrap(), 1);
         let canonical_node: Atom = "client@127.0.0.1".parse().unwrap();
         let remote_node: Atom = "server@127.0.0.1".parse().unwrap();
         let canonical_ref = ErlRef::new(canonical_node.clone(), 0, &[71, 72, 73]).unwrap();

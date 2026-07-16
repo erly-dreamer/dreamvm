@@ -311,7 +311,11 @@ pub fn configure_library_dirs() -> VmConfig {
 /// Embedded node identity is configurable through the one-dependency SDK.
 pub fn configure_named_node() -> VmConfig {
     VmConfig::new().named_node(
-        NamedNodeConfig::new("consumer@127.0.0.1", "consumer-cookie").epmd(
+        NamedNodeConfig::new(
+            NodeName::parse("consumer@127.0.0.1").expect("valid node name"),
+            "consumer-cookie",
+        )
+        .epmd(
             EpmdStrategy::External,
             std::net::SocketAddr::from(([127, 0, 0, 1], 4369)),
         ),
@@ -321,8 +325,14 @@ pub fn configure_named_node() -> VmConfig {
 /// A full-mesh local cluster is configurable through the one-dependency SDK.
 pub fn configure_local_cluster() -> LocalClusterConfig {
     LocalClusterConfig::new("consumer-cluster-cookie")
-        .node("consumer_a@127.0.0.1", VmConfig::new())
-        .node("consumer_b@127.0.0.1", VmConfig::new())
+        .node(
+            NodeName::parse("consumer_a@127.0.0.1").expect("valid node name"),
+            VmConfig::new(),
+        )
+        .node(
+            NodeName::parse("consumer_b@127.0.0.1").expect("valid node name"),
+            VmConfig::new(),
+        )
 }
 
 /// Distribution ownership returned by a running cluster stays inspectable
@@ -1000,7 +1010,7 @@ pub fn assert_node_identity_contract() {
 }
 
 /// Read a VM's canonical public name through the one-dependency facade.
-pub fn node_name(node: &Node) -> Atom {
+pub fn node_name(node: &Node) -> NodeName {
     node.name()
 }
 
@@ -1829,10 +1839,10 @@ mod tests {
         );
 
         let cluster_error = LocalClusterStartError::Connect {
-            from: "a@127.0.0.1".to_owned(),
-            to: "b@127.0.0.1".to_owned(),
+            from: NodeName::parse("a@127.0.0.1").expect("valid node name"),
+            to: NodeName::parse("b@127.0.0.1").expect("valid node name"),
             source: NodeCoordError::ConnectFailed {
-                peer: "b@127.0.0.1".to_owned(),
+                peer: NodeName::parse("b@127.0.0.1").expect("valid node name"),
                 reason: "refused".to_owned(),
             },
         };
@@ -1842,7 +1852,7 @@ mod tests {
         assert!(matches!(
             source,
             NodeCoordError::ConnectFailed { peer, reason }
-                if peer == "b@127.0.0.1" && reason == "refused"
+                if peer.as_str() == "b@127.0.0.1" && reason == "refused"
         ));
         assert!(
             cluster_error

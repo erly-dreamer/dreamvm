@@ -421,18 +421,18 @@ impl PgHostHandle {
     ///
     /// Fire-and-forget (the discover/local_data exchange completes
     /// asynchronously). Driven by the node coordinator's peer-connect path.
-    pub fn peer_connected(&self, peer_node: &str) -> Result<(), HostRuntimeError> {
+    pub fn peer_connected(&self, peer_node: &NodeName) -> Result<(), HostRuntimeError> {
         self.send(HostCommand::PeerConnected {
-            peer_node: peer_node.to_owned(),
+            peer_node: peer_node.clone(),
         })
     }
 
     /// Tell the host a cluster peer disconnected: drop its overlay contribution.
     ///
     /// Fire-and-forget. Driven by the node coordinator's nodedown path (C4).
-    pub fn peer_disconnected(&self, peer_node: &str) -> Result<(), HostRuntimeError> {
+    pub fn peer_disconnected(&self, peer_node: &NodeName) -> Result<(), HostRuntimeError> {
         self.send(HostCommand::PeerDisconnected {
-            peer_node: peer_node.to_owned(),
+            peer_node: peer_node.clone(),
         })
     }
 

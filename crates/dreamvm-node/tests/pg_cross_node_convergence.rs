@@ -50,7 +50,7 @@ use dreamvm_process::ProcessTable;
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_rust_process::{RustProcessHost, spawn_rust_process};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
+use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid};
 
 use common::EpmdGuard;
 use dreamvm_test_epmd as common;
@@ -145,9 +145,14 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
         .register_name(scope_idx, host_pid)
         .expect("register scope name");
 
-    let mut node = DreamNode::with_epmd(node_name, COOKIE, Arc::clone(&atom_table), epmd_addr)
-        .expect("valid node name")
-        .with_visibility(true);
+    let mut node = DreamNode::with_epmd(
+        NodeName::parse(node_name).unwrap(),
+        COOKIE,
+        Arc::clone(&atom_table),
+        epmd_addr,
+    )
+    .expect("valid node name")
+    .with_visibility(true);
     node.attach_pg_host(handle.clone(), outbound);
 
     let (dist_tx, dist_rx) = DistInbox::new();
@@ -197,15 +202,22 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     assert!(b_port > 0, "B got a real listen port");
 
     rt.block_on(async {
-        let connect_a = a.node.connect(node_b_name);
+        let node_b = NodeName::parse(node_b_name).unwrap();
+        let connect_a = a.node.connect(&node_b);
         let accept_b = b.node.accept_one();
         let (ca, ab) = tokio::join!(connect_a, accept_b);
         ca.expect("A dials B via EPMD");
         let accepted = ab.expect("B accepts A");
-        assert_eq!(accepted, node_a_name, "B accepted A");
+        assert_eq!(accepted.as_str(), node_a_name, "B accepted A");
     });
-    assert!(a.node.is_connected(node_b_name), "A holds B in its pool");
-    assert!(b.node.is_connected(node_a_name), "B holds A in its pool");
+    assert!(
+        a.node.is_connected(&NodeName::parse(node_b_name).unwrap()),
+        "A holds B in its pool"
+    );
+    assert!(
+        b.node.is_connected(&NodeName::parse(node_a_name).unwrap()),
+        "B holds A in its pool"
+    );
 
     // Converge: B must learn A's member through the discover/local_data
     // exchange, observed over the wire.
@@ -339,8 +351,12 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
 
     // Clean teardown.
     rt.block_on(async {
-        a.node.disconnect(node_b_name).await;
-        b.node.disconnect(node_a_name).await;
+        a.node
+            .disconnect(&NodeName::parse(node_b_name).unwrap())
+            .await;
+        b.node
+            .disconnect(&NodeName::parse(node_a_name).unwrap())
+            .await;
     });
     b.node.stop_listening();
     a.handle.shutdown();

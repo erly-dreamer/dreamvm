@@ -12,13 +12,17 @@ use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_node::{LocalCluster, LocalClusterConfig};
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Pid};
+use erly_symbols::{Atom, NodeName, Pid};
 
 const ALPHA: &str = "call_alpha@127.0.0.1";
 const BETA: &str = "call_beta@127.0.0.1";
 const COOKIE: &str = "remote_node_call_cookie";
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
 static HELD_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn nn(name: &str) -> NodeName {
+    NodeName::parse(name).unwrap()
+}
 
 struct FixtureLibrary {
     root: tempfile::TempDir,
@@ -196,14 +200,14 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
     let cluster = LocalCluster::start(
         LocalClusterConfig::new(COOKIE)
             .tokio_handle(tokio::runtime::Handle::current())
-            .node(ALPHA, VmConfig::new().library_dir(fixture.root()))
-            .node(BETA, VmConfig::new().library_dir(fixture.root())),
+            .node(nn(ALPHA), VmConfig::new().library_dir(fixture.root()))
+            .node(nn(BETA), VmConfig::new().library_dir(fixture.root())),
     )
     .await
     .expect("start a connected two-VM cluster");
-    let alpha = cluster.node(ALPHA).expect("alpha").clone();
-    let beta = cluster.node(BETA).expect("beta").clone();
-    let beta_atom = atom(BETA);
+    let alpha = cluster.node(&nn(ALPHA)).expect("alpha").clone();
+    let beta = cluster.node(&nn(BETA)).expect("beta").clone();
+    let beta_node = nn(BETA);
 
     let named = beta
         .spawn_service_blocking(
@@ -221,9 +225,20 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
         .await
         .expect("the peer sees its local registration");
     assert_eq!(local_reply, 42);
+    let local_named_reply: i64 = beta
+        .call(
+            (atom("remote_probe"), beta.name()),
+            ProbeRequest {
+                action: atom("reply"),
+            },
+            OPERATION_TIMEOUT,
+        )
+        .await
+        .expect("{Name, Node::name()} resolves through the live local identity");
+    assert_eq!(local_named_reply, 42);
     let reply: i64 = alpha
         .call(
-            (atom("remote_probe"), beta_atom.clone()),
+            (atom("remote_probe"), beta_node.clone()),
             ProbeRequest {
                 action: atom("reply"),
             },
@@ -237,7 +252,7 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
     let started = Instant::now();
     let missing: Result<i64, CallError> = alpha
         .call(
-            (atom("missing_probe"), beta_atom.clone()),
+            (atom("missing_probe"), beta_node.clone()),
             ProbeRequest {
                 action: atom("reply"),
             },
@@ -253,7 +268,7 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
     let started = Instant::now();
     let missing_peer: Result<i64, CallError> = alpha
         .call(
-            (atom("remote_probe"), atom("missing_peer@127.0.0.1")),
+            (atom("remote_probe"), nn("missing_peer@127.0.0.1")),
             ProbeRequest {
                 action: atom("reply"),
             },
@@ -362,13 +377,13 @@ async fn remote_process_waits_preserve_down_reasons_and_cancel_with_demonitor() 
     let cluster = LocalCluster::start(
         LocalClusterConfig::new(COOKIE)
             .tokio_handle(tokio::runtime::Handle::current())
-            .node(ALPHA, VmConfig::new().library_dir(fixture.root()))
-            .node(BETA, VmConfig::new().library_dir(fixture.root())),
+            .node(nn(ALPHA), VmConfig::new().library_dir(fixture.root()))
+            .node(nn(BETA), VmConfig::new().library_dir(fixture.root())),
     )
     .await
     .expect("start a connected two-VM cluster");
-    let alpha = cluster.node(ALPHA).expect("alpha").clone();
-    let beta = cluster.node(BETA).expect("beta").clone();
+    let alpha = cluster.node(&nn(ALPHA)).expect("alpha").clone();
+    let beta = cluster.node(&nn(BETA)).expect("beta").clone();
 
     let exiting = beta
         .spawn_service_blocking(ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil))
@@ -449,13 +464,13 @@ async fn async_context_links_and_monitors_across_embedded_named_vms() {
     let cluster = LocalCluster::start(
         LocalClusterConfig::new(COOKIE)
             .tokio_handle(tokio::runtime::Handle::current())
-            .node(ALPHA, VmConfig::new().library_dir(fixture.root()))
-            .node(BETA, VmConfig::new().library_dir(fixture.root())),
+            .node(nn(ALPHA), VmConfig::new().library_dir(fixture.root()))
+            .node(nn(BETA), VmConfig::new().library_dir(fixture.root())),
     )
     .await
     .expect("start a connected two-VM cluster");
-    let alpha = cluster.node(ALPHA).expect("alpha").clone();
-    let beta = cluster.node(BETA).expect("beta").clone();
+    let alpha = cluster.node(&nn(ALPHA)).expect("alpha").clone();
+    let beta = cluster.node(&nn(BETA)).expect("beta").clone();
 
     let target = beta
         .spawn_service_blocking(ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil))

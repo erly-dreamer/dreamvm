@@ -30,8 +30,6 @@ use dreamvm_process::{
 };
 use dreamvm_resources::{ResourceOwner, ResourceOwnerRegistry};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
-#[cfg(any(feature = "beam", test))]
-use erly_symbols::Atom;
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 use futures_util::task::noop_waker_ref;
 
@@ -203,7 +201,10 @@ impl ProcessKernel {
         table: ProcessTable,
         reply_scope: ReplyScope,
     ) -> Self {
-        let live_node = LiveNodeIdentity::new(table.local_node().clone());
+        let live_node = LiveNodeIdentity::new(
+            erly_symbols::NodeName::parse(table.local_node().as_str())
+                .expect("a process table's local node atom is always a validated node name"),
+        );
         let (host_op_tx, host_op_rx) = std::sync::mpsc::channel();
         let (bounded_tx, bounded_rx) = tokio::sync::mpsc::channel(EXTERNAL_INGRESS_BOUND);
         let (query_tx, query_rx) = std::sync::mpsc::channel();
@@ -241,7 +242,7 @@ impl ProcessKernel {
     /// Publish the public node name selected by this VM's distribution layer.
     #[doc(hidden)]
     #[cfg(any(feature = "beam", test))]
-    pub(crate) fn assign_live_node(&self, name: Atom) {
+    pub(crate) fn assign_live_node(&self, name: erly_symbols::NodeName) {
         self.live_node.assign(name);
     }
 
@@ -397,6 +398,7 @@ impl ProcessKernel {
             self.host_op_tx.clone(),
             Arc::clone(&self.external_ingress_notify),
             self.reply_scope.clone(),
+            self.live_node.clone(),
         )
     }
 
@@ -2272,13 +2274,21 @@ impl ProcessKernel {
                             msg,
                             wrapped,
                         } => {
-                            self.table
-                                .arm_native_timer_with_ref(ref_, &dest, delay_ms, msg, wrapped)
-                                .expect("fiber validated its local timer destination");
+                            let outcome = match self.table.normalize_fiber_timer_dest(&dest) {
+                                Ok(dest) => {
+                                    self.table
+                                        .arm_native_timer_with_ref(
+                                            ref_, &dest, delay_ms, msg, wrapped,
+                                        )
+                                        .expect("normalized fiber timer destination is local");
+                                    Resume::EffectDone
+                                }
+                                Err(_) => Resume::EffectRemoteUnsupported,
+                            };
                             self.fibers
                                 .get_mut(&pid)
                                 .expect("pending fiber exists")
-                                .resume = Resume::EffectDone;
+                                .resume = outcome;
                             NativeFiberPark::Ready
                         }
                         Desire::AccessTimer { ref_, cancel } => {
@@ -2754,7 +2764,7 @@ mod tests {
     fn existing_eval_handles_observe_live_node_assignment() {
         let kernel = ProcessKernel::new();
         let before = kernel.eval_handle();
-        let assigned = erly_symbols::Atom::known("embedded@host");
+        let assigned = erly_symbols::NodeName::parse("embedded@host").unwrap();
 
         kernel.assign_live_node(assigned.clone());
         let after = kernel.eval_handle();

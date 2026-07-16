@@ -45,6 +45,12 @@ to the rest of the runtime.
 `dreamvm-node` own one peer table regardless of which side initiated the
 connection.
 
+Public connection maps, peer keys, and connect/disconnect methods use
+`erly_symbols::NodeName`. Text is parsed once at an application or CLI
+boundary; the wire layer converts the validated identity to an atom only where
+ETF or the distribution transport requires one. Errors that name a valid peer
+retain the same typed identity.
+
 ### Message routing
 
 The router decodes distribution control messages into `DistEvent` values or,

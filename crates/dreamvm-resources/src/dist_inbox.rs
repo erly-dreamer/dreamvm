@@ -45,6 +45,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_term::{OffHeapTerm, Pid, Port, Ref};
+use erly_symbols::NodeName;
 
 /// Soft-cap depth at which the dist inbox flags backlog on the `soft_cap_hits`
 /// counter.
@@ -368,7 +369,7 @@ pub enum DistEvent {
     /// A previously-down (or new) remote node became reachable.
     NodeUp {
         /// The node name that came up.
-        node: String,
+        node: NodeName,
         /// The per-peer distribution connection id, when known.
         ///
         /// OTP's `monitor_nodes` MAP subscribers receive a `connection_id`
@@ -682,7 +683,7 @@ pub enum DistEvent {
     /// monitor so process and off-VM channel completions follow distinct paths.
     NodeDown {
         /// The node name that went down.
-        node: String,
+        node: NodeName,
         /// The disconnect cause; maps to the OTP `nodedown_reason` atom.
         cause: DistInboxNodeDownCause,
         /// Whether the peer was a HIDDEN node (did not negotiate
@@ -1052,7 +1053,7 @@ mod tests {
         let (tx2, rx2) = DistInbox::new();
         let router = DistInboxRouter::new(vec![tx1, tx2]);
         router.route(DistEvent::NodeDown {
-            node: "other@host".to_string(),
+            node: erly_symbols::NodeName::parse("other@host").unwrap(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
             notify_node_observers: true,
@@ -1071,7 +1072,7 @@ mod tests {
         let node = erly_symbols::Atom::from_utf8(b"other@host").expect("atom");
         let ref_ = Ref::new(erly_symbols::Ref::new(node, 0, &[1]).expect("ref"));
         router.route(DistEvent::NodeDown {
-            node: "other@host".to_string(),
+            node: erly_symbols::NodeName::parse("other@host").unwrap(),
             cause: DistInboxNodeDownCause::ConnectionClosed,
             is_hidden: false,
             notify_node_observers: true,

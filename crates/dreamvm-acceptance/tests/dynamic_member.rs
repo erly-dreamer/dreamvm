@@ -63,7 +63,7 @@ use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_rust_process::{RustProcessHost, spawn_rust_process};
 use dreamvm_term::ReprView;
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom as ErlAtom, Pid as ErlPid};
+use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid};
 
 use harness::{EpmdGuard, epmd_available};
 
@@ -105,7 +105,7 @@ struct MeshPgNode {
     node: DreamNode,
     proc_table: ProcessTable,
     atoms: Arc<AtomTable>,
-    name: String,
+    name: NodeName,
     dist_tx: DistInboxSender,
     dist_rx: DistInboxReceiver,
     host_drive: RustProcessHost<SupervisedPgHost>,
@@ -153,7 +153,8 @@ impl MeshPgNode {
 
         // Build the TLS-dist DreamNode, attach the pg host.
         let tls = DistTlsConfig::mutual_auth(cert, key, ca);
-        let mut node = DreamNode::with_epmd(node_name, COOKIE, Arc::clone(&atoms), epmd_addr)
+        let name = NodeName::parse(node_name).expect("valid node name");
+        let mut node = DreamNode::with_epmd(name.clone(), COOKIE, Arc::clone(&atoms), epmd_addr)
             .expect("valid node name")
             .with_visibility(true)
             .with_tls(tls);
@@ -165,7 +166,7 @@ impl MeshPgNode {
             node,
             proc_table,
             atoms,
-            name: node_name.to_string(),
+            name,
             dist_tx,
             dist_rx,
             host_drive,
@@ -381,9 +382,9 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
     {
         let mut n1_visible = n1.node.nodes();
         n1_visible.sort();
-        let mut expected: Vec<String> = [NODE_NAMES[1], NODE_NAMES[2]]
+        let mut expected: Vec<NodeName> = [NODE_NAMES[1], NODE_NAMES[2]]
             .iter()
-            .map(|s| s.to_string())
+            .map(|name| NodeName::parse(name).unwrap())
             .collect();
         expected.sort();
         assert_eq!(
@@ -471,7 +472,7 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
 
     // Also confirm n4 appears in n1's nodes() list.
     assert!(
-        n1.node.nodes().contains(&n4_name.to_string()),
+        n1.node.nodes().contains(&NodeName::parse(n4_name).unwrap()),
         "n4 must appear in n1's nodes() list after joining"
     );
 
@@ -528,7 +529,9 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
     // perspective. n1's pool entry for n4 points at a dead socket; on n1's
     // next poll_all, ConnectionClosed fires nodedown_fanout -> mailbox delivery.
     rt.block_on(async {
-        n4.node.disconnect(NODE_NAMES[0]).await;
+        n4.node
+            .disconnect(&NodeName::parse(NODE_NAMES[0]).unwrap())
+            .await;
     });
 
     // --- Step 10: Assert n1 receives {nodedown, dm4@127.0.0.1} within 2s. ---
@@ -554,7 +557,7 @@ fn dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges() {
 
     // n4 must also be gone from n1's nodes() list.
     assert!(
-        !n1.node.nodes().contains(&n4_name.to_string()),
+        !n1.node.nodes().contains(&NodeName::parse(n4_name).unwrap()),
         "n4 must no longer appear in n1's nodes() list after disconnecting"
     );
 

@@ -96,7 +96,7 @@ fn is_cross_sched_delivery(signal: &CrossSchedSignal) -> bool {
 }
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Ref as DreamRef, ReprView, Term};
 use dreamvm_timer::TimerWheel;
-use erly_symbols::{Atom as ErlAtom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
+use erly_symbols::{Atom as ErlAtom, NodeName, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
 use crate::alias_registry::{CompletionSender, SharedAliasRegistry};
 use crate::live_set::SharedLiveSet;
@@ -586,7 +586,7 @@ impl PendingDistSend {
 #[derive(Debug, Clone)]
 pub struct PendingDistDemonitor {
     /// The remote node's name. Resolved at drain time against the peer pool.
-    pub target_node: String,
+    pub target_node: NodeName,
     /// The local watcher pid (the demonitor caller).
     pub watcher: ErlPid,
     /// The remote target pid being demonitored.
@@ -645,7 +645,7 @@ impl PendingDistDemonitor {
 pub struct PendingDistMonitor {
     /// The remote node's name (e.g. `"node@host"`). Resolved at drain
     /// time against the peer pool.
-    pub target_node: String,
+    pub target_node: NodeName,
     /// The local watcher pid (the caller of `erlang:monitor/2`).
     pub watcher: ErlPid,
     /// The remote target pid being monitored. For a `{Name, Node}` name-target
@@ -742,7 +742,7 @@ impl PendingOffVmRemoteChannelMonitor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingOffVmRemoteChannelDemonitor {
     /// Peer whose connection owns the channel monitor.
-    pub target_node: String,
+    pub target_node: NodeName,
     /// Shared monitor and reply-alias reference.
     pub ref_: ErlRef,
 }
@@ -768,7 +768,8 @@ struct EstablishedOffVmRemoteChannelMonitor {
 impl EstablishedOffVmRemoteChannelMonitor {
     fn into_demonitor(self) -> PendingOffVmRemoteChannelDemonitor {
         PendingOffVmRemoteChannelDemonitor {
-            target_node: self.target.node_name().to_owned(),
+            target_node: NodeName::parse(self.target.node_name())
+                .expect("an established remote channel monitor has a valid node identity"),
             ref_: self.ref_,
         }
     }
@@ -800,7 +801,7 @@ impl PendingDistMonitor {
 #[derive(Debug, Clone)]
 pub struct PendingDistNameMonitorBind {
     /// Peer connection which owns the inbound monitor.
-    pub peer_node: String,
+    pub peer_node: NodeName,
     /// Monitor reference reserved on that connection.
     pub ref_: ErlRef,
     /// Process selected by the registered-name lookup at monitor time.
@@ -830,7 +831,7 @@ pub struct PendingDistNameMonitorBind {
 #[derive(Debug, Clone)]
 pub struct PendingDistLink {
     /// The remote node's name. Resolved at drain time against the peer pool.
-    pub target_node: String,
+    pub target_node: NodeName,
     /// The local linking process (the `link/1` caller).
     pub local: ErlPid,
     /// The remote process being linked to.
@@ -886,7 +887,7 @@ pub enum DistExitTarget {
 #[derive(Debug, Clone)]
 pub struct PendingDistExit {
     /// The remote node's name. Resolved at drain time against the peer pool.
-    pub target_node: String,
+    pub target_node: NodeName,
     /// The signalling process (the `exit/2` caller).
     pub from: ErlPid,
     /// The remote process (pid) or alias (ref) receiving the exit2 signal.
@@ -1013,7 +1014,7 @@ pub enum PendingDistRelationshipNoproc {
 #[derive(Debug, Clone)]
 pub struct PendingDistUnlink {
     /// The remote node's name. Resolved at drain time against the peer pool.
-    pub target_node: String,
+    pub target_node: NodeName,
     /// The unlink sequence identifier (matches the later `UNLINK_ID_ACK`).
     pub id: u64,
     /// The local unlinking process (the `unlink/1` caller).
@@ -1049,7 +1050,7 @@ impl PendingDistUnlink {
 pub struct PendingDistSpawnReply {
     /// The remote node that sent the spawn request (and must receive the reply).
     /// Derived from `from.node()` in the original spawn request.
-    pub peer_node: String,
+    pub peer_node: NodeName,
     /// The requesting process on the remote node (the `to` in the SPAWN_REPLY).
     pub to: ErlPid,
     /// The correlation reference from the original spawn request.
@@ -1102,7 +1103,7 @@ impl PendingDistSpawnReply {
 #[derive(Debug, Clone)]
 pub struct PendingDistSpawnRequest {
     /// The target node name (e.g. `"node@host"`). Resolved at drain time.
-    pub target_node: String,
+    pub target_node: NodeName,
     /// The calling process pid (the spawner). The target node sends the
     /// `DOP_SPAWN_REPLY` back to this pid; it is also set as the `from` field
     /// in the request so the spawned process inherits the correct parent.
@@ -1162,7 +1163,7 @@ impl PendingDistSpawnRequest {
 #[derive(Debug, Clone)]
 pub struct PendingDistSpawnLink {
     /// Remote peer that owns the spawned child.
-    pub peer_node: String,
+    pub peer_node: NodeName,
     /// Local process that issued the spawn request.
     pub requester: ErlPid,
     /// Remote child returned by the successful spawn reply.
@@ -1240,7 +1241,7 @@ impl PendingDistSpawnLink {
 #[derive(Debug, Clone)]
 pub struct DistSpawnCleanupState {
     /// Peer that owns the possible child and pending relationship.
-    pub peer_node: String,
+    pub peer_node: NodeName,
     /// Whether a successful reply confirms a target-side link.
     pub link: bool,
     /// Whether a successful reply confirms a target-side monitor.
@@ -1291,7 +1292,7 @@ pub struct DistSpawnCleanupRegistry {
 #[derive(Debug, Clone)]
 pub struct DistSpawnReplyState {
     /// Peer node the request was sent to; retained for exit/disconnect cleanup.
-    pub peer_node: String,
+    pub peer_node: NodeName,
     /// The reply message tag (`{Tag, Ref, ok|error, Pid|Reason}`). Default
     /// `spawn_reply`; overridden by `{reply_tag, T}`. Detached off-heap.
     pub reply_tag: dreamvm_term::OffHeapTerm,
@@ -2676,7 +2677,7 @@ impl ProcessTable {
     /// queue the corresponding connection-table bind.
     pub fn bind_inbound_dist_name_monitor(
         &mut self,
-        peer_node: String,
+        peer_node: NodeName,
         ref_: ErlRef,
         target: ErlPid,
     ) {
@@ -3047,26 +3048,26 @@ impl ProcessTable {
     }
 
     /// Retire cleanup owned by a connection that went down before replying.
-    pub fn drop_dist_spawn_cleanup_for_node(&self, node: &str) {
+    pub fn drop_dist_spawn_cleanup_for_node(&self, node: &NodeName) {
         self.dist_spawn_cleanup
             .inner
             .lock()
             .expect("distributed-spawn cleanup registry poisoned")
-            .retain(|_, state| state.peer_node != node);
+            .retain(|_, state| &state.peer_node != node);
     }
 
     /// Resolve every live request pending on a disconnected peer as
     /// `{Tag, Ref, error, noconnection}` and retire its reply state.
-    pub fn resolve_dist_spawn_nodedown(&mut self, node: &str) {
+    pub fn resolve_dist_spawn_nodedown(&mut self, node: &NodeName) {
         self.pending_dist_spawn_requests
-            .retain(|request| request.target_node != node);
+            .retain(|request| &request.target_node != node);
         let mut pending = Vec::new();
         for (_, process) in self.processes.iter() {
             let Some(rare) = process.rare_opt() else {
                 continue;
             };
             for (request_ref, state) in &rare.dist_spawn_reply_state {
-                if state.peer_node == node {
+                if &state.peer_node == node {
                     pending.push((process.pid.inner().clone(), request_ref.clone()));
                 }
             }
@@ -3914,6 +3915,31 @@ impl ProcessTable {
     /// Whether `node` names this process table, including its wire alias.
     pub fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
         node == self.local_node() || self.wire_node_alias.as_ref() == Some(node)
+    }
+
+    /// Resolve a fiber timer destination against this VM's live node identity.
+    ///
+    /// Native fibers accept the same typed destination shape as their send and
+    /// call methods. Timers remain local-only, so a local `{Name, Node}` is
+    /// lowered to `Name` before it reaches the ordinary timer wheel while a
+    /// remote pid or node-qualified name is rejected.
+    #[doc(hidden)]
+    pub fn normalize_fiber_timer_dest(&self, dest: &Term) -> Result<Term, SendError> {
+        match dest.view() {
+            ReprView::Pid(pid) if self.is_local_node(pid.inner().node()) => Ok(dest.clone()),
+            ReprView::Atom(_) => Ok(dest.clone()),
+            ReprView::Tuple(elements) if elements.len() == 2 => {
+                match (elements[0].view(), elements[1].view()) {
+                    (ReprView::Atom(_), ReprView::Atom(node))
+                        if self.is_local_node(node.atom()) =>
+                    {
+                        Ok(elements[0].clone())
+                    }
+                    _ => Err(SendError::BadTarget),
+                }
+            }
+            _ => Err(SendError::BadTarget),
+        }
     }
 
     /// Convert a pid that names this VM to its internal process identity.
@@ -6340,9 +6366,11 @@ impl ProcessTable {
                         // bif_demonitor's remote arm. No-op for the common local
                         // io-server (the intercept above only matches an
                         // io_reply_waiters ref).
-                        if !self.is_local_node(mon_target.node()) {
+                        if !self.is_local_node(mon_target.node())
+                            && let Ok(target_node) = NodeName::parse(mon_target.node().as_str())
+                        {
                             self.pending_dist_demonitors.push(PendingDistDemonitor {
-                                target_node: mon_target.node().as_str().to_string(),
+                                target_node,
                                 watcher: observer.clone(),
                                 target: mon_target.clone(),
                                 ref_: erl_ref.clone(),
@@ -7031,13 +7059,15 @@ impl ProcessTable {
             // The setup already reached the daemon. Use the canonical
             // distributed demonitor queue; the daemon removes the
             // connection-side local-monitor entry and emits DEMONITOR_P.
-            self.pending_dist_demonitors.push(PendingDistDemonitor {
-                target_node: server.node().as_str().to_owned(),
-                watcher: pid.clone(),
-                target: server.monitor_pid(),
-                ref_: reply_ref.clone(),
-                watched_name: server.watched_name().cloned(),
-            });
+            if let Ok(target_node) = NodeName::parse(server.node().as_str()) {
+                self.pending_dist_demonitors.push(PendingDistDemonitor {
+                    target_node,
+                    watcher: pid.clone(),
+                    target: server.monitor_pid(),
+                    ref_: reply_ref.clone(),
+                    watched_name: server.watched_name().cloned(),
+                });
+            }
             handled_remote_monitor_cleanup.insert(reply_ref);
         }
 
@@ -7244,9 +7274,11 @@ impl ProcessTable {
                 .and_then(Process::rare_opt)
                 .and_then(|rare| rare.name_monitors_out.get(ref_id))
                 .map(|(name, _)| name.atom().clone());
-            if !self.cancel_pending_dist_monitor(pid, target_pid, ref_id) {
+            if !self.cancel_pending_dist_monitor(pid, target_pid, ref_id)
+                && let Ok(target_node) = NodeName::parse(target_pid.node().as_str())
+            {
                 self.pending_dist_demonitors.push(PendingDistDemonitor {
-                    target_node: target_pid.node().as_str().to_owned(),
+                    target_node,
                     watcher: pid.clone(),
                     target: target_pid.clone(),
                     ref_: ref_id.clone(),
@@ -10055,7 +10087,7 @@ mod tests {
         assert_eq!(
             table.take_pending_off_vm_remote_channel_demonitors(),
             vec![PendingOffVmRemoteChannelDemonitor {
-                target_node: "peer@host".to_string(),
+                target_node: NodeName::parse("peer@host").unwrap(),
                 ref_: call.ref_,
             }]
         );
@@ -14853,7 +14885,7 @@ mod tests {
             trace_token: None,
         });
         t.pending_dist_exits.push(PendingDistExit {
-            target_node: "n@h".to_string(),
+            target_node: NodeName::parse("n@h").unwrap(),
             from: pid(3),
             to: DistExitTarget::Pid(pid(4)),
             reason: off(exit_reason.clone()),
@@ -14864,7 +14896,7 @@ mod tests {
             reason: off(linkexit_reason.clone()),
         });
         t.pending_dist_spawn_requests.push(PendingDistSpawnRequest {
-            target_node: "n@h".to_string(),
+            target_node: NodeName::parse("n@h").unwrap(),
             from: pid(6),
             group_leader: pid(7),
             module: "m".parse().expect("atom"),

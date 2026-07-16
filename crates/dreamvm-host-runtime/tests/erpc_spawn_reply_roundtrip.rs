@@ -148,7 +148,7 @@ fn erpc_spawn_reply_routes_to_the_real_requester_not_the_sentinel() {
     );
     assert_eq!(
         reply.peer_node,
-        requester.node().as_str(),
+        erly_symbols::NodeName::parse(requester.node().as_str()).expect("valid requester node"),
         "SPAWN_REPLY must route to the requester's node"
     );
     assert_eq!(

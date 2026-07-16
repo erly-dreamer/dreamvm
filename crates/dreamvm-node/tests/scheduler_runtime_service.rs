@@ -104,10 +104,15 @@ fn start_distributed_vm() -> Result<(SchedulerRuntime, Endpoint), TestError> {
                 .await
                 .map_err(service_error)?;
                 let epmd_address = epmd.address();
-                let mut node = DreamNode::with_epmd(NODE_NAME, COOKIE, atoms, epmd_address)
-                    .map_err(service_error)?
-                    .with_visibility(true)
-                    .with_io_accounting(io_accounting);
+                let mut node = DreamNode::with_epmd(
+                    erly_symbols::NodeName::parse(NODE_NAME).unwrap(),
+                    COOKIE,
+                    atoms,
+                    epmd_address,
+                )
+                .map_err(service_error)?
+                .with_visibility(true)
+                .with_io_accounting(io_accounting);
                 let dist_port = node
                     .listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
                     .await

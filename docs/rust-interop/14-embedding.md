@@ -457,11 +457,12 @@ use dreamvm_native::embed::{LocalCluster, LocalClusterConfig};
 
 let cluster = LocalCluster::start_blocking(
     LocalClusterConfig::new("development-cookie")
-        .node("alpha@127.0.0.1", VmConfig::new())
-        .node("beta@127.0.0.1", VmConfig::new()),
+        .node(NodeName::parse("alpha@127.0.0.1")?, VmConfig::new())
+        .node(NodeName::parse("beta@127.0.0.1")?, VmConfig::new()),
 )?;
 
-let alpha = cluster.node("alpha@127.0.0.1").expect("declared member");
+let alpha_name = NodeName::parse("alpha@127.0.0.1")?;
+let alpha = cluster.node(&alpha_name).expect("declared member");
 // Use `alpha` like any other VM-scoped `Node` handle.
 let _ = alpha;
 

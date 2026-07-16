@@ -46,7 +46,7 @@
 //! the identity threaded down from the L9 `DreamNode` coordinator that owns it.
 
 use erly_etf::{NativeRecord as EtfNativeRecord, NewFun as EtfNewFun, Term as EtfTerm};
-use erly_symbols::{Atom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
 
 /// The registered local-node identity used to resolve local pids/ports/refs at
 /// wire-encode time (DREAM's stand-in for OTP's `erts_this_node`).
@@ -66,19 +66,11 @@ pub struct LocalNodeIdentity {
 }
 
 impl LocalNodeIdentity {
-    /// Build the identity from the registered node-name string + creation.
-    ///
-    /// Returns `None` only if `node_name` exceeds the atom length cap -- it never
-    /// should, since it came from an already-validated `NodeName`. A `None` here
-    /// means the caller encodes without substitution rather than failing the
-    /// send. (`Atom::parse` is permissive about content -- atoms may contain
-    /// spaces and arbitrary UTF-8 -- so a syntactically odd name still builds an
-    /// identity; the `NodeName` parse upstream is the real name validator.)
-    pub fn new(node_name: &str, creation: u32) -> Option<Self> {
-        node_name
-            .parse::<Atom>()
-            .ok()
-            .map(|node| Self { node, creation })
+    /// Build the identity from a validated node name and creation.
+    pub fn new(node_name: &NodeName, creation: u32) -> Self {
+        let node = Atom::from_utf8(node_name.as_str().as_bytes())
+            .expect("a validated node name always fits in a BEAM atom");
+        Self { node, creation }
     }
 
     /// Resolve every locally-minted pid/port/ref in `term` to the registered
@@ -240,7 +232,7 @@ mod tests {
     }
 
     fn identity() -> LocalNodeIdentity {
-        LocalNodeIdentity::new("dream@host", 42).unwrap()
+        LocalNodeIdentity::new(&NodeName::parse("dream@host").unwrap(), 42)
     }
 
     #[test]
@@ -417,18 +409,8 @@ mod tests {
     }
 
     #[test]
-    fn new_builds_for_a_valid_node_name() {
-        // `Atom::parse` is content-permissive (the upstream NodeName parse is the
-        // real validator), so a well-formed node name always builds an identity.
-        assert!(LocalNodeIdentity::new("dream@host", 1).is_some());
-    }
-
-    #[test]
-    fn new_returns_none_when_name_exceeds_atom_cap() {
-        // The only failure mode: a name longer than the atom length cap. It
-        // cannot arise from a validated NodeName, but the None path must be
-        // exercised so the no-substitution fallback is covered.
-        let too_long = "a".repeat(1024);
-        assert!(LocalNodeIdentity::new(&too_long, 1).is_none());
+    fn new_uses_the_validated_node_identity() {
+        let identity = LocalNodeIdentity::new(&NodeName::parse("dream@host").unwrap(), 1);
+        assert_eq!(identity.node.as_str(), "dream@host");
     }
 }

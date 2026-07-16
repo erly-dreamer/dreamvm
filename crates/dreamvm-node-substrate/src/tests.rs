@@ -244,18 +244,10 @@ fn reply_gen_call_remote_alias_routes_over_dist_as_alias_send() {
 
     match rx.try_recv().expect("a HostOp was pushed") {
         HostOp::Send {
-            dest:
-                SendDest::AliasRef {
-                    peer_node,
-                    alias_ref,
-                },
+            dest: SendDest::AliasRef { alias_ref },
             ..
         } => {
-            assert_eq!(
-                peer_node,
-                atom("peer@host"),
-                "alias send targets the peer node"
-            );
+            assert_eq!(alias_ref.node(), &atom("peer@host"));
             assert_eq!(alias_ref, mref, "alias is the gen:call Mref");
         }
         other => panic!("expected HostOp::Send AliasRef for a remote alias caller, got {other:?}"),
@@ -547,7 +539,7 @@ fn host_op_variants_are_clone_and_eq() {
     let send = HostOp::Send {
         from: test_pid(5),
         dest: SendDest::RemoteName {
-            node: atom("n@h"),
+            node: erly_symbols::NodeName::parse("n@h").expect("valid node name"),
             name: atom("svc"),
         },
         msg: off(DreamTerm::nil()),

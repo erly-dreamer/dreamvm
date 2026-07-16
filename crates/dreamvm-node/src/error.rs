@@ -1,5 +1,6 @@
 //! Error types for the per-node coordinator.
 
+use erly_symbols::NodeName;
 use thiserror::Error;
 
 /// Errors from [`crate::DreamNode`] operations.
@@ -22,7 +23,7 @@ pub enum NodeCoordError {
     #[error("connect to '{peer}' failed: {reason}")]
     ConnectFailed {
         /// The peer node name.
-        peer: String,
+        peer: NodeName,
         /// The underlying error description.
         reason: String,
     },
@@ -36,7 +37,7 @@ pub enum NodeCoordError {
     #[error("no active connection to peer '{peer}'")]
     NoConnection {
         /// The target peer node name.
-        peer: String,
+        peer: NodeName,
     },
 
     /// An accept was requested before the node started listening.

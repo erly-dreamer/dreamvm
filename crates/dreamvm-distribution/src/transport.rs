@@ -205,11 +205,11 @@ impl DistTransport {
         }
     }
 
-    /// The peer's node name string.
-    pub fn peer_name(&self) -> String {
+    /// The peer's node identity.
+    pub fn peer_name(&self) -> erly_symbols::NodeName {
         match self {
-            DistTransport::Plain(c, _) => c.peer().name.to_string(),
-            DistTransport::Tls(c, _) => c.peer().name.to_string(),
+            DistTransport::Plain(c, _) => c.peer().name.clone(),
+            DistTransport::Tls(c, _) => c.peer().name.clone(),
         }
     }
 

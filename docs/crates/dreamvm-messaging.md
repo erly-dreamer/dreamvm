@@ -30,6 +30,12 @@ The crate owns protocol shapes, not process execution. Scheduler admission,
 mailbox waiting, VM-scoped handles, timeout policy, and process-home APIs live
 in higher layers.
 
+Node-qualified destinations and node-up/down deliveries carry
+`erly_symbols::NodeName`, not an unvalidated string or a general-purpose atom.
+The scheduler converts that identity to a BEAM atom only when constructing a
+term or distribution frame. A malformed atom that resembles a node event stays
+`Delivery::Foreign`, preserving the original mailbox value.
+
 ## Wire compatibility
 
 `classify` accepts all three `gen:reply_tag()` forms used by OTP:

@@ -322,7 +322,7 @@ instead of translating them into a second set of startup variants.
 - A `Node` compares and hashes by that same private VM scope. Cloned handles are
   equal, while handles for independent VMs remain distinct even when their
   BEAM node names match. `Node::name` returns the live canonical name as an
-  owned `Atom`; it is available in native-only builds and reports
+  owned `NodeName`; it is available in native-only builds and reports
   `nonode@nohost` until a BEAM-capable VM starts named distribution.
 - Fixed atom names use the prelude's `atom("name")`, which accepts only static
   names and returns the canonical `erly-symbols` identity. Names selected at

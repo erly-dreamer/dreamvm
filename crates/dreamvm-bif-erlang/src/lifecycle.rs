@@ -1115,9 +1115,10 @@ pub fn request_connect_node(node_name: &str) -> Option<tokio::sync::oneshot::Rec
     if !is_alive_override() {
         return None;
     }
+    let node_name = erly_symbols::NodeName::parse(node_name).ok()?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     current_or_fallback().connect_state.push(ConnectReq {
-        node: node_name.to_owned(),
+        node: node_name,
         reply: Some(Box::new(move |connected| {
             let _ = tx.send(connected);
         })),
@@ -1139,11 +1140,14 @@ pub fn enqueue_auto_connect(node_name: &str) {
     // Dedupe on the pending set; `mark_connect_pending` returns false if already
     // present (or the lock is poisoned).
     let vm = current_or_fallback();
-    if !vm.connect_state.mark_pending(node_name) {
+    let Ok(node_name) = erly_symbols::NodeName::parse(node_name) else {
+        return;
+    };
+    if !vm.connect_state.mark_pending(&node_name) {
         return;
     }
     vm.connect_state.push(ConnectReq {
-        node: node_name.to_owned(),
+        node: node_name,
         reply: None,
     });
 }
@@ -1155,13 +1159,14 @@ pub fn enqueue_auto_connect(node_name: &str) {
 /// node whose connection is being set up buffers rather than returning the atom
 /// `noconnect`.
 pub(crate) fn is_connect_pending(node_name: &str) -> bool {
-    current_or_fallback().connect_state.is_pending(node_name)
+    erly_symbols::NodeName::parse(node_name)
+        .is_ok_and(|name| current_or_fallback().connect_state.is_pending(&name))
 }
 
 /// Clear a pending auto-connect in an explicitly selected VM.
 pub fn clear_connect_pending_on(
     state: &dreamvm_resources::connect_queue::ConnectState,
-    node_name: &str,
+    node_name: &erly_symbols::NodeName,
 ) {
     state.clear_pending(node_name);
 }

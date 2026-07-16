@@ -237,7 +237,7 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
     // accepts only one connection per remote node name, so we dial exactly once
     // and drive the round-trip on this `PeerConnection`.
     let mut peer = client
-        .connect_peer(peer_node)
+        .connect_peer(&erly_symbols::NodeName::parse(peer_node).unwrap())
         .await
         .unwrap_or_else(|e| panic!("DREAM handshake to the real C-BEAM node must complete: {e}"));
 

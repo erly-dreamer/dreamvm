@@ -129,11 +129,16 @@ async fn drive<F: Future>(scheduler: &mut Scheduler, fut: F) -> F::Output {
 }
 
 fn node(name: &str, sched: &Scheduler) -> DreamNode {
-    DreamNode::with_epmd(name, COOKIE, sched.arc_atom_table(), BOGUS_EPMD)
-        .expect("valid node")
-        .with_visibility(true)
-        .with_epmd_module(Some("my_epmd"))
-        .with_native_callback_handle(sched.native_callback_handle())
+    DreamNode::with_epmd(
+        erly_symbols::NodeName::parse(name).unwrap(),
+        COOKIE,
+        sched.arc_atom_table(),
+        BOGUS_EPMD,
+    )
+    .expect("valid node")
+    .with_visibility(true)
+    .with_epmd_module(Some("my_epmd"))
+    .with_native_callback_handle(sched.native_callback_handle())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -171,8 +176,9 @@ async fn custom_epmd_module_drives_listen_register_and_a_connect_round_trip() {
 
     // B connects to A: address_please + port_please resolve 127.0.0.1:port. Run
     // B's dial (pumped for its callbacks) concurrently with A's accept.
+    let a_name = erly_symbols::NodeName::parse("a@127.0.0.1").unwrap();
     let (cres, ares) = tokio::join!(
-        drive(&mut sched_b, node_b.connect("a@127.0.0.1")),
+        drive(&mut sched_b, node_b.connect(&a_name)),
         node_a.accept_loop(Some(1), Some(Duration::from_secs(10))),
     );
     cres.expect("B.connect via my_epmd");
@@ -180,11 +186,13 @@ async fn custom_epmd_module_drives_listen_register_and_a_connect_round_trip() {
 
     assert_eq!(
         accepted,
-        vec!["b@127.0.0.1".to_owned()],
+        vec![erly_symbols::NodeName::parse("b@127.0.0.1").unwrap()],
         "A must accept the inbound dial from B"
     );
     assert!(
-        node_b.nodes_connected().contains(&"a@127.0.0.1".to_owned()),
+        node_b
+            .nodes_connected()
+            .contains(&erly_symbols::NodeName::parse("a@127.0.0.1").unwrap()),
         "B's pool must hold the outbound connection to A"
     );
     // The seam under test: A's INBOUND acceptor handshake must advertise the
@@ -193,7 +201,7 @@ async fn custom_epmd_module_drives_listen_register_and_a_connect_round_trip() {
     // over the wire when B dialed in -- exactly the value a real peer's
     // net_kernel would record for A.
     assert_eq!(
-        node_b.peer_creation("a@127.0.0.1"),
+        node_b.peer_creation(&erly_symbols::NodeName::parse("a@127.0.0.1").unwrap()),
         Some(42),
         "A's inbound handshake must advertise the register_node creation (42), \
          not the no-EPMD bind-time placeholder"
@@ -262,7 +270,11 @@ port_please(_Name, _Ip) -> noport.
     let mut sched = scheduler_with_module(&bytes);
     let mut n = node("d@127.0.0.1", &sched);
 
-    let res = drive(&mut sched, n.connect("nosuch@127.0.0.1")).await;
+    let res = drive(
+        &mut sched,
+        n.connect(&erly_symbols::NodeName::parse("nosuch@127.0.0.1").unwrap()),
+    )
+    .await;
     match res {
         Err(dreamvm_node::NodeCoordError::ConnectFailed { peer, reason }) => {
             assert!(

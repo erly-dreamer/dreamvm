@@ -127,7 +127,7 @@ async fn tls_mutual_auth_roundtrip() {
     // so `poll_all` drives it.
     let dialer = tokio::spawn(async move {
         let peer = client
-            .connect_peer("dream_tls_acc@127.0.0.1")
+            .connect_peer(&erly_symbols::NodeName::parse("dream_tls_acc@127.0.0.1").unwrap())
             .await
             .expect("TLS initiator handshake must complete");
         (client, peer)
@@ -137,7 +137,7 @@ async fn tls_mutual_auth_roundtrip() {
         .accept_one(&mut listener)
         .await
         .expect("TLS acceptor handshake must complete");
-    assert_eq!(node_key, "dream_tls_init@127.0.0.1");
+    assert_eq!(node_key.as_str(), "dream_tls_init@127.0.0.1");
     assert!(
         server.is_connected(&node_key),
         "the acceptor must hold the established TLS peer"
@@ -223,7 +223,11 @@ async fn tls_wrong_ca_peer_is_rejected() {
         &bad.ca_pem,
     ));
 
-    let dialer = tokio::spawn(async move { client.connect_peer("dream_tls_acc2@127.0.0.1").await });
+    let dialer = tokio::spawn(async move {
+        client
+            .connect_peer(&erly_symbols::NodeName::parse("dream_tls_acc2@127.0.0.1").unwrap())
+            .await
+    });
 
     // The acceptor must reject the wrong-CA peer at the TLS handshake rather
     // than establishing a connection.
@@ -326,7 +330,7 @@ async fn tls_busy_dist_port_parks_then_resumes() {
 
     let dialer = tokio::spawn(async move {
         let peer = client
-            .connect_peer("dream_tls_busy_acc@127.0.0.1")
+            .connect_peer(&erly_symbols::NodeName::parse("dream_tls_busy_acc@127.0.0.1").unwrap())
             .await
             .expect("TLS initiator handshake must complete");
         (client, peer)
@@ -336,7 +340,7 @@ async fn tls_busy_dist_port_parks_then_resumes() {
         .accept_one(&mut listener)
         .await
         .expect("TLS acceptor handshake must complete");
-    assert_eq!(node_key, "dream_tls_busy_init@127.0.0.1");
+    assert_eq!(node_key.as_str(), "dream_tls_busy_init@127.0.0.1");
 
     let (_client, mut peer) = dialer.await.expect("dialer task must not panic");
     assert!(

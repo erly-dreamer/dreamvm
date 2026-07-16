@@ -28,7 +28,7 @@ use dreamvm_process::ProcessTable;
 use dreamvm_term::{AtomIndex, Pid, Ref as DreamRef, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_io_lib::{PrintableRange, format_with_printable_range};
-use erly_symbols::Pid as ErlPid;
+use erly_symbols::{NodeName, Pid as ErlPid};
 
 // ---------------------------------------------------------------------------
 // Atom helpers
@@ -944,7 +944,8 @@ fn send_io_request_to_pid(
         table
             .pending_dist_monitors
             .push(dreamvm_process::PendingDistMonitor {
-                target_node: io_erl_pid.node().as_str().to_string(),
+                target_node: NodeName::parse(io_erl_pid.node().as_str())
+                    .map_err(|_| Exception::badarg_no_interner())?,
                 watcher: caller.inner().clone(),
                 target: io_erl_pid.clone(),
                 ref_: erl_ref.clone(),

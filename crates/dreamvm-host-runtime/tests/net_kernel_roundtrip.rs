@@ -75,13 +75,13 @@ fn schedulers_isolate_connect_state_and_waiters() {
     let (tx_a, mut rx_a) = tokio::sync::oneshot::channel();
     let (tx_b, mut rx_b) = tokio::sync::oneshot::channel();
     state_a.push(ConnectReq {
-        node: PEER.to_owned(),
+        node: erly_symbols::NodeName::parse(PEER).unwrap(),
         reply: Some(Box::new(move |connected| {
             let _ = tx_a.send(connected);
         })),
     });
     state_b.push(ConnectReq {
-        node: PEER.to_owned(),
+        node: erly_symbols::NodeName::parse(PEER).unwrap(),
         reply: Some(Box::new(move |connected| {
             let _ = tx_b.send(connected);
         })),
@@ -258,7 +258,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
     // --- Leg 2: NodeUp forwards into net_kernel -> {nodeup, peer} to subscriber.
     sched.apply_dist_events(vec![DistEvent::NodeUp {
         is_hidden: false,
-        node: PEER.to_string(),
+        node: erly_symbols::NodeName::parse(PEER).expect("valid peer node"),
         connection_id: None,
     }]);
     let mut drive_host = {
@@ -273,7 +273,7 @@ fn node_event_forwards_to_net_kernel_monitor_nodes_subscriber() {
     // --- Leg 3: NodeDown forwards into net_kernel -> {nodedown, peer}. ---
     sched.apply_dist_events(vec![DistEvent::NodeDown {
         is_hidden: false,
-        node: PEER.to_string(),
+        node: erly_symbols::NodeName::parse(PEER).expect("valid peer node"),
         cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
         notify_node_observers: true,
         link_pairs: Vec::new(),

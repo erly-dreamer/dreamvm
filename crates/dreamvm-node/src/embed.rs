@@ -22,7 +22,7 @@ use crate::{
 /// the distribution cookie.
 #[derive(Clone)]
 pub struct NamedNodeConfig {
-    name: String,
+    name: NodeName,
     cookie: String,
     epmd_strategy: EpmdStrategy,
     epmd_address: SocketAddr,
@@ -67,9 +67,9 @@ impl Eq for NamedNodeConfig {}
 impl NamedNodeConfig {
     /// Configure a node identity and its shared authentication cookie.
     #[must_use]
-    pub fn new(name: impl Into<String>, cookie: impl Into<String>) -> Self {
+    pub fn new(name: NodeName, cookie: impl Into<String>) -> Self {
         Self {
-            name: name.into(),
+            name,
             cookie: cookie.into(),
             epmd_strategy: EpmdStrategy::Auto,
             epmd_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 4369)),
@@ -169,14 +169,6 @@ pub enum NamedNodeBootError {
         /// Configured BEAM scheduler-worker count.
         scheduler_count: usize,
     },
-    /// The node name is not a valid `name@host` identity.
-    #[error("invalid named-node identity {name:?}: {reason}")]
-    InvalidNodeName {
-        /// The rejected identity.
-        name: String,
-        /// The parser's reason.
-        reason: String,
-    },
     /// Distribution must not use an empty authentication cookie.
     #[error("named-node cookie must not be empty")]
     EmptyCookie,
@@ -205,10 +197,7 @@ fn build_named_node(
     scheduler: &mut dreamvm_sched::Scheduler,
     runtime: &tokio::runtime::Handle,
 ) -> Result<DistributionRuntime, NamedNodeBootError> {
-    NodeName::parse(&config.name).map_err(|error| NamedNodeBootError::InvalidNodeName {
-        name: config.name.clone(),
-        reason: error.to_string(),
-    })?;
+    let canonical_name = config.name.clone();
     if config.cookie.is_empty() {
         return Err(NamedNodeBootError::EmptyCookie);
     }
@@ -226,18 +215,14 @@ fn build_named_node(
     {
         return Err(NamedNodeBootError::NetKernelAlreadyRegistered);
     }
-    let node_name = Atom::from_utf8(config.name.as_bytes()).map_err(|error| {
-        NamedNodeBootError::InvalidNodeName {
-            name: config.name.clone(),
-            reason: error.to_string(),
-        }
-    })?;
+    let node_name = Atom::from_utf8(config.name.as_str().as_bytes())
+        .expect("a validated node name always fits in a BEAM atom");
 
     runtime.block_on(async move {
         let epmd = EpmdLease::start(config.epmd_strategy, config.epmd_address).await?;
         let epmd_address = epmd.address();
         let mut node = match DreamNode::with_epmd(
-            &config.name,
+            config.name.clone(),
             &config.cookie,
             scheduler.arc_atom_table(),
             epmd_address,
@@ -263,9 +248,9 @@ fn build_named_node(
         let registries = scheduler.vm_registries();
         dreamvm_bif_erlang::lifecycle::seed_default_cookie(&registries, &config.cookie);
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&registries, true);
-        dreamvm_bif_erlang::lifecycle::seed_live_node(&registries, &config.name);
+        dreamvm_bif_erlang::lifecycle::seed_live_node(&registries, config.name.as_str());
         dreamvm_bif_erlang::lifecycle::seed_node_creation(&registries, node.node_creation());
-        scheduler.assign_live_node(node_name.clone());
+        scheduler.assign_live_node(canonical_name.clone());
         // The VM booted before distribution selected its public node name, so
         // local pids remain keyed under the internal nonode identity. Refs
         // minted after static naming already carry the public name, while refs
@@ -289,7 +274,7 @@ fn build_named_node(
 
         let mut distribution = DistributionRuntime::new(node, Some(epmd));
         distribution.set_coordinator_notify(scheduler.scheduler_inbox_notify());
-        distribution.set_worker_node_alias(node_name);
+        distribution.set_worker_node_name(canonical_name);
         if let Some(publisher) = config.control {
             let control = distribution.enable_control();
             let _ = publisher.send(control);
@@ -448,7 +433,7 @@ mod multi_scheduler_tests {
                         .process_table_mut()
                         .pending_dist_monitors
                         .push(PendingDistMonitor {
-                            target_node: self.target.node().as_str().to_owned(),
+                            target_node: NodeName::parse(self.target.node().as_str()).unwrap(),
                             watcher: watcher.clone(),
                             target: self.target.clone(),
                             ref_: ref_.clone(),
@@ -475,7 +460,7 @@ mod multi_scheduler_tests {
                     .process_table_mut()
                     .pending_dist_demonitors
                     .push(PendingDistDemonitor {
-                        target_node: self.target.node().as_str().to_owned(),
+                        target_node: NodeName::parse(self.target.node().as_str()).unwrap(),
                         watcher: watcher.clone(),
                         target: self.target.clone(),
                         ref_: self.cancel_ref.clone(),
@@ -563,7 +548,7 @@ mod multi_scheduler_tests {
         // public `named_node` preflight remains conservative until every
         // distribution operation has equivalent coverage.
         let (control_tx, control_rx) = mpsc::sync_channel(1);
-        let named = NamedNodeConfig::new(NODE, COOKIE)
+        let named = NamedNodeConfig::new(NodeName::parse(NODE).unwrap(), COOKIE)
             .epmd(EpmdStrategy::Embedded, epmd_address)
             .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .publish_control(control_tx);
@@ -598,7 +583,7 @@ mod multi_scheduler_tests {
         for _ in 0..50 {
             if control
                 .connected_nodes(Duration::from_millis(100))
-                .is_ok_and(|nodes| nodes.iter().any(|node| node == PEER))
+                .is_ok_and(|nodes| nodes.iter().any(|node| node.as_str() == PEER))
             {
                 registered = true;
                 break;
@@ -682,7 +667,7 @@ mod multi_scheduler_tests {
         );
 
         let (control_tx, control_rx) = mpsc::sync_channel(1);
-        let named = NamedNodeConfig::new(NODE, COOKIE)
+        let named = NamedNodeConfig::new(NodeName::parse(NODE).unwrap(), COOKIE)
             .epmd(EpmdStrategy::Embedded, epmd_address)
             .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .publish_control(control_tx);
@@ -717,7 +702,7 @@ mod multi_scheduler_tests {
         for _ in 0..50 {
             if control
                 .connected_nodes(Duration::from_millis(100))
-                .is_ok_and(|nodes| nodes.iter().any(|node| node == PEER))
+                .is_ok_and(|nodes| nodes.iter().any(|node| node.as_str() == PEER))
             {
                 registered = true;
                 break;

@@ -781,7 +781,7 @@ fn fiber_monitors_nodes_with_a_snapshot_and_typed_deliveries() {
 
     sched.apply_dist_events(vec![dreamvm_resources::DistEvent::NodeUp {
         is_hidden: false,
-        node: "new-peer@host".to_owned(),
+        node: erly_symbols::NodeName::parse("new-peer@host").unwrap(),
         connection_id: Some(9),
     }]);
     let (reason, _) = drive_until_exit(&mut sched, &observer, 200_000)
@@ -831,7 +831,7 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
     let (mut sched, sibling_mod) = build_fiber_sched();
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let service = erly_symbols::Atom::known("worker");
-    let remote_node = erly_symbols::Atom::known("peer@host");
+    let remote_node = erly_symbols::NodeName::parse("peer@host").unwrap();
     let destination = (service.clone(), remote_node.clone());
 
     let fiber_pid = spawn_fiber(
@@ -860,7 +860,7 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
     assert!(
         matches!(&pending[0].target,
             DistSendTarget::RegName { name, node }
-                if name.atom() == &service && node.atom() == &remote_node),
+                if name.atom() == &service && node.atom().as_str() == remote_node.as_str()),
         "the distribution target must preserve the registered name and node"
     );
     assert!(matches!(pending[0].msg.view(), ReprView::Int(42)));
@@ -876,7 +876,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
     let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let service = erly_symbols::Atom::known("worker");
-    let remote_node = erly_symbols::Atom::known("peer@host");
+    let remote_node = erly_symbols::NodeName::parse("peer@host").unwrap();
     let destination = (service.clone(), remote_node.clone());
 
     let fiber_pid = spawn_fiber(
@@ -905,7 +905,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
         .take_pending_dist_monitors()
         .pop()
         .expect("the name-target monitor is queued");
-    assert_eq!(monitor.target_node, remote_node.as_str());
+    assert_eq!(monitor.target_node, remote_node);
     assert_eq!(
         monitor.watched_name.as_ref().map(|name| name.as_str()),
         Some(service.as_str())
@@ -919,7 +919,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
     assert!(matches!(
         &send.target,
         DistSendTarget::RegName { name, node }
-            if name.atom() == &service && node.atom() == &remote_node
+            if name.atom() == &service && node.atom().as_str() == remote_node.as_str()
     ));
 
     let reply = Term::tuple2(
@@ -951,7 +951,7 @@ fn fiber_remote_registered_call_timeout_cancels_both_unflushed_halves() {
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let destination = (
         erly_symbols::Atom::known("worker"),
-        erly_symbols::Atom::known("peer@host"),
+        erly_symbols::NodeName::parse("peer@host").unwrap(),
     );
 
     let fiber_pid = spawn_fiber(
@@ -980,7 +980,7 @@ fn fiber_remote_registered_call_timeout_after_flush_keeps_name_demonitor() {
     let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let service = erly_symbols::Atom::known("worker");
-    let remote_node = erly_symbols::Atom::known("peer@host");
+    let remote_node = erly_symbols::NodeName::parse("peer@host").unwrap();
     let destination = (service.clone(), remote_node);
 
     let fiber_pid = spawn_fiber(
@@ -1049,7 +1049,7 @@ fn fiber_remote_registered_call_matches_name_target_down() {
     let _distributed = DistributedVmGuard::install(&sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let service = erly_symbols::Atom::known("worker");
-    let remote_node = erly_symbols::Atom::known("peer@host");
+    let remote_node = erly_symbols::NodeName::parse("peer@host").unwrap();
     let destination = (service.clone(), remote_node.clone());
 
     let fiber_pid = spawn_fiber(
@@ -1082,7 +1082,10 @@ fn fiber_remote_registered_call_matches_name_target_down() {
         atom_b(b"DOWN"),
         Term::reference(dreamvm_term::Ref::new(monitor.ref_)),
         atom_b(b"process"),
-        Term::tuple2(Term::atom(service), Term::atom(remote_node)),
+        Term::tuple2(
+            Term::atom(service),
+            Term::atom(erly_symbols::Atom::known(remote_node.as_str())),
+        ),
         atom_b(b"noconnection"),
     ]);
     assert!(sched.process_table_mut().deliver_routed(&fiber_pid, down));

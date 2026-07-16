@@ -53,9 +53,14 @@ async fn close_dist_listener_refuses_new_connections_existing_pool_intact() {
     let node_name = "dream_drain@127.0.0.1";
     let short_name = "dream_drain";
 
-    let mut node = DreamNode::with_epmd(node_name, COOKIE, atom_table, daemon.addr())
-        .expect("valid node name")
-        .with_visibility(true);
+    let mut node = DreamNode::with_epmd(
+        NodeName::parse(node_name).unwrap(),
+        COOKIE,
+        atom_table,
+        daemon.addr(),
+    )
+    .expect("valid node name")
+    .with_visibility(true);
 
     node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
@@ -86,7 +91,7 @@ async fn close_dist_listener_refuses_new_connections_existing_pool_intact() {
     node.reattach_acceptor(acceptor);
 
     let (peer_name, peer_conn) = accept_result.expect("pre-drain accept must succeed");
-    assert_eq!(peer_name, "peer_pre_drain@127.0.0.1");
+    assert_eq!(peer_name.as_str(), "peer_pre_drain@127.0.0.1");
 
     // Fold the peer into the pool.
     node.register_inbound_peer(peer_name.clone(), peer_conn)
@@ -99,7 +104,7 @@ async fn close_dist_listener_refuses_new_connections_existing_pool_intact() {
     // Pre-drain: peer is in pool.
     assert!(
         node.nodes_connected()
-            .contains(&"peer_pre_drain@127.0.0.1".to_string()),
+            .contains(&NodeName::parse("peer_pre_drain@127.0.0.1").unwrap()),
         "pre-drain peer must be in nodes_connected()"
     );
 
@@ -155,7 +160,7 @@ async fn close_dist_listener_refuses_new_connections_existing_pool_intact() {
     // 4. Pre-drain peer is still in the pool.
     assert!(
         node.nodes_connected()
-            .contains(&"peer_pre_drain@127.0.0.1".to_string()),
+            .contains(&NodeName::parse("peer_pre_drain@127.0.0.1").unwrap()),
         "pre-drain peer must remain in nodes_connected() after close_dist_listener()"
     );
 }

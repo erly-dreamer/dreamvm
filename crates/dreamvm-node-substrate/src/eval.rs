@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use dreamvm_messaging::ReplyScope;
 use dreamvm_process::CompletionSender;
 use dreamvm_term::{OffHeapTerm, Term as DreamTerm, next_ref_counter, ref_counter_words};
-use erly_symbols::{Atom, Pid, Ref};
+use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use crate::{HostOp, SendDest};
 
@@ -48,18 +48,18 @@ pub type EvalPending = Arc<Mutex<HashMap<Ref, CompletionSender>>>;
 /// the process table's internal pid identity.
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct LiveNodeIdentity(Arc<RwLock<Atom>>);
+pub struct LiveNodeIdentity(Arc<RwLock<NodeName>>);
 
 impl LiveNodeIdentity {
     /// Start with the process table's current local-node identity.
     #[must_use]
-    pub fn new(name: Atom) -> Self {
+    pub fn new(name: NodeName) -> Self {
         Self(Arc::new(RwLock::new(name)))
     }
 
     /// Return the VM's current public node name.
     #[must_use]
-    pub fn name(&self) -> Atom {
+    pub fn name(&self) -> NodeName {
         self.0
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -67,7 +67,7 @@ impl LiveNodeIdentity {
     }
 
     /// Publish the node name selected by the VM's distribution service.
-    pub fn assign(&self, name: Atom) {
+    pub fn assign(&self, name: NodeName) {
         *self
             .0
             .write()
@@ -165,6 +165,8 @@ impl EvalHandle {
         notify: Arc<tokio::sync::Notify>,
         reply_scope: ReplyScope,
     ) -> Self {
+        let node = NodeName::parse(node.as_str())
+            .expect("a VM's local node atom is always a validated node name");
         Self::with_live_node(
             ingress,
             cleanup,
@@ -243,7 +245,7 @@ impl EvalHandle {
     /// when an attached distribution service assigns a named identity.
     #[doc(hidden)]
     #[must_use]
-    pub fn live_node(&self) -> Atom {
+    pub fn live_node(&self) -> NodeName {
         self.live_node.name()
     }
 

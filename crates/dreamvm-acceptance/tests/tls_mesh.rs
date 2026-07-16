@@ -62,7 +62,7 @@ use dreamvm_node::DreamNode;
 use dreamvm_process::{ProcessTable, RegName, SpawnOpts};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 use dreamvm_term::{ReprView, Term};
-use erly_symbols::Pid as ErlPid;
+use erly_symbols::{NodeName, Pid as ErlPid};
 
 use harness::{EpmdGuard, epmd_available};
 
@@ -75,7 +75,7 @@ struct MeshNode {
     node: DreamNode,
     proc_table: ProcessTable,
     atoms: Arc<AtomTable>,
-    name: String,
+    name: NodeName,
     // Chunk-3b: inbox for poll_all -> apply_events_to_table pattern.
     dist_tx: DistInboxSender,
     dist_rx: DistInboxReceiver,
@@ -88,7 +88,8 @@ impl MeshNode {
         let atoms = Arc::new(AtomTable::default());
         let proc_table = ProcessTable::new(Arc::clone(&atoms));
         let tls = DistTlsConfig::mutual_auth(cert, key, ca);
-        let mut node = DreamNode::with_epmd(name, COOKIE, Arc::clone(&atoms), epmd_addr)
+        let name = NodeName::parse(name).expect("valid node name");
+        let mut node = DreamNode::with_epmd(name.clone(), COOKIE, Arc::clone(&atoms), epmd_addr)
             .expect("valid node name")
             .with_visibility(true)
             .with_tls(tls);
@@ -100,7 +101,7 @@ impl MeshNode {
             node,
             proc_table,
             atoms,
-            name: name.to_string(),
+            name,
             dist_tx,
             dist_rx,
         }
@@ -247,10 +248,10 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
     for mn in &nodes {
         let mut visible = mn.node.nodes();
         visible.sort();
-        let mut expected: Vec<String> = NODE_NAMES
+        let mut expected: Vec<NodeName> = NODE_NAMES
             .iter()
-            .filter(|n| **n != mn.name)
-            .map(|n| n.to_string())
+            .map(|name| NodeName::parse(name).unwrap())
+            .filter(|name| name != &mn.name)
             .collect();
         expected.sort();
         assert_eq!(
@@ -400,8 +401,8 @@ async fn simultaneous_connect_converges_to_one_link_no_spurious_nodedown() {
     let accept2 = tokio::spawn(acc2.accept());
 
     // Both nodes dial each other AT THE SAME TIME (the boot race).
-    let seed2 = vec![NODE_NAMES[1].to_string()];
-    let seed1 = vec![NODE_NAMES[0].to_string()];
+    let seed2 = vec![NodeName::parse(NODE_NAMES[1]).unwrap()];
+    let seed1 = vec![NodeName::parse(NODE_NAMES[0]).unwrap()];
     let dial1 = n1.node.dial_seeds(&seed2);
     let dial2 = n2.node.dial_seeds(&seed1);
     let (out1, out2) = tokio::join!(dial1, dial2);
@@ -423,24 +424,26 @@ async fn simultaneous_connect_converges_to_one_link_no_spurious_nodedown() {
     // Each node converged to EXACTLY ONE connection to the other.
     assert_eq!(
         n1.node.nodes_connected(),
-        vec![NODE_NAMES[1].to_string()],
+        vec![NodeName::parse(NODE_NAMES[1]).unwrap()],
         "n1 must hold exactly one connection (to n2) after the simultaneous connect"
     );
     assert_eq!(
         n2.node.nodes_connected(),
-        vec![NODE_NAMES[0].to_string()],
+        vec![NodeName::parse(NODE_NAMES[0]).unwrap()],
         "n2 must hold exactly one connection (to n1) after the simultaneous connect"
     );
 
     // Both ends agree on the surviving direction: NODE_NAMES[1] (n2) > [0] (n1),
     // so the greater node n2 keeps its OUTBOUND and n1 keeps its INBOUND.
     assert_eq!(
-        n2.node.peer_direction(NODE_NAMES[0]),
+        n2.node
+            .peer_direction(&NodeName::parse(NODE_NAMES[0]).unwrap()),
         Some(dreamvm_node::PeerDirection::Outbound),
         "greater-named n2 keeps its outbound"
     );
     assert_eq!(
-        n1.node.peer_direction(NODE_NAMES[1]),
+        n1.node
+            .peer_direction(&NodeName::parse(NODE_NAMES[1]).unwrap()),
         Some(dreamvm_node::PeerDirection::Inbound),
         "lesser-named n1 keeps the inbound n2 dialed"
     );

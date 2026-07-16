@@ -279,16 +279,21 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
         let _proc_table = ProcessTable::new(Arc::clone(&atom_table));
 
         // DREAM hub with an attached pg host (so peer_connected fires on dial).
-        let mut node = DreamNode::with_epmd(HOST_NODE, COOKIE, Arc::clone(&atom_table), epmd_addr)
-            .expect("valid node name")
-            .with_visibility(true);
+        let mut node = DreamNode::with_epmd(
+            erly_symbols::NodeName::parse(HOST_NODE).unwrap(),
+            COOKIE,
+            Arc::clone(&atom_table),
+            epmd_addr,
+        )
+        .expect("valid node name")
+        .with_visibility(true);
         node.attach_pg_host(handle.clone(), outbound);
         assert!(node.has_pg_host(), "pg host attached");
 
         // An erly acceptor DREAM dials out to.
-        let peer_node = "pg_peer_out@127.0.0.1";
+        let peer_node = erly_symbols::NodeName::parse("pg_peer_out@127.0.0.1").unwrap();
         let out_id = HandshakeIdentity::new(
-            erly_symbols::NodeName::parse(peer_node).unwrap(),
+            peer_node.clone(),
             1,
             HandshakeRole::Acceptor,
             DFlags::from_bits(initiator_dflags().bits() | DFlag::Published.bits()),
@@ -307,7 +312,7 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
 
         let out_accept =
             tokio::spawn(async move { out_listener.accept().await.expect("erly peer accepts") });
-        node.connect(peer_node)
+        node.connect(&peer_node)
             .await
             .expect("DREAM dials the erly peer via EPMD");
         let mut peer_conn = out_accept.await.expect("accept task");
@@ -320,7 +325,7 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
             Term::int(1),
         ]);
         let discover = dreamvm_term::OffHeapTerm::detach(&discover);
-        node.send_pg_protocol(peer_node, SCOPE, &discover, &from)
+        node.send_pg_protocol(&peer_node, SCOPE, &discover, &from)
             .await
             .expect("send_pg_protocol flushes a REG_SEND");
 
@@ -344,7 +349,7 @@ fn outbound_send_pg_protocol_reg_send_reaches_peer() {
             "the peer must receive the outbound pg-protocol REG_SEND to the scope name"
         );
 
-        node.disconnect(peer_node).await;
+        node.disconnect(&peer_node).await;
     });
     shutdown_handle.shutdown();
 }

@@ -10,7 +10,7 @@
 
 use dreamvm_process::PendingMessage;
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 use tokio::sync::oneshot;
 
 use crate::error::HostRuntimeError;
@@ -212,8 +212,8 @@ pub enum HostCommand {
     /// Driven by the node coordinator's peer-connect path. Maps to
     /// `PgHost::handle_peer_connected`.
     PeerConnected {
-        /// The peer node name string (e.g. `"dream2@host"`).
-        peer_node: String,
+        /// The peer node identity.
+        peer_node: NodeName,
     },
     /// A cluster peer disconnected: drop its contribution from the overlay.
     ///
@@ -223,8 +223,8 @@ pub enum HostCommand {
     /// Driven by the node coordinator's node-down path. Maps to
     /// `PgHost::handle_peer_disconnected`.
     PeerDisconnected {
-        /// The departed peer node name string.
-        peer_node: String,
+        /// The departed peer node identity.
+        peer_node: NodeName,
     },
     /// Shut the host task down: stop the event loop and drop the host.
     ///
@@ -257,8 +257,8 @@ pub enum HostCommand {
 /// `erlang:send/2`, encoded as `DOP_REG_SEND` (`dist.c` `DOP_REG_SEND`).
 #[derive(Debug, Clone)]
 pub struct PgOutbound {
-    /// The destination peer node name (e.g. `"dream2@127.0.0.1"`).
-    pub peer_node: String,
+    /// The destination peer node identity.
+    pub peer_node: NodeName,
     /// The scope's registered name to address on the peer.
     pub scope_name: String,
     /// The REG_SEND sender pid (the host's own pid, matching the `Peer`

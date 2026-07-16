@@ -64,7 +64,7 @@ async fn quiet_peer_does_not_stall_active_peer_delivery() {
     // DREAM hub: listening + EPMD-registered. Literal IPv4 host so initiator
     // `@host` resolution matches the 127.0.0.1 bind.
     let mut node = DreamNode::with_epmd(
-        "dream_c4@127.0.0.1",
+        erly_symbols::NodeName::parse("dream_c4@127.0.0.1").unwrap(),
         COOKIE,
         Arc::clone(&atom_table),
         epmd_addr,
@@ -142,8 +142,10 @@ async fn quiet_peer_does_not_stall_active_peer_delivery() {
     // Clean teardown.
     let _ = quiet_conn.close().await;
     let _ = active_conn.close().await;
-    node.disconnect("quiet_peer@127.0.0.1").await;
-    node.disconnect("active_peer@127.0.0.1").await;
+    node.disconnect(&erly_symbols::NodeName::parse("quiet_peer@127.0.0.1").unwrap())
+        .await;
+    node.disconnect(&erly_symbols::NodeName::parse("active_peer@127.0.0.1").unwrap())
+        .await;
     node.stop_listening();
 }
 

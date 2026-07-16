@@ -48,6 +48,13 @@ use crate::error::NodeCoordError;
 /// 50 ms keeps the loop responsive without busy-spinning when idle.
 const POLL_READ_WINDOW: Duration = Duration::from_millis(50);
 
+fn parse_node_name(name: &str) -> Result<NodeName, NodeCoordError> {
+    NodeName::parse(name).map_err(|error| NodeCoordError::InvalidNodeName {
+        name: name.to_owned(),
+        reason: error.to_string(),
+    })
+}
+
 /// How a peer connection was established.
 ///
 /// Direction does not affect message routing. It is retained for connection
@@ -66,9 +73,9 @@ pub enum PeerDirection {
 #[derive(Debug, Default, Clone)]
 pub struct SeedDialOutcome {
     /// Seeds a connection was newly established to on this sweep.
-    pub connected: Vec<String>,
+    pub connected: Vec<NodeName>,
     /// `(seed_name, error)` for each seed whose dial failed this sweep.
-    pub failed: Vec<(String, String)>,
+    pub failed: Vec<(NodeName, String)>,
 }
 
 /// First retry interval applied to a dropped peer after its first failed
@@ -148,7 +155,7 @@ impl ReconnectBackoff {
 /// disconnect.
 struct PendingRestartFanout {
     /// The peer node name (e.g. `"peer@host"`).
-    node: String,
+    node: NodeName,
     /// `(local_pid, remote_pid)` pairs from the old connection's `dist_links`.
     link_pairs: Vec<(ErlPid, ErlPid)>,
     /// Exact local-origin monitors from the old physical connection.
@@ -295,7 +302,7 @@ impl InboundAcceptor {
     /// Returns `(self, Ok((node, conn)))` on success, `(self, Err(..))` on a
     /// handshake failure. Either way `self` comes back so the listener (and its
     /// EPMD registration) is restored to the node.
-    pub async fn accept(mut self) -> (Self, Result<(String, PeerConnection), NodeCoordError>) {
+    pub async fn accept(mut self) -> (Self, Result<(NodeName, PeerConnection), NodeCoordError>) {
         let result = self
             .acceptor
             .accept_peer(&mut self.listener)
@@ -323,16 +330,19 @@ impl InboundAcceptor {
 /// use dreamvm_atom_table::AtomTable;
 /// use dreamvm_node::DreamNode;
 /// use dreamvm_resources::DistInbox;
+/// use erly_symbols::NodeName;
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let atom_table = Arc::new(AtomTable::default());
-/// let mut node = DreamNode::start("dream@localhost", "secretcookie", Arc::clone(&atom_table))?;
+/// let local = NodeName::parse("dream@localhost")?;
+/// let peer = NodeName::parse("peer@localhost")?;
+/// let mut node = DreamNode::start(local, "secretcookie", Arc::clone(&atom_table))?;
 ///
 /// // The scheduler normally owns this persistent sender/receiver pair.
 /// let (tx, _rx) = DistInbox::new();
 ///
 /// // Connect to a peer.
-/// node.connect("peer@localhost").await?;
+/// node.connect(&peer).await?;
 ///
 /// // Poll for incoming messages; events are pushed to inbox for scheduler drain.
 /// node.poll_all(&tx).await?;
@@ -366,10 +376,10 @@ pub struct DreamNode {
     published: bool,
     /// The unified pool of inbound and outbound peers.
     ///
-    /// Keyed by the peer's node-name string. Holds BOTH inbound-accepted and
+    /// Keyed by the peer's canonical node identity. Holds BOTH inbound-accepted and
     /// outbound-dialed peers; each [`PooledPeer`] records its [`PeerDirection`].
     /// `poll_all`, `broadcast`, and `nodes` all operate over this single map.
-    pool: HashMap<String, PooledPeer>,
+    pool: HashMap<NodeName, PooledPeer>,
     /// The dialer used for outbound `connect`.
     ///
     /// A single `DistClient` carrying the local identity + EPMD address;
@@ -451,7 +461,7 @@ pub struct DreamNode {
     /// OTP source: `lib/kernel/src/net_kernel.erl` `mark_nodeup_send`
     /// fans `{nodeup, Node, Info}` to each subscriber after a successful
     /// dist link establishment.
-    pending_nodeups: std::collections::VecDeque<String>,
+    pending_nodeups: std::collections::VecDeque<NodeName>,
     /// The supervised pg host handle, if this node hosts a pg scope.
     ///
     /// When set (via [`DreamNode::attach_pg_host`]), a peer joining the pool fires
@@ -490,7 +500,7 @@ pub struct DreamNode {
     /// carries a [`ReconnectBackoff`]: the retry interval grows after every
     /// failed dial (capped), so a permanently-dead or flapping peer is no
     /// longer re-dialed every 2s forever (EPMD lookup spam, connection storms).
-    dropped_peers: HashMap<String, ReconnectBackoff>,
+    dropped_peers: HashMap<NodeName, ReconnectBackoff>,
 
     /// The `ERL_DIST_PORT` value. When `Some`, the node binds on
     /// this exact port without registering with EPMD, and dials peers by
@@ -582,7 +592,7 @@ pub struct DreamNode {
     /// OTP fires nodedown on the old incarnation before establishing the new
     /// connection.  The creation field in `erts/emulator/beam/dist.c::dist_entry`
     /// (`dep->creation`) serves the same purpose at the ERTS level.
-    peer_creations: HashMap<String, u32>,
+    peer_creations: HashMap<NodeName, u32>,
 
     /// Stale link/monitor cleanup queued when a peer reconnects with a changed
     /// creation (the peer restarted).
@@ -614,15 +624,13 @@ impl DreamNode {
     /// coordinator starts idle with no peer connections. Call `connect` to
     /// establish a peer connection.
     ///
-    /// Returns `Err` if `local_name` is not a syntactically valid node name.
-    ///
     /// # OTP citation
     ///
     /// `erts/emulator/beam/erl_node_tables.c::erts_find_or_insert_dist_node`:
     /// node identity is established once at VM startup; the name and cookie
     /// are fixed for the lifetime of the node.
     pub fn start(
-        local_name: &str,
+        local_name: NodeName,
         cookie: &str,
         atom_table: Arc<AtomTable>,
     ) -> Result<Self, NodeCoordError> {
@@ -636,30 +644,29 @@ impl DreamNode {
 
     /// Start with a custom EPMD address (useful in tests).
     pub fn with_epmd(
-        local_name: &str,
+        local_name: NodeName,
         cookie: &str,
         atom_table: Arc<AtomTable>,
         epmd_addr: SocketAddr,
     ) -> Result<Self, NodeCoordError> {
-        let node_name =
-            NodeName::parse(local_name).map_err(|e| NodeCoordError::InvalidNodeName {
-                name: local_name.to_owned(),
-                reason: e.to_string(),
-            })?;
-
         // The dialer carries the local identity for outbound `connect`; building
         // it also validates the cookie/name (a syntactically bad name is caught
         // here, not at first connect).
         let io_accounting = Arc::new(dreamvm_resources::io_accounting::IoAccounting::new());
-        let dialer = DistClient::with_epmd(local_name, cookie, Arc::clone(&atom_table), epmd_addr)
-            .map_err(|e| NodeCoordError::InvalidNodeName {
-                name: local_name.to_owned(),
-                reason: e.to_string(),
-            })?
-            .with_io_accounting(Arc::clone(&io_accounting));
+        let dialer = DistClient::with_epmd(
+            local_name.as_str(),
+            cookie,
+            Arc::clone(&atom_table),
+            epmd_addr,
+        )
+        .map_err(|e| NodeCoordError::InvalidNodeName {
+            name: local_name.as_str().to_owned(),
+            reason: e.to_string(),
+        })?
+        .with_io_accounting(Arc::clone(&io_accounting));
 
         Ok(Self {
-            local_name: node_name,
+            local_name,
             dynamic_name: false,
             cookie: cookie.to_owned(),
             atom_table,
@@ -713,7 +720,8 @@ impl DreamNode {
         epmd_addr: SocketAddr,
     ) -> Result<Self, NodeCoordError> {
         let local_name = format!("undefined@{host}");
-        let mut node = Self::with_epmd(&local_name, cookie, Arc::clone(&atom_table), epmd_addr)?;
+        let canonical_name = parse_node_name(&local_name)?;
+        let mut node = Self::with_epmd(canonical_name, cookie, Arc::clone(&atom_table), epmd_addr)?;
         node.dialer = DistClient::dynamic_with_epmd(host, cookie, atom_table, epmd_addr)
             .map_err(|e| NodeCoordError::InvalidNodeName {
                 name: local_name,
@@ -1068,7 +1076,7 @@ impl DreamNode {
     /// `DOP_REG_SEND` (`dist.c case DOP_REG_SEND`).
     pub async fn send_pg_protocol(
         &mut self,
-        peer_node: &str,
+        peer_node: &NodeName,
         scope_name: &str,
         msg: &OffHeapTerm,
         from: &DreamPid,
@@ -1079,7 +1087,7 @@ impl DreamNode {
             .pool
             .get_mut(peer_node)
             .ok_or_else(|| NodeCoordError::NoConnection {
-                peer: peer_node.to_owned(),
+                peer: peer_node.clone(),
             })?;
         peer.conn
             .send_reg(scope_name, from, msg, local_id.as_ref(), &atom_table, None)
@@ -1179,7 +1187,7 @@ impl DreamNode {
         // `local_identity` reads this, not the listener directly.
         // For EPMD-registered nodes: the EPMD-assigned creation.
         // For ERL_DIST_PORT nodes: creation=1 (fixed; no EPMD to assign one).
-        self.registered_identity = LocalNodeIdentity::new(self.local_name.as_str(), creation);
+        self.registered_identity = Some(LocalNodeIdentity::new(&self.local_name, creation));
         // Propagate the creation to the dialer so outbound `PeerConnection`s
         // carry the correct `local_creation` for stale-pid detection.
         self.dialer.set_creation(creation);
@@ -1342,7 +1350,7 @@ impl DreamNode {
         // `local_creation`).
         listener.set_creation(creation);
         self.epmd_module_creation = Some(creation);
-        self.registered_identity = LocalNodeIdentity::new(self.local_name.as_str(), creation);
+        self.registered_identity = Some(LocalNodeIdentity::new(&self.local_name, creation));
         self.dialer.set_creation(creation);
         self.acceptor = Some(server);
         self.listener = Some(listener);
@@ -1356,7 +1364,10 @@ impl DreamNode {
     /// also return the port) then `port_please/2` (REQUIRED when only an IP came
     /// back), with the `erl_epmd` default (resolve `Host` via the OS resolver)
     /// when `address_please/3` is not exported.
-    async fn connect_via_epmd_module(&mut self, peer_node: &str) -> Result<(), NodeCoordError> {
+    async fn connect_via_epmd_module(
+        &mut self,
+        peer_node: &NodeName,
+    ) -> Result<(), NodeCoordError> {
         let module = self.effective_epmd_module().to_owned();
         let handle = self.native_callback.clone().ok_or_else(|| {
             NodeCoordError::CustomEpmdModuleUnsupported {
@@ -1364,12 +1375,8 @@ impl DreamNode {
                 callback: "port_please/2",
             }
         })?;
-        let peer_name = NodeName::parse(peer_node).map_err(|e| NodeCoordError::ConnectFailed {
-            peer: peer_node.to_owned(),
-            reason: e.to_string(),
-        })?;
-        let name = peer_name.name().to_owned();
-        let host = peer_name.host().to_owned();
+        let name = peer_node.name().to_owned();
+        let host = peer_node.host().to_owned();
 
         // address_please/3 (OPTIONAL): Ip, or the optimised {Ip, Port}.
         let ap = Self::apply_epmd_callback(
@@ -1391,7 +1398,7 @@ impl DreamNode {
         let (ip, port) = match resolution {
             AddressResolution::Full(ip, port) => (ip, port),
             AddressResolution::IpOnly(ip) => {
-                let port = Self::epmd_module_port_please(&handle, &module, &name, ip).await?;
+                let port = Self::epmd_module_port_please(&handle, &module, peer_node, ip).await?;
                 (ip, port)
             }
             AddressResolution::Fallback => {
@@ -1403,7 +1410,7 @@ impl DreamNode {
                         reason,
                     }
                 })?;
-                let port = Self::epmd_module_port_please(&handle, &module, &name, ip).await?;
+                let port = Self::epmd_module_port_please(&handle, &module, peer_node, ip).await?;
                 (ip, port)
             }
         };
@@ -1414,13 +1421,13 @@ impl DreamNode {
             .connect_peer_at(peer_node, peer_addr)
             .await
             .map_err(|e| NodeCoordError::ConnectFailed {
-                peer: peer_node.to_owned(),
+                peer: peer_node.clone(),
                 reason: e.to_string(),
             })?;
 
         self.adopt_dynamic_identity(&conn)?;
 
-        if self.fold_peer(peer_node.to_owned(), conn, PeerDirection::Outbound) {
+        if self.fold_peer(peer_node.clone(), conn, PeerDirection::Outbound) {
             self.notify_pg_peer_connected(peer_node);
         }
         self.flush_pg_outbound().await?;
@@ -1437,7 +1444,7 @@ impl DreamNode {
     async fn epmd_module_port_please(
         handle: &NativeCallbackHandle,
         module: &str,
-        name: &str,
+        peer: &NodeName,
         ip: IpAddr,
     ) -> Result<u16, NodeCoordError> {
         let pp = Self::apply_epmd_callback(
@@ -1445,7 +1452,7 @@ impl DreamNode {
             module,
             "port_please/2",
             "port_please",
-            epmd_dispatch::port_please_args(name, ip),
+            epmd_dispatch::port_please_args(peer.name(), ip),
         )
         .await?;
         match epmd_dispatch::decode_port_please(&pp).map_err(|reason| {
@@ -1457,7 +1464,7 @@ impl DreamNode {
         })? {
             Some(port) => Ok(port),
             None => Err(NodeCoordError::ConnectFailed {
-                peer: name.to_owned(),
+                peer: peer.clone(),
                 reason: format!("epmd_module '{module}' port_please returned noport"),
             }),
         }
@@ -1554,7 +1561,7 @@ impl DreamNode {
     /// calls it in a loop to maintain the cluster pool continuously.
     ///
     /// Returns `Err(NotListening)` if `listen` has not been called.
-    pub async fn accept_one(&mut self) -> Result<String, NodeCoordError> {
+    pub async fn accept_one(&mut self) -> Result<NodeName, NodeCoordError> {
         let (acceptor, listener) = match (&mut self.acceptor, &mut self.listener) {
             (Some(a), Some(l)) => (a, l),
             _ => return Err(NodeCoordError::NotListening),
@@ -1594,7 +1601,7 @@ impl DreamNode {
         &mut self,
         max: Option<usize>,
         idle_timeout: Option<Duration>,
-    ) -> Result<Vec<String>, NodeCoordError> {
+    ) -> Result<Vec<NodeName>, NodeCoordError> {
         if !self.is_listening() {
             return Err(NodeCoordError::NotListening);
         }
@@ -1762,7 +1769,7 @@ impl DreamNode {
     /// drops the loser cleanly -- no spurious nodedown.
     pub async fn register_inbound_peer(
         &mut self,
-        node: String,
+        node: NodeName,
         conn: PeerConnection,
     ) -> Result<(), NodeCoordError> {
         if self.fold_peer(node.clone(), conn, PeerDirection::Inbound) {
@@ -1808,7 +1815,7 @@ impl DreamNode {
     /// `lib/kernel/src/net_kernel.erl` `handle_info({_, {accept_pending, ...}})`
     /// (`MyNode > Node` -> `nok_pending`, else remark to the incoming) +
     /// `lib/kernel/src/dist_util.erl` `mark_pending`/`ok_simultaneous`.
-    fn fold_peer(&mut self, node: String, conn: PeerConnection, incoming: PeerDirection) -> bool {
+    fn fold_peer(&mut self, node: NodeName, conn: PeerConnection, incoming: PeerDirection) -> bool {
         let was_present = self.pool.contains_key(&node);
         if let Some(existing) = self.pool.get(&node) {
             // Same direction = stale-socket reconnect: the old connection is dead,
@@ -1887,7 +1894,7 @@ impl DreamNode {
     /// `lib/kernel/src/net_kernel.erl` connection record's `creation` field;
     /// `erts/emulator/beam/dist.c::erts_do_net_exits` for stale-pid cleanup on
     /// connection loss.
-    fn check_peer_restart(&mut self, node: &str, new_creation: u32) {
+    fn check_peer_restart(&mut self, node: &NodeName, new_creation: u32) {
         if let Some(old_peer) = self.pool.get(node) {
             let link_pairs = old_peer.conn.dist_links.links_on_nodedown();
             let local_monitors = old_peer.conn.local_monitors.entries_on_nodedown();
@@ -1957,8 +1964,8 @@ impl DreamNode {
     /// direction opposite to the pooled one) win? Keeps the **greater-named
     /// node's outbound** (= the lesser-named node's inbound), matching OTP's
     /// `MyNode > Node` rule. Both ends compute the same surviving link.
-    fn incoming_wins_simultaneous(&self, peer_node: &str, incoming: PeerDirection) -> bool {
-        let i_am_greater = self.local_name.as_str() > peer_node;
+    fn incoming_wins_simultaneous(&self, peer_node: &NodeName, incoming: PeerDirection) -> bool {
+        let i_am_greater = self.local_name > *peer_node;
         match incoming {
             // My outbound wins iff I am the greater-named node.
             PeerDirection::Outbound => i_am_greater,
@@ -1992,7 +1999,7 @@ impl DreamNode {
     ///
     /// `lib/kernel/src/dist_util.erl::handshake_we_started/1` -- initiator
     /// side of the dist handshake.
-    pub async fn connect(&mut self, peer_node: &str) -> Result<(), NodeCoordError> {
+    pub async fn connect(&mut self, peer_node: &NodeName) -> Result<(), NodeCoordError> {
         // Custom epmd_module: OTP's `inet_tcp_dist` `fam_setup` resolves the
         // peer's address + port via `EpmdMod:address_please/3` + `port_please/2`
         // instead of contacting `epmd`. DREAM applies those BEAM callbacks
@@ -2008,7 +2015,7 @@ impl DreamNode {
         let conn = match self.erl_dist_port {
             Some(fixed_port) => {
                 // Parse the host from the peer node name (`name@host`).
-                let peer_host = peer_node.rsplit('@').next().unwrap_or("127.0.0.1");
+                let peer_host = peer_node.host();
                 // Resolve `peer_host:fixed_port` to a `SocketAddr`. The `host` may
                 // be an IP literal or a DNS name; try the literal path first, then
                 // fall back to a blocking-compatible resolution. `connect_peer_at`
@@ -2031,13 +2038,13 @@ impl DreamNode {
             None => self.dialer.connect_peer(peer_node).await,
         }
         .map_err(|e| NodeCoordError::ConnectFailed {
-            peer: peer_node.to_owned(),
+            peer: peer_node.clone(),
             reason: e.to_string(),
         })?;
 
         self.adopt_dynamic_identity(&conn)?;
 
-        if self.fold_peer(peer_node.to_owned(), conn, PeerDirection::Outbound) {
+        if self.fold_peer(peer_node.clone(), conn, PeerDirection::Outbound) {
             self.notify_pg_peer_connected(peer_node);
         }
         // Flush any outbound sends already queued by the host (e.g. from a
@@ -2056,7 +2063,7 @@ impl DreamNode {
             .local_node
             .as_ref()
             .ok_or_else(|| NodeCoordError::ConnectFailed {
-                peer: "dynamic naming peer".to_owned(),
+                peer: conn.conn.peer_name(),
                 reason: "handshake did not return a local node name".to_owned(),
             })?;
         let assigned =
@@ -2065,7 +2072,7 @@ impl DreamNode {
                 reason: e.to_string(),
             })?;
         self.local_name = assigned.clone();
-        self.registered_identity = LocalNodeIdentity::new(assigned.as_str(), conn.local_creation);
+        self.registered_identity = Some(LocalNodeIdentity::new(&assigned, conn.local_creation));
         self.dialer
             .adopt_dynamic_identity(assigned, conn.local_creation);
         Ok(())
@@ -2096,10 +2103,10 @@ impl DreamNode {
     /// the node connects to each configured node at startup. `libcluster`'s
     /// `Cluster.Strategy.Epmd` reduces to the same "for each configured node,
     /// `Node.connect/1`, retry the failures on a poll interval".
-    pub async fn dial_seeds(&mut self, seeds: &[String]) -> SeedDialOutcome {
+    pub async fn dial_seeds(&mut self, seeds: &[NodeName]) -> SeedDialOutcome {
         let mut connected = Vec::new();
         let mut failed = Vec::new();
-        let local = self.local_name.as_str().to_owned();
+        let local = self.local_name.clone();
         for seed in seeds {
             // Skip self and peers already in the pool (either direction). A live
             // connection is never torn down to re-dial -- convergence, not churn.
@@ -2118,7 +2125,7 @@ impl DreamNode {
     /// it probes the peer with `discover` to synchronize the cross-node overlay.
     /// No-op when no pg host is attached. A closed host channel means the host
     /// has already shut down and is ignored.
-    fn notify_pg_peer_connected(&self, peer_node: &str) {
+    fn notify_pg_peer_connected(&self, peer_node: &NodeName) {
         if let Some(host) = &self.pg_host {
             let _ = host.peer_connected(peer_node);
         }
@@ -2179,12 +2186,12 @@ impl DreamNode {
     }
 
     /// Returns `true` if the pool holds a connection to the given peer.
-    pub fn is_connected(&self, peer_node: &str) -> bool {
+    pub fn is_connected(&self, peer_node: &NodeName) -> bool {
         self.pool.contains_key(peer_node)
     }
 
     /// How the named peer joined the pool, or `None` if it is not connected.
-    pub fn peer_direction(&self, peer_node: &str) -> Option<PeerDirection> {
+    pub fn peer_direction(&self, peer_node: &NodeName) -> Option<PeerDirection> {
         self.pool.get(peer_node).map(|p| p.direction)
     }
 
@@ -2197,7 +2204,7 @@ impl DreamNode {
     /// e.g. dialing a peer whose listener registered via a custom
     /// `-epmd_module` surfaces that peer's `register_node/3`-assigned creation
     /// here, not a bind-time placeholder.
-    pub fn peer_creation(&self, peer_node: &str) -> Option<u32> {
+    pub fn peer_creation(&self, peer_node: &NodeName) -> Option<u32> {
         self.peer_creations.get(peer_node).copied()
     }
 
@@ -2219,7 +2226,7 @@ impl DreamNode {
     /// the local `{'DOWN', _, _, _, noconnection}`.
     pub fn record_local_monitor(
         &mut self,
-        target_node: &str,
+        target_node: &NodeName,
         ref_: erly_symbols::Ref,
         watcher: ErlPid,
         target: ErlPid,
@@ -2250,7 +2257,7 @@ impl DreamNode {
     /// `{DOP_MONITOR_P, Local pid, Remote pid, Ref}`.
     pub async fn send_monitor_p(
         &mut self,
-        target_node: &str,
+        target_node: &NodeName,
         watcher: &ErlPid,
         target: &ErlPid,
         ref_: erly_symbols::Ref,
@@ -2268,7 +2275,7 @@ impl DreamNode {
     /// `noconnection` DOWN (the OTP unreachable-node behaviour).
     pub async fn send_monitor_p_named(
         &mut self,
-        target_node: &str,
+        target_node: &NodeName,
         watcher: &ErlPid,
         target: &ErlPid,
         ref_: erly_symbols::Ref,
@@ -2293,9 +2300,9 @@ impl DreamNode {
         target: &OffVmRemoteChannelTarget,
         ref_: ErlRef,
     ) -> Result<bool, NodeCoordError> {
-        let target_node = target.node_name();
+        let target_node = parse_node_name(target.node_name())?;
         let local_id = self.local_identity();
-        let Some(peer) = self.pool.get_mut(target_node) else {
+        let Some(peer) = self.pool.get_mut(&target_node) else {
             return Ok(false);
         };
         match target {
@@ -2324,7 +2331,7 @@ impl DreamNode {
     /// Roll back an established off-VM call monitor by its shared ref.
     pub async fn rollback_channel_monitor_p(
         &mut self,
-        target_node: &str,
+        target_node: &NodeName,
         ref_: &ErlRef,
     ) -> Result<bool, NodeCoordError> {
         let Some(peer) = self.pool.get_mut(target_node) else {
@@ -2337,7 +2344,11 @@ impl DreamNode {
     }
 
     /// Tear down a peer whose monitor rollback could not be written.
-    pub(crate) fn fail_uncertain_connection(&mut self, peer_node: &str, inbox: &DistInboxSender) {
+    pub(crate) fn fail_uncertain_connection(
+        &mut self,
+        peer_node: &NodeName,
+        inbox: &DistInboxSender,
+    ) {
         if !self.pool.contains_key(peer_node) {
             return;
         }
@@ -2357,7 +2368,7 @@ impl DreamNode {
     /// demonitor already retired it.
     pub fn bind_inbound_name_monitor(
         &mut self,
-        peer_node: &str,
+        peer_node: &NodeName,
         ref_: &ErlRef,
         target: ErlPid,
     ) -> bool {
@@ -2380,7 +2391,7 @@ impl DreamNode {
     #[allow(clippy::too_many_arguments)]
     pub async fn send_spawn_reply(
         &mut self,
-        peer_node: &str,
+        peer_node: &NodeName,
         to: &ErlPid,
         request_ref: erly_symbols::Ref,
         result_pid: Option<ErlPid>,
@@ -2453,7 +2464,7 @@ impl DreamNode {
     #[allow(clippy::too_many_arguments)]
     pub async fn send_spawn_request(
         &mut self,
-        target_node: &str,
+        target_node: &NodeName,
         from: &ErlPid,
         group_leader: &ErlPid,
         module: &str,
@@ -2504,7 +2515,7 @@ impl DreamNode {
     /// Control tuple: `{DOP_DEMONITOR_P, Watcher, Target, Ref}`.
     pub async fn send_demonitor_p(
         &mut self,
-        target_node: &str,
+        target_node: &NodeName,
         watcher: &ErlPid,
         target: &ErlPid,
         ref_: &erly_symbols::Ref,
@@ -2516,7 +2527,7 @@ impl DreamNode {
     /// Send `DOP_DEMONITOR_P` for a remote pid or registered-name monitor.
     pub async fn send_demonitor_p_named(
         &mut self,
-        target_node: &str,
+        target_node: &NodeName,
         watcher: &ErlPid,
         target: &ErlPid,
         ref_: &erly_symbols::Ref,
@@ -2549,7 +2560,7 @@ impl DreamNode {
     /// Remote}`.
     pub async fn send_link(
         &mut self,
-        target_node: &str,
+        target_node: &NodeName,
         local: &ErlPid,
         remote: &ErlPid,
     ) -> Result<bool, NodeCoordError> {
@@ -2569,7 +2580,7 @@ impl DreamNode {
     /// successful distributed-spawn reply.
     pub fn bind_spawn_reply_link(
         &mut self,
-        peer_node: &str,
+        peer_node: &NodeName,
         requester: &ErlPid,
         child: &ErlPid,
     ) -> bool {
@@ -2584,7 +2595,7 @@ impl DreamNode {
     /// requester abandoned or exited while the request was pending.
     pub async fn send_spawn_link_exit(
         &mut self,
-        peer_node: &str,
+        peer_node: &NodeName,
         requester: &ErlPid,
         child: &ErlPid,
         reason: &Term,
@@ -2612,7 +2623,7 @@ impl DreamNode {
     /// `{DOP_EXIT2, From, To, Reason}`.
     pub async fn send_exit2(
         &mut self,
-        target_node: &str,
+        target_node: &NodeName,
         from: &ErlPid,
         to: &ErlPid,
         reason: &Term,
@@ -2641,7 +2652,7 @@ impl DreamNode {
     /// `erts_dsig_send_exit2` (`dist.c:1805-1822`, the ALTACT exit-alias form).
     pub async fn send_exit2_alias(
         &mut self,
-        target_node: &str,
+        target_node: &NodeName,
         from: &ErlPid,
         alias: erly_symbols::Ref,
         reason: &Term,
@@ -2680,7 +2691,7 @@ impl DreamNode {
     /// Local, Remote}`.
     pub async fn send_unlink(
         &mut self,
-        target_node: &str,
+        target_node: &NodeName,
         id: u64,
         local: &ErlPid,
         remote: &ErlPid,
@@ -2719,7 +2730,7 @@ impl DreamNode {
     /// (`dist.c:2367-2371`), else the pid.
     pub async fn send_monitor_p_exit_noproc(
         &mut self,
-        peer_node: &str,
+        peer_node: &NodeName,
         to_local_pid: &ErlPid,
         watcher: &ErlPid,
         ref_: &erly_symbols::Ref,
@@ -2760,7 +2771,7 @@ impl DreamNode {
     /// BEAM-facing `erlang:disconnect_node/1` path uses
     /// [`disconnect_and_fanout`](Self::disconnect_and_fanout) instead, which
     /// fires the `noconnection` fan-out C BEAM delivers.
-    pub async fn disconnect(&mut self, peer_node: &str) {
+    pub async fn disconnect(&mut self, peer_node: &NodeName) {
         if let Some(peer) = self.pool.remove(peer_node) {
             let _ = peer.conn.conn.close().await;
         }
@@ -2798,7 +2809,7 @@ impl DreamNode {
     /// `lib/kernel/src/net_kernel.erl` `disconnect/1`;
     /// `erts/emulator/beam/dist.c::erts_do_net_exits` (the `am_noconnection`
     /// link/monitor teardown).
-    pub async fn disconnect_and_fanout(&mut self, peer_node: &str, inbox: &DistInboxSender) {
+    pub async fn disconnect_and_fanout(&mut self, peer_node: &NodeName, inbox: &DistInboxSender) {
         if !self.pool.contains_key(peer_node) {
             // Not connected: `disconnect_node/1` returns `false` and there is
             // no connection to tear down.
@@ -2836,7 +2847,7 @@ impl DreamNode {
     /// by `conn_type`); `dist_util.erl:915` (`publish_type/1`: a peer is `normal`
     /// -- listed in `nodes/0` -- iff `?DFLAG_PUBLISHED` was negotiated, else
     /// `hidden`).
-    pub fn nodes(&self) -> Vec<String> {
+    pub fn nodes(&self) -> Vec<NodeName> {
         self.pool
             .iter()
             .filter(|(_, p)| {
@@ -2862,7 +2873,7 @@ impl DreamNode {
     /// `?DFLAG_PUBLISHED` is typed `hidden`; `nodes(hidden)` enumerates them.
     /// `lib/kernel/src/net_kernel.erl`: `nodes(hidden)` is the conn_type=hidden
     /// filter on the `connections` ETS table.
-    pub fn nodes_hidden(&self) -> Vec<String> {
+    pub fn nodes_hidden(&self) -> Vec<NodeName> {
         self.pool
             .iter()
             .filter(|(_, p)| {
@@ -2881,7 +2892,7 @@ impl DreamNode {
     ///
     /// `lib/kernel/src/net_kernel.erl`: `nodes(connected)` returns every entry in
     /// the `connections` table, visible and hidden alike.
-    pub fn nodes_connected(&self) -> Vec<String> {
+    pub fn nodes_connected(&self) -> Vec<NodeName> {
         self.pool.keys().cloned().collect()
     }
 
@@ -2892,7 +2903,7 @@ impl DreamNode {
     /// populate the BIF layer's node snapshot so that
     /// `erlang:nodes/2` with `#{connection_id => true}` returns the actual
     /// counter rather than the placeholder `0`.
-    pub fn nodes_with_ids(&self) -> Vec<(String, u64)> {
+    pub fn nodes_with_ids(&self) -> Vec<(NodeName, u64)> {
         self.pool
             .iter()
             .filter(|(_, p)| {
@@ -2908,7 +2919,7 @@ impl DreamNode {
     ///
     /// Returns `(node_name, connection_id)` pairs for hidden peers
     /// (same filter as [`nodes_hidden`](Self::nodes_hidden)).
-    pub fn nodes_hidden_with_ids(&self) -> Vec<(String, u64)> {
+    pub fn nodes_hidden_with_ids(&self) -> Vec<(NodeName, u64)> {
         self.pool
             .iter()
             .filter(|(_, p)| {
@@ -2946,7 +2957,7 @@ impl DreamNode {
                 } else {
                     "hidden"
                 };
-                (peer_name.clone(), visibility.to_string(), None)
+                (peer_name.to_string(), visibility.to_string(), None)
             })
             .collect();
         (name, creation, peers)
@@ -2983,7 +2994,12 @@ impl DreamNode {
         from: Option<&DreamPid>,
         trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), NodeCoordError> {
-        let peer_name = to.node().as_str().to_owned();
+        let peer_name = NodeName::parse(to.node().as_str()).map_err(|error| {
+            NodeCoordError::InvalidNodeName {
+                name: to.node().as_str().to_owned(),
+                reason: error.to_string(),
+            }
+        })?;
         let atom_table = Arc::clone(&self.atom_table);
         let local_id = self.local_identity();
         let peer = self
@@ -3050,7 +3066,7 @@ impl DreamNode {
     /// the same control tuple `broadcast` emits, addressed to one peer.
     pub async fn send_reg(
         &mut self,
-        peer_node: &str,
+        peer_node: &NodeName,
         to_name: &str,
         msg: &OffHeapTerm,
         from: &DreamPid,
@@ -3098,7 +3114,12 @@ impl DreamNode {
         from: &DreamPid,
         priority: bool,
     ) -> Result<bool, NodeCoordError> {
-        let peer_name = alias.node().as_str().to_owned();
+        let peer_name = NodeName::parse(alias.node().as_str()).map_err(|error| {
+            NodeCoordError::InvalidNodeName {
+                name: alias.node().as_str().to_owned(),
+                reason: error.to_string(),
+            }
+        })?;
         let atom_table = Arc::clone(&self.atom_table);
         let local_id = self.local_identity();
         let peer = self
@@ -3413,7 +3434,8 @@ impl DreamNode {
         remote: &ErlPid,
     ) -> Result<bool, NodeCoordError> {
         let local_id = self.local_identity();
-        let Some(peer) = self.pool.get_mut(remote.node().as_str()) else {
+        let peer_node = parse_node_name(remote.node().as_str())?;
+        let Some(peer) = self.pool.get_mut(&peer_node) else {
             return Ok(false);
         };
         peer.conn
@@ -3430,7 +3452,8 @@ impl DreamNode {
         ref_: &ErlRef,
     ) -> Result<bool, NodeCoordError> {
         let local_id = self.local_identity();
-        let Some(peer) = self.pool.get_mut(watcher.node().as_str()) else {
+        let peer_node = parse_node_name(watcher.node().as_str())?;
+        let Some(peer) = self.pool.get_mut(&peer_node) else {
             return Ok(false);
         };
         peer.conn
@@ -3538,14 +3561,14 @@ impl DreamNode {
             let node = node.clone();
             async move { (node, peer.conn.poll_events(POLL_READ_WINDOW).await) }
         });
-        let gathered: Vec<(String, Result<Vec<_>, DistError>)> = join_all(gathers).await;
+        let gathered: Vec<(NodeName, Result<Vec<_>, DistError>)> = join_all(gathers).await;
 
         // --- Phase 2: route the gathered events SEQUENTIALLY per peer. ---
         // Uses `route_events_to_inbox` so events go onto the scheduler inbox
         // instead of directly mutating the process table.
         let mut total = 0usize;
         // (node, cause) for peers that closed this cycle; drained after routing.
-        let mut closed: Vec<(String, NodeDownCause)> = Vec::new();
+        let mut closed: Vec<(NodeName, NodeDownCause)> = Vec::new();
 
         for (node, result) in gathered {
             let events = match result {
@@ -3662,7 +3685,7 @@ impl DreamNode {
     /// The live queued (`+zdbbl`) byte count for a pooled peer's outbound dist
     /// queue, or `None` if no such peer. Observability parity for OTP's
     /// `dep->qsize`; also lets the busy-dist tests watch the watermark drain.
-    pub fn dist_peer_queue_size(&self, node: &str) -> Option<u64> {
+    pub fn dist_peer_queue_size(&self, node: &NodeName) -> Option<u64> {
         self.pool.get(node).map(|p| p.conn.out_queue.queue_size())
     }
 
@@ -3720,7 +3743,7 @@ impl DreamNode {
     /// `lib/kernel/src/net_kernel.erl` nodedown: `{nodedown, Node[, Info]}` to
     /// each `monitor_nodes` subscriber, `nodedown_reason` = `connection_closed` /
     /// `net_tick_timeout`.
-    fn nodedown_fanout(&mut self, node: &str, cause: NodeDownCause, inbox: &DistInboxSender) {
+    fn nodedown_fanout(&mut self, node: &NodeName, cause: NodeDownCause, inbox: &DistInboxSender) {
         // Fold the layer-8 `NodeDownCause` to the layer-5 wire cause the
         // scheduler applies. A lost connection never carries the forced
         // `Disconnect` cause -- that comes only through `disconnect_and_fanout`.
@@ -3763,7 +3786,7 @@ impl DreamNode {
     /// origin-monitor set (`erts_proc_sig_send_monitor_down(..., am_noconnection)`).
     fn emit_nodedown_event(
         &self,
-        node: &str,
+        node: &NodeName,
         inbox_cause: DistInboxNodeDownCause,
         inbox: &DistInboxSender,
     ) {
@@ -3843,7 +3866,7 @@ impl DreamNode {
     /// a duplicate `nodedown` for a still-down peer must not reset a grown
     /// retry interval back to the base, or a flapping peer would defeat the
     /// backoff entirely.
-    fn mark_dropped(&mut self, node: String) {
+    fn mark_dropped(&mut self, node: NodeName) {
         self.dropped_peers
             .entry(node)
             .or_insert_with(ReconnectBackoff::new);
@@ -3855,7 +3878,7 @@ impl DreamNode {
     /// Split out from [`reconnect_dropped`] so the backoff schedule is unit-
     /// testable without driving real EPMD / TCP dials. A peer equal to this
     /// node's own name is never a candidate (a node does not dial itself).
-    fn due_dropped_peers(&self, now: Instant) -> Vec<String> {
+    fn due_dropped_peers(&self, now: Instant) -> Vec<NodeName> {
         self.dropped_peers
             .iter()
             .filter(|(node, backoff)| {
@@ -3928,7 +3951,7 @@ mod tests {
         ExitReason, MonitorNodesOpts, NodeTypeOpt, ProcessTable, SpawnOpts, signal_queue::Signal,
     };
     use dreamvm_term::ReprView;
-    use erly_symbols::{Atom, Pid as ErlPid};
+    use erly_symbols::{Atom, NodeName, Pid as ErlPid};
 
     use dreamvm_distribution::NodeDownCause;
 
@@ -3961,7 +3984,7 @@ mod tests {
     }
 
     fn dream_node(at: &Arc<AtomTable>) -> DreamNode {
-        DreamNode::start("dream@localhost", "testcookie", Arc::clone(at))
+        DreamNode::start(node_name("dream@localhost"), "testcookie", Arc::clone(at))
             .expect("DreamNode::start must succeed for a valid node name")
     }
 
@@ -3975,6 +3998,10 @@ mod tests {
 
     fn atom(s: &str) -> Atom {
         s.parse().expect("valid atom")
+    }
+
+    fn node_name(name: &str) -> NodeName {
+        NodeName::parse(name).expect("valid node name")
     }
 
     fn remote_pid(node: &str, id: u32) -> ErlPid {
@@ -3997,16 +4024,9 @@ mod tests {
     }
 
     #[test]
-    fn start_with_invalid_name_returns_error() {
-        let at = atom_table();
-        let err = DreamNode::start("not-a-valid-node-name-without-host", "cookie", at);
-        assert!(matches!(err, Err(NodeCoordError::InvalidNodeName { .. })));
-    }
-
-    #[test]
     fn local_name_matches_construction_arg() {
         let at = atom_table();
-        let node = DreamNode::start("mynode@myhost", "cookie", at).unwrap();
+        let node = DreamNode::start(node_name("mynode@myhost"), "cookie", at).unwrap();
         assert_eq!(node.local_name().as_str(), "mynode@myhost");
     }
 
@@ -4082,7 +4102,7 @@ mod tests {
         // gate is at the top of `connect`, so no `epmd`/peer contact happens.
         let at = atom_table();
         let mut node = dream_node(&at).with_epmd_module(Some("my_epmd"));
-        match node.connect("peer@localhost").await {
+        match node.connect(&node_name("peer@localhost")).await {
             Err(NodeCoordError::CustomEpmdModuleUnsupported { module, callback }) => {
                 assert_eq!(module, "my_epmd");
                 assert_eq!(callback, "port_please/2");
@@ -4265,7 +4285,7 @@ mod tests {
     fn is_connected_false_when_no_connection() {
         let at = atom_table();
         let node = dream_node(&at);
-        assert!(!node.is_connected("peer@localhost"));
+        assert!(!node.is_connected(&node_name("peer@localhost")));
     }
 
     // -----------------------------------------------------------------------
@@ -4285,7 +4305,7 @@ mod tests {
         let err = node.send(&to, &msg, None, None).await;
         match err {
             Err(NodeCoordError::NoConnection { peer }) => {
-                assert_eq!(peer, "ghost@elsewhere");
+                assert_eq!(peer, node_name("ghost@elsewhere"));
             }
             other => panic!("expected NoConnection for an unconnected peer; got {other:?}"),
         }
@@ -4302,7 +4322,7 @@ mod tests {
     async fn disconnect_unknown_peer_is_noop() {
         let at = atom_table();
         let mut node = dream_node(&at);
-        node.disconnect("never_connected@host").await;
+        node.disconnect(&node_name("never_connected@host")).await;
         assert_eq!(node.connection_count(), 0);
     }
 
@@ -4319,7 +4339,7 @@ mod tests {
         let at = atom_table();
         let mut node = dream_node(&at);
         let (tx, rx) = DistInbox::new();
-        node.disconnect_and_fanout("never_connected@host", &tx)
+        node.disconnect_and_fanout(&node_name("never_connected@host"), &tx)
             .await;
         assert_eq!(node.connection_count(), 0);
         assert!(
@@ -4367,7 +4387,7 @@ mod tests {
     fn peer_direction_none_when_unconnected() {
         let at = atom_table();
         let node = dream_node(&at);
-        assert_eq!(node.peer_direction("ghost@nowhere"), None);
+        assert_eq!(node.peer_direction(&node_name("ghost@nowhere")), None);
     }
 
     /// `nodes_with_ids` and `nodes_hidden_with_ids` return empty vecs for an
@@ -4443,7 +4463,7 @@ mod tests {
         let from = spawn_dream_pid();
         let msg = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1));
         let err = node
-            .send_reg("absent@host", "some_name", &msg, &from)
+            .send_reg(&node_name("absent@host"), "some_name", &msg, &from)
             .await
             .expect_err("send_reg to an absent peer must error");
         assert!(matches!(err, NodeCoordError::NoConnection { .. }));
@@ -4533,7 +4553,7 @@ mod tests {
         let (tx, rx) = DistInbox::new();
         tx.push(DistEvent::NodeUp {
             is_hidden: false,
-            node: "dream2@localhost".to_string(),
+            node: node_name("dream2@localhost"),
             connection_id: None,
         });
 
@@ -4570,7 +4590,7 @@ mod tests {
             let node_atom: Atom = "dream@localhost".parse().unwrap();
             erly_symbols::Ref::new(node_atom, 0, &[1]).expect("valid ref")
         };
-        assert!(!node.record_local_monitor("ghost@nowhere", ref_, watcher, target));
+        assert!(!node.record_local_monitor(&node_name("ghost@nowhere"), ref_, watcher, target));
     }
 
     /// A helper for the nodedown_fanout unit tests: calls `nodedown_fanout`
@@ -4580,7 +4600,7 @@ mod tests {
     /// that don't have a scheduler.
     fn fanout_and_apply(
         node: &mut DreamNode,
-        peer: &str,
+        peer: &NodeName,
         cause: NodeDownCause,
         pt: &mut ProcessTable,
         at: &Arc<AtomTable>,
@@ -4610,7 +4630,7 @@ mod tests {
 
         fanout_and_apply(
             &mut node,
-            "peer@elsewhere",
+            &node_name("peer@elsewhere"),
             NodeDownCause::ConnectionClosed,
             &mut pt,
             &at,
@@ -4641,7 +4661,7 @@ mod tests {
 
         fanout_and_apply(
             &mut node,
-            "peer@elsewhere",
+            &node_name("peer@elsewhere"),
             NodeDownCause::NetTickTimeout,
             &mut pt,
             &at,
@@ -4687,7 +4707,7 @@ mod tests {
         // so the walk skips it.
         fanout_and_apply(
             &mut node,
-            "peer@elsewhere",
+            &node_name("peer@elsewhere"),
             NodeDownCause::ConnectionClosed,
             &mut pt,
             &at,
@@ -4712,7 +4732,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn named_node(name: &str, at: &Arc<AtomTable>) -> DreamNode {
-        DreamNode::start(name, "testcookie", Arc::clone(at)).expect("valid node name")
+        DreamNode::start(node_name(name), "testcookie", Arc::clone(at)).expect("valid node name")
     }
 
     /// The greater-named node keeps its OUTBOUND and rejects an incoming
@@ -4729,29 +4749,31 @@ mod tests {
         // Greater node b@h: its OUTBOUND to a@h wins; an incoming INBOUND from
         // a@h loses.
         assert!(
-            b.incoming_wins_simultaneous("a@h", PeerDirection::Outbound),
+            b.incoming_wins_simultaneous(&node_name("a@h"), PeerDirection::Outbound),
             "greater node keeps its outbound"
         );
         assert!(
-            !b.incoming_wins_simultaneous("a@h", PeerDirection::Inbound),
+            !b.incoming_wins_simultaneous(&node_name("a@h"), PeerDirection::Inbound),
             "greater node drops the incoming inbound"
         );
 
         // Lesser node a@h: its INBOUND (b dialed it) wins; its own OUTBOUND to
         // b@h loses.
         assert!(
-            a.incoming_wins_simultaneous("b@h", PeerDirection::Inbound),
+            a.incoming_wins_simultaneous(&node_name("b@h"), PeerDirection::Inbound),
             "lesser node keeps the inbound the greater node dialed"
         );
         assert!(
-            !a.incoming_wins_simultaneous("b@h", PeerDirection::Outbound),
+            !a.incoming_wins_simultaneous(&node_name("b@h"), PeerDirection::Outbound),
             "lesser node drops its own outbound"
         );
 
         // Cross-check: both ends keep the SAME physical link (b -> a). b keeps
         // its outbound (b -> a); a keeps its inbound (b -> a). Consistent.
-        let b_keeps_outbound = b.incoming_wins_simultaneous("a@h", PeerDirection::Outbound);
-        let a_keeps_inbound = a.incoming_wins_simultaneous("b@h", PeerDirection::Inbound);
+        let b_keeps_outbound =
+            b.incoming_wins_simultaneous(&node_name("a@h"), PeerDirection::Outbound);
+        let a_keeps_inbound =
+            a.incoming_wins_simultaneous(&node_name("b@h"), PeerDirection::Inbound);
         assert!(
             b_keeps_outbound && a_keeps_inbound,
             "the surviving link is greater-node-outbound = lesser-node-inbound on both ends"
@@ -4766,8 +4788,8 @@ mod tests {
         let at = atom_table();
         let lo = named_node("node1@host", &at);
         // "node1@host" < "node2@host": lo keeps its inbound from the greater peer.
-        assert!(lo.incoming_wins_simultaneous("node2@host", PeerDirection::Inbound));
-        assert!(!lo.incoming_wins_simultaneous("node2@host", PeerDirection::Outbound));
+        assert!(lo.incoming_wins_simultaneous(&node_name("node2@host"), PeerDirection::Inbound));
+        assert!(!lo.incoming_wins_simultaneous(&node_name("node2@host"), PeerDirection::Outbound));
     }
 
     // -----------------------------------------------------------------------
@@ -4799,7 +4821,7 @@ mod tests {
 
         // No pool entry for "ghost@nowhere" -> returns false.
         assert!(
-            !node.record_local_monitor("ghost@nowhere", ref_, watcher, target),
+            !node.record_local_monitor(&node_name("ghost@nowhere"), ref_, watcher, target),
             "record_local_monitor must return false when the peer is not in the pool"
         );
     }
@@ -4942,7 +4964,7 @@ mod tests {
         // Fan-out for a node not in the pool (no links, no local_monitors).
         fanout_and_apply(
             &mut node,
-            "peer@elsewhere",
+            &node_name("peer@elsewhere"),
             NodeDownCause::ConnectionClosed,
             &mut pt,
             &at,
@@ -5025,10 +5047,10 @@ mod tests {
             "no prior connections; peer_creations must start empty"
         );
 
-        node.check_peer_restart("peer@host", 42);
+        node.check_peer_restart(&node_name("peer@host"), 42);
 
         assert_eq!(
-            node.peer_creations.get("peer@host").copied(),
+            node.peer_creations.get(&node_name("peer@host")).copied(),
             Some(42),
             "first connection must record the creation"
         );
@@ -5051,13 +5073,13 @@ mod tests {
         let mut node = dream_node(&at);
 
         // Simulate a prior connection.
-        node.peer_creations.insert("peer@host".to_owned(), 7);
+        node.peer_creations.insert(node_name("peer@host"), 7);
 
         // Reconnect with the same creation.
-        node.check_peer_restart("peer@host", 7);
+        node.check_peer_restart(&node_name("peer@host"), 7);
 
         assert_eq!(
-            node.peer_creations.get("peer@host").copied(),
+            node.peer_creations.get(&node_name("peer@host")).copied(),
             Some(7),
             "same-creation reconnect must not change the recorded creation"
         );
@@ -5083,13 +5105,13 @@ mod tests {
 
         // Simulate a prior connection whose pool entry was already cleaned up
         // (the peer dropped cleanly and nodedown_fanout already removed it).
-        node.peer_creations.insert("peer@host".to_owned(), 5);
+        node.peer_creations.insert(node_name("peer@host"), 5);
         // No pool entry for "peer@host".
 
-        node.check_peer_restart("peer@host", 6);
+        node.check_peer_restart(&node_name("peer@host"), 6);
 
         assert_eq!(
-            node.peer_creations.get("peer@host").copied(),
+            node.peer_creations.get(&node_name("peer@host")).copied(),
             Some(6),
             "creation must be updated to the new value"
         );
@@ -5116,7 +5138,7 @@ mod tests {
         let mut node = dream_node(&at);
 
         // Simulate a prior connection with stale link data.
-        node.peer_creations.insert("peer@host".to_owned(), 1);
+        node.peer_creations.insert(node_name("peer@host"), 1);
 
         // Inject stale link/monitor data directly into pending_restart_fanouts
         // as if an old pool entry had carried it. We can't construct a live
@@ -5142,7 +5164,7 @@ mod tests {
         // Inject what check_peer_restart would extract from the old pool entry.
         node.pending_restart_fanouts
             .push_back(PendingRestartFanout {
-                node: "peer@host".to_owned(),
+                node: node_name("peer@host"),
                 link_pairs: link_table.links_on_nodedown(),
                 local_monitors: monitor_table.entries_on_nodedown(),
                 old_is_hidden: false,
@@ -5185,7 +5207,11 @@ mod tests {
                     local_monitors,
                     ..
                 } => {
-                    assert_eq!(node, "peer@host", "NodeDown must name the restarted peer");
+                    assert_eq!(
+                        node,
+                        &node_name("peer@host"),
+                        "NodeDown must name the restarted peer"
+                    );
                     assert!(
                         !notify_node_observers,
                         "replacement cleanup must not publish a nodedown"
@@ -5213,7 +5239,7 @@ mod tests {
         let mut node = dream_node(&at);
         node.pending_restart_fanouts
             .push_back(PendingRestartFanout {
-                node: "peer@host".to_owned(),
+                node: node_name("peer@host"),
                 link_pairs: Vec::new(),
                 local_monitors: Vec::new(),
                 old_is_hidden: true,
@@ -5238,7 +5264,7 @@ mod tests {
                     connection_id: None,
                     is_hidden: false,
                 }
-            ] if node == "peer@host" && up_node == node
+            ] if node == &node_name("peer@host") && up_node == node
         ));
     }
 
@@ -5251,18 +5277,18 @@ mod tests {
         let mut node = dream_node(&at);
 
         // First call: record creation 10, no prior entry.
-        node.check_peer_restart("a@b", 10);
+        node.check_peer_restart(&node_name("a@b"), 10);
         assert!(node.pending_restart_fanouts.is_empty());
 
         // Second call: same creation -- no restart.
-        node.check_peer_restart("a@b", 10);
+        node.check_peer_restart(&node_name("a@b"), 10);
         assert!(node.pending_restart_fanouts.is_empty());
 
         // Third call: different creation -- peer restarted, but no pool entry
         // so no stale data to queue.
-        node.check_peer_restart("a@b", 11);
+        node.check_peer_restart(&node_name("a@b"), 11);
         assert_eq!(
-            node.peer_creations.get("a@b").copied(),
+            node.peer_creations.get(&node_name("a@b")).copied(),
             Some(11),
             "creation updated to 11"
         );
@@ -5307,7 +5333,7 @@ mod tests {
         let mut node = dream_node(&at);
 
         // A non-seed peer that dialed in once, then died for good.
-        let dead = "ghost@localhost".to_string();
+        let dead = node_name("ghost@localhost");
         node.mark_dropped(dead.clone());
 
         // Drive the daemon's 2-second reconnect sweep across a 60s window. The
@@ -5361,17 +5387,17 @@ mod tests {
 
         // The local node's own name is never a dial candidate, even if it
         // somehow lands in the dropped set (a node does not dial itself).
-        node.mark_dropped("dream@localhost".to_string());
+        node.mark_dropped(node_name("dream@localhost"));
         assert!(
             node.due_dropped_peers(now).is_empty(),
             "a node never dials itself"
         );
 
         // A tracked peer that is not in the pool and is due gets dialed.
-        node.mark_dropped("peer@localhost".to_string());
+        node.mark_dropped(node_name("peer@localhost"));
         assert_eq!(
             node.due_dropped_peers(now),
-            vec!["peer@localhost".to_string()],
+            vec![node_name("peer@localhost")],
             "a tracked, not-yet-reconnected peer is due"
         );
     }

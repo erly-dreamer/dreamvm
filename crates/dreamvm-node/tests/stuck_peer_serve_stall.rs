@@ -69,7 +69,7 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
 
     // DREAM hub: listening + EPMD-registered.
     let mut node = DreamNode::with_epmd(
-        "dream_stall@127.0.0.1",
+        erly_symbols::NodeName::parse("dream_stall@127.0.0.1").unwrap(),
         COOKIE,
         Arc::clone(&atom_table),
         epmd_addr,
@@ -111,12 +111,14 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
         if node.send(&stuck_pid, &big, None, None).await.is_err() {
             // Write-buffer cap reached: residual is unambiguously present.
             queued = node
-                .dist_peer_queue_size("stuck_peer@127.0.0.1")
+                .dist_peer_queue_size(
+                    &erly_symbols::NodeName::parse("stuck_peer@127.0.0.1").unwrap(),
+                )
                 .unwrap_or(0);
             break;
         }
         queued = node
-            .dist_peer_queue_size("stuck_peer@127.0.0.1")
+            .dist_peer_queue_size(&erly_symbols::NodeName::parse("stuck_peer@127.0.0.1").unwrap())
             .unwrap_or(0);
         if queued > 2 * 1024 * 1024 {
             break;

@@ -13,7 +13,7 @@ use dreamvm_host_runtime::{
 use dreamvm_node::{EpmdStrategy, NamedNodeBootError, NamedNodeConfig, VmConfigNodeExt};
 use dreamvm_sched::Scheduler;
 use erly_epmd_tokio::{EpmdClient, PortResponse};
-use erly_symbols::Atom;
+use erly_symbols::{Atom, NodeName};
 
 const COOKIE: &str = "named_embed_cookie";
 
@@ -23,7 +23,7 @@ fn serial_test() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn private_node(name: &str, epmd: SocketAddr) -> NamedNodeConfig {
-    NamedNodeConfig::new(name, COOKIE)
+    NamedNodeConfig::new(NodeName::parse(name).unwrap(), COOKIE)
         .epmd(EpmdStrategy::Embedded, epmd)
         .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
 }
@@ -33,7 +33,7 @@ fn named_node_config_debug_redacts_cookie() {
     let secret = "debug-output-must-not-contain-this-cookie";
     let debug = format!(
         "{:?}",
-        NamedNodeConfig::new("debug_probe@127.0.0.1", secret)
+        NamedNodeConfig::new(NodeName::parse("debug_probe@127.0.0.1").unwrap(), secret)
             .visible(false)
             .longnames(true)
             .net_ticktime(30)
@@ -262,15 +262,8 @@ fn same_named_vms_on_private_epmds_stop_independently() {
 }
 
 #[test]
-fn invalid_identity_and_listener_conflict_preserve_typed_sources() {
+fn listener_conflict_preserves_typed_source() {
     let _serial = serial_test();
-    let invalid =
-        boot_error(VmConfig::new().named_node(private_node("missing_host", unused_address())));
-    assert!(matches!(
-        named_source(&invalid),
-        NamedNodeBootError::InvalidNodeName { .. }
-    ));
-
     let occupied = TcpListener::bind(unused_address()).expect("occupy listener address");
     let listen_address = occupied.local_addr().expect("occupied address");
     let conflict = boot_error(

@@ -12,7 +12,7 @@ use dreamvm_bif_traits::{BifProcess, Env};
 use dreamvm_error::Exception;
 use dreamvm_nif::{Decode, Encode, OwnedTerm};
 use dreamvm_term::{Pid as TermPid, Ref as TermRef, ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::{
     Delivery, Dest, DestError, GenCallError, IntoDest, KernelMask, NodeDownReason, NodeType,
@@ -486,10 +486,14 @@ fn into_dest_covers_the_unambiguous_shapes() {
     let existing = Dest::Name(name.clone());
     assert_eq!((&existing).into_dest(), existing);
     assert!(matches!(
-        (Atom::known("srv"), Atom::known("n@h")).into_dest(),
+        (
+            Atom::known("srv"),
+            NodeName::parse("n@h").expect("valid node name"),
+        )
+            .into_dest(),
         Dest::NameOnNode(..)
     ));
-    let node = Atom::known("n@h");
+    let node = NodeName::parse("n@h").expect("valid node name");
     assert!(matches!((&name, &node).into_dest(), Dest::NameOnNode(..)));
 }
 
@@ -519,7 +523,11 @@ fn resolve_unregistered_name_and_resolver_backed_dests_report_typed_errors() {
     );
     // Resolver-backed destinations need the runtime path rather than Env alone.
     assert_eq!(
-        Dest::NameOnNode(Atom::known("s"), Atom::known("n@h")).resolve(&mut env),
+        Dest::NameOnNode(
+            Atom::known("s"),
+            NodeName::parse("n@h").expect("valid node name"),
+        )
+        .resolve(&mut env),
         Err(DestError::NeedsResolver),
     );
     assert_eq!(
@@ -634,6 +642,17 @@ fn malformed_node_info_falls_through_to_the_open_world() {
         Term::cons(atom_term("not_a_pair"), Term::nil()),
     ] {
         let term = Term::tuple(vec![atom_term("nodeup"), atom_term("worker@h"), info]);
+        assert!(matches!(
+            classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES),
+            Delivery::Foreign(_)
+        ));
+    }
+}
+
+#[test]
+fn malformed_node_name_atom_falls_through_to_the_open_world() {
+    for node in ["missing-host", "@host", "name@", "two@ats@host"] {
+        let term = Term::tuple2(atom_term("nodeup"), atom_term(node));
         assert!(matches!(
             classify_with_kernel::<Ping>(detach(&term), KernelMask::NODES),
             Delivery::Foreign(_)

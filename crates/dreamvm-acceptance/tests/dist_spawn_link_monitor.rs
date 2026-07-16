@@ -181,9 +181,14 @@ impl TargetNode {
         let atoms = Arc::new(AtomTable::default());
         let proc_table = ProcessTable::new(Arc::clone(&atoms));
 
-        let mut node = DreamNode::with_epmd(node_name, COOKIE, Arc::clone(&atoms), epmd_addr)
-            .expect("valid node name")
-            .with_visibility(true);
+        let mut node = DreamNode::with_epmd(
+            NodeName::parse(node_name).expect("valid node name"),
+            COOKIE,
+            Arc::clone(&atoms),
+            epmd_addr,
+        )
+        .expect("valid node name")
+        .with_visibility(true);
         node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
             .await
             .map_err(|e| format!("listen / EPMD register failed: {e:?}"))?;
@@ -321,7 +326,7 @@ impl TargetNode {
     ) -> ErlPid {
         let from_inner = from.inner().clone();
         let request_ref = request_id.inner().clone();
-        let peer_node = from_inner.node().as_str().to_string();
+        let peer_node = NodeName::parse(from_inner.node().as_str()).expect("valid peer node");
 
         let module_idx = self.atoms.intern(module).expect("intern module");
         let func_idx = self.atoms.intern(function).expect("intern function");

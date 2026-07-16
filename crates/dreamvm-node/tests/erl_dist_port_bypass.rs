@@ -55,6 +55,10 @@ use dreamvm_test_epmd::initiator_identity;
 
 const COOKIE: &str = "erldistportbypass";
 
+fn nn(name: &str) -> NodeName {
+    NodeName::parse(name).unwrap()
+}
+
 /// Two DREAM nodes connect to each other using ERL_DIST_PORT fixed-port mode,
 /// with no EPMD process running.
 ///
@@ -73,7 +77,7 @@ async fn two_dream_nodes_connect_without_epmd() {
     // IPv4 literal in the node name so the host-in-node-name resolves correctly
     // when Node B connects (the IPv6 gotcha documented in the C2 acceptor tests).
     let mut node_a = DreamNode::with_epmd(
-        "dream_a@127.0.0.1",
+        nn("dream_a@127.0.0.1"),
         COOKIE,
         Arc::clone(&atom_table_a),
         // epmd_addr is not used in ERL_DIST_PORT mode; placeholder is fine.
@@ -98,7 +102,7 @@ async fn two_dream_nodes_connect_without_epmd() {
     // `connect` resolves `dream_a@127.0.0.1` to `127.0.0.1:actual_port` and
     // calls `connect_peer_at` directly, bypassing the EPMD lookup.
     let mut node_b = DreamNode::with_epmd(
-        "dream_b@127.0.0.1",
+        nn("dream_b@127.0.0.1"),
         COOKIE,
         Arc::clone(&atom_table_b),
         "127.0.0.1:4369".parse().unwrap(),
@@ -112,7 +116,7 @@ async fn two_dream_nodes_connect_without_epmd() {
     // separate task so A can `accept_one` concurrently.
     let b_connect = tokio::spawn(async move {
         node_b
-            .connect("dream_a@127.0.0.1")
+            .connect(&nn("dream_a@127.0.0.1"))
             .await
             .expect("node B must connect to node A directly without EPMD");
         node_b
@@ -125,7 +129,8 @@ async fn two_dream_nodes_connect_without_epmd() {
         .await
         .expect("node A must accept node B's connection");
     assert_eq!(
-        accepted, "dream_b@127.0.0.1",
+        accepted,
+        nn("dream_b@127.0.0.1"),
         "node A must accept exactly node B"
     );
 
@@ -172,7 +177,7 @@ async fn epmd_path_not_regressed_without_erl_dist_port() {
 
     // Node A: EPMD-registered (standard mode, no with_erl_dist_port call).
     let mut node_a = DreamNode::with_epmd(
-        "dream_epmd_reg_a@127.0.0.1",
+        nn("dream_epmd_reg_a@127.0.0.1"),
         "epmdregr",
         Arc::clone(&atom_table_a),
         epmd_addr,
@@ -187,7 +192,7 @@ async fn epmd_path_not_regressed_without_erl_dist_port() {
 
     // Node B: also standard; dials A via EPMD.
     let mut node_b = DreamNode::with_epmd(
-        "dream_epmd_reg_b@127.0.0.1",
+        nn("dream_epmd_reg_b@127.0.0.1"),
         "epmdregr",
         Arc::clone(&atom_table_b),
         epmd_addr,
@@ -197,7 +202,7 @@ async fn epmd_path_not_regressed_without_erl_dist_port() {
 
     let b_connect = tokio::spawn(async move {
         node_b
-            .connect("dream_epmd_reg_a@127.0.0.1")
+            .connect(&nn("dream_epmd_reg_a@127.0.0.1"))
             .await
             .expect("node B must discover A via EPMD and connect");
         node_b
@@ -208,7 +213,8 @@ async fn epmd_path_not_regressed_without_erl_dist_port() {
         .await
         .expect("node A must accept B via EPMD path");
     assert_eq!(
-        accepted, "dream_epmd_reg_b@127.0.0.1",
+        accepted,
+        nn("dream_epmd_reg_b@127.0.0.1"),
         "EPMD path must still work when ERL_DIST_PORT is not set"
     );
 
@@ -257,7 +263,7 @@ async fn daemon_serve_loop_accepts_epmd_less_inbound_on_fixed_port() {
     // DREAM hub in ERL_DIST_PORT mode: bind the fixed port, no EPMD registration.
     // The epmd_addr is a placeholder -- the no-EPMD path never contacts it.
     let mut node = DreamNode::with_epmd(
-        "dream_hub@127.0.0.1",
+        nn("dream_hub@127.0.0.1"),
         COOKIE,
         Arc::clone(&atom_table),
         "127.0.0.1:4369".parse().unwrap(),
@@ -306,7 +312,8 @@ async fn daemon_serve_loop_accepts_epmd_less_inbound_on_fixed_port() {
     let (peer_node, conn) =
         accepted.expect("serve-loop accept must complete the epmd-less handshake");
     assert_eq!(
-        peer_node, "peer@127.0.0.1",
+        peer_node,
+        nn("peer@127.0.0.1"),
         "hub must accept exactly the peer"
     );
     node.register_inbound_peer(peer_node, conn)

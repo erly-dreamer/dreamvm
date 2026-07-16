@@ -145,9 +145,14 @@ async fn registered_local_pid_resolves_on_wire() {
     let _proc_table = ProcessTable::new(Arc::clone(&atom_table));
     let node_name = "dream_c4c@127.0.0.1";
 
-    let mut node = DreamNode::with_epmd(node_name, COOKIE, atom_table, daemon.addr())
-        .expect("valid node name")
-        .with_visibility(true);
+    let mut node = DreamNode::with_epmd(
+        NodeName::parse(node_name).unwrap(),
+        COOKIE,
+        atom_table,
+        daemon.addr(),
+    )
+    .expect("valid node name")
+    .with_visibility(true);
     node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
         .expect("listen must succeed");
@@ -173,7 +178,7 @@ async fn registered_local_pid_resolves_on_wire() {
         .accept_one()
         .await
         .expect("DREAM must accept the inbound peer");
-    assert_eq!(peer_key, "peer_c4c@127.0.0.1");
+    assert_eq!(peer_key.as_str(), "peer_c4c@127.0.0.1");
 
     let mut peer_conn = initiator.await.expect("initiator task must not panic");
 
@@ -226,9 +231,14 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
     let _proc_table = ProcessTable::new(Arc::clone(&atom_table));
     let node_name = "dream_c4c_pl@127.0.0.1";
 
-    let mut node = DreamNode::with_epmd(node_name, COOKIE, Arc::clone(&atom_table), daemon.addr())
-        .expect("valid node name")
-        .with_visibility(true);
+    let mut node = DreamNode::with_epmd(
+        NodeName::parse(node_name).unwrap(),
+        COOKIE,
+        Arc::clone(&atom_table),
+        daemon.addr(),
+    )
+    .expect("valid node name")
+    .with_visibility(true);
     node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
         .expect("listen must succeed");
@@ -355,7 +365,7 @@ async fn pre_registration_local_pid_stays_nonode() {
     // DREAM does NOT listen -- it is a non-distributed (client-only) node, so it
     // has no registered identity and `local_identity()` is None.
     let mut node = DreamNode::with_epmd(
-        "dream_unreg_c4c@127.0.0.1",
+        NodeName::parse("dream_unreg_c4c@127.0.0.1").unwrap(),
         COOKIE,
         atom_table,
         daemon.addr(),
@@ -367,7 +377,8 @@ async fn pre_registration_local_pid_stays_nonode() {
         "an unregistered node reports creation 0"
     );
 
-    node.connect("erlyacc_c4c@127.0.0.1")
+    let peer = NodeName::parse("erlyacc_c4c@127.0.0.1").unwrap();
+    node.connect(&peer)
         .await
         .expect("DREAM must dial the erly acceptor");
 
@@ -376,7 +387,7 @@ async fn pre_registration_local_pid_stays_nonode() {
     let from = local_pid(11);
     let msg = Term::int(99);
     let msg = dreamvm_term::OffHeapTerm::detach(&msg);
-    node.send_reg("erlyacc_c4c@127.0.0.1", "peer_proc", &msg, &from)
+    node.send_reg(&peer, "peer_proc", &msg, &from)
         .await
         .expect("DREAM REG_SEND must flush");
 

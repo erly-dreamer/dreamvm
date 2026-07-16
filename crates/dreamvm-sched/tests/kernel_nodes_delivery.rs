@@ -49,7 +49,7 @@ fn nodeup_fanout_classifies_as_a_typed_nodeup() {
     // A visible peer joins, carrying a connection id.
     sched.apply_dist_events(vec![DistEvent::NodeUp {
         is_hidden: false,
-        node: "peer@host".to_string(),
+        node: erly_symbols::NodeName::parse("peer@host").unwrap(),
         connection_id: Some(7),
     }]);
 

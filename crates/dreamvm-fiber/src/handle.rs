@@ -54,6 +54,12 @@ use std::time::Duration;
 use crate::channel::{self, Desire, MultiCallCompletion, Resume};
 use crate::future::FiberOutcome;
 
+fn node_name_atom(node: &NodeName) -> Atom {
+    node.as_str()
+        .parse()
+        .expect("a validated node name always fits in a BEAM atom")
+}
+
 /// How long a fiber operation may wait.
 ///
 /// Pass a [`Duration`] directly for a finite timeout. Use
@@ -562,7 +568,7 @@ impl<'y> Fiber<'y> {
         wrapped: bool,
     ) -> Result<Ref, ProcessEffectError> {
         let own = self.self_pid();
-        let dest = self.timer_dest_to_term(dest.into_dest(), &own)?;
+        let dest = self.timer_dest_to_term(dest.into_dest())?;
         let (low, high) = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
         let reference = Ref::new(own.node().clone(), 0, &[low, high, 0])
             .expect("fresh process timer ref uses valid words");
@@ -576,7 +582,10 @@ impl<'y> Fiber<'y> {
         self.yielder.suspend(());
         match channel::take_resume() {
             Resume::EffectDone => Ok(reference),
-            other => unreachable!("arm timer resumed with {other:?}"),
+            Resume::EffectRemoteUnsupported => Err(ProcessEffectError::RemoteUnsupported),
+            other => unreachable!(
+                "arm timer resumed with {other:?}, expected EffectDone | EffectRemoteUnsupported"
+            ),
         }
     }
 
@@ -1024,17 +1033,22 @@ impl<'y> Fiber<'y> {
         match dest {
             Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
             Dest::Name(name) => Ok(Term::atom(name)),
-            Dest::NameOnNode(name, node) => Ok(Term::tuple2(Term::atom(name), Term::atom(node))),
+            Dest::NameOnNode(name, node) => Ok(Term::tuple2(
+                Term::atom(name),
+                Term::atom(node_name_atom(&node)),
+            )),
             Dest::Global(_) | Dest::Via(..) => unreachable!("resolver destinations split above"),
         }
     }
 
-    fn timer_dest_to_term(&self, dest: Dest, own: &Pid) -> Result<Term, ProcessEffectError> {
+    fn timer_dest_to_term(&self, dest: Dest) -> Result<Term, ProcessEffectError> {
         match dest {
-            Dest::Pid(pid) if pid.node() == own.node() => Ok(Term::pid(DreamPid::new(pid))),
+            Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
             Dest::Name(name) => Ok(Term::atom(name)),
-            Dest::NameOnNode(name, node) if &node == own.node() => Ok(Term::atom(name)),
-            Dest::Pid(_) | Dest::NameOnNode(..) => Err(ProcessEffectError::RemoteUnsupported),
+            Dest::NameOnNode(name, node) => Ok(Term::tuple2(
+                Term::atom(name),
+                Term::atom(node_name_atom(&node)),
+            )),
             Dest::Global(_) | Dest::Via(..) => Err(ProcessEffectError::UnroutableDestination),
         }
     }
@@ -1043,7 +1057,10 @@ impl<'y> Fiber<'y> {
         match dest {
             Dest::Pid(pid) => Ok(Term::pid(DreamPid::new(pid))),
             Dest::Name(name) => Ok(Term::atom(name)),
-            Dest::NameOnNode(name, node) => Ok(Term::tuple2(Term::atom(name), Term::atom(node))),
+            Dest::NameOnNode(name, node) => Ok(Term::tuple2(
+                Term::atom(name),
+                Term::atom(node_name_atom(&node)),
+            )),
             Dest::Global(_) | Dest::Via(..) => unreachable!("resolver destinations split above"),
         }
     }

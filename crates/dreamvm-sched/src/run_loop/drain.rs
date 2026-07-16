@@ -28,7 +28,7 @@ use dreamvm_resources::{
     DistEvent, DistMonitorObject, DistMonitorRecipient, socket_delivery,
 };
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
-use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use super::helpers::{
     apply_nodedown_to_table, apply_nodeup_to_subscribers, build_busy_port_monitor_msg,
@@ -41,6 +41,14 @@ enum SpawnTargetBifDispatch {
     Trapping(dreamvm_process::TrapFuture),
     Yielding(Box<dyn dreamvm_error::YieldingBifContinuation>),
     Awaiting(dreamvm_error::MailboxAwait),
+}
+
+/// Build the BEAM atom used for a validated node identity at the scheduler
+/// term/transport boundary.
+fn node_name_atom(node: &NodeName) -> Atom {
+    node.as_str()
+        .parse()
+        .expect("a validated node name always fits in a BEAM atom")
 }
 
 /// Whether a scheduler-local apply route binds `pid` to its current owner.
@@ -2858,29 +2866,30 @@ impl Scheduler {
                 requester,
                 response,
             } => {
-                let peer_node = requester.node().as_str().to_owned();
-                let to = requester;
-                let reply = match response {
-                    SpawnReplyResponse::Accepted { pid } => PendingDistSpawnReply {
-                        peer_node,
-                        to,
-                        request_id: request_ref,
-                        result: Some(pid),
-                        error_reason: String::new(),
-                        link_setup: false,
-                        monitor_setup: false,
-                    },
-                    SpawnReplyResponse::Refused { reason } => PendingDistSpawnReply {
-                        peer_node,
-                        to,
-                        request_id: request_ref,
-                        result: None,
-                        error_reason: reason.as_str().to_owned(),
-                        link_setup: false,
-                        monitor_setup: false,
-                    },
-                };
-                self.kernel.table.pending_dist_spawn_req_replies.push(reply);
+                if let Ok(peer_node) = NodeName::parse(requester.node().as_str()) {
+                    let to = requester;
+                    let reply = match response {
+                        SpawnReplyResponse::Accepted { pid } => PendingDistSpawnReply {
+                            peer_node,
+                            to,
+                            request_id: request_ref,
+                            result: Some(pid),
+                            error_reason: String::new(),
+                            link_setup: false,
+                            monitor_setup: false,
+                        },
+                        SpawnReplyResponse::Refused { reason } => PendingDistSpawnReply {
+                            peer_node,
+                            to,
+                            request_id: request_ref,
+                            result: None,
+                            error_reason: reason.as_str().to_owned(),
+                            link_setup: false,
+                            monitor_setup: false,
+                        },
+                    };
+                    self.kernel.table.pending_dist_spawn_req_replies.push(reply);
+                }
             }
 
             // Native file-device get_until VM-apply trampoline (KA-3): spawn a
@@ -3112,7 +3121,7 @@ impl Scheduler {
                         ref_: alias,
                         wire_watcher: from,
                         target: OffVmRemoteChannelTarget::Name {
-                            node: node.clone(),
+                            node: node_name_atom(node),
                             name: name.clone(),
                         },
                         action: OffVmRemoteAction::Call(envelope),
@@ -3855,7 +3864,7 @@ impl Scheduler {
             }
             SendDest::LocalName(name) => Term::atom(name),
             SendDest::RemoteName { node, name } => {
-                Term::tuple2(Term::atom(name), Term::atom(node))
+                Term::tuple2(Term::atom(name), Term::atom(node_name_atom(&node)))
             }
             SendDest::AliasRef { alias_ref, .. } | SendDest::LocalAliasRef { alias_ref } => {
                 Term::reference(DreamRef::new(alias_ref))
@@ -3923,7 +3932,8 @@ impl Scheduler {
                 .insert(ref_.clone(), target.clone());
         }
         self.kernel.table.pending_dist_monitors.push(PendingDistMonitor {
-            target_node: target.node().as_str().to_owned(),
+            target_node: NodeName::parse(target.node().as_str())
+                .map_err(|_| ProcessEffectError::RemoteUnsupported)?,
             watcher: watcher.clone(),
             target: target.clone(),
             ref_,
@@ -3944,15 +3954,17 @@ impl Scheduler {
         };
 
         if !self.kernel.table.is_local_node(target.node()) {
-            self.kernel.table
-                .pending_dist_demonitors
-                .push(PendingDistDemonitor {
-                    target_node: target.node().as_str().to_owned(),
+            if let Ok(target_node) = NodeName::parse(target.node().as_str()) {
+                self.kernel.table
+                    .pending_dist_demonitors
+                    .push(PendingDistDemonitor {
+                    target_node,
                     watcher: watcher.clone(),
                     target: target.clone(),
                     ref_: ref_.clone(),
                     watched_name: None,
                 });
+            }
         } else if !self.kernel.table.home_is_local(&target) {
             self.kernel.table
                 .try_route_cross_sched(CrossSchedSignal::Demonitor {
@@ -4012,7 +4024,8 @@ impl Scheduler {
             rare.links_unlinking.remove(to);
         }
         self.kernel.table.pending_dist_links.push(PendingDistLink {
-            target_node: to.node().as_str().to_owned(),
+            target_node: NodeName::parse(to.node().as_str())
+                .map_err(|_| ProcessEffectError::RemoteUnsupported)?,
             local: from.clone(),
             remote: to.clone(),
         });
@@ -4171,7 +4184,8 @@ impl Scheduler {
                 .insert(to.clone(), id);
         }
         self.kernel.table.pending_dist_unlinks.push(PendingDistUnlink {
-            target_node: to.node().as_str().to_owned(),
+            target_node: NodeName::parse(to.node().as_str())
+                .map_err(|_| ProcessEffectError::RemoteUnsupported)?,
             id,
             local: from.clone(),
             remote: to.clone(),
@@ -4422,7 +4436,9 @@ impl Scheduler {
                         // Park the reply; the daemon drains it via
                         // `take_pending_dist_replies` and routes it through
                         // `DreamNode::send_monitor_p_exit_noproc`.
-                        let peer_node = by.inner().node().as_str().to_owned();
+                        let Ok(peer_node) = NodeName::parse(by.inner().node().as_str()) else {
+                            continue;
+                        };
                         self.io.pending_dist_replies.push(NoprocReply {
                             peer_node,
                             watcher: by.into_inner(),
@@ -4586,7 +4602,9 @@ impl Scheduler {
                             0,
                         )
                     };
-                    let peer_node = by.inner().node().as_str().to_owned();
+                    let Ok(peer_node) = NodeName::parse(by.inner().node().as_str()) else {
+                        continue;
+                    };
                     let watcher_erl = by.inner().clone();
                     let noproc_reply = |to: erly_symbols::Pid| crate::NoprocReply {
                         peer_node: peer_node.clone(),
@@ -4608,7 +4626,10 @@ impl Scheduler {
                     };
                     match target_pid_opt {
                         Some(target) => {
-                            let peer_node = by.inner().node().as_str().to_owned();
+                            let Ok(peer_node) = NodeName::parse(by.inner().node().as_str()) else {
+                                self.io.pending_dist_replies.push(noproc_reply(target));
+                                continue;
+                            };
                             let routed_monitor = CrossSchedSignal::Monitor {
                                 target: DreamPid::new(target.clone()),
                                 from: by.clone(),
@@ -4864,7 +4885,9 @@ impl Scheduler {
                 } => {
                     use dreamvm_process::{DistSpawnOutcome, PendingDistSpawnReply};
 
-                    let peer_node = from.inner().node().as_str().to_string();
+                    let Ok(peer_node) = NodeName::parse(from.inner().node().as_str()) else {
+                        continue;
+                    };
                     let from_inner = from.inner().clone();
                     let request_ref = request_id.inner().clone();
 
@@ -6076,11 +6099,18 @@ impl Scheduler {
                 msg,
                 wrapped,
             } => {
-                self.kernel.table
-                    .arm_native_timer_with_ref(ref_, &dest, delay_ms, msg, wrapped)
-                    .expect("fiber validated its local timer destination");
+                let outcome = match self.kernel.table.normalize_fiber_timer_dest(&dest) {
+                    Ok(dest) => {
+                        self.kernel
+                            .table
+                            .arm_native_timer_with_ref(ref_, &dest, delay_ms, msg, wrapped)
+                            .expect("normalized fiber timer destination is local");
+                        FiberDeliver::EffectDone
+                    }
+                    Err(_) => FiberDeliver::EffectRemoteUnsupported,
+                };
                 if let Some(proc) = self.kernel.table.get_mut(pid) {
-                    proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
+                    proc.set_fiber_park(FiberPark::Deliver(outcome));
                 }
             }
             Desire::AccessTimer { ref_, cancel } => {
@@ -6201,7 +6231,7 @@ impl Scheduler {
                     .monitors_out
                     .insert(mref.clone(), server_pid.clone());
                 self.kernel.table.pending_dist_monitors.push(PendingDistMonitor {
-                    target_node: server_pid.node().as_str().to_owned(),
+                    target_node: NodeName::parse(server_pid.node().as_str()).ok()?,
                     watcher: caller.clone(),
                     target: server_pid.clone(),
                     ref_: mref.clone(),
@@ -6266,11 +6296,16 @@ impl Scheduler {
             && self
                 .kernel.table
                 .cancel_pending_dist_gen_call(caller, server, &mref);
-        if notify_remote && remote && !cancelled_before_flush {
-            self.kernel.table
+        if notify_remote
+            && remote
+            && !cancelled_before_flush
+            && let Ok(target_node) = NodeName::parse(server.node().as_str())
+        {
+            self.kernel
+                .table
                 .pending_dist_demonitors
                 .push(PendingDistDemonitor {
-                    target_node: server.node().as_str().to_owned(),
+                    target_node,
                     watcher: caller.clone(),
                     target: server.monitor_pid(),
                     ref_: mref.clone(),

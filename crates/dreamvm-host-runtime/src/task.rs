@@ -73,7 +73,7 @@ use erly_node_tokio::{
     NodeSubstrate,
 };
 use erly_pg_host_tokio::{PgHost, PgHostError};
-use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 use futures_util::future::select_all;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -278,7 +278,7 @@ async fn drain_outbound(
         // A dropped receiver means the coordinator tore the bridge down (the
         // host is shutting down anyway), so the send failing is benign.
         let _ = outbound_tx.send(PgOutbound {
-            peer_node: captured.peer.as_str().to_owned(),
+            peer_node: captured.peer,
             scope_name,
             from,
             term: payload,
@@ -478,21 +478,17 @@ async fn service_command(
             // Node-level: a peer coming up affects every scope's overlay, so
             // every scope's data_publisher sends its own discover on nodeup
             // (erly-pg-host-core/src/host.rs:693-695). Fan out to all scopes.
-            if let Ok(peer) = NodeName::parse(&peer_node) {
-                let mut sub = node.substrate().await;
-                for pg in scopes.values_mut() {
-                    let _ = pg.handle_event(&mut sub, SubstrateEvent::NodeUp(peer.clone()));
-                }
+            let mut sub = node.substrate().await;
+            for pg in scopes.values_mut() {
+                let _ = pg.handle_event(&mut sub, SubstrateEvent::NodeUp(peer_node.clone()));
             }
         }
         HostCommand::PeerDisconnected { peer_node } => {
             // Node-level: a peer going down drops its contribution from every
             // scope's overlay. Fan out to all scopes.
-            if let Ok(peer) = NodeName::parse(&peer_node) {
-                let mut sub = node.substrate().await;
-                for pg in scopes.values_mut() {
-                    let _ = pg.handle_peer_disconnected(&mut sub, &peer);
-                }
+            let mut sub = node.substrate().await;
+            for pg in scopes.values_mut() {
+                let _ = pg.handle_peer_disconnected(&mut sub, &peer_node);
             }
         }
         // Shutdown is handled in the loop (it breaks); reaching here is a

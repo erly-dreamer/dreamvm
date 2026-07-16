@@ -71,9 +71,14 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
     // visible. A plain `monitor_nodes(true)` subscriber is VISIBLE-only (OTP's
     // `node_type` default, `dreamvm_process::NodeTypeOpt::admits`), so it only
     // receives a visible peer's nodedown -- both sides must publish.
-    let mut node = DreamNode::with_epmd(HUB, COOKIE, Arc::clone(&atom_table), epmd_addr)
-        .expect("valid node name")
-        .with_visibility(true);
+    let mut node = DreamNode::with_epmd(
+        NodeName::parse(HUB).unwrap(),
+        COOKIE,
+        Arc::clone(&atom_table),
+        epmd_addr,
+    )
+    .expect("valid node name")
+    .with_visibility(true);
     node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
         .expect("DREAM hub must listen + register with EPMD");
@@ -87,7 +92,7 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
         .accept_loop(Some(1), Some(Duration::from_secs(5)))
         .await
         .expect("accept_loop must accept the peer");
-    assert_eq!(accepted, vec![PEER.to_string()]);
+    assert_eq!(accepted, vec![NodeName::parse(PEER).unwrap()]);
     let mut peer_conn = peer_task.await.expect("initiator task");
 
     // A remote pid on the peer.
@@ -110,7 +115,7 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
     let monitor_ref = ErlRef::new(HUB.parse().unwrap(), 0, &[7]).expect("valid ref");
     assert!(
         node.record_local_monitor(
-            PEER,
+            &NodeName::parse(PEER).unwrap(),
             monitor_ref.clone(),
             watcher.clone(),
             remote_pid.clone()
@@ -142,7 +147,7 @@ async fn peer_disconnect_fans_out_noconnection_and_nodedown() {
     for _ in 0..100 {
         node.poll_all(&tx).await.expect("poll_all must not error");
         apply_events_to_table(rx.drain(), &mut proc_table, &atom_table);
-        if !node.is_connected(PEER) {
+        if !node.is_connected(&NodeName::parse(PEER).unwrap()) {
             dropped = true;
             break;
         }
