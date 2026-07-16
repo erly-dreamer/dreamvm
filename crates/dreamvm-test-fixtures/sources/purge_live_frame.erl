@@ -31,6 +31,9 @@
 %%     worker as the sole holder of old-instance frames after the reload. The
 %%     worker registers itself as `purge_live_frame_worker` so the Rust harness
 %%     can find + release it.
+%%   - `bootstrap_many/0`: starts twelve holders so hard-purge coverage crosses
+%%     OTP's ten-outstanding-kill bound and proves a second batch is reaped
+%%     before the purge returns.
 %%   - `worker/0` -> `park/0`: the parked process; while suspended it holds two
 %%     live continuation pointers into this module (`worker/0` + `park/0`).
 %%   - `check/1`: calls `code:soft_purge(Mod)` and exits with the boolean
@@ -46,13 +49,30 @@
 %%     tells it to purge its own module and verifies that hard purge kills the
 %%     caller too.
 -module(purge_live_frame).
--export([bootstrap/0, bootstrap_self_purger/0, self_purger/0,
-         worker/0, park/0, check/1, check_cpc/2, do_purge/1]).
+-export([bootstrap/0, bootstrap_many/0, anonymous_worker/0,
+         bootstrap_self_purger/0, self_purger/0, worker/0, park/0,
+         check/1, check_cpc/2, do_purge/1]).
 
 %% Spawn the parked worker through the BEAM spawn path, then exit normally.
 bootstrap() ->
     _Worker = spawn(?MODULE, worker, []),
     ok.
+
+%% Twelve old-code holders cross OTP's ten-outstanding-kill boundary. One is
+%% registered for the ordinary holder lookup; the others are discovered by pid
+%% in the scheduler harness.
+bootstrap_many() ->
+    _Worker = spawn(?MODULE, worker, []),
+    spawn_anonymous(11).
+
+spawn_anonymous(0) ->
+    ok;
+spawn_anonymous(N) ->
+    _Worker = spawn(?MODULE, anonymous_worker, []),
+    spawn_anonymous(N - 1).
+
+anonymous_worker() ->
+    park().
 
 bootstrap_self_purger() ->
     _Purger = spawn(?MODULE, self_purger, []),

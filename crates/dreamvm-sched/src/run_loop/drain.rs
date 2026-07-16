@@ -6833,6 +6833,23 @@ impl Scheduler {
     /// to the resuming process under the C4 flip without an arena copy.
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
     pub(crate) fn interrupt_trap_with_exit_signal(&mut self, pid: &ErlPid) {
+        // OTP's `erts_code_purger` owns hard-purge progress independently of
+        // the process that made the request. DREAM retains that progress on the
+        // trapped caller, so an exit must not cancel its trap and drop unsent
+        // victim batches. Leave the signal queued and keep polling the purge;
+        // the interpreter drains it immediately after the completion barrier,
+        // before any post-purge BEAM instruction can run.
+        let hard_purge_in_flight = self.kernel.table.get(pid).is_some_and(|process| {
+            process
+                .rare_opt()
+                .and_then(|rare| rare.pending_purge_scan.as_ref())
+                .is_some_and(|scan| scan.is_hard)
+        });
+        if hard_purge_in_flight {
+            self.kernel.table.publish_pending_trap(pid);
+            return;
+        }
+
         // BEAM-COMPAT (the non-negotiable axis): a FATAL signal -- a direct
         // `exit(Pid, kill)` (unconditional, untrappable) or an abnormal exit to
         // a non-trapping process -- terminates the target with NO further user

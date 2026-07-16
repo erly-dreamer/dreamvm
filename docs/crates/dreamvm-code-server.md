@@ -91,14 +91,16 @@ dispatch; native BIFs do not need those bodies.
 This crate owns the generation transitions, not the process-aware decision:
 
 - `remove_old` clears an old generation after a successful soft-purge scan or
-  after hard-purge exits have been queued.
+  after every hard-purge victim has been reaped.
 - `kill_pids_in_old` sends exit signals to a caller-supplied set of processes,
   following current scheduler residency and migration overrides.
 - `dreamvm-interp` owns the live-frame scan because it can inspect current
   modules and return frames for every process. It enumerates the VM-wide live
   set and asks each process's current scheduler to perform the scan. Soft purge
-  refuses while that scan finds a live old-code frame; hard purge kills the
-  reported holders.
+  refuses while that scan finds a live old-code frame. Hard purge routes kills
+  in batches of at most ten, traps without blocking a scheduler thread until
+  each batch is absent from the VM live set, and removes old code only after
+  the last holder is gone.
 
 This separation is important: registry membership is not evidence that a
 process is executing old code.

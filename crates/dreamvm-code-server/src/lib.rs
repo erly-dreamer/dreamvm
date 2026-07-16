@@ -34,8 +34,9 @@
 //!
 //! ## Hard purge (code:purge/1)
 //!
-//! Kills processes running old code (via Exit signal), then removes old.
-//! Always succeeds (returns whether any processes were killed).
+//! Kills processes running old code (via Exit signal), waits until they have
+//! been reaped, then removes old. Always succeeds (returns whether any
+//! processes were killed).
 //!
 //! OTP source: `erts_code_purger.erl:120` -- `do_purge/2`.
 //!

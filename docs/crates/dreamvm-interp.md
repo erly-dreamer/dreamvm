@@ -160,7 +160,12 @@ words when it proceeds to the continuation stack. A self-query charges the
 caller; a cross-process query or purge scan charges the target process that
 walks its frames. Purge candidates come from the VM-wide live-pid set; local,
 sibling-owned, and migrated targets all use the same owner-routed request and
-reply protocol.
+reply protocol. Hard purge keeps at most ten kills in flight and remains
+trapped until their lifecycle records have been reaped. Like OTP's code purger,
+this completion wait has no timeout; an untrappable kill must reach a terminal
+process state before the operation returns. An exit aimed at the purging caller
+stays queued until the barrier completes, then takes effect before the caller's
+next BEAM instruction; it cannot abandon the remaining victim batches.
 
 Direct code-index metadata BIFs remain baseline-only. OTP 29's
 `erlang:module_loaded/1`, `loaded/0`, `get_module_info/{1,2}`, and

@@ -1255,9 +1255,12 @@ impl Scheduler {
                     running_slot.pending_introspect = !proc.pending_introspect_is_empty();
                     running_slot.pending_system_code_checks =
                         proc.has_pending_system_code_checks();
-                    running_slot.pending_purge_scan = proc
+                    let pending_purge = proc
                         .rare_opt()
-                        .is_some_and(|rare| rare.pending_purge_scan.is_some());
+                        .and_then(|rare| rare.pending_purge_scan.as_ref());
+                    running_slot.pending_purge_scan = pending_purge.is_some();
+                    running_slot.pending_hard_purge =
+                        pending_purge.is_some_and(|scan| scan.is_hard);
                     task.interp.trace_flags = proc.flags.trace_flags;
                     task.interp.save_calls_depth = proc.flags.save_calls_depth;
                 } else if !continuation_slot {

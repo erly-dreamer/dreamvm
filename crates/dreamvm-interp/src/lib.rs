@@ -661,6 +661,10 @@ pub struct RunningSlotContext {
     /// Whether this process was resuming a parked `code:purge` / `soft_purge`
     /// live-frame scan at schedule-in.
     pub pending_purge_scan: bool,
+    /// Whether the parked purge is hard. The signal-interrupt path leaves exits
+    /// queued for this case so the caller-owned completion state cannot be
+    /// abandoned before every victim is reaped.
+    pub pending_hard_purge: bool,
 }
 
 impl RunningSlotContext {
@@ -11933,6 +11937,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let pending_introspect = self.has_pending_introspect();
         let pending_system_code_checks = self.has_pending_system_code_checks();
         let pending_purge_scan = self.has_pending_purge_scan();
+        let pending_hard_purge = self.has_pending_hard_purge();
 
         #[cfg(feature = "unsafe-jit")]
         if self.process.native_recursion.is_some()
@@ -11965,8 +11970,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `X[0]`, at the post-call IP the trap convention left us at, before any
         // slot instruction runs -- so the resumed `code:purge` call observes its
         // own return value. A near-free `is_none` probe on every other slot.
-        if pending_purge_scan {
-            self.finish_pending_purge_scan();
+        if pending_purge_scan && let Some(future) = self.finish_pending_purge_scan() {
+            // Hard purge may need several bounded victim batches. Re-trap at
+            // the already-advanced post-call IP until the current batch is
+            // observably absent from the VM live set; no BEAM instruction
+            // from the caller runs between batches.
+            return Err(InterpError::Trapped {
+                resume_ip: self.process.ip,
+                future: DebugFuture(future),
+            });
+        }
+        if pending_hard_purge {
+            // A hard-purge caller may have received an exit while its barrier
+            // was parked. The scheduler deliberately left that signal queued
+            // so killing the caller could not discard the only copy of the
+            // remaining victim batches. Now that the barrier is complete,
+            // apply the signal before the post-purge continuation can execute.
+            let caller = self.process.pid.inner().clone();
+            if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                drain_signals(ctx, &caller)?;
+            }
         }
 
         // Clear the hibernate-parked marker the instant before the resumed MFA
@@ -15474,6 +15497,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .is_some_and(|p| p.rare_opt().is_some_and(|r| r.pending_purge_scan.is_some()))
     }
 
+    fn has_pending_hard_purge(&self) -> bool {
+        let Some(ctx) = self.proc_ctx.as_deref() else {
+            return false;
+        };
+        if let Some(running) = ctx.running_slot {
+            return running.pending_hard_purge;
+        }
+        ctx.table.get(self.process.pid.inner()).is_some_and(|p| {
+            p.rare_opt()
+                .and_then(|rare| rare.pending_purge_scan.as_ref())
+                .is_some_and(|scan| scan.is_hard)
+        })
+    }
+
     #[cfg(feature = "unsafe-jit")]
     fn finish_native_recursion_entry(
         &mut self,
@@ -16278,7 +16315,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///   (no old generation -> nothing to scan) or a TRAP that fans the scan
     ///   out and resumes to collect.
     ///
-    /// # Two passes
+    /// # Phases
     ///
     /// **Pass 1 (fan-out)** -- `pending_purge_scan` is `None`. Resolve the old
     /// generation; if absent, answer synchronously (`soft_purge` -> `true`,
@@ -16289,14 +16326,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// filled. The trap re-dispatches the SAME `code:soft_purge` call
     /// instruction (`resume_ip = ip`), so pass 2 re-enters here.
     ///
-    /// **Pass 2 (collect + act)** -- `pending_purge_scan` is `Some` (all cells
-    /// filled). Aggregate the verdicts (self + every candidate), then act with
-    /// the scheduler context in hand: `soft_purge` refuses (`false`) iff any
-    /// process holds a live old frame, else removes the old generation
-    /// (`true`); `purge` kills the processes that hold old frames and removes
-    /// the old generation. Mirrors OTP's `erts_code_purger` fan-out: schedule a
-    /// CPC system task on every process, collect verdicts, then decide
-    /// (`erts_code_purger.erl::check_proc_code/4`).
+    /// **Collect + act** -- `pending_purge_scan` is `Some` (all cells filled).
+    /// Aggregate the verdicts (self + every candidate). `soft_purge` refuses
+    /// (`false`) iff any process holds a live old frame, else removes the old
+    /// generation (`true`). Hard purge enters the completion phase below.
+    ///
+    /// **Hard-purge completion** -- route untrappable kills in batches of at
+    /// most ten and re-trap until every pid in the current batch has left the
+    /// VM live set. Remove old code only after the last non-self victim is
+    /// reaped; if the caller itself holds old code, queue its kill last. This
+    /// mirrors OTP's bounded monitor/`DOWN` loop without blocking a scheduler
+    /// thread (`erts_code_purger.erl::check_proc_code/4`).
     fn try_purge_orchestrate(
         &mut self,
         is_hard: bool,
@@ -16408,6 +16448,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return_shape,
                 had_old: true,
                 replies,
+                completion: None,
             });
         }
 
@@ -16446,25 +16487,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(self.bif_trap_step(trap_future, is_tail))
     }
 
-    /// Pass 2 of the purge orchestration: collect the per-process verdicts and
-    /// act (observability O4d). See [`Self::try_purge_orchestrate`].
+    /// Collect the per-process verdicts and advance the purge lifecycle
+    /// (observability O4d). See [`Self::try_purge_orchestrate`].
     ///
     /// Called from the slot-entry finisher [`Self::finish_pending_purge_scan`] once
     /// the trap future has gated the resume on every cross-process reply cell
     /// being delivered, so the verdicts are in hand. Returns the `code:purge` /
-    /// `soft_purge` return value (the shaped boolean / `{WasOld, DidKill}` tuple);
-    /// the finisher writes it into `X[0]` at the post-call IP the trap convention
-    /// left the process at -- no `finish_intercept_value` / IP advance here (the
-    /// `bif_trap_step` trap already positioned the IP past the call).
-    fn apply_purge_scan_verdict(&mut self) -> Term {
-        use dreamvm_process::PurgeReturnShape;
+    /// `soft_purge` return value (the shaped boolean / `{WasOld, DidKill}` tuple)
+    /// or another trap future while hard-purge victims remain. The finisher
+    /// writes a completed value into `X[0]` at the post-call IP the trap
+    /// convention left the process at -- no `finish_intercept_value` / IP
+    /// advance here (the `bif_trap_step` trap already positioned the IP past the
+    /// call).
+    fn apply_purge_scan_verdict(&mut self) -> Result<Term, dreamvm_process::TrapFuture> {
         let atom = |s: &str| {
             Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom is valid"))
         };
         let self_erl = self.process.pid.inner().clone();
 
         // Take the parked scan state off this process.
-        let scan = match self
+        let mut scan = match self
             .proc_ctx
             .as_deref_mut()
             .and_then(|ctx| ctx.table.get_mut(&self_erl))
@@ -16473,26 +16515,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Some(s) => s,
             // Defensive: lost the state (should not happen). Degrade to the safe
             // answer rather than panic on user-facing infrastructure.
-            None => return atom("false"),
+            None => return Ok(atom("false")),
         };
-        // Build the hard-purge return in the caller's expected shape:
-        // `erts_code_purger:purge/1` -> `{WasOld, DidKill}`; `code:purge/1` ->
-        // bare `DidKill` boolean. `WasOld` is fixed: a scan is only parked when
-        // an old generation existed (`had_old`).
-        let return_shape = scan.return_shape;
-        let shaped = move |was_old: bool, did_kill: bool| -> Term {
-            let b = |v: bool| {
-                Term::atom(
-                    erly_symbols::Atom::from_utf8(if v { b"true" } else { b"false" })
-                        .expect("static atom is valid"),
-                )
-            };
-            match return_shape {
-                PurgeReturnShape::Boolean => b(did_kill),
-                PurgeReturnShape::HardPurgeTuple => Term::tuple(vec![b(was_old), b(did_kill)]),
-            }
-        };
-
         // Resolve the old-instance Arc once for the self scan.
         let server_arc = self
             .proc_ctx
@@ -16506,6 +16530,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ReprView::Atom(a) => Some(a.atom().clone()),
             _ => None,
         };
+        let name = match &module_name {
+            Some(name) => name.clone(),
+            None => {
+                // No resolvable name: nothing to remove; safe answer.
+                return Ok(if scan.is_hard {
+                    Self::hard_purge_result(scan.return_shape, scan.had_old, false)
+                } else {
+                    atom("true")
+                });
+            }
+        };
+
+        // A hard purge re-enters this finisher after each bounded kill batch.
+        // CPC verdicts were consumed only on the first entry; subsequent entries
+        // advance the retained lifecycle state until every victim is reaped.
+        if scan.is_hard && scan.completion.is_some() {
+            return self.advance_hard_purge_completion(scan, server_arc, name);
+        }
+
         let old_arc = match (&server_arc, &module_name) {
             (Some(server), Some(name)) => {
                 let guard = server.lock().expect("code server lock poisoned");
@@ -16540,73 +16583,172 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        // The caller participates in the scan too. On the hard path it must
-        // participate in the kill set as well; otherwise an old-generation
-        // process can purge the module it is currently returning through and
-        // survive merely because the orchestration runs in its own slot.
-        if scan.is_hard && self_in_old {
-            pids_in_old.push(self_erl.clone());
-        }
-
         let any_in_old = self_in_old || !pids_in_old.is_empty();
 
-        // Act with the scheduler context in hand.
-        let name = match &module_name {
-            Some(n) => n.clone(),
-            None => {
-                // No resolvable name: nothing to remove; safe answer.
-                return if scan.is_hard {
-                    shaped(scan.had_old, false)
-                } else {
-                    atom("true")
-                };
-            }
-        };
-
         if scan.is_hard {
-            // Hard purge: kill the processes holding live old frames, then
-            // remove the old generation. `code:purge/1` returns `true` iff a
-            // process was killed; `erts_code_purger:purge/1` returns
-            // `{WasOld, DidKill}`.
-            if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                dreamvm_code_server::kill_pids_in_old(ctx.table, &pids_in_old);
-                for pid in &pids_in_old {
-                    ctx.signal_wakeups.push(pid.clone());
-                }
-            }
-            if let Some(server) = &server_arc {
-                let mut guard = server.lock().expect("code server lock poisoned");
-                guard.remove_old(&name);
-            }
-            shaped(scan.had_old, !pids_in_old.is_empty())
+            // OTP caps monitored hard-purge kills at ten. Retain the caller's
+            // orchestration state and let `advance_hard_purge_completion` route
+            // one bounded batch at a time, trapping until every pid in that
+            // batch has left the VM live set. The caller, when it is itself an
+            // old-code holder, is deliberately the final victim: killing the
+            // coordinator earlier would strand the sibling completion barrier.
+            let did_kill = self_in_old || !pids_in_old.is_empty();
+            scan.replies.clear();
+            scan.completion = Some(dreamvm_process::PendingPurgeCompletion {
+                waiting: pids_in_old.into(),
+                in_flight: Vec::new(),
+                kill_self: self_in_old,
+                did_kill,
+            });
+            self.advance_hard_purge_completion(scan, server_arc, name)
         } else {
             // Soft purge: refuse (`false`) iff any process holds a live old
             // frame; otherwise remove the old generation and return `true`.
             if any_in_old {
-                atom("false")
+                Ok(atom("false"))
             } else {
                 if let Some(server) = &server_arc {
                     let mut guard = server.lock().expect("code server lock poisoned");
                     guard.remove_old(&name);
                 }
-                atom("true")
+                Ok(atom("true"))
+            }
+        }
+    }
+
+    /// Advance the no-timeout hard-purge victim barrier by one bounded batch.
+    ///
+    /// OTP's `erts_code_purger` allows at most ten outstanding monitored kills
+    /// and waits indefinitely for their `DOWN`s. DREAM uses lifecycle removal
+    /// from the shared VM live set as the equivalent terminal observation. A
+    /// process that exits naturally after CPC but before its kill is therefore
+    /// complete just like an OTP monitor that receives any terminal `DOWN`.
+    fn advance_hard_purge_completion(
+        &mut self,
+        mut scan: dreamvm_process::PendingPurgeScan,
+        server_arc: Option<Arc<Mutex<dreamvm_code_server::CodeServer>>>,
+        name: erly_symbols::Atom,
+    ) -> Result<Term, dreamvm_process::TrapFuture> {
+        const MAX_OUTSTANDING_KILLS: usize = 10;
+
+        let self_erl = self.process.pid.inner().clone();
+        let live_set = self
+            .proc_ctx
+            .as_deref()
+            .expect("pending purge completion must retain its process context")
+            .table
+            .live_set_handle();
+
+        let completion = scan
+            .completion
+            .as_mut()
+            .expect("hard purge completion phase must carry lifecycle state");
+        completion.in_flight.retain(|pid| live_set.contains(pid));
+
+        if completion.in_flight.is_empty() && !completion.waiting.is_empty() {
+            let mut batch = Vec::with_capacity(MAX_OUTSTANDING_KILLS);
+            while batch.len() < MAX_OUTSTANDING_KILLS {
+                let Some(pid) = completion.waiting.pop_front() else {
+                    break;
+                };
+                batch.push(pid);
+            }
+            if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                dreamvm_code_server::kill_pids_in_old(ctx.table, &batch);
+                ctx.signal_wakeups.extend(batch.iter().cloned());
+            }
+            completion.in_flight = batch;
+        }
+
+        if !completion.in_flight.is_empty() {
+            let victims = completion.in_flight.clone();
+            let ctx = self
+                .proc_ctx
+                .as_deref_mut()
+                .expect("pending purge completion must retain its process context");
+            let proc = ctx
+                .table
+                .get_mut(&self_erl)
+                .expect("running purge coordinator must retain its lifecycle record");
+            proc.rare_mut().pending_purge_scan = Some(scan);
+
+            let future: dreamvm_process::TrapFuture = Box::pin(async move {
+                std::future::poll_fn(move |_cx| {
+                    if victims.iter().all(|pid| !live_set.contains(pid)) {
+                        std::task::Poll::Ready(Ok(Term::atom(
+                            erly_symbols::Atom::from_utf8(b"ok").expect("static atom is valid"),
+                        )))
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await
+            });
+            return Err(future);
+        }
+
+        let completion = scan
+            .completion
+            .take()
+            .expect("hard purge completion state disappeared");
+
+        // The coordinator cannot wait for its own DOWN. Queue its untrappable
+        // kill only after all other victims are gone, then complete the registry
+        // mutation in this same slot. The process retains its task/module Arc
+        // until exit cleanup, so removing the registry's old slot is memory-safe.
+        if completion.kill_self
+            && let Some(ctx) = self.proc_ctx.as_deref_mut()
+        {
+            dreamvm_code_server::kill_pids_in_old(ctx.table, std::slice::from_ref(&self_erl));
+            ctx.signal_wakeups.push(self_erl);
+        }
+        if let Some(server) = &server_arc {
+            let mut guard = server.lock().expect("code server lock poisoned");
+            guard.remove_old(&name);
+        }
+        Ok(Self::hard_purge_result(
+            scan.return_shape,
+            scan.had_old,
+            completion.did_kill,
+        ))
+    }
+
+    fn hard_purge_result(
+        return_shape: dreamvm_process::PurgeReturnShape,
+        was_old: bool,
+        did_kill: bool,
+    ) -> Term {
+        let boolean = |value: bool| {
+            Term::atom(
+                erly_symbols::Atom::from_utf8(if value { b"true" } else { b"false" })
+                    .expect("static atom is valid"),
+            )
+        };
+        match return_shape {
+            dreamvm_process::PurgeReturnShape::Boolean => boolean(did_kill),
+            dreamvm_process::PurgeReturnShape::HardPurgeTuple => {
+                Term::tuple(vec![boolean(was_old), boolean(did_kill)])
             }
         }
     }
 
     /// Slot-entry finisher for a parked `code:purge` / `soft_purge` live-frame
-    /// scan (observability O4d). When the trapped purge orchestrator's
-    /// cross-process scan has resolved (the trap future gated this resume on every
-    /// reply cell being delivered), collect the verdicts, act (kill old-code
-    /// holders for a hard purge / refuse a soft purge), and write the return value
-    /// into `X[0]`. Runs BEFORE the slot body in [`Self::run`] so the resumed
-    /// `code:purge` call observes its own result at the post-call IP.
+    /// scan or hard-purge completion batch (observability O4d). A completed
+    /// operation writes its return value into `X[0]`; an unfinished hard purge
+    /// returns another trap future. Runs BEFORE the slot body in [`Self::run`]
+    /// so the caller cannot execute beyond `code:purge` until its victims are
+    /// observably dead.
     ///
     /// Called only when the slot-entry snapshot says a scan is present. Only a
     /// process resuming from a purge trap carries the scan.
-    fn finish_pending_purge_scan(&mut self) {
-        let value = self.apply_purge_scan_verdict();
-        self.process.x_regs[0] = value;
+    fn finish_pending_purge_scan(&mut self) -> Option<dreamvm_process::TrapFuture> {
+        match self.apply_purge_scan_verdict() {
+            Ok(value) => {
+                self.process.x_regs[0] = value;
+                None
+            }
+            Err(future) => Some(future),
+        }
     }
 
     /// Try the `init:*` intercept (iter 18). DREAM has no init process so the

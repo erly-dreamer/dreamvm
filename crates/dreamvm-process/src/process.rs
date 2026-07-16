@@ -579,7 +579,11 @@ pub struct PendingSystemCodeCheck {
 ///
 /// The DREAM analogue of OTP's purge fan-out: OTP's `erts_code_purger` schedules
 /// an `ERTS_PSTT_CPC` system task on every process and collects the per-process
-/// verdicts before deciding (`erts_code_purger.erl::check_proc_code/4`).
+/// verdicts before deciding (`erts_code_purger.erl::check_proc_code/4`). Because
+/// DREAM retains this state on the caller, the scheduler defers exits aimed at
+/// a hard-purge caller until completion and applies them before its next BEAM
+/// instruction. That gives the state the same effective lifetime as OTP's
+/// independent purger process.
 #[derive(Debug)]
 pub struct PendingPurgeScan {
     /// The module being purged (name atom). Re-read on resume to drive the
@@ -604,6 +608,33 @@ pub struct PendingPurgeScan {
     /// The trapped purge BIF resumes once every cell is filled and reads the
     /// verdicts here.
     pub replies: Vec<(Pid, dreamvm_resources::cross_sched::IntrospectReply)>,
+    /// Hard-purge victim lifecycle state after the frame scan has completed.
+    ///
+    /// `None` while CPC replies are still being collected and for soft purge.
+    /// Hard purge fills this once, then retains the whole `PendingPurgeScan`
+    /// while it sends and reaps bounded victim batches.
+    #[doc(hidden)]
+    pub completion: Option<PendingPurgeCompletion>,
+}
+
+/// Internal hard-purge completion state retained by the trapped purger.
+///
+/// OTP's `erts_code_purger` keeps at most ten monitored kills outstanding. DREAM
+/// mirrors that bound with `waiting` and `in_flight`; the latter is observed
+/// through the VM-wide live set until every pid has been reaped.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct PendingPurgeCompletion {
+    /// Old-code holders not yet sent the untrappable kill signal.
+    pub waiting: std::collections::VecDeque<ErlPid>,
+    /// The current bounded batch whose lifecycle removal is still pending.
+    pub in_flight: Vec<ErlPid>,
+    /// Whether the purging process itself holds an old frame and must be killed
+    /// only after sibling victims are complete.
+    pub kill_self: bool,
+    /// The hard-purge return bit, fixed from the CPC verdicts before lifecycle
+    /// races can remove a victim naturally.
+    pub did_kill: bool,
 }
 
 /// The result shape a purge orchestration must produce: a bare `boolean()` for

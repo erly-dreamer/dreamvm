@@ -575,8 +575,19 @@ substrate (O4a) lands first and the keys hang off it.
   collects the per-process boolean verdicts at resume, and acts:
   `soft_purge` refuses (`false`) iff any process holds a live old frame,
   else removes the old generation (`CodeServer::remove_old`) and returns
-  `true`; `purge` (hard) signals the holders (`kill_pids_in_old`) and
-  removes the old generation. *N=1 quiesce note:* a task-less process
+  `true`; `purge` (hard) signals holders in batches of at most ten, traps until
+  every victim in the batch has left the VM live set, and removes the old
+  generation only after the final victim has been reaped. The wait has no
+  timeout, matching OTP's monitored-kill loop. If the caller itself holds old
+  code, it is killed last so it cannot strand sibling cleanup; its task retains
+  the old-generation Arc until exit. Migration does not change live-set
+  membership, and a victim that exits naturally after its CPC verdict satisfies
+  the same terminal condition as any OTP monitor `DOWN`. VM shutdown cancels
+  the trapped caller with the VM rather than manufacturing a successful purge
+  result. A process exit aimed only at the purging caller remains queued until
+  victim completion, then applies before the caller can run its continuation;
+  this preserves OTP's independent-purger outcome even though DREAM retains the
+  bounded state on the caller. *N=1 quiesce note:* a task-less process
   (the application_controller placeholder) never runs a slot to serve
   its parked request, so the scheduler reaps its `CheckProcessCode`
   request as `false` (`reap_taskless_introspect`) -- a task-less
@@ -593,10 +604,13 @@ substrate (O4a) lands first and the keys hang off it.
   correctness** proof.
   `cross_sched_purge_live_frame.rs` places the holder and purger on different
   schedulers and covers direct `check_process_code`, soft refusal, hard-purge
-  kill delivery, a completed holder migration, and the late-spawn/current-code
-  linearization rule. The one-scheduler oracle also stages the purging caller in
-  the exact old-generation Arc and proves hard purge includes that caller in its
-  kill set.
+  completion after observable victim death, a completed holder migration,
+  twelve holders crossing the ten-kill batch boundary, and the
+  late-spawn/current-code linearization rule. It also kills the purging caller
+  while the first ten-victim batch is outstanding and proves the queued exit
+  cannot abandon the remaining batch. The one-scheduler oracle stages the
+  purging caller in the exact old-generation Arc and proves hard purge includes
+  that caller in its kill set.
 
 - **O4e -- trace-action frame reach (O1 follow-on). LANDED.** Wired
   the O1-deferred match-spec actions that need frame reach: `caller`

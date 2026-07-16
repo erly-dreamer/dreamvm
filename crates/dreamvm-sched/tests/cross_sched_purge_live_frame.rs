@@ -6,7 +6,7 @@
 //! time. Fixed placement keeps the request, reply, and hard-purge exit on the
 //! sibling transport throughout the test.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
@@ -77,9 +77,14 @@ struct Scenario {
     module_v1: DreamModule,
     module_name: AtomIndex,
     holder: ErlPid,
+    holders: Vec<ErlPid>,
 }
 
 fn stage_old_frame_on_sibling() -> Scenario {
+    stage_old_frames_on_sibling("bootstrap", 1)
+}
+
+fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize) -> Scenario {
     let atoms = AtomTable::default();
     let bifs = BifTable::new();
     let (module_v1, repr_v1) = lower_fixture(&atoms, &bifs);
@@ -120,9 +125,13 @@ fn stage_old_frame_on_sibling() -> Scenario {
         }
     }
 
+    let baseline: HashSet<_> = schedulers[HOLDER_HOME]
+        .process_table()
+        .iter_pids()
+        .collect();
     let bootstrap_fn = schedulers[HOLDER_HOME]
         .atom_table()
-        .intern("bootstrap")
+        .intern(bootstrap_function)
         .expect("intern bootstrap");
     let bootstrap = schedulers[HOLDER_HOME].spawn(
         module_v1.clone(),
@@ -141,41 +150,46 @@ fn stage_old_frame_on_sibling() -> Scenario {
         .atom_table()
         .intern("purge_live_frame_worker")
         .expect("intern worker name");
-    let holder = (0..2_000)
+    let holders = (0..2_000)
         .find_map(|_| {
-            let parked = match schedulers[HOLDER_HOME]
+            let parked: Vec<_> = schedulers[HOLDER_HOME]
                 .process_table()
-                .whereis_name(&worker_name)
-            {
-                Some(RegName::Pid(pid))
-                    if schedulers[HOLDER_HOME]
+                .iter_pids()
+                .filter(|pid| !baseline.contains(pid))
+                .filter(|pid| {
+                    schedulers[HOLDER_HOME]
                         .process_table()
-                        .get(&pid)
-                        .is_some_and(|process| process.status == ProcessStatus::Waiting) =>
-                {
-                    Some(pid)
-                }
-                _ => None,
-            };
-            if parked.is_none()
+                        .get(pid)
+                        .is_some_and(|process| process.status == ProcessStatus::Waiting)
+                })
+                .collect();
+            if parked.len() < expected_holders
                 && let RunResult::NodeTerminated(reason) = schedulers[HOLDER_HOME].run_one()
             {
                 panic!("node terminated before old-frame holder parked: {reason:?}");
             }
-            parked
+            (parked.len() >= expected_holders).then_some(parked)
         })
-        .expect("worker did not park within 2,000 slots");
-    placement
-        .lock()
-        .expect("placement poisoned")
-        .insert(holder.clone(), HOLDER_HOME);
+        .expect("old-frame holders did not park within 2,000 slots");
+    let holder = match schedulers[HOLDER_HOME]
+        .process_table()
+        .whereis_name(&worker_name)
+    {
+        Some(RegName::Pid(pid)) => pid,
+        other => panic!("registered old-frame holder missing: {other:?}"),
+    };
+    {
+        let mut homes = placement.lock().expect("placement poisoned");
+        for parked in &holders {
+            homes.insert(parked.clone(), HOLDER_HOME);
+        }
+    }
     assert!(
-        schedulers[PURGER_HOME]
+        holders.iter().all(|pid| schedulers[PURGER_HOME]
             .process_table()
             .live_set_handle()
-            .snapshot()
-            .contains(&holder),
-        "the VM-wide live set must publish the sibling holder"
+            .contains(pid)),
+        "the VM-wide live set must publish every sibling holder"
     );
 
     // Loading a distinct Arc demotes the exact generation held by the worker's
@@ -207,10 +221,11 @@ fn stage_old_frame_on_sibling() -> Scenario {
         module_v1,
         module_name,
         holder,
+        holders,
     }
 }
 
-fn run_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> Term {
+fn spawn_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> ErlPid {
     let function = scenario.schedulers[PURGER_HOME]
         .atom_table()
         .intern(function)
@@ -225,6 +240,11 @@ fn run_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> Term 
         .lock()
         .expect("placement poisoned")
         .insert(driver.clone(), PURGER_HOME);
+    driver
+}
+
+fn run_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> Term {
+    let driver = spawn_driver(scenario, function, args);
 
     for _ in 0..5_000 {
         match scenario.schedulers[PURGER_HOME].run_one() {
@@ -338,18 +358,19 @@ fn hard_purge_follows_a_holder_that_migrated_to_another_sibling() {
     let verdict = run_driver(&mut scenario, "do_purge", vec![module]);
 
     assert_eq!(atom_name(&verdict), Some("true"));
-    for _ in 0..2_000 {
-        if !scenario.schedulers[MIGRATED_HOME]
+    assert!(
+        !scenario.schedulers[MIGRATED_HOME]
             .process_table()
-            .is_alive(&scenario.holder)
-        {
-            return;
-        }
-        for scheduler in &mut scenario.schedulers {
-            let _ = scheduler.run_one();
-        }
-    }
-    panic!("the migrated old-code holder survived hard purge");
+            .is_alive(&scenario.holder),
+        "hard purge must not return before the migrated old-code holder is reaped"
+    );
+    assert!(
+        !scenario.schedulers[PURGER_HOME]
+            .process_table()
+            .live_set_handle()
+            .contains(&scenario.holder),
+        "hard-purge completion must publish the migrated victim as dead VM-wide"
+    );
 }
 
 #[test]
@@ -370,17 +391,133 @@ fn hard_purge_kills_an_old_frame_holder_on_a_sibling_scheduler() {
         "hard purge must remove the old generation"
     );
 
-    for _ in 0..2_000 {
-        if !scenario.schedulers[HOLDER_HOME]
+    assert!(
+        !scenario.schedulers[HOLDER_HOME]
             .process_table()
-            .is_alive(&scenario.holder)
-        {
-            return;
+            .is_alive(&scenario.holder),
+        "hard purge must not return before the sibling-owned holder is reaped"
+    );
+    assert!(
+        !scenario.schedulers[PURGER_HOME]
+            .process_table()
+            .live_set_handle()
+            .contains(&scenario.holder),
+        "hard-purge completion must publish the sibling victim as dead VM-wide"
+    );
+}
+
+#[test]
+fn hard_purge_reaps_every_victim_across_bounded_kill_batches() {
+    let mut scenario = stage_old_frames_on_sibling("bootstrap_many", 12);
+    let module = Term::atom_indexed(scenario.module_name.clone());
+    let victims = scenario.holders.clone();
+    assert_eq!(
+        victims.len(),
+        12,
+        "fixture must cross the ten-kill batch bound"
+    );
+
+    let verdict = run_driver(&mut scenario, "do_purge", vec![module]);
+
+    assert_eq!(atom_name(&verdict), Some("true"));
+    let live_set = scenario.schedulers[PURGER_HOME]
+        .process_table()
+        .live_set_handle();
+    assert!(
+        victims.iter().all(|pid| !live_set.contains(pid)),
+        "returning hard purge must have reaped all 12 holders, including the second batch"
+    );
+    assert!(
+        victims.iter().all(|pid| scenario.schedulers[HOLDER_HOME]
+            .process_table()
+            .get(pid)
+            .is_none()),
+        "no old-code victim may remain resident after the completion barrier"
+    );
+}
+
+#[test]
+fn killing_the_purger_does_not_abandon_remaining_victim_batches() {
+    let mut scenario = stage_old_frames_on_sibling("bootstrap_many", 12);
+    let module = Term::atom_indexed(scenario.module_name.clone());
+    let victims = scenario.holders.clone();
+    let driver = spawn_driver(&mut scenario, "do_purge", vec![module]);
+    let live_set = scenario.schedulers[PURGER_HOME]
+        .process_table()
+        .live_set_handle();
+
+    let mut injected_exit = false;
+    let mut driver_returned = false;
+    for _ in 0..5_000 {
+        match scenario.schedulers[PURGER_HOME].run_one() {
+            RunResult::Exited(pid, _, _) if pid == driver => driver_returned = true,
+            RunResult::Exception(pid, _) if pid == driver => {}
+            RunResult::NodeTerminated(reason) => panic!("node terminated: {reason:?}"),
+            _ => {}
         }
-        let _ = scenario.schedulers[HOLDER_HOME].run_one();
-        let _ = scenario.schedulers[PURGER_HOME].run_one();
+
+        if !injected_exit {
+            let first_batch_outstanding = scenario.schedulers[PURGER_HOME]
+                .process_table()
+                .get(&driver)
+                .and_then(|process| process.rare_opt())
+                .and_then(|rare| rare.pending_purge_scan.as_ref())
+                .and_then(|scan| scan.completion.as_ref())
+                .is_some_and(|completion| {
+                    completion.in_flight.len() == 10 && !completion.waiting.is_empty()
+                });
+            if first_batch_outstanding {
+                // Model an untrappable exit aimed at the caller while its first
+                // bounded batch is still live and a second batch remains unsent.
+                dreamvm_code_server::kill_pids_in_old(
+                    scenario.schedulers[PURGER_HOME].process_table_mut(),
+                    std::slice::from_ref(&driver),
+                );
+                scenario.schedulers[PURGER_HOME]
+                    .process_table_mut()
+                    .pending_wakeups
+                    .push(driver.clone());
+                injected_exit = true;
+            }
+        }
+
+        for scheduler in scenario.schedulers.iter_mut().skip(1) {
+            let _ = scheduler.run_one();
+        }
+
+        if injected_exit
+            && !live_set.contains(&driver)
+            && victims.iter().all(|pid| !live_set.contains(pid))
+        {
+            break;
+        }
     }
-    panic!("the sibling-owned old-code holder survived hard purge");
+
+    assert!(
+        injected_exit,
+        "test must interrupt the caller while ten kills are outstanding and another batch waits"
+    );
+    assert!(
+        !driver_returned,
+        "a killed purge caller must not return to BEAM"
+    );
+    assert!(
+        !live_set.contains(&driver),
+        "the deferred caller exit must apply after purge completion"
+    );
+    assert!(
+        victims.iter().all(|pid| !live_set.contains(pid)),
+        "killing the caller must not abandon the remaining old-code victims"
+    );
+    assert!(
+        scenario.schedulers[PURGER_HOME]
+            .code_server()
+            .entry(scenario.module_name.atom())
+            .expect("module entry")
+            .old
+            .is_none(),
+        "caller exit must not strand the old generation"
+    );
 }
 
 /// A process born after purge candidate enumeration cannot enter the old

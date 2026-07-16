@@ -268,7 +268,10 @@ table. It is updated at lifecycle boundaries and is not a second owner of a
 process. Its snapshot operation supports VM-wide fan-out such as code purge.
 The shards are read sequentially: a process alive for the whole walk is
 included, while lifecycle races are resolved again when the owning scheduler
-admits the per-process request.
+admits the per-process request. Hard purge also uses per-pid membership as its
+terminal barrier: a victim leaves the set only when exit cleanup has reaped its
+lifecycle record. This lets the purger wait without sharing process records or
+blocking a scheduler thread.
 
 ## Distribution boundary
 
