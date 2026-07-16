@@ -1587,6 +1587,15 @@ struct PendingProcessExitBlock {
     step: ProcessExitStep,
 }
 
+/// One inlined caller that must be rebuilt if a nested heap reservation exits
+/// the native region. Ordered outermost to innermost while emitting code; the
+/// unwind path spills it in reverse order after the current activation.
+#[derive(Clone, Copy)]
+struct InlineUnwindFrame {
+    resume_ip: usize,
+    y_len: usize,
+}
+
 #[derive(Clone, Copy)]
 enum ProcessExitStep {
     Continue,
@@ -1737,6 +1746,12 @@ fn process_source_ip(source_ips: Option<&[usize]>, idx: usize) -> usize {
     source_ips
         .and_then(|ips| ips.get(idx).copied())
         .unwrap_or(idx)
+}
+
+fn source_ip_after(source_ips: Option<&[usize]>, idx: usize) -> usize {
+    source_ips
+        .and_then(|ips| ips.get(idx + 1).copied())
+        .unwrap_or_else(|| process_source_ip(source_ips, idx) + 1)
 }
 
 fn process_y_len(y_depth: &[usize], idx: usize) -> usize {
@@ -2602,6 +2617,7 @@ fn emit_body(
         bif_table,
         charge,
         process_mode,
+        &[],
     )?;
 
     // Deopt block.
@@ -3549,6 +3565,7 @@ fn compile_one_ext(
     ) {
         return Err(JitError::UnsupportedOpcode { name });
     }
+    let y_depth = leaf_y_depth(instrs).map_err(|name| JitError::UnsupportedOpcode { name })?;
 
     let func_id = declare_main(jit_module, func_ir)?;
     let (start_ip, _) = function_instruction_range(module, func_ir);
@@ -3561,7 +3578,7 @@ fn compile_one_ext(
         native_map,
         ext,
         None,
-        &[],
+        &y_depth,
         func_id,
         bif_table,
         None,
@@ -4356,6 +4373,7 @@ fn emit_instrs(
     // backedge / burst driver); inherited into inlined callees. See `emit_body`.
     charge: bool,
     process_mode: bool,
+    inline_unwind: &[InlineUnwindFrame],
 ) -> Result<(), JitError> {
     // Recursion-mode unwind blocks to fill after the main emission: each spills
     // the live activation frame (`shim_spill_frame` with a compile-time
@@ -4827,11 +4845,22 @@ fn emit_instrs(
                 let failure = if rec.is_some() || process_mode {
                     HeapNeedFailure::Existing(deopt_block)
                 } else {
-                    HeapNeedFailure::LeafResume(process_source_ip(source_ips, idx))
+                    HeapNeedFailure::LeafResume {
+                        resume_ip: process_source_ip(source_ips, idx),
+                        y_len: process_y_len(y_depth, idx),
+                    }
                 };
                 emit_heap_need_check(
-                    builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, *heap_need, failure,
+                    builder,
+                    jit_module,
+                    shim_ids,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    *heap_need,
+                    failure,
                     &lattice,
+                    inline_unwind,
                 );
                 block_terminated = false;
             }
@@ -5214,11 +5243,22 @@ fn emit_instrs(
                     let failure = if rec.is_some() || process_mode {
                         HeapNeedFailure::Existing(deopt_block)
                     } else {
-                        HeapNeedFailure::LeafResume(process_source_ip(source_ips, idx))
+                        HeapNeedFailure::LeafResume {
+                            resume_ip: process_source_ip(source_ips, idx),
+                            y_len: process_y_len(y_depth, idx),
+                        }
                     };
                     emit_heap_need_check(
-                        builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, *heap_need,
-                        failure, &lattice,
+                        builder,
+                        jit_module,
+                        shim_ids,
+                        frame_ptr,
+                        ctx_ptr,
+                        zero,
+                        *heap_need,
+                        failure,
+                        &lattice,
+                        inline_unwind,
                     );
                 }
                 if typed_hot_state && *stack_need == 1 {
@@ -7533,10 +7573,39 @@ fn emit_instrs(
                     let status = builder.inst_results(call)[0];
                     let fail = builder.create_block();
                     let cont_block = builder.create_block();
-                    // status != 0 -> propagate; == 0 -> continue.
+                    // A callee heap shortfall already spilled its own activation.
+                    // Add this caller (and any inline ancestors) before returning
+                    // UNWIND. Other non-OK statuses retain their whole-region
+                    // semantics and propagate unchanged.
                     builder.ins().brif(status, fail, &[], cont_block, &[]);
                     builder.switch_to_block(fail);
                     builder.seal_block(fail);
+                    let is_unwind =
+                        builder
+                            .ins()
+                            .icmp_imm(IntCC::Equal, status, i64::from(JITFRAME_UNWIND));
+                    let unwind = builder.create_block();
+                    let propagate = builder.create_block();
+                    builder.ins().brif(is_unwind, unwind, &[], propagate, &[]);
+                    builder.switch_to_block(unwind);
+                    builder.seal_block(unwind);
+                    emit_leaf_unwind_frames(
+                        builder,
+                        jit_module,
+                        shim_ids,
+                        frame_ptr,
+                        ctx_ptr,
+                        zero,
+                        InlineUnwindFrame {
+                            resume_ip: source_ip_after(source_ips, idx),
+                            y_len: process_y_len(y_depth, idx),
+                        },
+                        inline_unwind,
+                    );
+                    let unwind_status = builder.ins().iconst(I64, JITFRAME_UNWIND as i64);
+                    builder.ins().return_(&[unwind_status]);
+                    builder.switch_to_block(propagate);
+                    builder.seal_block(propagate);
                     builder.ins().return_(&[status]);
                     builder.switch_to_block(cont_block);
                     builder.seal_block(cont_block);
@@ -7552,6 +7621,13 @@ fn emit_instrs(
                             let callee_id = *next_inst_id;
                             *next_inst_id += 1;
                             let callee_source_ips: Vec<usize> = (s..e).collect();
+                            let callee_y_depth = leaf_y_depth(callee_slice)
+                                .map_err(|name| JitError::UnsupportedOpcode { name })?;
+                            let mut callee_unwind = inline_unwind.to_vec();
+                            callee_unwind.push(InlineUnwindFrame {
+                                resume_ip: source_ip_after(source_ips, idx),
+                                y_len: process_y_len(y_depth, idx),
+                            });
                             emit_instrs(
                                 builder,
                                 state,
@@ -7575,7 +7651,7 @@ fn emit_instrs(
                                 // Inlining happens only in the leaf / S3a path
                                 // (recursion mode admits no inline callees).
                                 None,
-                                &[],
+                                &callee_y_depth,
                                 bif_table,
                                 // Inherit the region's charging decision: the
                                 // spliced callee body is charged per-block iff the
@@ -7584,6 +7660,7 @@ fn emit_instrs(
                                 // `iter_cost` (charge off), untouched by #207.
                                 charge,
                                 false,
+                                &callee_unwind,
                             )?;
                             builder.switch_to_block(cont_block);
                             builder.seal_block(cont_block);
@@ -9084,6 +9161,68 @@ fn recursion_terminates_block(instr: &Instruction) -> bool {
             | Instruction::IsRecordAccessible { .. }
             | Instruction::GetRecordField { .. }
     )
+}
+
+/// Compute the pre-instruction Y-frame depth for an acyclic leaf/inlining
+/// body. Heap-reservation unwinds need this per-activation length because every
+/// inlined function shares one native Y-stack. Treating the total native stack
+/// length as the current frame would merge callers and callees into one BEAM
+/// activation when the interpreter reconstructs the call stack.
+fn leaf_y_depth(instrs: &[Instruction]) -> Result<Vec<usize>, &'static str> {
+    let mut depth = vec![0usize; instrs.len()];
+    let mut label_depth: HashMap<u32, usize> = HashMap::new();
+    let mut y_open = 0usize;
+    let mut reachable = true;
+
+    for (idx, instr) in instrs.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            match label_depth.get(n) {
+                Some(&expected) => {
+                    if reachable && y_open != expected {
+                        return Err("leaf-y-depth-join");
+                    }
+                    y_open = expected;
+                }
+                None => {
+                    label_depth.insert(*n, y_open);
+                }
+            }
+            depth[idx] = y_open;
+            reachable = true;
+            continue;
+        }
+
+        depth[idx] = y_open;
+        match instr {
+            Instruction::Allocate { stack_need, .. }
+            | Instruction::AllocateHeap { stack_need, .. } => {
+                y_open += *stack_need as usize;
+            }
+            Instruction::Deallocate { n } => {
+                y_open = y_open.saturating_sub(*n as usize);
+            }
+            _ => {}
+        }
+
+        for target in branch_target_labels(instr) {
+            if target == 0 {
+                continue;
+            }
+            match label_depth.get(&target) {
+                Some(&expected) if expected != y_open => {
+                    return Err("leaf-y-depth-branch");
+                }
+                Some(_) => {}
+                None => {
+                    label_depth.insert(target, y_open);
+                }
+            }
+        }
+
+        reachable = !recursion_terminates_block(instr);
+    }
+
+    Ok(depth)
 }
 
 /// Admit ONE recursion-SCC member and produce its per-instruction PRE-execution
@@ -11344,9 +11483,37 @@ enum HeapNeedFailure {
     /// Recursion and process-aware regions already own an instruction-boundary
     /// unwind/exit block with the right resume IP and Y-frame shape.
     Existing(Block),
-    /// A leaf region needs one ordinary unwind frame so the live interpreter
-    /// resumes at this heap check instead of replaying the function's prefix.
-    LeafResume(usize),
+    /// A leaf region resumes at this heap check instead of replaying the
+    /// function's prefix. `y_len` is this activation's frame length, not the
+    /// shared JIT Y-stack length, which may also contain inlined callers.
+    LeafResume { resume_ip: usize, y_len: usize },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_leaf_unwind_frames(
+    builder: &mut FunctionBuilder<'_>,
+    jit_module: &mut JITModule,
+    ids: &ShimIds,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    current: InlineUnwindFrame,
+    callers: &[InlineUnwindFrame],
+) {
+    for activation in std::iter::once(current).chain(callers.iter().rev().copied()) {
+        let rip = builder.ins().iconst(I64, activation.resume_ip as i64);
+        let y_len = builder.ins().iconst(I64, activation.y_len as i64);
+        call_shim!(
+            builder,
+            jit_module,
+            ids.spill_frame,
+            frame_ptr,
+            ctx_ptr,
+            rip,
+            y_len,
+            zero
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11360,6 +11527,7 @@ fn emit_heap_need_check(
     words: u32,
     failure: HeapNeedFailure,
     lattice: &UnboxedLattice,
+    inline_unwind: &[InlineUnwindFrame],
 ) {
     if words == 0 {
         return;
@@ -11393,21 +11561,16 @@ fn emit_heap_need_check(
             HeapNeedFailure::Existing(block) => {
                 builder.ins().jump(block, &[]);
             }
-            HeapNeedFailure::LeafResume(resume_ip) => {
-                let rip = builder.ins().iconst(I64, resume_ip as i64);
-                let y_len =
-                    builder
-                        .ins()
-                        .load(I64, MemFlagsData::trusted(), frame_ptr, Y_LEN_OFFSET);
-                call_shim!(
+            HeapNeedFailure::LeafResume { resume_ip, y_len } => {
+                emit_leaf_unwind_frames(
                     builder,
                     jit_module,
-                    ids.spill_frame,
+                    ids,
                     frame_ptr,
                     ctx_ptr,
-                    rip,
-                    y_len,
-                    zero
+                    zero,
+                    InlineUnwindFrame { resume_ip, y_len },
+                    inline_unwind,
                 );
                 let unwind = builder.ins().iconst(I64, JITFRAME_UNWIND as i64);
                 builder.ins().return_(&[unwind]);

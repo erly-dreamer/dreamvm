@@ -160,6 +160,95 @@ fn allocate_heap_leaf(atom_table: &AtomTable, heap_need: u32) -> (DreamModule, A
     )
 }
 
+#[cfg(feature = "unsafe-jit")]
+fn heap_check_local_call(atom_table: &AtomTable, call_count: usize) -> (DreamModule, AtomIndex) {
+    let module = atom_table
+        .intern("heap_check_local_call")
+        .expect("intern module");
+    let run = atom_table.intern("run").expect("intern run");
+    let child = atom_table.intern("child").expect("intern child");
+    let mut instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module.clone(),
+            function: run.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Allocate {
+            stack_need: 1,
+            live: 1,
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::Y(0),
+        },
+    ];
+    instructions.extend((0..call_count).map(|_| Instruction::Call {
+        arity: 1,
+        label: Label(4),
+    }));
+    instructions.extend([
+        Instruction::Move {
+            src: Operand::Register(Register::Y(0)),
+            dst: Register::X(0),
+        },
+        Instruction::Deallocate { n: 1 },
+        Instruction::Return,
+        Instruction::Label { n: 3 },
+        Instruction::FuncInfo {
+            module: module.clone(),
+            function: child.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 4 },
+        Instruction::Allocate {
+            stack_need: 1,
+            live: 1,
+        },
+        Instruction::Move {
+            src: lit!(Term::int(99)),
+            dst: Register::Y(0),
+        },
+        Instruction::TestHeap {
+            heap_need: 9,
+            live: 1,
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::Y(0)),
+            dst: Register::X(0),
+        },
+        Instruction::Deallocate { n: 1 },
+        Instruction::Return,
+    ]);
+    let mut offsets = dreamvm_ir::LabelOffsets::new();
+    for (ip, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            offsets.insert(Label(*n), ip);
+        }
+    }
+    (
+        DreamModule::with_defaults(
+            module,
+            vec![
+                FunctionIr {
+                    name: run.clone(),
+                    arity: 1,
+                    entry: Label(2),
+                },
+                FunctionIr {
+                    name: child,
+                    arity: 1,
+                    entry: Label(4),
+                },
+            ],
+            instructions,
+            offsets,
+        ),
+        run,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -359,6 +448,63 @@ fn allocate_heap_shortfall_unwinds_before_opening_the_y_frame() {
         "the stack allocation happens only after the reservation fits"
     );
     assert_eq!(x_regs[0], Term::int(42));
+    assert_eq!(request, Some(9));
+}
+
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn inlined_heap_shortfall_preserves_activation_boundaries() {
+    assert_local_call_heap_unwind(1);
+}
+
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn native_local_call_heap_shortfall_preserves_activation_boundaries() {
+    // The native-call planner selects callees referenced at least twice; the
+    // first call shortfalls before the second is reached.
+    assert_local_call_heap_unwind(2);
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn assert_local_call_heap_unwind(call_count: usize) {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let (module, run) = heap_check_local_call(&atom_table, call_count);
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let compiled = compiler
+        .compile_function(&module, run.clone(), 1)
+        .expect("local-call heap check compiles");
+    let mut x_regs = vec![Term::nil(); 1024];
+    x_regs[0] = Term::int(7);
+    let mut fcalls = 4000;
+    dreamvm_gc::arm_alloc_pressure_cap(8, 0);
+    let outcome = execute_jit(
+        compiled.code_ptr,
+        run,
+        1,
+        &module,
+        None,
+        &mut x_regs,
+        bif_table.as_ref(),
+        &mut fcalls,
+        false,
+        false,
+        None,
+        None,
+    );
+    let request = dreamvm_gc::take_young_capacity_request();
+    dreamvm_gc::clear_alloc_pressure_cap();
+
+    let LeafJitOutcome::Unwound { frames } = outcome else {
+        panic!("nested heap shortfall must unwind to the live interpreter");
+    };
+    assert_eq!(frames.len(), 2, "callee and caller remain distinct");
+    assert!(matches!(
+        module.instructions.get(frames[0].resume_ip),
+        Some(Instruction::TestHeap { heap_need: 9, .. })
+    ));
+    assert_eq!(frames[0].y_frame, vec![Term::int(99)]);
+    assert_eq!(frames[1].y_frame, vec![Term::int(7)]);
     assert_eq!(request, Some(9));
 }
 

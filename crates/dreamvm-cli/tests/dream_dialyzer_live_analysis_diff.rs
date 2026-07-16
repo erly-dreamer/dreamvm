@@ -212,6 +212,13 @@ fn run_driver(
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dialyzer escript");
+    assert!(
+        out.status.success(),
+        "dialyzer driver {bin:?} failed with {}\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| {
