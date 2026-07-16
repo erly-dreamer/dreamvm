@@ -657,14 +657,17 @@ fn expand_args_file_in_erl_flags(tokens: Vec<String>) -> Result<Vec<String>, Dae
     Ok(out)
 }
 
-/// Apply erlexec's `-env NAME VALUE` front-end option to the VM environment.
+/// Apply the erlexec front-end options that select process state before boot.
 ///
-/// The real launcher consumes this option before starting the emulator; it is
-/// not visible through `init:get_arguments/0`. Preserve every other token and
-/// stop interpreting options at `-extra`, where values belong to the program.
-fn extract_erl_environment_flags(
+/// The real launcher consumes `-env`, `-emu_type`, and `-emu_flavor` before
+/// starting the emulator; they are not visible through
+/// `init:get_arguments/0`. Preserve every other token and stop interpreting
+/// options at `-extra`, where values belong to the program.
+fn extract_erlexec_frontend_flags(
     tokens: Vec<String>,
 ) -> Result<(Vec<String>, Vec<String>), DaemonError> {
+    validate_emulator_selection(&tokens).map_err(DaemonError::usage)?;
+
     let mut flags = Vec::with_capacity(tokens.len());
     let mut assignments = Vec::new();
     let mut i = 0;
@@ -693,6 +696,12 @@ fn extract_erl_environment_flags(
             i += 3;
             continue;
         }
+        if matches!(tokens[i].as_str(), "-emu_type" | "-emu_flavor") {
+            // Validation above proved that the positional value exists and
+            // names DREAM's sole emulator variant.
+            i += 2;
+            continue;
+        }
 
         let end = (i + 1 + erlexec_value_skip(&tokens, i)).min(tokens.len());
         flags.extend(tokens[i..end].iter().cloned());
@@ -700,6 +709,48 @@ fn extract_erl_environment_flags(
     }
 
     Ok((flags, assignments))
+}
+
+/// Validate the erlexec executable-selection pair against DREAM's one shipped
+/// emulator.
+///
+/// OTP appends these values to the `beam` executable name. The pinned release
+/// ships `beam.smp`, with `opt` represented by the absence of a type suffix.
+/// DREAM likewise has one optimized, SMP-capable executable, so the canonical
+/// `opt`/`smp` pair is accepted and consumed. Other values must stay loud: they
+/// request a separate debug, lock-counting, or flavor binary that DREAM does
+/// not provide.
+fn validate_emulator_selection(tokens: &[String]) -> Result<(), String> {
+    let mut emu_type = "opt";
+    let mut emu_flavor = "smp";
+    let mut i = 0;
+
+    while i < tokens.len() {
+        let token = tokens[i].as_str();
+        if token == "-extra" {
+            break;
+        }
+        if matches!(token, "-emu_type" | "-emu_flavor") {
+            let Some(value) = tokens.get(i + 1) else {
+                return Err(format!("flag '{token}' requires a value"));
+            };
+            if token == "-emu_type" {
+                emu_type = value;
+            } else {
+                emu_flavor = value;
+            }
+        }
+        i += 1 + erlexec_value_skip(tokens, i);
+    }
+
+    if emu_type == "opt" && emu_flavor == "smp" {
+        Ok(())
+    } else {
+        Err(format!(
+            "emulator variant '-emu_type {emu_type} -emu_flavor {emu_flavor}' is unavailable; \
+             DREAM provides '-emu_type opt -emu_flavor smp'"
+        ))
+    }
 }
 
 fn is_erl_flag_token(t: &str) -> bool {
@@ -866,6 +917,9 @@ enum CompatFlagSupport {
 }
 
 fn check_compat_flag_support(tool: &str, erl_flags: &[String]) -> Result<(), DaemonError> {
+    validate_emulator_selection(erl_flags)
+        .map_err(|message| DaemonError::usage(format!("dream: {tool}: {message}")))?;
+
     let mut i = 0;
     while i < erl_flags.len() {
         let tok = erl_flags[i].as_str();
@@ -947,7 +1001,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-user" | "-extra" | "-s" | "-run" | "-eval" | "-name" | "-sname" | "-setcookie"
         | "-proto_dist" | "-pa" | "-pz" | "-path" | "-root" | "-bindir" | "-progname" | "-home"
         | "-remsh" | "-hidden" | "-connect_all" | "-kernel" | "-stdlib" | "-elixir_root"
-        | "-heart" | "-env"
+        | "-heart" | "-env" | "-emu_type" | "-emu_flavor"
         // Recognised erlexec flags that are no-ops on a modern always-SMP VM:
         // `-smp`/`-smpenable`/`-smpauto` (erlexec.c:498-519 -- accepted, no
         // emulator effect), `-nohup`/`-no_epmd` (erlexec.c:788-793 -- forwarded
@@ -974,8 +1028,6 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         // Recognised erlexec/front-end flags whose OTP behaviour DREAM does
         // not yet reproduce. Failing loud is the CB-4f discovery discipline.
         "-configfd"
-        | "-emu_type"
-        | "-emu_flavor"
         | "-epmd"
         | "-start_epmd"
         | "-make"
@@ -1266,7 +1318,7 @@ fn run_inner(
     //    the re-scan here is a no-op for that path.
     let mut args = args;
     let expanded = expand_args_file_in_erl_flags(std::mem::take(&mut args.erl_flags))?;
-    let (erl_flags, environment) = extract_erl_environment_flags(expanded)?;
+    let (erl_flags, environment) = extract_erlexec_frontend_flags(expanded)?;
     args.erl_flags = erl_flags;
     args.beam_env_set.extend(environment);
 
@@ -13519,8 +13571,8 @@ mod tests {
     }
 
     #[test]
-    fn erl_environment_flags_are_consumed_before_extra() {
-        let (remaining, environment) = extract_erl_environment_flags(flags(&[
+    fn erlexec_frontend_flags_are_consumed_before_extra() {
+        let (remaining, environment) = extract_erlexec_frontend_flags(flags(&[
             "-env", "MODE", "first", "-noshell", "-env", "MODE", "second", "-extra", "-env",
             "PLAIN", "value",
         ]))
@@ -13535,9 +13587,9 @@ mod tests {
 
     #[test]
     fn erl_environment_flag_requires_two_values() {
-        assert!(extract_erl_environment_flags(flags(&["-env", "MODE"])).is_err());
+        assert!(extract_erlexec_frontend_flags(flags(&["-env", "MODE"])).is_err());
         assert_eq!(
-            extract_erl_environment_flags(flags(&["-env", "MODE", "--"]))
+            extract_erlexec_frontend_flags(flags(&["-env", "MODE", "--"]))
                 .expect("erlexec accepts a dash-looking positional value"),
             (Vec::new(), flags(&["MODE=--"]))
         );
@@ -13546,10 +13598,47 @@ mod tests {
     #[test]
     fn compat_support_names_the_calling_tool() {
         let err = check_compat_flag_support("elixir", &flags(&["-emu_type"]))
-            .expect_err("-emu_type is recognised but not yet supported");
+            .expect_err("-emu_type requires a positional value");
         assert_eq!(
             err.message,
-            "dream: elixir: flag '-emu_type' not yet supported"
+            "dream: elixir: flag '-emu_type' requires a value"
+        );
+    }
+
+    #[test]
+    fn canonical_emulator_selection_is_consumed_before_init() {
+        let tokens = flags(&[
+            "-emu_type",
+            "opt",
+            "-noshell",
+            "-emu_flavor",
+            "smp",
+            "-eval",
+            "halt().",
+        ]);
+        check_compat_flag_support("erl", &tokens)
+            .expect("DREAM's optimized SMP emulator selection is available");
+        let (remaining, environment) =
+            extract_erlexec_frontend_flags(tokens).expect("selection is valid");
+        assert_eq!(
+            remaining,
+            flags(&["-noshell", "-eval", "halt()."]),
+            "erlexec-only flags must not leak into init:get_arguments/0"
+        );
+        assert!(environment.is_empty());
+    }
+
+    #[test]
+    fn emulator_selection_is_last_wins_and_rejects_unavailable_variants() {
+        check_compat_flag_support("erl", &flags(&["-emu_type", "debug", "-emu_type", "opt"]))
+            .expect("the final emulator type selects the available binary");
+
+        let error = check_compat_flag_support("erl", &flags(&["-emu_flavor", "jit"]))
+            .expect_err("DREAM does not ship a separate beam.jit-style executable");
+        assert_eq!(
+            error.message,
+            "dream: erl: emulator variant '-emu_type opt -emu_flavor jit' is unavailable; \
+             DREAM provides '-emu_type opt -emu_flavor smp'"
         );
     }
 

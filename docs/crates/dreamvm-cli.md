@@ -290,6 +290,10 @@ package caches.
 The `erl` compatibility launcher also accepts OTP's `-env NAME VALUE` form.
 Like `--beam-env-set`, it updates the VM-owned environment without mutating the
 host process environment; options after `-extra` remain application arguments.
+The launcher accepts the canonical `-emu_type opt -emu_flavor smp` selection
+for DREAM's sole optimized, SMP-capable emulator and consumes both flags before
+`init:get_arguments/0`. Requests for a debug, lock-counting, or other flavor
+fail clearly and name the available pair instead of being silently ignored.
 
 On Unix, `-configfd FD [FD ...]` consumes inherited configuration descriptors.
 The launcher accepts the optional `.config` suffix, reads each descriptor to

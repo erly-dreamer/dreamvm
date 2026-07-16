@@ -1164,6 +1164,38 @@ fn namespaced_erl_version_identifies_dream_and_the_compatible_otp_release() {
     }
 }
 
+#[test]
+fn namespaced_erl_accepts_its_canonical_emulator_selection() {
+    dreamvm_cli()
+        .args([
+            "erl",
+            "-emu_type",
+            "opt",
+            "-emu_flavor",
+            "smp",
+            "-noshell",
+            "-eval",
+            "io:format(\"emu=~p~n\", [{erlang:system_info(emu_type), erlang:system_info(emu_flavor)}]), halt().",
+        ])
+        .timeout(std::time::Duration::from_secs(60))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("emu={opt,emu}"))
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn namespaced_erl_rejects_an_unavailable_emulator_variant_clearly() {
+    dreamvm_cli()
+        .args(["erl", "-emu_type", "debug", "-noshell"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains(
+            "DREAM provides '-emu_type opt -emu_flavor smp'",
+        ));
+}
+
 /// Strict launcher differential for the pinned toolchain. This is deliberately
 /// opt-in: unlike the fast embedded-runtime tests, it requires the exact mise
 /// installs named in `mise.toml`. Missing tools are failures, not skips.
@@ -1192,6 +1224,19 @@ fn compatibility_launchers_match_the_pinned_tools() {
     // These queries have no VM branding. Status and both streams are exact;
     // the matrix intentionally includes empty, help, and version forms.
     let exact_cases = [
+        ExactCase {
+            tool: "erl",
+            args: &[
+                "-emu_type",
+                "opt",
+                "-emu_flavor",
+                "smp",
+                "-noshell",
+                "-eval",
+                "io:format(\"variant_ok~n\"), halt().",
+            ],
+            toolchain: Toolchain::Otp,
+        },
         ExactCase {
             tool: "erlc",
             args: &["-help"],
