@@ -22,10 +22,10 @@ selection and supervision setup, see [Where Rust code runs](01-tiers.md).
 | `Node::call` | `Request::Reply` | `CallError` |
 | `Node::multi_call` | Ordered `MultiCallOutcome` values | One `CallError` per failed destination |
 | `Fiber::multi_call` | Ordered `FiberMultiCallOutcome` values | One `FiberCallError` per input pid |
-| `ProcessHandle::wait` or `wait_timeout_blocking` | Exact BEAM monitor reason | `WaitError` if the VM closes, the blocking deadline elapses, or the completion route is invalid |
+| `ProcessHandle::wait`, `wait_blocking`, or `wait_timeout_blocking` | BEAM monitor reason | `WaitError` if the VM closes, the blocking deadline elapses, or the completion route is invalid |
 | `ProcessSpec` body | `Ok(())` exits `normal` | `Err(ExitReason)` exits the process |
 | `Node::spawn_supervisor` | Settled initial tree | `SpecError::StartFailed` with a typed cause |
-| Typed gen_server callback | `TypedCallReply` or `TypedAction` | Stop action or process panic |
+| Typed gen_server call | Decoded reply | `CallError::ServerDown` if the service stops without replying or panics |
 
 Use the error enum instead of parsing its `Display` text. Public boundary
 errors implement `std::error::Error`, and variants with a nested error expose
@@ -156,9 +156,9 @@ describe BEAM code that raised inside an eval or import. `Node::call` and
 variants. Their error types differ because `Node::call` owns an off-VM typed
 reply boundary, while a fiber is itself a VM process.
 
-Sending is deliberately weaker than calling. A send to a dead pid succeeds and
-the message is dropped, as on the BEAM. Use a monitor or a call when the
-application needs evidence of liveness.
+Sending does not provide evidence that the destination is alive. A send to a
+dead pid succeeds and the message is dropped, as on the BEAM. Use a monitor or
+a call when the application needs a lifecycle result.
 
 ## Waiting for a process to exit
 
@@ -179,8 +179,8 @@ when registration reaches the scheduler, the reason is `noproc`; a waiter that
 registered first receives the later exact reason. Multiple waiters are
 independent monitors.
 
-There is deliberately no timeout argument. Compose an async deadline around
-the future when one is useful:
+The async wait has no timeout argument. Compose the deadline needed by the
+caller around the future:
 
 ```rust
 let reason = tokio::time::timeout(deadline, worker.wait()).await??;
@@ -266,21 +266,21 @@ needs to receive `{'EXIT', Pid, Reason}` messages.
 
 `TypedCallReply::defer(future)` returns the service to its receive loop and
 sends the future's typed value later. `defer_timeout` also arms the service's
-receive timeout; `defer_hibernate` hibernates it. The future runs independently
-on the VM's Tokio runtime without blocking the service's callback loop, but it
-remains part of that service's lifecycle and failure boundary. If it panics,
-the service exits with `{rust_panic, Message}`; monitored callers and
+receive timeout; `defer_hibernate` hibernates it. DREAM polls the future in a
+separate task on the VM's Tokio runtime, so it does not block the callback loop,
+but the task remains part of the service's lifecycle and failure boundary. If
+it panics, the service exits with `{rust_panic, Message}`; monitored callers and
 supervisors see the failure promptly. Stopping the service or VM cancels any
 unfinished deferred replies, including when the VM borrows its Tokio runtime.
 A caller that times out or cancels does not cancel server work, but its alias is
 removed, so a late result is dropped instead of becoming mailbox garbage.
 Represent expected failures in the request's reply type.
 
-For deliberately detached work, clone a `Node` and use `Node::reply` with the
-call capability. That lower-level form is outside the service's failure
-boundary: a panic sends no reply and does not stop the service. The distinction
-is intentional—`defer` is the safe service-owned default, while `Node::reply`
-is the explicit fire-and-forget tool.
+For detached work, clone a `Node` and use `Node::reply` with the call
+capability. That lower-level form is outside the service's failure boundary: a
+panic sends no reply and does not stop the service. Use `defer` for
+service-owned work and `Node::reply` only when the detached lifecycle is part
+of the application design.
 
 A service with reconstructible caches or buffers can implement
 `TypedHibernate` and start through `ServiceSpec::hibernating_typed`. Use

@@ -21,9 +21,9 @@ happens when a wait is cancelled or fails.
 | `ProcessSpec::thread` | Uses blocking APIs | Yes |
 | Off-VM `Node` caller | Uses async or blocking `Node` methods | Yes |
 
-The last three rows do not use `Env` suspension. Their code is already outside
-the VM scheduler, or, for a fiber, talks to the scheduler through the fiber's
-own park-and-resume protocol.
+The process-home and off-VM rows do not use `Env` suspension. Async and thread
+processes already run outside the VM scheduler. A fiber talks to the scheduler
+through its own park-and-resume protocol.
 
 ## `Env` is the synchronous BIF capability
 
@@ -44,7 +44,7 @@ fn notify_later(
     message: Term,
 ) -> Result<Term, Exception> {
     let timer = env.send_after(&destination, delay_ms, message)?;
-    Ok(Term::reference(timer))
+    Ok(Term::reference(timer.into()))
 }
 ```
 
@@ -180,12 +180,11 @@ let spec = ProcessSpec::fiber(move |fiber| {
 ```
 
 The current `Fiber` surface provides receive, timed receive, reference-selective
-receive, sleep, self pid, send, call, local multi-call, pg monitoring, and
-local and distributed pid lifecycle effects, node monitoring, and timer
-effects. It can also evaluate a BEAM MFA with `eval` or `eval_terms`, parking
-the coroutine while a crash-isolated runner executes the call. It does not
-dereference to `Env`; scheduler-owned effects stay explicit methods on the
-fiber handle.
+receive, sleep, self pid, send, call, pid multi-call, pg monitoring, local and
+distributed pid lifecycle effects, node monitoring, and timer effects. It can
+also evaluate a BEAM MFA with `eval` or `eval_terms`, parking the coroutine
+while a crash-isolated runner executes the call. It does not dereference to
+`Env`; scheduler-owned effects stay explicit methods on the fiber handle.
 
 Fiber methods that need process-table access may park for a scheduler slot even
 when the corresponding BEAM operation is normally immediate. For example, the
@@ -270,7 +269,7 @@ safe.
 - Keep values crossing traps, threads, and off-VM channels owned. Use codec
   types or `OwnedTerm`, not a borrowed view into a process heap.
 
-The focused tests live in `dreamvm-bif-traits` for pole diagnostics,
-`dreamvm-bif-macro` for dirty-argument ownership, `dreamvm-messaging` for owned
-delivery borrows, and `dreamvm-sched` for trap, mailbox-await, and fiber
-behavior.
+The focused tests live in `dreamvm-bif-traits` for environment-capability
+diagnostics, `dreamvm-bif-macro` for dirty-argument ownership,
+`dreamvm-messaging` for owned delivery borrows, and `dreamvm-sched` for trap,
+mailbox-await, and fiber behavior.
