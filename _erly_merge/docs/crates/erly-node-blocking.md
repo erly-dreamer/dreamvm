@@ -1780,10 +1780,18 @@ or not):
   unconditionally so this is not a wire-protocol violation.
 - `DFLAG_SEND_SENDER` (16#80000) -- `DOP_SEND_SENDER`
   variant for sends that carry an explicit sender pid.
-  erly-node-blocking advertises and accepts both inbound variants;
-  outbound `Node::send` always emits the legacy DOP_SEND
-  variant. Same posture as DFLAG_EXIT_PAYLOAD: known gap, no
-  engineering blocker, peers accept the legacy variant.
+  erly-node-blocking advertises and accepts both inbound variants.
+  Outbound, the pid-addressed send paths honour the flag: a
+  remote-pid `Node::send` and the legacy-Mref `reply_gen_call`
+  path emit `DOP_SEND_SENDER` (op 22) when the peer negotiated
+  the flag, falling back to legacy `DOP_SEND` otherwise --
+  matching OTP's `erts_dsig_send_msg` (dist.c:1683-1691), which
+  flips `sender_id` from `am_Empty` to the real sender pid under
+  the flag. The sender carried is the node's own synthetic pid
+  (`peek_or_synthetic_pid`), the same `from` the sibling
+  `DOP_REG_SEND` / `DOP_ALIAS_SEND` paths already declare for
+  node-originated sends -- these are node-level sends with no
+  owning process, so no per-process sender exists to thread.
 - `DFLAG_BIG_SEQTRACE_LABELS` (16#100000) -- large
   seq_trace labels. Forwarded verbatim through the
   decode path; erly-node-blocking does not interpret seq_trace

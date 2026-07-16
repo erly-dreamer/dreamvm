@@ -687,6 +687,10 @@ impl Node {
     /// dead local pids silently drop the message and return `Ok(())`. The one
     /// exception is `SendTarget::LocalName` when the name is not registered,
     /// which returns `Err(NodeError::NameNotRegistered)`.
+    ///
+    /// For a remote pid the wire op tracks the peer's negotiated flags:
+    /// `DistMessage::SendSender` (`DOP_SEND_SENDER`, op 22) when the peer set
+    /// `DFLAG_SEND_SENDER`, otherwise the legacy `DistMessage::Send`.
     pub fn send(&mut self, target: SendTarget, message: Term) -> Result<(), NodeError> {
         self.core.borrow_mut().send(target, message)
     }
@@ -698,7 +702,9 @@ impl Node {
     /// Reply to a decoded `'$gen_call'` envelope.
     ///
     /// Routes via `AliasSend` for the OTP 24+ alias path or `Send` with the
-    /// bare monitor ref wrapped in a 2-tuple for the legacy path.
+    /// bare monitor ref wrapped in a 2-tuple for the legacy path. On the
+    /// legacy path the send honours `DFLAG_SEND_SENDER`, emitting
+    /// `SendSender` (op 22) when the peer negotiated it.
     pub fn reply_gen_call(
         &mut self,
         envelope: &GenCallEnvelope,
@@ -1009,10 +1015,28 @@ impl NodeCore {
                 if let Some(peer_node) = pid.node_as_node_name()
                     && let Some(entry) = self.peer_registry.get_mut(&peer_node)
                 {
-                    let msg = DistMessage::Send {
-                        to: pid,
-                        message,
-                        trace_token: None,
+                    // Mirror OTP `erts_dsig_send_msg` (dist.c:1683-1691): when
+                    // the peer negotiated `DFLAG_SEND_SENDER`, emit
+                    // `DOP_SEND_SENDER` (op 22) carrying the real sender pid;
+                    // otherwise the legacy `DOP_SEND` whose sender slot is the
+                    // empty-atom cookie (`am_Empty`). This is a node-level send
+                    // with no owning process, so the sender is the node's own
+                    // synthetic pid -- the same `from` the sibling RegSend /
+                    // AliasSend arms already declare for node-originated sends.
+                    let msg = if entry.dflags.contains(DFlag::SendSender) {
+                        let from = self.process_registry.peek_or_synthetic_pid(&self.name);
+                        DistMessage::SendSender {
+                            from,
+                            to: pid,
+                            message,
+                            trace_token: None,
+                        }
+                    } else {
+                        DistMessage::Send {
+                            to: pid,
+                            message,
+                            trace_token: None,
+                        }
                     };
                     let _ = entry.connection.send(msg);
                 }
@@ -1068,10 +1092,25 @@ impl NodeCore {
                 // Legacy path: Send { to: from_pid, message: {mref, reply} }
                 let reply_msg = Term::Tuple(vec![Term::Reference(mref.clone()), reply]);
                 if let Some(entry) = self.peer_registry.get_mut(&from_node) {
-                    let msg = DistMessage::Send {
-                        to: envelope.from_pid.clone(),
-                        message: reply_msg,
-                        trace_token: None,
+                    // The Mref reply is a normal message send, so it honours
+                    // `DFLAG_SEND_SENDER` just like `send` above (OTP
+                    // erts_dsig_send_msg, dist.c:1683-1691). The sender is the
+                    // node's own synthetic pid, matching the AliasSend arm's
+                    // `from`.
+                    let msg = if entry.dflags.contains(DFlag::SendSender) {
+                        let from = self.process_registry.peek_or_synthetic_pid(&self.name);
+                        DistMessage::SendSender {
+                            from,
+                            to: envelope.from_pid.clone(),
+                            message: reply_msg,
+                            trace_token: None,
+                        }
+                    } else {
+                        DistMessage::Send {
+                            to: envelope.from_pid.clone(),
+                            message: reply_msg,
+                            trace_token: None,
+                        }
                     };
                     entry
                         .connection
