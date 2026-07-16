@@ -34,6 +34,10 @@ pub struct CatchFrame {
     /// moves E back to the frame base without zeroing memory above it, so data
     /// above E is latent and accessible again once E moves back up.
     pub y_stack_depth: u32,
+    /// Logical BEAM-stack words at the `try` / `catch` entry, including saved
+    /// continuation-pointer words. DREAM restores this with `y_stack_depth`
+    /// so exception unwinding preserves OTP's combined heap/stack accounting.
+    pub stack_words: u32,
     /// Process heap top at the `try` entry, used to recover heap
     /// allocations made for binary terms inside the `try` body.
     pub heap_top: u32,

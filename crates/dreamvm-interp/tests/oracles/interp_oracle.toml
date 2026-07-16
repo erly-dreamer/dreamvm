@@ -60,6 +60,30 @@ args = []
 scheduled = true
 expected_value = "killed"
 
+[[entries]]
+name = "explicit_gc_and_stack_respect_max_heap_size"
+fixture = "heap_need_probe"
+function = "explicit_gc_stack_max_heap_kill"
+args = []
+scheduled = true
+expected_value = "killed"
+
+[[entries]]
+name = "deep_y_stack_respects_max_heap_size"
+fixture = "heap_need_probe"
+function = "deep_stack_max_heap_kill"
+args = []
+scheduled = true
+expected_value = "killed"
+
+[[entries]]
+name = "ordinary_allocation_and_stack_respect_max_heap_size"
+fixture = "heap_need_probe"
+function = "ordinary_alloc_stack_max_heap_kill"
+args = []
+scheduled = true
+expected_value = "killed"
+
 # ---------------------------------------------------------------------------
 # factorial fixture: fact/1
 #

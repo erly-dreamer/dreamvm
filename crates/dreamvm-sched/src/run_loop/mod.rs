@@ -50,6 +50,23 @@ const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
 const SAME_PROCESS_CONTINUATION_BURST: u32 = 512;
 const SCHED_TRACE_FLAGS: u32 = TRACE_SCHED | TRACE_SCHED_EXIT;
 
+/// Whether a slot boundary must enter the collector.
+///
+/// `allocation_pressure` is distinct from `young_full`: DREAM stores the Y
+/// stack outside the physical young region, so heap + stack + OTP's guard can
+/// exhaust the logical BEAM block while the region itself is still below its
+/// limit. That ordinary allocation-pressure edge carries no instruction
+/// reservation and must still collect before the process is resumed.
+#[inline]
+fn should_collect_at_boundary(
+    young_full: bool,
+    allocation_pressure: bool,
+    explicit_gc: bool,
+    heap_capacity_request: bool,
+) -> bool {
+    young_full || allocation_pressure || explicit_gc || heap_capacity_request
+}
+
 struct RunningGcSnapshot {
     mailbox_roots_len: usize,
     heap_before_gc: usize,
@@ -1405,6 +1422,7 @@ impl Scheduler {
                 );
                 SnapshotAllocPressureGuard
             });
+            dreamvm_gc::set_stack_words(task.interp.stack_words);
 
             let sched_wall_time_on = !continuation_slot
                 && dreamvm_bif_erlang::scheduler_wall_time::is_enabled_on(&self.env.vm_registries);
@@ -2207,6 +2225,14 @@ impl Scheduler {
             // following allocation. Its requested words travel in the arena's
             // thread-local context and are consumed exactly once by this owner.
             let heap_capacity_request = dreamvm_gc::take_young_capacity_request();
+            // Ordinary in-slot allocation can cross the combined heap/stack
+            // boundary without carrying a future instruction reservation. In
+            // particular, the physical young heap may still be below its limit
+            // while the current Y stack and OTP guard consume the remaining
+            // words. Preserve that pressure edge after consuming any explicit
+            // request so the boundary collector cannot mistake it for a plain
+            // reduction-budget yield and immediately re-run the same process.
+            let allocation_pressure = dreamvm_gc::young_alloc_pressure();
             //
             // Set by max_heap_size_do_kill inside the GC block below. Declared here
             // (outside the block) so the max_heap_size kill intercept after the block
@@ -2465,7 +2491,8 @@ impl Scheduler {
                 // young_len + roots.len() is the post-push occupancy; comparing it
                 // strictly above young_limit mirrors `ProcessHeap::young_full()`
                 // after the root push. An exact fit remains usable.
-                let will_gc = heap_capacity_request.is_some()
+                let will_gc = allocation_pressure
+                    || heap_capacity_request.is_some()
                     || gc_snapshot.gc_request.is_some()
                     || gc_snapshot.heap_before_gc + roots_len > gc_snapshot.young_limit;
                 if will_gc && let Some(tracer_pid) = &gc_tracer {
@@ -2612,10 +2639,12 @@ impl Scheduler {
                         // compute workloads (fib, mutual) where no heap
                         // allocation happens, this skips the rootset entirely.
                         #[cfg(feature = "unsafe-arena")]
-                        if !proc_heap.young_full()
-                            && explicit_gc.is_none()
-                            && heap_capacity_request.is_none()
-                        {
+                        if !should_collect_at_boundary(
+                            proc_heap.young_full(),
+                            allocation_pressure,
+                            explicit_gc.is_some(),
+                            heap_capacity_request.is_some(),
+                        ) {
                             break 'gc_scope false;
                         }
                         // A fresh OTP process has no old generation or mature
@@ -2710,9 +2739,12 @@ impl Scheduler {
 
                         // `young_full()` is measured after the root push (the post-
                         // push occupancy the `will_gc` prediction above mirrors).
-                        let should_gc = proc_heap.young_full()
-                            || explicit_gc.is_some()
-                            || heap_capacity_request.is_some();
+                        let should_gc = should_collect_at_boundary(
+                            proc_heap.young_full(),
+                            allocation_pressure,
+                            explicit_gc.is_some(),
+                            heap_capacity_request.is_some(),
+                        );
                         if should_gc {
                             // Capture the pre-collection high-water occupancy for the
                             // `max_heap_size` check below; see `gc_peak_cell`.
@@ -2743,10 +2775,15 @@ impl Scheduler {
                             } else {
                                 proc_heap.gc_minor_roots(&mut roots, Some(&hook))
                             };
-                            if let Some(need) = heap_capacity_request {
-                                let required = proc_heap.young_len().saturating_add(need);
-                                proc_heap.ensure_young_capacity(required);
-                            }
+                            let current_stack_need = task
+                                .interp
+                                .stack_words
+                                .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                            let non_heap_need = heap_capacity_request
+                                .unwrap_or(0)
+                                .max(current_stack_need);
+                            let required = proc_heap.young_len().saturating_add(non_heap_need);
+                            proc_heap.ensure_young_capacity(required);
                             // Fold this pass into the node-wide aggregate read by
                             // `erlang:statistics(garbage_collection)` -> `{NumGcs,
                             // WordsReclaimed, 0}`. `gc_minor_roots` may escalate to a
@@ -2819,6 +2856,7 @@ impl Scheduler {
                             proc.heap.young_limit(),
                             proc.heap.young_len(),
                         );
+                        dreamvm_gc::set_stack_words(task.interp.stack_words);
                     }
 
                     // After GC, the optional missed-root diagnostic scans every
@@ -2953,9 +2991,23 @@ impl Scheduler {
                                     .saturating_add(proc.heap.old_len())
                             })
                             .unwrap_or(0);
+                        // DREAM's physical heap counters omit the separately
+                        // stored Y stack. OTP's max-heap calculation includes
+                        // it through the allocated young block (`erl_gc.c`
+                        // minor_collection: `stack_size = HEAP_END - HEAP_TOP`,
+                        // then `next_heap_size(stack_size + ...)`). Keep that
+                        // logical lower bound for every collection, including
+                        // an explicit GC with no allocation pressure. The
+                        // reservation candidate already represents an allocated
+                        // combined block, so taking the max avoids double-counting.
+                        let logical_used_words = post_gc
+                            .max(gc_peak_cell.get())
+                            .saturating_add(task.interp.stack_words)
+                            .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
                         let heap_words = post_gc
                             .max(gc_peak_cell.get())
-                            .max(reservation_words);
+                            .max(reservation_words)
+                            .max(logical_used_words);
                         // Count on-heap mailbox messages toward the limit by their
                         // structural word-size (off-heap msgq is uncounted).
                         let mailbox_words: usize = if proc.flags.message_queue_data_off_heap {
@@ -4497,6 +4549,21 @@ impl Scheduler {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod gc_boundary_tests {
+    use super::should_collect_at_boundary;
+
+    #[test]
+    fn ordinary_combined_allocation_pressure_collects_without_a_reservation() {
+        assert!(should_collect_at_boundary(false, true, false, false));
+    }
+
+    #[test]
+    fn a_quiet_boundary_does_not_collect() {
+        assert!(!should_collect_at_boundary(false, false, false, false));
     }
 }
 

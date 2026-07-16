@@ -169,6 +169,13 @@ thread_local! {
     /// region occupancy, so full-sweep survivors remain part of the budget.
     static YOUNG_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
 
+    /// Logical words occupied by the running process's BEAM stack. DREAM keeps
+    /// Y registers and continuation frames outside the young `Region`, but C
+    /// BEAM's heap checks budget both sides of the shared heap/stack block.
+    /// Stack-mutating instructions update this O(1) counter; ordinary term
+    /// allocation only reads it.
+    static YOUNG_STACK_WORDS: Cell<usize> = const { Cell::new(0) };
+
     /// Set once the young region's word count reaches [`YOUNG_ALLOC_CAP`]
     /// mid-slot (K3 alloc-pressure). The interpreter's dispatch loop polls
     /// [`young_alloc_pressure`] at its reduction-boundary check and forces an
@@ -185,6 +192,14 @@ thread_local! {
     /// about to allocate, rather than merely reacting after allocation.
     static YOUNG_ALLOC_NEED: Cell<usize> = const { Cell::new(0) };
 }
+
+/// One word C BEAM keeps between the heap and stack in optimized builds.
+///
+/// OTP 29's `GC_TEST` compares the requested heap + stack words plus
+/// `S_RESERVED`; `erl_vm.h` defines that reserve as one word when
+/// `S_REDZONE == 0`. Keeping it here makes DREAM's capacity boundary match the
+/// pinned oracle without coupling the physical Rust representations.
+pub const STACK_HEAP_RESERVED_WORDS: usize = 1;
 
 /// Liveness identity for one process arena.
 ///
@@ -225,8 +240,40 @@ impl Default for ArenaOwner {
 pub fn set_young_alloc_cap(cap: usize, occupied: usize) {
     YOUNG_ALLOC_CAP.with(|c| c.set(cap));
     YOUNG_ALLOC_COUNT.with(|c| c.set(occupied));
-    ALLOC_PRESSURE.with(|c| c.set(cap != 0 && occupied > cap));
+    YOUNG_STACK_WORDS.with(|c| c.set(0));
+    ALLOC_PRESSURE
+        .with(|c| c.set(cap != 0 && occupied.saturating_add(STACK_HEAP_RESERVED_WORDS) > cap));
     YOUNG_ALLOC_NEED.with(|c| c.set(0));
+}
+
+/// Publish the running process's logical BEAM-stack occupancy.
+///
+/// DREAM stores Y registers and continuation metadata separately from the
+/// young heap. OTP places them at opposite ends of one block, so capacity
+/// checks must still include the stack. The interpreter updates this value
+/// only when a frame is allocated, trimmed, deallocated, returned from, or
+/// unwound; the allocation hot path remains a pair of `Cell` reads.
+#[inline]
+pub fn set_young_stack_words(words: usize) {
+    YOUNG_STACK_WORDS.with(|cell| cell.set(words));
+    let cap = YOUNG_ALLOC_CAP.with(Cell::get);
+    if cap == 0 {
+        return;
+    }
+    let occupied = YOUNG_ALLOC_COUNT.with(Cell::get);
+    if occupied
+        .saturating_add(words)
+        .saturating_add(STACK_HEAP_RESERVED_WORDS)
+        > cap
+    {
+        ALLOC_PRESSURE.with(|cell| cell.set(true));
+    }
+}
+
+/// Return the installed process's logical BEAM-stack occupancy.
+#[inline]
+pub fn young_stack_words() -> usize {
+    YOUNG_STACK_WORDS.with(Cell::get)
 }
 
 /// Clear the young-generation soft cap and pressure flag (context-OUT).
@@ -237,6 +284,7 @@ pub fn set_young_alloc_cap(cap: usize, occupied: usize) {
 pub fn clear_young_alloc_cap() {
     YOUNG_ALLOC_CAP.with(|c| c.set(0));
     YOUNG_ALLOC_COUNT.with(|c| c.set(0));
+    YOUNG_STACK_WORDS.with(|c| c.set(0));
     ALLOC_PRESSURE.with(|c| c.set(false));
     YOUNG_ALLOC_NEED.with(|c| c.set(0));
 }
@@ -246,6 +294,7 @@ pub fn clear_young_alloc_cap() {
 struct YoungAllocState {
     cap: usize,
     count: usize,
+    stack_words: usize,
     pressure: bool,
     need: usize,
 }
@@ -257,6 +306,7 @@ impl YoungAllocState {
         Self {
             cap: YOUNG_ALLOC_CAP.with(Cell::get),
             count: YOUNG_ALLOC_COUNT.with(Cell::get),
+            stack_words: YOUNG_STACK_WORDS.with(Cell::get),
             pressure: ALLOC_PRESSURE.with(Cell::get),
             need: YOUNG_ALLOC_NEED.with(Cell::get),
         }
@@ -266,6 +316,7 @@ impl YoungAllocState {
     fn restore(self) {
         YOUNG_ALLOC_CAP.with(|cell| cell.set(self.cap));
         YOUNG_ALLOC_COUNT.with(|cell| cell.set(self.count));
+        YOUNG_STACK_WORDS.with(|cell| cell.set(self.stack_words));
         ALLOC_PRESSURE.with(|cell| cell.set(self.pressure));
         YOUNG_ALLOC_NEED.with(|cell| cell.set(self.need));
     }
@@ -294,7 +345,12 @@ pub(crate) fn account_young_alloc(words: usize) {
         c.set(n);
         n
     });
-    if count > cap {
+    let stack_words = YOUNG_STACK_WORDS.with(Cell::get);
+    if count
+        .saturating_add(stack_words)
+        .saturating_add(STACK_HEAP_RESERVED_WORDS)
+        > cap
+    {
         ALLOC_PRESSURE.with(|c| c.set(true));
     }
 }
@@ -338,14 +394,18 @@ pub fn young_alloc_pressure() -> bool {
 #[inline]
 pub fn request_young_capacity(words: usize) -> bool {
     let cap = YOUNG_ALLOC_CAP.with(Cell::get);
-    if cap == 0 || words == 0 {
+    if cap == 0 {
         return true;
     }
     let count = YOUNG_ALLOC_COUNT.with(Cell::get);
-    if count.saturating_add(words) <= cap {
+    let stack_words = YOUNG_STACK_WORDS.with(Cell::get);
+    let non_heap_need = stack_words
+        .saturating_add(words)
+        .saturating_add(STACK_HEAP_RESERVED_WORDS);
+    if count.saturating_add(non_heap_need) <= cap {
         return true;
     }
-    YOUNG_ALLOC_NEED.with(|cell| cell.set(cell.get().max(words)));
+    YOUNG_ALLOC_NEED.with(|cell| cell.set(cell.get().max(non_heap_need)));
     ALLOC_PRESSURE.with(|cell| cell.set(true));
     false
 }

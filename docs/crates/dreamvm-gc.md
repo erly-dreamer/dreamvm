@@ -94,20 +94,25 @@ plus each process-owned box's shallow footprint. Nested allocations register
 separately, so a parent box does not count its children twice. Off-heap and
 literal boxes do not consume a process generation's budget.
 
-The scheduler installs a process's current young occupancy and limit on
-context-in, arms allocation pressure, and clears both on context-out. The arena
-collector seeds this state from physical words; the snapshot collector seeds it
-from its reference heap. A request that ends exactly at the limit fits, matching
-OTP's strict overflow test. Crossing the limit requests an early yield so
-collection can run at the slot boundary. The check cannot interrupt one Rust
-BIF while it builds a large result.
+The scheduler installs a process's current young occupancy, logical BEAM-stack
+words, and limit on context-in, then clears them on context-out. DREAM keeps the
+Y stack in separate Rust storage, but capacity checks still charge its slots,
+one saved continuation word per Allocate frame, and OTP's one-word heap/stack
+guard against the same logical block. The counter changes only at frame
+boundaries; term allocation reads it in O(1). The arena collector seeds heap
+occupancy from physical words, while the snapshot collector seeds it from its
+reference heap. A combined request that ends exactly at the limit fits.
+Crossing the limit requests an early yield so collection can run at the slot
+boundary. The check cannot interrupt one Rust BIF while it builds a large
+result.
 
 `request_young_capacity` is the instruction-boundary half of that contract.
-`AllocateHeap` and `TestHeap` call it before advancing. A shortfall records the
-requested words and yields at the unchanged instruction; `AllocateHeap` has not
-opened its Y frame. The scheduler owns the complete mutable root set. After
-collection, `ensure_young_capacity` grows the logical young heap to fit the
-remaining live words plus the request, then dispatch retries the instruction.
+`Allocate`, `AllocateHeap`, and `TestHeap` call it before advancing. A shortfall
+records the combined reservation and yields at the unchanged instruction; an
+Allocate frame has not opened yet. The scheduler owns the complete mutable root
+set. After collection, `ensure_young_capacity` grows the logical block to fit
+the remaining live heap, current or requested stack, guard, and requested heap
+words, then dispatch retries the instruction.
 The pinned OTP heap-size table drives growth, and exact table entries remain
 unchanged. A
 reservation on a fresh empty heap uses the full-sweep resize path, so it does

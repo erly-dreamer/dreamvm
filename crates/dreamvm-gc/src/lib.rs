@@ -83,6 +83,26 @@ pub fn arm_alloc_pressure_cap(young_limit: usize, occupied: usize) {
     dreamvm_term::set_young_alloc_cap(young_limit, occupied);
 }
 
+/// Publish the running process's logical BEAM-stack occupancy.
+///
+/// The Rust representation keeps Y registers and return frames outside the
+/// process heap, while OTP budgets them against the same heap/stack block.
+/// Stack-mutating instructions call this so heap checks preserve that logical
+/// contract without changing the physical representation.
+#[inline]
+pub fn set_stack_words(words: usize) {
+    dreamvm_term::set_young_stack_words(words);
+}
+
+/// Return the logical BEAM-stack occupancy installed for this process slot.
+#[inline]
+pub fn stack_words() -> usize {
+    dreamvm_term::young_stack_words()
+}
+
+/// Guard word between the logical heap and stack in OTP's optimized layout.
+pub const STACK_HEAP_RESERVED_WORDS: usize = dreamvm_term::STACK_HEAP_RESERVED_WORDS;
+
 /// Whether the running process crossed its young-generation soft cap mid-slot
 /// and should yield so the slot-boundary GC bounds its young generation.
 /// Polled by the interpreter's reduction-boundary yield check.

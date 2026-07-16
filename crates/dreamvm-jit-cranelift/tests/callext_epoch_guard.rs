@@ -459,8 +459,8 @@ fn cross_module_heap_shortfall_reenters_the_live_interpreter() {
         assert_eq!(x[0], arg, "deopt restores the caller's entry argument");
         assert_eq!(
             request,
-            Some(9),
-            "the scheduler still sees the heap request"
+            Some(12),
+            "the scheduler sees 9 heap words + the callee's Y/CP frame + guard"
         );
     }
 }

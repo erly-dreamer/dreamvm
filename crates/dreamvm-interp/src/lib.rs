@@ -2330,6 +2330,13 @@ pub struct ReturnFrame {
     /// is `0`. The sentinel check in `op_return` / `tail_return_step` returns
     /// early before the restore, so the value is never used in those paths.
     pub caller_y_top: usize,
+    /// Logical BEAM-stack occupancy of the caller, including saved CP words.
+    ///
+    /// DREAM stores return metadata separately from `y_stack`, but heap
+    /// capacity and `max_heap_size` follow OTP's combined heap/stack block.
+    /// Restoring this alongside `caller_y_top` keeps that accounting exact
+    /// across non-tail returns.
+    pub caller_stack_words: usize,
     /// Return-trace arming for the CALLEE this frame returns from.
     ///
     /// `Some(mark)` when a `call`-trace match spec for the callee MFA ran the
@@ -2453,6 +2460,13 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// OTP analogue: BEAM's E-pointer advances on Deallocate without
     /// freeing the memory above it; DREAM's `y_top` watermark mirrors that.
     pub y_top: usize,
+    /// Logical words occupied in OTP's combined heap/stack block.
+    ///
+    /// This is `y_top` plus one saved-CP word for every open Allocate frame,
+    /// maintained only by stack-mutating instructions. The Rust Y stack and
+    /// call stack remain separate; this counter supplies their BEAM-visible
+    /// memory cost to O(1) heap-capacity checks.
+    pub stack_words: usize,
     /// Call-return stack. Pushed on `Call`; popped on `Return`.
     pub call_stack: Vec<ReturnFrame>,
     /// Reduction counter.
@@ -3509,6 +3523,7 @@ fn do_hibernate3<P: SchedulingPolicy>(
     process.call_stack.clear();
     process.y_stack.clear();
     process.y_top = 0;
+    process.restore_stack_words(0);
     process.catch_stack.clear();
     process.module_catch_stack.clear();
 
@@ -8274,6 +8289,38 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    #[inline]
+    fn grow_stack_words(&mut self, words: usize) {
+        self.stack_words = self.stack_words.saturating_add(words);
+        dreamvm_gc::set_stack_words(self.stack_words);
+    }
+
+    #[inline]
+    fn shrink_stack_words(&mut self, words: usize) {
+        self.stack_words = self.stack_words.saturating_sub(words);
+        dreamvm_gc::set_stack_words(self.stack_words);
+    }
+
+    #[inline]
+    fn restore_stack_words(&mut self, words: usize) {
+        self.stack_words = words;
+        dreamvm_gc::set_stack_words(words);
+    }
+
+    #[inline]
+    fn open_y_frame(&mut self, need: usize) {
+        let new_top = self.y_top.saturating_add(need);
+        if self.y_stack.len() < new_top {
+            self.y_stack.resize(new_top, Term::nil());
+        } else {
+            for slot in &mut self.y_stack[self.y_top..new_top] {
+                *slot = Term::nil();
+            }
+        }
+        self.y_top = new_top;
+        self.grow_stack_words(need.saturating_add(1));
+    }
+
     fn code_load_epoch(&self) -> &Arc<CodeLoadEpoch> {
         self.code_load_epoch
             .as_ref()
@@ -8298,6 +8345,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             x_regs: vec![Term::nil(); X_REG_INITIAL],
             y_stack: Vec::new(),
             y_top: 0,
+            stack_words: 0,
             call_stack: Vec::new(),
             catch_stack: Vec::new(),
             module_catch_stack: Vec::new(),
@@ -9480,6 +9528,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return_ip: APPLY_FUN_RETURN_SENTINEL,
                 return_module: Some(Arc::clone(&target_module)),
                 caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
+                caller_stack_words: 0,
                 return_trace: None,
             });
             self.ip = entry_ip;
@@ -9572,6 +9621,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return_ip: APPLY_FUN_RETURN_SENTINEL,
             return_module: Some(Arc::clone(&module)),
             caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
+            caller_stack_words: 0,
             return_trace: None,
         });
         self.ip = entry_ip;
@@ -9980,11 +10030,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             let saved_ip = self.ip;
             let saved_call_stack_len = self.call_stack.len();
             let saved_y_top = self.y_top;
+            let saved_stack_words = self.stack_words;
             self.ip = entry_ip;
             self.call_stack.push(ReturnFrame {
                 return_ip: APPLY_FUN_RETURN_SENTINEL,
                 return_module: Some(Arc::clone(&target_module)),
                 caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
+                caller_stack_words: 0,
                 return_trace: None,
             });
             let result = loop {
@@ -10040,6 +10092,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.ip = saved_ip;
             self.call_stack.truncate(saved_call_stack_len);
             self.y_top = saved_y_top;
+            self.restore_stack_words(saved_stack_words);
             return result.map_err(|err| match err {
                 InterpError::Exception(exc) => exc,
                 // A control signal escaping the synchronous re-entry means the
@@ -10158,6 +10211,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let saved_ip = self.ip;
         let saved_call_stack_len = self.call_stack.len();
         let saved_y_top = self.y_top;
+        let saved_stack_words = self.stack_words;
         self.ip = entry_ip;
 
         // Push the apply_fun return-stack barrier so that the inner
@@ -10175,6 +10229,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return_ip: APPLY_FUN_RETURN_SENTINEL,
             return_module: Some(Arc::clone(&module)),
             caller_y_top: 0, // sentinel -- y_top restore not reached for this frame
+            caller_stack_words: 0,
             return_trace: None,
         });
 
@@ -10293,6 +10348,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.ip = saved_ip;
         self.call_stack.truncate(saved_call_stack_len);
         self.y_top = saved_y_top;
+        self.restore_stack_words(saved_stack_words);
 
         result.map_err(|interp_err| match interp_err {
             InterpError::Exception(exc) => exc,
@@ -12618,6 +12674,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .pop()
                 .expect("checked: caller frame is a real return target");
             self.process.y_top = frame.caller_y_top;
+            self.process.restore_stack_words(frame.caller_stack_words);
             if let Some(cm) = frame.return_module {
                 self.cur_module = cm;
             }
@@ -12808,6 +12865,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // Mirror op_return: restore the caller's y_top so that the
                 // caller's Y-frame is intact after a tail-BIF return.
                 self.process.y_top = frame.caller_y_top;
+                self.process.restore_stack_words(frame.caller_stack_words);
                 if let Some(caller_module) = frame.return_module {
                     self.cur_module = caller_module;
                 }
@@ -13015,6 +13073,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return_ip: self.process.ip + 1,
             return_module: Some(Arc::clone(&self.cur_module)),
             caller_y_top: self.process.y_top,
+            caller_stack_words: self.process.stack_words,
             return_trace: None,
         });
         self.cur_module = handler_mod;
@@ -13586,15 +13645,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<(), DispatchStop> {
         self.process.record_gc_live(*live as u32);
         let need = *stack_need as usize;
-        let new_top = self.process.y_top + need;
-        if self.process.y_stack.len() < new_top {
-            self.process.y_stack.resize(new_top, Term::nil());
-        } else {
-            for slot in &mut self.process.y_stack[self.process.y_top..new_top] {
-                *slot = Term::nil();
-            }
+        if !dreamvm_gc::request_young_capacity(need.saturating_add(1)) && self.preemptible {
+            return Err(DispatchStop::Step(DispatchStep::Yield { resume_ip: *ip }));
         }
-        self.process.y_top = new_top;
+        self.process.open_y_frame(need);
         *ip += 1;
         Ok(())
     }
@@ -13612,11 +13666,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         live: &u16,
         ip: &mut usize,
     ) -> Result<(), DispatchStop> {
-        if !dreamvm_gc::request_young_capacity(*heap_need as usize) && self.preemptible {
+        let need = (*heap_need as usize)
+            .saturating_add(*stack_need as usize)
+            .saturating_add(1);
+        if !dreamvm_gc::request_young_capacity(need) && self.preemptible {
             self.process.record_gc_live(*live as u32);
             return Err(DispatchStop::Step(DispatchStep::Yield { resume_ip: *ip }));
         }
-        self.op_allocate_local(stack_need, live, ip)
+        self.process.record_gc_live(*live as u32);
+        self.process.open_y_frame(*stack_need as usize);
+        *ip += 1;
+        Ok(())
     }
 
     /// `deallocate` straight-line handler, residency-local variant. Body identical
@@ -13624,6 +13684,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     #[inline(always)]
     fn op_deallocate_local(&mut self, n: &u16, ip: &mut usize) -> Result<(), DispatchStop> {
         self.process.y_top = self.process.y_top.saturating_sub(*n as usize);
+        self.process
+            .shrink_stack_words((*n as usize).saturating_add(1));
         *ip += 1;
         Ok(())
     }
@@ -14395,6 +14457,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     Some(frame) => {
                         self.process.y_top = frame.caller_y_top;
+                        self.process.restore_stack_words(frame.caller_stack_words);
                         self.process.ip = frame.return_ip;
                         if let Some(cm) = frame.return_module {
                             self.cur_module = cm;
@@ -14762,6 +14825,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // tail-call path left (the `call_last K < frame_size` bug). Restoring
                 // `caller_y_top` here gives DREAM the same semantic as OTP's CP unwind.
                 self.process.y_top = frame.caller_y_top;
+                self.process.restore_stack_words(frame.caller_stack_words);
 
                 // call_time: flush the per-pid timing cursor on return so the
                 // currently-open instrumented interval is bounded. Gated on the
@@ -15366,6 +15430,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_ip,
                     return_module: None,
                     caller_y_top: self.process.y_top,
+                    caller_stack_words: self.process.stack_words,
                     return_trace: None,
                 });
             }
@@ -15378,6 +15443,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_ip,
                     return_module: Some(return_module),
                     caller_y_top: self.process.y_top,
+                    caller_stack_words: self.process.stack_words,
                     return_trace: None,
                 });
             }
@@ -15397,6 +15463,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.y_stack[base + j] = t;
             }
             self.process.y_top = new_top;
+            self.process.grow_stack_words(len.saturating_add(1));
 
             if i + 1 == n {
                 // Innermost: the currently-executing activation. Resume here.
@@ -15409,6 +15476,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_ip: act.resume_ip,
                     return_module: None,
                     caller_y_top: self.process.y_top,
+                    caller_stack_words: self.process.stack_words,
                     return_trace: None,
                 });
             }
@@ -15872,6 +15940,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return_ip: self.process.ip + 1,
             return_module: None,
             caller_y_top: self.process.y_top,
+            caller_stack_words: self.process.stack_words,
             return_trace: return_trace_mark,
         });
         self.process.ip = target_ip;
@@ -16019,6 +16088,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_ip: TAIL_TRACE_RETURN_SENTINEL,
                     return_module: Some(cur_mod),
                     caller_y_top: self.process.y_top,
+                    caller_stack_words: self.process.stack_words,
                     return_trace: Some(mark),
                 });
             }
@@ -17413,6 +17483,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         match self.process.call_stack.pop() {
                             Some(frame) => {
                                 self.process.y_top = frame.caller_y_top;
+                                self.process.restore_stack_words(frame.caller_stack_words);
                                 if let Some(cm) = frame.return_module {
                                     self.cur_module = cm;
                                 }
@@ -18657,6 +18728,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     match self.process.call_stack.pop() {
                         Some(frame) => {
                             self.process.y_top = frame.caller_y_top;
+                            self.process.restore_stack_words(frame.caller_stack_words);
                             if let Some(cm) = frame.return_module {
                                 self.cur_module = cm;
                             }
@@ -18953,6 +19025,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 return_ip: self.process.ip + 1,
                                 return_module: Some(Arc::clone(&self.cur_module)),
                                 caller_y_top: self.process.y_top,
+                                caller_stack_words: self.process.stack_words,
                                 return_trace: None,
                             });
                         } else {
@@ -19105,6 +19178,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         return_ip: self.process.ip + 1,
                         return_module: Some(Arc::clone(&self.cur_module)),
                         caller_y_top: self.process.y_top,
+                        caller_stack_words: self.process.stack_words,
                         return_trace: None,
                     });
                 } else {
@@ -20648,6 +20722,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return_ip: self.process.ip + 1,
             return_module: Some(Arc::clone(&self.cur_module)),
             caller_y_top: self.process.y_top,
+            caller_stack_words: self.process.stack_words,
             return_trace: None,
         });
         self.cur_module = handler_mod;
@@ -21757,6 +21832,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Some(frame) => {
                 self.process.y_top = frame.caller_y_top;
+                self.process.restore_stack_words(frame.caller_stack_words);
                 self.process.ip = frame.return_ip;
                 if let Some(cm) = frame.return_module {
                     self.cur_module = cm;
@@ -21793,6 +21869,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 Some(frame) => {
                     self.process.y_top = frame.caller_y_top;
+                    self.process.restore_stack_words(frame.caller_stack_words);
                     self.process.ip = frame.return_ip;
                     if let Some(cm) = frame.return_module {
                         self.cur_module = cm;
@@ -21872,6 +21949,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Some(frame) => {
                 self.process.y_top = frame.caller_y_top;
+                self.process.restore_stack_words(frame.caller_stack_words);
                 self.process.ip = frame.return_ip;
                 if let Some(cm) = frame.return_module {
                     self.cur_module = cm;
@@ -22298,6 +22376,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_ip: self.process.ip + 1,
                     return_module: Some(Arc::clone(&self.cur_module)),
                     caller_y_top: self.process.y_top,
+                    caller_stack_words: self.process.stack_words,
                     return_trace: return_trace_mark,
                 });
                 self.cur_module = target_mod;
@@ -22411,6 +22490,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_ip: self.process.ip + 1,
                     return_module: Some(Arc::clone(&self.cur_module)),
                     caller_y_top: self.process.y_top,
+                    caller_stack_words: self.process.stack_words,
                     return_trace: None,
                 });
                 self.cur_module = target_mod;
@@ -22638,6 +22718,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             return_ip: TAIL_TRACE_RETURN_SENTINEL,
                             return_module: Some(cur_mod),
                             caller_y_top: self.process.y_top,
+                            caller_stack_words: self.process.stack_words,
                             return_trace: Some(mark),
                         });
                     }
@@ -22781,21 +22862,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `LIVE_REGS`-narrowed root scan in `erl_gc.c`.
         self.process.record_gc_live(*live as u32);
         let need = *stack_need as usize;
-        let new_top = self.process.y_top + need;
-        // Slots in [y_top..new_top] become live; OTP's Allocate gives
-        // fresh (undefined) stack slots -- DREAM initialises them to Nil.
-        // Any existing latent data in the buffer above the old watermark
-        // is overwritten: Allocate always starts a new logical frame.
-        if self.process.y_stack.len() < new_top {
-            self.process.y_stack.resize(new_top, Term::nil());
-        } else {
-            // Buffer is large enough (latent slots); reset the newly-live
-            // range to Nil to match OTP's "clean frame" guarantee.
-            for slot in &mut self.process.y_stack[self.process.y_top..new_top] {
-                *slot = Term::nil();
-            }
+        if !dreamvm_gc::request_young_capacity(need.saturating_add(1)) && self.preemptible {
+            return Ok(DispatchStep::Yield {
+                resume_ip: self.process.ip,
+            });
         }
-        self.process.y_top = new_top;
+        self.process.open_y_frame(need);
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -22813,15 +22885,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         stack_need: &u16,
         heap_need: &u32,
         live: &u16,
-        module: &DreamModule,
+        _module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
-        if !dreamvm_gc::request_young_capacity(*heap_need as usize) && self.preemptible {
+        let need = (*heap_need as usize)
+            .saturating_add(*stack_need as usize)
+            .saturating_add(1);
+        if !dreamvm_gc::request_young_capacity(need) && self.preemptible {
             self.process.record_gc_live(*live as u32);
             return Ok(DispatchStep::Yield {
                 resume_ip: self.process.ip,
             });
         }
-        self.op_allocate(stack_need, live, module)
+        self.process.record_gc_live(*live as u32);
+        self.process.open_y_frame(*stack_need as usize);
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
     }
 
     /// deallocate {n}
@@ -22835,6 +22913,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Move the watermark down; do NOT truncate y_stack so latent data
         // above y_top is preserved for outer-catch restoration.
         self.process.y_top = self.process.y_top.saturating_sub(*n as usize);
+        self.process
+            .shrink_stack_words((*n as usize).saturating_add(1));
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -25531,6 +25611,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             *slot = dreamvm_term::Term::nil();
         }
         self.process.y_top = new_top;
+        self.process.shrink_stack_words(words);
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -25802,6 +25883,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             label: fail.0,
             stack_depth,
             y_stack_depth,
+            stack_words: self.process.stack_words as u32,
             heap_top: 0, // GC heap tracking deferred to dreamvm-gc.
         });
         // Record the current module so cross-module unwinding resolves
@@ -25914,6 +25996,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             label: fail.0,
             stack_depth,
             y_stack_depth,
+            stack_words: self.process.stack_words as u32,
             heap_top: 0,
         });
         // Record the current module for cross-module unwind (G1b).
@@ -26318,6 +26401,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             // the &mut self method call is not).
                                             self.process.y_top =
                                                 self.process.y_top.saturating_sub(d as usize);
+                                            self.process
+                                                .shrink_stack_words((d as usize).saturating_add(1));
                                             if let Some(frame) = self.process.call_stack.last_mut()
                                                 && frame.return_module.is_none()
                                             {
@@ -26330,6 +26415,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                                 return_ip: self.process.ip + 1,
                                                 return_module: Some(Arc::clone(&self.cur_module)),
                                                 caller_y_top: self.process.y_top,
+                                                caller_stack_words: self.process.stack_words,
                                                 return_trace: None,
                                             });
                                         }
@@ -26456,6 +26542,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // so the eventual return restores it -- mirroring
                     // `op_apply_last` / `CallExtOnly`.
                     self.process.y_top = self.process.y_top.saturating_sub(d as usize);
+                    self.process
+                        .shrink_stack_words((d as usize).saturating_add(1));
                     self.stamp_caller_return_module();
                 }
                 None => {
@@ -26463,6 +26551,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         return_ip: self.process.ip + 1,
                         return_module: Some(Arc::clone(&self.cur_module)),
                         caller_y_top: self.process.y_top,
+                        caller_stack_words: self.process.stack_words,
                         return_trace: None,
                     });
                 }
@@ -26621,6 +26710,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     None
                                 },
                                 caller_y_top: self.process.y_top,
+                                caller_stack_words: self.process.stack_words,
                                 return_trace: None,
                             });
                             if cross_module {
@@ -26791,6 +26881,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // expects the caller's frame already popped. Move the watermark
                 // down; do NOT truncate y_stack (latent data is preserved).
                 self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
+                self.process
+                    .shrink_stack_words((*dealloc as usize).saturating_add(1));
                 // O(1) MFA -> entry_ip resolution (per-module lazy cache);
                 // replaces the per-apply `functions.iter().find(...)` scan.
                 // Export-gated: `apply_last` is cross-module, so it reaches
@@ -30035,8 +30127,7 @@ pub fn scan_process_code<P: SchedulingPolicy>(
             reductions: 3,
         };
     }
-    let logical_stack_words = process.y_top.saturating_add(process.call_stack.len());
-    let stack_reductions = u32::try_from(logical_stack_words / 32).unwrap_or(u32::MAX);
+    let stack_reductions = u32::try_from(process.stack_words / 32).unwrap_or(u32::MAX);
     let has_live_frame = process.call_stack.iter().any(|frame| {
         frame
             .return_module
@@ -30707,6 +30798,7 @@ fn raise_exception<P: SchedulingPolicy>(
         // grow it with Nil pads to keep the invariant y_stack.len() >= y_top.
         let y_target = frame.y_stack_depth as usize;
         process.y_top = y_target;
+        process.restore_stack_words(frame.stack_words as usize);
         if process.y_stack.len() < y_target {
             // Defensive: should not occur in correct bytecode.
             process.y_stack.resize(y_target, Term::nil());
@@ -34162,6 +34254,67 @@ mod tests {
         // y_top must be zero (no logically live slots) after a balanced
         // Allocate/Deallocate.  y_stack.len() may be non-zero (latent data).
         assert_eq!(process.y_top, 0);
+        assert_eq!(process.stack_words, 0);
+    }
+
+    #[test]
+    fn allocate_reserves_y_slots_and_saved_cp_before_opening_frame() {
+        let bif_table = BifTable::new();
+        let module = minimal_module(vec![
+            Instruction::Allocate {
+                stack_need: 3,
+                live: 1,
+            },
+            Instruction::Deallocate { n: 3 },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+
+        dreamvm_gc::arm_alloc_pressure_cap(4, 0);
+        let first = Dispatcher::new(&mut process, &module, &bif_table, None).run();
+        let requested = dreamvm_gc::take_young_capacity_request();
+        dreamvm_gc::clear_alloc_pressure_cap();
+
+        assert!(matches!(first, Err(InterpError::Yielded { resume_ip: 0 })));
+        assert_eq!(requested, Some(5), "3 Y + CP + guard words");
+        assert_eq!(process.y_top, 0);
+        assert_eq!(process.stack_words, 0);
+
+        dreamvm_gc::arm_alloc_pressure_cap(5, 0);
+        let second = Dispatcher::new(&mut process, &module, &bif_table, None).run();
+        dreamvm_gc::clear_alloc_pressure_cap();
+
+        assert!(second.is_ok());
+        assert_eq!(process.y_top, 0);
+        assert_eq!(process.stack_words, 0);
+    }
+
+    /// Once ordinary allocation trips pressure, the dispatch-loop poll runs
+    /// before the following opcode can deallocate the frame. The scheduler can
+    /// therefore use the boundary's current `stack_words` as the logical peak
+    /// for max-heap enforcement instead of maintaining a second peak counter.
+    #[test]
+    fn ordinary_pressure_yields_before_a_following_deallocate() {
+        let bif_table = BifTable::new();
+        let module = minimal_module(vec![Instruction::Deallocate { n: 1 }, Instruction::Return]);
+        let mut process = make_process();
+        process.y_stack.push(Term::nil());
+        process.y_top = 1;
+        process.stack_words = 2;
+
+        // Model one physical heap word under a live Y + saved-CP frame. The
+        // combined occupancy crosses the three-word cap without making an
+        // explicit instruction reservation.
+        dreamvm_gc::arm_alloc_pressure_cap(3, 1);
+        dreamvm_gc::set_stack_words(process.stack_words);
+        let result = Dispatcher::new(&mut process, &module, &bif_table, None).run();
+        let requested = dreamvm_gc::take_young_capacity_request();
+        dreamvm_gc::clear_alloc_pressure_cap();
+
+        assert!(matches!(result, Err(InterpError::Yielded { resume_ip: 0 })));
+        assert_eq!(requested, None, "ordinary pressure is not a reservation");
+        assert_eq!(process.y_top, 1, "Deallocate has not run yet");
+        assert_eq!(process.stack_words, 2, "Y + saved CP remain visible");
     }
 
     // Regression: y_stack watermark preserves Y-slots across inner-catch shrink.
@@ -36092,6 +36245,7 @@ mod tests {
                 return_ip: 0,
                 return_module: None,
                 caller_y_top: 0, // stacktrace-only -- y_top restore not used here
+                caller_stack_words: 0,
                 return_trace: None,
             })
             .collect();
@@ -36162,6 +36316,7 @@ mod tests {
                     return_ip: 0,
                     return_module: None,
                     caller_y_top: 0,
+                    caller_stack_words: 0,
                     return_trace: None,
                 })
                 .collect();
@@ -36217,6 +36372,7 @@ mod tests {
             return_ip: 0,
             return_module: None,
             caller_y_top: 0, // stacktrace-only -- y_top restore not used here
+            caller_stack_words: 0,
             return_trace: None,
         }];
 
@@ -36367,6 +36523,7 @@ mod tests {
             return_ip: 0,
             return_module: None,
             caller_y_top: 0, // stacktrace-only -- y_top restore not used here
+            caller_stack_words: 0,
             return_trace: None,
         }];
 
@@ -36558,6 +36715,7 @@ mod tests {
             return_ip: 2,
             return_module: None,
             caller_y_top: 0,
+            caller_stack_words: 0,
             return_trace: None,
         }];
 
@@ -42786,11 +42944,13 @@ mod tests {
         let mut process = make_process();
         process.y_stack.push(Term::nil());
         process.y_top = 1;
+        process.stack_words = 64;
         process.call_stack = (0..63)
             .map(|_| ReturnFrame {
                 return_ip: 0,
                 return_module: None,
                 caller_y_top: 0,
+                caller_stack_words: 0,
                 return_trace: None,
             })
             .collect();
@@ -46469,7 +46629,7 @@ mod tests {
         dreamvm_gc::clear_alloc_pressure_cap();
 
         assert!(matches!(first, Err(InterpError::Yielded { resume_ip: 0 })));
-        assert_eq!(requested, Some(4));
+        assert_eq!(requested, Some(7));
         assert_eq!(process.ip, 0, "the reservation instruction must retry");
         assert_eq!(process.y_top, 0, "the Y frame must remain closed");
         assert_eq!(
@@ -46480,7 +46640,7 @@ mod tests {
 
         // Model the scheduler's post-collection cap: the retried reservation
         // now fits, so the instruction opens exactly one frame and completes.
-        dreamvm_gc::arm_alloc_pressure_cap(4, 0);
+        dreamvm_gc::arm_alloc_pressure_cap(7, 0);
         let second = Dispatcher::new(&mut process, &module, &bif_table, None).run();
         dreamvm_gc::clear_alloc_pressure_cap();
 

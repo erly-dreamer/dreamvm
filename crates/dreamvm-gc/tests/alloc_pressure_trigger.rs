@@ -32,7 +32,7 @@
 //! entry) + `erts/emulator/beam/beam_common.c` `test_heap` need-check.
 
 use dreamvm_gc::{
-    arm_alloc_pressure_cap, clear_alloc_pressure_cap, request_young_capacity,
+    arm_alloc_pressure_cap, clear_alloc_pressure_cap, request_young_capacity, set_stack_words,
     take_young_capacity_request, young_alloc_pressure,
 };
 
@@ -57,8 +57,11 @@ fn arming_the_cap_clears_pressure() {
 /// but carry an over-limit request to the scheduler before allocation starts.
 #[test]
 fn heap_need_checks_fit_exactly_and_carry_a_shortfall_once() {
-    arm_alloc_pressure_cap(8, 0);
-    assert!(request_young_capacity(8), "an exact fit needs no GC");
+    arm_alloc_pressure_cap(9, 0);
+    assert!(
+        request_young_capacity(8),
+        "eight words plus OTP's guard fit"
+    );
     assert!(!young_alloc_pressure());
     assert_eq!(take_young_capacity_request(), None);
 
@@ -67,12 +70,30 @@ fn heap_need_checks_fit_exactly_and_carry_a_shortfall_once() {
         "one word past the cap must request collection"
     );
     assert!(young_alloc_pressure());
-    assert_eq!(take_young_capacity_request(), Some(9));
+    assert_eq!(take_young_capacity_request(), Some(10));
     assert_eq!(
         take_young_capacity_request(),
         None,
         "the scheduler consumes one reservation once"
     );
+    clear_alloc_pressure_cap();
+}
+
+/// Y-stack words consume the same logical block as heap words even though
+/// DREAM stores them separately. OTP's guard word remains reserved as well.
+#[test]
+fn heap_need_checks_include_the_logical_stack() {
+    arm_alloc_pressure_cap(9, 2);
+    set_stack_words(3);
+    assert!(
+        request_young_capacity(3),
+        "2 heap + 3 stack + 3 need + 1 guard"
+    );
+    assert!(
+        !request_young_capacity(4),
+        "the next heap word must collect"
+    );
+    assert_eq!(take_young_capacity_request(), Some(8));
     clear_alloc_pressure_cap();
 }
 
@@ -88,7 +109,7 @@ fn alloc_past_the_cap_trips_pressure_then_gc_bounds_it() {
     use dreamvm_term::Term;
 
     // A small cap so the test allocates a handful of cells, not thousands.
-    const CAP: usize = 8;
+    const CAP: usize = 9;
 
     let mut heap = ProcessHeap::with_capacity(CAP);
     // SAFETY: `heap` outlives the guard, which remains in scope through the
@@ -108,7 +129,7 @@ fn alloc_past_the_cap_trips_pressure_then_gc_bounds_it() {
     }
 
     let tripped_at = tripped_at.expect("pressure must trip once in-slot cons exceeds the cap");
-    let expected_cells = CAP.div_ceil(2);
+    let expected_cells = (CAP - dreamvm_gc::STACK_HEAP_RESERVED_WORDS) / 2;
     assert_eq!(
         tripped_at,
         expected_cells + 1,
@@ -160,8 +181,8 @@ fn alloc_past_the_cap_trips_pressure_then_gc_bounds_it() {
 }
 
 /// Box allocations consume the same BEAM-word budget as cons cells. A pair of
-/// two-element tuples is six physical words and must trip a six-word cap even
-/// though no cons cell was allocated.
+/// two-element tuples are six physical words and exactly fill the usable part
+/// of a seven-word block once OTP's guard word is reserved.
 #[cfg(feature = "unsafe-arena")]
 #[test]
 #[allow(unsafe_code)]
@@ -169,7 +190,7 @@ fn boxed_words_participate_in_allocation_pressure() {
     use dreamvm_gc::ProcessHeap;
     use dreamvm_term::Term;
 
-    let mut heap = ProcessHeap::with_capacity(6);
+    let mut heap = ProcessHeap::with_capacity(7);
     let arena = unsafe { heap.install_arena() };
     let _first = Term::tuple(vec![Term::from(1), Term::from(2)]);
     assert!(!young_alloc_pressure());
@@ -192,7 +213,7 @@ fn boxed_words_participate_in_allocation_pressure() {
 fn snapshot_collector_reservations_include_existing_occupancy() {
     use dreamvm_term::Term;
 
-    arm_alloc_pressure_cap(8, 4);
+    arm_alloc_pressure_cap(9, 4);
     assert!(
         request_young_capacity(4),
         "four occupied plus four requested fits"
@@ -202,8 +223,8 @@ fn snapshot_collector_reservations_include_existing_occupancy() {
         !request_young_capacity(5),
         "the snapshot reference must include its four existing entries"
     );
-    assert_eq!(take_young_capacity_request(), Some(5));
-    arm_alloc_pressure_cap(8, 4);
+    assert_eq!(take_young_capacity_request(), Some(6));
+    arm_alloc_pressure_cap(9, 4);
 
     // Snapshot cons cells do not advance the physical-word counter. The
     // scheduler re-seeds it from ProcessHeap::young_len at each context-in.

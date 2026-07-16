@@ -2382,6 +2382,7 @@ const X_REGS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, x_regs) 
 const Y_REGS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_regs) as i32;
 const Y_LEN_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_len) as i32;
 const Y_CAP_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_cap) as i32;
+const STACK_WORDS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, stack_words) as i32;
 
 /// Emit and DEFINE one function body into the shared `JITModule` under a
 /// PRE-DECLARED `func_id`, returning its `State` (the pinned literals that must
@@ -5239,29 +5240,36 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                if let Instruction::AllocateHeap { heap_need, .. } = instr {
-                    let failure = if rec.is_some() || process_mode {
-                        HeapNeedFailure::Existing(deopt_block)
-                    } else {
-                        HeapNeedFailure::LeafResume {
-                            resume_ip: process_source_ip(source_ips, idx),
-                            y_len: process_y_len(y_depth, idx),
-                        }
-                    };
-                    emit_heap_need_check(
-                        builder,
-                        jit_module,
-                        shim_ids,
-                        frame_ptr,
-                        ctx_ptr,
-                        zero,
-                        *heap_need,
-                        failure,
-                        &lattice,
-                        inline_unwind,
-                    );
-                }
+                let heap_need = match instr {
+                    Instruction::Allocate { .. } => 0,
+                    Instruction::AllocateHeap { heap_need, .. } => *heap_need,
+                    _ => unreachable!(),
+                };
+                let combined_need = heap_need
+                    .saturating_add(u32::from(*stack_need))
+                    .saturating_add(1);
+                let failure = if rec.is_some() || process_mode {
+                    HeapNeedFailure::Existing(deopt_block)
+                } else {
+                    HeapNeedFailure::LeafResume {
+                        resume_ip: process_source_ip(source_ips, idx),
+                        y_len: process_y_len(y_depth, idx),
+                    }
+                };
+                emit_heap_need_check(
+                    builder,
+                    jit_module,
+                    shim_ids,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    combined_need,
+                    failure,
+                    &lattice,
+                    inline_unwind,
+                );
                 if typed_hot_state && *stack_need == 1 {
+                    adjust_native_stack_words(builder, frame_ptr, 2);
                     block_terminated = false;
                     continue;
                 }
@@ -5321,6 +5329,7 @@ fn emit_instrs(
                     continue;
                 }
                 if typed_hot_state && *n == 1 {
+                    adjust_native_stack_words(builder, frame_ptr, -2);
                     clear_lattice_y(&mut lattice);
                     block_terminated = false;
                     continue;
@@ -9805,6 +9814,27 @@ fn emit_inline_allocate_one(
     builder
         .ins()
         .store(MemFlagsData::trusted(), next, frame_ptr, Y_LEN_OFFSET);
+    adjust_native_stack_words(builder, frame_ptr, 2);
+}
+
+/// Adjust the native activation's BEAM-visible Y + saved-CP occupancy.
+///
+/// The compiler calls this only on validated frame transitions, so negative
+/// deltas cannot underflow. General Allocate/Deallocate paths update the same
+/// field in their shims; this helper keeps the inline and typed hot paths
+/// equivalent without adding a call.
+fn adjust_native_stack_words(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    delta: i64,
+) {
+    let current = builder
+        .ins()
+        .load(I64, MemFlagsData::trusted(), frame_ptr, STACK_WORDS_OFFSET);
+    let next = builder.ins().iadd_imm(current, delta);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), next, frame_ptr, STACK_WORDS_OFFSET);
 }
 
 fn emit_inline_deallocate_one(
@@ -9847,6 +9877,7 @@ fn emit_inline_deallocate_one(
     builder
         .ins()
         .store(MemFlagsData::trusted(), new_len, frame_ptr, Y_LEN_OFFSET);
+    adjust_native_stack_words(builder, frame_ptr, -2);
     builder.ins().jump(done, &[]);
 
     builder.seal_block(slow);
@@ -13511,6 +13542,9 @@ fn execute_jit_in_epoch(
         y_regs: scratch.y_stack.as_mut_ptr(),
         y_len: 0,
         y_cap: JIT_Y_STACK_SLOTS,
+        // Typed fused continuations use one id/payload pair for each open
+        // one-slot frame: two raw words, matching Y + saved CP exactly.
+        stack_words: cont_len,
         cont_stack: scratch.call_stack.as_mut_ptr(),
         cont_len,
         cont_cap: scratch.call_stack.capacity(),

@@ -288,6 +288,7 @@ mod shims_impl {
         // SAFETY: frame is valid.
         unsafe {
             (*frame).y_len = base;
+            (*frame).stack_words = (*frame).stack_words.saturating_sub(len.saturating_add(1));
         }
         // SAFETY: ctx.unwind points at the execute_jit-owned Vec, valid for the
         // duration of the call.
@@ -571,13 +572,17 @@ mod shims_impl {
     /// Returns 0 when the words fit and 1 when the native region must deopt so
     /// the scheduler can collect and resize at the instruction boundary.
     pub extern "C" fn shim_heap_need(
-        _frame: *mut JitFrame,
+        frame: *mut JitFrame,
         _ctx: u64,
         words: u64,
         _unused1: u64,
         _unused2: u64,
     ) -> u64 {
-        u64::from(!dreamvm_gc::request_young_capacity(words as usize))
+        // SAFETY: generated shim calls always pass their live `JitFrame`.
+        let native_stack_words = unsafe { (*frame).stack_words };
+        u64::from(!dreamvm_gc::request_young_capacity(
+            (words as usize).saturating_add(native_stack_words),
+        ))
     }
 
     /// Allocate `n` Y-register slots.
@@ -604,6 +609,7 @@ mod shims_impl {
             // the buffer. Allocation can therefore expose those initialized nil
             // slots by bumping y_len without writing them again.
             (*frame).y_len = new_len;
+            (*frame).stack_words = (*frame).stack_words.saturating_add(count.saturating_add(1));
         }
         0
     }
@@ -631,6 +637,7 @@ mod shims_impl {
                 ptr::write(y_ptr.add(i), Term::nil());
             }
             (*frame).y_len = new_len;
+            (*frame).stack_words = (*frame).stack_words.saturating_sub(count.saturating_add(1));
         }
         0
     }
@@ -3283,6 +3290,7 @@ mod tests {
             y_regs: ptr::null_mut(),
             y_len: 0,
             y_cap: 0,
+            stack_words: 0,
             cont_stack: ptr::null_mut(),
             cont_len: 0,
             cont_cap: 0,
@@ -3444,7 +3452,7 @@ mod tests {
         dreamvm_gc::clear_alloc_pressure_cap();
 
         assert_eq!(status, u64::from(JITFRAME_DEOPT));
-        assert_eq!(requested, Some(6));
+        assert_eq!(requested, Some(7));
         assert_eq!(x[0], original, "a reservation deopt must not allocate");
     }
 

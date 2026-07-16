@@ -282,9 +282,11 @@ same continuation path rather than an asynchronous trap.
 
 BEAM exceptions remain values until they cross the process boundary.
 `ProcessImpl` tracks class, reason, catch state, and captured frames; the
-dispatcher materializes stacktrace terms only when required. Return frames
-carry enough module and Y-stack context to unwind across tail calls and module
-boundaries.
+dispatcher materializes stacktrace terms only when required. Return and catch
+frames carry enough module and Y-stack context to unwind across tail calls and
+module boundaries. The interpreter also maintains the logical Y + saved-CP
+word count at those frame transitions so the collector can enforce OTP's
+combined heap/stack capacity without coupling their Rust storage.
 
 Location data comes from the loaded module's line table. Re-raise operations
 preserve the supplied trace where OTP does. BIF failures must attach the

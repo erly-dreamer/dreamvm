@@ -289,7 +289,7 @@ fn leaf_heap_check_exact_fit_runs_and_shortfall_resumes_at_the_check() {
     let mut x_regs = vec![Term::nil(); 1024];
     x_regs[0] = Term::int(7);
     let mut fcalls = 4000;
-    dreamvm_gc::arm_alloc_pressure_cap(8, 0);
+    dreamvm_gc::arm_alloc_pressure_cap(9, 0);
     let outcome = execute_jit(
         exact.code_ptr,
         exact_run,
@@ -321,7 +321,7 @@ fn leaf_heap_check_exact_fit_runs_and_shortfall_resumes_at_the_check() {
     let mut x_regs = vec![Term::nil(); 1024];
     x_regs[0] = Term::int(7);
     let mut fcalls = 4000;
-    dreamvm_gc::arm_alloc_pressure_cap(8, 0);
+    dreamvm_gc::arm_alloc_pressure_cap(9, 0);
     let outcome = execute_jit(
         short.code_ptr,
         short_run,
@@ -351,7 +351,7 @@ fn leaf_heap_check_exact_fit_runs_and_shortfall_resumes_at_the_check() {
         Term::int(42),
         "the native prefix is not replayed"
     );
-    assert_eq!(request, Some(9));
+    assert_eq!(request, Some(10));
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -375,7 +375,9 @@ fn recursive_heap_shortfall_spills_the_live_y_frame_at_test_heap() {
     let mut x_regs = vec![Term::nil(); 1024];
     x_regs[0] = input;
     let mut fcalls = 4000;
-    dreamvm_gc::arm_alloc_pressure_cap(1, 0);
+    // Allocate's Y + CP words fit exactly with the guard; the following
+    // TestHeap then fails because it must retain that open native frame.
+    dreamvm_gc::arm_alloc_pressure_cap(3, 0);
     let outcome = execute_jit(
         compiled.code_ptr,
         copy,
@@ -402,7 +404,7 @@ fn recursive_heap_shortfall_spills_the_live_y_frame_at_test_heap() {
         Some(Instruction::TestHeap { heap_need: 2, .. })
     ));
     assert_eq!(inner.y_frame, vec![Term::int(7)]);
-    assert_eq!(request, Some(2));
+    assert_eq!(request, Some(5));
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -448,7 +450,7 @@ fn allocate_heap_shortfall_unwinds_before_opening_the_y_frame() {
         "the stack allocation happens only after the reservation fits"
     );
     assert_eq!(x_regs[0], Term::int(42));
-    assert_eq!(request, Some(9));
+    assert_eq!(request, Some(12));
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -505,7 +507,7 @@ fn assert_local_call_heap_unwind(call_count: usize) {
     ));
     assert_eq!(frames[0].y_frame, vec![Term::int(99)]);
     assert_eq!(frames[1].y_frame, vec![Term::int(7)]);
-    assert_eq!(request, Some(9));
+    assert_eq!(request, Some(14), "9 heap + two (Y + CP) frames + guard");
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -553,7 +555,7 @@ fn process_region_heap_shortfall_exits_at_the_check_without_replay() {
         Term::int(42),
         "the native prefix remains applied once"
     );
-    assert_eq!(request, Some(9));
+    assert_eq!(request, Some(10));
 }
 
 /// `run_or_interpret` for `arith:add(3, 4)` returns 7.
