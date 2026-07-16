@@ -243,24 +243,24 @@ shape cannot.
 
 ### Deferred (with engineering reason)
 
-- **`serde` on `Type` / `TypeCtx`.** A `Type` is an arena index,
-  meaningless without its ctx; serializing it is a snapshot-of-the-arena
-  problem, not a derive. No caller needs it at v0.1 (the inference
-  crate holds the ctx in-process). Trigger: a persistent-cache caller
-  that wants to serialize a resolved type independent of its arena (e.g.
-  a primed-signature cache) -- at which point a `PrimedType`-style
-  serializable projection is the right shape, per ADR 0014. A `PrimedType`-
-  style wrapper is the prior-art pattern for this.
+- **`serde` on `Type` / `TypeCtx`.** *Speculative ergonomics:* a `Type`
+  is an arena index, meaningless without its ctx; serializing it is a
+  snapshot-of-the-arena problem, not a derive. The right shape is a
+  `PrimedType`-style serializable projection (per ADR 0014) that lifts a
+  resolved type out of its arena. That projection earns its place when a
+  persistent-cache caller (e.g. a primed-signature cache) anchors the
+  serialized shape.
 - **Finer map-shape subsumption in the emptiness walk.** When deciding
   whether a positive map line is cancelled by a negative one, the lattice
   only treats *identical* map shapes (same required / optional / rest) as
   subsuming. This is a sound under-approximation -- it never reports a
   non-empty line empty -- so correctness holds; it can just miss some
-  provably-empty lines whose shapes differ structurally. Trigger: a
-  caller whose analysis materially loses precision on map negation (the
-  precise rule needs the ctx and in-flight assumptions, both already
-  threaded to the call site). Pre-1.0 the conservative rule is the right
-  shape; the precise rule earns its place on contact.
+  provably-empty lines whose shapes differ structurally. *Precision
+  refinement:* the conservative rule is sound and is the right v0.1
+  shape. The precise rule (which needs the ctx and in-flight assumptions,
+  both already threaded to the call site) lands when a real analysis
+  loses precision on map negation in a way that affects a downstream
+  result.
 - **Differential against Elixir `Module.Types.Descr`.** A strong
   cross-implementation check, but `Descr` is not a stable public API and
   wiring it is its own infra task. The lattice laws (property tests) are
@@ -271,12 +271,11 @@ shape cannot.
   (default 8, balanced 32), so a deeply nested improper-list type with
   a large in-flight assumption set pays O(depth * |assumptions|) in
   clone overhead. `ExpandDepthGuard` bounds the depth factor, and the
-  owned-map shape is the readable choice. Trigger: a realistic caller
-  benchmark showing >X% of total emptiness-check time landing in
-  `check_list_kind_with_improper` from the clone, at which point a
+  owned-map shape is the readable choice. *Performance refinement:* the
   persistent / chained assumption map (im-rc style or hand-rolled
-  cons-list) would be the principled replacement. Pre-1.0 the simple
-  owned-map is the right shape.
+  cons-list) is the principled replacement if a workload with a large
+  in-flight assumption set makes the per-level clone dominate the
+  emptiness check.
 
 ## Definition of done for v0.1
 
