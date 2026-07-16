@@ -3,12 +3,10 @@
 //!
 //! `dreamvm erlc <file.erl>` compiles a real source to bytecode without a
 //! system OTP emulator, consuming OTP's own `erl_compile.beam`/`compile.beam` on
-//! DREAM's VM (ADR 0012). The launcher (`main.rs::erlc_erl_flags`) assembles
+//! DREAM's VM. The launcher assembles
 //! `-noinput -mode minimal -boot no_dot_erlang -s erl_compile compile_cmdline
 //! -extra <args>` (mirroring `erts/etc/common/erlc.c:307-311`) and runs it
 //! through `run_as_erl`.
-//!
-//! ## The kernel-IO unblock under test
 //!
 //! `erl_compile:compile_cmdline1/1` (the compile worker) does
 //! `group_leader(whereis(standard_error), self())` before writing any output
@@ -16,10 +14,8 @@
 //! kernel_sup child drives the `prim_tty` NIF stack, which DREAM does not
 //! load, so that child dies and `whereis(standard_error)` was `undefined` --
 //! `group_leader(undefined, _)` raised `badarg` and the compile failed before
-//! a `.beam` was written. The daemon now brings up a faithful headless
-//! `standard_error` (and `user`) io_server during boot
-//! (`daemon_cmd.rs::register_kernel_io_processes` ->
-//! `dreamvm_user_io:ensure_kernel_io/0`), closing that gap.
+//! a `.beam` was written. DREAM brings up non-interactive `standard_error` and
+//! `user` I/O servers before invoking the compiler.
 //!
 //! ## Why behavioural, not byte, equality
 //!

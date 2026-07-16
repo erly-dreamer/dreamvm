@@ -1,25 +1,12 @@
-//! Regression: a `dreamvm escript` run must emit ALL of its stdout before the VM
-//! exits, at ANY scheduler count (`+S N`, N >= 1) and via EITHER exit route
-//! (`halt/0,1`, `init:stop/0`).
+//! A `dreamvm escript` run must drain stdout before the VM exits at every
+//! scheduler count and through both `halt/1` and `init:stop/0`.
 //!
-//! ## The bug (#128 -- escript stdout exit-drain truncation)
-//!
-//! A scripted escript run prints through the headless `dreamvm_user_io`
-//! io-server (the `-noshell` `standard_io` group leader). The escript's `main/1`
-//! process `io:format`s by sending `{io_request, ...}` to the io-server and
-//! trapping for `{io_reply, ...}`; the io-server writes the bytes to the OS
-//! stdout fd and replies.
-//!
-//! At `+S N` (N > 1) the `main/1` producer and the io-server can land on
-//! different scheduler threads (steal-on-idle moves the producer to a sibling
-//! partway through a long output run while the io-server stays put). Before the
-//! cross-scheduler io_request/io_reply routing fix, the request could not reach
-//! the sibling-owned io-server's mailbox and was silently dropped; the
-//! producer's trap resolved via the monitor DOWN and it proceeded to `halt`
-//! WITHOUT the write. Because the steal happens mid-run, the FIRST chunk of
-//! lines (produced while co-scheduled) reached stdout byte-for-byte and only the
-//! TRAILING lines (produced after the steal) were LOST -- the "all-correct-
-//! then-cut-off" signature this test's per-line assertion pins.
+//! A non-interactive escript writes through the `dreamvm_user_io` process that
+//! owns `standard_io`. With multiple schedulers, the producer and I/O server can
+//! run on different workers. Shutdown must not overtake an `io_request` that is
+//! still moving between them. That race preserves an initial prefix and loses
+//! trailing lines, so this test checks every numbered line rather than only the
+//! exit status or first write.
 //!
 //! `dream_eval_multi_scheduler_stdout_drain` locks the same drain for the
 //! `erl -noshell -eval '..., halt(0)'` launcher. This test is the ESCRIPT
@@ -30,34 +17,24 @@
 //! scheduler change that broke it only there -- would slip past the `-eval`
 //! test.
 //!
-//! ## What this asserts
-//!
 //! A self-contained escript (no OTP fixture needed -- pure `io:format` +
-//! `lists:seq`) prints `N` distinctively-numbered lines then exits. Across many
+//! `lists:seq`) prints `N` distinctively numbered lines and exits. Across many
 //! iterations, at `+S 1`, `+S 4`, and `+S 8`, and for both the `halt(0)` and
-//! `init:stop()` exit routes, EVERY line reaches stdout on EVERY run -- and,
-//! crucially, the FIRST and LAST numbered lines are present, so a trailing
-//! truncation (not just a total loss) fails loudly.
+//! `init:stop()` exit routes, every line must reach stdout.
 //!
-//! The line count is deliberately large: the producer steal that triggered #128
-//! only fires once the output run is long enough to cross an idle-steal
-//! boundary. A handful of lines would co-schedule and pass even on the buggy
-//! build; `N_LINES` forces the mid-run migration that made the trailing lines
-//! race the exit.
+//! The line count is large enough for the producer to cross an idle-steal
+//! boundary. A handful of lines can remain on one worker and miss the
+//! cross-scheduler path entirely.
 
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Lines the escript prints. Large enough that the `main/1` producer crosses an
-/// idle-steal boundary mid-run at `+S N > 1` -- the condition that made #128's
-/// trailing lines race the VM exit. A short run co-schedules and would pass even
-/// on the buggy build.
+/// Lines the escript prints, enough to exercise mid-run worker migration.
 const N_LINES: usize = 500;
 
-/// Iterations per (scheduler count, exit route). The drop was intermittent
-/// (a race on the producer steal), so repeats give it room to fire rather than
-/// flaking green on a single lucky run. Each run is a sub-second escript boot.
+/// Iterations per scheduler count and exit route. The timing-sensitive failure
+/// is not guaranteed to appear in one run.
 const ITERATIONS: usize = 8;
 
 /// How the escript terminates after printing -- both routes default to
@@ -103,7 +80,7 @@ fn expected_line(i: usize) -> String {
 }
 
 /// Write a self-contained escript that prints `N_LINES` numbered lines through
-/// `standard_io` (the headless io-server round-trip) then exits via `route`,
+/// `standard_io` (the non-interactive I/O-server round trip) then exits via `route`,
 /// booting at `+S scheduler_count`. Returns the script path (kept alive by the
 /// caller's `TempDir`).
 fn write_escript(dir: &std::path::Path, scheduler_count: usize, route: ExitRoute) -> PathBuf {
@@ -162,15 +139,13 @@ fn assert_drains(scheduler_count: usize, route: ExitRoute) {
             "dreamvm escript exited non-zero (+S {scheduler_count}, {}, iter {iter})",
             route.label()
         );
-        // The teeth: exact count AND first/last present. A trailing truncation
-        // (#128) keeps the first lines byte-identical and drops the tail, so the
-        // count and the last-line check are what catch it; the first-line check
-        // guards against the inverse (a total-loss regression).
+        // Check the exact count and both ends. A trailing truncation keeps the
+        // first lines intact, while a total loss removes both.
         assert_eq!(
             lines.len(),
             N_LINES,
-            "stdout TRUNCATED: emitted {}/{N_LINES} lines (+S {scheduler_count}, {}, iter {iter}); \
-             first={:?} last={:?} -- all-correct-then-cut-off is the #128 exit-drain race",
+            "stdout truncated: emitted {}/{N_LINES} lines (+S {scheduler_count}, {}, iter {iter}); \
+             first={:?} last={:?}",
             lines.len(),
             route.label(),
             lines.first(),
@@ -185,7 +160,7 @@ fn assert_drains(scheduler_count: usize, route: ExitRoute) {
         assert_eq!(
             lines.last().map(String::as_str),
             Some(expected_line(N_LINES).as_str()),
-            "LAST line missing/wrong (+S {scheduler_count}, {}, iter {iter}) -- the trailing \
+            "last line missing or wrong (+S {scheduler_count}, {}, iter {iter}) -- the trailing \
              lines lost to the exit-drain race",
             route.label()
         );
@@ -201,8 +176,7 @@ fn escript_stdout_drains_at_single_scheduler_halt() {
 
 #[test]
 fn escript_stdout_drains_at_four_schedulers_halt() {
-    // +S 4: the producer can be stolen onto a sibling mid-run -- the multi-
-    // scheduler case #128 lost the trailing output on.
+    // +S 4: the producer can move to a sibling worker mid-run.
     assert_drains(4, ExitRoute::Halt);
 }
 

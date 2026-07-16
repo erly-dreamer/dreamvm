@@ -94,7 +94,7 @@ fn eunit_framework_driver_matches_otp_oracle() {
     let driver_bytes = dreamvm_test_fixtures::fixture_bytes("eunit_framework_driver");
     preload_bytes(&mut sched, "eunit_framework_driver", driver_bytes);
 
-    // Bring up the headless `user` io server BEFORE booting the driver, exactly
+    // Bring up the non-interactive `user` I/O server before booting the driver,
     // as the daemon does before dispatching `-run`/`-s`. eunit's reporter
     // (`eunit_tty`) writes its progress via `io:fwrite` to the test process's
     // group leader; without a live `user` io server the io_request never gets an

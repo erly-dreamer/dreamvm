@@ -1,10 +1,8 @@
-//! Regression: `-eval` / `-noshell` must drain ALL pending stdout io before
-//! the VM exits on `halt`, at ANY scheduler count (`+S N`, N >= 1).
-//!
-//! ## The bug (K-A chunk 5)
+//! `-eval` with `-noshell` must drain pending stdout before `halt` at every
+//! scheduler count.
 //!
 //! A scripted run (`erl -noshell -eval '... halt(0)'`, `escript`) prints
-//! through the headless `dreamvm_user_io` io-server (the `standard_io` group
+//! through the non-interactive `dreamvm_user_io` server (the `standard_io` group
 //! leader). The producer process sends an `{io_request, ...}` to the io-server
 //! and traps for the reply; the io-server writes the bytes to the OS stdout fd
 //! and replies. At `+S 1` (the historical default) the single boot pump runs
@@ -16,38 +14,26 @@
 //! published and every scheduler winds toward `HaltRequested` at its next
 //! quiescence. If the io-server's scheduler reaches quiescence with the
 //! producer's `{io_request}` still in flight on the cross-scheduler inbox (not
-//! yet folded into the io-server's mailbox), the halt surfaces BEFORE the
-//! io-server runs its write -- the output is LOST. Empirically this lost the
-//! ENTIRE scripted output ~half the time at `+S 8`.
-//!
-//! This is a standalone correctness bug for anyone running `dreamvm +S N -eval`
-//! today, and the hard prerequisite to flipping the default scheduler count to
-//! N=CPU (keystone chunk 6, reverted because of exactly this race).
-//!
-//! ## What this asserts
+//! yet folded into the io-server's mailbox), the halt can surface before the
+//! io-server runs its write, losing the output.
 //!
 //! The same `-eval` payload, run many times at `+S 1`, `+S 4`, and `+S 8`,
-//! reaches stdout IN FULL on EVERY iteration. The payload is printed via
+//! reaches stdout in full on every iteration. The payload is printed via
 //! `io:format/2` to `standard_io` -- the real io-server round-trip the failing
 //! suites (mnesia / qlc / escript diffs) depend on -- so a drained run proves
 //! the io-server flushed before exit.
 //!
-//! The multi-iteration loop is the non-vacuous teeth: a single run at `+S 8`
-//! passes by luck often enough that one shot would flake green even on the
-//! buggy build. Many iterations make the race fire reliably.
+//! A single run may miss this race, so each scheduler count is repeated.
 
 use std::path::PathBuf;
 use std::process::Command;
 
-/// The payload printed by the eval driver. Distinctive so a partial / racing
+/// The payload printed by the eval driver. Distinctive so a partial or racing
 /// write is unambiguous in the assertion message.
-const PAYLOAD: &str = "KEYSTONE_KA5_DRAIN_PAYLOAD_0123456789";
+const PAYLOAD: &str = "DREAM_STDOUT_DRAIN_PAYLOAD_0123456789";
 
-/// Iterations per scheduler count. The race is intermittent (~50% loss at
-/// `+S 4`/`+S 8` on the buggy build), so a healthy margin of repeats catches
-/// it without making the test slow (each run is a sub-second VM boot). At
-/// ~50% per-run loss, 15 clean iterations leave a buggy build a ~0.5^15
-/// (~30 ppm) chance of passing -- non-vacuous teeth.
+/// Iterations per scheduler count. Repeats exercise the timing-sensitive
+/// cross-worker path without making the test prohibitively slow.
 const ITERATIONS: usize = 15;
 
 fn dream_bin() -> PathBuf {

@@ -1,77 +1,23 @@
 #!/usr/bin/env bash
 #
-# perf-throughput.sh -- DREAM-vs-C-BEAM wall-clock oracle.
+# perf-throughput.sh -- compare DREAM and the pinned C BEAM on identical work.
 #
-# WHAT THIS IS
-#   The throughput-comparison harness named in
-#   `docs/stewardship/performance-bar.md`. It runs identical Erlang
-#   workloads on BOTH DREAM (the `dream run` headless path) and the
-#   mise-pinned C BEAM `erl` (OTP 29.0.1), measures wall-clock time per
-#   workload, and prints the ratio (DREAM / C-BEAM) so the v0.6 perf bar
-#   -- "no workload more than 1.5x slower than C BEAM" -- can be
-#   ADJUDICATED rather than asserted.
+# This is a manual release measurement, not a CI gate. It builds DREAM in
+# release mode, runs the same committed `.beam` fixtures on DREAM and OTP, and
+# reports the median DREAM/OTP compute ratio. See
+# `docs/stewardship/performance-bar.md` for how to interpret the result and
+# `docs/perf/status.md` for the maintained baseline.
 #
-#   This is a manual measurement tool (sibling to the per-crate criterion
-#   benches). It is deliberately NOT part of `just preflight` / CI: it
-#   spawns a release build + an external OTP toolchain and takes tens of
-#   seconds. Run it in a release-readiness walk, or whenever the perf-bar
-#   question ("is DREAM within 1.5x C BEAM?") needs a fresh answer.
+# The two sides exclude startup differently. OTP measures the workload inside
+# the VM with `erlang:monotonic_time/1`; DREAM subtracts a measured empty-run
+# floor from process wall time. Raw process times remain in the report so cold
+# startup is visible without being mistaken for throughput. Each workload gets
+# a discarded warm-up and `REPS` measured runs.
 #
-# METHODOLOGY (honesty matters -- see performance-bar.md "Honesty")
-#   * SAME INPUT: both VMs load the SAME committed `.beam` fixture from
-#     `crates/dreamvm-test-fixtures/fixtures/` and call the SAME MFA with
-#     the SAME arguments. No per-VM tuning, no input special-casing.
-#   * BUILD MODE: DREAM is a RELEASE build (`cargo build --release -p
-#     dreamvm-cli`); `erl` is the mise-pinned OTP 29.0.1 default build.
-#     Both are optimized, matching the criterion-style noise discipline.
-#   * WALL-CLOCK: full process wall time (fork -> exit), captured with
-#     `date +%s%N` (nanoseconds) around each invocation.
+# The harness also compares results before reporting performance. A behavioral
+# difference fails the run instead of producing a misleading ratio.
 #
-#   * THE STARTUP-FLOOR PROBLEM (this is the crux -- read it).
-#     A from-process wall-clock includes VM start-up. DREAM's `dream run`
-#     boots in ~4ms; C BEAM's `erl` boots the whole OTP runtime in ~120ms.
-#     If we compared raw wall-clock, a workload whose actual compute is a
-#     few ms would show C BEAM "losing" purely because its boot is slower
-#     -- which says nothing about THROUGHPUT, the thing the perf bar is
-#     about. So the harness measures each VM's start-up FLOOR once (a
-#     trivial run) and reports STARTUP-SUBTRACTED COMPUTE time. THE BAR
-#     VERDICT IS ON THE COMPUTE RATIO, not the raw wall-clock ratio. Raw
-#     wall-clock is shown too (it is the honest "cold operator run" number)
-#     but it is explicitly NOT the bar.
-#   * TIMING ASYMMETRY (erl in-process, DREAM wall-minus-floor).
-#     C BEAM is fast enough that for the lighter workloads its compute
-#     lands BELOW the ~few-ms measurement noise of a from-process timer
-#     (OTP boot dominates). For those rows, wall-clock minus floor yields
-#     near-zero or noise, making the ratio a LOWER BOUND -- the "[C-floor]"
-#     caveat of the original harness.
-#
-#     Fix: erl workload runners now bracket ONLY the workload call with
-#     erlang:monotonic_time(microsecond) IN-PROCESS, printing both the
-#     result (for the correctness diff) and the measured compute time.
-#     OTP boot is excluded entirely -- no floor subtraction needed on the
-#     erl side. Microsecond resolution is more than sufficient for even the
-#     fastest workload (~1-2 ms observed on this host).
-#
-#     DREAM's compute is large enough (well above its own ~4ms floor) that
-#     wall-minus-floor is already accurate for the DREAM side. DREAM
-#     continues to use the wall-clock-minus-floor method. This asymmetry
-#     is deliberate: both sides report real COMPUTE time, and the ratio
-#     is exact (not a lower bound) for all workloads. The [C-floor] caveat
-#     no longer applies.
-#
-#   * NOISE CONTROL: one warm-up run (discarded) per workload per VM,
-#     then REPS timed runs; the harness reports the MEDIAN. Median, not
-#     mean, to shrug off the occasional scheduler hiccup on a shared box.
-#   * CORRECTNESS GUARD: the harness compares DREAM's stdout result
-#     against erl's for each workload. A MISMATCH is a loud FAIL (a found
-#     correctness bug is more valuable than a perf number) -- it does NOT
-#     get papered over with a ratio.
-#     erl runners emit two lines: "result: <val>" and "compute_us: <N>".
-#     The harness extracts these separately; the correctness diff uses the
-#     result value, the timing uses the compute_us value.
-#
-# COVERAGE (which workloads run on DREAM headless TODAY)
-#   Covered (run cleanly via `dream run` single-shot + on `erl`):
+# Covered workloads, run through non-interactive `dream run` and pinned `erl`:
 #     * ring     -- process spawn + send + receive (ring of N procs).
 #     * sieve    -- compute-bound list sieve of Eratosthenes.
 #     * factorial-- function-call / recursion / bignum hot path.
@@ -89,8 +35,8 @@
 #     * mutual    -- rec_mutual:mf/1, fib-like MUTUAL (SCC) recursion (S3d).
 #     * tailchain -- jit_tailchain:run/1, a 2-function mutual TAIL cycle (native tail-cycle SCC).
 #     * callext   -- jit_callext_a:run/2, cross-module call_ext per iteration (S7).
-#       The last three are the v0.7 JIT call-path levers -- the OTP-ratio
-#       companions to the criterion JIT-vs-interp A/B in
+#       The last three are JIT call-path probes and accompany the Criterion
+#       JIT-vs-interpreter comparison in
 #       crates/dreamvm/benches/jit_call_paths.rs. See
 #       docs/perf/quiet-host-measurement.md for the full measurement runbook.
 #
@@ -236,14 +182,11 @@ SIEVE_N=16000                  # O(N^2)-ish list sieve; DREAM-heavy. The
 FACT_BIG=50000                 # fact(50000): a long bignum-multiply chain
 FIB_N=35                       # fib(35)=9227465; fixnum, no bignum; clears DREAM's 4ms floor
 GENSERVER_N=10000              # 10,000 ping-pong rounds; clears DREAM's ~4ms floor
-# v0.7 JIT call-path levers (companions to the criterion A/B in
+# JIT call-path probes (companions to the Criterion comparison in
 # crates/dreamvm/benches/jit_call_paths.rs; see docs/perf/quiet-host-measurement.md).
 MUTUAL_N=32                    # rec_mutual:mf(32)=2178309; fib-like MUTUAL (SCC) recursion (S3d)
 TAILCHAIN_N=100000000          # jit_tailchain:run/1; 2-function mutual TAIL cycle (native tail-cycle SCC).
-                               # Resized 5M -> 100M (2026-07-10): at 5M DREAM's raw wall fell TO the
-                               # startup floor (D-cmp clamped to 0, a degenerate ratio). 100M matches
-                               # the perf-counters.sh row sizing and puts DREAM compute well above
-                               # floor jitter on both VMs.
+                               # Large enough to keep DREAM compute above startup-floor jitter.
 CALLEXT_N=5000000              # jit_callext_a:run/2; cross-module call_ext per iteration (S7)
 CALLEXT_BIF_N=5000000          # callext_bif_loop:run/2; BIF call_ext (erlang:++/2) per iteration
 
