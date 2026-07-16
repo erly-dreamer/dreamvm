@@ -157,6 +157,81 @@ async fn start_badrpc_surfaces_as_badrpc() {
 }
 
 // ---------------------------------------------------------------------------
+// pause/* -- same integer-count shape as start/*
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pause_small_integer_reply_returns_count() {
+    let live = build_live(vec![Term::SmallInteger(42)]);
+    let result = live.pause(&CprofScope::All).await;
+    assert!(matches!(result, Ok(42)), "expected Ok(42), got {result:?}");
+}
+
+#[tokio::test]
+async fn pause_atom_reply_is_unexpected() {
+    let live = build_live(vec![atom_term("error")]);
+    let err = live.pause(&CprofScope::All).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::UnexpectedReply {
+                call: "cprof:pause/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn pause_module_scope_label_is_pause_arity_1() {
+    // A Module-scoped pause maps to cprof:pause/1; the error label must
+    // carry that arity.
+    let live = build_live(vec![atom_term("error")]);
+    let err = live
+        .pause(&CprofScope::Module(Atom::known("lists")))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::UnexpectedReply {
+                call: "cprof:pause/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for cprof:pause/1, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn pause_badrpc_surfaces_as_badrpc() {
+    let live = build_live(vec![badrpc(atom_term("nonode@nohost"))]);
+    let err = live.pause(&CprofScope::All).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofTokioClientError::BadRpc {
+                call: "cprof:pause/0",
+                ..
+            }
+        ),
+        "expected BadRpc, got {err:?}"
+    );
+}
+
+/// A pause envelope targets the `cprof:pause` BIF on the wire.
+#[tokio::test]
+async fn pause_targets_cprof_pause_on_the_wire() {
+    let (live, sent) = build_live_with_sent(vec![Term::SmallInteger(0)]);
+    live.pause(&CprofScope::All).await.expect("pause");
+    let msgs = sent.lock().unwrap();
+    assert_eq!(msgs.len(), 1, "one envelope should be sent");
+    let (m, f) = extract_call_target(&msgs[0]);
+    assert_eq!((m.as_str(), f.as_str()), ("cprof", "pause"));
+}
+
+// ---------------------------------------------------------------------------
 // stop/0 and restart/0
 // ---------------------------------------------------------------------------
 

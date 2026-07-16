@@ -1,8 +1,9 @@
 //! Blocking client for OTP's call-count profiler (`cprof`).
 //!
 //! Connects to a BEAM node over the Erlang distribution protocol and
-//! drives `cprof:start/*`, `cprof:analyse/*`, `cprof:stop/0`, and
-//! `cprof:restart/0` with typed results. Owns the dist connection; each
+//! drives `cprof:start/*`, `cprof:pause/*`, `cprof:analyse/*`,
+//! `cprof:stop/0`, and `cprof:restart/0` with typed results. Owns the
+//! dist connection; each
 //! method is a synchronous round-trip.
 //!
 //! ## Quick start
@@ -70,10 +71,10 @@
 //!   [`CprofClient::with_adapter`] (pre-existing transport).
 //! - [`CprofClient::sample`] - ergonomic one-shot measurement window
 //!   (start, sleep on the remote, analyse, stop).
-//! - [`CprofClient::start`] / [`CprofClient::analyse`] /
-//!   [`CprofClient::analyse_module`] / [`CprofClient::stop`] /
-//!   [`CprofClient::restart`] - fine-grained controls for multi-step
-//!   passes.
+//! - [`CprofClient::start`] / [`CprofClient::pause`] /
+//!   [`CprofClient::analyse`] / [`CprofClient::analyse_module`] /
+//!   [`CprofClient::stop`] / [`CprofClient::restart`] - fine-grained
+//!   controls for multi-step passes.
 //! - [`CprofScope`] - the argument vocabulary for `cprof:start/*`.
 //! - `close` / `set_rpc_timeout` / `rpc_timeout` - connection and
 //!   timeout control.
@@ -126,7 +127,8 @@ pub mod _internals {
     pub use crate::client::{duration_to_ms, sample_sleep_timeout};
     pub use crate::wire::{
         RpcEnvelope, encode_analyse0_call, encode_analyse1_call, encode_analyse2_call,
-        encode_restart_call, encode_sleep_call, encode_start_call, encode_stop_call,
+        encode_pause_call, encode_restart_call, encode_sleep_call, encode_start_call,
+        encode_stop_call,
     };
     pub use erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
 }

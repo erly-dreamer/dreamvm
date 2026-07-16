@@ -8,8 +8,8 @@
 //! erly-cprof-blocking). Wire-format oracle lives in erly-cprof / erly-etf.
 
 use erly_cprof_blocking::_internals::{
-    encode_analyse0_call, encode_analyse1_call, encode_analyse2_call, encode_restart_call,
-    encode_sleep_call, encode_start_call, encode_stop_call,
+    encode_analyse0_call, encode_analyse1_call, encode_analyse2_call, encode_pause_call,
+    encode_restart_call, encode_sleep_call, encode_start_call, encode_stop_call,
 };
 use erly_cprof_blocking::CprofScope;
 use erly_etf::Term;
@@ -153,6 +153,109 @@ fn start_on_load_encodes_cprof_start_with_singleton_on_load_tuple() {
     assert_eq!(env.module.as_str(), "cprof");
     assert_eq!(env.function.as_str(), "start");
     assert_eq!(env.label, "cprof:start/1");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 1, "arg list must have one element");
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            match &elements[0] {
+                Term::Tuple(fields) => {
+                    assert_eq!(fields.len(), 1, "arg must be a 1-tuple");
+                    assert_eq!(fields[0], atom_term("on_load"));
+                }
+                other => panic!("expected 1-tuple {{on_load}}, got {other:?}"),
+            }
+        }
+        other => panic!("expected List arg, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pause/* -- shares CprofScope's arity mapping with start/*
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pause_all_encodes_cprof_pause_no_args() {
+    let env = encode_pause_call(&CprofScope::All).unwrap();
+    assert_eq!(env.module.as_str(), "cprof");
+    assert_eq!(env.function.as_str(), "pause");
+    assert_eq!(env.args, Term::Nil, "pause/0 args must be Nil");
+    assert_eq!(env.label, "cprof:pause/0");
+}
+
+#[test]
+fn pause_module_encodes_single_atom_arg() {
+    let m = Atom::known("lists");
+    let env = encode_pause_call(&CprofScope::Module(m.clone())).unwrap();
+    assert_eq!(env.module.as_str(), "cprof");
+    assert_eq!(env.function.as_str(), "pause");
+    assert_eq!(env.label, "cprof:pause/1");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 1);
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            assert_eq!(elements[0], Term::Atom(m));
+        }
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+#[test]
+fn pause_function_encodes_two_atom_args() {
+    let m = Atom::known("lists");
+    let f = Atom::known("sort");
+    let env = encode_pause_call(&CprofScope::Function(m.clone(), f.clone())).unwrap();
+    assert_eq!(env.label, "cprof:pause/2");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 2);
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            assert_eq!(elements[0], Term::Atom(m));
+            assert_eq!(elements[1], Term::Atom(f));
+        }
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+#[test]
+fn pause_mfa_encodes_module_function_arity() {
+    let m = Atom::known("lists");
+    let f = Atom::known("sort");
+    let env = encode_pause_call(&CprofScope::Mfa(m.clone(), f.clone(), 1)).unwrap();
+    assert_eq!(env.label, "cprof:pause/3");
+    match &env.args {
+        Term::List { elements, tail } => {
+            assert_eq!(elements.len(), 3);
+            assert!(matches!(tail.as_ref(), Term::Nil));
+            assert_eq!(elements[0], Term::Atom(m));
+            assert_eq!(elements[1], Term::Atom(f));
+            assert_eq!(elements[2], Term::SmallInteger(1));
+        }
+        other => panic!("expected List, got {other:?}"),
+    }
+}
+
+#[test]
+fn pause_mfa_arity_over_255_returns_typed_error() {
+    // `cprof:pause/3` wire arity is a `SMALL_INTEGER` (0..=255), identical
+    // to `start/3`; values beyond 255 surface a typed
+    // `WireEncodeError::ArityOutOfRange` instead of truncating via `as u8`.
+    use erly_cprof_blocking::WireEncodeError;
+    let err = encode_pause_call(&CprofScope::Mfa(Atom::known("m"), Atom::known("f"), 256))
+        .expect_err("arity 256 must error");
+    assert_eq!(err, WireEncodeError::ArityOutOfRange { arity: 256 });
+}
+
+/// `CprofScope::OnLoad` encodes `cprof:pause({on_load})`.
+///
+/// OTP `cprof.erl:268-269`: `pause({FuncSpec}) -> tr(FuncSpec, pause)`.
+/// The call is `cprof:pause/1` with the singleton tuple `{on_load}` as the
+/// argument. On the RPC wire that becomes an arg list `[{on_load}]`.
+#[test]
+fn pause_on_load_encodes_cprof_pause_with_singleton_on_load_tuple() {
+    let env = encode_pause_call(&CprofScope::OnLoad).unwrap();
+    assert_eq!(env.module.as_str(), "cprof");
+    assert_eq!(env.function.as_str(), "pause");
+    assert_eq!(env.label, "cprof:pause/1");
     match &env.args {
         Term::List { elements, tail } => {
             assert_eq!(elements.len(), 1, "arg list must have one element");

@@ -65,7 +65,8 @@
 //! - [`CprofTokioClient::sample`] - one-shot measurement window: start,
 //!   remote sleep, analyse, stop.
 //! - Fine-grained controls (all `async`): [`CprofTokioClient::start`],
-//!   [`CprofTokioClient::analyse`], [`CprofTokioClient::analyse_limit`],
+//!   [`CprofTokioClient::pause`], [`CprofTokioClient::analyse`],
+//!   [`CprofTokioClient::analyse_limit`],
 //!   [`CprofTokioClient::analyse_module`], [`CprofTokioClient::stop`],
 //!   [`CprofTokioClient::restart`].
 //! - `close` - async shutdown.

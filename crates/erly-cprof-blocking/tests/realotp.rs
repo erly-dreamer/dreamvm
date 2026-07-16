@@ -136,3 +136,40 @@ fn restart_does_not_error() {
 
     live.close();
 }
+
+/// pause() does not error and returns the same matched-function count as
+/// start(). Pausing freezes counters in place (unlike restart, which
+/// zeroes them, and stop, which removes breakpoints), so a subsequent
+/// analyse still returns the accumulated counts.
+#[test]
+fn pause_does_not_error() {
+    let fixture = match OtpFixture::start(&OtpNodeSpec::new("cproflivetest4")) {
+        Some(f) => f,
+        None => return,
+    };
+
+    let mut live = connect_to_fixture(&fixture);
+
+    let start_count = live.start(&CprofScope::All).expect("start");
+    assert!(
+        start_count > 0,
+        "expected at least one instrumented function on a loaded OTP node"
+    );
+
+    // pause returns the same matched-function count as start for the same
+    // scope (cprof.erl `pause/3` "the same as start/* would have returned").
+    let pause_count = live.pause(&CprofScope::All).expect("pause");
+    eprintln!("pause: {pause_count} functions matched");
+    assert_eq!(
+        pause_count, start_count,
+        "pause(All) count must match start(All) count for the same scope"
+    );
+
+    // Counters survive a pause, so analyse still returns data.
+    let after = live.analyse().expect("analyse after pause");
+    eprintln!("after pause: total={}", after.total_call_count());
+
+    live.stop().expect("stop");
+
+    live.close();
+}

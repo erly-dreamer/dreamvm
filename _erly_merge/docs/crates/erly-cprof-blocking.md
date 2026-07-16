@@ -6,7 +6,8 @@ Layer: 5 (depends on `erly-symbols`, `erly-etf`,
 `erly-cprof`, `erly-rpc`, `erly-erldist-blocking`)
 Peer-OTP: 19.0+ (cprof is a long-standing OTP tool; the module-
 level `since` annotation is absent in cprof.erl but the BIF surface
-wrapped here -- `start/*`, `stop/*`, `restart/*`, `analyse/*` -- has
+wrapped here -- `start/*`, `pause/*`, `stop/*`, `restart/*`,
+`analyse/*` -- has
 been stable since at least OTP 19; default range per
 `docs/stewardship/peer-otp-range.md`)
 
@@ -16,14 +17,14 @@ A typed blocking wrapper over OTP's call-count profiling API. A tool
 builder calls `CprofClient::sample(scope, duration)` to run a
 controlled measurement window -- start breakpoints, sleep remotely,
 analyse, stop -- and get back a `CprofAnalysis` value. Alternatively
-the fine-grained controls (`start`, `analyse`, `stop`, `restart`)
-are available for longer profiling passes.
+the fine-grained controls (`start`, `pause`, `analyse`, `stop`,
+`restart`) are available for longer profiling passes.
 
 The component pieces already exist in the toolbox:
 
 - `erly-rpc` builds `rpc:call` envelopes targeting
-  `cprof:start/*`, `cprof:analyse/*`, `cprof:stop/0`, and
-  `cprof:restart/0`.
+  `cprof:start/*`, `cprof:pause/*`, `cprof:analyse/*`,
+  `cprof:stop/0`, and `cprof:restart/0`.
 - `erly-erldist-blocking` carries those envelopes over
   distribution.
 - `erly-cprof` decodes the `analyse/*` reply ETF term into
@@ -60,6 +61,11 @@ References:
   - `stop/0` (line 133): removes all breakpoints.
   - `restart/0` (line 187): zeroes counters without removing
     breakpoints.
+  - `pause/0` (line 249): all modules + on_load; freezes counters.
+  - `pause/1` (line 266): single module atom, MFA tuple, or
+    trace-pattern spec.
+  - `pause/2` (line 278): module + function atoms.
+  - `pause/3` (line 296): module + function + arity.
   - `analyse/0` (line 310): delegates to `analyse(1)`.
   - `analyse/1` (line 333): all modules, configurable limit.
   - `analyse/2` (line 373): single module, configurable limit.
@@ -77,13 +83,13 @@ Tool builders reach for this crate when they need:
 
 ## Scope
 
-A single connection type with six BIF wrapper methods covering
-nine OTP BIF arities (`start` collapses four `start/*` arities
-into one method via `CprofScope`; `analyse`, `analyse_limit`, and
-`analyse_module` cover the three `analyse/*` arities; `stop` and
-`restart` map onto the single-arity BIFs `stop/0` and `restart/0`),
-a `CprofScope` enum, one `sample` sugar method, and a typed
-error.
+A single connection type with seven BIF wrapper methods covering
+thirteen OTP BIF arities (`start` and `pause` each collapse four
+`start/*` / `pause/*` arities into one method via `CprofScope`;
+`analyse`, `analyse_limit`, and `analyse_module` cover the three
+`analyse/*` arities; `stop` and `restart` map onto the single-
+arity BIFs `stop/0` and `restart/0`), a `CprofScope` enum, one
+`sample` sugar method, and a typed error.
 
 ### Crate-wide shape
 
@@ -132,6 +138,7 @@ impl<A: Adapter> CprofClient<A> {
 
     // Fine-grained controls.
     pub fn start(&mut self, scope: &CprofScope) -> Result<u64, CprofClientError>;
+    pub fn pause(&mut self, scope: &CprofScope) -> Result<u64, CprofClientError>;
     pub fn analyse(&mut self) -> Result<CprofAnalysis, CprofClientError>;
     pub fn analyse_limit(&mut self, limit: u32) -> Result<CprofAnalysis, CprofClientError>;
     pub fn analyse_module(
@@ -250,11 +257,14 @@ pub enum CprofClientError {
      inspect the `stop` result. The trade-off is documented in
      `docs/by-design.md` under "Why do `-live` `sample()` wrappers
      silently discard cleanup errors?".
-2. **`start`/`stop`/`restart` return counts, not unit.** The OTP
-   BIFs return the number of matching instrumented functions as a
-   non-negative integer. This count is surfaced as `u64` so
-   callers can confirm scope (e.g. `start(Module(m)) == 0` means
-   `m` has no BEAM functions to instrument).
+2. **`start`/`pause`/`stop`/`restart` return counts, not unit.**
+   The OTP BIFs return the number of matching instrumented
+   functions as a non-negative integer. `pause` returns the same
+   count `start` would for the same scope (cprof.erl `pause/3`:
+   "the same as `start/*` with the same arguments would have
+   returned"). This count is surfaced as `u64` so callers can
+   confirm scope (e.g. `start(Module(m)) == 0` means `m` has no
+   BEAM functions to instrument).
 3. **`analyse/*` passes the reply verbatim to `erly_cprof::parse_term`.**
    No defensive coercion. `UnexpectedReply` fires for non-tuple
    shapes; `Decode` fires for tuple shapes that fail parse.
@@ -278,14 +288,6 @@ pub enum CprofClientError {
 
 ### Known gaps (in-domain, not yet implemented)
 
-- **`cprof:pause/*` wrappers.** `pause/0,1,2,3`
-  (cprof.erl:249-297) suspend counting at the current count,
-  preserving both breakpoints and accumulated counts. This is
-  distinct from `restart` (which zeroes counters) and `stop`
-  (which removes breakpoints). A tool builder wanting to freeze
-  counts at a point, read them via `analyse`, then resume would
-  reach for `pause`. No engineering blocker; the gap is in
-  tension with the `Status: ready` claim.
 - **Scoped `stop` / `restart` wrappers.** `stop/1,2,3` and
   `restart/1,2,3` (cprof.erl:150-181, 205-237) mirror the
   `start/*` arity table. The crate supports scoped `start` via
@@ -323,10 +325,11 @@ pub enum CprofClientError {
 
 ## Definition of done for v0.1
 
-- `CprofClient::connect`, `CprofClient::start`, `CprofClient::analyse`,
-  `CprofClient::analyse_limit`, `CprofClient::analyse_module`,
-  `CprofClient::stop`, `CprofClient::restart`, `CprofClient::sample`,
-  `CprofClient::peer`, `CprofClient::close` implemented as documented.
+- `CprofClient::connect`, `CprofClient::start`, `CprofClient::pause`,
+  `CprofClient::analyse`, `CprofClient::analyse_limit`,
+  `CprofClient::analyse_module`, `CprofClient::stop`,
+  `CprofClient::restart`, `CprofClient::sample`, `CprofClient::peer`,
+  `CprofClient::close` implemented as documented.
 - `CprofScope` enum with `All`, `OnLoad`, `Module`, `Function`, `Mfa` variants.
 - `CprofClientError` defined with all listed variants.
 - `From<CprofError>` and `From<SpawnNotNegotiated>` implemented.
@@ -335,9 +338,10 @@ pub enum CprofClientError {
 - Unit tests:
   - `tests/wire_encoding.rs`: argument encoding for all envelope
     encoders (start/0 All; start/1 OnLoad singleton-tuple; start/1
-    Module; start/2 Function; start/3 Mfa; stop; restart;
-    analyse/0,1,2; sleep). Small/Integer boundary verified for limit
-    and sleep args.
+    Module; start/2 Function; start/3 Mfa; pause/0,1,2,3 mirroring
+    start's arity table including OnLoad singleton-tuple and the
+    arity-over-255 typed error; stop; restart; analyse/0,1,2;
+    sleep). Small/Integer boundary verified for limit and sleep args.
   - `tests/lifecycle.rs`: mock-adapter sequencing: start/analyse/stop
     records three envelopes; sample records four (start, sleep,
     analyse, stop); drop sends nothing; decode error leaves connection
@@ -346,8 +350,9 @@ pub enum CprofClientError {
     envelope; RpcTimeout on start step still attempts cleanup stop;
     Adapter after start send attempts cleanup stop; NodeDown on sleep
     does not run analyse.
-  - `tests/reply_unwrapping.rs`: start/stop/restart integer/atom paths;
-    analyse all-form/mod-form; analyse non-tuple/malformed-tuple;
+  - `tests/reply_unwrapping.rs`: start/pause/stop/restart integer/atom
+    paths; pause scope-label (pause/0 vs pause/1) and badrpc; analyse
+    all-form/mod-form; analyse non-tuple/malformed-tuple;
     analyse_limit/analyse_module happy paths; sample happy flow;
     zero-duration InvalidWindow; start/sleep badrpc cleanup;
     decode-then-start sequence.
@@ -355,7 +360,8 @@ pub enum CprofClientError {
 - Real-OTP integration tests (`tests/realotp.rs`, `OtpFixture`
   self-skip when `epmd` / `erl` are absent):
   sample(All, 50ms) -> non-empty analysis; start/analyse/stop
-  sequence; restart zeroes counters.
+  sequence; restart zeroes counters; pause returns the same count
+  as start and leaves counters readable via analyse.
 - All five preflight gates green.
 - Roadmap row updated to `ready (v0.1)`.
 
@@ -363,8 +369,9 @@ pub enum CprofClientError {
 
 The remote node is a BEAM the user has chosen to connect to,
 authenticated via cookie at the dist layer. Same-access caveat
-applies. `analyse/*` is read-only. `start` / `restart` / `stop`
-set or remove system-wide call-count breakpoints -- the same
+applies. `analyse/*` is read-only. `start` / `pause` / `restart` /
+`stop` set, freeze, or remove system-wide call-count breakpoints --
+the same
 operations available to any process on the BEAM. No `system_flag`
 poking; no clearing of unrelated profilers.
 

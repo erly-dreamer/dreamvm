@@ -14,14 +14,14 @@ use erly_symbols::NodeName;
 use crate::error::CprofClientError;
 use crate::scope::CprofScope;
 use crate::wire::{
-    encode_analyse0_call, encode_analyse1_call, encode_analyse2_call, encode_restart_call,
-    encode_sleep_call, encode_start_call, encode_stop_call,
+    encode_analyse0_call, encode_analyse1_call, encode_analyse2_call, encode_pause_call,
+    encode_restart_call, encode_sleep_call, encode_start_call, encode_stop_call,
 };
 use erly_symbols::Atom;
 
 /// A live connection to a remote BEAM node for call-count profiling via
-/// `cprof:start/*`, `cprof:analyse/*`, `cprof:stop/0`, and
-/// `cprof:restart/0`.
+/// `cprof:start/*`, `cprof:pause/*`, `cprof:analyse/*`, `cprof:stop/0`,
+/// and `cprof:restart/0`.
 ///
 /// A thin newtype over the shared [`BlockingClient`] (which owns the adapter,
 /// the RPC correlation state machine, and the per-call timeout); this type
@@ -189,6 +189,39 @@ impl<A: Adapter> CprofClient<A> {
     pub fn restart(&mut self) -> Result<u64, CprofClientError> {
         let reply = self.0.run_rpc(encode_restart_call())?;
         extract_count(reply, "cprof:restart/0")
+    }
+
+    /// Pause call-count counters via `cprof:pause/*`.
+    ///
+    /// Freezes the counters for matching functions at their current value
+    /// without removing the breakpoints, so `analyse` can read a stable
+    /// snapshot while the rest of the BEAM keeps running. This is distinct
+    /// from [`stop`] (which removes breakpoints entirely) and [`restart`]
+    /// (which zeroes running counters). Resume from a pause with
+    /// [`restart`] (zero and run) or a fresh [`start`] on the same scope.
+    ///
+    /// The scope maps to the appropriate arity, exactly as [`start`]:
+    /// - `All`              -> `cprof:pause/0`: all modules + on_load.
+    /// - `OnLoad`           -> `cprof:pause/1`: only modules loaded after this call.
+    /// - `Module(m)`        -> `cprof:pause/1`: all functions in `m`.
+    /// - `Function(m, f)`   -> `cprof:pause/2`: all arities of `m:f`.
+    /// - `Mfa(m, f, a)`     -> `cprof:pause/3`: exact `m:f/a`.
+    ///
+    /// Returns the number of matching functions that can have call-count
+    /// breakpoints (same semantics as OTP's return value, identical to the
+    /// count `start/*` returns for the same scope).
+    ///
+    /// Reference: `cprof.erl` `pause/0` (line 249), `pause/1` (line 266),
+    /// `pause/2` (line 278), `pause/3` (line 296).
+    ///
+    /// [`start`]: CprofClient::start
+    /// [`stop`]: CprofClient::stop
+    /// [`restart`]: CprofClient::restart
+    pub fn pause(&mut self, scope: &CprofScope) -> Result<u64, CprofClientError> {
+        let env = encode_pause_call(scope)?;
+        let label = env.label;
+        let reply = self.0.run_rpc(env)?;
+        extract_count(reply, label)
     }
 
     // -------------------------------------------------------------------------

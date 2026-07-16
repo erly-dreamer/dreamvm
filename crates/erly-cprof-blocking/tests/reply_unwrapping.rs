@@ -180,6 +180,83 @@ fn restart_atom_reply_is_unexpected() {
 }
 
 // ---------------------------------------------------------------------------
+// pause/* reply paths -- same integer-count shape as start/*
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pause_small_integer_reply_returns_count() {
+    let (mut live, _sent) = build_live(vec![Term::SmallInteger(42)]);
+    let result = live.pause(&CprofScope::All);
+    assert!(matches!(result, Ok(42)), "expected Ok(42), got {result:?}");
+}
+
+#[test]
+fn pause_integer_reply_returns_count() {
+    let (mut live, _sent) = build_live(vec![Term::Integer(1000)]);
+    let result = live.pause(&CprofScope::Module(Atom::known("lists")));
+    assert!(
+        matches!(result, Ok(1000)),
+        "expected Ok(1000), got {result:?}"
+    );
+}
+
+#[test]
+fn pause_atom_reply_is_unexpected() {
+    let (mut live, _sent) = build_live(vec![atom_term("error")]);
+    let err = live.pause(&CprofScope::All).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::UnexpectedReply {
+                call: "cprof:pause/0",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for pause, got {err:?}"
+    );
+}
+
+#[test]
+fn pause_module_scope_label_is_pause_arity_1() {
+    // A Module-scoped pause maps to cprof:pause/1; the error label must
+    // carry that arity so callers can distinguish which call failed.
+    let (mut live, _sent) = build_live(vec![atom_term("error")]);
+    let err = live
+        .pause(&CprofScope::Module(Atom::known("lists")))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::UnexpectedReply {
+                call: "cprof:pause/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for cprof:pause/1, got {err:?}"
+    );
+}
+
+#[test]
+fn pause_badrpc_surfaces_typed_error() {
+    // {badrpc, nodedown} injected as the reply to cprof:pause/0 must
+    // surface as BadRpc, not UnexpectedReply -- pause shares start's
+    // is_badrpc detection via extract_count.
+    let reply = badrpc(atom_term("nodedown"));
+    let (mut live, _sent) = build_live(vec![reply]);
+    let err = live.pause(&CprofScope::All).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CprofClientError::BadRpc {
+                call: "cprof:pause/0",
+                ..
+            }
+        ),
+        "expected BadRpc for cprof:pause/0, got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // analyse/* reply paths
 // ---------------------------------------------------------------------------
 

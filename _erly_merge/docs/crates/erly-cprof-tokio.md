@@ -15,8 +15,8 @@ The async tokio client for OTP's call-count profiling API. A tool builder
 calls `CprofTokioClient::sample(scope, duration).await` to run a controlled
 measurement window -- start breakpoints, sleep remotely, analyse, stop --
 and get back a `CprofAnalysis` value. Alternatively, the fine-grained
-controls (`start`, `analyse`, `stop`, `restart`) are available for longer
-profiling passes.
+controls (`start`, `pause`, `analyse`, `stop`, `restart`) are available
+for longer profiling passes.
 
 The async counterpart of `erly-cprof-blocking`. Wire encoding is shared
 via `erly-cprof-blocking::_internals`; only the drive loop differs
@@ -41,7 +41,9 @@ References:
 - `~/github/erlang/otp/lib/tools/src/cprof.erl`:
   `start/0` (line 72), `start/1` (line 90), `start/2` (line 102),
   `start/3` (line 119), `stop/0` (line 133), `restart/0` (line 187),
-  `analyse/0` (line 310), `analyse/1` (line 333), `analyse/2` (line 373).
+  `pause/0` (line 249), `pause/1` (line 266), `pause/2` (line 278),
+  `pause/3` (line 296), `analyse/0` (line 310), `analyse/1` (line 333),
+  `analyse/2` (line 373).
 
 ## In scope
 
@@ -86,6 +88,7 @@ impl<A: AsyncAdapter + Send + 'static> CprofTokioClient<A> {
 
     // Fine-grained controls.
     pub async fn start(&self, scope: &CprofScope) -> Result<u64, CprofTokioClientError>;
+    pub async fn pause(&self, scope: &CprofScope) -> Result<u64, CprofTokioClientError>;
     pub async fn analyse(&self) -> Result<CprofAnalysis, CprofTokioClientError>;
     pub async fn analyse_limit(&self, limit: u32) -> Result<CprofAnalysis, CprofTokioClientError>;
     pub async fn analyse_module(
@@ -168,10 +171,13 @@ itself exits unexpectedly mid-call.
      the `stop` result. The trade-off is documented in `docs/by-design.md`
      under "Why do `-live` `sample()` wrappers silently discard cleanup
      errors?".
-2. **`start`/`stop`/`restart` return counts, not unit.** The OTP
-   BIFs return the number of matching instrumented functions as a
-   non-negative integer. This count is surfaced as `u64` so callers
-   can confirm scope (e.g. `start(Module(m)) == 0` means `m` has no
+2. **`start`/`pause`/`stop`/`restart` return counts, not unit.**
+   The OTP BIFs return the number of matching instrumented
+   functions as a non-negative integer. `pause` returns the same
+   count `start` would for the same scope (cprof.erl `pause/3`:
+   "the same as `start/*` with the same arguments would have
+   returned"). This count is surfaced as `u64` so callers can
+   confirm scope (e.g. `start(Module(m)) == 0` means `m` has no
    BEAM functions to instrument).
 3. **`analyse/*` passes the reply verbatim to `erly_cprof::parse_term`.**
    No defensive coercion. `UnexpectedReply` fires for non-tuple shapes;
@@ -199,15 +205,6 @@ itself exits unexpectedly mid-call.
 
 ### Known gaps (in-domain, not yet implemented)
 
-- **`cprof:pause/*` wrappers.** `pause/0,1,2,3`
-  (cprof.erl:249-297) suspend counting at the current count,
-  preserving both breakpoints and accumulated counts. This is
-  distinct from `restart` (which zeroes counters) and `stop`
-  (which removes breakpoints). A tool builder wanting to freeze
-  counts at a point, read them via `analyse`, then resume would
-  reach for `pause`. No engineering blocker; the gap is in
-  tension with the `Status: ready` claim. Same gap as the
-  blocking sibling.
 - **Scoped `stop` / `restart` wrappers.** `stop/1,2,3` and
   `restart/1,2,3` (cprof.erl:150-181, 205-237) mirror the
   `start/*` arity table. The crate supports scoped `start` via
@@ -262,10 +259,10 @@ itself exits unexpectedly mid-call.
 
 ## Definition of done for v0.1
 
-- `CprofTokioClient::connect`, `with_adapter`, `start`, `analyse`,
-  `analyse_limit`, `analyse_module`, `stop`, `restart`, `sample`,
-  `rpc_timeout`, `set_rpc_timeout`, `peer`, `close` implemented and
-  documented.
+- `CprofTokioClient::connect`, `with_adapter`, `start`, `pause`,
+  `analyse`, `analyse_limit`, `analyse_module`, `stop`, `restart`,
+  `sample`, `rpc_timeout`, `set_rpc_timeout`, `peer`, `close`
+  implemented and documented.
 - `CprofTokioClientError` defined with all variants listed in this doc,
   including `WireEncode`, `ZeroCreation`, and `DriverGone`.
 - `From<DriveError<E>>` implemented for `CprofTokioClientError`.
@@ -279,7 +276,9 @@ itself exits unexpectedly mid-call.
     Connect, InvalidWindow, RpcTimeout, NodeDown, spawn-negotiation,
     and wire-encode variant coverage.
   - `tests/reply_unwrapping.rs`: `start` SmallInteger / Integer /
-    atom / tuple / badrpc paths; `stop` and `restart` count paths;
+    atom / tuple / badrpc paths; `pause` count / atom / scope-label
+    (pause/0 vs pause/1) / badrpc / wire-target paths; `stop` and
+    `restart` count paths;
     `stop` atom path; `analyse`, `analyse_limit`, and
     `analyse_module` happy, BadRpc, UnexpectedReply, and Decode paths;
     BigInt count paths; decode-error connection recovery; `sample`

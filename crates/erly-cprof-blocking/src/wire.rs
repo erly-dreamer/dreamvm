@@ -11,6 +11,10 @@
 //! - `start/3`    (line 119): three args, `Mod`, `Func`, `Arity`.
 //! - `stop/0`     (line 133): no args.
 //! - `restart/0`  (line 187): no args; zero-resets running counters.
+//! - `pause/0`    (line 249): no args; pauses all modules + on_load.
+//! - `pause/1`    (line 266): one arg, `module()` atom (or `{on_load}`).
+//! - `pause/2`    (line 278): two args, `Mod :: module()`, `Func :: atom()`.
+//! - `pause/3`    (line 296): three args, `Mod`, `Func`, `Arity`.
 //! - `analyse/0`  (line 310): no args; delegates to `analyse(1)`.
 //! - `analyse/1`  (line 333): one arg, integer `Limit`.
 //! - `analyse/2`  (line 373): two args, `Mod :: module()`, `Limit`.
@@ -99,6 +103,77 @@ pub fn encode_start_call(scope: &CprofScope) -> Result<RpcEnvelope, WireEncodeEr
                     Term::SmallInteger(arity_u8),
                 ),
                 label: "cprof:start/3",
+            }
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// pause/*
+// ---------------------------------------------------------------------------
+
+/// Encode a `cprof:pause(scope)` RPC envelope.
+///
+/// `pause` shares `start`'s scope-argument shape exactly (OTP `cprof.erl`
+/// `pause/0` line 249, `pause/1` line 266, `pause/2` line 278, `pause/3`
+/// line 296): the only difference from `start` is the third argument to
+/// the internal `tr/2` (`pause` instead of `true`), which is not visible
+/// on the RPC wire. Pausing freezes counters at their current value
+/// without removing breakpoints, and returns the count of matching
+/// functions -- the same integer shape `start` returns.
+///
+/// Maps `CprofScope` to the appropriate arity:
+/// - `All`              -> `cprof:pause/0`  (no args)
+/// - `OnLoad`           -> `cprof:pause/1`  (`[{on_load}]`)
+/// - `Module(m)`        -> `cprof:pause/1`  (`[m]`)
+/// - `Function(m, f)`   -> `cprof:pause/2`  (`[m, f]`)
+/// - `Mfa(m, f, a)`     -> `cprof:pause/3`  (`[m, f, a]`)
+pub fn encode_pause_call(scope: &CprofScope) -> Result<RpcEnvelope, WireEncodeError> {
+    Ok(match scope {
+        CprofScope::All => RpcEnvelope {
+            module: Atom::known("cprof"),
+            function: Atom::known("pause"),
+            args: Term::Nil,
+            label: "cprof:pause/0",
+        },
+        // OTP `cprof.erl:268-269`: `pause({FuncSpec}) -> tr(FuncSpec, pause)`.
+        // The `{on_load}` singleton tuple is passed as-is: the arg list
+        // is `[{on_load}]`, i.e. a 1-element list whose element is a
+        // 1-tuple containing the atom `on_load`.
+        CprofScope::OnLoad => RpcEnvelope {
+            module: Atom::known("cprof"),
+            function: Atom::known("pause"),
+            args: one_arg(Term::Tuple(vec![Term::Atom(Atom::known("on_load"))])),
+            label: "cprof:pause/1",
+        },
+        CprofScope::Module(m) => RpcEnvelope {
+            module: Atom::known("cprof"),
+            function: Atom::known("pause"),
+            args: one_arg(Term::Atom(m.clone())),
+            label: "cprof:pause/1",
+        },
+        CprofScope::Function(m, f) => RpcEnvelope {
+            module: Atom::known("cprof"),
+            function: Atom::known("pause"),
+            args: two_args(Term::Atom(m.clone()), Term::Atom(f.clone())),
+            label: "cprof:pause/2",
+        },
+        CprofScope::Mfa(m, f, a) => {
+            // `cprof:pause/3` carries the arity as a `SMALL_INTEGER` on the
+            // wire (0..=255), identical to `start/3`. Fail loud rather than
+            // silently truncate via `as u8`; surfacing a typed error keeps
+            // the "wire truncates means the call is wrong" contract.
+            let arity_u8: u8 =
+                u8::try_from(*a).map_err(|_| WireEncodeError::ArityOutOfRange { arity: *a })?;
+            RpcEnvelope {
+                module: Atom::known("cprof"),
+                function: Atom::known("pause"),
+                args: three_args(
+                    Term::Atom(m.clone()),
+                    Term::Atom(f.clone()),
+                    Term::SmallInteger(arity_u8),
+                ),
+                label: "cprof:pause/3",
             }
         }
     })
