@@ -197,6 +197,12 @@ as an ordinary service message; the hosted callback never borrows or locks the
 process table itself. Combining those samples across an N-scheduler VM remains
 part of the os_mon topology work.
 
+The native `cpu_sup` service monitors each process that requests utilization
+data. Its per-caller baseline is removed on the ordinary `DOWN` message, so
+short-lived callers do not leave service state behind. Monitor establishment
+uses the same routed host-effect path as other process monitors and therefore
+preserves cross-scheduler and distribution ownership.
+
 Every adapter-side termination, including setup rollback and supervisor stop,
 uses the scheduler's owner-aware termination seam. Adapters may inspect or
 mutate a process table while running inside a child-spawn closure, but do not

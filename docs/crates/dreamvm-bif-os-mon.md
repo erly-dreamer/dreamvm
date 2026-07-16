@@ -1,273 +1,167 @@
 # dreamvm-bif-os-mon
 
-Status: metric readers and native OTP service lifecycle implemented
+Status: Linux metric readers and OTP application bridge implemented
+
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
-OTP reference: 29.0.1 (per `mise.toml`)
-Authority for all OTP-behaviour + return-shape claims:
-`~/github/erlang/otp/lib/os_mon/` (cited inline at each call site).
 
-## What this crate is
+OTP reference: the version pinned in `mise.toml`
 
-The native-Rust backend for OTP's `:os_mon` OS-facing metrics surface
-(`cpu_sup`, `memsup`, `disksup`). DREAM ships no C-NIF ABI and no
-`os_mon` port executables under `priv/bin/`, so OTP's port-based
-collection path is broken on DREAM by construction (`os_mon:open_port/2`
-resolves to a non-existent binary). Rather than emulate the C port
-programs, DREAM intercepts the public-API MFAs (`cpu_sup:avg1/0`,
-`memsup:get_system_memory_data/0`, ...) at the interpreter dispatch
-level and serves them from a native backend that reads the host `/proc`
-pseudo-files directly. The application bridge starts registered native
-`cpu_sup`, `memsup`, and `disksup` workers under OTP's `os_mon_sup`; their
-implementation lives in `dreamvm-host-runtime` so timer and send effects stay
-at the runtime layer. Public metric functions still use the interpreter
-intercept instead of becoming ordinary clients of those workers. That final
-convergence is tracked in the [Rust interop issue register](../rust-interop/known-issues.md#os_mon-public-calls-still-bypass-the-native-services).
+## Scope
 
-The current runtime contract, native-interception rationale, semantic
-constraints, and maintainer map live in `docs/design/os-mon.md`. This scope doc
-defines the crate boundary required by ADR 0005.
+This crate provides the native Linux readers and term-shaping logic behind
+DREAM's `os_mon` support. It reads `/proc` and uses `statvfs(2)` so an embedded
+DREAM runtime does not need OTP's private `cpu_sup` and `memsup` port programs
+or a host `df` command.
 
-## Why this is in scope
+The crate does not replace OTP's public `cpu_sup`, `memsup`, or `disksup`
+modules. Those modules run as ordinary BEAM bytecode and call registered
+workers through `os_mon:call/3`. The workers live in `dreamvm-host-runtime` and
+use this crate's readers. Keeping that boundary preserves OTP's supervision,
+registered-name, caching, timer, alarm, and per-caller semantics without
+reimplementing private port protocols.
 
-`phoenix_live_dashboard`'s "OS Data" page and Prometheus / PromEx VM
-exporters call `cpu_sup:avg1..15/0`, `cpu_sup:nprocs/0`,
-`cpu_sup:util/1`, `memsup:get_system_memory_data/0`, and
-`disksup:get_disk_data/0`. Without these the dashboard shows zeros and
-the VM-metrics scrape goes missing. This is the LiveDashboard / PromEx
-memory + load unblock.
+The broader behavior and maintainer map live in
+[`docs/design/os-mon.md`](../design/os-mon.md). This file defines the crate
+boundary required by ADR 0005.
 
-## Layer
+## Why DREAM needs it
 
-Layer 6. Same tier as `dreamvm-bif-crypto`, `dreamvm-bif-file`,
-`dreamvm-bif-password`. The backend reads Linux `/proc` pseudo-files
-synchronously with `std::fs` -- these are kernel-synthesised, bounded,
-fast `read(2)`s that do not block on real I/O (the same posture OTP
-itself takes: `cpu_sup.erl` reads `/proc/loadavg` inline with
-`file:open(..., [raw])`). No tokio, no `block_on`, no async runtime --
-so this crate is a pure sans-io BIF surface like its layer-6 siblings.
+Phoenix LiveDashboard, PromEx, and other monitoring tools use the familiar
+`cpu_sup`, `memsup`, and `disksup` APIs. OTP normally backs those APIs with port
+executables that DREAM does not ship. Native readers let the same BEAM code
+work in a self-contained executable while retaining the public OTP contract.
 
-Depends downward on:
+## Dependencies and layer
 
-- `dreamvm-term` (layer 4) -- `Term`, `Repr`, `ReprView`.
-- `dreamvm-error` (layer 5) -- `Exception`, `BifReturn`, `BifFn`.
-- `dreamvm-bif-traits` (layer 5) -- `BifRef`, `BifResolver`.
-- `dreamvm-bif-macro` (layer 5) -- the `#[bif]` attribute macro (ADR 0003).
-- `dreamvm-resources` (layer 5) -- typed CPU counters, sampling generation, and
-  direct-dispatch fallback state through the current-VM context.
-- `erly-symbols` + `inventory` -- required by the `#[bif]` macro expansion.
+This is a layer-6 crate. Its Linux readers use synchronous `std::fs` reads for
+small kernel-generated pseudo-files and Rustix's safe `statvfs(2)` wrapper. It
+does not depend on Tokio or a scheduler.
 
-## Public surface
+It depends downward on:
 
-### Native readers (`src/proc.rs`)
+- `dreamvm-term` for DREAM terms;
+- `dreamvm-error` for BIF results and exceptions;
+- `dreamvm-bif-traits` and `dreamvm-bif-macro` for the two application
+  callbacks;
+- `dreamvm-resources` for the current VM's monitoring configuration and the
+  standalone CPU-sampling fallback; and
+- `erly-symbols` and `inventory` for canonical identities and BIF inventory.
 
-Plain `pub` Rust over `/proc`, used by the BIF layer and available for
-direct (non-interp) consumption + unit testing against captured
-snapshots:
+## Rust surface
 
-- `read_loadavg() -> io::Result<LoadAvg>` -- parses `/proc/loadavg`.
-  `parse_loadavg(&str) -> Option<LoadAvg>` is the pure parser the
-  snapshot-deterministic tests drive. `LoadAvg { load1, load5, load15:
-  f64, runnable: u64, total: u64 }` mirrors the
-  `{Load1, Load5, Load15, PRun, PTotal}` tuple
-  `cpu_sup.erl::get_uint32_measurement/2` reads.
-- `read_meminfo() -> io::Result<MemInfo>` -- parses `/proc/meminfo`.
-  `parse_meminfo(&str) -> MemInfo` is the pure parser. `MemInfo` holds
-  the kB fields `memsup.c::get_mem_procfs` reads (total, free, buffers,
-  cached, sreclaimable, available, swap_total, swap_free), each
-  `Option<u64>` since not every field is guaranteed present.
+### Host readers
 
-### BIF surface (`src/nif.rs` + `src/dispatch.rs`)
+`src/proc.rs` contains parsers and live readers for:
 
-The intercepted public-API MFAs, authored with `#[bif]` (ADR 0003) and
-exported via `BIF_REGISTRY` / `BifTable` (the same shape as
-`dreamvm-bif-crypto` / `-password`). `BIF_REGISTRY` is merged into the
-aggregate `dreamvm-bif-erlang::BifTable` by `dreamvm::build_bif_table`.
-`OS_MON_MODULES` lists the recognised modules for the interp intercept.
+- `/proc/loadavg`, including load averages and the scheduling-entity count;
+- `/proc/meminfo`, retaining the fields used by OTP's Linux `memsup`; and
+- `/proc/stat`, including per-CPU counters used for utilization deltas.
 
-Supported metrics:
+The parsers accept strings separately from the live readers so tests can use
+fixed snapshots. Public result types such as `LoadAvg`, `MemInfo`, and
+`CpuStat` are reusable by the native service layer.
 
-- `cpu_sup:avg1/0`, `avg5/0`, `avg15/0` -> `round(LoadN * 256)`
-  (`cpu_sup.erl::sunify/1`), `LoadN` from `/proc/loadavg` fields 1-3.
-- `cpu_sup:nprocs/0` -> the `runnable/total` denominator field
-  (`cpu_sup.erl::get_uint32_measurement/2`, `{unix,linux}` clause).
-- `cpu_sup:util/0,1` -> `{Cpus, Busy, NonBusy, []}` (and the `detailed`
-  / `per_cpu` variants) computed as a delta over `/proc/stat` per-CPU
-  jiffy counters (`cpu_sup.erl::cpu_util_diff/2` + `cpu_util_rel/3`;
-  busy = user+nice_user+kernel+hard_irq+soft_irq, non_busy =
-  wait+idle+steal). `util/0` returns the bare `Busy` percentage. The
-  interpreter keeps the previous sample on the calling process, matching OTP's
-  monitored per-pid state without a separate registry. The sample follows
-  scheduler migration, drops on process exit, and resets after an `os_mon`
-  restart. Direct BIF-table calls use the current VM's typed `OsMonitorState`
-  as a compatibility fallback. The first call diffs against an empty snapshot
-  (since-boot, OTP's documented garbage first value). The
-  detailed state-list order matches OTP's prepend order exactly:
-  busy `[soft_irq, hard_irq, kernel, nice_user, user]`, non_busy
-  `[steal, idle, wait]` (`cpu_sup.erl::port_receive_cpu_util_entries`).
-  The `Cpus` field follows `util_cpus() :: 'all' | integer() |
-  [integer()]` (`cpu_sup.erl`): the bare aggregate (`util/0`, `util([])`)
-  is the atom `all`; the **detailed aggregate** (`util([detailed])`) is
-  the ascending **list of every CPU index** (`[0,1,...,N-1]`, from OTP's
-  `cpu_util_rel_det` folding `cpu = [Cpu|CpuAcc]`), NOT `all`; the
-  per-cpu forms carry the integer index. Verified against the live OTP
-  29.0.1 oracle.
-- `memsup:get_system_memory_data/0` -> the `[{atom(), bytes}]` proplist
-  per the `?EXT_MEM_MAP` mapping (`memsup.erl::init/1` +
-  `memsup.c::extended_show_mem`). Keys: `total_memory`, `free_memory`,
-  `available_memory`, `buffered_memory`, `cached_memory` (= `Cached +
-  SReclaimable`), `total_swap`, `free_swap`, `system_total_memory`. All
-  sizes in bytes (kB * 1024; `memsup.c::send` uses `pagesize = 1024`).
-- `memsup:get_memory_data/0` -> `{Total, Allocated, Worst}` where
-  `Total = MemTotal*1024`, `Allocated = (MemTotal - MemAvailable)*1024`
-  (or `- MemFree` fallback; `memsup.c::get_basic_mem`). `Worst` is the
-  `{WorstPid, Bytes}` pair for the live process holding the most memory,
-  matching OTP's `memsup.erl::get_worst_memory_user/0` ->
-  `process_info(Pid, memory)`. That scan needs the scheduler's process
-  table, which a layer-6 `#[bif]` body cannot reach, so it runs in the
-  interp intercept (`try_intercept_os_mon`): it walks the process table
-  via `Process::memory_bytes` (the same approximation
-  `process_info(Pid, memory)` uses) and hands the worst tuple to this
-  crate's `memsup_memory_data_tuple` shape builder. The bare BIF-table
-  path (no process table -- unit tests / non-daemon callers) yields
-  `Worst = undefined`.
-- `memsup:get_os_wordsize/0` -> `64` on x86_64/aarch64
-  (`memsup.erl::get_os_wordsize_with_uname/0`).
-- The memsup configuration getters and setters are native:
-  `get_check_interval/0`, `set_check_interval/1`, the system and process
-  high-watermark getter/setter pairs, and the helper-timeout getter/setter
-  pair. They use OTP's units, validation, percentage truncation, application
-  environment defaults, and pre-start no-op setter behavior. Configuration is
-  owned per VM. `memsup_system_only` is also read at application startup and
-  makes `get_memory_data/0` return `undefined` for its worst-process element.
-- `disksup:get_disk_data/0` -> `[{Id::string(), KiBTotal, Capacity}]`
-  per local mount (`disksup.erl::check_disks_solaris/2`).
-  `disksup:get_disk_info/0,1` (OTP 26+) ->
-  `[{Id, KiBTotal, KiBAvailable, Capacity}]`
-  (`disksup.erl::disk_info_solaris/1`). Sizes are KiB (1024-byte
-  blocks, `df -k`; contrast memsup's bytes); `Capacity` is the integer
-  percent used computed like GNU `df`:
-  `ceil(100 * used / (used + available))` with `used = f_blocks -
-  f_bfree`, `available = f_bavail`. Mounts come from `/proc/mounts`,
-  sizes from `statvfs(2)` via the workspace `rustix` crate (safe, no
-  `unsafe`). Network filesystem types are skipped (hung-mount safety /
-  `df -l`); `tmpfs`/`overlay`/`devtmpfs` are *kept* because real `df -l`
-  lists them, and zero-block pseudo mounts (`proc`/`sysfs`/...) drop out
-  via the `KiBTotal > 0` filter -- exactly as `df` hides zero-block
-  filesystems (verified against `df -lk -x squashfs` on the host).
-  The configuration getter/setter pairs support integer-minute and
-  `{TimeUnit, Time}` intervals, arbitrary-size integers, and OTP's rounded
-  almost-full percentage. Values initialize from the `os_mon` application
-  environment and remain isolated per VM.
+`src/disksup.rs` enumerates `/proc/mounts` and reads filesystem sizes through
+`statvfs(2)`. It reports KiB and calculates capacity with the same
+reserved-block-aware formula as `df`:
 
-Application startup:
+```text
+used = blocks - free
+capacity = ceil(100 * used / (used + available))
+```
+
+Known network filesystems and `squashfs` are skipped. Local filesystems with a
+non-zero block count are retained.
+
+### Metric shaping
+
+`src/nif.rs` and `src/util.rs` contain the helpers used by the registered
+workers:
+
+- load averages are returned as `round(Load * 256)`, matching
+  `cpu_sup:sunify/1`;
+- utilization supports aggregate, `detailed`, `per_cpu`, and combined forms;
+- memory values from `/proc/meminfo` are converted from KiB to bytes and shaped
+  as OTP proplists or `{Total, Allocated, Worst}`;
+- disk data uses OTP's string, KiB, and integer-percentage shapes; and
+- configuration parsing preserves OTP units and validation.
+
+The first utilization sample is measured since boot, matching OTP's documented
+priming behavior. Runtime caller ownership does not live here: the native
+`cpu_sup` worker keeps one previous sample per monitored caller and removes it
+on `DOWN`.
+
+### Native BIF callbacks
+
+Only two MFAs are registered by this crate:
 
 - `os_mon:init/1` returns OTP's `{one_for_one, 4, 3600}` supervisor flags and
-  native child specs for the enabled `disksup`, `memsup`, and `cpu_sup`
-  workers. This is the
-  supervisor callback `os_mon:start/2` invokes via
-  `supervisor:start_link({local, os_mon_sup}, os_mon, [])`. Unmodified,
-  `os_mon.erl::init/1` returns child specs for the cpu_sup/memsup/disksup
-  gen_servers (`os_mon.erl::childspec/2`), each of which opens an os_mon C
-  port in its own `init/1` -- e.g. `disksup` does
-  `open_port({spawn, "sh -s disksup 2>&1"}, [stream])`
-  (`disksup.erl::start_portprogram/0`). DREAM ships no such ports, so the
-  native workers replace the port-backed processes while retaining their
-  registered names, permanent supervision, cached samples, periodic checks,
-  and alarm lifecycle. Start flags come from the `os_mon` application
-  environment and default to enabled on Linux, matching `os_mon.app.src`.
-  `os_mon:stop/1` is also intercepted to clear the native running state.
-  `os_mon:start/2`, `call/3`, `get_env/2`, and `open_port/2` run as real BEAM
-  bytecode. `crates/dreamvm/tests/os_mon_callback_probe.rs` proves application
-  startup, registered children, cached direct calls, restart, alarm changes,
-  and application-stop cleanup alongside the public metric shapes.
+  native child specs for the enabled `cpu_sup`, `memsup`, and `disksup`
+  workers; and
+- `os_mon:stop/1` clears the VM's running monitoring configuration.
 
-## Dispatch-level interception
+`OS_MON_MODULES` therefore contains only `os_mon`. The interpreter uses the
+ordinary BIF table for those callbacks. Public metric MFAs are intentionally
+absent: they fall through to OTP bytecode and reach the workers through the
+normal client/server path.
 
-`dreamvm-interp::try_intercept_os_mon` fires in both the call and
-tail-call dispatch chains, ahead of the generic BIF-table path (the
-exact pattern of `try_intercept_password_nif`):
+## Service ownership
 
-1. A **recognised** MFA (`OS_MON_MODULES` x a registered function) is
-   routed to the native backend via the aggregate `BifTable` --
-   synchronous, never a trap (`/proc` reads are fast kernel reads).
-2. A **recognised module, unrecognised function** falls through
-   (`None`), so the generic dispatch path handles it (an os_mon MFA
-   DREAM does not back natively reaches the normal `.beam` path or an
-   `undef`). Unlike the password intercept there is no forced-error
-   branch: os_mon's own modules are pure-Erlang; a hard error here
-   would regress any call that the unmodified gen_server could still
-   serve.
+`dreamvm-host-runtime/src/os_mon_host.rs` owns state that needs BEAM process
+semantics:
 
-## Non-Linux fallback
+- `cpu_sup` owns per-caller utilization samples and process monitors;
+- `memsup` and `disksup` own cached samples and periodic timers;
+- the services update and clear `alarm_handler` alarms; and
+- the workers are registered beneath OTP's real `os_mon_sup`, so ordinary
+  restart and application-stop behavior applies.
 
-Linux is the only implemented backend today. The readers are guarded by
-`cfg!(target_os = "linux")`; on a non-Linux host the BIFs return the
-OTP `dummy_reply/1` shapes (`cpu_sup` -> `0`, `memsup` -> `[]` /
-`{0,0,undefined}`) rather than fabricating values -- the same posture
-as an unavailable os_mon backend. The configured native workers still start
-and register, so direct service calls return the same dummy-backed values
-rather than failing with `noproc`. This is a fallback, not another metrics
-backend (`docs/design/os-mon.md`, Decision 4).
+The native `memsup` worker currently asks its owning scheduler for the largest
+process. Combining that query across every scheduler is tracked in the
+[interop issue register](../rust-interop/known-issues.md#memsup-largest-process-sampling-is-scheduler-local).
 
-## Test strategy
+## Non-Linux behavior
 
-Every return-shape claim is driven through the **registered MFA** via
-`BifTable::dispatch` -- the exact path the interp intercept takes --
-never an inner helper with a self-invented shape (the test-discipline
-anti-pattern). The tests cover:
+Linux is the only metrics backend. On another host, the workers still start and
+register but return OTP-style dummy values such as `0`, `[]`, or
+`{0, 0, undefined}`. Platform-independent configuration and pointer-width
+values remain available. These are explicit fallbacks, not fabricated metrics.
 
-- **Snapshot-deterministic** (`src/proc.rs`, `src/util.rs`,
-  `src/disksup.rs` unit tests): a captured `/proc/loadavg` /
-  `/proc/meminfo` / `/proc/stat` / `/proc/mounts` snapshot string (or a
-  fixed pair of statvfs block counts) is fed to the pure parser /
-  transform; the exact derived values are asserted (e.g.
-  `round(0.52*256) = 133`, `MemTotal kB * 1024` bytes, the per-CPU
-  jiffy delta's busy+non_busy summing to 100, the `df` capacity
-  `ceil(100*used/(used+avail))`). This is the deterministic differential
-  -- the same bytes a real OTP node's parser would consume yield the
-  same terms, no fabricated shape because the values are recomputed from
-  a fixed input.
-- **Caller ownership** (`dreamvm-interp` unit tests): two interpreter processes
-  consume different counter sequences and retain independent delta windows.
-  Process-owned storage makes exit cleanup automatic rather than relying on a
-  pid-keyed side table.
-- **VM isolation** (`dreamvm-sched/tests/vm_os_mon_isolation.rs`): two
-  schedulers exercise the direct-dispatch fallback and configuration with
-  separate `OsMonitorState` handles. Dropping one scheduler and creating a
-  replacement proves the old VM state is not retained.
-- **Invariant-range** (`tests/os_mon_dispatch.rs`): drives the live
-  registered MFAs on the host. Load/memory values drift, so these pin
-  the SHAPE and invariant RANGES, not exact equality: `avg1` is a
-  non-negative integer; `nprocs >= 1`; `get_system_memory_data/0` is a
-  proplist of `{atom(), non_neg_integer}` with the required keys
-  present, bytes positive, and `total_memory >= free_memory`. To make
-  the live MFA deterministic against its own read, the test also
-  re-reads `/proc/loadavg` and asserts DREAM's `avg1` equals
-  `round(field1 * 256)` recomputed from that same read. `cpu_sup:util`
-  drives the registered MFA twice (prime, then measure) to get past the
-  garbage-first value, then pins `Busy + NonBusy == 100` within float
-  epsilon, the detailed state-atom set/order, and one `util_desc` per
-  `/proc/stat` cpuN line for `per_cpu`. `disksup:get_disk_data/0` is a
-  non-empty list of `{string, KiBTotal>0, 0..=100}` with the root mount
-  `"/"` present; an invalid `get_disk_info(Path)` returns the zeroed
-  `[{Path,0,0,0}]` dummy shape.
+## Tests
 
-## Known compatibility work
+The focused coverage is split by ownership:
 
-The services now reproduce the visible OTP process, sampling, timer, and alarm
-contracts without emulating private port protocols. The public metric MFAs
-still take the native interpreter shortcut, so their memory and disk reads do
-not consume the services' cached samples. Direct `cpu_sup` clients also retain
-their pid-keyed utilization baseline until service restart. The
-[remaining interop issue](../rust-interop/known-issues.md#os_mon-public-calls-still-bypass-the-native-services)
-owns those two convergence points.
+- unit tests in this crate feed fixed `/proc` and mount snapshots through the
+  parsers and term builders;
+- `dreamvm-sched/tests/vm_os_mon_isolation.rs` checks that mutable monitoring
+  configuration remains VM-owned; and
+- `dreamvm/tests/os_mon_callback_probe.rs` starts the real OTP application and
+  exercises public APIs through the native workers. Its BEAM fixture proves
+  public and direct disk/memory reads share cached samples, CPU caller monitors
+  are removed after exit, workers restart, alarms change, and application stop
+  cleans up.
 
-## Out of scope
+Run them with:
 
-### Out of domain
+```bash
+cargo test -p dreamvm-bif-os-mon
+cargo test -p dreamvm-sched --test vm_os_mon_isolation
+cargo test -p dreamvm --test os_mon_callback_probe
+```
 
-- **Emulating the os_mon C port programs** (`cpu_sup`/`memsup`
-  executables, the `sh -s disksup`/`df` text protocol). The rationale for
-  using native readers instead is in `docs/design/os-mon.md`. Native services
-  still need to match the observable process, sampling, and alarm behavior;
-  they do not need to reproduce OTP's private port framing.
+## OTP sources
+
+Use the OTP checkout and version pinned by the workspace rather than relying on
+memory. The relevant files are:
+
+- `lib/os_mon/src/cpu_sup.erl` and `lib/os_mon/c_src/cpu_sup.c`;
+- `lib/os_mon/src/memsup.erl` and `lib/os_mon/c_src/memsup.c`;
+- `lib/os_mon/src/disksup.erl`; and
+- `lib/os_mon/src/os_mon.erl`.
+
+## Out of domain
+
+Emulating OTP's private `cpu_sup` and `memsup` port programs, or the
+`sh -s disksup` text protocol, is not part of this crate. DREAM must match the
+observable BEAM behavior; reproducing an internal transport would add
+subprocess and packaging costs without improving that contract.

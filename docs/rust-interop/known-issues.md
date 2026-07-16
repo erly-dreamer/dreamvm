@@ -33,33 +33,18 @@ contracts misleading.
 
 Owner: embedded distribution composition and `dreamvm-sched` routing.
 
-### `os_mon` public calls still bypass the native services
+### `memsup` largest-process sampling is scheduler-local
 
-DREAM now starts registered native `cpu_sup`, `memsup`, and `disksup` workers
-under `os_mon_sup`. The memory and disk services retain samples, schedule
-explicit checks, deduplicate alarms, restart under the supervisor, and clear
-alarms and timers on application stop. The end-to-end
-[`os_mon_callback_probe`](../design/os-mon.md#maintaining-the-implementation)
-covers those observable lifecycle contracts with real OTP modules.
+DREAM's native `memsup` service asks its owning scheduler for the live process
+using the most memory. An embedded VM with more than one scheduler can
+therefore miss a larger process homed on a sibling scheduler, which also makes
+the process-memory alarm scheduler-local instead of VM-wide.
 
-The public metric functions are still interpreter intercepts, however. A
-direct `gen_server:call(disksup, get_disk_data)` reads the service's cached
-sample, while `disksup:get_disk_data/0` performs a fresh host read. The same
-split exists for `memsup:get_memory_data/0`. Configuration shares one per-VM
-state, so public and direct setters agree, but the read path is not yet the
-ordinary OTP client/server path. `cpu_sup` also keeps direct-call utilization
-baselines until service restart instead of monitoring callers and dropping the
-entry on process exit. Finally, the `memsup` largest-process query scans only
-the service's owning scheduler table. An embedded VM with more than one
-scheduler can therefore miss a larger process homed on a sibling scheduler.
-
-Close this issue by letting the OTP public modules call the registered services
-normally, removing the now-redundant public-MFA intercepts, and adding a
-differential assertion that public cached reads and direct service reads share
-the same sample. Add caller-monitor cleanup for the direct `cpu_sup` protocol.
-For N-scheduler parity, fan the process-memory query across every scheduler and
-reduce the replies before updating the cached sample or process alarm.
-The private C-port and shell protocols remain unnecessary.
+Close this issue by fanning the query across every scheduler in the VM and
+reducing the replies before updating the cached sample or process alarm. Keep
+the service request asynchronous: the hosted callback must not borrow a
+process table or block waiting on a scheduler. The private C-port protocol
+remains unnecessary.
 
 Owner: native service runtime and `os_mon` compatibility in the
 [interop buildout](../process/backlog.md#1-the-interop-buildout).

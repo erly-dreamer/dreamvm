@@ -197,7 +197,7 @@ tail-call dispatch chains, ahead of the generic BIF-table path:
    never a trap (password hashing is pure CPU compute). This serves an
    EXTERNAL / `apply` call landing directly on a NIF stub.
 2. A **recognised module, unrecognised function** falls through to the normal
-   bytecode path (`None`), mirroring `try_intercept_os_mon`. These wrapper
+   bytecode path (`None`). These wrapper
    modules are not pure NIF-stub modules: `Bcrypt.Base` / `Argon2.Base` /
    `Pbkdf2.Base` also carry ordinary Elixir helpers (`gen_salt/2`,
    `hash_password/2`, `hash/3`, all of `Pbkdf2.Base`) that Comeonin reaches by
