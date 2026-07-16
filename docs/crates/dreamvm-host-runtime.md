@@ -410,6 +410,10 @@ pids and registered names, plus the same pid lifecycle operations: `link`,
 operations are awaited; thread and fiber operations follow their homes'
 blocking-looking style. A link to a missing local pid returns
 `ProcessEffectError::NoProcess`.
+An async link validates without publishing state, then queues its commit in the
+same poll that returns success. Dropping the pending future therefore creates
+no link. If the target exits between validation and commit, the source observes
+the ordinary linked `noproc` exit; a link that already existed remains intact.
 `unlink` succeeds when the link or peer is already gone, as BEAM's `unlink/1`
 does. Monitoring a missing pid succeeds and queues the usual `Delivery::Down`
 with reason `noproc`. `demonitor` returns whether the monitor was still active.

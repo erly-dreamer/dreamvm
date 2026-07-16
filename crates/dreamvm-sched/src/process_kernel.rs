@@ -1185,11 +1185,28 @@ impl ProcessKernel {
                     ack.complete(Ok(ProcessEffectOutcome::Demonitored(active)));
                 }
             }
-            HostOp::Link { from, to, ack } => {
+            HostOp::Link {
+                from,
+                to,
+                deferred,
+                ack,
+            } => {
                 let outcome = if !self.table.is_alive(&from) {
                     Err(ProcessEffectError::ProcessGone)
                 } else if !self.table.is_local_node(to.node()) {
                     Err(ProcessEffectError::RemoteUnsupported)
+                } else if deferred {
+                    if self.table.is_alive_observed(&to) {
+                        let commit = from != to
+                            && self
+                                .table
+                                .get(&from)
+                                .and_then(|process| process.rare_opt())
+                                .is_none_or(|rare| !rare.links.contains(&to));
+                        Ok(ProcessEffectOutcome::LinkPrepared { commit })
+                    } else {
+                        Err(ProcessEffectError::NoProcess)
+                    }
                 } else if self.table.link(&from, &to) {
                     Ok(ProcessEffectOutcome::Done)
                 } else {
@@ -1197,6 +1214,33 @@ impl ProcessKernel {
                 };
                 if let Some(ack) = ack {
                     ack.complete(outcome);
+                }
+            }
+            HostOp::CommitLink { from, to } => {
+                if !self.table.is_alive(&from) || !self.table.is_local_node(to.node()) {
+                    return;
+                }
+                if self.table.is_alive_observed(&to) && self.table.link(&from, &to) {
+                    return;
+                }
+
+                // Validation saw a live target, but it exited or already has a
+                // fatal signal ahead of this commit.
+                // Mirror OTP's link race: publish the source half, then deliver
+                // a linked noproc exit. The link-active gate consumes that half
+                // when the signal drains.
+                if let Some(process) = self.table.get_mut(&from) {
+                    process.rare_mut().links.insert(to.clone());
+                    process.push_signal(Signal::Exit {
+                        from: DreamPid::new(to),
+                        reason: ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known(
+                            "noproc",
+                        ))),
+                        link_exit: true,
+                        normal_kills: false,
+                        trace_token: None,
+                        priority: false,
+                    });
                 }
             }
             HostOp::Unlink { from, to, ack } => {
@@ -2671,6 +2715,160 @@ mod tests {
     }
 
     #[test]
+    fn deferred_link_validates_without_publishing_and_commits_target_loss_as_noproc() {
+        let mut kernel = ProcessKernel::new();
+        let source = kernel.table.spawn(SpawnOpts::default());
+        let target = kernel.table.spawn(SpawnOpts::default());
+        let (ack, rx) = ProcessEffectAck::channel();
+
+        kernel.apply_host_op(HostOp::Link {
+            from: source.clone(),
+            to: target.clone(),
+            deferred: true,
+            ack: Some(ack),
+        });
+        assert_eq!(
+            rx.blocking_recv().expect("link prepare acknowledgement"),
+            Ok(ProcessEffectOutcome::LinkPrepared { commit: true })
+        );
+        assert!(
+            kernel
+                .table
+                .get(&source)
+                .and_then(|process| process.rare_opt())
+                .is_none_or(|rare| !rare.links.contains(&target)),
+            "prepare must not publish the source half"
+        );
+
+        kernel.table.exit_process(
+            &target,
+            ExitReason::Abnormal(Term::atom(erly_symbols::Atom::known("boom"))),
+        );
+        kernel.apply_host_op(HostOp::CommitLink {
+            from: source.clone(),
+            to: target.clone(),
+        });
+
+        let source_process = kernel.table.get(&source).expect("source remains alive");
+        assert!(
+            source_process
+                .rare_opt()
+                .is_some_and(|rare| rare.links.contains(&target))
+        );
+        assert!(matches!(
+            source_process.inbox.signal_iter().next(),
+            Some(Signal::Exit {
+                from,
+                reason: ExitReason::Abnormal(reason),
+                link_exit: true,
+                ..
+            }) if from.inner() == &target && *reason == Term::atom(erly_symbols::Atom::known("noproc"))
+        ));
+    }
+
+    #[test]
+    fn deferred_link_commit_does_not_overtake_an_older_fatal_exit() {
+        let mut kernel = ProcessKernel::new();
+        let source = kernel.table.spawn(SpawnOpts::default());
+        let target = kernel.table.spawn(SpawnOpts::default());
+        let (ack, rx) = ProcessEffectAck::channel();
+
+        kernel.apply_host_op(HostOp::Link {
+            from: source.clone(),
+            to: target.clone(),
+            deferred: true,
+            ack: Some(ack),
+        });
+        assert_eq!(
+            rx.blocking_recv().expect("link prepare acknowledgement"),
+            Ok(ProcessEffectOutcome::LinkPrepared { commit: true })
+        );
+        kernel.apply_host_op(HostOp::Exit {
+            from: source.clone(),
+            to: target.clone(),
+            reason: OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known("boom"))),
+        });
+        assert!(
+            kernel.table.get(&target).is_some(),
+            "target record is still resident"
+        );
+        assert!(!kernel.table.is_alive_observed(&target));
+
+        kernel.apply_host_op(HostOp::CommitLink {
+            from: source.clone(),
+            to: target.clone(),
+        });
+
+        let source_process = kernel.table.get(&source).expect("source remains alive");
+        assert!(matches!(
+            source_process.inbox.signal_iter().next(),
+            Some(Signal::Exit {
+                from,
+                reason: ExitReason::Abnormal(reason),
+                link_exit: true,
+                ..
+            }) if from.inner() == &target && *reason == Term::atom(erly_symbols::Atom::known("noproc"))
+        ));
+        assert!(
+            kernel
+                .table
+                .get(&target)
+                .and_then(|process| process.rare_opt())
+                .is_none_or(|rare| !rare.links.contains(&source)),
+            "commit must not install a target half behind the fatal exit"
+        );
+    }
+
+    #[test]
+    fn deferred_link_rejects_a_target_dead_at_prepare() {
+        let mut kernel = ProcessKernel::new();
+        let source = kernel.table.spawn(SpawnOpts::default());
+        let target = ErlPid::new(kernel.table.local_node().clone(), 99, 0, 0);
+        let (ack, rx) = ProcessEffectAck::channel();
+
+        kernel.apply_host_op(HostOp::Link {
+            from: source,
+            to: target,
+            deferred: true,
+            ack: Some(ack),
+        });
+        assert_eq!(
+            rx.blocking_recv().expect("link prepare acknowledgement"),
+            Err(ProcessEffectError::NoProcess)
+        );
+    }
+
+    #[test]
+    fn deferred_link_rejects_a_pending_fatal_exit_at_prepare() {
+        let mut kernel = ProcessKernel::new();
+        let source = kernel.table.spawn(SpawnOpts::default());
+        let target = kernel.table.spawn(SpawnOpts::default());
+
+        kernel.apply_host_op(HostOp::Exit {
+            from: source.clone(),
+            to: target.clone(),
+            reason: OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known("boom"))),
+        });
+        assert!(
+            kernel.table.get(&target).is_some(),
+            "target record is still resident"
+        );
+        assert!(!kernel.table.is_alive_observed(&target));
+
+        let (ack, rx) = ProcessEffectAck::channel();
+        kernel.apply_host_op(HostOp::Link {
+            from: source,
+            to: target,
+            deferred: true,
+            ack: Some(ack),
+        });
+        assert_eq!(
+            rx.blocking_recv().expect("link prepare acknowledgement"),
+            Err(ProcessEffectError::NoProcess)
+        );
+    }
+
+    #[test]
     fn native_signal_limit_uses_typed_overflow_reason() {
         let mut kernel = ProcessKernel::new();
         kernel.set_max_signal_queue_len(1).unwrap();
@@ -2860,6 +3058,7 @@ mod tests {
         kernel.apply_host_op(HostOp::Link {
             from,
             to: remote,
+            deferred: false,
             ack: Some(link_ack),
         });
         assert_eq!(

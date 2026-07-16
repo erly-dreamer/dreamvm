@@ -341,6 +341,7 @@ fn link_to_an_already_closed_sibling_reports_no_process_without_a_stale_half() {
         HostOp::Link {
             from: sender.clone(),
             to: receiver.clone(),
+            deferred: false,
             ack: Some(ack),
         },
     );
@@ -367,6 +368,7 @@ fn sibling_exit_accounts_for_a_link_admitted_before_inbox_closure() {
         HostOp::Link {
             from: sender.clone(),
             to: receiver.clone(),
+            deferred: false,
             ack: None,
         },
     );
@@ -384,6 +386,198 @@ fn sibling_exit_accounts_for_a_link_admitted_before_inbox_closure() {
 }
 
 #[test]
+fn deferred_sibling_link_turns_post_prepare_exit_into_noproc_link_exit() {
+    let (mut schedulers, sender, receiver) = pinned_pair();
+    let (ack, rx) = ProcessEffectAck::channel();
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Link {
+            from: sender.clone(),
+            to: receiver.clone(),
+            deferred: true,
+            ack: Some(ack),
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().expect("link prepare acknowledgement"),
+        Ok(dreamvm_node_substrate::ProcessEffectOutcome::LinkPrepared { commit: true })
+    );
+    assert!(
+        schedulers[SENDER_SCHED]
+            .process_table()
+            .get(&sender)
+            .and_then(|process| process.rare_opt())
+            .is_none_or(|rare| !rare.links.contains(&receiver)),
+        "prepare must not publish a source half"
+    );
+
+    schedulers[RECEIVER_SCHED]
+        .process_table_mut()
+        .exit_process(&receiver, dreamvm_process::ExitReason::Normal);
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::CommitLink {
+            from: sender.clone(),
+            to: receiver,
+        },
+    );
+    drain(&mut schedulers[SENDER_SCHED]);
+
+    assert!(
+        !schedulers[SENDER_SCHED].process_table().is_alive(&sender),
+        "the committed race must deliver noproc to a non-trapping source"
+    );
+}
+
+#[test]
+fn deferred_local_link_commit_does_not_overtake_an_older_fatal_exit() {
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let source = spawn_parked(&mut scheduler, "ordered_link_source");
+    let target = spawn_parked(&mut scheduler, "ordered_link_target");
+    let (ack, rx) = ProcessEffectAck::channel();
+    queue_and_drain(
+        &mut scheduler,
+        HostOp::Link {
+            from: source.clone(),
+            to: target.clone(),
+            deferred: true,
+            ack: Some(ack),
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().expect("link prepare acknowledgement"),
+        Ok(dreamvm_node_substrate::ProcessEffectOutcome::LinkPrepared { commit: true })
+    );
+
+    // The host-op drain applies both operations before it runs either process.
+    // The target record therefore still exists when CommitLink observes the
+    // older fatal signal queued by Exit.
+    let ingress = scheduler.host_op_sender();
+    ingress
+        .send(HostOp::Exit {
+            from: source.clone(),
+            to: target.clone(),
+            reason: owned(&Term::atom(Atom::known("boom"))),
+        })
+        .expect("scheduler holds the host-operation receiver");
+    ingress
+        .send(HostOp::CommitLink {
+            from: source.clone(),
+            to: target.clone(),
+        })
+        .expect("scheduler holds the host-operation receiver");
+    let _ = scheduler.run_one();
+
+    let source_process = scheduler
+        .process_table()
+        .get(&source)
+        .expect("source has not drained the linked exit yet");
+    assert!(matches!(
+        source_process.inbox.signal_iter().next(),
+        Some(Signal::Exit {
+            from,
+            reason: dreamvm_process::ExitReason::Abnormal(reason),
+            link_exit: true,
+            ..
+        }) if from.inner() == &target && *reason == Term::atom(Atom::known("noproc"))
+    ));
+}
+
+#[test]
+fn abandoned_deferred_prepare_preserves_a_preexisting_sibling_link() {
+    let (mut schedulers, sender, receiver) = pinned_pair();
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Link {
+            from: sender.clone(),
+            to: receiver.clone(),
+            deferred: false,
+            ack: None,
+        },
+    );
+    drain(&mut schedulers[RECEIVER_SCHED]);
+
+    let (ack, rx) = ProcessEffectAck::channel();
+    queue_and_drain(
+        &mut schedulers[SENDER_SCHED],
+        HostOp::Link {
+            from: sender.clone(),
+            to: receiver.clone(),
+            deferred: true,
+            ack: Some(ack),
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().expect("link prepare acknowledgement"),
+        Ok(dreamvm_node_substrate::ProcessEffectOutcome::LinkPrepared { commit: false })
+    );
+
+    assert!(
+        schedulers[SENDER_SCHED]
+            .process_table()
+            .get(&sender)
+            .and_then(|process| process.rare_opt())
+            .is_some_and(|rare| rare.links.contains(&receiver))
+    );
+    assert!(
+        schedulers[RECEIVER_SCHED]
+            .process_table()
+            .get(&receiver)
+            .and_then(|process| process.rare_opt())
+            .is_some_and(|rare| rare.links.contains(&sender))
+    );
+}
+
+#[test]
+fn deferred_remote_link_publishes_only_when_committed() {
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    scheduler
+        .process_table_mut()
+        .set_wire_node_alias(Atom::known("embedded@host"));
+    let source = spawn_parked(&mut scheduler, "remote_link_source");
+    let remote = ErlPid::new(Atom::known("peer@host"), 42, 0, 1);
+    let (ack, rx) = ProcessEffectAck::channel();
+
+    queue_and_drain(
+        &mut scheduler,
+        HostOp::Link {
+            from: source.clone(),
+            to: remote.clone(),
+            deferred: true,
+            ack: Some(ack),
+        },
+    );
+    assert_eq!(
+        rx.blocking_recv().expect("remote link validation"),
+        Ok(dreamvm_node_substrate::ProcessEffectOutcome::LinkPrepared { commit: true })
+    );
+    assert!(scheduler.process_table().pending_dist_links.is_empty());
+    assert!(
+        scheduler
+            .process_table()
+            .get(&source)
+            .and_then(|process| process.rare_opt())
+            .is_none_or(|rare| !rare.links.contains(&remote))
+    );
+
+    queue_and_drain(
+        &mut scheduler,
+        HostOp::CommitLink {
+            from: source.clone(),
+            to: remote.clone(),
+        },
+    );
+    assert_eq!(scheduler.process_table().pending_dist_links.len(), 1);
+    assert!(
+        scheduler
+            .process_table()
+            .get(&source)
+            .and_then(|process| process.rare_opt())
+            .is_some_and(|rare| rare.links.contains(&remote))
+    );
+}
+
+#[test]
 fn quiescence_fence_waits_for_a_sibling_routed_exit_to_apply() {
     let (mut schedulers, sender, receiver) = pinned_pair();
 
@@ -392,6 +586,7 @@ fn quiescence_fence_waits_for_a_sibling_routed_exit_to_apply() {
         HostOp::Link {
             from: sender.clone(),
             to: receiver.clone(),
+            deferred: false,
             ack: None,
         },
     );
@@ -449,6 +644,7 @@ fn quiescence_fence_orders_sibling_work_before_a_node_wide_memory_read() {
         HostOp::Link {
             from: sender.clone(),
             to: receiver,
+            deferred: false,
             ack: None,
         },
     );
@@ -512,6 +708,7 @@ fn quiescence_fence_orders_local_ingress_before_a_liveness_query() {
         HostOp::Link {
             from: first.clone(),
             to: second.clone(),
+            deferred: false,
             ack: None,
         },
     );
@@ -567,6 +764,7 @@ fn quiescence_fence_repeats_when_exit_propagation_crosses_an_arrived_scheduler()
         HostOp::Link {
             from: first.clone(),
             to: second.clone(),
+            deferred: false,
             ack: None,
         },
     );
@@ -576,6 +774,7 @@ fn quiescence_fence_repeats_when_exit_propagation_crosses_an_arrived_scheduler()
         HostOp::Link {
             from: second,
             to: third.clone(),
+            deferred: false,
             ack: None,
         },
     );

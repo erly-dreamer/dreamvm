@@ -248,6 +248,12 @@ impl Eq for QuiescenceAck {}
 pub enum ProcessEffectOutcome {
     /// A link or monitor was applied.
     Done,
+    /// A deferred link validated; `commit` is false when the link already
+    /// existed and must be left untouched.
+    LinkPrepared {
+        /// Whether the process home must queue [`HostOp::CommitLink`].
+        commit: bool,
+    },
     /// A demonitor completed; `true` means the monitor was active.
     Demonitored(bool),
     /// A timer read or cancel completed with its remaining milliseconds.
@@ -560,13 +566,29 @@ pub enum HostOp {
     },
 
     /// Establish a link from `from` to `to`.
+    ///
+    /// Async process homes validate with `deferred`, then publish through
+    /// [`Self::CommitLink`] immediately before returning success.
     Link {
         /// One end of the link.
         from: Pid,
         /// The other end (local or remote pid).
         to: Pid,
+        /// Validate without publishing until [`Self::CommitLink`].
+        deferred: bool,
         /// Optional result channel for a public process-home call.
         ack: Option<ProcessEffectAck>,
+    },
+
+    /// Publish a validated deferred link.
+    ///
+    /// If the target exits after validation, commit follows the ordinary link
+    /// race: the source observes a link-exit rather than a second typed error.
+    CommitLink {
+        /// The linking process.
+        from: Pid,
+        /// The process being linked.
+        to: Pid,
     },
 
     /// Remove a link from `from` to `to`.

@@ -75,6 +75,12 @@ Send, reply, and exit effects retain the native process's real pid as their
 origin. Alias-tagged `gen_call` replies go through alias resolution instead of
 shortcutting to a local mailbox; this preserves OTP's late-reply cleanup.
 
+Async monitor and link creation use deferred host effects. The first operation
+validates without publishing lifecycle state; the process home queues the
+matching commit immediately before returning its handle or success. A dropped
+acknowledgement future therefore has nothing to roll back. Link commit maps a
+target lost after validation to the normal linked `noproc` exit path.
+
 `HostOp::TerminateLocal` reclaims a process slot and publishes its exit to links
 and monitors. It is different from `HostOp::Exit`, which sends an exit signal
 that a trapping process may handle. Composite native processes can register a

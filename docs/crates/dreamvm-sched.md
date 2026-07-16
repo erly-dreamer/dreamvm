@@ -364,6 +364,13 @@ external `Node` lane is bounded; producers await capacity and each scheduler
 pass drains at most one bounded burst. This supplies backpressure without
 blocking a scheduler thread or dropping an effect.
 
+Async monitor and link effects validate before publication and commit on the
+same ordered lane as the returning process-home call. Link commit is
+infallible after validation: local or sibling target loss becomes a linked
+`noproc` exit, while remote commit enters the ordinary distribution queue and
+uses its `noconnection` handling. There is no acknowledgement after commit for
+a cancelled future to abandon.
+
 An external-ingress quiescence marker is applied rather than merely consumed.
 At one scheduler it completes after admitted process effects have run. At more
 than one, the marker fans out across the scheduler set; every worker settles,

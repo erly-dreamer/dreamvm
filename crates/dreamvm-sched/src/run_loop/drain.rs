@@ -27,7 +27,7 @@ use dreamvm_resources::{
     DistEvent, DistMonitorObject, DistMonitorRecipient, socket_delivery,
 };
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
-use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
 use super::helpers::{
     apply_nodedown_to_table, apply_nodeup_to_subscribers, build_busy_port_monitor_msg,
@@ -2839,12 +2839,23 @@ impl Scheduler {
 
             // Link and unlink use the same local, cross-scheduler, and
             // distribution paths as their BEAM BIF counterparts.
-            HostOp::Link { from, to, ack } => {
-                let outcome = self.apply_process_link(&from, &to);
+            HostOp::Link {
+                from,
+                to,
+                deferred,
+                ack,
+            } => {
+                let outcome = if deferred {
+                    self.validate_process_link(&from, &to)
+                } else {
+                    self.apply_process_link(&from, &to)
+                };
                 if let Some(ack) = ack {
                     ack.complete(outcome);
                 }
             }
+
+            HostOp::CommitLink { from, to } => self.commit_process_link(&from, &to),
 
             HostOp::Unlink { from, to, ack } => {
                 let outcome = self.apply_process_unlink(&from, &to);
@@ -4032,13 +4043,15 @@ impl Scheduler {
                 .canonical_local_pid(to)
                 .expect("local node has a canonical pid")
                 .into_owned();
-            if !self.kernel.table.home_is_local(&to)
-                && self
-                    .kernel.table
-                    .try_route_cross_sched(CrossSchedSignal::Link {
-                        target: DreamPid::new(to.clone()),
-                        from: DreamPid::new(from.clone()),
-                    })
+            let routed_link = CrossSchedSignal::Link {
+                target: DreamPid::new(to.clone()),
+                from: DreamPid::new(from.clone()),
+            };
+            if self
+                .kernel
+                .table
+                .route_delivery_via_directory(routed_link.clone())
+                || self.kernel.table.try_route_cross_sched(routed_link)
             {
                 if let Some(process) = self.kernel.table.get_mut(from) {
                     let rare = process.rare_mut();
@@ -4068,6 +4081,86 @@ impl Scheduler {
             remote: to.clone(),
         });
         Ok(ProcessEffectOutcome::Done)
+    }
+
+    /// Validate an async link without publishing either half.
+    fn validate_process_link(
+        &self,
+        from: &ErlPid,
+        to: &ErlPid,
+    ) -> Result<ProcessEffectOutcome, ProcessEffectError> {
+        if !self.kernel.table.is_alive(from) {
+            return Err(ProcessEffectError::ProcessGone);
+        }
+        if self.kernel.table.is_local_node(to.node()) {
+            return if self.kernel.table.is_alive_observed(to) {
+                let to = self
+                    .kernel
+                    .table
+                    .canonical_local_pid(to)
+                    .expect("local node has a canonical pid");
+                let commit = from != to.as_ref()
+                    && self
+                        .kernel
+                        .table
+                        .get(from)
+                        .and_then(|process| process.rare_opt())
+                        .is_none_or(|rare| !rare.links.contains(to.as_ref()));
+                Ok(ProcessEffectOutcome::LinkPrepared { commit })
+            } else {
+                Err(ProcessEffectError::NoProcess)
+            };
+        }
+        if self.kernel.table.has_distribution_identity() {
+            let commit = self
+                .kernel
+                .table
+                .get(from)
+                .and_then(|process| process.rare_opt())
+                .is_none_or(|rare| !rare.links.contains(to));
+            Ok(ProcessEffectOutcome::LinkPrepared { commit })
+        } else {
+            Err(ProcessEffectError::RemoteUnsupported)
+        }
+    }
+
+    /// Publish a validated link without another fallible acknowledgement.
+    fn commit_process_link(&mut self, from: &ErlPid, to: &ErlPid) {
+        if self.kernel.table.is_local_node(to.node())
+            && !self.kernel.table.is_alive_observed(to)
+        {
+            self.publish_link_noproc(from, to);
+            return;
+        }
+        match self.apply_process_link(from, to) {
+            Ok(ProcessEffectOutcome::Done) => {}
+            Err(ProcessEffectError::NoProcess) => {
+                // The target exited after validation. OTP has already created
+                // the source half at this point and reports the race as a linked
+                // noproc exit, not a second synchronous error.
+                self.publish_link_noproc(from, to);
+            }
+            Err(ProcessEffectError::ProcessGone | ProcessEffectError::RemoteUnsupported) => {}
+            Ok(other) => unreachable!("link commit returned {other:?}"),
+            Err(other) => unreachable!("link commit returned {other:?}"),
+        }
+    }
+
+    fn publish_link_noproc(&mut self, from: &ErlPid, to: &ErlPid) {
+        if let Some(process) = self.kernel.table.get_mut(from) {
+            process.rare_mut().links.insert(to.clone());
+            process.push_signal(Signal::Exit {
+                from: DreamPid::new(to.clone()),
+                reason: ExitReason::Abnormal(Term::atom(Atom::known("noproc"))),
+                link_exit: true,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+            if process.wake_eligible() || process.status == ProcessStatus::TrapWaiting {
+                self.kernel.table.pending_wakeups.push(from.clone());
+            }
+        }
     }
 
     fn apply_process_unlink(

@@ -499,6 +499,108 @@ mod async_effect_cancellation_tests {
     }
 
     #[test]
+    fn dropped_link_before_or_after_prepare_ack_never_queues_commit() {
+        for acknowledge_before_drop in [false, true] {
+            let TestContext {
+                mut ctx, host_ops, ..
+            } = test_context("link-cancel@localhost");
+            let target = dead_target(&ctx);
+            let mut link = Box::pin(ctx.link(target));
+            let mut task_context = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                link.as_mut().poll(&mut task_context),
+                Poll::Pending
+            ));
+            let ack = match host_ops.recv().expect("queued link prepare") {
+                HostOp::Link {
+                    deferred: true,
+                    ack: Some(ack),
+                    ..
+                } => ack,
+                other => panic!("expected link prepare, got {other:?}"),
+            };
+            if acknowledge_before_drop {
+                ack.complete(Ok(ProcessEffectOutcome::LinkPrepared { commit: true }));
+                drop(link);
+            } else {
+                drop(link);
+                ack.complete(Ok(ProcessEffectOutcome::LinkPrepared { commit: true }));
+            }
+            assert!(
+                host_ops.try_recv().is_err(),
+                "an abandoned link preparation must not publish a link"
+            );
+        }
+    }
+
+    #[test]
+    fn completed_link_queues_commit_in_the_returning_poll() {
+        let TestContext {
+            mut ctx, host_ops, ..
+        } = test_context("link-commit@localhost");
+        let from = ctx.pid.clone();
+        let target = dead_target(&ctx);
+        let mut link = Box::pin(ctx.link(target.clone()));
+        let mut task_context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            link.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        let ack = match host_ops.recv().expect("queued link prepare") {
+            HostOp::Link {
+                deferred: true,
+                ack: Some(ack),
+                ..
+            } => ack,
+            other => panic!("expected link prepare, got {other:?}"),
+        };
+        ack.complete(Ok(ProcessEffectOutcome::LinkPrepared { commit: true }));
+
+        assert!(matches!(
+            link.as_mut().poll(&mut task_context),
+            Poll::Ready(Ok(()))
+        ));
+        match host_ops.recv().expect("queued link commit") {
+            HostOp::CommitLink {
+                from: committed_from,
+                to: committed_to,
+            } => {
+                assert_eq!(committed_from, from);
+                assert_eq!(committed_to, target);
+            }
+            other => panic!("expected link commit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn completed_preexisting_link_returns_without_a_commit() {
+        let TestContext {
+            mut ctx, host_ops, ..
+        } = test_context("link-existing@localhost");
+        let target = dead_target(&ctx);
+        let mut link = Box::pin(ctx.link(target));
+        let mut task_context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            link.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        let ack = match host_ops.recv().expect("queued link prepare") {
+            HostOp::Link { ack: Some(ack), .. } => ack,
+            other => panic!("expected link prepare, got {other:?}"),
+        };
+        ack.complete(Ok(ProcessEffectOutcome::LinkPrepared { commit: false }));
+
+        assert!(matches!(
+            link.as_mut().poll(&mut task_context),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(
+            host_ops.try_recv().is_err(),
+            "an existing link needs no publication or rollback"
+        );
+    }
+
+    #[test]
     fn monitor_prepare_reports_runtime_stop_without_commit() {
         let TestContext {
             mut ctx, host_ops, ..
@@ -810,17 +912,33 @@ impl AsyncCtx {
     }
 
     /// Establish a bidirectional link to a process.
+    ///
+    /// Dropping this future before it returns does not create a link. Once it
+    /// returns, the link has normal BEAM semantics: a target that lost the race
+    /// with publication produces the corresponding link-exit at this process.
     pub async fn link(&mut self, target: ErlPid) -> Result<(), ProcessEffectError> {
         let (ack, rx) = ProcessEffectAck::channel();
+        let target_for_commit = target.clone();
         self.host_op_tx
             .send(HostOp::Link {
                 from: self.pid.clone(),
                 to: target,
+                deferred: true,
                 ack: Some(ack),
             })
             .map_err(|_| ProcessEffectError::RuntimeStopped)?;
         match rx.await.map_err(|_| ProcessEffectError::RuntimeStopped)?? {
-            ProcessEffectOutcome::Done => Ok(()),
+            ProcessEffectOutcome::LinkPrepared { commit } => {
+                if commit {
+                    self.host_op_tx
+                        .send(HostOp::CommitLink {
+                            from: self.pid.clone(),
+                            to: target_for_commit,
+                        })
+                        .map_err(|_| ProcessEffectError::RuntimeStopped)?;
+                }
+                Ok(())
+            }
             other => unreachable!("link returned {other:?}"),
         }
     }
@@ -1173,6 +1291,7 @@ impl ThreadCtx {
             .send(HostOp::Link {
                 from: self.pid.clone(),
                 to: target,
+                deferred: false,
                 ack: Some(ack),
             })
             .map_err(|_| ProcessEffectError::RuntimeStopped)?;

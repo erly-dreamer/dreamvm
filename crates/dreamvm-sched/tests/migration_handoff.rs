@@ -34,7 +34,9 @@ use std::sync::atomic::Ordering;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
-use dreamvm_node_substrate::{HostOp, QuiescenceAck, SubstrateQuery};
+use dreamvm_node_substrate::{
+    HostOp, ProcessEffectAck, ProcessEffectOutcome, QuiescenceAck, SubstrateQuery,
+};
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, ReprView, Term};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
@@ -142,6 +144,7 @@ fn quiescence_follows_an_effect_across_migration_and_an_offline_prior_owner() {
         .send(HostOp::Link {
             from: source.clone(),
             to: target.clone(),
+            deferred: false,
             ack: None,
         })
         .expect("source host-op lane remains alive");
@@ -391,6 +394,58 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
 
     // The override still names T (entry lives until P exits).
     assert_eq!(scheds[THIEF].migration_override().get(&p), Some(THIEF));
+
+    // A link created from P's former owner must consult the live inbox
+    // directory before the static-home shortcut. The old shortcut treated P as
+    // local to VICTIM, missed its table record, and reported noproc even though
+    // P was alive on THIEF.
+    let linker = spawn_parked_receiver(&mut scheds[VICTIM], "migrated_linker");
+    placement
+        .lock()
+        .expect("placement poisoned")
+        .insert(linker.clone(), VICTIM);
+    let (ack, rx) = ProcessEffectAck::channel();
+    scheds[VICTIM]
+        .host_op_sender()
+        .send(HostOp::Link {
+            from: linker.clone(),
+            to: p.clone(),
+            deferred: true,
+            ack: Some(ack),
+        })
+        .expect("victim host-op lane remains alive");
+    drain(&mut scheds[VICTIM]);
+    assert_eq!(
+        rx.blocking_recv().expect("deferred link validation"),
+        Ok(ProcessEffectOutcome::LinkPrepared { commit: true })
+    );
+    scheds[VICTIM]
+        .host_op_sender()
+        .send(HostOp::CommitLink {
+            from: linker.clone(),
+            to: p.clone(),
+        })
+        .expect("victim host-op lane remains alive");
+    drain(&mut scheds[VICTIM]);
+    for _ in 0..4 {
+        let _ = scheds[THIEF].run_one();
+    }
+    assert!(
+        scheds[VICTIM]
+            .process_table()
+            .get(&linker)
+            .and_then(|process| process.rare_opt())
+            .is_some_and(|rare| rare.links.contains(&p)),
+        "the source half is published on commit"
+    );
+    assert!(
+        scheds[THIEF]
+            .process_table()
+            .get(&p)
+            .and_then(|process| process.rare_opt())
+            .is_some_and(|rare| rare.links.contains(&linker)),
+        "the migrated target receives the link through its directory entry"
+    );
 
     // ---- Exit scrub: the owning scheduler's exit cleanup path
     // (`close_owned_ports`, run on every termination branch) scrubs the override

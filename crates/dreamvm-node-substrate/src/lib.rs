@@ -575,6 +575,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         self.push(HostOp::Link {
             from,
             to,
+            deferred: false,
             ack: None,
         })
     }

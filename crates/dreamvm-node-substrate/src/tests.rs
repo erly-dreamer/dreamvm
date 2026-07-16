@@ -436,6 +436,7 @@ fn link_flattens_target_to_pid() {
         HostOp::Link {
             from: f,
             to: t,
+            deferred: false,
             ack: None,
         } => {
             assert_eq!(f, from);
