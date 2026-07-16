@@ -100,23 +100,11 @@ removed entirely; git log carries the history.
     deferral of the `/2` cache arities into shipping them (per
     scope-and-completeness).
 
-- **`erly-sys-tokio` does not exist.** Surfaced during the sys mutation
-  work: unlike the other capability codecs, `erly-sys` has no `-tokio`
-  async sibling -- only codec + `-blocking`. `erly-sys-blocking.md` marks
-  it deliberate future work ("Async surface lives in the future
-  `erly-sys-tokio` crate, ADR 0028"). Creating it (a new layer-6 crate +
-  workspace wiring + scope doc) is its own chunk, not part of the
-  mutation-gap arc. **Trigger:** an async consumer needs the `sys`
-  surface, or the tokio-tier completeness sweep reaches it.
-
-- **No typed `inet:socket_setopt()` surface in the workspace.** Surfaced
-  while deferring `erly-net-kernel::setopts/2`: nothing in the workspace
-  models Erlang inet socket options as typed values, so a faithful
-  `setopts` encoder has nowhere to draw its argument type from. A small
-  `erly-inet-opts` (or similar) sans-io type crate would unblock
-  `setopts` and any future socket-option-carrying BIF. **Trigger:** a
-  second consumer needs typed inet options, or `setopts` is pulled into
-  active work.
+- **`erly-sys-tokio` and `erly-inet-opts` -- shipped (post-arc
+  wave).** `erly-sys-tokio` now completes the sys codec/blocking/
+  tokio triple; `erly-inet-opts` (sans-io typed inet-option model,
+  layer 3) now backs `net_kernel:setopts/2`. Both former blockers
+  closed.
 
   Note: `erly-sys` partially got it right (ships suspend/resume)
   but still defers six other mutation BIFs. `erly-code` partially
@@ -125,11 +113,14 @@ removed entirely; git log carries the history.
 
   | Crate | Missing BIFs | Ghost routing target |
   |---|---|---|
-  | erly-net-kernel | connect_node, disconnect, setopts, start, stop (deferred with real blockers -- see below) | erly-net-kernel-control (does not exist) |
+  | erly-net-kernel | connect_node, disconnect, start, stop (deferred with real 2-node / self-defeating blockers) | erly-net-kernel-control (does not exist) |
 
-  Only the net-kernel deferrals remain in this table; every other
-  codec's mutation BIFs have shipped (see the closed list above) or
-  are legitimately deferred with a stated blocker.
+  `setopts` shipped in the post-arc wave (via `erly-inet-opts`);
+  only the connect/disconnect/start/stop deferrals remain, each
+  with a real blocker (needs a second connected node, or is
+  self-defeating over dist). Every other codec's mutation BIFs have
+  shipped (see the closed list above) or are legitimately deferred
+  with a stated blocker.
 
   Each missing BIF has the same codec shape as the shipped query
   BIFs: encode args, send RPC, parse typed reply. No engineering
@@ -151,12 +142,27 @@ removed entirely; git log carries the history.
   | Crate | Missing BIFs / feature |
   |---|---|
   | erly-cprof-blocking/tokio | pause/0,1,2,3, scoped stop/restart |
-  | erly-cluster-tokio | ets_first_keys, nodes_connected |
-  | erly-cluster-fanout | fan_out_to (per-query peer filter; claimed Ok(skip) workaround does not exist) |
-  | erly-cluster | code:which/1 (already called internally) |
+  | erly-cluster-tokio | ets_first_keys, nodes_connected, code_which (blocking shipped which/1; tokio parity gap) |
+  | erly-cluster-fanout | fan_out_to (per-query peer filter; verified: no Ok(skip) path in the closure API -- genuine gap) |
+
+  `erly-cluster code:which/1` shipped in the post-arc wave (codec +
+  blocking + mock tests + realotp), which created the cluster-tokio
+  `code_which` parity gap now listed above.
 
 - **Additional Known gaps from full scope-doc audit.** Found during
   per-doc deep audit of all 155 scope docs. Grouped by crate.
+
+  **Closed in the post-arc wave:** `erly-dets` lookup;
+  `erly-erl-term` utf16/32 + signed + little/native + sub-byte
+  segments (only the exotic `little`/`native` sub-byte-multiple
+  >8-bit case remains, honestly deferred); `erly-erl-rewrite`
+  RenameModule / RenameFunction / ConstantFold (spec-aware,
+  variable-renaming, comprehension-desugar remain -- the last
+  needs a differential oracle); `erly-io-lib` `~k`;
+  `erly-file-host-core` `write_file_info`; `erly-release`
+  sys_config/vm_args; `erly-project-probe` SCM URLs (verified: the
+  verbose grammar emits URL-only); `erly-trace-tokio` `Limits`;
+  `erly-net-kernel` `setopts`. Remaining below.
 
   **Format parsers:**
   - `erly-dets`: `lookup/2` by-key read (bounded work, not a blocker).
@@ -210,6 +216,19 @@ removed entirely; git log carries the history.
   docs. Each needs verification against source before
   implementation. Grouped by crate family.
 
+  **Reconciled in the post-arc wave** (verified against source):
+  the cluster family (`code:which/1` shipped; `fan_out_to`
+  confirmed a genuine gap -- no `Ok(skip)` path; mutate/read-only
+  framing made consistent), node-blocking (deduped double-listed
+  global entry; exit-framing prose corrected; `undef`-sentinel and
+  direct-exit payload framing filed honestly as future chunks),
+  crashdump (reader-vs-writer framing), and childspec (multi-var
+  `c_let` implemented). mnesia: `current_state` shipped; the
+  FALLBACK.BUP and secondary-index deferrals were verified to
+  stand (real grammar/oracle blocker; genuine functional
+  duplicates -- the scan's reclassification did not hold). The
+  entries below that remain are the not-yet-actioned residue.
+
   **erly-cluster family (4 docs):**
   - `code:which/1` deferred with consumer language despite being
     called internally (erly-cluster line ~380).
@@ -255,41 +274,13 @@ removed entirely; git log carries the history.
   - Multi-var let-binding gap has no engineering blocker, fix is
     small and understood. `Status: ready` in tension.
 
-- **Code issues from scope-doc audit.** Found while reading
-  source during the deep audit pass.
-
-  - **erly-beam-disasm: `DisasmError::ChunkDecode` stringifies
-    typed `BeamError`.** `error.rs:153-158` holds `detail: String`
-    instead of the typed `BeamError` (which is already in scope
-    via `use erly_beam_format::BeamError`). Source chain breaks;
-    callers cannot downcast. Matches the AGENTS.md "stringifying
-    typed error" pitfall. Fix: widen to hold `BeamError` directly.
-
-  - **erly-beam-format: `AtomTableMalformed` variant used for
-    ExpT/ImpT/LocT index-table truncation.** `chunk.rs:237,248`.
-    The variant name says "atom table" but the error fires for
-    index tables. Misleading. Fix: add `IndexTableMalformed` or
-    rename to a general `TableMalformed`.
-
-  - **erly-beam-format: em-dash characters in `unreachable!`
-    messages.** `iff.rs:256,276`. Violates ASCII-purity style.
-    Mechanical fix.
-
-  - **erly-boot-script: `KernelProcess` fields lack `pub`.**
-    `types.rs:88-91`. Fields `server` and `mfa` are not `pub`
-    unlike sibling structs. Style inconsistency, not a
-    correctness bug (enum variant fields are accessible).
-
-  - **erly-relup / erly-appup: `SourceParse { detail: String }`
-    stringifies typed `ParseError`.** Both crates flatten
-    `erly_erl_term::ParseError` into String. `erly-release`
-    shows the correct pattern: `SourceParse { source:
-    erly_erl_term::ParseError }`.
-
-  - **erly-trace-tokio: `Limits` struct `#[allow(dead_code)]`.**
-    The blocking sibling enforces `max_events` / `max_duration`
-    via `LimitTracker`; the tokio sibling stores `Limits` but
-    does not enforce. Public API promises the behavior.
+- **Code issues from scope-doc audit -- all closed (post-arc
+  wave).** beam-disasm `ChunkDecode` and relup/appup `SourceParse`
+  now carry the typed source; beam-format gained
+  `IndexTableMalformed` and dropped the em-dashes; trace-tokio
+  enforces `Limits` via the shared `LimitTracker`; boot-script
+  `KernelProcess` was a non-issue (enum-variant fields are already
+  public). See git log.
 
 - **erly-sys oracle.** 11 of 12 BIF codecs that owe an ADR-0008 oracle
   have committed oracles; erly-sys is the remainder. Engineering
@@ -302,6 +293,12 @@ removed entirely; git log carries the history.
 
 - **Small follow-ups (live items).** Sweep together when a forcing
   function appears.
+  - *Closed in the post-arc wave:* `ZeroCreation` unit-test sweep
+    (16/16 blocking clients); `EprofMfa`/`CprofMfa` alias removal;
+    `with_adapter` framing (only `erly-trace-tokio` still carried
+    the stale wording); iter-level guard sweep (verified n/a --
+    the `erly-trace-blocking` guard was a one-off; no sibling
+    carries the redundant pattern).
   - *xtask `check-scope-docs` block-comment edge case.* The test-count
     heuristic strips `//`-prefixed lines but would still inflate on
     block-commented `#[test]` (inside `/* ... */`). No instances

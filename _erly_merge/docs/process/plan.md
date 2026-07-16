@@ -44,40 +44,35 @@ See `loop.md` for how to update this file.
 
 ## Now
 
-**BIF codec mutation gap (arc).** Closing the documented
-completeness gap where codec crates ship the query half of an OTP
-module and route mutation BIFs to `-control` siblings that do not
-exist (`backlog.md` "BIF codec mutation gap";
-`scope-and-completeness.md` "BIF codec completeness"). No new
-crates -- mutations land in the existing codec + `-blocking` +
-`-tokio` triplet, per the `erly-supervisor` / `erly-sys`
-precedent. DoD per crate: encoders + decoders + client methods +
-encoding/decoding unit tests + mock-adapter reply tests (both
-runtimes) + realotp round-trip + differential oracle regen +
-scope-doc sync (mutation moved from Known-gaps/Out-of-scope into
-Scope).
+**Post-arc scope-doc-audit wave + first crate buildout --
+validating.** The BIF-codec mutation-gap arc is complete (all 8
+codecs; see *Last completed*). This session ran a broad follow-on
+wave through the agent-slot pool that cleared the bulk of the
+standing scope-doc-audit / code-issue backlog and shipped the two
+crates the arc surfaced, then a full `just preflight` on
+`backlog-work` to validate the integrated tree before the branch
+advances toward `main`.
 
-Ordered smallest-first so the template is proven before the
-heavier codecs: **persistent-term (done)** -> **pg (done)** ->
-**process-info (done)** -> **global (done)** -> **net-kernel
-(done: set_net_ticktime + allow; ...)** -> **sys (done:
-terminate/no_debug/change_code/remove; replace_state/install
-fun-deferred; no -tokio sibling exists)** -> **app-runtime
-(done: 17 lifecycle BIFs)** -> **code (done: 18 path+load
-BIFs)**. Arc's remaining tail: `cprof` (pause/stop/restart --
-a `-blocking`/`-tokio` lifecycle pair, different shape from the
-codec triplets) and the non-mutation-gap backlog items
-(typed-error un-stringifying in beam-disasm/relup/appup,
-trace-tokio Limits enforcement, etc.).
-See the `backlog.md` table for the full per-crate BIF lists.
+Immediately next (none yet started -- see `backlog.md`): the
+remaining tail is BEAM-oracle-bearing client gaps and host-crate
+wiring -- `erly-cprof` pause/stop/restart and `erly-fprof`
+start/stop/cpu_time (both want a differential oracle + realotp, so
+subagent writes the code/oracle-code and the orchestrator runs the
+BEAM steps at merge), `erly-genserver-{blocking,tokio}`
+continue-path / trap_exit bridge wiring, `erly-erpc-host`
+reply-mode/cast/noconnection, the `erly-cluster-tokio` parity trio
+(ets_first_keys, nodes_connected, code_which), and the
+`erly-node-blocking` `undef`-sentinel + direct-exit payload
+framing. The `erly-test-epmd` workspace-coordinator (latent
+EPMD leak) is the standing infra item.
 
-Now run via the agent-slot pool (`scripts/agent-pool-*.sh`,
-`ERLY_POOL_BASE=backlog-work`): up to 3 sonnet subagents in
-parallel do codec + clients + tests + scope-doc sync + oracle
-*code*; the orchestrator runs the BEAM steps (oracle regen +
-realotp) serially at merge and cherry-picks each `agent-slot-N`
-onto `backlog-work`. Keeping BEAM single-threaded avoids the
-epmd/pid-ceiling contention.
+Pool workflow (`scripts/agent-pool-*.sh`,
+`ERLY_POOL_BASE=backlog-work`): up to 3 sonnet subagents +
+main-session orchestrator; subagents do codec/clients/tests/
+scope-doc sync + oracle *code* (no BEAM); the orchestrator runs
+BEAM steps (oracle regen + realotp) serially at merge and
+cherry-picks each `agent-slot-N` onto `backlog-work`. Detail in
+the `agent-pool-orchestration` memory.
 
 ## Up next
 
@@ -117,34 +112,39 @@ sequenced later in the wave plan.
 
 ## Last completed
 
-**BIF-codec-mutation-gap arc -- 8 crates shipped** (5 solo, then
-2 pool batches of 3). Each closed its codec's mutation BIFs in
-the existing codec + `-blocking` (+ `-tokio` where it exists)
-triplet, per the `erly-supervisor` precedent; every one carries
-full tests + differential oracle + three-scope-doc sync, and
-each made OTP-evidenced ship/defer judgments:
+**Post-arc scope-doc-audit wave + first crate buildout** (agent-
+slot pool, ~20 chunks, all merged to `backlog-work`; full
+`just preflight` green). Cleared the bulk of the standing
+scope-doc-audit / code-issue backlog and shipped the two crates
+the mutation-gap arc surfaced:
 
-- **persistent-term** (`put`, `erase`), **pg** (`join`, `leave` +
-  `LeaveOutcome`, `ensure_local` caveat) -- solo, reviewed.
-- **process-info** (`process_flag/3`; `/2` reclassified
-  out-of-domain -- ephemeral rex worker).
-- **global** (`register_name/2`, `unregister_name/1`,
-  `re_register_name/2`, `set_lock/1,2`, `del_lock/1,2` + `LockId`;
-  resolve-fun / external-C-node forms deferred).
-- **net-kernel** (`set_net_ticktime`, `allow` + typed outcomes;
-  connect/disconnect/setopts/start/stop deferred with blockers --
-  surfaced the "no typed inet-opts surface" backlog item).
-- **sys** (`terminate`, `no_debug`, `change_code`, `remove`;
-  `replace_state`/`install` fun-deferred; **no `-tokio` sibling
-  exists** -- separate chunk).
-- **app-runtime** (17 lifecycle BIFs + 5 types; raw AppSpec /
-  legacy dist_ac deferred).
-- **code** (18 path+load BIFs + 10 types; no deferrals).
+- **Typed-error preservation** (CLAUDE.md stringify pitfall):
+  relup/appup/app-resource `SourceParse` and beam-disasm
+  `ChunkDecode` now carry the typed source; beam-format gained
+  `IndexTableMalformed` for the misnamed index-table sites.
+- **Capability fills:** trace-tokio now enforces `Limits` (reuses
+  the blocking `LimitTracker`); childspec resolves multi-var
+  `c_let`; file-host `write_file_info`; dets `lookup`; erl-term
+  utf16/32 + signed + little/native + sub-byte segments;
+  erl-rewrite RenameModule / RenameFunction / ConstantFold.
+- **`erly-etf::compare_terms`** -- the workspace's canonical
+  Erlang term-order comparator (oracle-backed vs OTP 29); wired
+  into io-lib `~k` map sort and mnesia `ordered_set`.
+- mnesia `current_state` DCD/DCL fold; release sys_config/vm_args;
+  project-probe SCM URLs; cluster `code:which/1`. Scope-doc
+  reconciliation: node-blocking, cluster-family, crashdump, mnesia
+  (FALLBACK.BUP / secondary-index deferrals verified-stand).
+  Sweeps: ZeroCreation unit test x16; EprofMfa/CprofMfa alias
+  removal; with_adapter reframing; iter-guard (verified n/a).
+- **Buildout (2 new crates):** `erly-inet-opts` (sans-io typed
+  inet-option model, layer 3) and `erly-sys-tokio` (completes the
+  sys codec/blocking/tokio triple, layer 5); then
+  `net_kernel:setopts` wired via erly-inet-opts, closing the last
+  net-kernel mutation deferral.
 
-Infra: ported dreamvm's agent-pool scripts with **btrfs reflink
-target seeding** (~99.5% fewer physical writes per cold slot;
-`chore(scripts)` commit). Workflow + gotchas in the
-`agent-pool-orchestration` memory.
+Each chunk: full tests + scope-doc sync; two carried regenerated
+OTP-29 oracles (compare_terms, erl-term). Pool workflow +
+gotchas in the `agent-pool-orchestration` memory.
 
 ## Recent discoveries
 
