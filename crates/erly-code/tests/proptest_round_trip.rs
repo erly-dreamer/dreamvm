@@ -114,7 +114,17 @@ fn string_to_charlist(s: &str) -> Term {
     if s.is_empty() {
         return Term::Nil;
     }
-    let elements: Vec<Term> = s.chars().map(|c| Term::SmallInteger(c as u8)).collect();
+    let elements: Vec<Term> = s
+        .chars()
+        .map(|c| {
+            let n = c as u32;
+            if n <= u8::MAX as u32 {
+                Term::SmallInteger(n as u8)
+            } else {
+                Term::Integer(n as i32)
+            }
+        })
+        .collect();
     Term::List {
         elements,
         tail: Box::new(Term::Nil),

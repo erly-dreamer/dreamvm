@@ -38,7 +38,17 @@ fn tuple2(a: Term, b: Term) -> Term {
 }
 
 fn charlist(s: &str) -> Term {
-    let elems: Vec<Term> = s.chars().map(|c| Term::SmallInteger(c as u8)).collect();
+    let elems: Vec<Term> = s
+        .chars()
+        .map(|c| {
+            let n = c as u32;
+            if n <= u8::MAX as u32 {
+                Term::SmallInteger(n as u8)
+            } else {
+                Term::Integer(n as i32)
+            }
+        })
+        .collect();
     if elems.is_empty() {
         Term::Nil
     } else {
