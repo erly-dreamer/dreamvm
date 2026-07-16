@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::{
-    BeamBootStage, BootError, ProcessSpec, SchedulerRuntimeService, SendError, ShutdownOutcome,
-    SpawnError, Vm, VmConfig, runtime_assembly,
+    BeamBootStage, BootError, ProcessSpec, SchedulerRuntimeService, SchedulerTopology, SendError,
+    ShutdownOutcome, SpawnError, Vm, VmConfig, runtime_assembly,
 };
 use dreamvm_sched::Scheduler;
 use erly_symbols::Atom;
@@ -123,6 +123,129 @@ fn event_position(events: &[&'static str], event: &'static str) -> usize {
         .iter()
         .position(|candidate| *candidate == event)
         .unwrap_or_else(|| panic!("missing event {event:?} in {events:?}"))
+}
+
+struct WorkerAwareService {
+    events: Events,
+    role: &'static str,
+    drove: bool,
+}
+
+impl SchedulerRuntimeService for WorkerAwareService {
+    fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+        record(&self.events, "worker-created");
+        Some(Box::new(Self {
+            events: Arc::clone(&self.events),
+            role: "worker",
+            drove: false,
+        }))
+    }
+
+    fn drive(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        if self.drove {
+            return;
+        }
+        self.drove = true;
+        record(
+            &self.events,
+            match self.role {
+                "primary" => "primary-drive",
+                "worker" => "worker-drive",
+                _ => unreachable!("test service has only two roles"),
+            },
+        );
+    }
+
+    fn begin_shutdown(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        record(
+            &self.events,
+            match self.role {
+                "primary" => "primary-begin",
+                "worker" => "worker-begin",
+                _ => unreachable!("test service has only two roles"),
+            },
+        );
+    }
+
+    fn finish_shutdown(
+        self: Box<Self>,
+        _scheduler: &mut Scheduler,
+        _runtime: &tokio::runtime::Handle,
+    ) {
+        record(
+            &self.events,
+            match self.role {
+                "primary" => "primary-finish",
+                "worker" => "worker-finish",
+                _ => unreachable!("test service has only two roles"),
+            },
+        );
+    }
+
+    fn abort(self: Box<Self>, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        record(&self.events, "unexpected-abort");
+    }
+}
+
+#[test]
+fn topology_service_drives_each_worker_and_finishes_workers_before_coordinator() {
+    let _serial = serial_test();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let service_events = Arc::clone(&events);
+    let topology = SchedulerTopology::new(2).expect("two-worker topology");
+    let config = VmConfig::new().scheduler_topology(topology);
+    let config = runtime_assembly::attach_runtime_service(config, move |_, _| {
+        Ok::<_, Infallible>(WorkerAwareService {
+            events: Arc::clone(&service_events),
+            role: "primary",
+            drove: false,
+        })
+    });
+
+    let vm = Vm::start_blocking(config).expect("worker-aware service boots");
+    wait_for(&events, "primary-drive");
+    wait_for(&events, "worker-drive");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+
+    let events = events.lock().expect("events lock");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| **event == "worker-created")
+            .count(),
+        1,
+        "one service instance is created for the one sibling worker"
+    );
+    assert!(event_position(&events, "primary-begin") < event_position(&events, "worker-begin"));
+    assert!(event_position(&events, "worker-finish") < event_position(&events, "primary-finish"));
+    assert!(!events.contains(&"unexpected-abort"));
+}
+
+#[test]
+fn timed_out_topology_shutdown_still_finishes_workers_before_coordinator() {
+    let _serial = serial_test();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let service_events = Arc::clone(&events);
+    let topology = SchedulerTopology::new(2).expect("two-worker topology");
+    let config = VmConfig::new()
+        .scheduler_topology(topology)
+        .shutdown_timeout(Duration::ZERO);
+    let config = runtime_assembly::attach_runtime_service(config, move |_, _| {
+        Ok::<_, Infallible>(WorkerAwareService {
+            events: Arc::clone(&service_events),
+            role: "primary",
+            drove: false,
+        })
+    });
+
+    let vm = Vm::start_blocking(config).expect("worker-aware service boots");
+    wait_for(&events, "worker-drive");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::TimedOut);
+
+    let events = events.lock().expect("events lock");
+    assert!(event_position(&events, "primary-begin") < event_position(&events, "worker-begin"));
+    assert!(event_position(&events, "worker-finish") < event_position(&events, "primary-finish"));
+    assert!(!events.contains(&"unexpected-abort"));
 }
 
 #[test]

@@ -148,6 +148,25 @@ fn runtime_error_from_infallible(
 /// while it waits. This hook is not permission to block inside a BIF body.
 /// Implementations must not move or retain `scheduler`.
 pub trait SchedulerRuntimeService: Send + 'static {
+    /// Create the service instance driven by one sibling scheduler worker.
+    ///
+    /// The runtime calls this once per sibling after the primary service has
+    /// booted and before that worker begins running scheduler slots. Returning
+    /// `None` keeps the service primary-only, which is the default. A service
+    /// that coordinates scheduler-owned work across a topology can return a
+    /// lightweight worker instance sharing only the state that coordinator
+    /// needs.
+    ///
+    /// Worker instances receive the same drive and shutdown lifecycle as the
+    /// primary instance. On graceful shutdown, the primary service stops
+    /// admission first, every worker service then begins shutdown, drains, and
+    /// finishes on its owning thread, and only then does the primary service
+    /// finish. This ordering lets a coordinator keep shared resources alive
+    /// while workers flush their final scheduler-owned work.
+    fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+        None
+    }
+
     /// Drive one bounded service cycle after a scheduler slot.
     fn drive(&mut self, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle);
 
@@ -191,6 +210,15 @@ impl RuntimeServiceSet {
 
 #[cfg(feature = "beam")]
 impl SchedulerRuntimeService for RuntimeServiceSet {
+    fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+        let services = self
+            .services
+            .iter_mut()
+            .filter_map(|service| service.worker_service())
+            .collect();
+        Self::boxed(services)
+    }
+
     fn drive(&mut self, scheduler: &mut Scheduler, runtime: &tokio::runtime::Handle) {
         for service in &mut self.services {
             service.drive(scheduler, runtime);
@@ -601,7 +629,8 @@ impl SchedulerRuntime {
         #[cfg(not(feature = "beam"))]
         let sibling_notifies: Vec<Arc<tokio::sync::Notify>> = Vec::new();
 
-        let mut sibling_threads = Vec::with_capacity(siblings.len());
+        let mut sibling_threads: Vec<JoinHandle<()>> = Vec::with_capacity(siblings.len());
+        let mut sibling_start_txs = Vec::with_capacity(siblings.len());
         #[cfg(feature = "beam")]
         let mut sibling_shutdown_handles: Vec<SiblingShutdownHandle> =
             Vec::with_capacity(siblings.len());
@@ -616,6 +645,9 @@ impl SchedulerRuntime {
                 std::sync::mpsc::channel::<SiblingShutdownRequest>();
             #[cfg(feature = "beam")]
             let sibling_notify = Arc::clone(&sibling_notifies[index]);
+            let (sibling_start_tx, sibling_start_rx) =
+                std::sync::mpsc::sync_channel::<Option<RuntimeService>>(1);
+            let (sibling_ready_tx, sibling_ready_rx) = std::sync::mpsc::sync_channel(1);
             let thread = std::thread::Builder::new()
                 .name(format!("dreamvm-scheduler-{scheduler_id}"))
                 .stack_size(scheduler_stack_size())
@@ -623,19 +655,33 @@ impl SchedulerRuntime {
                     let _guard = sibling_handle.enter();
                     #[cfg(feature = "beam")]
                     sibling.claim_fiber_home_thread();
+                    let _ = sibling_ready_tx.send(());
+                    let Ok(mut service) = sibling_start_rx.recv() else {
+                        return;
+                    };
                     while !stop_sibling.load(Ordering::Relaxed) {
                         #[cfg(feature = "beam")]
                         if let Ok(request) = sibling_shutdown_rx.try_recv() {
                             let outcome = drain_sibling_for_shutdown(
                                 &mut sibling,
+                                service.as_deref_mut(),
                                 &sibling_handle,
                                 request.deadline,
                             );
+                            if let Some(service) = service.take() {
+                                service.finish_shutdown(&mut sibling, &sibling_handle);
+                            }
                             let _ = request.reply.send(outcome);
                             return;
                         }
                         let result = run_scheduler_once(&mut sibling);
+                        if let Some(service) = service.as_mut() {
+                            service.drive(&mut sibling, &sibling_handle);
+                        }
                         if sibling_run_is_terminal(&result) {
+                            if let Some(service) = service.take() {
+                                service.abort(&mut sibling, &sibling_handle);
+                            }
                             return;
                         }
                         if matches!(result, RunResult::Drained)
@@ -644,9 +690,28 @@ impl SchedulerRuntime {
                             sibling.park_for_io_public(idle_park_ms);
                         }
                     }
+                    if let Some(service) = service.take() {
+                        service.abort(&mut sibling, &sibling_handle);
+                    }
                 });
             match thread {
                 Ok(thread) => {
+                    if sibling_ready_rx.recv().is_err() {
+                        stop.store(true, Ordering::Relaxed);
+                        drop(sibling_start_txs);
+                        let _ = thread.join();
+                        for notify in &sibling_notifies {
+                            notify.notify_one();
+                        }
+                        for thread in sibling_threads {
+                            let _ = thread.join();
+                        }
+                        if let Some(runtime) = owned_runtime.take() {
+                            runtime.shutdown_background();
+                        }
+                        return Err(SchedulerRuntimeError::SchedulerBootStopped.into());
+                    }
+                    sibling_start_txs.push(sibling_start_tx);
                     sibling_threads.push(thread);
                     #[cfg(feature = "beam")]
                     sibling_shutdown_handles.push(SiblingShutdownHandle {
@@ -656,6 +721,7 @@ impl SchedulerRuntime {
                 }
                 Err(source) => {
                     stop.store(true, Ordering::Relaxed);
+                    drop(sibling_start_txs);
                     for notify in &sibling_notifies {
                         notify.notify_one();
                     }
@@ -688,10 +754,7 @@ impl SchedulerRuntime {
                     boot(&mut scheduler, &drive_handle)
                 }));
                 let mut service = match boot {
-                    Ok(Ok(service)) => {
-                        let _ = boot_tx.send(Ok(()));
-                        service
-                    }
+                    Ok(Ok(service)) => service,
                     Ok(Err(source)) => {
                         let _ = boot_tx.send(Err(SchedulerRuntimeStartError::Service { source }));
                         return;
@@ -703,6 +766,21 @@ impl SchedulerRuntime {
                         return;
                     }
                 };
+                for start in sibling_start_txs {
+                    let worker = service
+                        .as_mut()
+                        .and_then(|service| service.worker_service());
+                    if start.send(worker).is_err() {
+                        if let Some(service) = service.take() {
+                            service.abort(&mut scheduler, &drive_handle);
+                        }
+                        let _ = boot_tx.send(Err(SchedulerRuntimeStartError::Runtime(
+                            SchedulerRuntimeError::SchedulerBootStopped,
+                        )));
+                        return;
+                    }
+                }
+                let _ = boot_tx.send(Ok(()));
                 while !stop_thread.load(Ordering::Relaxed) {
                     if let Ok(request) = shutdown_rx.try_recv() {
                         let outcome = drain_for_shutdown(
@@ -1004,28 +1082,23 @@ fn drain_for_shutdown(
     if let Some(service) = service.as_deref_mut() {
         service.begin_shutdown(scheduler, runtime);
     }
-    if !settled {
-        return ShutdownOutcome::TimedOut;
-    }
-
-    let hooks_completed =
-        scheduler.apply_kernel_shutdown_hooks_bounded(&mut timeout_ms, started, fallback_ms);
+    let hooks_completed = settled
+        && scheduler.apply_kernel_shutdown_hooks_bounded(&mut timeout_ms, started, fallback_ms);
     let sibling_replies = request_sibling_shutdown(sibling_shutdown_handles, deadline);
     scheduler.begin_shutdown_drain();
-    if !hooks_completed {
-        return ShutdownOutcome::TimedOut;
-    }
-
-    let primary_drained = drive_until_terminal(scheduler, service, runtime, deadline, true);
+    let primary_drained =
+        hooks_completed && drive_until_terminal(scheduler, service, runtime, deadline, true);
     let mut sibling_stopped = false;
     let mut sibling_timed_out = false;
+    // Each sibling applies `deadline` inside its own drain and therefore
+    // reports `TimedOut` promptly once cooperative work can observe it. Still
+    // wait for the acknowledgement after that point: the worker service must
+    // finish before the primary service releases coordinator-owned resources.
+    // As with the final thread join, a callback which blocks its owning worker
+    // cannot be preempted safely inside this process.
     for (admitted, reply) in sibling_replies {
         let outcome = if !admitted {
             ShutdownOutcome::SchedulerStopped
-        } else if let Some(deadline) = deadline {
-            reply
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or(ShutdownOutcome::SchedulerStopped)
         } else {
             reply.recv().unwrap_or(ShutdownOutcome::SchedulerStopped)
         };
@@ -1033,7 +1106,7 @@ fn drain_for_shutdown(
         sibling_timed_out |= matches!(outcome, ShutdownOutcome::TimedOut);
     }
 
-    if !primary_drained || sibling_timed_out {
+    if !settled || !primary_drained || sibling_timed_out {
         ShutdownOutcome::TimedOut
     } else if sibling_stopped {
         ShutdownOutcome::SchedulerStopped
@@ -1077,14 +1150,18 @@ fn request_sibling_shutdown(
 #[cfg(feature = "beam")]
 fn drain_sibling_for_shutdown(
     scheduler: &mut Scheduler,
+    mut service: Option<&mut dyn SchedulerRuntimeService>,
     runtime: &tokio::runtime::Handle,
     deadline: Option<Instant>,
 ) -> ShutdownOutcome {
     // Shutdown deliberately bypasses the online-scheduler gate. An offline
     // worker can still own parked processes; it must apply teardown signals
     // and empty that local table or the VM could never join it cleanly.
+    if let Some(service) = service.as_deref_mut() {
+        service.begin_shutdown(scheduler, runtime);
+    }
     scheduler.begin_shutdown_drain();
-    if drive_until_terminal(scheduler, None, runtime, deadline, true) {
+    if drive_until_terminal(scheduler, service, runtime, deadline, true) {
         ShutdownOutcome::Drained
     } else {
         ShutdownOutcome::TimedOut
