@@ -194,10 +194,16 @@ in  {ok, {SupFlags, ChildSpecs}}
 
 The extractor threads a `HashMap<var_name, &Cerl>` environment through
 `c_let` nodes and resolves `c_var` references before pattern matching.
-Only single-variable `let` bindings are tracked (the common form inside
-`init/1`); multi-variable lets are not typical in this context and their
-vars are left unresolved (the bound expression becomes `Unknown` when
-matched as a child list).
+Both single-variable `let` bindings (the common form inside `init/1`)
+and multi-variable lets (`let <A, B> = <e1, e2> in ...`, where the
+compiler emits the arg as a `c_values` node) are tracked: each
+`var[i]` is bound to the matching `element[i]` for the body's scope
+and restored on exit. The multi-var arm is guarded on an exact arity
+match between the var list and the `c_values` element count and
+requires every var to be a `c_var`; a mismatched or non-`c_values`
+arg installs no bindings, leaving the vars unresolved (the bound
+expression becomes `Unknown` when matched as a child list) rather
+than fabricating a binding for a shape the walker does not understand.
 
 ## Out of scope
 
@@ -243,27 +249,14 @@ matched as a child list).
   *Engineering reason:* the harness dep would pull a blocking-client stack
   into a sans-io analysis crate.
 
-### Known gaps
-
-- **Multi-variable let-binding tracking.** `c_let` nodes with multiple
-  vars (e.g. `let <A, B> = ... in ...`) appear in binary-match patterns
-  but not in typical supervisor `init/1` returns. The cerl walker tracks
-  only single-var `c_let` bindings (the form `init/1` uses); a multi-var
-  let leaves the bound vars unresolved (`Resolved::Unknown` for the
-  matched field, `Completeness::Partial` for the branch). The fallback is
-  safe (no fabrication, no panic). Multi-var lets are outside the
-  supervisor `init/1` input shape, so the gap does not affect this
-  crate's domain. The fix (an `env` extension loop over the var list
-  paired with destructuring the arg shape) is straightforward if a
-  module ever surfaces the shape.
-
 ## Definition of done for v0.1
 
 - `extract_child_specs` implemented and total (never panics on any typed
   `Module` input).
 - Map-form and legacy 6-tuple child spec parsing implemented with OTP
   defaults for map-form optional keys.
-- Let-binding resolution for single-var `c_let` wrappers implemented.
+- Let-binding resolution for single-var and multi-var `c_let` wrappers
+  implemented (multi-var guarded on a `c_values` arity match).
 - `case` branch iteration with compiler-generated failure-clause skipping
   implemented.
 - `Completeness::Partial` produced when any branch yields a non-literal
@@ -344,12 +337,14 @@ total over the typed tree.
     check rejects the non-list second element).
   Non-supervisor fixtures (`apply_refs`, `arith`, `binary`, `case_expr`,
   `funs`, `map`, `receive_block`, `records`, `try_catch`) assert `None`.
-- **Inline unit tests** (`src/extract.rs`, 17 tests): `Shutdown` type
+- **Inline unit tests** (`src/extract.rs`): `Shutdown` type
   boundary conditions (small integer, positive integer, negative integer
   rejection, BigInt fitting u64, BigInt overflow rejection, negative BigInt
   rejection); env-resolving regression tests for partial map and tuple
   specs, let-binding restoration across sibling clauses, and nested
-  shadowed-let restoration; empty child-list and unrecognised
+  shadowed-let restoration; multi-var `c_let` binding resolution (both
+  bound vars load-bearing) and its arity-mismatch safe fallback; empty
+  child-list and unrecognised
   child-spec-shape branches; and focused helper tests for match-fail
   detection, list-shape detection, term-list spine counting, and
   `modules` field extraction. These exercise OTP's `infinity` /

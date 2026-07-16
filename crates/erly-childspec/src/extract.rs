@@ -35,8 +35,8 @@ use crate::types::{
     SupervisorChildSpecs,
 };
 use erly_core_erlang::{
-    CCase, CClause, CLet, CLiteral, CMap, CMapPair, CSeq, CTuple, CVar, Cerl, FunctionName, Module,
-    VarName,
+    CCase, CClause, CLet, CLiteral, CMap, CMapPair, CSeq, CTuple, CValues, CVar, Cerl,
+    FunctionName, Module, VarName,
 };
 use erly_etf::Term;
 use erly_symbols::Atom;
@@ -108,27 +108,60 @@ impl ExtractCtx {
 
     fn analyse_with_env<'a>(&mut self, node: &'a Cerl, env: &mut HashMap<&'a VarName, &'a Cerl>) {
         match node {
-            // let <Var> = Rhs in Body -- extend the environment and recurse.
+            // let <Vars> = Rhs in Body -- extend the environment and recurse.
             Cerl::Let(CLet {
                 vars, arg, body, ..
             }) => {
                 // vars is a list of c_var nodes; arg is the bound value.
-                // Only handle the single-var case (the common form for let
-                // inside supervisor init/1). The variable name can be a
-                // user-visible atom (e.g. `ChildSpecs`) or a compiler-
-                // generated numeric id (e.g. `_2` -- `VarName::Integer(2)`);
-                // both are bindable.
-                let binding = if vars.len() == 1
-                    && let Cerl::Var(CVar { name, .. }) = &vars[0]
-                {
-                    Some((name, env.insert(name, arg.as_ref())))
+                // Two shapes are bindable:
+                //  * single-var `let <V> = Rhs`      -> bind V -> Rhs
+                //  * multi-var `let <A, B> = <e1, e2>` -> bind A -> e1,
+                //    B -> e2, where the compiler emits `arg` as a c_values
+                //    node (`Cerl::Values`) whose arity matches the var
+                //    count.
+                // The variable name can be a user-visible atom (e.g.
+                // `ChildSpecs`) or a compiler-generated numeric id (e.g.
+                // `_2` -- `VarName::Integer(2)`); both are bindable.
+                //
+                // The multi-var arm is guarded on an exact arity match and
+                // requires every var to be a `Cerl::Var`. If the arg is not
+                // a c_values node, or its arity differs, no bindings are
+                // installed -- the body stays unresolved (Partial) rather
+                // than fabricating a binding for a shape we do not
+                // understand.
+                let pairs: Vec<(&VarName, &Cerl)> = if vars.len() == 1 {
+                    match &vars[0] {
+                        Cerl::Var(CVar { name, .. }) => vec![(name, arg.as_ref())],
+                        _ => Vec::new(),
+                    }
+                } else if let Cerl::Values(CValues { es, .. }) = arg.as_ref() {
+                    if es.len() == vars.len() && vars.iter().all(|v| matches!(v, Cerl::Var(_))) {
+                        vars.iter()
+                            .zip(es.iter())
+                            .filter_map(|(v, e)| match v {
+                                Cerl::Var(CVar { name, .. }) => Some((name, e)),
+                                _ => None,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
                 } else {
-                    None
+                    Vec::new()
                 };
+
+                // Install each binding, saving the previous value so we can
+                // restore the environment after recursing into the body.
+                let saved: Vec<(&VarName, Option<&Cerl>)> = pairs
+                    .iter()
+                    .map(|&(name, value)| (name, env.insert(name, value)))
+                    .collect();
 
                 self.analyse_with_env(body, env);
 
-                if let Some((name, old)) = binding {
+                // Restore in reverse insertion order so that any within-let
+                // shadowing unwinds correctly.
+                for (name, old) in saved.into_iter().rev() {
                     match old {
                         Some(previous) => {
                             env.insert(name, previous);
@@ -1337,6 +1370,116 @@ mod tests {
         // Other literals come through.
         assert_eq!(spec.restart, Resolved::Known(RestartType::Permanent));
         assert_eq!(spec.child_type, Resolved::Known(ChildType::Worker));
+    }
+
+    #[test]
+    fn multi_var_let_resolves_all_bound_vars() {
+        // The compiler can emit a multi-value `let` when several bindings
+        // are computed together:
+        //   let <Id, ChildSpecs> =
+        //         <worker_x,
+        //          [ {Id, {my_worker,start_link,[]},
+        //             permanent, 5000, worker, [my_worker]} ]>
+        //   in {ok, {#{}, ChildSpecs}}
+        // The `arg` is a c_values node whose arity matches the var count.
+        // Both bindings are load-bearing: `ChildSpecs` is needed to reach
+        // the child list at all, and `Id` is needed for the 6-tuple's id
+        // field to resolve. This exercises the multi-var env extension end
+        // to end through `analyse_with_env`.
+        let id_var = ssa_var("Id");
+        let child_specs_var = ssa_var("ChildSpecs");
+
+        // A partially-literal 6-tuple whose id element is the bound `Id`
+        // var; every other element is a literal.
+        let spec_tuple = Cerl::Tuple(CTuple {
+            anno: Vec::new(),
+            es: vec![
+                id_var.clone(),
+                lit_term(Term::Tuple(vec![
+                    Term::Atom(Atom::known("my_worker")),
+                    Term::Atom(Atom::known("start_link")),
+                    Term::Nil,
+                ])),
+                lit_atom("permanent"),
+                lit_term(Term::Integer(5000)),
+                lit_atom("worker"),
+                lit_term(Term::List {
+                    elements: vec![Term::Atom(Atom::known("my_worker"))],
+                    tail: Box::new(Term::Nil),
+                }),
+            ],
+        });
+
+        // The child list as a cons spine (it contains a non-literal tuple,
+        // so the compiler cannot fold it to a single literal).
+        let child_list = Cerl::Cons(CCons {
+            anno: Vec::new(),
+            hd: Box::new(spec_tuple),
+            tl: Box::new(lit_term(Term::Nil)),
+        });
+
+        let node = Cerl::Let(CLet {
+            anno: Vec::new(),
+            vars: vec![id_var, child_specs_var.clone()],
+            arg: Box::new(Cerl::Values(CValues {
+                anno: Vec::new(),
+                es: vec![lit_atom("worker_x"), child_list],
+            })),
+            body: Box::new(cerl_supervisor_return(child_specs_var)),
+        });
+
+        let mut ctx = ExtractCtx::default();
+        ctx.analyse_body(&node);
+
+        assert!(ctx.found_sup_shape);
+        assert_eq!(ctx.specs.len(), 1);
+        assert_eq!(ctx.completeness, Completeness::Complete);
+
+        let spec = &ctx.specs[0];
+        // `Id` resolved through the first binding of the multi-var let.
+        assert_eq!(
+            spec.id,
+            Resolved::Known(Term::Atom(Atom::known("worker_x")))
+        );
+        // The rest of the tuple resolved (proving `ChildSpecs` reached the
+        // list and every field folded).
+        assert_eq!(spec.restart, Resolved::Known(RestartType::Permanent));
+        assert_eq!(spec.child_type, Resolved::Known(ChildType::Worker));
+    }
+
+    #[test]
+    fn multi_var_let_arity_mismatch_keeps_safe_fallback() {
+        // A multi-var `let` whose c_values arg has the WRONG arity must not
+        // bind anything -- the child-list var stays unresolved and the
+        // extraction is Partial (safe fallback, no fabricated binding).
+        //   let <A, ChildSpecs> = <one_value_only>
+        //   in {ok, {#{}, ChildSpecs}}
+        let a_var = ssa_var("A");
+        let child_specs_var = ssa_var("ChildSpecs");
+
+        let node = Cerl::Let(CLet {
+            anno: Vec::new(),
+            vars: vec![a_var, child_specs_var.clone()],
+            // Arity 1 arg for a 2-var let -- mismatch.
+            arg: Box::new(Cerl::Values(CValues {
+                anno: Vec::new(),
+                es: vec![lit_term(Term::Nil)],
+            })),
+            body: Box::new(cerl_supervisor_return(child_specs_var)),
+        });
+
+        let mut ctx = ExtractCtx::default();
+        ctx.analyse_body(&node);
+
+        // The supervisor shape is still recognised (the inner tuple's second
+        // element is a Var, which is list-shaped), but `ChildSpecs` never
+        // resolves, so the child list cannot be walked: Partial, no specs.
+        assert!(ctx.found_sup_shape);
+        assert!(ctx.specs.is_empty());
+        assert_eq!(
+            ctx.completeness,
+            Completeness::Partial("non-literal child list (helper call or variable)")
+        );
     }
 
     #[test]
