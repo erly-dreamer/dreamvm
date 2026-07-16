@@ -552,3 +552,33 @@ encoded_hex = "836D000000020001"
 description = "binary: 32-bit little-endian float"
 source = "<<1:32/float-little>>"
 encoded_hex = "836D000000040000803F"
+
+[[entry]]
+description = "binary: 16-bit half-precision float 1"
+source = "<<1:16/float>>"
+encoded_hex = "836D000000023C00"
+
+[[entry]]
+description = "binary: 16-bit half-precision float -2"
+source = "<<-2:16/float>>"
+encoded_hex = "836D00000002C000"
+
+[[entry]]
+description = "binary: 16-bit half-precision float max finite (65504)"
+source = "<<65504:16/float>>"
+encoded_hex = "836D000000027BFF"
+
+[[entry]]
+description = "binary: 16-bit half-precision float zero"
+source = "<<0:16/float>>"
+encoded_hex = "836D000000020000"
+
+[[entry]]
+description = "binary: 16-bit half-precision float overflow to infinity"
+source = "<<100000:16/float>>"
+encoded_hex = "836D000000027C00"
+
+[[entry]]
+description = "binary: 16-bit half-precision float little-endian"
+source = "<<1:16/float-little>>"
+encoded_hex = "836D00000002003C"

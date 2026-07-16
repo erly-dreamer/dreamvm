@@ -375,7 +375,9 @@ segments, are fully supported.
   tails (`[1, 2 | [3, 4]]`), and binary segments of every
   documented type specifier: integer (default and explicit
   sizes, big / little / native, signed, `unit:N`), float
-  (default and explicit sizes, big / little / native), utf8 /
+  (default and explicit sizes, big / little / native; the 16-bit
+  width is IEEE 754 half-precision / binary16, matching OTP's
+  `f32_to_f16`, not a numeric truncation of the value), utf8 /
   utf16 / utf32 (both endiannesses, including surrogate pairs),
   and non-byte-aligned sizes that produce `BitBinary`
   (`<<5:3>>`, `<<1:1, 0:1, 1:1>>`, `<<300:12>>`). Only

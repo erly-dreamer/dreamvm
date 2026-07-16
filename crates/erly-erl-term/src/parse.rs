@@ -1415,6 +1415,91 @@ fn emit_int_bits(
     Ok(())
 }
 
+/// Convert an `f64` to IEEE 754 half-precision (binary16) bits, matching how
+/// OTP encodes a `<<V:16/float>>` segment.
+///
+/// OTP narrows to a C `float` (f32) and then to `erlfp16`
+/// (`FP16_FROM_FP64` in `erts/emulator/beam/erl_bits.c`), so we narrow through
+/// `f as f32` first -- reproducing the two-step rounding for values that are
+/// not exactly representable in f32.
+///
+/// The f32 -> f16 step is a standard round-to-nearest, ties-to-even
+/// conversion with overflow to infinity (a finite value at or above the
+/// round-to-infinity threshold, ~65520, becomes `Inf` rather than saturating
+/// at the largest finite half, 65504). This matches the behaviour of the
+/// running BEAM, which was verified byte-for-byte against live `erl`
+/// (`<<V:16/float>>`) across a sweep of boundary and random values. NB: the
+/// interpreter's `f32_to_f16` in `erl_bits.c` has an off-by-one at the
+/// overflow edge (`exp > 0x1f` lets a biased exponent of exactly `0x1f`
+/// through to the normal path); the JIT / hardware conversion the emulator
+/// actually runs does the correct IEEE thing, which is what we match.
+///
+/// NaN and infinite inputs cannot arise from parsed term text (there is no
+/// literal for them, and integer coercion cannot produce them), so those arms
+/// exist only for totality: NaN -> a quiet NaN, +/-Inf -> +/-Inf.
+fn f64_to_f16_bits(f: f64) -> u16 {
+    let bits = (f as f32).to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7f_ffff;
+
+    if exp == 0xff {
+        // f32 Inf (mant == 0) or NaN (mant != 0).
+        if mant != 0 {
+            return sign | 0x7e00;
+        }
+        return sign | 0x7c00;
+    }
+
+    // Rebias the exponent from f32 (bias 127) to f16 (bias 15).
+    let e = exp - 127 + 15;
+
+    if e >= 0x1f {
+        // At/above the f16 exponent range: overflow to infinity.
+        return sign | 0x7c00;
+    }
+
+    if e <= 0 {
+        // Subnormal or underflow in f16.
+        if e < -10 {
+            // Below half the smallest subnormal: rounds to signed zero.
+            return sign;
+        }
+        // Restore the implicit leading 1 to form a 24-bit significand, then
+        // shift into subnormal position with round-to-nearest, ties-to-even.
+        let m = mant | 0x80_0000;
+        let shift = (14 - e) as u32; // 14..=24
+        let shifted = m >> shift;
+        let round_bit = (m >> (shift - 1)) & 1;
+        let sticky = u32::from(m & ((1 << (shift - 1)) - 1) != 0);
+        let mut r = shifted;
+        if round_bit == 1 && (sticky == 1 || (shifted & 1) == 1) {
+            // A carry out of the subnormal field lands as the smallest normal
+            // (exponent field 1, mantissa 0), which is the correct result.
+            r += 1;
+        }
+        return sign | (r as u16);
+    }
+
+    // Normal in f16. Round the 23-bit significand to 10 bits, ties-to-even.
+    let mut e16 = e as u32;
+    let round_bit = (mant >> 12) & 1;
+    let sticky = u32::from(mant & 0xfff != 0);
+    let mut m10 = mant >> 13;
+    if round_bit == 1 && (sticky == 1 || (m10 & 1) == 1) {
+        m10 += 1;
+        if m10 == 0x400 {
+            // Mantissa overflow carries into the exponent.
+            m10 = 0;
+            e16 += 1;
+            if e16 >= 0x1f {
+                return sign | 0x7c00;
+            }
+        }
+    }
+    sign | ((e16 << 10) as u16) | (m10 as u16)
+}
+
 /// Emit an IEEE 754 float in the requested byte order (widths 16/32/64).
 fn emit_float_bits(
     buf: &mut BitBuf,
@@ -1425,7 +1510,7 @@ fn emit_float_bits(
     col: u32,
 ) -> Result<(), ParseError> {
     let be: Vec<u8> = match effective {
-        16 => (f as f32 as u16).to_be_bytes().to_vec(),
+        16 => f64_to_f16_bits(f).to_be_bytes().to_vec(),
         32 => (f as f32).to_bits().to_be_bytes().to_vec(),
         64 => f.to_bits().to_be_bytes().to_vec(),
         _ => {
@@ -1693,5 +1778,88 @@ pub(crate) fn codepoints_to_term(codepoints: Vec<u32>) -> Term {
     Term::List {
         elements,
         tail: Box::new(Term::Nil),
+    }
+}
+
+#[cfg(test)]
+mod f16_tests {
+    use super::f64_to_f16_bits;
+
+    // Hand-computed IEEE 754 binary16 encodings, each confirmed against live
+    // `erl` via `<<V:16/float>>`. These exercise the fractional / subnormal /
+    // rounding paths that the integer-only segment parser cannot reach through
+    // parse_term; the end-to-end integer path is covered in tests/unit_binaries.rs.
+    #[test]
+    fn one() {
+        // 1.0 = 0 01111 0000000000
+        assert_eq!(f64_to_f16_bits(1.0), 0x3C00);
+    }
+
+    #[test]
+    fn half() {
+        // 0.5 = 0 01110 0000000000
+        assert_eq!(f64_to_f16_bits(0.5), 0x3800);
+    }
+
+    #[test]
+    fn negative_two() {
+        // -2.0 = 1 10000 0000000000
+        assert_eq!(f64_to_f16_bits(-2.0), 0xC000);
+    }
+
+    #[test]
+    fn max_finite() {
+        // 65504.0 = 0 11110 1111111111 (largest finite binary16).
+        assert_eq!(f64_to_f16_bits(65504.0), 0x7BFF);
+    }
+
+    #[test]
+    fn positive_zero() {
+        assert_eq!(f64_to_f16_bits(0.0), 0x0000);
+    }
+
+    #[test]
+    fn negative_zero() {
+        // -0.0 keeps only the sign bit.
+        assert_eq!(f64_to_f16_bits(-0.0), 0x8000);
+    }
+
+    #[test]
+    fn overflow_to_infinity() {
+        // 1.0e5 exceeds the binary16 range and, per OTP's f32_to_f16, overflows
+        // to +infinity rather than saturating.
+        assert_eq!(f64_to_f16_bits(1.0e5), 0x7C00);
+        assert_eq!(f64_to_f16_bits(-1.0e5), 0xFC00);
+    }
+
+    #[test]
+    fn smallest_normal() {
+        // 2^-14 = 0 00001 0000000000, the smallest positive normal binary16.
+        assert_eq!(f64_to_f16_bits(f64::from(2.0f32.powi(-14))), 0x0400);
+    }
+
+    #[test]
+    fn smallest_subnormal() {
+        // 2^-24, the smallest positive subnormal binary16 = 0x0001.
+        assert_eq!(f64_to_f16_bits(f64::from(2.0f32.powi(-24))), 0x0001);
+    }
+
+    #[test]
+    fn underflow_to_zero() {
+        // 2^-30 is far below the smallest subnormal and underflows to +0.
+        assert_eq!(f64_to_f16_bits(f64::from(2.0f32.powi(-30))), 0x0000);
+    }
+
+    #[test]
+    fn round_to_nearest_even() {
+        // 2049.0 is not exactly representable in binary16 (11 significant bits
+        // give exact integers only up to 2048); it rounds to nearest-even.
+        // 2048.0 = 0x6800; the next representable step is 2 ULP = 2050.0
+        // (0x6801). 2049.0 is the exact midpoint and ties down to even 2048.0.
+        assert_eq!(f64_to_f16_bits(2049.0), 0x6800);
+        // 2050.0 is exactly representable.
+        assert_eq!(f64_to_f16_bits(2050.0), 0x6801);
+        // 2051.0 rounds up to 2052.0 (0x6802).
+        assert_eq!(f64_to_f16_bits(2051.0), 0x6802);
     }
 }

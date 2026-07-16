@@ -534,3 +534,33 @@ source = "<<1:2/unit:8>>"
 [[input]]
 description = "binary: 32-bit little-endian float"
 source = "<<1:32/float-little>>"
+
+# 16-bit float segments -- IEEE 754 half-precision (binary16). OTP encodes
+# these via f32_to_f16 (erts/emulator/beam/erl_bits.c), NOT a numeric
+# truncation of the value. The parser accepts integer-valued segments coerced
+# to float, so these exercise the conversion end-to-end: normal values, the
+# max-finite boundary (65504), overflow to infinity (>= ~65520), signed zero,
+# and little-endian byte order.
+[[input]]
+description = "binary: 16-bit half-precision float 1"
+source = "<<1:16/float>>"
+
+[[input]]
+description = "binary: 16-bit half-precision float -2"
+source = "<<-2:16/float>>"
+
+[[input]]
+description = "binary: 16-bit half-precision float max finite (65504)"
+source = "<<65504:16/float>>"
+
+[[input]]
+description = "binary: 16-bit half-precision float zero"
+source = "<<0:16/float>>"
+
+[[input]]
+description = "binary: 16-bit half-precision float overflow to infinity"
+source = "<<100000:16/float>>"
+
+[[input]]
+description = "binary: 16-bit half-precision float little-endian"
+source = "<<1:16/float-little>>"

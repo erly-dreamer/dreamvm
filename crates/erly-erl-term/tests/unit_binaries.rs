@@ -246,6 +246,80 @@ fn binary_float_explicit_bad_size_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// F-0003b: <<V:16/float>> -- IEEE 754 half-precision (binary16).
+// OTP encodes 16-bit float segments through `f32_to_f16`
+// (erts/emulator/beam/erl_bits.c), NOT a numeric truncation of the value.
+// This parser only accepts INTEGER-valued segments (coerced to float), so the
+// end-to-end tests here use integer literals; the fractional / subnormal /
+// rounding cases live in the `f64_to_f16_bits` unit tests inside parse.rs.
+// Every expected byte pair below was confirmed against live `erl`:
+//   <<V:16/float>> = <<A,B>>  for V in {1, -2, 65504, 0, 100000}.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn binary_float_16_one() {
+    // <<1:16/float>> -> integer 1 coerced to float, half-precision 1.0 = 0x3C00.
+    // This is the exact case the audit found broken: the old truncation
+    // emitted [0x00, 0x01] instead of the IEEE binary16 1.0 = 0x3C00.
+    assert_eq!(
+        parse_term(b"<<1:16/float>>."),
+        Ok(Term::Binary(vec![0x3C, 0x00])),
+        "<<1:16/float>> must coerce int 1 to binary16 1.0, not emit 0x0001"
+    );
+}
+
+#[test]
+fn binary_float_16_negative_two() {
+    // <<-2:16/float>> -> half-precision -2.0 = 0xC000 big-endian (sign bit set).
+    assert_eq!(
+        parse_term(b"<<-2:16/float>>."),
+        Ok(Term::Binary(vec![0xC0, 0x00])),
+        "<<-2:16/float>> must be IEEE binary16 -2.0 (sign bit set)"
+    );
+}
+
+#[test]
+fn binary_float_16_max_half() {
+    // <<65504:16/float>> -> largest finite half = 0x7BFF big-endian.
+    assert_eq!(
+        parse_term(b"<<65504:16/float>>."),
+        Ok(Term::Binary(vec![0x7B, 0xFF])),
+        "<<65504:16/float>> must be the max finite binary16 value"
+    );
+}
+
+#[test]
+fn binary_float_16_zero() {
+    // <<0:16/float>> -> +0.0 = 0x0000 big-endian.
+    assert_eq!(
+        parse_term(b"<<0:16/float>>."),
+        Ok(Term::Binary(vec![0x00, 0x00])),
+        "<<0:16/float>> must be binary16 +0.0"
+    );
+}
+
+#[test]
+fn binary_float_16_overflow_to_infinity() {
+    // <<100000:16/float>> -> 1e5 exceeds the half-precision range and OTP
+    // overflows to +infinity = 0x7C00 big-endian (matching f32_to_f16).
+    assert_eq!(
+        parse_term(b"<<100000:16/float>>."),
+        Ok(Term::Binary(vec![0x7C, 0x00])),
+        "<<100000:16/float>> must overflow to binary16 +infinity"
+    );
+}
+
+#[test]
+fn binary_float_16_little_endian() {
+    // <<1:16/float-little>> -> 0x3C00 byte-reversed = [0x00, 0x3C].
+    assert_eq!(
+        parse_term(b"<<1:16/float-little>>."),
+        Ok(Term::Binary(vec![0x00, 0x3C])),
+        "<<1:16/float-little>> must byte-reverse the big-endian binary16"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // F-0004: /utf8 segment -- value must be in 0..=0x10FFFF before u32 cast
 // OTP erts/emulator/beam/erl_bits.c::erts_bs_put_utf8 raises badarg for
 // out-of-range values.  `value as u32` would silently truncate 2^32 -> 0.
