@@ -603,15 +603,7 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
         "This page lists DREAM's BEAM-visible extensions and the public items\n\
          re-exported by `dreamvm-native`. Each entry names its current stability\n\
          tier and owning subsystem. For compatibility with OTP's existing surface,\n\
-         see `docs/beam-compat-matrix.md`."
-    );
-    let _ = writeln!(s);
-    let _ = writeln!(
-        s,
-        "`cargo xtask surface-inventory --write` generates this file from BIF\n\
-         attributes, interpreter interceptions, and `dreamvm-native` re-exports.\n\
-         `just gate` checks that the file is current and that each public module or\n\
-         extension declares a tier."
+         see [BEAM compatibility](../beam-compat-matrix.md)."
     );
     let _ = writeln!(s);
 
@@ -667,8 +659,7 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
     let _ = writeln!(
         s,
         "`use dreamvm_native::prelude::*` names {prelude_items} common-path items.\n\
-         The named modules below remain the complete facade. The inventory check\n\
-         requires every prelude item to have a tiered named-module owner."
+         The named modules below remain the complete facade."
     );
     let _ = writeln!(s);
     let _ = writeln!(s, "### Curated prelude ({prelude_items} items)");
@@ -696,23 +687,8 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
         let _ = writeln!(s);
     }
 
-    // --- enforcement ---
-    let _ = writeln!(s, "## Enforcement");
-    let _ = writeln!(s);
-    let _ = writeln!(
-        s,
-        "`cargo xtask surface-inventory` fails when a first-party BIF, interpreter\n\
-         interception, or SDK module lacks a `stability:` tag, or when this page has\n\
-         drifted from the source tree. It also checks the source scan against the BIF\n\
-         registries linked by xtask."
-    );
-    let _ = writeln!(s);
-    let _ = writeln!(
-        s,
-        "The prelude check rejects a curated name that has no tiered owning module.\n\
-         Specialist items are expected to remain available only through their named\n\
-         modules."
-    );
+    // --- API policy ---
+    let _ = writeln!(s, "## API policy");
     let _ = writeln!(s);
     let _ = writeln!(
         s,
@@ -737,7 +713,7 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
     let _ = writeln!(
         s,
         "This inventory omits OTP-shaped BIFs such as `erlang:*` and `lists:*`.\n\
-         Those are covered by `docs/beam-compat-matrix.md`."
+         Those are covered by [BEAM compatibility](../beam-compat-matrix.md)."
     );
 
     s

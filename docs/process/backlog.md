@@ -151,7 +151,7 @@ The standing bar carries forward from v0.7: no
 `notsup`/`badarg`/stub/wrong-output anywhere a standard, mise-pinned OTP 29
 build succeeds. `cargo xtask bif-gap-sweep` must remain at zero and be rerun
 after an OTP bump. v0.8's release bar is the user-facing
-[Rust interop release proposition](../rust-interop/09-acceptance.md#release-proposition).
+[Rust interop release scenario](../rust-interop/09-acceptance.md#what-the-release-scenario-checks).
 
 ## 1. The interop buildout
 

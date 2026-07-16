@@ -5,12 +5,7 @@
 This page lists DREAM's BEAM-visible extensions and the public items
 re-exported by `dreamvm-native`. Each entry names its current stability
 tier and owning subsystem. For compatibility with OTP's existing surface,
-see `docs/beam-compat-matrix.md`.
-
-`cargo xtask surface-inventory --write` generates this file from BIF
-attributes, interpreter interceptions, and `dreamvm-native` re-exports.
-`just gate` checks that the file is current and that each public module or
-extension declares a tier.
+see [BEAM compatibility](../beam-compat-matrix.md).
 
 ## Stability tiers
 
@@ -50,8 +45,7 @@ crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
 `use dreamvm_native::prelude::*` names 30 common-path items.
-The named modules below remain the complete facade. The inventory check
-requires every prelude item to have a tiered named-module owner.
+The named modules below remain the complete facade.
 
 ### Curated prelude (30 items)
 
@@ -337,16 +331,7 @@ requires every prelude item to have a tiered named-module owner.
 | `MemoryStats` | `dreamvm-bif-traits` |
 | `ProcessSummary` | `dreamvm-bif-traits` |
 
-## Enforcement
-
-`cargo xtask surface-inventory` fails when a first-party BIF, interpreter
-interception, or SDK module lacks a `stability:` tag, or when this page has
-drifted from the source tree. It also checks the source scan against the BIF
-registries linked by xtask.
-
-The prelude check rejects a curated name that has no tiered owning module.
-Specialist items are expected to remain available only through their named
-modules.
+## API policy
 
 `ExitReasonExt` is sealed because it is an extension trait for the concrete
 `ExitReason` type and no generic API consumes downstream implementations.
@@ -361,4 +346,4 @@ stability tier states how much change to expect.
 ## Scope
 
 This inventory omits OTP-shaped BIFs such as `erlang:*` and `lists:*`.
-Those are covered by `docs/beam-compat-matrix.md`.
+Those are covered by [BEAM compatibility](../beam-compat-matrix.md).

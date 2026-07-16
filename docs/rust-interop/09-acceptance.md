@@ -12,13 +12,13 @@ Its Rust services live in
 described by
 [`acceptance/tokenboard.dream.build.toml`](../../acceptance/tokenboard.dream.build.toml).
 
-## Release proposition
+## What the release scenario checks
 
-> v0.8 is ready when a developer can build and run Tokenboard as a three-node
-> Phoenix-and-Rust application using only public DREAM interfaces, kill any
-> node, and roll out an updated Rust component without losing unrelated work,
-> while ordinary OTP calls, typed Rust-to-BEAM calls, supervision, and
-> observability keep behaving as documented.
+The v0.8 scenario builds and runs Tokenboard as a three-node Phoenix-and-Rust
+application using only public DREAM interfaces. It removes one node, rolls out
+an updated Rust component, and checks that unrelated work survives while
+ordinary OTP calls, typed Rust-to-BEAM calls, supervision, and observability
+keep behaving as documented.
 
 The strict suite includes this as one uninterrupted scenario. It starts three
 nodes from an assembled rule-1.2 Tokenboard executable, keeps live work on a
