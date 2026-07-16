@@ -46,6 +46,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
 use dreamvm_process::{MsgToken, ProcessStatus};
+use dreamvm_resources::DistEvent;
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, ReprView, Term};
 
@@ -603,6 +604,57 @@ fn producer_staged_reply_with_stale_home_wake_rearms_after_migration() {
         &p,
         "producer-staged reply with a stale-home wake after a completed migration",
     );
+}
+
+/// Distribution may choose a scheduler just before the target migrates. The
+/// stale owner must forward the complete event to the directory's current
+/// owner instead of treating the now-absent pid as dead.
+#[test]
+fn stale_distribution_shard_forwards_after_migration() {
+    let (mut scheds, placement) = two_schedulers();
+    let p = spawn_parked_receiver(&mut scheds[VICTIM], "dist_stale_owner");
+    placement
+        .lock()
+        .expect("placement poisoned")
+        .insert(p.clone(), VICTIM);
+
+    scheds[VICTIM]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::MigrateRequest {
+            pid: DreamPid::new(p.clone()),
+            requester_home: THIEF,
+        });
+    let _ = scheds[VICTIM].run_one();
+    for _ in 0..8 {
+        let _ = scheds[THIEF].run_one();
+    }
+    assert!(scheds[VICTIM].process_table().get(&p).is_none());
+    assert!(scheds[THIEF].process_table().get(&p).is_some());
+
+    // Simulate the coordinator having resolved VICTIM immediately before the
+    // handoff. The victim's dist drain must re-resolve and forward this exact
+    // event to THIEF.
+    scheds[VICTIM].dist_inbox_sender().push(DistEvent::Send {
+        to: DreamPid::new(p.clone()),
+        msg: off(Term::from(73i64)),
+        trace_token: None,
+    });
+    let _ = scheds[VICTIM].run_one();
+    let _ = scheds[THIEF].run_one();
+
+    let messages: Vec<i64> = scheds[THIEF]
+        .process_table()
+        .get(&p)
+        .expect("migrated receiver remains resident")
+        .inbox
+        .peek_all()
+        .iter()
+        .map(|term| match term.view() {
+            ReprView::Int(value) => value,
+            other => panic!("expected integer dist payload, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(messages, vec![73]);
 }
 
 /// #168 HOP 6 -- the stale-home wake targets a home the owner has since LEFT

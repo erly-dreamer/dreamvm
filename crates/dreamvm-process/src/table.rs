@@ -3680,6 +3680,20 @@ impl ProcessTable {
         self.inbox_directory.is_some()
     }
 
+    /// Current owning scheduler for a live local pid, according to the
+    /// migration-stable inbox directory.
+    pub fn inbox_owner(&self, pid: &ErlPid) -> Option<usize> {
+        self.inbox_directory
+            .as_ref()
+            .and_then(|directory| directory.get(pid))
+            .map(|(home, _)| home)
+    }
+
+    /// This table's scheduler-home index when it belongs to a scheduler set.
+    pub fn scheduler_home(&self) -> Option<usize> {
+        self.cross_sched.as_ref().map(|outbox| outbox.home)
+    }
+
     /// Whether cross-scheduler delivery is active (multi-scheduler N > 1).
     #[inline]
     pub fn cross_sched_installed(&self) -> bool {

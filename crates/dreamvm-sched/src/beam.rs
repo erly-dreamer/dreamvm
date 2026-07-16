@@ -2111,6 +2111,14 @@ impl Scheduler {
         self.io.dist_inbox_tx.clone()
     }
 
+    /// Install the complete distribution-inbox shard set.
+    pub(crate) fn install_dist_inbox_routes(
+        &mut self,
+        routes: crate::io::DistInboxRoutes,
+    ) {
+        self.io.dist_inbox_routes = Some(routes);
+    }
+
     /// Return the dist-inbox wake signal (task #5 chunk 5).
     ///
     /// The daemon's idle select awaits `notify.notified()` so it wakes

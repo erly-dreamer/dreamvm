@@ -699,6 +699,52 @@ pub enum DistEvent {
     },
 }
 
+impl DistEvent {
+    /// Process directly targeted by this event, when the wire operation names a
+    /// pid rather than a registered name, alias, or node-wide resource.
+    ///
+    /// Multi-scheduler ingress uses this only as an initial shard choice. The
+    /// scheduler remains responsible for re-resolving ownership at apply time
+    /// so migration racing this lookup cannot strand a delivery.
+    pub fn target_pid(&self) -> Option<&Pid> {
+        match self {
+            Self::Send { to, .. }
+            | Self::Exit { to, .. }
+            | Self::Link { to, .. }
+            | Self::Unlink { to, .. }
+            | Self::UnlinkAck { to, .. }
+            | Self::MonitorP { to, .. }
+            | Self::DemonitorP { to, .. }
+            | Self::SetGroupLeader { to, .. } => Some(to),
+            Self::MonitorPExit {
+                recipient: DistMonitorRecipient::Process(to),
+                ..
+            } => Some(to),
+            Self::BusyDistPort { sus_pid, .. } | Self::SuspendDistSender { sus_pid, .. } => {
+                Some(sus_pid)
+            }
+            Self::MonitorPExit {
+                recipient: DistMonitorRecipient::ChannelAlias,
+                ..
+            }
+            | Self::RegSend { .. }
+            | Self::NodeUp { .. }
+            | Self::MonitorPName { .. }
+            | Self::RegExit { .. }
+            | Self::AliasExit { .. }
+            | Self::DemonitorPName { .. }
+            | Self::AliasSend { .. }
+            | Self::SpawnRequest { .. }
+            // Spawn replies also consult scheduler-owned request metadata keyed
+            // by the request ref. They cannot follow the pid directory until
+            // that metadata migrates with the requester or becomes VM-shared.
+            | Self::SpawnReply { .. }
+            | Self::ResumeDistSenders { .. }
+            | Self::NodeDown { .. } => None,
+        }
+    }
+}
+
 /// The pid-or-registered-name object carried by a distributed process monitor.
 ///
 /// Kept in the layer-5 inbox rather than using the wire crate's

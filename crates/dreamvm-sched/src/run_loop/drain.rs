@@ -4476,6 +4476,14 @@ impl Scheduler {
         use dreamvm_process::signal_queue::Signal;
 
         for event in events {
+            // The distribution coordinator's initial shard choice races process
+            // migration. Re-resolve at the owning-scheduler boundary and forward
+            // the complete event -- including trace tokens and detached payloads
+            // -- before materializing any process-local terms. The destination
+            // repeats this check, so a second migration cannot strand the event.
+            if self.forward_dist_event_to_current_owner(&event) {
+                continue;
+            }
             match event {
                 DistEvent::Send {
                     to,
@@ -5332,6 +5340,30 @@ impl Scheduler {
                 }
             }
         }
+    }
+
+    fn forward_dist_event_to_current_owner(&self, event: &DistEvent) -> bool {
+        let Some(target) = event.target_pid() else {
+            return false;
+        };
+        if self.kernel.table.get(target.inner()).is_some() {
+            return false;
+        }
+        let Some(home) = self.kernel.table.inbox_owner(target.inner()) else {
+            return false;
+        };
+        if self.kernel.table.scheduler_home() == Some(home) {
+            return false;
+        }
+        let Some(routes) = self.io.dist_inbox_routes.as_ref() else {
+            return false;
+        };
+        let Some((destination, notify)) = routes.get(home) else {
+            return false;
+        };
+        destination.push(event.clone());
+        notify.notify_one();
+        true
     }
 
     /// Deliver async socket (A7) and port messages into owner mailboxes, then

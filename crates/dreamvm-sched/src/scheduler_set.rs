@@ -429,6 +429,15 @@ fn wire_scheduler_refs(
         .iter()
         .map(|s| s.cross_sched_inbox_sender())
         .collect();
+    let dist_routes: Vec<_> = scheds
+        .iter()
+        .map(|scheduler| {
+            (
+                scheduler.dist_inbox_sender(),
+                scheduler.dist_inbox_notify(),
+            )
+        })
+        .collect();
     let notifies: Vec<Arc<tokio::sync::Notify>> = scheds
         .iter()
         .map(|s| s.scheduler_inbox_notify())
@@ -454,7 +463,9 @@ fn wire_scheduler_refs(
     // Scheduler-control traffic continues to use the per-scheduler inboxes.
     let inbox_directory = Arc::new(InboxDirectory::new());
     if scheds.len() > 1 {
+        let dist_routes = Arc::new(dist_routes);
         for (i, sched) in scheds.iter_mut().enumerate() {
+            sched.install_dist_inbox_routes(Arc::clone(&dist_routes));
             sched.install_substrate_query_router(i, query_senders.clone(), notifies.clone());
             sched.install_host_op_router(
                 i,

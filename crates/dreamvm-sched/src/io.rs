@@ -29,6 +29,9 @@ use crate::NoprocReply;
 use crate::autoload::AutoloadPrepared;
 use crate::code_service::CodeOperationPrepared;
 
+pub(crate) type DistInboxRoutes =
+    Arc<Vec<(DistInboxSender, Arc<tokio::sync::Notify>)>>;
+
 /// BEAM-engine I/O state owned by one scheduler.
 ///
 /// Holds the per-scheduler I/O-facing state: the port table, the dist inbox
@@ -58,6 +61,11 @@ pub struct SchedulerIo {
     /// Drained at slot entry by `drain_dist_inbox`, before `pool.dequeue`.
     /// Never blocks (uses `std::mem::take` under the lock).
     pub dist_inbox_rx: DistInboxReceiver,
+
+    /// Every scheduler's distribution inbox, indexed by scheduler home.
+    /// Installed only for a multi-scheduler set and used to forward an inbound
+    /// event when its target migrated after the coordinator chose a shard.
+    pub dist_inbox_routes: Option<DistInboxRoutes>,
 
     /// Wake signal for the daemon's idle select (task #5 chunk 5).
     ///
@@ -353,6 +361,7 @@ impl SchedulerIo {
             ),
             dist_inbox_tx,
             dist_inbox_rx,
+            dist_inbox_routes: None,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             sched_inbox_tx,
             sched_inbox_rx,
