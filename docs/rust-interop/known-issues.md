@@ -31,6 +31,10 @@ messages, receive `DOWN`, tear a monitor down, emit pid- and alias-targeted exit
 signals, complete an unlink handshake, and receive a linked peer exit through a
 real peer. Failed link setup returns a targeted `noconnection` exit through the
 migration-aware inbox rather than mutating the coordinator's process table.
+Failed process-monitor setup likewise produces the exact
+`{'DOWN', Ref, process, Target, noconnection}` on scheduler 2. Unpublished link,
+unlink, monitor, and demonitor operations pin their process owner until the
+worker publishes them, so setup cannot migrate behind its teardown.
 
 Extend the same ownership shape to spawn requests and replies, name-monitor
 binding, queued relationship `noproc` replies, and disconnect cleanup.

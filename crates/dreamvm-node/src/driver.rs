@@ -592,10 +592,9 @@ async fn flush_pending_dist_monitors(node: &mut DreamNode, scheduler: &mut Sched
 /// Send monitor setup collected from any scheduler worker.
 ///
 /// The publishing worker has already discarded entries whose watcher died
-/// before publication. If setup fails, the completion enters the primary
-/// distribution inbox as a detached `MonitorPExit`; the scheduler's ordinary
-/// forward-on-miss path then resolves the watcher's current owner, including a
-/// migration which raced publication.
+/// before publication. If setup fails, the coordinator applies a detached
+/// `MonitorPExit`; the scheduler's ordinary forward-on-miss path routes it to
+/// the watcher's current owner, including a migration which raced publication.
 pub(crate) async fn flush_dist_monitors(
     node: &mut DreamNode,
     pending: Vec<PendingDistMonitor>,
@@ -620,15 +619,14 @@ pub(crate) async fn flush_dist_monitors(
                 Some(name) => DistMonitorObject::Name(name.as_str().to_owned()),
                 None => DistMonitorObject::Pid(DreamPid::new(entry.target)),
             };
-            scheduler.dist_inbox_sender().push(DistEvent::MonitorPExit {
+            scheduler.apply_dist_events(vec![DistEvent::MonitorPExit {
                 recipient: DistMonitorRecipient::Process(DreamPid::new(entry.watcher)),
                 ref_: dreamvm_term::Ref::new(entry.ref_),
                 from: object,
                 reason: dreamvm_term::OffHeapTerm::detach(&Term::atom(erly_symbols::Atom::known(
                     "noconnection",
                 ))),
-            });
-            scheduler.dist_inbox_notify().notify_one();
+            }]);
         }
     }
 }
@@ -1277,10 +1275,9 @@ mod tests {
         flush_pending_dist_monitors(&mut node, &mut scheduler).await;
         flush_pending_dist_monitors(&mut node, &mut scheduler).await;
 
-        // Failure completion now enters the distribution inbox before touching
-        // process state. That extra ownership hop is what lets the same path
-        // reach a watcher on another scheduler; the real BEAM probe below
-        // verifies the resulting DOWN and alias semantics end to end.
+        // Failure completion uses the distribution-event path before touching
+        // process state. A foreign owner is forwarded through its inbox; this
+        // primary-owned probe verifies the resulting DOWN and alias semantics.
         for _ in 0..64 {
             let _ = scheduler.run_one();
             if scheduler

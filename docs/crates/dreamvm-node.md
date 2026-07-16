@@ -90,11 +90,11 @@ sends, link and process-monitor setup and teardown, reverse link exits, and
 best-effort `exit/2` signals from sibling schedulers to the primary distribution
 coordinator without sharing the peer pool. Shared auto-connect requests drain
 before those worker operations. Link and monitor completions return through the
-migration-aware distribution inbox; unpublished link operations pin their
-process owner until the worker publishes them, preserving lifecycle order
-across migration. Spawn relationships, queued relationship replies, node
-lifecycle fanout, and the full two-worker compatibility battery remain before
-the public guard can be removed.
+migration-aware distribution inbox; unpublished link and process-monitor
+operations pin their process owner until the worker publishes them, preserving
+lifecycle order across migration. Spawn relationships, queued relationship
+replies, node lifecycle fanout, and the full two-worker compatibility battery
+remain before the public guard can be removed.
 
 `NamedNodeConfig` is deliberately an infallible value builder. Validation and
 resource acquisition happen together at `Vm::start`, so embedders have one

@@ -303,7 +303,7 @@ mod multi_scheduler_tests {
     };
     use dreamvm_resources::{DistInbox, connect_queue::ConnectReq};
     use dreamvm_sched::Scheduler;
-    use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term};
+    use dreamvm_term::{OffHeapTerm, Pid as DreamPid, ReprView, Term};
     use erly_erldist::AltactTarget;
     use erly_erldist_tokio::{
         AsyncAdapter, ConnectOptions, DFlag, DistEvent, DistMessage, HandshakeIdentity,
@@ -374,6 +374,17 @@ mod multi_scheduler_tests {
         unlink_queued: bool,
         reported_ack: bool,
         reported_exit: bool,
+    }
+
+    struct MonitorFailureProducer {
+        trigger: Arc<AtomicBool>,
+        target: Pid,
+        ref_: Ref,
+        setup: mpsc::Sender<(u32, Pid)>,
+        down: mpsc::Sender<u32>,
+        worker: bool,
+        watcher: Option<Pid>,
+        reported_down: bool,
     }
 
     impl SchedulerRuntimeService for SendProducer {
@@ -831,6 +842,103 @@ mod multi_scheduler_tests {
         }
     }
 
+    impl SchedulerRuntimeService for MonitorFailureProducer {
+        fn worker_service(&mut self) -> Option<Box<dyn SchedulerRuntimeService>> {
+            Some(Box::new(Self {
+                trigger: Arc::clone(&self.trigger),
+                target: self.target.clone(),
+                ref_: self.ref_.clone(),
+                setup: self.setup.clone(),
+                down: self.down.clone(),
+                worker: true,
+                watcher: None,
+                reported_down: false,
+            }))
+        }
+
+        fn drive(&mut self, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+            if !self.worker || !self.trigger.load(Ordering::Acquire) {
+                return;
+            }
+            if self.watcher.is_none() {
+                let watcher = scheduler.process_table_mut().spawn(SpawnOpts::default());
+                let process = scheduler
+                    .process_table_mut()
+                    .get_mut(&watcher)
+                    .expect("new watcher remains resident on scheduler 2");
+                process.status = ProcessStatus::Suspended;
+                process
+                    .rare_mut()
+                    .monitors_out
+                    .insert(self.ref_.clone(), self.target.clone());
+                scheduler
+                    .process_table_mut()
+                    .pending_dist_monitors
+                    .push(PendingDistMonitor {
+                        target_node: NodeName::parse(self.target.node().as_str()).unwrap(),
+                        watcher: watcher.clone(),
+                        target: self.target.clone(),
+                        ref_: self.ref_.clone(),
+                        watched_name: None,
+                    });
+                self.setup
+                    .send((scheduler.scheduler_id().get(), watcher.clone()))
+                    .expect("test still awaits failed monitor setup");
+                self.watcher = Some(watcher);
+            }
+
+            let watcher = self.watcher.as_ref().expect("watcher was initialized");
+            if !self.reported_down
+                && scheduler.process_table().get(watcher).is_some_and(|process| {
+                    let queued = process.inbox.signal_iter().any(|signal| {
+                        matches!(signal,
+                            Signal::Down {
+                                ref_id,
+                                object: MonitorObject::Pid(target),
+                                reason,
+                            } if ref_id == &self.ref_
+                                && target.inner().node() == self.target.node()
+                                && target.inner().id() == self.target.id()
+                                && reason.as_atom().is_some_and(|atom| atom.atom().as_str() == "noconnection"))
+                    });
+                    let materialized = process.inbox.message_iter().any(|message| {
+                        let ReprView::Tuple(elements) = message.view() else {
+                            return false;
+                        };
+                        elements.len() == 5
+                            && matches!(elements[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "DOWN")
+                            && matches!(elements[1].view(), ReprView::Ref(ref_) if ref_.inner() == &self.ref_)
+                            && matches!(elements[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "process")
+                            && matches!(elements[3].view(), ReprView::Pid(target)
+                                if target.inner().node() == self.target.node()
+                                    && target.inner().id() == self.target.id())
+                            && matches!(elements[4].view(), ReprView::Atom(atom) if atom.atom().as_str() == "noconnection")
+                    });
+                    queued || materialized
+                })
+            {
+                self.reported_down = true;
+                self.down
+                    .send(scheduler.scheduler_id().get())
+                    .expect("test still awaits failed monitor DOWN");
+            }
+        }
+
+        fn begin_shutdown(
+            &mut self,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+
+        fn finish_shutdown(
+            self: Box<Self>,
+            _scheduler: &mut Scheduler,
+            _runtime: &tokio::runtime::Handle,
+        ) {
+        }
+    }
+
     fn unused_address() -> SocketAddr {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .expect("reserve an ephemeral address");
@@ -938,6 +1046,60 @@ mod multi_scheduler_tests {
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
         peer.stop_listening();
         runtime.block_on(epmd.shutdown());
+    }
+
+    /// OTP installs the monitor origin before preparing distribution. When no
+    /// connection exists, that origin receives one `DOWN` with
+    /// `noconnection`; the coordinator must return it to scheduler 2 rather
+    /// than applying it to its own process table.
+    #[test]
+    fn named_runtime_returns_worker_monitor_noconnection_to_its_owner() {
+        let epmd_address = unused_address();
+        let topology = SchedulerTopology::new(2).expect("two-worker topology is valid");
+        let target = Pid::new("missing_monitor_peer@127.0.0.1".parse().unwrap(), 31, 0, 1);
+        let monitor_ref = Ref::new(NODE.parse().unwrap(), 0, &[61]).expect("valid ref");
+        let trigger = Arc::new(AtomicBool::new(false));
+        let (setup_tx, setup_rx) = mpsc::channel();
+        let (down_tx, down_rx) = mpsc::channel();
+        let producer_trigger = Arc::clone(&trigger);
+        let producer_target = target.clone();
+        let producer_ref = monitor_ref.clone();
+        let config = runtime_assembly::attach_runtime_service(
+            VmConfig::new().scheduler_topology(topology),
+            move |_, _| {
+                Ok::<_, Infallible>(MonitorFailureProducer {
+                    trigger: Arc::clone(&producer_trigger),
+                    target: producer_target.clone(),
+                    ref_: producer_ref.clone(),
+                    setup: setup_tx.clone(),
+                    down: down_tx.clone(),
+                    worker: false,
+                    watcher: None,
+                    reported_down: false,
+                })
+            },
+        );
+        let named = NamedNodeConfig::new(NodeName::parse(NODE).unwrap(), COOKIE)
+            .epmd(EpmdStrategy::Embedded, epmd_address)
+            .listen_address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        let config = runtime_assembly::attach_runtime_service(config, move |scheduler, runtime| {
+            build_named_node(named.clone(), scheduler, runtime)
+        });
+        let vm = Vm::start_blocking(config).expect("internal two-worker named VM boots");
+
+        trigger.store(true, Ordering::Release);
+        let (worker, _watcher) = setup_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker publishes its failed monitor setup");
+        assert_eq!(worker, 2, "the monitor originates on scheduler 2");
+        assert_eq!(
+            down_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("noconnection DOWN reaches the owning worker"),
+            2
+        );
+
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 
     #[test]

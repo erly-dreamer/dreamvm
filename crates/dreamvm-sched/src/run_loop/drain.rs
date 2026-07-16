@@ -1982,10 +1982,11 @@ impl Scheduler {
     fn holds_scheduler_local_state(&self, pid: &ErlPid) -> bool {
         self.io.port_table.any_owned_by(pid)
             || apply_result_routes_pin_pid(&self.io.apply_result_routes, pid)
-            // Link setup and unlink are published by the current worker. Do not
-            // hand the process to another scheduler until that publication has
-            // happened: the coordinator FIFO must observe setup before a later
-            // unlink or process-exit operation produced by the new owner.
+            // Relationship setup and teardown are published by the current
+            // worker. Do not hand the process to another scheduler until that
+            // publication has happened: the coordinator FIFO must observe
+            // setup before a later teardown or process-exit operation produced
+            // by the new owner.
             || self
                 .kernel
                 .table
@@ -1998,6 +1999,18 @@ impl Scheduler {
                 .pending_dist_unlinks
                 .iter()
                 .any(|entry| &entry.local == pid)
+            || self
+                .kernel
+                .table
+                .pending_dist_monitors
+                .iter()
+                .any(|entry| &entry.watcher == pid)
+            || self
+                .kernel
+                .table
+                .pending_dist_demonitors
+                .iter()
+                .any(|entry| &entry.watcher == pid)
     }
 
     /// Grant a migration request while holding the victim scheduler's state.
@@ -8025,5 +8038,49 @@ mod migration_locality_tests {
         assert!(apply_result_routes_pin_pid(&routes, &runner));
         assert!(apply_result_routes_pin_pid(&routes, &tracee));
         assert!(!apply_result_routes_pin_pid(&routes, &pid(42)));
+    }
+
+    #[test]
+    fn unpublished_remote_monitor_lifecycle_pins_its_watcher() {
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let watcher = scheduler.process_table_mut().spawn(Default::default());
+        let target = ErlPid::new(Atom::known("peer@host"), 9, 0, 1);
+        let ref_ = ErlRef::new(Atom::known("dream@host"), 0, &[71]).expect("valid ref");
+        assert!(!scheduler.holds_scheduler_local_state(&watcher));
+
+        scheduler
+            .process_table_mut()
+            .pending_dist_monitors
+            .push(PendingDistMonitor {
+                target_node: NodeName::parse("peer@host").unwrap(),
+                watcher: watcher.clone(),
+                target: target.clone(),
+                ref_: ref_.clone(),
+                watched_name: None,
+            });
+        assert!(scheduler.holds_scheduler_local_state(&watcher));
+        scheduler
+            .process_table_mut()
+            .take_pending_dist_monitors();
+        assert!(!scheduler.holds_scheduler_local_state(&watcher));
+
+        scheduler
+            .process_table_mut()
+            .pending_dist_demonitors
+            .push(PendingDistDemonitor {
+                target_node: NodeName::parse("peer@host").unwrap(),
+                watcher: watcher.clone(),
+                target,
+                ref_,
+                watched_name: None,
+            });
+        assert!(scheduler.holds_scheduler_local_state(&watcher));
+        scheduler
+            .process_table_mut()
+            .take_pending_dist_demonitors();
+        assert!(!scheduler.holds_scheduler_local_state(&watcher));
     }
 }
