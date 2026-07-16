@@ -127,6 +127,8 @@ fn io_reason(e: &io::Error) -> &'static str {
             Some(101) => "enetunreach",
             Some(113) => "ehostunreach",
             Some(code) if code == libc::EPROTONOSUPPORT => "eprotonosupport",
+            Some(code) if code == libc::ENOPROTOOPT => "enoprotoopt",
+            Some(code) if code == libc::EOPNOTSUPP => "enotsup",
             _ => "einval",
         },
     }
@@ -282,6 +284,10 @@ enum SockType {
 struct StreamState {
     rd: Arc<tokio::sync::Mutex<OwnedReadHalf>>,
     wr: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    /// A duplicated descriptor for synchronous control-plane operations.
+    /// Socket options are shared by duplicated descriptors, and keeping this
+    /// handle avoids contending with a receive that is awaiting readability.
+    control: Option<socket2::Socket>,
     local: SocketAddr,
     peer: SocketAddr,
 }
@@ -708,10 +714,12 @@ fn stream_addrs(stream: &TcpStream) -> (SocketAddr, SocketAddr) {
 
 fn make_stream_state(stream: TcpStream) -> SockState {
     let (local, peer) = stream_addrs(&stream);
+    let control = socket2::SockRef::from(&stream).try_clone().ok();
     let (rd, wr) = stream.into_split();
     SockState::Stream(StreamState {
         rd: Arc::new(tokio::sync::Mutex::new(rd)),
         wr: Arc::new(tokio::sync::Mutex::new(wr)),
+        control,
         local,
         peer,
     })
@@ -1739,18 +1747,28 @@ fn named_capabilities(names: &[&str]) -> Term {
     term_list(names.iter().map(|name| capability(atom(name), true)))
 }
 
-fn socket_option(name: &str) -> Term {
-    Term::tuple2(atom("socket"), atom(name))
+fn socket_option(level: &str, name: &str) -> Term {
+    Term::tuple2(atom(level), atom(name))
 }
 
 const SUPPORTED_PROTOCOLS: &[&str] = &["ip", "tcp", "udp"];
-const SUPPORTED_SOCKET_OPTIONS: &[&str] = &["reuseaddr", "type", "protocol"];
+const SUPPORTED_SOCKET_OPTIONS: &[&str] =
+    &["broadcast", "keepalive", "protocol", "reuseaddr", "type"];
+const SUPPORTED_TCP_OPTIONS: &[&str] = &["nodelay"];
 
 fn supported_options() -> Term {
     term_list(
-        SUPPORTED_SOCKET_OPTIONS
-            .iter()
-            .map(|name| capability(socket_option(name), true)),
+        [
+            SUPPORTED_SOCKET_OPTIONS
+                .iter()
+                .map(|name| capability(socket_option("socket", name), true))
+                .collect::<Vec<_>>(),
+            SUPPORTED_TCP_OPTIONS
+                .iter()
+                .map(|name| capability(socket_option("tcp", name), true))
+                .collect(),
+        ]
+        .concat(),
     )
 }
 
@@ -1790,11 +1808,11 @@ pub fn bif_ps_supports_1(key: Term) -> Result<Term, Exception> {
 /// Other keys and levels return `[]`, matching `prim_socket.erl`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 2, cost = 3)]
 pub fn bif_ps_supports_2(key: Term, level: Term) -> Result<Term, Exception> {
-    if atom_name(&key) == Some("options") && atom_name(&level) == Some("socket") {
-        Ok(named_capabilities(SUPPORTED_SOCKET_OPTIONS))
-    } else {
-        Ok(Term::nil())
-    }
+    Ok(match (atom_name(&key), atom_name(&level)) {
+        (Some("options"), Some("socket")) => named_capabilities(SUPPORTED_SOCKET_OPTIONS),
+        (Some("options"), Some("tcp")) => named_capabilities(SUPPORTED_TCP_OPTIONS),
+        _ => Term::nil(),
+    })
 }
 
 fn is_supported_feature(name: &str) -> bool {
@@ -1821,9 +1839,13 @@ pub fn bif_ps_is_supported_1(key: Term) -> Result<Term, Exception> {
 fn is_supported_option(option: &Term) -> bool {
     match option.view() {
         ReprView::Tuple(elements) if elements.len() == 2 => {
-            atom_name(&elements[0]) == Some("socket")
-                && atom_name(&elements[1])
-                    .is_some_and(|name| SUPPORTED_SOCKET_OPTIONS.contains(&name))
+            let level = atom_name(&elements[0]);
+            let name = atom_name(&elements[1]);
+            match level {
+                Some("socket") => name.is_some_and(|name| SUPPORTED_SOCKET_OPTIONS.contains(&name)),
+                Some("tcp") => name.is_some_and(|name| SUPPORTED_TCP_OPTIONS.contains(&name)),
+                _ => false,
+            }
         }
         _ => false,
     }
@@ -2026,11 +2048,41 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
 // prim_socket:setopt/3, getopt/2
 // ---------------------------------------------------------------------------
 
+/// Borrow the descriptor represented by any stable socket state.
+///
+/// Connected streams normally use their duplicated control descriptor so an
+/// outstanding receive cannot block this synchronous BIF. Descriptor
+/// duplication can fail under host resource pressure; only that fallback may
+/// surface `eagain` when the read half is busy.
+fn with_host_socket<T>(
+    state: &SockState,
+    operation: impl FnOnce(&socket2::SockRef<'_>) -> io::Result<T>,
+) -> io::Result<T> {
+    match state {
+        SockState::Raw(socket) => operation(&socket2::SockRef::from(socket)),
+        SockState::Listener(listener) => operation(&socket2::SockRef::from(listener.as_ref())),
+        SockState::Stream(stream) => {
+            if let Some(control) = &stream.control {
+                return operation(&socket2::SockRef::from(control));
+            }
+            let read = stream
+                .rd
+                .try_lock()
+                .map_err(|_| io::ErrorKind::WouldBlock)?;
+            operation(&socket2::SockRef::from(read.as_ref()))
+        }
+        SockState::Udp(socket) => operation(&socket2::SockRef::from(socket.as_ref())),
+        SockState::Connecting => Err(io::ErrorKind::WouldBlock.into()),
+        SockState::Closed => Err(io::ErrorKind::NotConnected.into()),
+    }
+}
+
 /// `prim_socket:setopt(SockRef, Option, Value) -> ok | {error, _}`
 ///
-/// `Option` arrives raw as `{Level, Name}`. We model `{socket, reuseaddr}` on
-/// the pre-bind raw socket (the common server option) and accept the rest
-/// leniently. Truly-unknown option *shapes* are rejected.
+/// `Option` arrives raw as `{Level, Name}`. The supported boolean options are
+/// applied to the live host descriptor. Unknown, read-only, and unmodelled
+/// options return the same structured `invalid` errors as `prim_socket.erl`;
+/// an `ok` result therefore means the option took effect.
 ///
 /// OTP: `prim_socket.erl` `setopt/3` (via `enc_sockopt` + `nif_setopt/5`).
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "setopt", arity = 3, cost = 5)]
@@ -2051,27 +2103,39 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<Term, Ex
             ])));
         }
     };
-    let bool_val = match value.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "true" => Some(true),
-            "false" => Some(false),
-            _ => None,
-        },
-        _ => None,
+    let invalid_value = || {
+        err_invalid(Term::tuple(vec![
+            atom("socket_option"),
+            option.clone(),
+            value.clone(),
+        ]))
     };
     match (level.as_deref(), name.as_deref()) {
-        (Some("socket"), Some("reuseaddr")) => {
-            if let (Some(b), SockState::Raw(sock)) = (bool_val, &*slot.state.lock().expect("slot"))
-                && let Err(e) = sock.set_reuse_address(b)
-            {
-                return Ok(io_err(&e));
-            }
-            Ok(ok())
+        (Some("socket"), Some("reuseaddr" | "keepalive" | "broadcast"))
+        | (Some("tcp"), Some("nodelay")) => {
+            let bool_value = match atom_name(&value) {
+                Some("true") => true,
+                Some("false") => false,
+                _ => return Ok(invalid_value()),
+            };
+            let state = slot.state.lock().expect("slot");
+            let result =
+                with_host_socket(&state, |socket| match (level.as_deref(), name.as_deref()) {
+                    (Some("socket"), Some("reuseaddr")) => socket.set_reuse_address(bool_value),
+                    (Some("socket"), Some("keepalive")) => socket.set_keepalive(bool_value),
+                    (Some("socket"), Some("broadcast")) => socket.set_broadcast(bool_value),
+                    (Some("tcp"), Some("nodelay")) => socket.set_nodelay(bool_value),
+                    _ => unreachable!("guarded by outer match"),
+                });
+            Ok(match result {
+                Ok(()) => ok(),
+                Err(e) => io_err(&e),
+            })
         }
-        // Recognised-but-unmodelled options: accept (no DREAM consumer needs
-        // them acted on yet). This mirrors the lenient stance the gen_tcp path
-        // takes for unmodelled kernel options.
-        (Some(_), Some(_)) => Ok(ok()),
+        (Some(_), Some(_)) => Ok(err_invalid(Term::tuple(vec![
+            atom("socket_option"),
+            option,
+        ]))),
         _ => Ok(err_invalid(Term::tuple(vec![
             atom("socket_option"),
             option,
@@ -2081,9 +2145,9 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<Term, Ex
 
 /// `prim_socket:getopt(SockRef, Option) -> {ok, Value} | {error, _}`
 ///
-/// Handles the `{otp, domain}` query (used by `socket:bind` for the `any` /
-/// `loopback` short forms) plus `{socket, type}` / `{socket, protocol}`. Other
-/// options report `{error, {invalid, {socket_option, Option}}}`.
+/// Handles descriptor metadata plus the boolean host options accepted by
+/// [`bif_ps_setopt_3`]. Other options report
+/// `{error, {invalid, {socket_option, Option}}}`.
 ///
 /// OTP: `prim_socket.erl` `getopt/2`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "getopt", arity = 2, cost = 5)]
@@ -2125,6 +2189,22 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
                 SockType::Dgram => "udp",
             };
             Ok(ok_tuple(atom(p)))
+        }
+        (Some("socket"), Some("reuseaddr" | "keepalive" | "broadcast"))
+        | (Some("tcp"), Some("nodelay")) => {
+            let state = slot.state.lock().expect("slot");
+            let result =
+                with_host_socket(&state, |socket| match (level.as_deref(), name.as_deref()) {
+                    (Some("socket"), Some("reuseaddr")) => socket.reuse_address(),
+                    (Some("socket"), Some("keepalive")) => socket.keepalive(),
+                    (Some("socket"), Some("broadcast")) => socket.broadcast(),
+                    (Some("tcp"), Some("nodelay")) => socket.nodelay(),
+                    _ => unreachable!("guarded by outer match"),
+                });
+            Ok(match result {
+                Ok(value) => ok_tuple(atom(if value { "true" } else { "false" })),
+                Err(e) => io_err(&e),
+            })
         }
         _ => Ok(err_invalid(Term::tuple(vec![
             atom("socket_option"),
@@ -2257,6 +2337,171 @@ mod tests {
             Ok(6)
         );
         assert!(protocol_number(&atom("not_a_protocol")).is_err());
+    }
+
+    /// OTP 29.0.1 differential, captured with the `mise.toml`-pinned `erl`:
+    /// `reuseaddr`, `keepalive`, `broadcast`, and `tcp:nodelay` each set to
+    /// `true` and immediately read back as `{ok,true}`.
+    #[test]
+    fn modern_socket_boolean_options_reach_the_host_descriptor() {
+        let registry = Arc::new(PrimSocketRegistry::new());
+        set_current_prim_socket_registry(registry);
+
+        let tcp = opened_ref(
+            &bif_ps_open_4_inner(
+                atom("inet"),
+                atom("stream"),
+                atom("tcp"),
+                Term::map_from_pairs(Vec::new()),
+            )
+            .expect("open TCP socket"),
+        );
+        for option in [
+            socket_option("socket", "reuseaddr"),
+            socket_option("socket", "keepalive"),
+            socket_option("tcp", "nodelay"),
+        ] {
+            assert_eq!(
+                bif_ps_setopt_3_inner(tcp.clone(), option.clone(), atom("true"))
+                    .expect("set option"),
+                ok()
+            );
+            assert_eq!(
+                bif_ps_getopt_2_inner(tcp.clone(), option).expect("get option"),
+                ok_tuple(atom("true"))
+            );
+        }
+
+        let udp = opened_ref(
+            &bif_ps_open_4_inner(
+                atom("inet"),
+                atom("dgram"),
+                atom("udp"),
+                Term::map_from_pairs(Vec::new()),
+            )
+            .expect("open UDP socket"),
+        );
+        let broadcast = socket_option("socket", "broadcast");
+        assert_eq!(
+            bif_ps_setopt_3_inner(udp.clone(), broadcast.clone(), atom("true"))
+                .expect("set broadcast"),
+            ok()
+        );
+        assert_eq!(
+            bif_ps_getopt_2_inner(udp.clone(), broadcast).expect("get broadcast"),
+            ok_tuple(atom("true"))
+        );
+
+        // OTP 29.0.1 exposes the host's protocol-specific failures rather than
+        // treating a supported option as applicable to every socket type.
+        let nodelay = socket_option("tcp", "nodelay");
+        assert_eq!(
+            bif_ps_setopt_3_inner(udp.clone(), nodelay.clone(), atom("true"))
+                .expect("reject TCP option on UDP"),
+            err_atom("enoprotoopt")
+        );
+        assert_eq!(
+            bif_ps_getopt_2_inner(udp.clone(), nodelay).expect("reject TCP query on UDP"),
+            err_atom("enotsup")
+        );
+
+        let _ = bif_ps_close_1_inner(tcp);
+        let _ = bif_ps_close_1_inner(udp);
+        clear_current_prim_socket_registry();
+    }
+
+    /// OTP 29.0.1 returns these structured `invalid` values. In particular,
+    /// an atom-pair is not sufficient reason for `setopt` to report `ok`.
+    #[test]
+    fn modern_socket_setopt_rejects_read_only_unknown_and_bad_values() {
+        let registry = Arc::new(PrimSocketRegistry::new());
+        set_current_prim_socket_registry(registry);
+        let socket = opened_ref(
+            &bif_ps_open_4_inner(
+                atom("inet"),
+                atom("stream"),
+                atom("tcp"),
+                Term::map_from_pairs(Vec::new()),
+            )
+            .expect("open TCP socket"),
+        );
+
+        for option in [
+            socket_option("socket", "type"),
+            socket_option("socket", "dream_bogus"),
+        ] {
+            assert_eq!(
+                bif_ps_setopt_3_inner(socket.clone(), option.clone(), atom("true"))
+                    .expect("reject option"),
+                err_invalid(Term::tuple(vec![atom("socket_option"), option]))
+            );
+        }
+
+        let option = socket_option("socket", "reuseaddr");
+        let value = atom("banana");
+        assert_eq!(
+            bif_ps_setopt_3_inner(socket.clone(), option.clone(), value.clone())
+                .expect("reject value"),
+            err_invalid(Term::tuple(vec![atom("socket_option"), option, value,]))
+        );
+
+        let _ = bif_ps_close_1_inner(socket);
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn modern_socket_option_capabilities_match_the_dispatch() {
+        for option in [
+            socket_option("socket", "reuseaddr"),
+            socket_option("socket", "keepalive"),
+            socket_option("socket", "broadcast"),
+            socket_option("tcp", "nodelay"),
+            socket_option("socket", "type"),
+            socket_option("socket", "protocol"),
+        ] {
+            assert_eq!(
+                bif_ps_is_supported_2_inner(atom("options"), option).expect("capability query"),
+                atom("true")
+            );
+        }
+        assert_eq!(
+            bif_ps_is_supported_2_inner(atom("options"), socket_option("socket", "dream_bogus"),)
+                .expect("unsupported capability query"),
+            atom("false")
+        );
+        assert_eq!(
+            bif_ps_supports_2_inner(atom("options"), atom("tcp")).expect("TCP option list"),
+            named_capabilities(SUPPORTED_TCP_OPTIONS)
+        );
+    }
+
+    #[test]
+    fn connected_stream_options_do_not_wait_for_a_pending_reader() {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let _enter = runtime.enter();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("listener address");
+        let accept = std::thread::spawn(move || listener.accept().expect("accept").0);
+        let client = std::net::TcpStream::connect(address).expect("connect");
+        let accepted = accept.join().expect("accept thread");
+        accepted.set_nonblocking(true).expect("set nonblocking");
+        let state = make_stream_state(TcpStream::from_std(accepted).expect("tokio stream"));
+
+        let SockState::Stream(stream) = &state else {
+            unreachable!("make_stream_state always returns Stream")
+        };
+        let _pending_reader = stream.rd.try_lock().expect("read lock");
+        assert!(
+            stream.control.is_some(),
+            "control descriptor was duplicated"
+        );
+        with_host_socket(&state, |socket| socket.set_nodelay(true)).expect("set nodelay");
+        assert!(
+            with_host_socket(&state, |socket| socket.nodelay()).expect("get nodelay"),
+            "option state is shared with the live connected stream"
+        );
+
+        drop(client);
     }
 
     #[test]

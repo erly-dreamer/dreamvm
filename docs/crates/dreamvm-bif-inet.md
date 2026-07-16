@@ -135,8 +135,11 @@ extended-error payloads, use separate esock I/O workers, or participate in
 OTP's `socket_registry`. `socket:info/1` reports the socket's identity, owner,
 lifecycle state, and successful I/O counters. `socket:supports/0,1,2` and
 `socket:is_supported/1,2` use OTP's public shapes while reporting DREAM's
-actual smaller host surface: IPv6, IP/TCP/UDP, and the three socket options the
-host gets or sets. `accept`, `connect`, and `recv` implement the select-handle
+actual smaller host surface: IPv6, IP/TCP/UDP, socket metadata, and the hosted
+boolean options `reuseaddr`, `keepalive`, `broadcast`, and `tcp:nodelay`.
+Setters and getters operate on the live descriptor; unsupported or read-only
+setters return OTP's structured `invalid` error instead of reporting a
+no-effect success. `accept`, `connect`, and `recv` implement the select-handle
 protocol needed by blocking, deadline, and `nowait` calls in `socket.erl`.
 
 ## Compatibility gaps
@@ -206,11 +209,12 @@ claims that the behavior is permanently out of scope.
   still only accepted: `debug`, `use_registry`, and `netns` do not change
   DREAM's behavior. In particular, a valid `netns` path does not move the open
   into that Linux network namespace.
-- `setopt` applies only `{socket, reuseaddr}`. Other atom-pair options can
-  return `ok` without changing the host socket. `getopt` supports only
-  `{otp, domain}`, `{socket, type}`, and `{socket, protocol}`. A successful
-  `setopt` followed by `getopt` can therefore expose the mismatch. Capability
-  queries do not advertise these accepted-but-unmodeled options.
+- `setopt` and `getopt` host `reuseaddr`, `keepalive`, `broadcast`, and
+  `tcp:nodelay`, plus the metadata reads needed by `socket.erl`. The rest of
+  OTP's much larger option table is not implemented and returns the structured
+  `invalid` socket-option error; capability queries advertise only the hosted
+  subset. This includes commonly used options such as buffer sizing, linger,
+  timeouts, multicast controls, and ancillary-data controls.
 - Only `accept`, `connect`, and `recv` implement the select protocol.
   `send`, `sendto`, `recvfrom`, and `shutdown` trap to completion and do not
   honor all select/completion handle modes. Cancellation does not cancel
