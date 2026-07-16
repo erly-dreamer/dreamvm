@@ -151,10 +151,11 @@ binary after a partial write and retry only after writability; cancellation
 does not write abandoned data. Partial stream receives preserve the bytes
 already read in the public result, and cancellation does not consume later
 data. Accept readiness does not dequeue a connection before the caller retries.
-Accept, send, stream-receive, and `recvfrom` registrations can be canceled
-without leaving a select notification for the caller, while closing the socket
-sends the standard `{Handle, closed}` abort. Owner exit retires the same
-readiness tasks silently.
+Connect readiness leaves result verification to the caller's `connect/1`
+finalizer. Accept, connect, send, stream-receive, and `recvfrom` registrations
+can be canceled without leaving a select notification for the caller, while
+closing the socket sends the standard `{Handle, closed}` abort. Owner exit
+retires the same readiness tasks silently.
 
 ## Compatibility gaps
 
@@ -228,10 +229,7 @@ claims that the behavior is permanently out of scope.
   subset. This includes commonly used options such as buffer sizing, linger,
   timeouts, multicast controls, and ancillary-data controls.
 - `sendto` traps to completion and does not honor all select/completion handle
-  modes. `connect` readiness registrations are still fire-and-forget:
-  cancellation can leave a later select notification behind. `accept`, stream
-  `send`, stream `recv`, and `recvfrom` have tracked cancellation and do not
-  share that gap.
+  modes.
 - OTP serializes concurrent operations of the same class and queues other
   calling processes behind the current reader, writer, or acceptor. DREAM does
   not yet model those per-socket operation queues; concurrent readers can all

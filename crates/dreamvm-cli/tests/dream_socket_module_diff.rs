@@ -176,6 +176,72 @@ main(_) ->
     halt(0).
 "#;
 
+/// The Unix select-mode state machine for `socket:connect/3` and its explicit
+/// `connect/1` finalizer. Canceled sockets are inspected to ensure cancellation
+/// retires the logical connector even though POSIX leaves kernel state uncertain.
+const CONNECT_MODES_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Pair = fun() ->
+        {ok, L} = socket:open(inet, stream, tcp),
+        ok = socket:bind(L, #{family => inet, addr => loopback, port => 0}),
+        ok = socket:listen(L),
+        {ok, #{port := Port}} = socket:sockname(L),
+        {ok, C} = socket:open(inet, stream, tcp),
+        Addr = #{family => inet, addr => loopback, port => Port},
+        {L, C, Addr}
+    end,
+
+    {CancelL, CancelC, CancelAddr} = Pair(),
+    {select, {select_info, connect, CancelHandle} = CancelInfo} =
+        socket:connect(CancelC, CancelAddr, nowait),
+    Cancel = socket:cancel(CancelC, CancelInfo),
+    CancelMailbox = receive _ -> message after 0 -> empty end,
+    CancelReleased =
+        not lists:member(connecting, maps:get(wstates, socket:info(CancelC))),
+    ok = socket:close(CancelC),
+    ok = socket:close(CancelL),
+
+    {HandleL, HandleC, HandleAddr} = Pair(),
+    Handle = make_ref(),
+    {select, {select_info, connect, Handle}} =
+        socket:connect(HandleC, HandleAddr, Handle),
+    SelectReceived =
+        receive
+            {'$socket', HandleC, select, Handle} -> true
+        after 1000 -> false
+        end,
+    Finalize = socket:connect(HandleC),
+    {ok, HandleAccepted} = socket:accept(HandleL, 0),
+    ok = socket:close(HandleAccepted),
+    ok = socket:close(HandleC),
+    ok = socket:close(HandleL),
+
+    {BlockingL, BlockingC, BlockingAddr} = Pair(),
+    Blocking = socket:connect(BlockingC, BlockingAddr, infinity),
+    {ok, BlockingAccepted} = socket:accept(BlockingL, 0),
+    ok = socket:close(BlockingAccepted),
+    ok = socket:close(BlockingC),
+    ok = socket:close(BlockingL),
+
+    {QueuedL, QueuedC, QueuedAddr} = Pair(),
+    {select, QueuedInfo} = socket:connect(QueuedC, QueuedAddr, nowait),
+    timer:sleep(20),
+    QueuedCancel = socket:cancel(QueuedC, QueuedInfo),
+    QueuedMailbox = receive _ -> message after 0 -> empty end,
+    QueuedReleased =
+        not lists:member(connecting, maps:get(wstates, socket:info(QueuedC))),
+    ok = socket:close(QueuedC),
+    ok = socket:close(QueuedL),
+
+    io:format("connect_modes=~0p~n",
+              [{is_reference(CancelHandle), Cancel, CancelMailbox, CancelReleased,
+                SelectReceived, Finalize, is_tuple(HandleAccepted),
+                Blocking, is_tuple(BlockingAccepted),
+                QueuedCancel, QueuedMailbox, QueuedReleased}]),
+    halt(0).
+"#;
+
 /// The Unix select-mode state machine for `socket:recvfrom/4`. References and
 /// socket handles are normalized to booleans so the output remains directly
 /// comparable across VMs.
@@ -1029,6 +1095,31 @@ fn dream_socket_accept_modes_and_cancellation_match_otp() {
     assert_eq!(
         dream, otp,
         "DREAM socket:accept/2 modes diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
+
+/// Connect readiness, caller-side finalization, and cancellation must follow
+/// OTP's Unix select lifecycle without leaving stale notifications or state.
+#[test]
+fn dream_socket_connect_modes_and_cancellation_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-connect-modes", CONNECT_MODES_PROBE);
+    let otp = otp_line(&otp_root, &script, "connect_modes=");
+    let dream = dream_line(&script, "connect_modes=");
+
+    let expected = "connect_modes={true,ok,empty,true,true,ok,true,ok,true,ok,empty,true}";
+    assert_eq!(
+        otp.as_deref(),
+        Some(expected),
+        "sanity: OTP 29.0.1 connect select contract changed"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM socket:connect/3 modes diverged from OTP 29.0.1:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }

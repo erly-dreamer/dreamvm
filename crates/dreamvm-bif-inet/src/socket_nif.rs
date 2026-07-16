@@ -66,7 +66,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,7 +75,7 @@ use std::task::{Context, Poll, Waker};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
 use dreamvm_resources::native_message_inbox::{self, NativeMessageInbox};
-use dreamvm_resources::socket_delivery::{self, SocketDeliveryWaker};
+use dreamvm_resources::socket_delivery;
 use dreamvm_term::{OffHeapTerm, Pid, ReprView, Term};
 use erly_symbols::Atom;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -213,36 +212,6 @@ fn select_handle(arg: &Term) -> Option<Term> {
     }
 }
 
-/// Arm an off-scheduler readiness future that, once it resolves to a message
-/// term, delivers it to `to` and wakes a parked scheduler.
-///
-/// Mirrors `prim_inet:async_accept/2`'s delivery discipline: the per-VM async
-/// inbox and the socket-delivery fan-out waker are captured on-slot (before the
-/// spawn) so the worker-thread task pushes to the *right* VM's inbox and wakes
-/// the parked scheduler. The scheduler's per-slot drain
-/// (`native_message_inbox::drain_where`) then routes the message into the owner's
-/// mailbox. A `None` future output suppresses delivery.
-///
-/// Off-slot (no caller pid) or without a tokio runtime this is a no-op: those
-/// paths are only reached by unit tests that never drive a live `socket.erl`.
-fn arm_ready<F>(to: Option<Pid>, fut: F)
-where
-    F: Future<Output = Option<Term>> + Send + 'static,
-{
-    let Some(to) = to else { return };
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let inbox: Arc<NativeMessageInbox> = native_message_inbox::current_or_fallback();
-    let waker: SocketDeliveryWaker = socket_delivery::waker();
-    handle.spawn(async move {
-        if let Some(msg) = fut.await {
-            inbox.push(to, OffHeapTerm::detach(&msg));
-            waker.wake();
-        }
-    });
-}
-
 // ---------------------------------------------------------------------------
 // Reference minting / keying
 // ---------------------------------------------------------------------------
@@ -317,8 +286,8 @@ enum SockState {
     Listener(Arc<TcpListener>),
     Stream(StreamState),
     Udp(Arc<UdpSocket>),
-    /// Transient marker while a `connect` trap drives the async connect.
-    Connecting,
+    /// A non-blocking connect awaiting writability and caller-side finalize.
+    Connecting(TcpStream),
     Closed,
 }
 
@@ -380,6 +349,8 @@ struct Slot {
     counters: Mutex<SocketCounters>,
     /// Listener-accept readiness registrations keyed by their select handle.
     pending_accept: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    /// Stream-connect writability registrations keyed by their select handle.
+    pending_connect: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
     /// Stream-receive readiness registrations keyed by their select handle.
     pending_recv: Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
     /// UDP `recvfrom` readiness registrations keyed by their select handle.
@@ -407,6 +378,7 @@ impl Slot {
             bound: AtomicBool::new(false),
             counters: Mutex::new(SocketCounters::default()),
             pending_accept: Mutex::new(HashMap::new()),
+            pending_connect: Mutex::new(HashMap::new()),
             pending_recv: Mutex::new(HashMap::new()),
             pending_recvfrom: Mutex::new(HashMap::new()),
             pending_send: Mutex::new(HashMap::new()),
@@ -543,6 +515,11 @@ impl PrimSocketRegistry {
             if let Some(slot) = self.remove(key) {
                 stop_all_select(
                     &slot.pending_accept,
+                    slot.registry.socket_ref.as_term(),
+                    false,
+                );
+                stop_all_select(
+                    &slot.pending_connect,
                     slot.registry.socket_ref.as_term(),
                     false,
                 );
@@ -839,6 +816,78 @@ fn arm_accept_ready(
                     atom(io_reason(&error)),
                 ]),
             ),
+        };
+        queue_select_notification(&registration_task, message);
+    });
+    install_select_abort(&registration, task.abort_handle());
+}
+
+fn arm_connect_ready(
+    slot: &Arc<Slot>,
+    socket_ref: &Term,
+    handle: &Term,
+    owner: Pid,
+    readiness_socket: io::Result<socket2::Socket>,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Some(registration) = insert_select_registration(&slot.pending_connect, handle, owner)
+    else {
+        return;
+    };
+    let readiness_socket = match readiness_socket {
+        Ok(socket) => socket,
+        Err(error) => {
+            reset_cancelled_connect(slot);
+            queue_select_notification(
+                &registration,
+                socket_async_msg(
+                    socket_ref,
+                    "abort",
+                    Term::tuple(vec![handle.clone(), atom(io_reason(&error))]),
+                ),
+            );
+            return;
+        }
+    };
+    let readiness = match tokio::io::unix::AsyncFd::new(readiness_socket) {
+        Ok(readiness) => readiness,
+        Err(error) => {
+            reset_cancelled_connect(slot);
+            queue_select_notification(
+                &registration,
+                socket_async_msg(
+                    socket_ref,
+                    "abort",
+                    Term::tuple(vec![handle.clone(), atom(io_reason(&error))]),
+                ),
+            );
+            return;
+        }
+    };
+
+    let socket_ref = OffHeapTerm::detach(socket_ref);
+    let slot_task = Arc::clone(slot);
+    let registration_task = Arc::clone(&registration);
+    let task = runtime.spawn(async move {
+        let message = match readiness.writable().await {
+            Ok(_guard) => socket_async_msg(
+                socket_ref.as_term(),
+                "select",
+                registration_task.handle.as_term().clone(),
+            ),
+            Err(error) => {
+                reset_cancelled_connect(&slot_task);
+                socket_async_msg(
+                    socket_ref.as_term(),
+                    "abort",
+                    Term::tuple(vec![
+                        registration_task.handle.as_term().clone(),
+                        atom(io_reason(&error)),
+                    ]),
+                )
+            }
         };
         queue_select_notification(&registration_task, message);
     });
@@ -1151,7 +1200,11 @@ fn s2_domain(d: SockDomain) -> socket2::Domain {
 }
 
 fn connect_in_progress(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(libc::EINPROGRESS)
+    e.kind() == io::ErrorKind::WouldBlock
+        || matches!(
+            e.raw_os_error(),
+            Some(libc::EINPROGRESS) | Some(libc::EALREADY)
+        )
 }
 
 /// Read `local` and `peer` off a freshly-established `TcpStream`, defaulting to
@@ -1175,6 +1228,23 @@ fn make_stream_state(stream: TcpStream) -> SockState {
         local,
         peer,
     })
+}
+
+/// Return a canceled asynchronous connect to an ordinary open descriptor.
+///
+/// POSIX cancellation stops the select registration, not the kernel's connect;
+/// OTP therefore documents the socket's connection state as uncertain. Moving
+/// the descriptor back to `Raw` clears DREAM's logical `connecting` state while
+/// retaining the same host socket for close or a same-address retry.
+fn reset_cancelled_connect(slot: &Slot) {
+    let mut state = slot.state.lock().expect("slot");
+    match std::mem::replace(&mut *state, SockState::Closed) {
+        SockState::Connecting(stream) => match stream.into_std() {
+            Ok(stream) => *state = SockState::Raw(stream.into()),
+            Err(_) => *state = SockState::Closed,
+        },
+        other => *state = other,
+    }
 }
 
 /// Borrow the descriptor represented by any stable socket state.
@@ -1201,7 +1271,7 @@ fn with_host_socket<T>(
             operation(&socket2::SockRef::from(read.as_ref()))
         }
         SockState::Udp(socket) => operation(&socket2::SockRef::from(socket.as_ref())),
-        SockState::Connecting => Err(io::ErrorKind::WouldBlock.into()),
+        SockState::Connecting(_) => Err(io::ErrorKind::WouldBlock.into()),
         SockState::Closed => Err(io::ErrorKind::NotConnected.into()),
     }
 }
@@ -1641,11 +1711,12 @@ pub fn bif_ps_connect_3(sref: Term, cref: Term, addr: Term) -> Result<NativeOutc
             ]))));
         }
     };
-    // Take the raw socket out; leave a Connecting marker so a concurrent op
-    // sees a defined state.
+    let owner = async_bif::owning_pid_attribution();
+    // Take the raw socket out; leave a closed marker until the converted stream
+    // is installed so a concurrent operation never observes a missing fd.
     let raw = {
         let mut st = slot.state.lock().expect("slot lock");
-        match std::mem::replace(&mut *st, SockState::Connecting) {
+        match std::mem::replace(&mut *st, SockState::Closed) {
             SockState::Raw(s) => s,
             other => {
                 *st = other;
@@ -1660,6 +1731,7 @@ pub fn bif_ps_connect_3(sref: Term, cref: Term, addr: Term) -> Result<NativeOutc
     let s2addr: socket2::SockAddr = sa.into();
     let in_progress = match raw.connect(&s2addr) {
         Ok(()) => false,
+        Err(ref error) if error.raw_os_error() == Some(libc::EISCONN) => false,
         Err(ref e) if connect_in_progress(e) => true,
         Err(e) => {
             *slot.state.lock().expect("slot") = SockState::Closed;
@@ -1681,43 +1753,16 @@ pub fn bif_ps_connect_3(sref: Term, cref: Term, addr: Term) -> Result<NativeOutc
         *slot.state.lock().expect("slot") = make_stream_state(stream);
         return Ok(NativeOutcome::Return(ok()));
     }
-    // EINPROGRESS: arm a writability future that finalizes (or aborts) the
-    // connection and delivers the select/abort message.
-    let to = async_bif::owning_pid_attribution();
-    let sref_c = OffHeapTerm::detach(&sref);
-    let cref = OffHeapTerm::detach(&cref);
-    let slot_c = slot.clone();
-    arm_ready(to, async move {
-        // Writable => the non-blocking connect has completed (success or error).
-        match stream.writable().await {
-            Ok(()) => match stream.take_error() {
-                Ok(Some(err)) => {
-                    *slot_c.state.lock().expect("slot") = SockState::Closed;
-                    Some(socket_async_msg(
-                        sref_c.as_term(),
-                        "abort",
-                        Term::tuple(vec![cref.as_term().clone(), atom(io_reason(&err))]),
-                    ))
-                }
-                _ => {
-                    *slot_c.state.lock().expect("slot") = make_stream_state(stream);
-                    Some(socket_async_msg(
-                        sref_c.as_term(),
-                        "select",
-                        cref.as_term().clone(),
-                    ))
-                }
-            },
-            Err(err) => {
-                *slot_c.state.lock().expect("slot") = SockState::Closed;
-                Some(socket_async_msg(
-                    sref_c.as_term(),
-                    "abort",
-                    Term::tuple(vec![cref.as_term().clone(), atom(io_reason(&err))]),
-                ))
-            }
-        }
-    });
+    // EINPROGRESS: keep the stream in the slot and arm only a non-consuming
+    // writability notification. `connect/1` verifies the result after wakeup,
+    // matching OTP's Unix select state machine.
+    let readiness_socket = socket2::SockRef::from(&stream).try_clone();
+    *slot.state.lock().expect("slot") = SockState::Connecting(stream);
+    if let Some(owner) = owner
+        && let Some(handle) = select_handle(&cref)
+    {
+        arm_connect_ready(&slot, &sref, &handle, owner, readiness_socket);
+    }
     Ok(NativeOutcome::Return(atom("select")))
 }
 
@@ -1726,20 +1771,35 @@ pub fn bif_ps_connect_3(sref: Term, cref: Term, addr: Term) -> Result<NativeOutc
 /// The `select`-path finalize, called by `socket.erl` after the `connect`
 /// select message arrives (both the `nowait` and the blocking `connect_deadline`
 /// paths funnel through here). By the time the caller receives that message the
-/// armed readiness future has already transitioned the socket to `Stream`
-/// (success) or `Closed` (which surfaces as an `abort` message instead, so
-/// `connect/1` is not reached), so this simply reports the connected state.
+/// caller receives that message, this function verifies the pending connect's
+/// socket error and only then transitions the descriptor to a connected stream.
 ///
 /// OTP: `prim_socket.erl` `connect/1` -> `nif_connect/1`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "connect", arity = 1, cost = 10)]
 pub fn bif_ps_connect_1(sref: Term) -> Result<Term, Exception> {
-    match get_slot(&sref) {
-        Some(slot) => match &*slot.state.lock().expect("slot") {
-            SockState::Stream(_) => Ok(ok()),
-            SockState::Closed => Ok(err_atom("closed")),
-            _ => Ok(err_atom("einval")),
+    let Some(slot) = get_slot(&sref) else {
+        return Ok(err_atom("closed"));
+    };
+    let owner = async_bif::owning_pid_attribution();
+    retire_owner_select(&slot.pending_connect, owner.as_ref());
+    let mut state = slot.state.lock().expect("slot");
+    match std::mem::replace(&mut *state, SockState::Closed) {
+        SockState::Connecting(stream) => match stream.take_error() {
+            Ok(Some(error)) => Ok(io_err(&error)),
+            Ok(None) => {
+                *state = make_stream_state(stream);
+                Ok(ok())
+            }
+            Err(error) => Ok(io_err(&error)),
         },
-        None => Ok(err_atom("closed")),
+        SockState::Stream(stream) => {
+            *state = SockState::Stream(stream);
+            Ok(ok())
+        }
+        other => {
+            *state = other;
+            Ok(err_atom("einval"))
+        }
     }
 }
 
@@ -2174,6 +2234,7 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
         && let Some(slot) = current_or_standalone_registry().remove(&key)
     {
         stop_all_select(&slot.pending_accept, &sref, true);
+        stop_all_select(&slot.pending_connect, &sref, true);
         stop_all_select(&slot.pending_recv, &sref, true);
         stop_all_select(&slot.pending_recvfrom, &sref, true);
         stop_all_select(&slot.pending_send, &sref, true);
@@ -2575,7 +2636,7 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
             SockState::Listener(_) => (atom_list(&["bound", "listening"]), Term::nil()),
             SockState::Stream(_) => (Term::nil(), atom_list(&["connected"])),
             SockState::Udp(_) => (atom_list(&["bound"]), Term::nil()),
-            SockState::Connecting => (Term::nil(), atom_list(&["connecting"])),
+            SockState::Connecting(_) => (Term::nil(), atom_list(&["connecting"])),
             SockState::Closed => (
                 if bound {
                     atom_list(&["bound", "closing", "closed"])
@@ -2798,13 +2859,13 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
 /// `prim_socket:cancel(SockRef, Op, Ref) ->
 ///      ok | select_sent | not_found | {error, closed}`
 ///
-/// `accept`, `send`, `recv`, and `recvfrom` registrations are cancellable through both
-/// the Tokio readiness task and the per-VM native-message ingress. `socket.erl`
-/// flushes an already delivered mailbox message after `select_sent`, completing
-/// OTP's guarantee that no select/completion/abort notification remains when
-/// `socket:cancel/2` returns. Other operation classes retain their existing
-/// compatibility shim until their select registrations move onto the same
-/// tracked substrate.
+/// `accept`, `connect`, `send`, `recv`, and `recvfrom` registrations are
+/// cancellable through both the Tokio readiness task and the per-VM
+/// native-message ingress. `socket.erl` flushes an already delivered mailbox
+/// message after `select_sent`, completing OTP's guarantee that no
+/// select/completion/abort notification remains when `socket:cancel/2` returns.
+/// Other operation classes retain their existing compatibility shim until their
+/// select registrations move onto the same tracked substrate.
 ///
 /// OTP: `prim_socket.erl` `cancel/3` -> `nif_cancel/3`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "cancel", arity = 3, cost = 3)]
@@ -2813,22 +2874,31 @@ pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Excep
         return Ok(err_atom("closed"));
     };
     let operation = atom_name(&op);
-    if !matches!(operation, Some("accept" | "recv" | "recvfrom" | "send")) {
+    if !matches!(
+        operation,
+        Some("accept" | "connect" | "recv" | "recvfrom" | "send")
+    ) {
         return Ok(ok());
     }
     let Some(key) = ref_key(&op_ref) else {
         return Err(Exception::badarg());
     };
     let owner = async_bif::owning_pid_attribution();
-    let result = match operation {
+    let registration = match operation {
         Some("accept") => take_owned_select(&slot.pending_accept, &key, owner.as_ref()),
+        Some("connect") => take_owned_select(&slot.pending_connect, &key, owner.as_ref()),
         Some("recv") => take_owned_select(&slot.pending_recv, &key, owner.as_ref()),
         Some("recvfrom") => take_owned_select(&slot.pending_recvfrom, &key, owner.as_ref()),
         Some("send") => take_owned_select(&slot.pending_send, &key, owner.as_ref()),
         _ => unreachable!("operation filtered above"),
+    };
+    let result = registration
+        .map(|registration| cancel_select_registration(&registration))
+        .unwrap_or(CancelSelectResult::NotFound);
+    if operation == Some("connect") && result != CancelSelectResult::NotFound {
+        reset_cancelled_connect(&slot);
     }
-    .map(|registration| cancel_select_registration(&registration));
-    Ok(match result.unwrap_or(CancelSelectResult::NotFound) {
+    Ok(match result {
         CancelSelectResult::Ok => ok(),
         CancelSelectResult::SelectSent => atom("select_sent"),
         CancelSelectResult::NotFound => atom("not_found"),
@@ -2909,6 +2979,22 @@ mod tests {
             }
         };
         (socket, address)
+    }
+
+    fn stream_socket_for_select_test() -> Term {
+        let opts = Term::map_from_pairs(vec![(atom("use_registry"), atom("false"))]);
+        opened_ref(
+            &open_for_test(atom("inet"), atom("stream"), atom("tcp"), opts)
+                .expect("open stream socket"),
+        )
+    }
+
+    fn connect_return(socket: Term, handle: Term, address: SocketAddr) -> Term {
+        returned_term(bif_ps_connect_3_inner(
+            socket,
+            handle,
+            sockaddr_term(&address),
+        ))
     }
 
     fn accept_return(socket: Term, handle: Term) -> Term {
@@ -3106,6 +3192,213 @@ mod tests {
     fn ref_key_roundtrips_through_mint() {
         let (t, key) = mint_ref();
         assert_eq!(ref_key(&t), Some(key));
+    }
+
+    #[test]
+    fn connect_cancel_stops_armed_writability_without_dropping_socket() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 57, 0, 0));
+        set_current_prim_socket_registry(registry);
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let socket = stream_socket_for_select_test();
+        let (handle, _) = mint_ref();
+        assert_eq!(
+            connect_return(
+                socket.clone(),
+                handle.clone(),
+                listener.local_addr().expect("listener address")
+            ),
+            atom("select")
+        );
+        assert_eq!(
+            bif_ps_cancel_3_inner(socket.clone(), atom("connect"), handle.clone())
+                .expect("cancel connect"),
+            ok()
+        );
+        assert_eq!(
+            bif_ps_cancel_3_inner(socket.clone(), atom("connect"), handle).expect("repeat cancel"),
+            atom("not_found")
+        );
+        assert!(matches!(
+            &*get_slot(&socket)
+                .expect("socket slot")
+                .state
+                .lock()
+                .expect("socket state"),
+            SockState::Raw(_)
+        ));
+
+        runtime.block_on(async { tokio::task::yield_now().await });
+        assert!(
+            inbox.drain().is_empty(),
+            "cancel left a connect readiness notification"
+        );
+
+        let _ = bif_ps_close_1_inner(socket);
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn connect_cancel_removes_select_already_queued_and_releases_logical_state() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 58, 0, 0));
+        set_current_prim_socket_registry(registry);
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let socket = stream_socket_for_select_test();
+        let (handle, key) = mint_ref();
+        assert_eq!(
+            connect_return(
+                socket.clone(),
+                handle.clone(),
+                listener.local_addr().expect("listener address")
+            ),
+            atom("select")
+        );
+        let registration = get_slot(&socket)
+            .expect("socket slot")
+            .pending_connect
+            .lock()
+            .expect("pending connect")
+            .get(&key)
+            .cloned()
+            .expect("connect registration");
+        runtime.block_on(async {
+            for _ in 0..100 {
+                if matches!(
+                    &*registration.state.lock().expect("connect state"),
+                    SelectRegistrationState::NotificationQueued(_)
+                ) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            panic!("writability task did not queue connect select");
+        });
+
+        assert_eq!(
+            bif_ps_cancel_3_inner(socket.clone(), atom("connect"), handle)
+                .expect("cancel queued connect"),
+            atom("select_sent")
+        );
+        assert!(
+            inbox.drain().is_empty(),
+            "queued connect select survived cancellation"
+        );
+        assert!(matches!(
+            &*get_slot(&socket)
+                .expect("socket slot")
+                .state
+                .lock()
+                .expect("socket state"),
+            SockState::Raw(_)
+        ));
+
+        let _ = bif_ps_close_1_inner(socket);
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn closing_socket_aborts_pending_connect_and_stops_writability() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 59, 0, 0));
+        set_current_prim_socket_registry(registry);
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner.clone());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let socket = stream_socket_for_select_test();
+        let (handle, _) = mint_ref();
+        assert_eq!(
+            connect_return(
+                socket.clone(),
+                handle.clone(),
+                listener.local_addr().expect("listener address")
+            ),
+            atom("select")
+        );
+        assert_eq!(returned_term(bif_ps_close_1_inner(socket.clone())), ok());
+
+        let messages = inbox.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].to, owner);
+        assert_eq!(
+            messages[0].msg.as_term(),
+            &socket_async_msg(&socket, "abort", Term::tuple(vec![handle, atom("closed")]))
+        );
+
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
+    }
+
+    #[test]
+    fn owner_cleanup_silently_retires_pending_connect() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _enter = runtime.enter();
+        let registry = Arc::new(PrimSocketRegistry::new());
+        let inbox = Arc::new(NativeMessageInbox::new());
+        let node: Atom = "nonode@nohost".parse().expect("node atom");
+        let owner = Pid::new(erly_symbols::Pid::new(node, 60, 0, 0));
+        set_current_prim_socket_registry(Arc::clone(&registry));
+        native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+        async_bif::set_current_pid(owner.clone());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let socket = stream_socket_for_select_test();
+        let (handle, _) = mint_ref();
+        assert_eq!(
+            connect_return(
+                socket.clone(),
+                handle,
+                listener.local_addr().expect("listener address")
+            ),
+            atom("select")
+        );
+        assert_eq!(registry.close_owned_by(&owner), 1);
+        assert!(get_slot(&socket).is_none());
+        runtime.block_on(async { tokio::task::yield_now().await });
+        assert!(
+            inbox.drain().is_empty(),
+            "owner cleanup emitted a connect lifecycle notification"
+        );
+
+        async_bif::clear_current_pid();
+        native_message_inbox::clear_current_inbox();
+        clear_current_prim_socket_registry();
     }
 
     #[test]
