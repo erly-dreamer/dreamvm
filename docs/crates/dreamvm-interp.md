@@ -80,6 +80,11 @@ boot path used for relative configuration includes. This mirrors the state the
 C runtime keeps in its `init` process and avoids rereading a closed descriptor
 on restart.
 
+`init:get_arguments/0` preserves user-selection order for stock `user_sup`.
+The noninteractive synthetic `dreamvm_user_io` default is omitted when
+`-master` is present, because `-master` itself selects the OTP user relay and a
+later synthetic `-user` entry would silently override it.
+
 ## Dispatch
 
 `Dispatcher<P>` drives the instruction loop. The hot path keeps the instruction

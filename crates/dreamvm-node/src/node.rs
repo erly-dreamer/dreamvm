@@ -46,7 +46,7 @@ use crate::error::NodeCoordError;
 /// this window (erly clamps it to the tick interval), so the connection stays
 /// net-tick-alive as long as `poll_all` runs at least once per tick interval.
 /// 50 ms keeps the loop responsive without busy-spinning when idle.
-const POLL_READ_WINDOW: Duration = Duration::from_millis(50);
+pub(crate) const POLL_READ_WINDOW: Duration = Duration::from_millis(50);
 
 fn parse_node_name(name: &str) -> Result<NodeName, NodeCoordError> {
     NodeName::parse(name).map_err(|error| NodeCoordError::InvalidNodeName {
@@ -3485,6 +3485,21 @@ impl DreamNode {
     /// pid on it, and `{nodedown, Node}` to `monitor_nodes` subscribers
     /// (`erts_do_net_exits`). Reconnect policy is driven separately.
     pub async fn poll_all(&mut self, inbox: &DistInboxSender) -> Result<usize, NodeCoordError> {
+        self.poll_all_with_read_window(inbox, POLL_READ_WINDOW)
+            .await
+    }
+
+    /// Poll every peer with a caller-selected inbound-read bound.
+    ///
+    /// The ordinary runtime uses [`POLL_READ_WINDOW`]. Boot integrations that
+    /// already invoke one drive step per scheduler slot use a zero-duration
+    /// window so quiet sockets cannot multiply boot latency; transport ticks
+    /// and dead-peer checks still run before that bounded read.
+    pub(crate) async fn poll_all_with_read_window(
+        &mut self,
+        inbox: &DistInboxSender,
+        read_window: Duration,
+    ) -> Result<usize, NodeCoordError> {
         let atom_table = Arc::clone(&self.atom_table);
 
         // --- Phase 0: drain pending nodeups and peer-restart cleanup into the inbox. ---
@@ -3542,7 +3557,7 @@ impl DreamNode {
         // routing stays single-threaded below.
         let gathers = self.pool.iter_mut().map(|(node, peer)| {
             let node = node.clone();
-            async move { (node, peer.conn.poll_events(POLL_READ_WINDOW).await) }
+            async move { (node, peer.conn.poll_events(read_window).await) }
         });
         let gathered: Vec<(NodeName, Result<Vec<_>, DistError>)> = join_all(gathers).await;
 

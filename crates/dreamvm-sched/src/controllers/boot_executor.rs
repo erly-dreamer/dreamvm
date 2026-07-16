@@ -48,6 +48,15 @@ use crate::{EntryPoint, InterpError, RunResult, Scheduler};
 /// adding distribution or async-runtime dependencies to the scheduler.
 pub type BootIdleHook<'a> = dyn FnMut(&mut Scheduler) -> bool + 'a;
 
+/// Caller-supplied progress hook invoked before every boot scheduler slot.
+///
+/// Unlike [`BootIdleHook`], this serves out-of-band work that must keep moving
+/// even while the boot run queue never drains. The CLI uses it only for an
+/// `erl -master` child's already-connected distribution runtime: OTP file/user
+/// relay boot can keep runnable kernel processes in the queue for longer than a
+/// distribution tick interval.
+pub type BootProgressHook<'a> = dyn FnMut(&mut Scheduler) + 'a;
+
 // ---------------------------------------------------------------------------
 // BootExecError
 // ---------------------------------------------------------------------------
@@ -259,6 +268,8 @@ pub struct BootExecutor<'a> {
     /// boots; supplied by the non-daemon `dreamvm erl` path to drive on-demand
     /// `net_kernel:start` distribution bring-up.
     idle_hook: Option<&'a mut BootIdleHook<'a>>,
+    /// Optional per-slot progress hook (see [`BootProgressHook`]).
+    progress_hook: Option<&'a mut BootProgressHook<'a>>,
 }
 
 impl<'a> BootExecutor<'a> {
@@ -271,6 +282,7 @@ impl<'a> BootExecutor<'a> {
             root_dir: None,
             boot_vars: std::collections::HashMap::new(),
             idle_hook: None,
+            progress_hook: None,
         }
     }
 
@@ -281,6 +293,12 @@ impl<'a> BootExecutor<'a> {
     /// drain arm is unchanged.
     pub fn with_idle_hook(mut self, hook: &'a mut BootIdleHook<'a>) -> Self {
         self.idle_hook = Some(hook);
+        self
+    }
+
+    /// Install a per-slot [`BootProgressHook`].
+    pub fn with_progress_hook(mut self, hook: &'a mut BootProgressHook<'a>) -> Self {
+        self.progress_hook = Some(hook);
         self
     }
 
@@ -338,6 +356,7 @@ impl<'a> BootExecutor<'a> {
             root_dir,
             boot_vars,
             idle_hook,
+            progress_hook,
         } = self;
 
         // OTP starts `erl_prim_loader` before `init` walks the boot script, and
@@ -485,7 +504,13 @@ impl<'a> BootExecutor<'a> {
             driver_proc.group_leader = Some(user_pid);
         }
 
-        match drive_until_exit(scheduler, &driver_pid, apply_slot_budget, idle_hook) {
+        match drive_until_exit(
+            scheduler,
+            &driver_pid,
+            apply_slot_budget,
+            idle_hook,
+            progress_hook,
+        ) {
             DriveOutcome::Returned(_value) => Ok(()),
             DriveOutcome::HaltRequested(code) => Err(BootExecError::HaltRequested(code)),
             DriveOutcome::Abnormal(reason_term) => Err(boot_failed_to_error(&reason_term)),
@@ -799,6 +824,7 @@ fn drive_until_exit(
     target: &ErlPid,
     budget: usize,
     mut idle_hook: Option<&mut BootIdleHook<'_>>,
+    mut progress_hook: Option<&mut BootProgressHook<'_>>,
 ) -> DriveOutcome {
     // Bound wall-clock time spent retrying a drained queue. The slot budget
     // alone does not bound sleeping traps and receive-after timers.
@@ -833,6 +859,9 @@ fn drive_until_exit(
     const WATCHDOG_INTERVAL: usize = 64;
     let cap = DEFAULT_SPAWN_LOOP_CAP;
     for slot in 0..budget {
+        if let Some(hook) = progress_hook.as_deref_mut() {
+            hook(scheduler);
+        }
         if slot % WATCHDOG_INTERVAL == 0 {
             let n = scheduler.process_count();
             if n > cap {
@@ -1487,6 +1516,73 @@ mod tests {
         lower(&repr, &L(sched.atom_table()), &BifTable::new()).expect("lower .beam")
     }
 
+    /// The optional progress hook is absent from ordinary boot execution and,
+    /// when installed, runs once per bounded scheduler slot rather than from
+    /// an unbounded inner service loop.
+    #[test]
+    fn progress_hook_is_opt_in_and_bounded_by_scheduler_slots() {
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skipping: mise OTP 29.0.1 not installed");
+            return;
+        };
+        let dir = unique_tmpdir("progress-hook");
+
+        compile(
+            &erlc,
+            &dir,
+            "boot_progress_hook",
+            "-module(boot_progress_hook).\n\
+             -export([go/0]).\n\
+             go() -> go().\n",
+        );
+
+        let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let module = load_beam(&mut sched, &dir, "boot_progress_hook");
+        sched.register_module(Arc::new(module.clone()));
+        let go_idx = sched.atom_table().intern("go").expect("intern go");
+
+        let ordinary_target = sched.spawn(
+            module.clone(),
+            EntryPoint {
+                function: go_idx.clone(),
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        assert!(matches!(
+            drive_until_exit(&mut sched, &ordinary_target, 1, None, None),
+            DriveOutcome::BudgetExceeded
+        ));
+
+        let hooked_target = sched.spawn(
+            module,
+            EntryPoint {
+                function: go_idx,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        const SLOT_BUDGET: usize = 7;
+        let mut hook_calls = 0usize;
+        let mut hook = |_scheduler: &mut Scheduler| hook_calls += 1;
+        assert!(matches!(
+            drive_until_exit(
+                &mut sched,
+                &hooked_target,
+                SLOT_BUDGET,
+                None,
+                Some(&mut hook),
+            ),
+            DriveOutcome::BudgetExceeded
+        ));
+        assert_eq!(
+            hook_calls, SLOT_BUDGET,
+            "progress service must run exactly once for each scheduler slot"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// An in-flight socket delivery wakes a target before its far-future
     /// `receive ... after` deadline.
     ///
@@ -1546,7 +1642,13 @@ mod tests {
         });
 
         let start = Instant::now();
-        let outcome = drive_until_exit(&mut sched, &target, DEFAULT_APPLY_SLOT_BUDGET, None);
+        let outcome = drive_until_exit(
+            &mut sched,
+            &target,
+            DEFAULT_APPLY_SLOT_BUDGET,
+            None,
+            None,
+        );
         let elapsed = start.elapsed();
         feeder.join().expect("feeder thread");
 
@@ -1666,7 +1768,13 @@ mod tests {
         );
 
         // The boot pump must recover the stranded waiter rather than wedging.
-        let outcome = drive_until_exit(&mut sched, &target, DEFAULT_APPLY_SLOT_BUDGET, None);
+        let outcome = drive_until_exit(
+            &mut sched,
+            &target,
+            DEFAULT_APPLY_SLOT_BUDGET,
+            None,
+            None,
+        );
         match outcome {
             DriveOutcome::Returned(value) => match value.view() {
                 ReprView::Tuple(elems) if elems.len() == 2 && atom_str(&elems[0]) == Some("ok") => {
@@ -1739,7 +1847,7 @@ mod tests {
         const PARK_BUDGET: usize = 256;
 
         let start = Instant::now();
-        let outcome = drive_until_exit(&mut sched, &target, PARK_BUDGET, None);
+        let outcome = drive_until_exit(&mut sched, &target, PARK_BUDGET, None, None);
         let elapsed = start.elapsed();
 
         match outcome {

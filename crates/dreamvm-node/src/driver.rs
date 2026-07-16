@@ -168,6 +168,33 @@ impl DreamNode {
         &mut self,
         scheduler: &mut Scheduler,
     ) -> Result<usize, NodeCoordError> {
+        self.drive_scheduler_once_with_read_window(scheduler, crate::node::POLL_READ_WINDOW)
+            .await
+    }
+
+    /// Drive one scheduler-facing distribution cycle without waiting on a
+    /// quiet peer read.
+    ///
+    /// This is the boot-loop counterpart of [`Self::drive_scheduler_once`]. A
+    /// boot executor invokes it before every bounded scheduler slot, so waiting
+    /// for the ordinary 50 ms read window here would multiply startup latency.
+    /// The transport still performs its tick and dead-peer checks before its
+    /// zero-duration read.
+    ///
+    /// Like the ordinary drive method, this operation is not cancellation-safe.
+    pub async fn drive_scheduler_boot_once(
+        &mut self,
+        scheduler: &mut Scheduler,
+    ) -> Result<usize, NodeCoordError> {
+        self.drive_scheduler_once_with_read_window(scheduler, std::time::Duration::ZERO)
+            .await
+    }
+
+    async fn drive_scheduler_once_with_read_window(
+        &mut self,
+        scheduler: &mut Scheduler,
+        read_window: std::time::Duration,
+    ) -> Result<usize, NodeCoordError> {
         quarantine_dist_spawn_cleanup_overflows(self, scheduler);
         let inbox = scheduler.dist_inbox_sender();
         drain_beam_connect_requests(self, scheduler).await;
@@ -194,7 +221,7 @@ impl DreamNode {
         self.drain_busy_dist_suspends(&inbox);
         self.backstop_flush_dist();
         self.drain_busy_dist_resumes(&inbox);
-        let poll_result = self.poll_all(&inbox).await;
+        let poll_result = self.poll_all_with_read_window(&inbox, read_window).await;
 
         for peer_name in
             dreamvm_bif_erlang::lifecycle::drain_disconnect_requests_on(&scheduler.vm_registries())

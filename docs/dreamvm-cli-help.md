@@ -189,6 +189,13 @@ custom command runs only for a named node, and `-start_epmd false` suppresses
 it. If the command does not leave an EPMD listening, node startup fails rather
 than silently falling back to DREAM's embedded daemon.
 
+`dreamvm erl -sname CHILD -master MASTER` starts an OTP-compatible master
+child. During boot its local `file_server_2` and `user` processes relay file
+operations and I/O through `MASTER`, so the master must be reachable with the
+same cookie. `-master` requires `-name` or `-sname`. The early boot path
+supports default EPMD discovery and `ERL_DIST_PORT`; a custom BEAM
+`epmd_module` is not available unless `ERL_DIST_PORT` bypasses its callbacks.
+
 To compile the modules selected by an ordinary `Emakefile`, use the Erlang
 launcher directly:
 

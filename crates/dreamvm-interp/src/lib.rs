@@ -5161,6 +5161,14 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
         .and_then(|a| a.get("user"))
         .map(|v| !v.is_empty())
         .unwrap_or(false);
+    // `-master Node` is itself a user-process selection: stock `user_sup`
+    // starts a local relay to the master's registered `user`. Appending
+    // DREAM's synthetic default after it would win `check_flags/3`'s
+    // last-match-wins fold and silently replace that relay.
+    let master_user_relay = init_args
+        .and_then(|a| a.get("master"))
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
     let interactive_shell = init_args.is_some_and(|a| a.interactive_shell);
 
     // Append every command-line flag the operator passed. OTP's
@@ -5215,7 +5223,7 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
     //   `{user, [User]} -> {list_to_atom(User), start, []}` and
     //   `{noshell, []} -> {user_drv, start, [#{initial_shell => noshell,
     //   input => cooked}]}`, both folded last-match-wins.
-    if !explicit_user && !interactive_shell {
+    if !explicit_user && !master_user_relay && !interactive_shell {
         entries.push(Term::tuple(vec![
             atom("user"),
             singleton_charlist("dreamvm_user_io"),
@@ -31893,6 +31901,20 @@ mod tests {
         assert!(
             user_pos > noshell_pos,
             "user entry (pos {user_pos:?}) must follow noshell (pos {noshell_pos:?})"
+        );
+    }
+
+    #[test]
+    fn init_get_arguments_master_suppresses_synthetic_user() {
+        let init_args = InitArgs::from_pairs(vec![
+            ("-noshell".to_string(), Vec::<String>::new()),
+            ("-master".to_string(), vec!["master@host".to_string()]),
+        ]);
+        let keys = get_arguments_keys(init_get_arguments_answer(None, Some(&init_args)));
+        assert_eq!(
+            keys,
+            vec!["noshell".to_string(), "master".to_string()],
+            "the master relay must remain user_sup's last matching user selection"
         );
     }
 

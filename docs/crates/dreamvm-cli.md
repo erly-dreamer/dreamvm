@@ -311,6 +311,19 @@ is not treated as an alias for “use an existing EPMD.” A lone `-no_epmd`
 reports its OTP prerequisite, `-proto_dist PROTOCOL`, before reporting the
 missing alternative-carrier support.
 
+`erl -master MASTER` implements OTP's boot-time file and user relays. It
+requires `-name` or `-sname`; DREAM starts the configured native distribution
+transport and connects to `MASTER` before the OTP boot script starts
+`file_server` and `user_sup`. That same runtime is retained and serviced once
+per bounded scheduler slot throughout synchronous boot, then handed to the
+ordinary serve loop. The stock OTP processes remain authoritative: the local
+`file_server_2` monitors and forwards to the master's remote file server, and
+the local `user` relay forwards I/O to the master's registered user process.
+This early static path supports ordinary `erl_epmd` discovery and
+`ERL_DIST_PORT`. A custom BEAM `epmd_module` is rejected clearly unless fixed
+port bypass makes its callbacks irrelevant, because those callbacks cannot run
+before the OTP boot executor exists.
+
 `erl -make` uses the bundled OTP `make` module. It reads the ordinary
 `Emakefile` in the current directory, recompiles changed modules, ignores later
 launcher arguments as erlexec does, and exits with the build result. The

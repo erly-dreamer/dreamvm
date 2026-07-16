@@ -1217,7 +1217,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         | "-proto_dist" | "-pa" | "-pz" | "-path" | "-root" | "-bindir" | "-progname" | "-home"
         | "-remsh" | "-hidden" | "-connect_all" | "-kernel" | "-stdlib" | "-elixir_root"
         | "-heart" | "-env" | "-emu_type" | "-emu_flavor" | "-start_epmd" | "-make"
-        | "-compile" | "-S"
+        | "-compile" | "-S" | "-master"
         // Recognised erlexec flags that are no-ops on a modern always-SMP VM:
         // `-smp`/`-smpenable`/`-smpauto` (erlexec.c:498-519 -- accepted, no
         // emulator effect) and `-nohup` (erlexec.c:788 -- forwarded to init).
@@ -1259,8 +1259,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         // rejects with `usage_notsup` ("Use \"+S 1\" instead.", erlexec.c:521).
         // DREAM is always SMP, so the faithful response is the same loud refusal
         // -- raise-and-record, not a silent accept.
-        | "-smpdisable"
-        | "-master" => RaiseNotYet,
+        | "-smpdisable" => RaiseNotYet,
 
         _ => return None,
     };
@@ -2393,7 +2392,23 @@ fn resolve_config(
         file.logging.level = effective_otp_logger_level(args, release_layout, effective_vm_args)?;
     }
 
-    let config = resolve(&cli, &env, &file, &vm_flags);
+    let mut config = resolve(&cli, &env, &file, &vm_flags);
+    // `epmd_module` is an OTP vm.args/init argument rather than a DREAM config
+    // rung. Preserve the complete source order (vm.args first, inline flags
+    // second) and resolve its two accepted spellings exactly once here so both
+    // ordinary distribution and the early `-master` boundary see the same
+    // effective module.
+    let mut epmd_args = erly_config::VmArgs { flags: Vec::new() };
+    if let Some(path) = effective_vm_args {
+        epmd_args.flags.extend(read_vm_args(path)?.flags);
+    }
+    if !args.erl_flags.is_empty() {
+        epmd_args
+            .flags
+            .extend(erl_flags_to_vm_args(&args.erl_flags).flags);
+    }
+    config.dist.epmd_module = dreamvm_config::resolve_epmd_module(&epmd_args)
+        .map_err(|error| DaemonError::usage(error.to_string()))?;
     validate_logging_level(&config.logging.level)?;
     Ok(config)
 }
@@ -3202,6 +3217,151 @@ fn validate_beam_environment_assignments(assignments: &[String]) -> Result<(), D
     Ok(())
 }
 
+/// Resolve the cookie used by one statically named configured node.
+///
+/// This is shared by the ordinary post-boot distribution start and the narrow
+/// `-master` pre-boot start. Both paths must authenticate with the same cookie
+/// because the boot-time file/user connection becomes the long-running
+/// distribution service.
+fn resolve_configured_cookie(config: &VmConfig) -> Result<String, DaemonError> {
+    let cookie = match config.cookie.clone() {
+        Some(explicit) => explicit,
+        None => match erly_cookie::read_default() {
+            Ok(cookie) => {
+                daemon_note!("dreamvm daemon: using cookie from ~/.erlang.cookie");
+                cookie.as_atom().as_str().to_owned()
+            }
+            Err(erly_cookie::CookieError::NotFound) => {
+                resolve_missing_cookie(config.security.cookie_mode)?
+            }
+            Err(erly_cookie::CookieError::BadPermissions { mode }) => {
+                resolve_bad_perm_cookie(mode, config.security.cookie_mode)?
+            }
+            Err(error) => {
+                return Err(DaemonError::usage(format!(
+                    "cannot read ~/.erlang.cookie: {error}"
+                )));
+            }
+        },
+    };
+    warn_if_empty_cookie(&cookie);
+    Ok(cookie)
+}
+
+/// Publish the resolved EPMD port through `init:get_argument(epmd_port)`.
+fn seed_epmd_port_init_arg(scheduler: &mut Scheduler, epmd_addr: SocketAddr) {
+    if epmd_addr.port() == 4369 {
+        return;
+    }
+    let current = Arc::clone(&*scheduler.init_args());
+    let mut flags = current.flags.clone();
+    let mut ordered = current.ordered_flags.clone();
+    let port = epmd_addr.port().to_string();
+    flags
+        .entry("epmd_port".to_owned())
+        .or_default()
+        .push(vec![port.clone()]);
+    ordered.push(("epmd_port".to_owned(), vec![port]));
+    let mut updated = current.as_ref().clone();
+    updated.flags = flags;
+    updated.ordered_flags = ordered;
+    scheduler.set_init_args(updated);
+}
+
+/// Start the configured native transport for a statically named node.
+///
+/// Ordinary named launches call this after the OTP boot, preserving their
+/// established ordering. A valid `-master` launch calls the same helper before
+/// the boot script because OTP's `file_server` and `user_sup` synchronously RPC
+/// to the master while `kernel` starts. The returned runtime is retained and
+/// reused by the normal sync/start/serve phases; no second transport is built.
+async fn start_static_configured_distribution(
+    scheduler: &mut Scheduler,
+    args: &DaemonArgs,
+    config: &VmConfig,
+    node_name: &str,
+) -> Result<DistributionRuntime, DaemonError> {
+    let cookie = resolve_configured_cookie(config)?;
+    let vm_regs = scheduler.vm_registries();
+    dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
+    dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
+    dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, node_name);
+
+    let configured_epmd_addr = config
+        .dist
+        .epmd
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
+    let epmd = if config.dist.erl_dist_port.is_some() {
+        None
+    } else {
+        Some(acquire_epmd(config.dist.epmd_mode, configured_epmd_addr).await?)
+    };
+    let epmd_addr = epmd
+        .as_ref()
+        .map(EpmdLease::address)
+        .unwrap_or(configured_epmd_addr);
+    seed_epmd_port_init_arg(scheduler, epmd_addr);
+
+    let mut node = DreamNode::with_epmd(
+        NodeName::parse(node_name)
+            .map_err(|error| DaemonError::usage(format!("invalid node configuration: {error}")))?,
+        &cookie,
+        scheduler.arc_atom_table(),
+        epmd_addr,
+    )
+    .map_err(|error| DaemonError::usage(format!("invalid node configuration: {error}")))?
+    .with_io_accounting(scheduler.io_accounting())
+    .with_visibility(true)
+    .with_erl_dist_port(config.dist.erl_dist_port)
+    .with_epmd_module(Some(config.dist.effective_epmd_module()))
+    .with_native_callback_handle(scheduler.native_callback_handle())
+    .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit());
+    if let Some(tls_params) = &config.dist.tls {
+        node = node.with_tls(build_tls_config(tls_params));
+    }
+
+    let longnames = args.erl_flags.iter().any(|flag| flag == "-name");
+    install_native_net_kernel_host(scheduler, node_name, longnames);
+
+    let port = config
+        .dist
+        .erl_dist_port
+        .or(args.listen_port)
+        .or(config.dist.port_range.map(|(low, _)| low))
+        .unwrap_or(0);
+    let listen_addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let listen_result = if node.uses_custom_epmd_module() && config.dist.erl_dist_port.is_none() {
+        pump_scheduler_until(scheduler, node.listen(listen_addr)).await
+    } else {
+        node.listen(listen_addr).await
+    };
+    let bound =
+        listen_result.map_err(|error| DaemonError::load(format!("dist listen failed: {error}")))?;
+    dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, node.node_creation());
+
+    if config.dist.erl_dist_port.is_some() {
+        daemon_note!(
+            "dreamvm daemon: {node_name} listening on dist port {bound} \
+             (ERL_DIST_PORT={port}; EPMD bypassed -- peers connect directly)"
+        );
+    } else {
+        let epmd_kind = if epmd
+            .as_ref()
+            .is_some_and(|lease| lease.ownership() == EpmdOwnership::Embedded)
+        {
+            "embedded EPMD"
+        } else {
+            "external EPMD"
+        };
+        daemon_note!(
+            "dreamvm daemon: {node_name} listening on dist port {bound}, \
+             registered with {epmd_kind} at {epmd_addr}"
+        );
+    }
+
+    Ok(DistributionRuntime::new(node, epmd))
+}
+
 /// Boot the scheduler + node and run the lifecycle until a shutdown signal.
 async fn run_node(
     args: DaemonArgs,
@@ -3599,10 +3759,81 @@ async fn run_node(
         &tokio::runtime::Handle::current(),
     );
 
+    // OTP's `-master` boot is distribution-dependent before `kernel` can
+    // finish. `kernel:init/1` deliberately starts its master-mode file server
+    // after the distribution children, then both `file_server` and `user_sup`
+    // synchronously call `rpc:call(Master, erlang, whereis, ...)`. DREAM owns
+    // the transport natively (the `-name`/`-sname` trigger is withheld from
+    // OTP), so bring up that configured transport now and retain it through the
+    // ordinary post-boot serve path. Each synchronous boot-executor batch
+    // attaches the progress hook that services it before every scheduler slot.
+    let master_node = scheduler
+        .init_args()
+        .get("master")
+        .and_then(|occurrences| match occurrences.as_slice() {
+            [values] => match values.as_slice() {
+                [node] => Some(node.clone()),
+                _ => None,
+            },
+            _ => None,
+        });
+    let mut early_master_distribution = if let Some(master) = master_node.as_deref() {
+        let node_name = config.node.as_deref().ok_or_else(|| {
+            DaemonError::usage(format!(
+                "erl -master {master} requires -name or -sname so the child can \
+                 start distribution before the master file/user relays"
+            ))
+        })?;
+        if config.dist.erl_dist_port.is_none() && config.dist.effective_epmd_module() != "erl_epmd"
+        {
+            return Err(DaemonError::usage(format!(
+                "erl -master {master} with custom BEAM epmd_module {} is not \
+                 supported: the module callback is unavailable before the OTP \
+                 boot script starts file_server and user_sup; use erl_epmd or \
+                 ERL_DIST_PORT",
+                config.dist.effective_epmd_module()
+            )));
+        }
+        tracing::info!(
+            master,
+            node = node_name,
+            "starting configured native distribution before OTP master relays"
+        );
+        let master_name = NodeName::parse(master).map_err(|error| {
+            DaemonError::usage(format!("invalid -master node {master:?}: {error}"))
+        })?;
+        let mut distribution =
+            start_static_configured_distribution(&mut scheduler, &args, &config, node_name).await?;
+        distribution
+            .node_mut()
+            .connect(&master_name)
+            .await
+            .map_err(|error| {
+                DaemonError::load(format!(
+                    "cannot connect -master child {node_name} to {master}: {error}"
+                ))
+            })?;
+        // Publish the connected peer into the VM-local node pool before OTP's
+        // first `rpc:call`. The ordinary serve loop does this in
+        // `drive_scheduler_once`; master boot needs the same step before the
+        // boot driver starts rather than after its first drain.
+        serve_master_distribution_boot_step(&mut distribution, &mut scheduler).await;
+        Some(distribution)
+    } else {
+        None
+    };
+
     // ADR 0012: the OTP path is canonical. Drive the `.boot`-script executor
     // when a boot file is configured; otherwise continue with lazy-load-only.
     let boot_script_ran = args.boot.is_some();
-    run_boot_script(&mut scheduler, &args, &config, &env_tuples, &bundle)?;
+    run_boot_script(
+        &mut scheduler,
+        &args,
+        &config,
+        &env_tuples,
+        &bundle,
+        early_master_distribution.as_mut(),
+    )?;
 
     // Phase 6.0: auto-start apps via `application:ensure_all_started/1`.
     // The list is the union of `dream.toml [boot] start_apps` (file rung) and
@@ -3632,6 +3863,7 @@ async fn run_node(
         boot_script_ran,
         &env_tuples,
         native_dist_owns,
+        early_master_distribution.as_mut(),
     )?;
 
     // `user_sup` has now started `user_drv` in the temporary no-shell mode
@@ -3647,7 +3879,7 @@ async fn run_node(
     // `standard_error` always gets a host-backed io_server. `user` gets the
     // no-TTY server unless an interactive or custom user process already owns
     // it. Each registration is guarded, so this is safe after a boot script.
-    register_kernel_io_processes(&mut scheduler)?;
+    register_kernel_io_processes(&mut scheduler, early_master_distribution.as_mut())?;
 
     // OTP erl-shim flags: `-s M F [Args...]`, `-run M F [Args...]`, `-eval Expr`.
     // These are executed in source order after boot, before the node enters its
@@ -3718,7 +3950,7 @@ async fn run_node(
     // distributed path runs this before the deferred concurrent shim too;
     // `.erlang` does not depend on distribution.
     if args.eval_erlangrc {
-        read_erlang_startup_file(&mut scheduler);
+        read_erlang_startup_file(&mut scheduler, early_master_distribution.as_mut());
         // The interactive REPL gates its first evaluated line on
         // erlangrc completion. OTP's `shell:server/1` parks in
         // `init:wait_until_started/0` until `init` reports `started` (which OTP
@@ -3898,7 +4130,7 @@ async fn run_node(
         // configured peer list cannot match the `nonode@nohost` sentinel, so
         // dist_ac leaves them loaded-not-running, matching C BEAM on a node
         // started without `-name`/`-sname`).
-        run_deferred_distributed_apps(&mut scheduler, &deferred_distributed_apps)?;
+        run_deferred_distributed_apps(&mut scheduler, &deferred_distributed_apps, None)?;
         // Boot is now complete on the non-distributed path. Hand SIGTERM from
         // the boot watchdog to the orderly-shutdown loop before advertising
         // readiness, then publish both readiness mechanisms together.
@@ -3952,247 +4184,60 @@ async fn run_node(
         qualified
     };
 
-    // Cookie: explicit config wins; absent -> read ~/.erlang.cookie (OTP
-    // auth.erl semantics); absent and unreadable -> behaviour controlled by
-    // `[security] cookie_mode` / `DREAM_COOKIE_MODE`.
-    //
-    // `auto_mint` (default): silently mint via ensure_default (historical
-    //   behaviour -- zero friction for first-boot and development).
-    // `warn_if_missing`: log WARN and continue with an empty-string cookie
-    //   sentinel; distribution will reject all connections from peers that
-    //   have a real cookie set.
-    // `fail_if_missing`: log ERROR and refuse to start; suitable for
-    //   production deployments where a missing cookie is an operator error.
-    let cookie: String = match config.cookie.clone() {
-        Some(explicit) => explicit,
-        None => match erly_cookie::read_default() {
-            Ok(c) => {
-                daemon_note!("dreamvm daemon: using cookie from ~/.erlang.cookie");
-                c.as_atom().as_str().to_owned()
-            }
-            Err(erly_cookie::CookieError::NotFound) => {
-                resolve_missing_cookie(config.security.cookie_mode)?
-            }
-            // Cookie file exists but has wrong permissions (group/other bits set).
-            // OTP auth.erl refuses to start in this case; DREAM's behaviour
-            // depends on cookie_mode: warn-and-continue for auto_mint /
-            // warn_if_missing, hard fail for fail_if_missing.
-            Err(erly_cookie::CookieError::BadPermissions { mode }) => {
-                resolve_bad_perm_cookie(mode, config.security.cookie_mode)?
-            }
-            Err(e) => {
-                return Err(DaemonError::usage(format!(
-                    "cannot read ~/.erlang.cookie: {e}"
-                )));
-            }
-        },
-    };
-    // Final guard: warn loudly if the resolved cookie is empty regardless of
-    // the path that produced it.  An empty cookie means open authentication.
-    // OTP auth.erl never reaches this state normally (see `warn_if_empty_cookie`
-    // doc); any code path that does reach it should be loud about the hazard.
-    warn_if_empty_cookie(&cookie);
-
-    // Seed the per-VM cookie store so `erlang:get_cookie/0` returns the right
-    // value even from inside BEAM code. Task #39: the seeds go straight into
-    // the Scheduler's own `Arc<VmRegistries>` so a two-VM test wires each
-    // VM's identity to its own Scheduler.
-    let vm_regs = scheduler.vm_registries();
-    dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
-    // A static node knows its identity before registration. A dynamic remsh
-    // client does not: seed its observable identity only after the target has
-    // returned the `named:` handshake response below.
-    if !dynamic_remsh {
-        dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
-        dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
-    }
-
-    // The EPMD daemon address: the resolved `[dist] epmd` / `--epmd-address`,
-    // else the standard 127.0.0.1:4369. A private EPMD on an ephemeral port lets
-    // the acceptance harness + parallel dist tests stop contending for the
-    // well-known port (#53). The same address is used for registration (listen)
-    // and every outbound seed dial (connect).
-    let configured_epmd_addr = config
-        .dist
-        .epmd
-        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
-
-    // In standard (non-bypass) mode the daemon can self-host EPMD instead
-    // of requiring an external `epmd` binary. The `ERL_DIST_PORT` bypass path
-    // has no EPMD to embed -- skip the service entirely there. `acquire_epmd`
-    // honours the resolved `epmd_mode` (auto | embedded | external) and returns
-    // the address node registration should target: the embedded daemon's bound
-    // address when we embed (which equals the configured address unless the
-    // configured port was `0`, the ephemeral-port test pattern), else the
-    // configured external address.
-    let epmd = if dynamic_remsh || config.dist.erl_dist_port.is_some() {
-        None
-    } else {
-        Some(acquire_epmd(config.dist.epmd_mode, configured_epmd_addr).await?)
-    };
-    let epmd_addr = epmd
-        .as_ref()
-        .map(EpmdLease::address)
-        .unwrap_or(configured_epmd_addr);
-
-    // B-DIST / net_adm compat: inject `-epmd_port <port>` into the OTP init
-    // args so `erl_epmd:get_epmd_port/0` reads back the daemon's actual EPMD
-    // port and `net_adm:names/0,1` (and any other OTP code that connects to
-    // EPMD directly) uses the correct address.
-    //
-    // Context: `erl_epmd:get_epmd_port/0` reads `-epmd_port` from
-    // `init:get_argument/1`, falling back to the hard-coded default 4369 when
-    // the flag is absent (`lib/kernel/src/erl_epmd.erl:373-378`).  When the
-    // daemon uses an embedded EPMD on an ephemeral port, `net_adm:names/0`
-    // called via RPC dials 4369 (wrong port) and returns an error or empty
-    // list instead of the node's own registration.
-    //
-    // `configure_init_args` runs before `epmd_addr` is known, so we inject the
-    // flag here, after the final `epmd_addr` is resolved.  Only inject when the
-    // port is non-default: for the standard 4369 case, OTP's own default
-    // applies and an explicit flag would be redundant noise.
-    //
-    // OTP reference: `lib/kernel/src/erl_epmd.erl:373`:
-    //   get_epmd_port() ->
-    //       case init:get_argument(epmd_port) of
-    //           {ok, [[PortStr|_]|_]} -> list_to_integer(PortStr);
-    //           error -> ?erlang_daemon_port  % 4369
-    //       end.
-    if epmd_addr.port() != 4369 {
-        let current = std::sync::Arc::clone(&*scheduler.init_args());
-        let mut flags = current.flags.clone();
-        let mut ordered = current.ordered_flags.clone();
-        let port_str = epmd_addr.port().to_string();
-        flags
-            .entry("epmd_port".to_owned())
-            .or_default()
-            .push(vec![port_str.clone()]);
-        ordered.push(("epmd_port".to_owned(), vec![port_str]));
-        let mut updated = current.as_ref().clone();
-        updated.flags = flags;
-        updated.ordered_flags = ordered;
-        scheduler.set_init_args(updated);
-    }
-
-    let mut node = if let Some(host) = dynamic_host.as_deref() {
-        DreamNode::dynamic_with_epmd(host, &cookie, scheduler.arc_atom_table(), epmd_addr)
-            .map_err(|e| DaemonError::usage(format!("invalid dynamic node configuration: {e}")))?
-            .with_io_accounting(scheduler.io_accounting())
-            .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
-    } else {
-        DreamNode::with_epmd(
-            NodeName::parse(&node_name)
-                .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?,
+    let mut distribution = if let Some(distribution) = early_master_distribution.take() {
+        debug_assert!(!dynamic_remsh, "-master selects an explicit user relay");
+        distribution
+    } else if let (Some(host), Some(target)) = (dynamic_host.as_deref(), dynamic_target.as_deref())
+    {
+        // Dynamic remote-shell clients are named by the target and never
+        // listen or register with EPMD. Their established post-boot ordering is
+        // unchanged by the static `-master` path.
+        let cookie = resolve_configured_cookie(&config)?;
+        let configured_epmd_addr = config
+            .dist
+            .epmd
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 4369)));
+        seed_epmd_port_init_arg(&mut scheduler, configured_epmd_addr);
+        let mut node = DreamNode::dynamic_with_epmd(
+            host,
             &cookie,
             scheduler.arc_atom_table(),
-            epmd_addr,
+            configured_epmd_addr,
         )
-        .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?
+        .map_err(|error| {
+            DaemonError::usage(format!("invalid dynamic node configuration: {error}"))
+        })?
         .with_io_accounting(scheduler.io_accounting())
-        .with_visibility(true)
-        .with_erl_dist_port(config.dist.erl_dist_port)
-        // Single source of truth for register / port_please routing: the
-        // resolved `epmd_module` (`net_kernel:epmd_module/0`; default
-        // `erl_epmd`). A custom module routes `listen` / `connect` through
-        // its BEAM callbacks via the native-callback handle below.
-        .with_epmd_module(Some(config.dist.effective_epmd_module()))
-        .with_native_callback_handle(scheduler.native_callback_handle())
-        .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit())
-    };
-
-    // C5: enable TLS distribution when dream.toml [dist] carried TLS material.
-    if let Some(tls_params) = &config.dist.tls {
-        node = node.with_tls(build_tls_config(tls_params));
-    }
-
-    // A dynamic remote-shell client is named by its target and never listens or
-    // registers with EPMD. Connect now so every BEAM-visible identity surface is
-    // seeded with the assigned name before user_drv starts. Static nodes keep
-    // the ordinary listener/registration path.
-    if let Some(target) = dynamic_target.as_deref() {
-        let target_name = NodeName::parse(target).map_err(|e| {
-            DaemonError::usage(format!("invalid remote-shell target {target:?}: {e}"))
+        .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit());
+        if let Some(tls_params) = &config.dist.tls {
+            node = node.with_tls(build_tls_config(tls_params));
+        }
+        let target_name = NodeName::parse(target).map_err(|error| {
+            DaemonError::usage(format!("invalid remote-shell target {target:?}: {error}"))
         })?;
-        node.connect(&target_name).await.map_err(|e| {
-            DaemonError::load(format!("remote-shell connection to {target} failed: {e}"))
+        node.connect(&target_name).await.map_err(|error| {
+            DaemonError::load(format!(
+                "remote-shell connection to {target} failed: {error}"
+            ))
         })?;
         node_name = node.local_name().as_str().to_owned();
         let wire_node = erly_symbols::Atom::from_utf8(node_name.as_bytes())
             .map_err(|_| DaemonError::load("assigned dynamic node name is not a valid atom"))?;
         scheduler.process_table_mut().set_wire_node_alias(wire_node);
+        let vm_regs = scheduler.vm_registries();
+        dreamvm_bif_erlang::lifecycle::seed_default_cookie(&vm_regs, &cookie);
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&vm_regs, true);
         dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&vm_regs, true);
         dreamvm_bif_erlang::lifecycle::seed_live_node(&vm_regs, &node_name);
         dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, node.node_creation());
+        install_native_net_kernel_host(&mut scheduler, &node_name, false);
         daemon_note!(
             "dreamvm daemon: remote shell connected to {target} as hidden dynamic node {node_name}"
         );
-    }
-
-    // Install the net_kernel query host only after a dynamic peer has assigned
-    // the final local name. The no-collide guard still yields to an OTP or BEAM
-    // shim that registered `net_kernel` during boot.
-    let longnames = !dynamic_remsh && args.erl_flags.iter().any(|f| f == "-name");
-    install_native_net_kernel_host(&mut scheduler, &node_name, longnames);
-
-    // Bind the dist listener. Port precedence (highest first):
-    //   1. `ERL_DIST_PORT` env var (container deployments -- fixed port; EPMD
-    //      registration is skipped; outbound connections bypass EPMD lookup too).
-    //   2. `--listen-port` CLI flag.
-    //   3. `dream.toml [dist] port_min`.
-    //   4. Ephemeral (0).
-    let port = config
-        .dist
-        .erl_dist_port
-        .or(args.listen_port)
-        .or(config.dist.port_range.map(|(lo, _hi)| lo))
-        .unwrap_or(0);
-    let listen_addr = SocketAddr::from(([0, 0, 0, 0], port));
-    // A custom `epmd_module` drives its listen registration through BEAM
-    // callbacks (`start_link/0`, `register_node/3`) applied on the VM via the
-    // native-callback handle. Those applies only complete while the scheduler is
-    // pumped, but this boot point runs before the serve loop, so pump the
-    // scheduler AROUND the listen future for the custom-module path. The default
-    // `erl_epmd` / `ERL_DIST_PORT` registration is pure Rust I/O and needs no
-    // pump, so it takes the unchanged direct-await path (zero behaviour change).
-    let bound = if dynamic_remsh {
-        None
+        DistributionRuntime::new(node, None)
     } else {
-        let listen_result = if node.uses_custom_epmd_module() && config.dist.erl_dist_port.is_none()
-        {
-            pump_scheduler_until(&mut scheduler, node.listen(listen_addr)).await
-        } else {
-            node.listen(listen_addr).await
-        };
-        let bound =
-            listen_result.map_err(|e| DaemonError::load(format!("dist listen failed: {e}")))?;
-        dreamvm_bif_erlang::lifecycle::seed_node_creation(&vm_regs, node.node_creation());
-        Some(bound)
+        start_static_configured_distribution(&mut scheduler, &args, &config, &node_name).await?
     };
-    if dynamic_remsh {
-        // The connection note above is the complete dynamic-node lifecycle
-        // message; there is deliberately no listener or EPMD registration.
-    } else if config.dist.erl_dist_port.is_some() {
-        daemon_note!(
-            "dreamvm daemon: {node_name} listening on dist port {} \
-             (ERL_DIST_PORT={port}; EPMD bypassed -- peers connect directly)",
-            bound.expect("static node bound a listener")
-        );
-    } else {
-        let epmd_kind = if epmd
-            .as_ref()
-            .is_some_and(|lease| lease.ownership() == EpmdOwnership::Embedded)
-        {
-            "embedded EPMD"
-        } else {
-            "external EPMD"
-        };
-        daemon_note!(
-            "dreamvm daemon: {node_name} listening on dist port {}, \
-             registered with {epmd_kind} at {epmd_addr}",
-            bound.expect("static node bound a listener")
-        );
-    }
 
     // C9: the seed nodes the daemon dials on boot + reconnects to on drop.
     let seeds = config
@@ -4218,7 +4263,7 @@ async fn run_node(
     // at the daemon boot path, after the dist listener is bound so the node
     // is reachable (peers dialling us can connect during the wait).
     let sync = extract_sync_nodes_config(&args, release_layout.as_ref())?;
-    wait_sync_nodes(&mut node, &mut scheduler, &sync).await?;
+    wait_sync_nodes(distribution.node_mut(), &mut scheduler, &sync).await?;
 
     // R5b: post-barrier distributed-application placement.
     //
@@ -4253,17 +4298,25 @@ async fn run_node(
     if !deferred_distributed_apps.is_empty() {
         dreamvm_bif_erlang::lifecycle::update_node_pool_on(
             &scheduler.vm_registries(),
-            node.nodes_with_ids()
+            distribution
+                .node()
+                .nodes_with_ids()
                 .into_iter()
                 .map(|(name, id)| (name.to_string(), id))
                 .collect(),
-            node.nodes_hidden_with_ids()
+            distribution
+                .node()
+                .nodes_hidden_with_ids()
                 .into_iter()
                 .map(|(name, id)| (name.to_string(), id))
                 .collect(),
         );
     }
-    run_deferred_distributed_apps(&mut scheduler, &deferred_distributed_apps)?;
+    run_deferred_distributed_apps(
+        &mut scheduler,
+        &deferred_distributed_apps,
+        Some(&mut distribution),
+    )?;
 
     // OTP `-user <Mod>` on the DISTRIBUTED path: spawn `<Mod>:start/0` NOW, to
     // run concurrently with the serve loop below. Deferred from the early
@@ -4320,7 +4373,6 @@ async fn run_node(
     // Run the accept + poll + seed-dial loop until a shutdown signal arrives,
     // then tear the node down cleanly (drop peer connections; EPMD is not
     // registered in ERL_DIST_PORT mode, so no deregistration needed there).
-    let mut distribution = DistributionRuntime::new(node, epmd);
     let exit_code = run_until_signal(
         &mut distribution,
         &mut scheduler,
@@ -6786,9 +6838,11 @@ fn terminal_s_flag_to_mfa(
 /// `{error, enoent}` is a no-op. Only a raised exception surfaces as a
 /// `BootExecError`, which we log and swallow -- `.erlang` evaluation is never
 /// allowed to abort boot.
-fn read_erlang_startup_file(scheduler: &mut Scheduler) {
+fn read_erlang_startup_file(
+    scheduler: &mut Scheduler,
+    boot_distribution: Option<&mut DistributionRuntime>,
+) {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
-    use dreamvm_sched::BootExecutor;
     use erly_symbols::Atom;
 
     let script = BootScript {
@@ -6801,7 +6855,7 @@ fn read_erlang_startup_file(scheduler: &mut Scheduler) {
         })],
     };
 
-    if let Err(e) = BootExecutor::new(scheduler).run(&script) {
+    if let Err(e) = run_boot_executor_with_distribution(scheduler, &script, boot_distribution) {
         tracing::warn!(
             "$HOME/.erlang evaluation via c:erlangrc/0 failed (non-fatal, boot continues): {e}"
         );
@@ -7474,12 +7528,39 @@ fn splice_env_seed_after_ac(
     true
 }
 
+/// Run one synchronous boot-executor batch while keeping an already-connected
+/// master distribution runtime live.
+///
+/// Ordinary launches pass `None` and retain the executor's historical drive
+/// loop byte-for-byte. `erl -master` passes the one retained runtime through
+/// every synchronous pre-serve boot batch; its hook performs one nonblocking
+/// distribution cycle before each bounded scheduler slot.
+fn run_boot_executor_with_distribution(
+    scheduler: &mut Scheduler,
+    script: &dreamvm_code_server::BootScript,
+    boot_distribution: Option<&mut DistributionRuntime>,
+) -> Result<(), dreamvm_sched::BootExecError> {
+    let executor = dreamvm_sched::BootExecutor::new(scheduler);
+    let Some(distribution) = boot_distribution else {
+        return executor.run(script);
+    };
+
+    let runtime = tokio::runtime::Handle::current();
+    let mut progress_hook = move |scheduler: &mut Scheduler| {
+        tokio::task::block_in_place(|| {
+            runtime.block_on(serve_master_distribution_boot_step(distribution, scheduler));
+        });
+    };
+    executor.with_progress_hook(&mut progress_hook).run(script)
+}
+
 fn run_boot_script(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,
     _config: &VmConfig,
     env_tuples: &[EnvTuple],
     bundle: &dreamvm_code_server::RuntimeBundle,
+    boot_distribution: Option<&mut DistributionRuntime>,
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::parse_boot_script;
 
@@ -7621,9 +7702,18 @@ fn run_boot_script(
     if !boot_vars.is_empty() {
         executor = executor.with_boot_vars(boot_vars);
     }
-    executor
-        .run(&script)
-        .map_err(|e| DaemonError::load(format!("boot script: {e}")))?;
+    let result = if let Some(distribution) = boot_distribution {
+        let runtime = tokio::runtime::Handle::current();
+        let mut progress_hook = move |scheduler: &mut Scheduler| {
+            tokio::task::block_in_place(|| {
+                runtime.block_on(serve_master_distribution_boot_step(distribution, scheduler));
+            });
+        };
+        executor.with_progress_hook(&mut progress_hook).run(&script)
+    } else {
+        executor.run(&script)
+    };
+    result.map_err(|e| DaemonError::load(format!("boot script: {e}")))?;
 
     daemon_note!("dreamvm daemon: .boot script complete");
     Ok(())
@@ -7706,9 +7796,10 @@ fn run_start_apps(
     boot_script_ran: bool,
     env_tuples: &[EnvTuple],
     is_distributed: bool,
+    boot_distribution: Option<&mut DistributionRuntime>,
 ) -> Result<Vec<String>, DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-    use dreamvm_sched::{BootExecutor, kernel_app_keys_from_code_path, pack_app_descriptor_etf};
+    use dreamvm_sched::{kernel_app_keys_from_code_path, pack_app_descriptor_etf};
     use erly_etf::Term as EtfTerm;
     use erly_symbols::Atom;
 
@@ -8018,8 +8109,7 @@ fn run_start_apps(
         );
     }
 
-    BootExecutor::new(scheduler)
-        .run(&script)
+    run_boot_executor_with_distribution(scheduler, &script, boot_distribution)
         .map_err(|e| DaemonError::load(format!("start_apps: {e}")))?;
 
     for app in &apps {
@@ -8046,9 +8136,9 @@ fn run_start_apps(
 fn run_deferred_distributed_apps(
     scheduler: &mut Scheduler,
     apps: &[String],
+    boot_distribution: Option<&mut DistributionRuntime>,
 ) -> Result<(), DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
-    use dreamvm_sched::BootExecutor;
     use erly_etf::Term as EtfTerm;
     use erly_symbols::Atom;
 
@@ -8083,8 +8173,7 @@ fn run_deferred_distributed_apps(
         apps.len()
     );
 
-    BootExecutor::new(scheduler)
-        .run(&script)
+    run_boot_executor_with_distribution(scheduler, &script, boot_distribution)
         .map_err(|e| DaemonError::load(format!("start_distributed_apps: {e}")))?;
 
     for app in apps {
@@ -8148,9 +8237,11 @@ fn distributed_app_names(env_tuples: &[EnvTuple]) -> Vec<String> {
 /// ordinary io_server requests through them. `dreamvm_user_io` supplies that
 /// no-TTY protocol. Interactive launch modes start OTP's full
 /// `user_drv`/`group` stack over DREAM's native `prim_tty` implementation.
-fn register_kernel_io_processes(scheduler: &mut Scheduler) -> Result<(), DaemonError> {
+fn register_kernel_io_processes(
+    scheduler: &mut Scheduler,
+    boot_distribution: Option<&mut DistributionRuntime>,
+) -> Result<(), DaemonError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
-    use dreamvm_sched::BootExecutor;
     use erly_symbols::Atom;
 
     // OTP's `-user <Mod>` boot flag selects the user-process module:
@@ -8192,8 +8283,7 @@ fn register_kernel_io_processes(scheduler: &mut Scheduler) -> Result<(), DaemonE
         })],
     };
 
-    BootExecutor::new(scheduler)
-        .run(&script)
+    run_boot_executor_with_distribution(scheduler, &script, boot_distribution)
         .map_err(|e| DaemonError::load(format!("kernel IO bring-up: {e}")))?;
 
     match user_mod.as_deref() {
@@ -10437,6 +10527,23 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
 
     if let Err(error) = dist.node_mut().drive_scheduler_once(scheduler).await {
         tracing::debug!(%error, "on-demand distribution poll failed");
+    }
+
+    service_inbound_listener(dist).await;
+}
+
+/// Drive one nonblocking distribution step for an `erl -master` child boot.
+///
+/// The progress hook calls this before every scheduler slot, so its peer read
+/// must not inherit the ordinary 50 ms wait and multiply startup latency.
+async fn serve_master_distribution_boot_step(
+    dist: &mut DistributionRuntime,
+    scheduler: &mut Scheduler,
+) {
+    service_inbound_listener(dist).await;
+
+    if let Err(error) = dist.node_mut().drive_scheduler_boot_once(scheduler).await {
+        tracing::debug!(%error, "master boot distribution poll failed");
     }
 
     service_inbound_listener(dist).await;
@@ -14486,6 +14593,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn compat_support_accepts_master_for_the_boot_time_relay_path() {
+        check_compat_flag_support(
+            "erl",
+            &flags(&["-sname", "child", "-master", "master@host", "-noshell"]),
+        )
+        .expect("-master is backed by configured pre-boot distribution");
+    }
+
     /// `-detached` is a recognised passthrough flag: erlexec runs the VM in the
     /// background detached from the terminal and injects `-noshell -noinput`.
     /// DREAM owns its own process lifecycle and honours the no-shell intent via
@@ -15221,7 +15337,7 @@ mod tests {
         let mut sched = test_scheduler();
         let config = dreamvm_config::VmConfig::default();
 
-        let result = run_start_apps(&mut sched, &args, &config, false, &[], false);
+        let result = run_start_apps(&mut sched, &args, &config, false, &[], false, None);
 
         assert!(
             result.is_err(),

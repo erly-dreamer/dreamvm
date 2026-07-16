@@ -62,6 +62,9 @@ The root module is the supported import path:
 It drains outbound work in signal order, polls peers into the distribution
 inbox, applies requested disconnects and node flags, reconciles backpressure,
 and refreshes the BEAM-visible peer snapshot.
+`drive_scheduler_boot_once` performs the same complete cycle with a
+zero-duration quiet-peer read. It is for boot executors that call it once per
+bounded scheduler slot; the ordinary runtime retains its 50 ms read window.
 
 The source modules are private. Consumers should not depend on their layout.
 The application-facing subset, including the concrete ownership and startup
@@ -262,6 +265,11 @@ scheduler batches. It flushes scheduler-owned outbound queues before polling
 all peers concurrently, then pushes typed distribution events into the
 scheduler's inbox. The scheduler remains the single owner that mutates process
 state and drains that inbox on its next slot.
+
+`drive_scheduler_boot_once` preserves that ordering but does not wait for a
+quiet socket. It still services transport ticks and dead-peer checks. This
+prevents a per-slot boot hook from multiplying the normal read window into
+startup latency while keeping the production serve cadence unchanged.
 
 `poll_all` remains available for transport-focused integrations and tests that
 own a distribution inbox directly. Such callers must drain the inbox

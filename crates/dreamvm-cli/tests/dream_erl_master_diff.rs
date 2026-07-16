@@ -1,0 +1,319 @@
+//! End-to-end parity for OTP's `erl -master Node` launcher mode.
+//!
+//! A master child does not merely connect to `Node`. During kernel boot OTP's
+//! `file_server` RPCs to the master's `file_server_2` and retains a monitored
+//! remote pid behind its local relay; `user_sup` RPCs to the master's `user`
+//! process and forwards child I/O through its local relay. These tests run the
+//! pinned OTP and DREAM on both sides of that boundary and require all three
+//! observable effects: boot completion, a remote file-server monitor, and a
+//! child `io:format` line arriving on the master's stdout.
+
+use std::io::{BufRead, BufReader, Read};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    root.join("bin/erl").exists().then_some(root)
+}
+
+fn dream_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"))
+}
+
+fn local_hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|hostname| hostname.trim().to_owned())
+        .filter(|hostname| !hostname.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "localhost".to_owned())
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral")
+        .local_addr()
+        .expect("ephemeral address")
+        .port()
+}
+
+struct EpmdGuard(Child);
+
+impl EpmdGuard {
+    fn start(otp_root: &Path, port: u16) -> std::io::Result<Self> {
+        let child = Command::new(otp_root.join("bin/epmd"))
+            .env("ERL_EPMD_PORT", port.to_string())
+            .args(["-port", &port.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(Self(child))
+    }
+}
+
+impl Drop for EpmdGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct MasterGuard {
+    child: Child,
+    stdout: BufReader<ChildStdout>,
+    prefix: String,
+    stderr: Option<JoinHandle<String>>,
+}
+
+impl MasterGuard {
+    fn start(command: &mut Command) -> std::io::Result<Self> {
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().expect("piped master stdout");
+        let mut reader = BufReader::new(stdout);
+        let stderr = child.stderr.take().expect("piped master stderr");
+        let stderr = std::thread::spawn(move || {
+            let mut stderr = stderr;
+            let mut output = String::new();
+            let _ = stderr.read_to_string(&mut output);
+            output
+        });
+
+        let mut prefix = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            prefix.push_str(&line);
+            if line.contains("MASTER_READY") {
+                return Ok(Self {
+                    child,
+                    stdout: reader,
+                    prefix,
+                    stderr: Some(stderr),
+                });
+            }
+        }
+
+        let status = child.wait()?;
+        let stderr = stderr.join().unwrap_or_default();
+        panic!("master exited before readiness ({status})\nstdout:\n{prefix}\nstderr:\n{stderr}");
+    }
+
+    fn finish(mut self) -> (std::process::ExitStatus, String, String) {
+        let mut stdout = std::mem::take(&mut self.prefix);
+        self.stdout
+            .read_to_string(&mut stdout)
+            .expect("read master stdout");
+        let status = self.child.wait().expect("wait for master");
+        let stderr = self
+            .stderr
+            .take()
+            .expect("master stderr reader")
+            .join()
+            .unwrap_or_default();
+        (status, stdout, stderr)
+    }
+}
+
+impl Drop for MasterGuard {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn master_eval() -> &'static str {
+    "spawn(fun() -> timer:sleep(60000), halt(3) end), \
+     register(master_probe, self()), \
+     io:format(\"MASTER_READY~n\", []), \
+     receive \
+       {child_result, _Child, RemoteFile, CwdOk, UserLocal} -> \
+         io:format(\"MASTER_RESULT=~p~n\", [{RemoteFile,CwdOk,UserLocal}]), \
+         timer:sleep(1000), halt(0) \
+     after 50000 -> io:format(\"MASTER_TIMEOUT~n\", []), halt(4) end."
+}
+
+fn child_eval(master: &str) -> String {
+    format!(
+        "F = whereis(file_server_2), \
+         {{monitors, Monitors}} = process_info(F, monitors), \
+         RemoteFile = lists:any(\
+           fun({{process, P}}) -> node(P) =:= '{master}'; (_) -> false end, \
+           Monitors), \
+         CwdOk = case file:get_cwd() of {{ok, Cwd}} when is_list(Cwd) -> true; _ -> false end, \
+         U = whereis(user), \
+         UserLocal = is_pid(U) andalso node(U) =:= node(), \
+         io:format(\"CHILD_RELAY=~p~n\", [node()]), \
+         {{master_probe, '{master}'}} ! \
+           {{child_result, node(), RemoteFile, CwdOk, UserLocal}}, \
+         timer:sleep(200), halt(0)."
+    )
+}
+
+fn assert_master_relay_result(direction: &str, child: std::process::Output, master: MasterGuard) {
+    assert!(
+        child.status.success(),
+        "{direction}: child failed ({})\nstdout:\n{}\nstderr:\n{}",
+        child.status,
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let (status, stdout, stderr) = master.finish();
+    assert!(
+        status.success(),
+        "{direction}: master failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("MASTER_RESULT={true,true,true}"),
+        "{direction}: file relay must monitor a master pid and file:get_cwd/user relay must work\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("CHILD_RELAY="),
+        "{direction}: child io must be forwarded through user_sup's master relay\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn erl_master_file_and_user_relays_work_in_both_otp_dream_directions() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+    let epmd_port = free_port();
+    let _epmd = EpmdGuard::start(&otp_root, epmd_port).expect("start private epmd");
+    let host = local_hostname();
+    let cookie = format!("dream_master_{}", std::process::id());
+
+    // OTP master -> DREAM child. The child cannot reach its `-eval` unless its
+    // kernel-mode file and user relays both complete during DREAM's boot.
+    let otp_master_short = format!("otp_master_{}", std::process::id());
+    let otp_master = format!("{otp_master_short}@{host}");
+    let mut otp_master_cmd = Command::new(otp_root.join("bin/erl"));
+    otp_master_cmd
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .args([
+            "-noshell",
+            "-sname",
+            &otp_master_short,
+            "-setcookie",
+            &cookie,
+            "-eval",
+            master_eval(),
+        ]);
+    let otp_master_guard = MasterGuard::start(&mut otp_master_cmd).expect("start OTP master");
+    let dream_child_short = format!("dream_child_{}", std::process::id());
+    let dream_child = Command::new(dream_bin())
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off")
+        .args([
+            "erl",
+            "-noshell",
+            "-sname",
+            &dream_child_short,
+            "-setcookie",
+            &cookie,
+            "-master",
+            &otp_master,
+            "-eval",
+            &child_eval(&otp_master),
+        ])
+        .output()
+        .expect("run DREAM master child");
+    assert_master_relay_result("OTP master -> DREAM child", dream_child, otp_master_guard);
+
+    // DREAM master -> OTP child. This proves DREAM exposes real remote `user`
+    // and `file_server_2` services to the pinned OTP child's stock relay code.
+    let dream_master_short = format!("dream_master_{}", std::process::id());
+    let dream_master = format!("{dream_master_short}@{host}");
+    let mut dream_master_cmd = Command::new(dream_bin());
+    dream_master_cmd
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off")
+        .args([
+            "erl",
+            "-noshell",
+            "-sname",
+            &dream_master_short,
+            "-setcookie",
+            &cookie,
+            "-eval",
+            master_eval(),
+        ]);
+    let dream_master_guard = MasterGuard::start(&mut dream_master_cmd).expect("start DREAM master");
+    let otp_child_short = format!("otp_child_{}", std::process::id());
+    let otp_child = Command::new(otp_root.join("bin/erl"))
+        .env("ERL_EPMD_PORT", epmd_port.to_string())
+        .args([
+            "-noshell",
+            "-sname",
+            &otp_child_short,
+            "-setcookie",
+            &cookie,
+            "-master",
+            &dream_master,
+            "-eval",
+            &child_eval(&dream_master),
+        ])
+        .output()
+        .expect("run OTP master child");
+    assert_master_relay_result("DREAM master -> OTP child", otp_child, dream_master_guard);
+}
+
+#[test]
+fn erl_master_rejects_a_custom_beam_epmd_module_before_boot() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP 29.0.1 (run `mise install`)");
+        return;
+    };
+    let vm_args = std::env::temp_dir().join(format!(
+        "dream-master-custom-epmd-{}.args",
+        std::process::id()
+    ));
+    std::fs::write(&vm_args, "-epmd_module custom_epmd\n").expect("write vm.args");
+    let output = Command::new(dream_bin())
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off")
+        .arg("daemon")
+        .arg("--vm-args")
+        .arg(&vm_args)
+        .arg("--")
+        .args([
+            "-noshell",
+            "-sname",
+            "master_epmd_reject",
+            "-master",
+            "master@host",
+            "-eval",
+            "halt().",
+        ])
+        .output()
+        .expect("run DREAM master child with custom epmd_module");
+    let _ = std::fs::remove_file(vm_args);
+
+    assert!(
+        !output.status.success(),
+        "custom epmd_module must stop master boot"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("with custom BEAM epmd_module custom_epmd is not supported")
+            && stderr.contains("before the OTP boot script starts file_server and user_sup"),
+        "rejection must explain the early-boot callback boundary, stderr:\n{stderr}"
+    );
+}

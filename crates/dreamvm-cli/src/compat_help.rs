@@ -196,6 +196,8 @@ Common runtime controls:
                                named node (Unix)
   -start_epmd true|false       Start EPMD when absent, or require an external
                                daemon
+  -master NODE                 Relay child file and user services through NODE;
+                               requires -name or -sname
   -make                       Compile changed Erlang modules from Emakefile,
                               then halt
   -compile FILE...            Compile the named Erlang source files, then halt
@@ -207,7 +209,7 @@ command's help covers persistent configuration, releases, logging, and service
 lifecycle.
 
 Recognized OTP launcher modes that DREAM does not provide yet fail with status
-2 instead of being ignored. These include -no_epmd, -man, and -master.
+2 instead of being ignored. These include -no_epmd and -man.
 Emulator selections other than the pair shown above fail
 with the available DREAM variant in the diagnostic.
 

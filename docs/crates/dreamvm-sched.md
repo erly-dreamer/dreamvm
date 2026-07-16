@@ -601,6 +601,11 @@ Missing driver wiring, interpreter crashes, drained-run-queue wedges, slot
 budgets, and spawn-loop watchdogs use separate diagnostic variants. Callers
 must not infer a failure class by parsing `Display` output.
 
+Boot integrations may install a progress hook for out-of-band work that must
+advance while the run queue remains busy. It is opt-in and runs exactly once
+before each bounded scheduler slot; ordinary boots install no hook. The CLI's
+static `erl -master` path uses it for one nonblocking distribution drive cycle.
+
 Internal ownership failures are different. Missing task records, duplicate run
 queue membership, impossible migration payloads, cross-thread fiber polling,
 and lock-order inversions are runtime invariant violations. Fail loudly in
