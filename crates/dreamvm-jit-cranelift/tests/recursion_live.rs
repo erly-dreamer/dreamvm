@@ -68,20 +68,18 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
     let copy_lens: [i64; 7] = [0, 1, 2, 7, 100, 800, 3000];
     let copy_inputs: Vec<Term> = copy_lens.iter().map(|&len| int_list(1..=len)).collect();
 
-    // Sieve: saved-Y cons AND a non-member native call-out to the
-    // list-comprehension helper. `sieve/1` takes the candidate list [2..N].
-    // N spans: 50 native; 4000 deep outer recursion (>512 primes) unwinding +
-    // reconstructing the saved-Y frame across the call-out; 10000 drives the FIRST
-    // candidate list past the old 8192 filter cap -- under the raised fairness
-    // backstop (#30) that list now filters NATIVE-COMPLETE (no deopt, no
-    // demote-to-interpreter cascade), so this locks in that the long-list path
-    // byte-matches the interpreter under the live hook. Larger N is exercised by
-    // the standalone `compile_and_run` sieve test + the CLI row; the synchronous
-    // reconstruct path here is far heavier than the scheduler's.
+    // Sieve: saved-Y cons and a non-member native call-out to the
+    // list-comprehension helper. The ordinary inputs cover a small native run
+    // and deep outer recursion. The compact boundary input makes one filter
+    // scan past the former 8,192-cell limit without running a full sieve to
+    // 10,000; the shim unit tests cover the deopt backstop independently.
     let sieve_mod = load("sieve", &atoms, &bif);
     let sieve = atoms.intern("sieve").expect("sieve");
-    let sieve_ns: [i64; 3] = [50, 4000, 10000];
-    let sieve_inputs: Vec<Term> = sieve_ns.iter().map(|&n| int_list(2..=n)).collect();
+    let sieve_cases = [
+        ("small candidate list", int_list(2..=50)),
+        ("deep recursion", int_list(2..=4000)),
+        ("former filter backstop", long_filter_sieve_input()),
+    ];
 
     // Increment 2: mutual-recursion SCCs (all in one module).
     let mut_mod = load("rec_mutual", &atoms, &bif);
@@ -113,12 +111,18 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
     let mrev_args = [Term::int(40), not_num.clone()];
 
     // --- PURE interpreter references (BEFORE registering the hook) ---
-    let fib_refs: Vec<Term> = (0..=32i64)
-        .map(|n| {
+    // Each selected depth represents a distinct execution shape. Testing every
+    // integer through 32 repeats the same exponential tree and obscures the
+    // structural regressions this test is meant to catch.
+    let fib_depths: [i64; 5] = [0, 1, 2, 7, 20];
+    let fib_refs: Vec<Term> = fib_depths
+        .iter()
+        .map(|&n| {
             dreamvm_interp::call_function(&fib_mod, fib.clone(), &[Term::int(n)], &bif)
                 .unwrap_or_else(|e| panic!("interp fib({n}): {e:?}"))
         })
         .collect();
+    let deep_fib_ref = fib_refs.last().expect("deep fib reference").clone();
     let fact_ref = dreamvm_interp::call_function(&fact_mod, fact.clone(), &[Term::int(20)], &bif)
         .expect("interp fact(20)");
     let raise_ref = dreamvm_interp::call_function(&raise_mod, r.clone(), &raise_args, &bif);
@@ -171,9 +175,9 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
         })
         .collect();
 
-    let sieve_refs: Vec<Term> = sieve_inputs
+    let sieve_refs: Vec<Term> = sieve_cases
         .iter()
-        .map(|input| {
+        .map(|(_, input)| {
             dreamvm_interp::call_function(
                 &sieve_mod,
                 sieve.clone(),
@@ -187,12 +191,11 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
     // --- Register the live JIT hook (process-global; hook-backed hereafter) ---
     dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
 
-    // fib across depths: deep N (>= ~20) forces thousands of native unwinds +
-    // reconstructions per top-level call; each must land on the exact result.
-    for (n, want) in fib_refs.iter().enumerate() {
-        let got =
-            dreamvm_interp::call_function(&fib_mod, fib.clone(), &[Term::int(n as i64)], &bif)
-                .unwrap_or_else(|e| panic!("JIT fib({n}) under live hook: {e:?}"));
+    // The deep representative forces thousands of native unwinds and
+    // reconstructions; the base and shallow representatives cover both clauses.
+    for (&n, want) in fib_depths.iter().zip(&fib_refs) {
+        let got = dreamvm_interp::call_function(&fib_mod, fib.clone(), &[Term::int(n)], &bif)
+            .unwrap_or_else(|e| panic!("JIT fib({n}) under live hook: {e:?}"));
         assert_eq!(&got, want, "live-hook fib({n}) must match the interpreter");
     }
 
@@ -228,7 +231,7 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
     // entered cross-module. A deep fib unwinds all the way to that `call_ext`,
     // exercising the `UnwindEntry::CallExt` arm (switch `cur_module` to fib +
     // `return_module = Some(driver)` on the entry frame). The result must still
-    // equal `fib(30)`.
+    // equal the deep interpreter reference.
     let drv_name = atoms.intern("recdrv").expect("recdrv");
     let go = atoms.intern("go").expect("go");
     let drv_instrs = vec![
@@ -269,13 +272,13 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
     let cross = dreamvm_interp::call_function_with_modules::<dreamvm_interp::LatencyPolicy>(
         &drv_mod,
         go.clone(),
-        &[Term::int(30)],
+        &[Term::int(*fib_depths.last().expect("deep fib depth"))],
         &bif,
         Arc::new(mt),
     )
-    .expect("cross-module go(30)");
+    .expect("cross-module deep fib");
     assert_eq!(
-        cross, fib_refs[30],
+        cross, deep_fib_ref,
         "cross-module (call_ext) recursion must reconstruct + match the interpreter"
     );
 
@@ -362,21 +365,20 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
         );
     }
 
-    // Sieve under the live hook: the outer recursion runs native + unwinds, and
-    // the helper call-out deopts on the long early filters (re-run interpreted
-    // mid-recursion). Every N's prime list must equal the interpreter's.
-    for (i, input) in sieve_inputs.iter().enumerate() {
+    // Sieve under the live hook: the outer recursion runs native and unwinds;
+    // the compact boundary case keeps its long helper call-out native. Every
+    // result must equal the interpreter's.
+    for (i, (case, input)) in sieve_cases.iter().enumerate() {
         let got = dreamvm_interp::call_function(
             &sieve_mod,
             sieve.clone(),
             std::slice::from_ref(input),
             &bif,
         )
-        .unwrap_or_else(|e| panic!("JIT sieve({}) under live hook: {e:?}", sieve_ns[i]));
+        .unwrap_or_else(|e| panic!("JIT sieve ({case}) under live hook: {e:?}"));
         assert_eq!(
             &got, &sieve_refs[i],
-            "live-hook sieve({}) must match interpreter",
-            sieve_ns[i]
+            "live-hook sieve ({case}) must match interpreter"
         );
     }
 }
@@ -386,4 +388,15 @@ fn int_list(range: std::ops::RangeInclusive<i64>) -> Term {
     range
         .rev()
         .fold(Term::nil(), |acc, n| Term::cons(Term::int(n), acc))
+}
+
+/// Build a compact sieve input whose first filter scans more than 8,192 cells.
+/// See the standalone recursion test for why this shape matters.
+fn long_filter_sieve_input() -> Term {
+    const FORMER_FILTER_MAX_CELLS: i64 = 8_192;
+    let last = FORMER_FILTER_MAX_CELLS + 2;
+    let long_tail = (2..=last)
+        .rev()
+        .fold(Term::nil(), |tail, n| Term::cons(Term::int(n), tail));
+    Term::cons(Term::int(1), long_tail)
 }

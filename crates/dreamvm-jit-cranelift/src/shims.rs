@@ -1957,6 +1957,8 @@ mod shims_impl {
     /// backstop is the standalone intermediate. Env-overridable via
     /// `DREAM_JIT_FILTER_MAX_CELLS` for a tighter fairness bound or a larger
     /// native window.
+    pub(crate) const DEFAULT_FILTER_MAX_CELLS: usize = 65_536;
+
     fn filter_rem_ne_zero_max_cells() -> usize {
         static MAX: OnceLock<usize> = OnceLock::new();
         *MAX.get_or_init(|| {
@@ -1964,7 +1966,7 @@ mod shims_impl {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|&v| v > 0)
-                .unwrap_or(65536)
+                .unwrap_or(DEFAULT_FILTER_MAX_CELLS)
         })
     }
 
@@ -3417,6 +3419,31 @@ mod tests {
             x[0], list,
             "a cap deopt must leave the source list untouched"
         );
+    }
+
+    #[test]
+    fn filter_rem_ne_zero_completes_past_the_former_cell_limit() {
+        const FORMER_FILTER_MAX_CELLS: i64 = 8_192;
+
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        let last = FORMER_FILTER_MAX_CELLS + 2;
+        x[0] = (2..=last)
+            .rev()
+            .fold(Term::nil(), |tail, n| Term::cons(Term::int(n), tail));
+        x[1] = Term::int(1);
+        let mut frame = frame_for(&mut x);
+
+        let status = super::shims_impl::filter_rem_ne_zero_inner(
+            &mut frame,
+            0,
+            0,
+            1,
+            0,
+            super::shims_impl::DEFAULT_FILTER_MAX_CELLS,
+        );
+
+        assert_eq!(status, 0, "the long native filter must complete");
+        assert_eq!(x[0], Term::nil(), "division by one removes every cell");
     }
 
     #[test]

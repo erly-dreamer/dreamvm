@@ -307,10 +307,8 @@ fn recursion_mode_saved_y_cons_compiles_and_matches_interpreter() {
 /// `sieve/1` (`[P | sieve([X || X <- Rest, X rem P =/= 0])]`) is the full
 /// increment: saved-Y get_list/put_list AND a NON-member native call-out to the
 /// list-comprehension helper `-sieve/1-lc$^0/1-0-/2`. It must COMPILE in
-/// recursion mode and match the interpreter across candidate lists that span
-/// native-complete, deep-unwind, AND a candidate list past the old 8192 filter
-/// cap -- which, under the raised fairness backstop (#30), now filters
-/// native-complete (no deopt/demote) and must still byte-match the interpreter.
+/// recursion mode and match the interpreter across native-complete,
+/// deep-unwind, and former filter-backstop inputs.
 #[test]
 fn recursion_mode_sieve_call_out_compiles_and_matches_interpreter() {
     let atom_table = AtomTable::default();
@@ -326,17 +324,20 @@ fn recursion_mode_sieve_call_out_compiles_and_matches_interpreter() {
             .fold(Term::nil(), |acc, x| Term::cons(Term::int(x), acc))
     };
 
-    // 50 (native), 3000 (deep recursion), 10000 (first filter > old 8192 cap ->
-    // native-complete under the raised backstop, no deopt/demote cascade).
-    for n in [50i64, 3000, 10000] {
-        let input = candidates(n);
+    let cases = [
+        ("small candidate list", candidates(50)),
+        ("deep recursion", candidates(3000)),
+        ("former filter backstop", long_filter_sieve_input()),
+    ];
+
+    for (case, input) in cases {
         let interp = dreamvm_interp::call_function(
             &module,
             sieve.clone(),
             std::slice::from_ref(&input),
             bif_table.as_ref(),
         )
-        .unwrap_or_else(|e| panic!("interp sieve({n}) raised: {e:?}"));
+        .unwrap_or_else(|e| panic!("interp sieve ({case}) raised: {e:?}"));
 
         let mut cache = JitCache::new();
         let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
@@ -349,9 +350,9 @@ fn recursion_mode_sieve_call_out_compiles_and_matches_interpreter() {
             std::slice::from_ref(&input),
             bif_table.as_ref(),
         )
-        .unwrap_or_else(|e| panic!("JIT sieve({n}) raised: {e:?}"));
+        .unwrap_or_else(|e| panic!("JIT sieve ({case}) raised: {e:?}"));
 
-        assert_eq!(jit, interp, "JIT sieve({n}) must equal the interpreter");
+        assert_eq!(jit, interp, "JIT sieve ({case}) must equal the interpreter");
         assert!(
             cache.get_compiled(&module.name, &sieve, 1).is_some(),
             "sieve/1 must JIT-compile in recursion mode with the helper call-out"
@@ -361,6 +362,20 @@ fn recursion_mode_sieve_call_out_compiles_and_matches_interpreter() {
             "sieve/1 must not be marked interpreter-only"
         );
     }
+}
+
+/// Build a compact sieve input whose first native filter call scans beyond the
+/// former 8,192-cell limit.
+///
+/// Divisor `1` removes the whole tail in one pass. This exercises the boundary
+/// directly without turning a correctness test into a full sieve benchmark.
+fn long_filter_sieve_input() -> Term {
+    const FORMER_FILTER_MAX_CELLS: i64 = 8_192;
+    let last = FORMER_FILTER_MAX_CELLS + 2;
+    let long_tail = (2..=last)
+        .rev()
+        .fold(Term::nil(), |tail, n| Term::cons(Term::int(n), tail));
+    Term::cons(Term::int(1), long_tail)
 }
 
 /// The recursion-mode segment lattice should activate for `fib/1`: the body has

@@ -249,6 +249,13 @@ the candidate compiled and entered the intended native path. The interpreter
 is separately checked against C BEAM; JIT tests do not replace that differential
 oracle.
 
+Correctness tests should choose the smallest inputs that exercise each control
+shape. For example, the former list-filter boundary uses a single 8,193-cell
+scan whose divisor removes the tail immediately, while a shim test proves that
+scan completes natively. Full sieve runs and broad input sweeps belong in the
+performance suites; repeating an exponential recursion tree at every depth does
+not add a new unwind shape.
+
 Before committing changes in this crate, run `just gate`. JIT behavior changes
 also require both feature modes:
 
