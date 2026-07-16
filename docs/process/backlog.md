@@ -205,9 +205,18 @@ alone.
 - Replace the dual `file_server_2` path only if the performance bar shows a
   meaningful cost. Retire the OTP boot child and whole-file intercept together;
   see `ka3-ka4-native-file-front-door.md`.
-- Finish trace-tool compatibility: maintain smoke tests for `observer_cli` and
-  `etop`, and add the `trace_file_drv` linked-in driver needed by
-  `dbg:trace_port(file, ...)`, `fprof:apply/3`, and `mix profile.fprof`.
+- Finish trace-tool compatibility:
+  - maintain smoke tests for `observer_cli` and `etop`;
+  - add the `trace_file_drv` linked-in driver needed by
+    `dbg:trace_port(file, ...)`, `fprof:apply/3`, and `mix profile.fprof`;
+  - apply `trace_pattern(on_load, ...)` to modules loaded after registration;
+  - implement concrete port trace targets and event behavior for the accepted
+    `ports`, `running_procs`, `running_ports`, and `scheduler_id` flags;
+  - make `trace_pattern` option validation match OTP, including unknown options
+    and improper lists; and
+  - close the remaining match-spec action and multi-session flag-union edge
+    semantics described in
+    [`beam-observability-surface.md`](../design/beam-observability-surface.md).
   `lcnt` remains out because DREAM has no OTP-shaped locks to count.
 - Solve Cranelift PC-relative relocation overflow without trusting a compiler
   after `finalize_definitions` panics. A near-host `JITMemoryProvider` is
