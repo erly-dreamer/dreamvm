@@ -114,8 +114,8 @@ Independent or recreated VMs receive independent instances:
 - `io_accounting`: monotone host-I/O byte counts;
 - `runtime_metrics`: reductions, VM epoch, and destructive statistics
   baselines;
-- `blocking_pool`: configured DREAM blocking-pool ceiling and active offload
-  count;
+- `blocking_pool`: configured DREAM blocking-pool ceiling, active offload
+  count, and the bounded standard-worker fallback for drives without Tokio;
 - `vm_services`: the single type-erased logging bridge attached by the
   scheduler layer; and
 - `build_info`: immutable assembled-executable provenance.
@@ -192,8 +192,12 @@ per-thread fallback state; two production VMs install distinct owners.
 
 `CancelToken` and `CancelOnDrop` provide cooperative cancellation for blocking
 closures. Dropping the parked future flips the token, but a closure that never
-checks it cannot be interrupted. The Tokio offload adapter belongs in the BIF
-crate; this module contains only atomics and RAII.
+checks it cannot be interrupted. Tokio offload remains in the BIF adapter. The
+standard fallback lives with blocking-pool accounting so sibling schedulers in
+one VM reuse four workers rather than creating one thread per operation. Its
+queue is bounded and admission fails explicitly at capacity. The pool executes
+closures supplied by higher layers; it does not perform filesystem or network
+I/O itself.
 
 ## Panic and termination boundaries
 
@@ -215,7 +219,8 @@ and allocation are unsafe in that state.
 This crate depends on `dreamvm-term` for the canonical in-VM resource reference
 and on `erly-symbols` for identity types. It uses `inventory` for NIF resource
 type registration. It must remain free of Tokio and higher DREAM runtime
-crates.
+crates. Its standard-worker fallback is deliberately runtime-independent and
+contains no Tokio driver.
 
 Concrete sockets, files, TLS sessions, HTTP clients, distribution connections,
 and logging backends live in their owning crates. Process-heap allocation and

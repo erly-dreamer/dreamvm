@@ -26,9 +26,9 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_resources::CancelOnDrop;
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, SocketDeliveryWaker};
+use dreamvm_resources::{CancelOnDrop, CancelToken};
 use dreamvm_term::{OffHeapTerm, Term};
 
 /// The type every trap future resolves to.
@@ -94,14 +94,14 @@ fn poll_slot<T>(slot: &Mutex<Option<T>>, is_finished: impl Fn() -> bool) -> Slot
 
 enum TrapProducer {
     Tokio(tokio::task::JoinHandle<()>),
-    Thread(std::thread::JoinHandle<()>),
+    Fallback(dreamvm_resources::blocking_pool::FallbackTask<()>),
 }
 
 impl TrapProducer {
     fn is_finished(&self) -> bool {
         match self {
             Self::Tokio(handle) => handle.is_finished(),
-            Self::Thread(handle) => handle.is_finished(),
+            Self::Fallback(handle) => handle.is_finished(),
         }
     }
 }
@@ -224,16 +224,21 @@ where
 /// [`CancelOnDrop`] guard -- the worker arm for `prim_file`.
 ///
 /// `op` runs on Tokio's blocking pool when a runtime handle is present,
-/// including a current-thread runtime. Without a Tokio handle it runs on a
-/// named standard worker thread. Both producers use the same result slot,
-/// completion wake, per-VM blocking-pool accounting, and dead-producer
-/// `{error, closed}` result. Failure to create the standard worker resolves the
-/// trap through that same dead-producer result without running `op`.
+/// including a current-thread runtime. Without a Tokio handle it runs on the
+/// VM's bounded standard-worker fallback. Both producers use the same result
+/// slot, completion wake, per-VM blocking-pool accounting, and dead-producer
+/// `{error, closed}` result. Saturated or unavailable fallback admission raises
+/// `error:system_limit` without running `op`.
 ///
 /// `build` runs at resume (identity for single-result ops, an in-slot list cons
 /// for `pread/2`). `guard` is dropped with the trap future, cancelling the token
 /// so a checkpointing closure bails on a process kill.
-pub fn trap_blocking_slot<T, OP, B>(op: OP, guard: CancelOnDrop, build: B) -> NativeOutcome
+pub fn trap_blocking_slot<T, OP, B>(
+    op: OP,
+    cancel: CancelToken,
+    guard: CancelOnDrop,
+    build: B,
+) -> Result<NativeOutcome, Exception>
 where
     T: Send + 'static,
     OP: FnOnce() -> T + Send + 'static,
@@ -241,42 +246,50 @@ where
 {
     let wake = socket_delivery::waker();
     let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
-    let store = Arc::clone(&slot);
     let blocking_pool = dreamvm_resources::blocking_pool::current();
-    let work = move || {
-        dreamvm_resources::blocking_pool::run_tracked(blocking_pool.as_deref(), move || {
-            store_and_wake(&store, &wake, op())
-        })
-    };
     let producer = match tokio::runtime::Handle::try_current() {
-        Ok(handle) => TrapProducer::Tokio(handle.spawn_blocking(work)),
-        Err(_) => match std::thread::Builder::new()
-            .name(String::from("dreamvm-blocking-trap"))
-            .spawn(work)
-        {
-            Ok(handle) => TrapProducer::Thread(handle),
-            Err(error) => {
+        Ok(handle) => {
+            let store = Arc::clone(&slot);
+            let worker_wake = wake.clone();
+            let worker_cancel = cancel.clone();
+            let work = move || {
+                if worker_cancel.is_cancelled() {
+                    worker_wake.wake();
+                    return;
+                }
+                dreamvm_resources::blocking_pool::run_tracked(blocking_pool.as_deref(), move || {
+                    store_and_wake(&store, &worker_wake, op())
+                })
+            };
+            TrapProducer::Tokio(handle.spawn_blocking(work))
+        }
+        Err(_) => {
+            let store = Arc::clone(&slot);
+            let worker_wake = wake.clone();
+            let task = dreamvm_resources::blocking_pool::spawn_fallback(
+                blocking_pool.as_deref(),
+                cancel,
+                move || store_and_wake(&store, &worker_wake, op()),
+            )
+            .map_err(|error| {
                 tracing::warn!(
                     target: "dreamvm_resources::trap",
-                    %error,
-                    "could not create blocking trap worker; resolving as closed"
+                    ?error,
+                    "could not admit blocking trap to the fallback worker pool"
                 );
-                let trap: TrapFuture = Box::pin(async move {
-                    let _guard = guard;
-                    closed_dead()
-                });
-                return NativeOutcome::Trap(trap);
-            }
-        },
+                Exception::system_limit()
+            })?;
+            TrapProducer::Fallback(task)
+        }
     };
     tracing::trace!(target: "dreamvm_resources::trap", "trap_blocking_armed");
-    finish_slot_trap(
+    Ok(finish_slot_trap(
         slot,
         producer,
         Some(guard),
         move |t| Ok(build(t)),
         closed_dead,
-    )
+    ))
 }
 
 /// Drive a blocking-I/O future as an async-BIF trap.

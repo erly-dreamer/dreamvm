@@ -28,10 +28,13 @@
 //!
 //! # Sans-IO
 //!
-//! No async runtime and no I/O. Producers and consumers above this layer use
-//! its typed stores and queues; Tokio tasks, drivers, wake policy, and process
-//! heaps remain in their owning crates. Cross-thread term payloads must use a
-//! detached representation until they reach the owning scheduler.
+//! No async runtime and no direct I/O. Producers and consumers above this layer
+//! use its typed stores and queues; Tokio tasks, drivers, wake policy, and
+//! process heaps remain in their owning crates. `blocking_pool` owns the small
+//! bounded standard-worker fallback used when no Tokio runtime exists, but the
+//! higher BIF adapter still supplies the actual closure. Cross-thread term
+//! payloads must use a detached representation until they reach the owning
+//! scheduler.
 //!
 //! # Scope doc
 //!

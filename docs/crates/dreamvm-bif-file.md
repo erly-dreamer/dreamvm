@@ -97,11 +97,13 @@ thread.
 Operations that may hold a thread for a long time use DREAM's dirty-I/O trap
 path. `pread`, `pwrite`, `sync`, `datasync`, `advise`, `allocate`, `copy`, and
 `sendfile` move their blocking work off the scheduler and park the BEAM process
-until the result is ready. Tokio-backed drives use Tokio's blocking pool;
-no-runtime drives use a standard worker thread. Both runtime flavors and the
-no-runtime path share cancellation, completion wakeups, detached-term handoff,
-and per-VM blocking-pool accounting. A direct call outside a scheduler slot
-stays synchronous because there is no process to park and resume.
+until the result is ready. Tokio-backed drives use Tokio's blocking pool.
+No-runtime drives share four reusable standard workers per VM and a bounded
+waiting queue; saturation raises `error:system_limit` instead of creating an
+unbounded number of host threads. Both runtime flavors share cancellation,
+completion wakeups, detached-term handoff, and per-VM blocking-pool accounting.
+A direct call outside a scheduler slot stays synchronous because there is no
+process to park and resume.
 
 The `dirty_offload` benchmark measures the handoff cost and the point at which
 offloading becomes worthwhile:

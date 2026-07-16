@@ -102,6 +102,20 @@ fn panicking_dirty(_cancel: CancelToken) -> i64 {
     panic!("injected dirty worker panic")
 }
 
+#[bif(
+    module = "dirty_runtime_test",
+    name = "saturation",
+    arity = 0,
+    cost = 1,
+    schedule = "dirty_io"
+)]
+fn saturating_dirty(cancel: CancelToken) -> i64 {
+    while !cancel.is_cancelled() {
+        std::thread::yield_now();
+    }
+    0
+}
+
 type Trap = Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>>;
 
 fn test_pid() -> dreamvm_term::Pid {
@@ -224,7 +238,7 @@ fn attributed_current_thread_runtime_uses_spawn_blocking_trap() {
 }
 
 #[test]
-fn attributed_no_runtime_uses_pollable_thread_trap() {
+fn attributed_no_runtime_uses_bounded_worker_trap() {
     prove_attributed_shim_traps(
         no_runtime_dirty_shim,
         &NO_RUNTIME_ENTERED,
@@ -266,8 +280,55 @@ fn dropping_no_runtime_trap_cancels_its_worker() {
     }
     assert!(
         CANCEL_OBSERVED.load(Ordering::SeqCst),
-        "dropping the trap must cancel the standard-thread worker"
+        "dropping the trap must cancel the fallback worker"
     );
+}
+
+#[test]
+fn no_runtime_fallback_saturation_becomes_system_limit() {
+    const EXPECTED_WORKERS: usize = 4;
+    const EXPECTED_QUEUE_CAPACITY: usize = 64;
+
+    let accounting = Arc::new(BlockingPoolAccounting::with_unknown_pool_size());
+    dreamvm_resources::async_bif::set_current_pid(test_pid());
+    dreamvm_resources::blocking_pool::set_current(Arc::clone(&accounting));
+
+    let mut traps = Vec::with_capacity(EXPECTED_WORKERS + EXPECTED_QUEUE_CAPACITY);
+    for _ in 0..EXPECTED_WORKERS {
+        match saturating_dirty_shim(&[]) {
+            NativeOutcome::Trap(trap) => traps.push(trap),
+            other => panic!("fallback operation must trap before saturation, got {other:?}"),
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while accounting.in_flight() < EXPECTED_WORKERS && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(accounting.in_flight(), EXPECTED_WORKERS);
+
+    for _ in 0..EXPECTED_QUEUE_CAPACITY {
+        match saturating_dirty_shim(&[]) {
+            NativeOutcome::Trap(trap) => traps.push(trap),
+            other => panic!("fallback queue slot must admit a trap, got {other:?}"),
+        }
+    }
+
+    let NativeOutcome::Except(error) = saturating_dirty_shim(&[]) else {
+        panic!("one operation beyond the fallback bound must raise")
+    };
+    assert_eq!(
+        error.value.as_atom().map(|atom| atom.atom().as_str()),
+        Some("system_limit")
+    );
+
+    drop(traps);
+    dreamvm_resources::blocking_pool::clear_current();
+    dreamvm_resources::async_bif::clear_current_pid();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while accounting.in_flight() != 0 && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(accounting.in_flight(), 0);
 }
 
 #[test]

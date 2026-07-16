@@ -34,16 +34,12 @@
 //! fallback is functionally correct; zero-copy performance on non-Linux is
 //! deferred pending criterion evidence that justifies OS-specific paths.
 //!
-//! ## Async dispatch
+//! ## Worker dispatch
 //!
 //! `sendfile(2)` can block for arbitrarily long (e.g. large files, slow
-//! clients). To avoid wedging the scheduler thread, the body spawns the I/O
-//! work as a tokio task and returns `NativeOutcome::Trap(future)`. The scheduler
-//! resumes the process when the join handle resolves. This mirrors the trap
-//! pattern in `dreamvm-bif-inet::trap` (K1).
-//!
-//! The off-slot path (unit tests without a scheduler) drives the future
-//! synchronously via `block_on`, matching `dreamvm-bif-inet::trap::trap_io`.
+//! clients). Under a scheduler slot, the body returns a trap and runs on
+//! Tokio's blocking pool or DREAM's bounded no-runtime fallback. Direct
+//! off-slot calls remain synchronous.
 //!
 //! ## Layer
 //!
@@ -130,31 +126,32 @@ pub(crate) fn sendfile(
     // `infinity` shorthand -- a non-integer Bytes is rejected above.
     let byte_count = bytes_n as u64;
 
-    // Dispatch the blocking I/O as a tokio task so the scheduler thread is
-    // not wedged for the duration of the transfer.
+    // Dispatch the blocking I/O to the selected worker so the scheduler thread
+    // is not wedged for the duration of the transfer.
     trap_io_sendfile(cloned_file, socket_fd, offset, byte_count)
 }
 
 // ---------------------------------------------------------------------------
-// Async dispatch (mirrors trap_io in dreamvm-bif-inet::trap)
+// Worker dispatch
 // ---------------------------------------------------------------------------
 
-/// Spawn the sendfile I/O work as a tokio task and return `NativeOutcome::Trap`.
+/// Offload sendfile and return `NativeOutcome::Trap` under a scheduler slot.
 ///
-/// Routes through the shared [`dreamvm_bif_inet::trap_io`] seam: `do_sendfile`
-/// resolves to the `{ok, BytesSent}` / `{error, Reason}` term, and the helper
-/// owns the store-before-wake slot, the completion wake (so an idle scheduler
-/// resumes it promptly), the off-slot `block_on` fallback, and the `{error,
-/// closed}` dead arm. Off-slot (unit tests) drives synchronously.
+/// The shared file helper selects Tokio's blocking pool or the bounded
+/// no-runtime fallback and owns cancellation, accounting, completion wakeup,
+/// and the `{error, closed}` dead-worker arm. Off-slot unit tests remain
+/// synchronous.
 fn trap_io_sendfile(
     file: std::fs::File,
     socket_fd: Arc<OwnedFd>,
     offset: u64,
     byte_count: u64,
 ) -> Result<NativeOutcome, Exception> {
-    let blocking_pool = dreamvm_resources::blocking_pool::current();
-    dreamvm_bif_inet::trap_io(async move {
-        do_sendfile(blocking_pool, file, socket_fd, offset, byte_count).await
+    crate::trap::trap_io_cancellable(move |_token| {
+        match transfer_blocking(&file, &socket_fd, offset, byte_count) {
+            Ok(sent) => ok_int(sent as i64),
+            Err(posix) => error_term(posix_atom(posix)),
+        }
     })
 }
 
@@ -162,33 +159,7 @@ fn trap_io_sendfile(
 // Core transfer logic
 // ---------------------------------------------------------------------------
 
-/// Perform the actual file-to-socket transfer.
-///
-/// Returns the `{ok, BytesSent}` or `{error, Reason}` Term.
-async fn do_sendfile(
-    blocking_pool: Option<Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>>,
-    file: std::fs::File,
-    socket_fd: Arc<OwnedFd>,
-    offset: u64,
-    byte_count: u64,
-) -> Term {
-    // The actual I/O is blocking; run on the tokio blocking pool so we do not
-    // stall the async runtime threads.
-    let result = tokio::task::spawn_blocking(move || {
-        dreamvm_resources::blocking_pool::run_tracked(blocking_pool.as_deref(), move || {
-            transfer_blocking(&file, &socket_fd, offset, byte_count)
-        })
-    })
-    .await;
-
-    match result {
-        Ok(Ok(sent)) => ok_int(sent as i64),
-        Ok(Err(posix)) => error_term(posix_atom(posix)),
-        Err(_join_err) => error_term(atom_closed()),
-    }
-}
-
-/// Blocking transfer executed on the tokio blocking pool.
+/// Blocking transfer executed on the selected offload worker.
 ///
 /// On Linux: uses `rustix::fs::sendfile` (the `sendfile(2)` zero-copy syscall).
 /// On non-Linux: chunked `pread` + `write` loop via `rustix::io`.
@@ -366,10 +337,6 @@ fn atom_badarg() -> Atom {
 
 fn atom_ebadf() -> Atom {
     Atom::from_utf8(b"ebadf").expect("static atom")
-}
-
-fn atom_closed() -> Atom {
-    Atom::from_utf8(b"closed").expect("static atom")
 }
 
 fn posix_atom(p: PosixError) -> Atom {

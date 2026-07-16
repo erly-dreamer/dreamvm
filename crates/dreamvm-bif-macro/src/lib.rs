@@ -39,8 +39,9 @@
 //! Dirty arguments must be owned because the body may cross a thread boundary.
 //! An attributed dirty call always returns a cancellable trap before its body
 //! runs. Tokio-backed schedulers use `spawn_blocking` for either runtime flavor;
-//! a scheduler without a Tokio handle uses a standard worker thread. A direct
-//! call outside a scheduler slot remains synchronous.
+//! a scheduler without a Tokio handle uses the VM's bounded standard-worker
+//! fallback. Saturation raises `error:system_limit`; a direct call outside a
+//! scheduler slot remains synchronous.
 //!
 //! # What this generates
 //!
@@ -289,10 +290,10 @@ struct BifArgs {
     /// body crosses a thread boundary and can borrow neither).
     wants_env: bool,
     /// Dirty-scheduler class. `Normal` is the default in-scheduler BIF;
-    /// `DirtyCpu` / `DirtyIo` offload the body to the tokio blocking pool behind
-    /// a cancellable trap (see the crate-level "dirty BIF" doc). Currently the
-    /// codegen is identical for cpu vs io: both use `spawn_blocking` on the
-    /// tracked blocking pool.
+    /// `DirtyCpu` / `DirtyIo` offload the body behind a cancellable trap (see
+    /// the crate-level "dirty BIF" doc). Their codegen is identical: both use
+    /// Tokio's tracked blocking pool when present and the bounded standard
+    /// fallback otherwise.
     schedule: Schedule,
 }
 
@@ -483,8 +484,8 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
 fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> {
     let args = parse_bif_args(attr)?;
 
-    // A dirty BIF's body crosses a thread boundary (it runs on the tokio
-    // blocking pool). It cannot also be `wants_process`: the calling process and
+    // A dirty BIF's body crosses a worker-thread boundary. It cannot also be
+    // `wants_process`: the calling process and
     // table are borrows that do not cross threads, and the whole point of the
     // dirty class is that the closure carries owned data + the cancel token
     // only, never `Env`. Reject the combination loudly rather than emit code
@@ -1336,17 +1337,16 @@ impl DirtyReturnMode {
 ///    cross threads).
 /// 2. Under a scheduler slot (`owning_pid_attribution()` is `Some`): runs the
 ///    inner function on Tokio's blocking pool when a runtime handle is present,
-///    regardless of runtime flavor. Without a runtime it uses a standard worker
-///    thread whose result travels through a runtime-independent oneshot. Both
-///    paths move the owned args + a [`CancelToken`] clone into the closure and
-///    return `NativeOutcome::Trap`.
+///    regardless of runtime flavor. Without a runtime it uses the VM's bounded
+///    standard-worker fallback. Both paths move the owned args + a
+///    [`CancelToken`] clone into the closure and return `NativeOutcome::Trap`.
 ///    The trap future owns a [`CancelOnDrop`] guard constructed OUTSIDE the
 ///    async block (captured at creation) so a kill that drops `pending_trap`
 ///    before the future is ever polled still cancels the token -- the same
 ///    correctness invariant as `dreamvm-bif-file::trap::trap_io_cancellable`.
-///    A Tokio `JoinError` or disconnected standard-thread result channel (the
-///    closure panicked) surfaces as `error:rust_panic`. Failure to spawn the
-///    standard worker surfaces as `error:system_limit`.
+///    A Tokio `JoinError` or fallback-task panic surfaces as
+///    `error:rust_panic`. Saturated or unavailable fallback admission surfaces
+///    as `error:system_limit`.
 /// 3. Off the scheduler (unit tests): runs the inner function synchronously with
 ///    a never-cancelled token and returns its result directly.
 ///
@@ -1458,9 +1458,8 @@ fn build_dirty_shim_fn(
     };
 
     // `error:rust_panic` for a panicking dirty closure (surfaced via Tokio's
-    // JoinError or a disconnected standard-thread result channel), mirroring
-    // the pool wrapper's panic isolation. Inline: proc-macro crates cannot
-    // export runtime helpers.
+    // JoinError or the fallback task result), mirroring the pool wrapper's
+    // panic isolation. Inline: proc-macro crates cannot export runtime helpers.
     let rust_panic_exc = quote! {
         {
             use ::std::sync::OnceLock;
@@ -1496,27 +1495,23 @@ fn build_dirty_shim_fn(
 
             // A scheduler slot must never run an attributed dirty body inline.
             // Tokio supplies its blocking pool for either runtime flavor. The
-            // no-runtime scheduler drive uses a standard worker and a oneshot
-            // receiver whose Future implementation needs no reactor. An
+            // no-runtime scheduler drive uses a bounded standard-worker pool
+            // whose completion Future needs no reactor. An
             // off-slot direct wrapper call remains synchronous because no
             // scheduler exists to retain and resume a trap.
             if ::dreamvm_resources::async_bif::owning_pid_attribution().is_some() {
                 let __blocking_pool = ::dreamvm_resources::blocking_pool::current();
                 let __token = ::dreamvm_resources::cancel::CancelToken::new();
                 let __closure_token = __token.clone();
+                let __worker_token = __token.clone();
                 // Guard OUTSIDE every async block: captured at future creation,
                 // so a kill that drops the trap before it is ever polled still
                 // cancels the token.
                 let __guard = ::dreamvm_resources::cancel::CancelOnDrop::new(__token);
                 let __work = move || {
-                    ::dreamvm_resources::blocking_pool::run_tracked(
-                        __blocking_pool.as_deref(),
-                        move || {
-                            #spawn_call
-                                .map(|__term| ::dreamvm_term::OffHeapTerm::detach(&__term))
-                                .map_err(::dreamvm_error::OffHeapException::detach)
-                        },
-                    )
+                    #spawn_call
+                        .map(|__term| ::dreamvm_term::OffHeapTerm::detach(&__term))
+                        .map_err(::dreamvm_error::OffHeapException::detach)
                 };
                 let __completion: ::std::pin::Pin<
                     ::std::boxed::Box<
@@ -1533,28 +1528,31 @@ fn build_dirty_shim_fn(
                     >,
                 > = match ::tokio::runtime::Handle::try_current() {
                     ::std::result::Result::Ok(__handle) => {
-                        let __join_handle = __handle.spawn_blocking(__work);
+                        let __join_handle = __handle.spawn_blocking(move || {
+                            ::dreamvm_resources::blocking_pool::run_tracked(
+                                __blocking_pool.as_deref(),
+                                __work,
+                            )
+                        });
                         ::std::boxed::Box::pin(async move {
                             __join_handle.await.map_err(|_| ())
                         })
                     }
                     ::std::result::Result::Err(_) => {
-                        let (__result_tx, __result_rx) = ::tokio::sync::oneshot::channel();
-                        let __spawned = ::std::thread::Builder::new()
-                            .name(::std::string::String::from(::std::concat!(
-                                "dreamvm-dirty-",
-                                ::std::stringify!(#shim_name),
-                            )))
-                            .spawn(move || {
-                                let _ = __result_tx.send(__work());
-                            });
-                        if __spawned.is_err() {
-                            return ::dreamvm_error::NativeOutcome::Except(
-                                ::dreamvm_error::Exception::system_limit(),
-                            );
-                        }
+                        let __task = match ::dreamvm_resources::blocking_pool::spawn_fallback(
+                            __blocking_pool.as_deref(),
+                            __worker_token,
+                            __work,
+                        ) {
+                            ::std::result::Result::Ok(__task) => __task,
+                            ::std::result::Result::Err(_) => {
+                                return ::dreamvm_error::NativeOutcome::Except(
+                                    ::dreamvm_error::Exception::system_limit(),
+                                );
+                            }
+                        };
                         ::std::boxed::Box::pin(async move {
-                            __result_rx.await.map_err(|_| ())
+                            __task.await.map_err(|_| ())
                         })
                     }
                 };

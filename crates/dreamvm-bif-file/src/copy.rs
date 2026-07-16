@@ -31,11 +31,12 @@
 //! Portable read/write loop with 128 KB chunks (2x OTP's 64 KB from
 //! `file.erl:2142`) using `rustix::io::{read, write}`.
 //!
-//! ## Async dispatch
+//! ## Worker dispatch
 //!
 //! `copy_file_range(2)` and read/write loops can block for arbitrarily long on
-//! large files. The body returns `NativeOutcome::Trap(future)` so the scheduler
-//! thread is not wedged. Mirrors the pattern in `sendfile.rs`.
+//! large files. Under a scheduler slot, the body returns a trap and runs on
+//! Tokio's blocking pool or DREAM's bounded no-runtime fallback. Direct
+//! off-slot calls remain synchronous.
 
 use std::fs::File;
 
@@ -111,46 +112,22 @@ pub(crate) fn copy(
 }
 
 // ---------------------------------------------------------------------------
-// Async dispatch
+// Worker dispatch
 // ---------------------------------------------------------------------------
 
-/// Spawn the copy I/O work as a tokio task and return `NativeOutcome::Trap`.
+/// Offload the copy and return `NativeOutcome::Trap` under a scheduler slot.
 ///
-/// Routes through the shared [`dreamvm_bif_inet::trap_io`] seam (see
-/// `sendfile.rs`): `do_copy` resolves to the `{ok, BytesCopied}` / `{error,
-/// Reason}` term; the helper owns the slot, the completion wake, the off-slot
-/// `block_on` fallback, and the `{error, closed}` dead arm.
+/// The shared file helper selects Tokio's blocking pool or the bounded
+/// no-runtime fallback and owns cancellation, accounting, completion wakeup,
+/// and the `{error, closed}` dead-worker arm.
 fn trap_io_copy(src: File, dst: File, limit: u64) -> Result<NativeOutcome, Exception> {
-    let blocking_pool = dreamvm_resources::blocking_pool::current();
-    dreamvm_bif_inet::trap_io(async move { do_copy(blocking_pool, src, dst, limit).await })
-}
-
-// ---------------------------------------------------------------------------
-// Core transfer logic
-// ---------------------------------------------------------------------------
-
-/// Drive the actual copy on the tokio blocking pool.
-async fn do_copy(
-    blocking_pool: Option<std::sync::Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>>,
-    src: File,
-    dst: File,
-    limit: u64,
-) -> Term {
-    let result = tokio::task::spawn_blocking(move || {
-        dreamvm_resources::blocking_pool::run_tracked(blocking_pool.as_deref(), move || {
-            transfer_blocking(&src, &dst, limit)
-        })
+    crate::trap::trap_io_cancellable(move |_token| match transfer_blocking(&src, &dst, limit) {
+        Ok(copied) => ok_int(copied as i64),
+        Err(posix) => error_term(posix_atom(posix)),
     })
-    .await;
-
-    match result {
-        Ok(Ok(copied)) => ok_int(copied as i64),
-        Ok(Err(posix)) => error_term(posix_atom(posix)),
-        Err(_join_err) => error_term(atom_closed()),
-    }
 }
 
-/// Blocking copy executed on the tokio blocking pool.
+/// Blocking copy executed on the selected offload worker.
 ///
 /// On Linux: attempts `copy_file_range(2)` first; falls back to the
 /// read/write loop on `ENOSYS` or `EXDEV`.
@@ -310,10 +287,6 @@ fn errno_to_posix(e: rustix::io::Errno) -> PosixError {
 /// arms in `copy`.
 fn atom_einval() -> Atom {
     Atom::from_utf8(b"einval").expect("static atom")
-}
-
-fn atom_closed() -> Atom {
-    Atom::from_utf8(b"closed").expect("static atom")
 }
 
 fn posix_atom(p: PosixError) -> Atom {

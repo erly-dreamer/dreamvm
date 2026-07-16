@@ -55,8 +55,9 @@ VM's `PrimSocketRegistry`.
 - Trap producers store their result before waking the scheduler. Term
   construction that depends on a process region happens after resume, not on a
   worker. The shared blocking-trap producer uses Tokio's blocking pool when a
-  runtime is present and a standard worker when it is not; both follow the same
-  slot, wake, cancellation, and dead-producer contract.
+  runtime is present and the VM's bounded standard-worker fallback when it is
+  not. Both follow the same slot, wake, cancellation, and dead-producer
+  contract; fallback saturation raises `error:system_limit`.
 - Active-mode TCP and UDP messages go only to the current controlling process.
   `controlling_process/2` also moves already-queued socket messages from the old
   owner's mailbox through interpreter-owned mailbox helpers.

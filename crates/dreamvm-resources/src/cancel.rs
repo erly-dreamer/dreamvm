@@ -8,7 +8,7 @@
 //! supervisor shutdown routed through `interrupt_trap_with_exit_signal` -- the
 //! scheduler drops `pending_trap`. Dropping the trap future detaches its worker,
 //! but a closure that has already begun still runs to its **natural completion**:
-//! dropping a Tokio task or standard-thread handle does not interrupt it. A
+//! dropping a Tokio task or fallback-task handle does not interrupt it. A
 //! short file syscall usually finishes quickly, but a long dirty-CPU closure
 //! can occupy a worker for its whole duration after its owner is already dead.
 //! Enough abandoned work can exhaust the pool and delay later native or file

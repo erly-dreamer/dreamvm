@@ -37,8 +37,10 @@
 //! thread. Operations that may block for a long time, including `pread`,
 //! `pwrite`, `sync`, `datasync`, `advise`, `allocate`, `copy`, and `sendfile`,
 //! use the dirty-I/O trap path. Tokio-backed drives use Tokio's blocking pool;
-//! drives without Tokio use a standard worker. The scheduler parks the calling
-//! BEAM process and continues running other work.
+//! drives without Tokio share a bounded set of standard workers. The scheduler
+//! parks the calling BEAM process and continues running other work. If every
+//! fallback worker and queue slot is occupied, admission raises
+//! `error:system_limit` instead of creating another host thread.
 //!
 //! ## Layer
 //!

@@ -6,8 +6,9 @@
 //!   `pread`/`pwrite`) offload to a worker and park the process on a trap
 //!   ([`trap_io_cancellable`]) -- freeing the scheduler thread pays for the
 //!   park. Tokio supplies its blocking pool when present; a no-runtime
-//!   scheduler drive uses a standard worker thread. `sync_datasync`,
-//!   `advise_allocate`, and `pread_pwrite` share this cancellable helper.
+//!   scheduler drive uses the VM's bounded standard-worker fallback.
+//!   `sync_datasync`, `advise_allocate`, and `pread_pwrite` share this
+//!   cancellable helper.
 //! - **Cheap, high-frequency ops** (`read_pos`'s `seek`/`truncate`) run inline
 //!   and do not park ([`run_io_inline`]). Parking these calls regressed DETS:
 //!   thousands of small seeks paid the trap handoff cost and yielded in the
@@ -48,10 +49,10 @@ use dreamvm_term::{OffHeapTerm, Term};
 ///
 /// - **Under a scheduler slot**: the process parks on
 ///   [`NativeOutcome::Trap`]. Tokio-backed drives use `spawn_blocking` for both
-///   runtime flavors; a drive without Tokio uses a named standard worker. The
-///   trap future owns a [`CancelOnDrop`] guard, so dropping it (process kill /
-///   exit-signal interrupt) cancels the token. A worker panic or failure to
-///   create the standard worker resolves to `{error, closed}`.
+///   runtime flavors; a drive without Tokio uses a bounded standard-worker
+///   pool. The trap future owns a [`CancelOnDrop`] guard, so dropping it
+///   (process kill / exit-signal interrupt) cancels the token. A saturated or
+///   unavailable fallback raises `error:system_limit`.
 /// - **Outside a scheduler slot** (focused unit tests and native re-entry): the
 ///   op runs synchronously on the current thread with a never-cancelled token
 ///   and returns directly via [`NativeOutcome::Return`].
@@ -90,9 +91,9 @@ where
 {
     // Genuine blocking work never runs inline under a scheduler attribution.
     // The shared slot helper selects Tokio's blocking pool for either runtime
-    // flavor or a standard worker when no runtime handle is present. The
-    // attribution check keeps an off-slot caller synchronous because no
-    // scheduler exists to retain and resume a trap.
+    // flavor or the bounded standard-worker fallback when no runtime handle is
+    // present. The attribution check keeps an off-slot caller synchronous
+    // because no scheduler exists to retain and resume a trap.
     if async_bif::owning_pid_attribution().is_some() {
         // Construct the `CancelOnDrop` guard OUTSIDE any async block so it is
         // captured into the trap future's state at creation, not on first poll.
@@ -105,12 +106,9 @@ where
         // guard in the `poll_fn` and threads the store-before-wake + slot-resolve.
         let token = CancelToken::new();
         let closure_token = token.clone();
+        let worker_token = token.clone();
         let guard = CancelOnDrop::new(token);
-        Ok(dreamvm_bif_inet::trap_blocking_slot(
-            move || op(closure_token),
-            guard,
-            build,
-        ))
+        dreamvm_bif_inet::trap_blocking_slot(move || op(closure_token), worker_token, guard, build)
     } else {
         // No offload: run inline with a never-cancelled token, build inline.
         Ok(NativeOutcome::Return(build(op(CancelToken::never()))))
@@ -366,7 +364,110 @@ mod tests {
     }
 
     #[test]
-    fn dropping_no_runtime_trap_cancels_standard_worker() {
+    fn no_runtime_burst_has_a_bounded_worker_population() {
+        const OPERATIONS: usize = 32;
+        const EXPECTED_MAX_WORKERS: usize = 4;
+
+        let accounting = Arc::new(
+            dreamvm_resources::blocking_pool::BlockingPoolAccounting::with_known_pool_size(1),
+        );
+        let release = Arc::new(AtomicBool::new(false));
+        async_bif::set_current_pid(test_pid());
+        dreamvm_resources::blocking_pool::set_current(Arc::clone(&accounting));
+
+        let mut traps = Vec::with_capacity(OPERATIONS);
+        for _ in 0..OPERATIONS {
+            let release = Arc::clone(&release);
+            let outcome = trap_io_cancellable(move |token| {
+                while !release.load(Ordering::Acquire) && !token.is_cancelled() {
+                    std::thread::yield_now();
+                }
+                ok_term()
+            })
+            .expect("fallback queue accepts the bounded burst");
+            match outcome {
+                NativeOutcome::Trap(trap) => traps.push(trap),
+                other => panic!("expected no-runtime Trap, got {other:?}"),
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while accounting.in_flight() < EXPECTED_MAX_WORKERS && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let observed = accounting.in_flight();
+        release.store(true, Ordering::Release);
+        for trap in traps {
+            poll_without_async_driver(trap).expect("burst trap completes");
+        }
+        dreamvm_resources::blocking_pool::clear_current();
+        async_bif::clear_current_pid();
+
+        assert_eq!(
+            observed, EXPECTED_MAX_WORKERS,
+            "a no-runtime burst must reuse a bounded worker population"
+        );
+        assert_eq!(accounting.in_flight(), 0);
+    }
+
+    #[test]
+    fn no_runtime_queue_saturation_raises_system_limit() {
+        const EXPECTED_WORKERS: usize = 4;
+        const EXPECTED_QUEUE_CAPACITY: usize = 64;
+
+        let accounting = Arc::new(
+            dreamvm_resources::blocking_pool::BlockingPoolAccounting::with_unknown_pool_size(),
+        );
+        async_bif::set_current_pid(test_pid());
+        dreamvm_resources::blocking_pool::set_current(Arc::clone(&accounting));
+
+        let mut traps = Vec::with_capacity(EXPECTED_WORKERS + EXPECTED_QUEUE_CAPACITY);
+        for _ in 0..EXPECTED_WORKERS {
+            let outcome = trap_io_cancellable(move |token| {
+                while !token.is_cancelled() {
+                    std::thread::yield_now();
+                }
+                ok_term()
+            })
+            .expect("worker-running job admitted");
+            let NativeOutcome::Trap(trap) = outcome else {
+                panic!("expected no-runtime trap");
+            };
+            traps.push(trap);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while accounting.in_flight() < EXPECTED_WORKERS && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(accounting.in_flight(), EXPECTED_WORKERS);
+
+        for _ in 0..EXPECTED_QUEUE_CAPACITY {
+            let outcome =
+                trap_io_cancellable(move |_token| ok_term()).expect("bounded queue slot admitted");
+            let NativeOutcome::Trap(trap) = outcome else {
+                panic!("expected queued no-runtime trap");
+            };
+            traps.push(trap);
+        }
+        let error = trap_io_cancellable(move |_token| ok_term())
+            .expect_err("one operation beyond the queue bound must be rejected");
+        assert_eq!(
+            error.value.as_atom().map(|atom| atom.atom().as_str()),
+            Some("system_limit")
+        );
+
+        drop(traps);
+        dreamvm_resources::blocking_pool::clear_current();
+        async_bif::clear_current_pid();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while accounting.in_flight() != 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(accounting.in_flight(), 0);
+    }
+
+    #[test]
+    fn dropping_no_runtime_trap_cancels_fallback_worker() {
         let entered = Arc::new(AtomicBool::new(false));
         let observed = Arc::new(AtomicBool::new(false));
         let worker_entered = Arc::clone(&entered);
@@ -397,7 +498,7 @@ mod tests {
         }
         assert!(
             entered.load(Ordering::SeqCst),
-            "standard worker did not start"
+            "fallback worker did not start"
         );
         drop(trap);
 
@@ -407,7 +508,7 @@ mod tests {
         }
         assert!(
             observed.load(Ordering::SeqCst),
-            "dropping the trap did not cancel its standard worker"
+            "dropping the trap did not cancel its fallback worker"
         );
     }
 
