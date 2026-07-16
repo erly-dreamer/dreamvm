@@ -38,15 +38,19 @@ and the per-section line-format), and
 (real-world crash dump fixtures shipped in the OTP test suite).
 Where the doc and the source disagree, the source wins.
 
-This crate IS a format-reader crate; ADR 0008's
-differential-oracle discipline applies. The oracle compares our
-parsed output against fields extracted from
+For ADR 0008 purposes this crate is classified as a
+format-reader crate, so the differential-oracle discipline
+applies: `from_bytes` is the surface the oracle exercises. The
+oracle compares our parsed output against fields extracted from
 `crashdump_viewer:start_link/1` for a corpus of real crash dumps
-generated with `mise.toml`-pinned OTP. Round-trip is *not* a
-property of this crate alone: text-format rendering is out of
-domain (lives in `erly-crashdump-encode`), though the
-`CrashDumpBuilder` producer-side door lets a live VM assemble the
-value model the encoder consumes.
+generated with `mise.toml`-pinned OTP. That reader classification
+is about *what owes an oracle*, not a claim that the crate only
+reads: it also ships the `CrashDumpBuilder` producer-side door,
+which lets a live VM assemble the typed value model in memory.
+Round-trip is *not* a property of this crate alone, because
+text-format *rendering* is out of domain (it lives in
+`erly-crashdump-encode`); the builder produces the value model
+that encoder consumes.
 
 ## Scope
 
