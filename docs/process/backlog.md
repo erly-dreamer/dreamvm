@@ -695,6 +695,12 @@ means isolation is incomplete).
   the proptest program above with whole-program coverage neither
   hand-written fixtures nor unit properties reach.
 - **[Test-infra]** `two_sessions_with_different_patterns_each_receive_own_events` flaky under parallel exec (trace-registry global-state contention; passes isolated). Root fix: stop sharing `VmRegistries` across tests; workaround `--test-threads=1` for trace tests.
+- **[Multi-sched/Observability]** Add a committed real-BEAM regression for an
+  `erl_tracer` module whose `enabled/3` callback returns `remove` while a sibling
+  requests migration of the tracee. The scheduler-local ownership predicate has
+  structural coverage proving both the callback runner and tracee stay pinned;
+  the missing test should also prove the VM-global module-tracer association and
+  the tracee's process flags are cleared together after the callback completes.
 - **[BEAM-compat]** `dreamvm-cli/tests/support` migration (item 47, started). ~114 of ~120 files hand-roll `mise_otp_root()`/`dream_bin()`/`tempdir()` instead of the shared `tests/support/mod.rs` (which adds `normalize_escript_module_names`). Mechanical, low-risk-per-file; do opportunistically when touching a test file, NOT a bulk sweep.
 - **[Test-infra]** Replace `dreamvm-cli/tests/support::tempdir`'s raw `PathBuf`
   return with a self-cleaning temporary-directory guard and migrate its callers.

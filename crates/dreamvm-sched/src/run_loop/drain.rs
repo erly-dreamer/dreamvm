@@ -43,6 +43,25 @@ enum SpawnTargetBifDispatch {
     Awaiting(dreamvm_error::MailboxAwait),
 }
 
+/// Whether a scheduler-local apply route binds `pid` to its current owner.
+///
+/// Every route key is the transient runner whose exit consumes the route. A
+/// module-tracer `enabled/3` route additionally retains the tracee: the
+/// `remove` verdict updates that process through the same scheduler's table.
+fn apply_result_routes_pin_pid(
+    routes: &std::collections::HashMap<ErlPid, crate::io::ApplyResultRoute>,
+    pid: &ErlPid,
+) -> bool {
+    routes.contains_key(pid)
+        || routes.values().any(|route| {
+            matches!(
+                route,
+                crate::io::ApplyResultRoute::ModuleTraceEnabled(payload)
+                    if payload.tracee == *pid
+            )
+        })
+}
+
 impl Scheduler {
     /// Enforce queue backstops for fiber process homes before their poller can
     /// consume a delivery. Fibers do not pass through the ordinary bytecode
@@ -1926,14 +1945,10 @@ impl Scheduler {
         };
         for pid in candidates {
             let key = pid.clone();
-            // Scheduler-bound-I/O pin (multi-scheduler K-A chunk 5h): never push a
-            // process that owns a port or a live socket/listener -- its reader task
-            // and async-accept routing are bound to this scheduler, so re-homing it
-            // severs the I/O. The pull/grant path enforces the same pin in
-            // `grant_migration`; the push path does its own packing, so it must
-            // check here before `pack_and_route_migration`. Re-enqueue the popped
-            // token (same token-repair as the cooldown skip).
-            if self.holds_scheduler_bound_io(&key) {
+            // Scheduler-local ownership pin: the pull/grant path enforces the
+            // same predicate, but push packs directly and must check it here.
+            // Re-enqueue the popped token (same repair as the cooldown skip).
+            if self.holds_scheduler_local_state(&key) {
                 self.requeue_declined_steal(&key);
                 continue;
             }
@@ -2017,7 +2032,7 @@ impl Scheduler {
                     .get(pid)
                     .is_some_and(dreamvm_process::Process::is_migratable)
             })
-            .filter(|pid| !self.holds_scheduler_bound_io(pid))
+            .filter(|pid| !self.holds_scheduler_local_state(pid))
             .collect();
         // Round-robin the online homes `0..online`. This scheduler's own home is
         // `id - 1 >= online` (it is offline), so a round-robin over `0..online`
@@ -2042,12 +2057,15 @@ impl Scheduler {
     /// races the migration either sees the old home (and forward-on-miss recovers)
     /// or the new home (direct delivery) -- never a torn state where the pid is in
     /// neither table with no override.
-    /// Whether `pid` holds I/O that is bound to THIS scheduler and therefore
+    /// Whether `pid` owns state that is bound to THIS scheduler and therefore
     /// must not migrate -- OTP's `ERTS_RUNQ_BOUND_FLAG` analogue.
     ///
-    /// **Port ownership only** (`PortTable::any_owned_by`): a port's driver
-    /// callbacks run on the owning scheduler, so a port owner is genuinely
-    /// scheduler-bound.
+    /// Port owners stay with their per-scheduler `PortTable`. A transient apply
+    /// runner stays with its `apply_result_routes` entry: completion consumes
+    /// that scheduler-local route, and moving only the process would strand the
+    /// caller. While a module tracer's `enabled/3` callback is live, its tracee
+    /// also stays local because a `remove` verdict clears process trace flags
+    /// through this scheduler's `ProcessTable`.
     ///
     /// **Sockets are NOT pinned here** (R6 serving scaler, 2026-07-01 -- the
     /// inet/UDP/TLS arms were removed). The earlier socket pin was an
@@ -2068,8 +2086,9 @@ impl Scheduler {
     /// scale off the acceptor scheduler. Validated by the `cluster` +
     /// `liveview_deep_wire` serving acceptance (no lost delivery under real
     /// cross-scheduler migration). See `docs/perf/experiments/scheduler-socket-pin.md`.
-    fn holds_scheduler_bound_io(&self, pid: &ErlPid) -> bool {
+    fn holds_scheduler_local_state(&self, pid: &ErlPid) -> bool {
         self.io.port_table.any_owned_by(pid)
+            || apply_result_routes_pin_pid(&self.io.apply_result_routes, pid)
     }
 
     fn grant_migration(&mut self, pid: DreamPid, requester_home: usize) {
@@ -2084,11 +2103,11 @@ impl Scheduler {
         // removed on these paths (or are re-installed first), so this is a safe
         // run-queue repair, not a double-enqueue.
         //
-        // A process that owns a port is bound to this scheduler, the direct
+        // Scheduler-local resources and completion routes are the direct
         // analogue of OTP's ERTS_RUNQ_BOUND_FLAG. Socket work uses the shared
         // runtime and is not pinned here; a process suspended in an I/O trap is
         // already rejected by `Process::is_migratable`.
-        if self.holds_scheduler_bound_io(&key) {
+        if self.holds_scheduler_local_state(&key) {
             self.requeue_declined_steal(&key);
             return;
         }
@@ -3326,6 +3345,10 @@ impl Scheduler {
                 alias: alias.clone(),
             },
         ) {
+            debug_assert!(
+                self.io.apply_result_routes.contains_key(&runner),
+                "every eval runner must retain its scheduler-local result route"
+            );
             self.io.eval_runners.insert(alias, runner);
         }
     }
@@ -8045,4 +8068,106 @@ fn ram_reply_payload(reply: &dreamvm_port::RamReply, binary_mode: bool) -> Term 
         .iter()
         .rev()
         .fold(tail, |acc, &b| Term::cons(Term::from(b as i64), acc))
+}
+
+#[cfg(test)]
+mod migration_locality_tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::io::{
+        ApplyResultRoute, FiberResolvedOperation, FiberResolverPayload, ModuleTracePayload,
+    };
+
+    fn pid(id: u32) -> ErlPid {
+        ErlPid::new(Atom::known("nonode@nohost"), id, 0, 0)
+    }
+
+    fn reference(id: u32) -> ErlRef {
+        ErlRef::new(Atom::known("nonode@nohost"), 0, &[id]).expect("valid test ref")
+    }
+
+    fn route_cases(tracee: &ErlPid) -> Vec<(&'static str, ApplyResultRoute)> {
+        let (native_reply, _native_receiver) = tokio::sync::oneshot::channel();
+        vec![
+            (
+                "device",
+                ApplyResultRoute::Device {
+                    device_pid: pid(20),
+                    token: 1,
+                },
+            ),
+            (
+                "native",
+                ApplyResultRoute::Native {
+                    reply: native_reply,
+                },
+            ),
+            (
+                "fiber resolver",
+                ApplyResultRoute::FiberResolver(Box::new(FiberResolverPayload {
+                    fiber: pid(21),
+                    operation: FiberResolvedOperation::Send {
+                        msg: dreamvm_term::OffHeapTerm::detach(&Term::atom(Atom::known("hello"))),
+                    },
+                })),
+            ),
+            (
+                "fiber eval",
+                ApplyResultRoute::FiberEval { fiber: pid(22) },
+            ),
+            (
+                "module tracer enabled",
+                ApplyResultRoute::ModuleTraceEnabled(Box::new(ModuleTracePayload {
+                    module: Atom::known("tracer"),
+                    tracee: tracee.clone(),
+                    state: erly_etf::Term::Nil,
+                    tag: erly_etf::Term::Nil,
+                    term: erly_etf::Term::Nil,
+                    opts: erly_etf::Term::Nil,
+                })),
+            ),
+            ("discard", ApplyResultRoute::Discard),
+            (
+                "eval alias",
+                ApplyResultRoute::EvalAlias {
+                    alias: reference(1),
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_apply_result_route_pins_its_runner() {
+        let tracee = pid(30);
+        let unrelated = pid(31);
+
+        for (index, (name, route)) in route_cases(&tracee).into_iter().enumerate() {
+            let runner = pid(100 + index as u32);
+            let routes = HashMap::from([(runner.clone(), route)]);
+            assert!(
+                apply_result_routes_pin_pid(&routes, &runner),
+                "{name} runner must stay with its scheduler-local completion route"
+            );
+            assert!(
+                !apply_result_routes_pin_pid(&routes, &unrelated),
+                "{name} must not pin an unrelated process"
+            );
+        }
+    }
+
+    #[test]
+    fn module_trace_enabled_route_also_pins_its_tracee() {
+        let tracee = pid(40);
+        let runner = pid(41);
+        let (_, route) = route_cases(&tracee)
+            .into_iter()
+            .find(|(name, _)| *name == "module tracer enabled")
+            .expect("module tracer route case");
+        let routes = HashMap::from([(runner.clone(), route)]);
+
+        assert!(apply_result_routes_pin_pid(&routes, &runner));
+        assert!(apply_result_routes_pin_pid(&routes, &tracee));
+        assert!(!apply_result_routes_pin_pid(&routes, &pid(42)));
+    }
 }

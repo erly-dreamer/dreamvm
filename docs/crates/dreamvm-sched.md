@@ -277,11 +277,14 @@ The ordering rules are:
 migration. System processes, explicitly pinned processes, trap-waiting
 processes, and introspection participants are pinned by that predicate. The
 scheduler adds task and resource checks: port owners stay with their
-`PortTable`, and a task with a non-`Send` CPU BIF continuation stays put until
-that continuation completes. Fibers are pinned both by state and by an explicit
-flag because migration would violate their thread-safety contract. Socket
-delivery uses the per-VM registry and follows actual process residency; do not
-reintroduce a blanket socket-owner pin without evidence.
+`PortTable`; transient apply runners stay with their scheduler-local completion
+routes; and a module-tracer tracee stays local while an `enabled/3` callback may
+return `remove` through that scheduler's process table. A task with a non-`Send`
+CPU BIF continuation likewise stays put until that continuation completes.
+Fibers are pinned both by state and by an explicit flag because migration would
+violate their thread-safety contract. Socket delivery uses the per-VM registry
+and follows actual process residency; do not reintroduce a blanket socket-owner
+pin without evidence.
 
 Balancing has bounded pull and push paths:
 

@@ -219,8 +219,11 @@ pub struct SchedulerIo {
     /// channel-alias ref, so
     /// [`HostOp::CancelChannelAlias`](dreamvm_node_substrate::HostOp::CancelChannelAlias) can
     /// kill the runner by alias (`exit(runner, kill)`). Populated when the eval
-    /// runner is spawned, cleared on the runner's exit or on cancel. Empty for
-    /// every scheduler with no in-flight eval.
+    /// runner is spawned, cleared on the runner's exit or on cancel. Every entry
+    /// has a matching `ApplyResultRoute::EvalAlias` keyed by the same runner;
+    /// that route is the migration pin, so the runner and both scheduler-local
+    /// registries cannot be separated. Empty for every scheduler with no
+    /// in-flight eval.
     pub eval_runners: HashMap<ErlRef, ErlPid>,
 }
 
