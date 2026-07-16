@@ -16304,7 +16304,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
         use dreamvm_process::PurgeReturnShape;
-        use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
+        use dreamvm_resources::cross_sched::IntrospectReply;
 
         let atom = |s: &str| {
             Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom is valid"))
@@ -16374,34 +16374,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let requester = self.process.pid.clone();
         let candidate_pids: Vec<erly_symbols::Pid> = ctx
             .table
-            .iter_pids()
+            .live_set_handle()
+            .snapshot()
+            .into_iter()
             .filter(|pid| *pid != self_erl)
             .collect();
 
         let mut replies: Vec<(dreamvm_term::Pid, IntrospectReply)> = Vec::new();
         for pid in candidate_pids {
             let reply = IntrospectReply::new();
-            // Mint a correlation ref (3-word shape, same as make_ref/0).
-            let req_ref = {
-                let counter = dreamvm_term::next_ref_counter();
-                let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-                let node = self.process.pid.inner().node().clone();
-                let r = erly_symbols::Ref::new(node, 0, &[lo, hi, 0])
-                    .expect("3-word ids array is a valid ref");
-                dreamvm_term::Ref::new(r)
-            };
-            if ctx.table.push_pending_introspect(
+            let req_ref = mint_introspect_ref(&requester);
+            if queue_check_process_code_request(
+                ctx,
+                &requester,
                 &pid,
-                dreamvm_process::PendingIntrospect {
-                    requester: requester.clone(),
-                    req_ref,
-                    items: IntrospectItems::CheckProcessCode(dreamvm_term::OffHeapTerm::detach(
-                        &module_term,
-                    )),
-                    reply: reply.clone(),
-                },
+                &req_ref,
+                &module_term,
+                &reply,
             ) {
-                ctx.wakeups.push(Wake::plain(pid.clone()));
                 replies.push((dreamvm_term::Pid::new(pid), reply));
             }
         }
@@ -16548,6 +16538,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if is_true {
                 pids_in_old.push(pid.inner().clone());
             }
+        }
+
+        // The caller participates in the scan too. On the hard path it must
+        // participate in the kill set as well; otherwise an old-generation
+        // process can purge the module it is currently returning through and
+        // survive merely because the orchestration runs in its own slot.
+        if scan.is_hard && self_in_old {
+            pids_in_old.push(self_erl.clone());
         }
 
         let any_in_old = self_in_old || !pids_in_old.is_empty();
@@ -19879,37 +19877,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         // Dead / unknown target -> false (OTP `!rp`).
-        if !ctx.table.is_alive(&target_erl) {
+        if !ctx.table.is_alive_observed(&target_erl) {
             return Some(self.finish_intercept_value(false_atom(), is_tail));
         }
 
-        // Live non-self local target: fan a CheckProcessCode request out to the
-        // target and trap until it self-reports at its own slot. Same substrate
-        // the purge orchestrator uses, narrowed to a single target.
-        use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
-        let req_ref = {
-            let counter = dreamvm_term::next_ref_counter();
-            let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-            let node = self.process.pid.inner().node().clone();
-            let r = erly_symbols::Ref::new(node, 0, &[lo, hi, 0])
-                .expect("3-word ids array is a valid ref");
-            dreamvm_term::Ref::new(r)
-        };
+        // Live non-self target: queue the scan locally or route it to the
+        // owning scheduler, then trap until that owner self-reports. This is the
+        // same single-candidate primitive used by purge's VM-wide fan-out.
+        use dreamvm_resources::cross_sched::IntrospectReply;
+        let req_ref = mint_introspect_ref(&self.process.pid);
         let reply = IntrospectReply::new();
         let requester = self.process.pid.clone();
-        if ctx.table.push_pending_introspect(
+        if !queue_check_process_code_request(
+            ctx,
+            &requester,
             &target_erl,
-            dreamvm_process::PendingIntrospect {
-                requester,
-                req_ref,
-                items: IntrospectItems::CheckProcessCode(dreamvm_term::OffHeapTerm::detach(
-                    &module_term,
-                )),
-                reply: reply.clone(),
-            },
+            &req_ref,
+            &module_term,
+            &reply,
         ) {
-            ctx.wakeups.push(Wake::plain(target_erl));
-        } else {
             // Lost the race (alive a moment ago, gone now): false, matching the
             // dead-target arm above.
             return Some(self.finish_intercept_value(false_atom(), is_tail));
@@ -29974,6 +29960,81 @@ fn mint_introspect_ref(self_pid: &Pid) -> dreamvm_term::Ref {
     let node = self_pid.inner().node().clone();
     let r = erly_symbols::Ref::new(node, 0, &[lo, hi, 0]).expect("3-word ids array is a valid ref");
     dreamvm_term::Ref::new(r)
+}
+
+/// Queue one old-code frame scan on the target's current owning scheduler.
+///
+/// A co-resident target gets the existing in-table poll-cell request. A sibling
+/// target gets a `req_ref` waiter on the requester and a routed
+/// `CheckProcessCode` envelope; the reply drain fills the same cell, so callers
+/// can poll one representation for both paths. Local admission is retried after
+/// a failed route to close the narrow race where migration makes the target
+/// resident between the first lookup and routing decision.
+fn queue_check_process_code_request(
+    ctx: &mut ProcessBifCtx<'_>,
+    requester: &Pid,
+    target: &erly_symbols::Pid,
+    req_ref: &dreamvm_term::Ref,
+    module: &Term,
+    reply: &dreamvm_resources::cross_sched::IntrospectReply,
+) -> bool {
+    use dreamvm_resources::cross_sched::{CrossSchedSignal, IntrospectItems};
+
+    let make_local_request = || dreamvm_process::PendingIntrospect {
+        requester: requester.clone(),
+        req_ref: req_ref.clone(),
+        items: IntrospectItems::CheckProcessCode(dreamvm_term::OffHeapTerm::detach(module)),
+        reply: reply.clone(),
+    };
+
+    if ctx
+        .table
+        .push_pending_introspect(target, make_local_request())
+    {
+        ctx.wakeups.push(Wake::plain(target.clone()));
+        return true;
+    }
+    if !ctx.table.is_alive_observed(target) {
+        return false;
+    }
+
+    let Some(requester_process) = ctx.table.get_mut(requester.inner()) else {
+        return false;
+    };
+    requester_process
+        .rare_mut()
+        .introspect_reply_waiters
+        .insert(req_ref.inner().clone(), reply.routed_waiter_slot());
+
+    let routed = ctx
+        .table
+        .try_route_cross_sched(CrossSchedSignal::CheckProcessCode {
+            target: dreamvm_term::Pid::new(target.clone()),
+            requester: requester.clone(),
+            req_ref: req_ref.clone(),
+            module: dreamvm_term::OffHeapTerm::detach(module),
+        });
+    if routed {
+        return true;
+    }
+
+    // Routing can fail because the target exited, or because migration made it
+    // resident here after the first local admission attempt. Remove the routed
+    // waiter before retrying the local path so exactly one transport owns the
+    // correlation ref.
+    if let Some(requester_process) = ctx.table.get_mut(requester.inner())
+        && let Some(rare) = requester_process.rare_opt_mut()
+    {
+        rare.introspect_reply_waiters.remove(req_ref.inner());
+    }
+    if ctx
+        .table
+        .push_pending_introspect(target, make_local_request())
+    {
+        ctx.wakeups.push(Wake::plain(target.clone()));
+        return true;
+    }
+    false
 }
 
 fn key_term_to_snapshot_item(

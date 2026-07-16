@@ -74,11 +74,14 @@ fn lower_fixture(
 /// Run `run_one` until the registered worker (`purge_live_frame_worker`) exists
 /// and is parked (`Waiting`) in its `receive`. Returns its pid. Panics after a
 /// bounded number of slots.
-fn run_until_worker_parked(sched: &mut Scheduler) -> erly_symbols::Pid {
+fn run_until_registered_process_parked(
+    sched: &mut Scheduler,
+    registered_name: &str,
+) -> erly_symbols::Pid {
     let name = sched
         .atom_table()
-        .intern("purge_live_frame_worker")
-        .expect("intern worker name");
+        .intern(registered_name)
+        .expect("intern registered process name");
     for _ in 0..2_000 {
         if let Some(dreamvm_process::RegName::Pid(pid)) = sched.process_table().whereis_name(&name)
         {
@@ -95,7 +98,7 @@ fn run_until_worker_parked(sched: &mut Scheduler) -> erly_symbols::Pid {
             panic!("node terminated before park: {r:?}");
         }
     }
-    panic!("registered worker did not reach the parked (Waiting) state within 2_000 slots");
+    panic!("registered process did not reach the parked (Waiting) state within 2,000 slots");
 }
 
 /// Run `run_one` until `driver` exits, returning its exit value (the
@@ -185,12 +188,13 @@ fn atom_str(term: &Term) -> Option<String> {
     }
 }
 
-/// Stage the two-version upgrade scenario shared by the R1 tests: load v1 as the
-/// SAME `Arc` into both the dispatch table and the code server, BEAM-spawn the
-/// `worker/0` that parks in v1's frames, then reload a distinct v2 `Arc` so the
-/// registry demotes v1 to `old`. Returns `(scheduler, module_v1, mod_name, worker_pid)`
-/// with the worker parked in the OLD instance.
-fn stage_two_version_with_parked_old_worker() -> (
+/// Stage a two-version upgrade with one named process parked in v1. The
+/// bootstrap function spawns through the BEAM module registry so that process
+/// holds the same Arc the code server later demotes to `old`.
+fn stage_two_version_with_parked_old_process(
+    bootstrap_name: &str,
+    registered_name: &str,
+) -> (
     Scheduler,
     DreamModule,
     dreamvm_term::AtomIndex,
@@ -211,7 +215,7 @@ fn stage_two_version_with_parked_old_worker() -> (
 
     let bootstrap_fn = sched
         .atom_table()
-        .intern("bootstrap")
+        .intern(bootstrap_name)
         .expect("intern bootstrap");
     let _bootstrap = sched.spawn(
         module_v1.clone(),
@@ -221,7 +225,7 @@ fn stage_two_version_with_parked_old_worker() -> (
         },
         SpawnOpts::default(),
     );
-    let worker = run_until_worker_parked(&mut sched);
+    let worker = run_until_registered_process_parked(&mut sched, registered_name);
 
     // Reload a fresh v2 Arc -> registry demotes v1 to `old`.
     let (module_v2, repr_v2) = {
@@ -249,6 +253,15 @@ fn stage_two_version_with_parked_old_worker() -> (
     }
 
     (sched, module_v1, mod_name, worker)
+}
+
+fn stage_two_version_with_parked_old_worker() -> (
+    Scheduler,
+    DreamModule,
+    dreamvm_term::AtomIndex,
+    erly_symbols::Pid,
+) {
+    stage_two_version_with_parked_old_process("bootstrap", "purge_live_frame_worker")
 }
 
 /// Send `stop` to the parked worker and drive until it exits the old frames.
@@ -315,7 +328,7 @@ fn soft_purge_refuses_while_a_live_old_frame_exists_then_succeeds() {
         },
         SpawnOpts::default(),
     );
-    let worker = run_until_worker_parked(&mut sched);
+    let worker = run_until_registered_process_parked(&mut sched, "purge_live_frame_worker");
 
     // --- Reload: load a fresh v2 Arc (distinct object) -> the registry demotes
     //         v1 to `old`. The parked worker's frames now point into the OLD
@@ -509,5 +522,49 @@ fn purge_kills_the_process_running_old_code_and_drops_the_old_generation() {
     assert!(
         sched.process_table().get(&worker).is_none(),
         "the worker running old code must have been killed by code:purge/1"
+    );
+}
+
+/// A hard purge includes the calling process in its holder set. This needs a
+/// process spawned through the v1 module registry before reload: a direct Rust
+/// `Scheduler::spawn` wraps a fresh module Arc and would not be the exact old
+/// generation that `check_process_code` compares by identity.
+#[test]
+fn purge_kills_the_caller_when_the_caller_is_running_old_code() {
+    let (mut sched, _module_v1, mod_name, self_purger) = stage_two_version_with_parked_old_process(
+        "bootstrap_self_purger",
+        "purge_live_frame_self_purger",
+    );
+
+    let purge = sched.atom_table().intern("purge").expect("intern purge");
+    assert!(
+        sched
+            .process_table_mut()
+            .send(&self_purger, Term::atom_indexed(purge)),
+        "the old-generation self-purger must still be alive"
+    );
+    sched.wake_for_signal(self_purger.clone());
+
+    for _ in 0..5_000 {
+        if sched.process_table().get(&self_purger).is_none() {
+            break;
+        }
+        if let RunResult::NodeTerminated(reason) = sched.run_one() {
+            panic!("node terminated while self-purger drained its kill: {reason:?}");
+        }
+    }
+
+    assert!(
+        sched.process_table().get(&self_purger).is_none(),
+        "a caller running the exact old generation must not survive hard purge"
+    );
+    assert!(
+        sched
+            .code_server()
+            .entry(mod_name.atom())
+            .expect("module entry")
+            .old
+            .is_none(),
+        "hard purge must still remove the old generation after killing its caller"
     );
 }

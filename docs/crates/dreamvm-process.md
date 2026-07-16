@@ -265,7 +265,10 @@ async-runtime dependency to this crate.
 `LiveSet` is a read-heavy, sharded view used when a caller needs to distinguish
 a live local pid from a stale or remote one without borrowing every sibling
 table. It is updated at lifecycle boundaries and is not a second owner of a
-process.
+process. Its snapshot operation supports VM-wide fan-out such as code purge.
+The shards are read sequentially: a process alive for the whole walk is
+included, while lifecycle races are resolved again when the owning scheduler
+admits the per-process request.
 
 ## Distribution boundary
 

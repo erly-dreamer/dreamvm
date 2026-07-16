@@ -96,6 +96,27 @@ impl LiveSet {
             .contains(pid)
     }
 
+    /// Snapshot the pids that are live across every scheduler in this VM.
+    ///
+    /// The shards are read one at a time, so this is a liveness snapshot rather
+    /// than a stop-the-world barrier: a concurrent spawn or exit may appear on
+    /// either side of the walk. It is intended for node-wide fan-out protocols
+    /// whose per-pid admission handles those lifecycle races, such as old-code
+    /// frame scans.
+    pub fn snapshot(&self) -> Vec<ErlPid> {
+        let mut pids = Vec::new();
+        for shard in &self.shards {
+            pids.extend(
+                shard
+                    .read()
+                    .expect("live set shard poisoned")
+                    .iter()
+                    .cloned(),
+            );
+        }
+        pids
+    }
+
     /// Number of live pids tracked (test/introspection helper). Sums across all
     /// shards, locking each read-side in turn.
     pub fn len(&self) -> usize {
@@ -176,6 +197,18 @@ mod tests {
         }
         assert_eq!(set.len(), 0);
         assert!(set.is_empty());
+    }
+
+    #[test]
+    fn snapshot_collects_every_shard_without_duplicates() {
+        let set = LiveSet::new();
+        let expected: HashSet<_> = (1..=100).map(pid).collect();
+        for process in &expected {
+            set.insert(process.clone());
+        }
+
+        let actual: HashSet<_> = set.snapshot().into_iter().collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]

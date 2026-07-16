@@ -158,7 +158,9 @@ Old-code frame scans also carry their own work charge. A
 instruction-pointer probe it reaches, then one reduction per 32 logical stack
 words when it proceeds to the continuation stack. A self-query charges the
 caller; a cross-process query or purge scan charges the target process that
-walks its frames.
+walks its frames. Purge candidates come from the VM-wide live-pid set; local,
+sibling-owned, and migrated targets all use the same owner-routed request and
+reply protocol.
 
 Direct code-index metadata BIFs remain baseline-only. OTP 29's
 `erlang:module_loaded/1`, `loaded/0`, `get_module_info/{1,2}`, and

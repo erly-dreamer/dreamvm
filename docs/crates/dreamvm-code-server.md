@@ -91,11 +91,14 @@ dispatch; native BIFs do not need those bodies.
 This crate owns the generation transitions, not the process-aware decision:
 
 - `remove_old` clears an old generation after a successful soft-purge scan or
-  after hard-purge victims have been handled.
-- `kill_pids_in_old` sends exit signals to a caller-supplied set of processes.
+  after hard-purge exits have been queued.
+- `kill_pids_in_old` sends exit signals to a caller-supplied set of processes,
+  following current scheduler residency and migration overrides.
 - `dreamvm-interp` owns the live-frame scan because it can inspect current
-  modules and return frames for every process. Soft purge refuses while that
-  scan finds a live old-code frame; hard purge kills the reported holders.
+  modules and return frames for every process. It enumerates the VM-wide live
+  set and asks each process's current scheduler to perform the scan. Soft purge
+  refuses while that scan finds a live old-code frame; hard purge kills the
+  reported holders.
 
 This separation is important: registry membership is not evidence that a
 process is executing old code.
@@ -301,7 +304,7 @@ change, run:
 
 ```bash
 cargo nextest run -p dreamvm-code-server
-cargo nextest run -p dreamvm-sched -E 'test(code_loading_pipeline) | test(boot_executor) | test(purge_live_frame_oracle)'
+cargo nextest run -p dreamvm-sched -E 'test(code_loading_pipeline) | test(boot_executor) | test(purge_live_frame_oracle) | test(cross_sched_purge_live_frame)'
 ```
 
 Before committing, run the repository gate:

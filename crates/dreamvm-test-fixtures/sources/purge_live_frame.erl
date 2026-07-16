@@ -41,13 +41,34 @@
 %%     hard-coded `false`).
 %%   - `do_purge/1`: calls `code:purge(Mod)` and exits with the boolean verdict
 %%     (R1: brutal purge -- `true` iff a process holding old code was killed).
+%%   - `bootstrap_self_purger/0`: starts `self_purger/0` through the module
+%%     registry before reload. After its generation becomes old, the harness
+%%     tells it to purge its own module and verifies that hard purge kills the
+%%     caller too.
 -module(purge_live_frame).
--export([bootstrap/0, worker/0, park/0, check/1, check_cpc/2, do_purge/1]).
+-export([bootstrap/0, bootstrap_self_purger/0, self_purger/0,
+         worker/0, park/0, check/1, check_cpc/2, do_purge/1]).
 
 %% Spawn the parked worker through the BEAM spawn path, then exit normally.
 bootstrap() ->
     _Worker = spawn(?MODULE, worker, []),
     ok.
+
+bootstrap_self_purger() ->
+    _Purger = spawn(?MODULE, self_purger, []),
+    ok.
+
+self_purger() ->
+    register(purge_live_frame_self_purger, self()),
+    receive
+        purge ->
+            Result = code:purge(?MODULE),
+            %% Staying alive after the call gives the queued untrappable kill a
+            %% scheduling boundary to drain. A broken purge waits here forever.
+            receive
+                stop -> Result
+            end
+    end.
 
 %% Register so the harness can find + release us, then descend a (non-tail)
 %% frame and park. The live `worker/0` continuation plus the parked `park/0`

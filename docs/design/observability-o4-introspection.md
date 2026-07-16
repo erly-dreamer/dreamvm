@@ -221,12 +221,21 @@ the scheduler inbox and serves the same request under its owner's `&mut`
 access. The observable reply shape is independent of that route.
 
 Individual cross-process `process_info` and `check_process_code` requests use
-this ownership-safe path. Node-wide purge has a separate N>1 gap: the purge
-orchestrator currently enumerates only `ctx.table.iter_pids()`, so it does not
-ask processes resident on sibling schedulers whether they hold old code. That
-can let `soft_purge` succeed incorrectly. The fix requires node-wide candidate
-enumeration plus the existing routed request/reply collection, with a real-BEAM
-old-frame fixture split across schedulers.
+this ownership-safe path. Node-wide purge takes candidates from the VM's shared
+live-pid set, then sends the same request to each candidate's current owner.
+The reply follows the requester home, including after a completed migration.
+Hard-purge exits use the migration-aware delivery directory too.
+
+The live-pid walk is not a stop-the-world snapshot. This matches OTP 29's
+`processes_iterator` contract: any process alive for the whole walk is included,
+while a process born during the walk may be absent. That late process cannot
+enter DREAM's old generation through BEAM spawn. `SpawnIntent` carries an MFA
+and its scheduler resolves the MFA from the shared current-module registry when
+the intent is drained. Migration does not create a new live pid and preserves
+the task's generation Arc. OTP reaches the same safety property differently:
+`erts_internal:purge_module(Mod, prepare)` marks old fun entries as pending and
+waits for thread progress before the process walk, so a new call either uses the
+newest instance or observes the marker (`beam_bif_load.c`).
 
 ## 3. soft_purge / check_process_code -- bundle, but as a sibling sub-chunk
 
@@ -412,11 +421,11 @@ and sends `{req_ref, ResultList}` back.
 | Cross-process `process_info` snapshot | Routes to the target's current scheduler and replies after the owner snapshots its state. |
 | Direct `check_process_code(Pid, Module)` | Uses the same routed owner request. |
 | `soft_purge` / `purge` with one scheduler | Scans every process in the local table before deciding. |
-| `soft_purge` / `purge` with several schedulers | **Incorrect:** candidate enumeration is local to the caller's scheduler and can miss old frames on siblings. Fix-now. |
+| `soft_purge` / `purge` with several schedulers | Enumerates the shared VM live set, scans each process at its current owner, and routes hard-purge exits through the residency directory. |
 
-The request transport is already suitable for the N>1 purge fix. The missing
-piece is complete VM-wide enumeration and collection, not a new shared-process
-or locking model.
+The node-wide candidate set does not make process records shared. Each owner
+still performs its target's frame scan and lifecycle mutation under its own
+`&mut` access.
 
 Concurrency coverage should assert that an introspection reply is never lost
 and that its request reference remains correlated under interleaving. The
@@ -559,8 +568,9 @@ substrate (O4a) lands first and the keys hang off it.
   (OTP `:1191-1214`): DREAM's caught stacktrace is a materialised BEAM
   term, not raw code pointers, so it holds no CP into the old instance.
   The orchestrator (`try_purge_orchestrate`, `dreamvm-interp`) fans the scan out
-  to every other process in the caller's scheduler table (the calling process
-  scans its own frames in-hand), parks the in-flight state on the layer-6
+  to every other process in the VM-wide live-pid set (the calling process scans
+  its own frames in-hand), routes sibling candidates to their current owners,
+  parks the in-flight state on the layer-6
   `Process.pending_purge_scan` field, TRAPS the calling process,
   collects the per-process boolean verdicts at resume, and acts:
   `soft_purge` refuses (`false`) iff any process holds a live old frame,
@@ -571,8 +581,7 @@ substrate (O4a) lands first and the keys hang off it.
   its parked request, so the scheduler reaps its `CheckProcessCode`
   request as `false` (`reap_taskless_introspect`) -- a task-less
   process holds no BEAM frame -- so the trapped orchestrator never deadlocks on
-  a cell that would never be filled. VM-wide candidate enumeration is still
-  missing at N>1, as described in section 6.
+  a cell that would never be filled.
   *Gate (green):* `purge_live_frame.beam` +
   `dreamvm-sched/tests/purge_live_frame_oracle.rs` -- a worker parked
   WITH a live frame in the OLD instance (staged by a BEAM `spawn/3` so
@@ -582,8 +591,12 @@ substrate (O4a) lands first and the keys hang off it.
   DROPPED). Behavioural differential against OTP 29.0.1's documented
   `soft_purge` contract. This is the **Phoenix-rolling-reload
   correctness** proof.
-  The one-scheduler oracle is green. An N>1 old-frame regression is required
-  before the node-wide purge contract is complete.
+  `cross_sched_purge_live_frame.rs` places the holder and purger on different
+  schedulers and covers direct `check_process_code`, soft refusal, hard-purge
+  kill delivery, a completed holder migration, and the late-spawn/current-code
+  linearization rule. The one-scheduler oracle also stages the purging caller in
+  the exact old-generation Arc and proves hard purge includes that caller in its
+  kill set.
 
 - **O4e -- trace-action frame reach (O1 follow-on). LANDED.** Wired
   the O1-deferred match-spec actions that need frame reach: `caller`

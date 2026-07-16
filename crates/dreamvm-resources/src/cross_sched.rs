@@ -717,6 +717,18 @@ impl IntrospectReply {
             .expect("introspect reply cell poisoned")
             .is_some()
     }
+
+    /// Clone the raw slot used by a requester's routed-reply registry.
+    ///
+    /// Cross-scheduler requests do not let the target thread fill this cell
+    /// directly. The target routes an `IntrospectReply` envelope home, and the
+    /// requester's scheduler fills this slot while draining that envelope. The
+    /// higher-level poller can keep using `IntrospectReply` for local and routed
+    /// candidates alike.
+    #[doc(hidden)]
+    pub fn routed_waiter_slot(&self) -> Arc<Mutex<Option<OffHeapTerm>>> {
+        Arc::clone(&self.cell)
+    }
 }
 
 impl Default for IntrospectReply {
